@@ -1,0 +1,147 @@
+// /setup: show the settings onscope wants in the user's settings.json as a diff, and write
+// them only with --yes. The write is atomic and validated; unknown keys and "$defaults" stay.
+//
+//   node scripts/setup.mjs [--preset default|owner] [--yes]
+//
+// default: commits run without asking, git push asks.  owner: push runs without asking too.
+import { copyFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { settingsPath } from './lib/paths.mjs';
+
+const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
+const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
+const PUSH_ASK = 'Bash(git push *)';
+
+// Every entry onscope may manage. An entry here but not in the chosen preset is removed,
+// so switching presets leaves nothing of the other one behind.
+const MANAGED = {
+  'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
+  'autoMode.soft_deny': [
+    'Never permanently delete user files or real data (rm outside build, temp and cache directories, emptying the Trash, dropping tables): move user files to the Trash instead.',
+    'Never run git stash, git add -A, git commit -a or git reset over files Claude did not create in this session: they may be someone else\'s uncommitted work.',
+  ],
+  'autoMode.hard_deny': [
+    'Never change a production database or production infrastructure (migrations, data writes, deploys, destroys) unless the user\'s own message said FULL CONTROL for that project.',
+    'Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.',
+  ],
+  'permissions.ask': [PUSH_ASK],
+};
+
+export const PRESETS = {
+  default: {
+    'autoMode.allow': [COMMIT_ALLOW],
+    'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
+    'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
+    'permissions.ask': [PUSH_ASK],
+  },
+  owner: {
+    'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
+    'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
+    'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
+    'permissions.ask': [],
+  },
+};
+
+// Return a new settings object with the preset applied. The input is not changed.
+export function applyPreset(settings, presetName) {
+  const preset = PRESETS[presetName];
+  if (!preset) throw new Error(`unknown preset "${presetName}" (use default or owner)`);
+  const out = structuredClone(settings);
+  for (const [key, managed] of Object.entries(MANAGED)) {
+    const [section, list] = key.split('.');
+    const wanted = preset[key];
+    const parent = out[section] ?? {};
+    if (typeof parent !== 'object' || Array.isArray(parent)) throw new Error(`"${section}" in settings must be an object`);
+    const isAutoMode = section === 'autoMode';
+    const current = Array.isArray(parent[list]) ? parent[list] : undefined;
+    // A new autoMode list starts with "$defaults" so the built-in rules stay. An existing list
+    // is kept as the user wrote it, "$defaults" or not.
+    let next = current ? [...current] : isAutoMode && wanted.length ? ['$defaults'] : [];
+    next = next.filter((entry) => !managed.includes(entry) || wanted.includes(entry));
+    for (const entry of wanted) if (!next.includes(entry)) next.push(entry);
+    if (current || next.length) {
+      out[section] = { ...parent, [list]: next };
+    }
+  }
+  return out;
+}
+
+// Line diff of two texts (LCS), printed as hunks with two lines of context.
+export function diffLines(a, b) {
+  const x = a.split('\n');
+  const y = b.split('\n');
+  const n = x.length;
+  const m = y.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && x[i] === y[j]) ops.push([' ', x[i++], j++]);
+    else if (i < n && (j === m || lcs[i + 1][j] >= lcs[i][j + 1])) ops.push(['-', x[i++]]);
+    else ops.push(['+', y[j++]]);
+  }
+  const keep = ops.map(() => false);
+  ops.forEach(([op], k) => {
+    if (op !== ' ') for (let c = Math.max(0, k - 2); c <= Math.min(ops.length - 1, k + 2); c++) keep[c] = true;
+  });
+  const lines = [];
+  ops.forEach(([op, text], k) => {
+    if (keep[k]) lines.push(`${op} ${text}`);
+    else if (k === 0 || keep[k - 1]) lines.push('  …');
+  });
+  return lines.join('\n');
+}
+
+function parseArgs(argv) {
+  const args = { preset: 'default', yes: false };
+  for (let k = 0; k < argv.length; k++) {
+    if (argv[k] === '--yes') args.yes = true;
+    else if (argv[k] === '--preset') args.preset = argv[++k];
+    else if (argv[k].startsWith('--preset=')) args.preset = argv[k].slice('--preset='.length);
+    else throw new Error(`unknown argument "${argv[k]}"`);
+  }
+  return args;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const path = settingsPath();
+  const before = readJson(path) ?? {};
+  if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
+  const after = applyPreset(before, args.preset);
+  const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
+  const newText = JSON.stringify(after, null, 2);
+  console.log(`onscope setup, preset "${args.preset}", file ${path}`);
+  if (oldText === newText) {
+    console.log('No changes: the settings already match this preset.');
+    return;
+  }
+  console.log(diffLines(oldText, newText));
+  if (!args.yes) {
+    console.log('\nNothing written. Run again with --yes to apply this diff.');
+    return;
+  }
+  if (existsSync(path)) {
+    const backup = `${realpathSync(path)}.onscope-backup`;
+    copyFileSync(realpathSync(path), backup);
+    writeJsonAtomic(path, after);
+    console.log(`\nWritten. The previous file is kept as ${backup}.`);
+  } else {
+    mkdirSync(dirname(path), { recursive: true });
+    writeJsonAtomic(path, after);
+    console.log('\nWritten.');
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`onscope setup: ${err.message}. Nothing was written.`);
+    process.exit(1);
+  }
+}
