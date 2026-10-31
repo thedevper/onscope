@@ -25,5 +25,5 @@ test('package.json has no dependencies and runs node --test', () => {
   const p = json('package.json');
   assert.equal(p.dependencies, undefined);
   assert.equal(p.devDependencies, undefined);
-  assert.equal(p.scripts.test, 'node --test tests/');
+  assert.equal(p.scripts.test, 'node --test tests/*.test.mjs');
 });

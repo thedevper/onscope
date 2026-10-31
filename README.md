@@ -28,6 +28,6 @@ It also adds auto-mode rules: no spending money, no production changes without `
 
 ## Development
 
-`npm test` runs the tests (Node 26 takes the `tests/` directory; on Node 22 run `node --test tests/*.test.mjs`). `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table. File formats are in [docs/formats.md](docs/formats.md).
+`npm test` runs the tests (Node 22 or newer). `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table. File formats are in [docs/formats.md](docs/formats.md).
 
 MIT licensed. Borrowed ideas are credited in [CREDITS.md](CREDITS.md).
