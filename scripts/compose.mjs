@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { withLock } from '../skills/map/scripts/store.mjs';
 import { readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, projectRoot } from './lib/paths.mjs';
 
@@ -111,7 +112,7 @@ if (a.select) {
   if (typeof settings !== 'object' || Array.isArray(settings)) fail(`${file} is not a JSON object`);
   mkdirSync(join(file, '..'), { recursive: true });
   try {
-    writeJsonAtomic(file, { ...settings, outputStyle: style }, { unchangedSince: seen ?? null });
+    withLock(file, () => writeJsonAtomic(file, { ...settings, outputStyle: style }, { unchangedSince: seen ?? null })); // the lock setup and safety take too
   } catch (err) {
     fail(err.message); // a file edited meanwhile is a rule for the user to rerun, not a bug with a stack
   }

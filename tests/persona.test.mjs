@@ -156,3 +156,15 @@ test('--select does not replace a settings.json that changed while compose was r
   assert.match(readFileSync(settings, 'utf8'), /edited/, 'the other process\'s edit survives');
   assert.doesNotMatch(readFileSync(settings, 'utf8'), /outputStyle/);
 });
+
+test('--select writes settings.json under the settings lock', () => {
+  const { home, config, compose } = sandbox();
+  assert.equal(compose('--name', 'work', ...TRAITS).code, 0);
+  const settings = join(config, 'settings.json');
+  writeFileSync(settings, '{"model": "opus"}');
+  writeFileSync(`${settings}.lock`, `${process.pid} held-by-the-test`);
+  const res = spawnSync(process.execPath, [join(ROOT, 'scripts', 'compose.mjs'), '--use', 'persona-work', '--select', 'user'], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_LOCK_WAIT_MS: '300' }, encoding: 'utf8' });
+  assert.notEqual(res.status, 0, res.stdout);
+  assert.match(res.stderr, /locked/);
+  assert.equal(readFileSync(settings, 'utf8'), '{"model": "opus"}');
+});

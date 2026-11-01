@@ -371,7 +371,7 @@ function setUnlocked(args, write, key) {
     wrote = true;
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
-    if (settingsChange) writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
     console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
   } catch (err) {
     if (wrote) {

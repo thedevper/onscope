@@ -845,3 +845,20 @@ test('two yes prompts racing for one request make one mark', async () => {
   assert.deepEqual(await Promise.all([hook(), hook()]), [0, 0]);
   assert.equal(load(marksFile).marks.length, 1);
 });
+
+test('set writes settings.json under the settings lock that setup and compose share', () => {
+  const { env, home, settingsFile, safetyFile, marksFile } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  const before = readFileSync(settingsFile, 'utf8');
+  const args = ['push', 'auto', '--scope', 'global'];
+  const session = 'test-session-settingslock';
+  const pre = arm(env, args, session);
+  say(env, session, 'yes', transcript(pre.stdout));
+  writeFileSync(`${settingsFile}.lock`, `${process.pid} held-by-the-test`);
+  const res = setAs({ ...env, ONSCOPE_LOCK_WAIT_MS: '300' }, session, args);
+  assert.notEqual(res.code, 0, res.stdout);
+  assert.match(res.stderr, /locked/);
+  assert.equal(readFileSync(settingsFile, 'utf8'), before, 'settings.json untouched while the lock was held');
+  assert.equal(existsSync(safetyFile), false, 'safety.json rolled back');
+  assert.equal(load(marksFile).marks[0].used, undefined, 'the yes came back');
+  void home;
+});
