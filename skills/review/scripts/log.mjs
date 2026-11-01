@@ -54,9 +54,11 @@ function add() {
     if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
     if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
-    // Checked on the raw text: a cut could leave half a key that no longer matches its shape.
-    if ([repo, f.check, f.finding].some(hasCredential)) dropped++;
-    else rows.push({ date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome });
+    // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
+    // <private> span could join a key back together).
+    const row = { date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome };
+    if ([repo, f.check, f.finding, JSON.stringify(row)].some(hasCredential)) dropped++;
+    else rows.push(row);
   }
   if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
   if (!rows.length) return;
@@ -70,8 +72,9 @@ function add() {
 }
 
 function summary() {
-  // A date alone means local midnight (new Date('2026-11-01') would be UTC midnight).
-  const since = values.since ? new Date(/^\d{4}-\d\d-\d\d$/.test(values.since) ? `${values.since}T00:00` : values.since) : null;
+  // A date alone (YYYY, YYYY-MM or YYYY-MM-DD) means local midnight; new Date('2026-11-01') is UTC.
+  const ymd = /^(\d{4})(?:-(\d\d))?(?:-(\d\d))?$/.exec(values.since ?? '');
+  const since = ymd ? new Date(+ymd[1], (+ymd[2] || 1) - 1, +ymd[3] || 1) : values.since ? new Date(values.since) : null;
   if (since && Number.isNaN(since.getTime())) fail('--since must be a date');
   const reviews = new Set();
   const checks = {};

@@ -145,3 +145,26 @@ test('a date-only --since means local midnight; rows with a bad date or check ar
   assert.deepEqual(Object.keys(s.checks), ['after']);
   assert.equal(s.reviews, 1);
 });
+
+test('a key joined back together by removing a <private> span is still dropped', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'see AKIA<private>x</private>ABCDEFGHIJKLMNOP', outcome: 'fixed' }]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(file), false);
+  assert.match(res.stderr, /dropped/);
+});
+
+test('a partial --since (YYYY or YYYY-MM) means local time too', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  const row = (date, check) => JSON.stringify({ date, repo: 'r', depth: 1, check, finding: 'f', outcome: 'fixed' });
+  writeFileSync(file, [
+    row('2025-12-31T23:00:00.000+07:00', 'old-year'),
+    row('2026-01-01T03:00:00.000+07:00', 'new-year'),
+    row('2026-10-31T23:00:00.000+07:00', 'october'),
+    row('2026-11-01T03:00:00.000+07:00', 'november'),
+  ].join('\n') + '\n');
+  const sum = (since) => JSON.parse(run(LOG, { args: ['summary', '--since', since], env: { ...env, TZ: 'Asia/Bangkok' } }).stdout);
+  assert.deepEqual(Object.keys(sum('2026').checks), ['new-year', 'october', 'november']);
+  assert.deepEqual(Object.keys(sum('2026-11').checks), ['november']);
+});
