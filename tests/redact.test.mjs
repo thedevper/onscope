@@ -148,3 +148,24 @@ test('secrets the second narrowing let through are dropped again (third re-revie
   ];
   for (const c of cases) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
 });
+
+test('schema and config lines with type words, placeholders, URLs or Name/Url/Type keys are kept (fix-residuals LOW)', () => {
+  const lines = [
+    'access_token: string', 'refresh_token: string', 'token_type: bearer', 'password: string', '  secretName: app-secrets',
+    '  tokenUrl: https://auth.example.com/token', 'useSecret: enabled', 'password: required', 'token: refreshed', 'Password: ********',
+    'password: <redacted>', 'api_token: ${API_TOKEN}', 'secret: {{ .Values.secret }}', 'password: xxxxxx', 'tokenTtl: 3600s',
+    'secretRef: app-secret', 'redirectUri: https://app.example.test/cb', 'secret: true', 'token: null', 'password: optional',
+    'password is incorrect', 'password is required!', 'ช่องรหัสผ่าน: type=password',
+  ];
+  for (const line of lines) assert.equal(clean(line), line, line);
+});
+
+test('the reviewer\'s round-4 secrets are dropped', () => {
+  const J = (...p) => p.join('');
+  const secrets = [
+    J('pass', 'word: Correct-Horse'), J('DB_PASS', 'WORD=hunter2'), J('"pass', 'word": "s3cr3t!"'), J('my', 'sql -uroot -', 'pchangeme'), J('the wifi pass', 'word is Home2024!'),
+    J('PGPASS', 'WORD=example ps', 'ql -h db'), J('secret_', 'key: dj4ngoInsecureKey'), J('token = "', 'abc123def456"'), J('รหัสผ่าน wifi คือ ', 'homewifi99'), J('my pass', 'word is letmein1'),
+    J('my pass', 'word is sunshine'), J('pass', 'word: sunshine'),
+  ];
+  for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+});

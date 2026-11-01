@@ -242,3 +242,12 @@ test('the repo name never comes from a dotfiles repo at HOME: below HOME it is t
   for (const cwd of [notes, join(proj, 'src')]) assert.equal(addIn(cwd).status, 0);
   assert.deepEqual(lines(file).map((r) => r.repo), ['sub', 'shop-demo-api']);
 });
+
+test('from HOME itself or a folder above it, the repo is named "unknown" (fix-residuals LOW)', () => {
+  const { env, file } = setup();
+  const home = env.HOME;
+  spawnSync('git', ['init', '-q'], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
+  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
+  for (const cwd of [home, join(home, '..')]) assert.equal(addIn(cwd).status, 0);
+  assert.deepEqual(lines(file).map((r) => r.repo), ['unknown', 'unknown']);
+});

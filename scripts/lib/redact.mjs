@@ -5,6 +5,11 @@ const S = '(?<![A-Za-z0-9])';
 const E = '(?![A-Za-z0-9])';
 const re = (src, flags = '') => new RegExp(src.replaceAll('<S>', S).replaceAll('<E>', E), flags);
 
+// Value words that describe a field rather than fill it (schemas, configs, prose), and placeholders.
+const KW = 'string|number|integer|boolean|object|array|bearer|true|false|null|none|required|optional|enabled|disabled|refreshed|expired';
+const PROSE_KW = `${KW}|incorrect|invalid|wrong|correct|missing|empty|leaked|hashed|stored|changed|reset|weak|strong|blank|unset|forgotten`;
+const PLACEHOLDER = '\\*+|<[^>\\s]*>|\\$\\{[^}]*\\}|\\{\\{.*\\}\\}|x{3,}';
+
 // Shapes of common credentials. A match means the line is dropped, not masked.
 export const CREDENTIAL_SHAPES = [
   re('<S>AKIA[0-9A-Z]{16}<E>'), // AWS access key id
@@ -31,7 +36,8 @@ export const CREDENTIAL_SHAPES = [
   // "password is: X" takes any 6+ value. The Thai "รหัสผ่าน(…)คือ X" takes any ASCII token of 6+.
   re('(?:passw(?:or)?d|passphrase)\\s+(?:is|was)\\s+["\']?(?:(?=[^\\s"\']*[A-Za-z])(?=[^\\s"\']*[0-9])[^\\s"\'/]{8,}|(?=[^\\s"\']*[0-9@#$%^&*_+=~-])[^\\s"\'/]{6,})', 'i'),
   re('(?:passw(?:or)?d|passphrase)\\s+(?:is|was):\\s*["\']?[^\\s"\']{6,}', 'i'),
-  /รหัสผ่าน[^\n]{0,24}?(?:คือ|:|=)\s*["']?[!-~]{6,}/,
+  re(`(?:passw(?:or)?d|passphrase)\\s+(?:is|was)\\s+["']?(?!(?:${PROSE_KW})[.!?,;]*\\s*$)[A-Za-z]{6,}["']?[.!?,;]*\\s*$`, 'i'),
+  /รหัสผ่าน[^\n:=]{0,24}?(?:คือ|:|=)\s*["']?(?![!-~]*=)[!-~]{6,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/, // PEM private key (clean() also strips the whole span)
   re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
   re('<S>[a-z][a-z0-9+.-]*://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'), // URL with user:password@
@@ -39,9 +45,11 @@ export const CREDENTIAL_SHAPES = [
   // key = value, the name anywhere in an identifier: api_key, GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, PGPASSWORD.
   // With `=` (an assignment) any 6+ value; with `:` (prose, YAML) a quoted value, 8+ characters
   // mixing letters and digits, or a value of 6+ (not all digits) that ends the line, so
-  // "the token: expired yesterday" and "max_tokens: 200000" stay.
+  // "the token: expired yesterday" and "max_tokens: 200000" stay. Fields are not secrets: keys
+  // ending in Name/Ref/Url/Uri/Type/Ttl, URL values, describing words (string, bearer, required…)
+  // and placeholders (***, <redacted>, ${VAR}, {{ x }}, xxx).
   re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*["\']?\\s*=\\s*["\']?[^\\s"\']{6,}', 'i'),
-  re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*["\']?\\s*:\\s*(?:["\'][^\\s"\']{6,}|(?=[^\\s"\']*[A-Za-z])(?=[^\\s"\']*[0-9])[^\\s"\'/]{8,}(?![^\\s"\'])|(?!\\d+\\s*$)[^\\s"\']{6,}\\s*$)', 'i'),
+  re(`(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*(?<!(?:name|ref|url|uri|type|ttl))["']?\\s*:\\s*(?![^\\s"']*://)(?:["'][^\\s"']{6,}|(?=[^\\s"']*[A-Za-z])(?=[^\\s"']*[0-9])[^\\s"'/]{8,}(?![^\\s"'])|(?!\\d+\\s*$)(?!(?:${KW}|${PLACEHOLDER})\\s*$)[^\\s"']{6,}\\s*$)`, 'i'),
   // Authorization = a token, or a scheme then a token of 12+ characters
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:[A-Za-z]+\\s+)?[A-Za-z0-9._~+/=-]{12,}', 'i'),
 ];

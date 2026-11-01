@@ -44,8 +44,10 @@ function repoName() {
   };
   const common = rev('--git-common-dir');
   const root = basename(common) === '.git' ? dirname(common) : rev('--show-toplevel');
-  // A repo at HOME or above it (dotfiles) is not this work's repo: use the folder's own name.
-  return basename(root && !atOrAboveHome(root) ? root : process.cwd());
+  // A repo at HOME or above it (dotfiles) is not this work's repo: use the folder's own name, and
+  // 'unknown' when the folder itself is HOME or above it.
+  if (root && !atOrAboveHome(root)) return basename(root);
+  return atOrAboveHome(process.cwd()) ? 'unknown' : basename(process.cwd());
 }
 
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
