@@ -230,7 +230,7 @@ function scopeKey(args) {
     const dir = scope === 'repo' ? args.cwd || process.cwd() : scope.slice(5);
     if (!isAbsolute(dir) || /[\r\n]/.test(dir)) throw new Error(`repo scope "${scope}" must name a folder by its absolute path (show prints it)`);
     const key = repoScope(dir);
-    if (!key) throw new Error(`${dir} is not inside a git repository (a repo at the home folder does not count)`);
+    if (!key) throw new Error(existsSync(dir) && rev(dir, ['--git-common-dir']) ? `${dir} is only inside the repository at the home folder, which is no repo scope (it would cover every folder under HOME); use global or a domain` : `${dir} is not inside a git repository; use global or a domain`);
     if (!SCOPE_KEY.test(key)) throw new Error(`the repository path ${key} has a line break`);
     return key;
   }
