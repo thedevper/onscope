@@ -115,11 +115,21 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
   return [...(repo ? [repo] : []), ...domains.map(([name]) => `domain:${name}`), 'global'];
 }
 
-// The value of a line in the first scope that sets it, else the default.
+// A value that loosens a line (auto or off) counts only when the newest log line for that scope
+// and line set exactly it after a permission prompt, with a request hash. A hand-written entry
+// with no such line is ignored. Anyone who can write the file can forge the line too: this only
+// stops casual edits; the mod's guard and the native ask rule are the real check.
+export function confirmed(state, scope, line, value) {
+  if (value === 'ask') return true;
+  const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
+  return Boolean(last && last.to === value && last.by === 'permission prompt' && /^[0-9a-f]{16}$/.test(last.request ?? ''));
+}
+
+// The value of a line in the first scope that sets it (confirmed), else the default.
 export function effective(state, line, scopes, defs = defaults()) {
   for (const scope of scopes) {
     const value = state.switches?.[scope]?.[line];
-    if (VALUES.includes(value)) return { value, scope };
+    if (VALUES.includes(value) && confirmed(state, scope, line, value)) return { value, scope };
   }
   return { value: defs[line], scope: 'default' };
 }
@@ -209,7 +219,7 @@ function show(args) {
     const { value, scope } = effective(state, line, scopes, defs);
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
   }
-  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}`));
+  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x) ? '' : ' (ignored: no confirmed log line)'}`));
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
     console.log('History (newest last):');
@@ -248,13 +258,21 @@ function set(args, write) {
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
   if (!VALUES.includes(value)) throw new Error(`unknown value "${value}" (use ask, auto or off)`);
   const scope = scopeKey(args);
-  const { path, seen, settings } = readSettings();
+  // preview works without settings.json (the eval sandbox cannot read it); set never writes blind.
+  let unread;
+  let { path, seen, settings } = { path: settingsPath(), seen: undefined, settings: {} };
+  try {
+    ({ path, seen, settings } = readSettings());
+  } catch (err) {
+    if (write) throw err;
+    unread = err;
+  }
   const state = readSafety();
   const next = structuredClone(state);
   // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
   const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
-  const from = state.switches[scope]?.[line] ?? state.switches.global?.[line] ?? defaults(settings)[line];
+  const from = effective(state, line, [scope, 'global'], defaults(settings)).value;
   if (state.switches[scope]?.[line] === value && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
@@ -269,9 +287,10 @@ function set(args, write) {
   const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
   console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
   if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
-  if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
+  if (unread) console.log(`The settings diff could not be shown: ${path} could not be read (${unread.code ?? unread.message}).`);
+  else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
   if (!write) {
-    console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}`);
+    console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
     return;
   }
   const file = safetyPath();

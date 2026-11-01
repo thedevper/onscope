@@ -17,6 +17,10 @@ const PUSH_ASK = 'Bash(git push *)';
 // yes is typed by the model, so it is a reminder, not consent. The git clone rule matches only
 // the form recommend prints (`git clone -q -- <source> "$d"`), not an ordinary clone.
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
+// A safety switch changes only after the owner allows `safety.mjs set` in the permission prompt;
+// an explicit ask rule prompts in auto mode too (not in bypassPermissions). The rm-trash mod
+// denies any other spelling of the command, so this rule is the one that matches.
+const SAFETY_ASK = 'Bash(node *safety.mjs* set *)';
 
 // Every entry onscope may manage. An entry here but not in the chosen preset is removed only
 // when onscope added it (recorded in the state file); an entry the user had before stays.
@@ -32,7 +36,7 @@ const MANAGED = {
   'autoMode.hard_deny': [
     'Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.',
   ],
-  'permissions.ask': [PUSH_ASK, ...INSTALL_ASK],
+  'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
 };
 
 export const PRESETS = {
@@ -40,13 +44,13 @@ export const PRESETS = {
     'autoMode.allow': [COMMIT_ALLOW],
     'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
     'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [PUSH_ASK, ...INSTALL_ASK],
+    'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
   },
   owner: {
     'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
     'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
     'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [...INSTALL_ASK],
+    'permissions.ask': [...INSTALL_ASK, SAFETY_ASK],
   },
 };
 

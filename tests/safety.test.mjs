@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,6 +31,8 @@ function sandbox({ settings, folders = ['~/work/shop-demo-api'] } = {}) {
 }
 
 const load = (file) => JSON.parse(readFileSync(file, 'utf8'));
+// The log lines `set` writes for each switch, so a written fixture counts as confirmed.
+const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })));
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
@@ -150,7 +152,7 @@ test('bad line, value or scope is refused and nothing is written', () => {
 test('the most specific scope wins: repo over domain over global', () => {
   const { repo, key, safetyFile, safetyCli } = sandbox();
   const switches = { global: { push: 'ask', production: 'ask' }, 'domain:shop-demo': { push: 'off', production: 'auto' }, [key]: { push: 'auto' } };
-  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, domains: { 'shop-demo': [realpathSync(repo)] }, log: [] }));
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, domains: { 'shop-demo': [realpathSync(repo)] }, log: confirmedLog(switches) }));
   const res = safetyCli('show', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`push +auto +\\(${esc(key)}\\)`));
@@ -254,6 +256,41 @@ test('a settings file it cannot write leaves safety.json untouched', () => {
   assert.equal(res.code, 1);
   assert.match(res.stderr, /Nothing was written/);
   assert.equal(existsSync(safetyFile), false);
+});
+
+test('a loosening entry counts only with its confirmed log line; hand-written ones are ignored', () => {
+  const { repo, key, safetyFile, safetyCli } = sandbox();
+  const confirmed = { at: '2026-11-01T10:00:00+07:00', scope: key, line: 'push', from: 'ask', to: 'auto', by: 'permission prompt', request: '0123456789abcdef' };
+  const cases = [
+    [{ global: { push: 'auto' } }, [], /push +ask +\(default\)/],
+    [{ [key]: { push: 'off' } }, [{ ...confirmed, to: 'off', by: 'owner message' }], /push +ask +\(default\)/],
+    [{ [key]: { push: 'off' } }, [{ ...confirmed, to: 'off', request: 'nothex' }], /push +ask +\(default\)/],
+    [{ [key]: { push: 'off' } }, [confirmed], /push +ask +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [confirmed], /push +auto +\(repo:/],
+    [{ global: { commit: 'ask' } }, [], /commit +ask +\(global\)/],
+  ];
+  for (const [switches, log, want] of cases) {
+    writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log }));
+    assert.match(safetyCli('show', '--cwd', repo).stdout, want, JSON.stringify({ switches, log }));
+  }
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' } }, log: [] }));
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /ignored: no confirmed log line/);
+});
+
+test('preview still shows the change and the undo line when settings.json cannot be read', () => {
+  const { settingsFile, safetyFile, safetyCli } = sandbox({ settings: { model: 'opus' } });
+  chmodSync(settingsFile, 0o000);
+  try {
+    const res = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /global: push ask → auto/);
+    assert.match(res.stdout, /settings diff could not be shown/);
+    assert.match(res.stdout, /Undo .*set push back to ask/);
+    assert.equal(safetyCli('set', 'push', 'auto', '--scope', 'global', '--yes').code, 1, 'set still refuses to write blind');
+    assert.equal(existsSync(safetyFile), false);
+  } finally {
+    chmodSync(settingsFile, 0o600);
+  }
 });
 
 test('show lists the history', () => {
