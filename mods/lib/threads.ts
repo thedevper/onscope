@@ -1,0 +1,138 @@
+// The one thread reader: the band and the master pane both read threads through it.
+// Formats: docs/formats.md (Thread, Journal). Reads only; hooks and mods never write threads.
+import type { EngineInterface } from 'claude-code'
+
+import { dataDir } from './paths'
+
+export type Thread = {
+  path: string
+  domainDir: string
+  id: string
+  title: string
+  domain: string
+  status: string
+  session: string
+  updated: string
+  nodes: string[]
+  waitingOnOwner: string | null
+  destination: string
+  check: string
+  next: string
+  parked: number
+  mtimeMs: number
+  size: number
+}
+
+const unquote = (v: string) => (/^(["']).*\1$/.test(v) ? v.slice(1, -1) : v)
+const PLACEHOLDER = /^(none|ไม่มี|-)?$/i
+
+// The parts of a thread file the views need. Missing parts read as empty strings.
+export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'mtimeMs' | 'size'> {
+  const text = raw.replace(/^﻿/, '').replace(/\r\n?/g, '\n')
+  const fm = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? ''
+  const field = (key: string) =>
+    unquote(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1]?.replace(/\s+#.*$/, '').trim() ?? '')
+  const line = (label: string) => new RegExp(`^\\*\\*${label}:\\*\\*[ \\t]*(.*)$`, 'm').exec(text)?.[1]?.trim() ?? ''
+  const bullets = (heading: string) =>
+    (new RegExp(`^## ${heading}[ \\t]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm').exec(text)?.[1] ?? '')
+      .split('\n')
+      .filter(l => l.startsWith('- '))
+      .map(l => l.slice(2).trim())
+  const body = fm ? text.slice(text.indexOf('\n---', 3) + 4) : text
+  const waiting = field('waiting_on_owner')
+  return {
+    id: field('id'),
+    title: /^# (.+)$/m.exec(body)?.[1]?.trim() ?? '',
+    domain: field('domain'),
+    status: field('status'),
+    session: field('session'),
+    updated: field('updated'),
+    nodes: field('nodes').replace(/^\[|\]$/g, '').split(',').map(n => unquote(n.trim())).filter(Boolean),
+    waitingOnOwner: waiting === '' || waiting === 'null' ? null : waiting,
+    destination: line('Destination'),
+    check: line('Check'),
+    next: bullets('Next')[0] ?? '',
+    parked: bullets('Parked').filter(b => !PLACEHOLDER.test(b)).length,
+  }
+}
+
+// The check mark alone: ⏳, ✅ or ⚠️ (a gap's text is left to the thread).
+export function checkMark(check: string): '⏳' | '✅' | '⚠️' {
+  if (check.startsWith('✅')) return '✅'
+  if (check.startsWith('⚠')) return '⚠️'
+  return '⏳'
+}
+
+type Fs = Pick<EngineInterface, 'fs' | 'env'>
+
+function list($: Fs, dir: string) {
+  return $.fs.list(dir).catch(() => [])
+}
+
+// Parsed threads by path, kept while mtime and size match; paths gone from the last scan drop out.
+const cache = new Map<string, Thread>()
+
+// Every thread under every domain of the data dir.
+export async function listThreads($: Fs): Promise<Thread[]> {
+  const root = await dataDir($)
+  const threads: Thread[] = []
+  if (root) {
+    for (const domain of await list($, `${root}/domains`)) {
+      if (domain.kind !== 'dir') continue
+      const domainDir = `${root}/domains/${domain.name}`
+      for (const entry of await list($, `${domainDir}/threads`)) {
+        if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue
+        const path = `${domainDir}/threads/${entry.name}`
+        let thread = cache.get(path)
+        if (thread?.mtimeMs !== entry.mtimeMs || thread.size !== entry.size) {
+          const text = await $.fs.read(path).catch(() => undefined)
+          if (typeof text !== 'string') continue
+          thread = { ...parseThread(text), path, domainDir, mtimeMs: entry.mtimeMs, size: entry.size }
+          cache.set(path, thread)
+        }
+        threads.push(thread)
+      }
+    }
+  }
+  const seen = new Set(threads.map(t => t.path))
+  for (const path of cache.keys()) if (!seen.has(path)) cache.delete(path)
+  return threads
+}
+
+// The thread this session last wrote, or undefined: no thread, no band.
+export async function latestThreadForSession($: Fs, session: string): Promise<Thread | undefined> {
+  // M2 writes the thread's session as sessionSlug(id), so both sides go through the slug.
+  const slug = sessionSlug(session)
+  const mine = (await listThreads($)).filter(t => t.session && sessionSlug(t.session) === slug && t.destination)
+  return mine.sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
+}
+
+const pad = (n: number) => String(n).padStart(2, '0')
+export const clockTime = (ms: number) => {
+  const d = new Date(ms)
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+// The journal file name's session part. Mirrors sessionSlug in M2's skills/map/scripts/store.mjs
+// (scripts/journal.mjs writes journal/<date>-<sessionSlug>.md); keep the two identical.
+export const sessionSlug = (s: string) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'nosession'
+
+// The save mark: the mtime of this session's newest journal file (any date), in the thread's
+// domain (or _unsorted while the domain is unknown); with no thread, in any domain. Another
+// session's journal never moves it.
+export async function savedAt($: Fs, session: string, domainDir: string | undefined): Promise<number | undefined> {
+  const root = await dataDir($)
+  if (!root) return undefined
+  // The whole name, never a suffix: slug "a" must not match "b-a"'s file <date>-b-a.md.
+  const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`) // a slug holds only [A-Za-z0-9_-]
+  const dirs = domainDir
+    ? [domainDir, `${root}/domains/_unsorted`]
+    : (await list($, `${root}/domains`)).filter(d => d.kind === 'dir').map(d => `${root}/domains/${d.name}`)
+  let newest: number | undefined
+  for (const dir of dirs) {
+    for (const file of await list($, `${dir}/journal`)) {
+      if (file.kind === 'file' && mine.test(file.name) && (newest === undefined || file.mtimeMs > newest)) newest = file.mtimeMs
+    }
+  }
+  return newest
+}
