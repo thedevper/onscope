@@ -7,10 +7,11 @@
 // Writes <config dir>/output-styles/persona-<name>.md with keep-coding-instructions: true.
 // It never sets force-for-plugin: the user's own outputStyle choice always wins.
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { configDir } from './lib/paths.mjs';
+import { projectRoot } from './project-root.mjs';
 
 const TRAITS = {
   length: {
@@ -64,6 +65,20 @@ const { values: a } = parseArgs({
 
 if (a.select && !['project', 'user'].includes(a.select)) fail('--select must be project or user');
 let style = a.use;
+// Resolved before anything is written, so a refused root leaves no half-done change.
+let file = join(configDir(), 'settings.json');
+if (a.select === 'project') {
+  try {
+    file = join(projectRoot(a.dir), '.claude', 'settings.local.json');
+  } catch (e) {
+    fail(e.message);
+  }
+}
+// Only a style that exists: Claude Code's default, a shipped preset, or a composed persona.
+const persona = /^persona-[a-z0-9][a-z0-9-]{0,39}$/.test(a.use ?? '');
+if (a.use && !(/^(default|onscope:(owner|silent|helper|teacher))$/.test(a.use) || (persona && existsSync(join(configDir(), 'output-styles', `${a.use}.md`))))) {
+  fail('--use must be default, onscope:owner|silent|helper|teacher, or persona-<name> for a persona composed here');
+}
 
 if (!a.use) {
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(a.name ?? '')) fail('--name must be 1-40 lowercase letters, digits or dashes');
@@ -75,17 +90,16 @@ if (!a.use) {
   }
   style = `persona-${a.name}`;
   const dir = join(configDir(), 'output-styles');
-  const file = join(dir, `${style}.md`);
-  if (existsSync(file) && !a.replace) fail(`${file} exists; pass --replace to overwrite it`);
+  const out = join(dir, `${style}.md`);
+  if (existsSync(out) && !a.replace) fail(`${out} exists; pass --replace to overwrite it`);
   const summary = Object.keys(TRAITS).map((t) => a[t]).join(', ');
   const text = `---\nname: ${style}\ndescription: onscope persona (${summary})\nkeep-coding-instructions: true\n---\n\n# Persona: ${a.name}\n\n${lines.join('\n')}\n\n## Never changed by the persona\n${HARD_RULE}\n`;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(file, text);
-  console.log(`Wrote ${file}.`);
+  writeFileSync(out, text);
+  console.log(`Wrote ${out}.`);
 }
 
 if (a.select) {
-  const file = a.select === 'user' ? join(configDir(), 'settings.json') : join(resolve(a.dir ?? process.cwd()), '.claude', 'settings.local.json');
   const settings = readJson(file) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings)) fail(`${file} is not a JSON object`);
   mkdirSync(join(file, '..'), { recursive: true });
