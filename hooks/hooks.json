@@ -24,5 +24,6 @@
     "PermissionRequest": [
       { "matcher": "*", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/broker.mjs"], "timeout": 610 } ] }
     ]
-  }
+  },
+  "modules": ["../mods/index.tsx"]
 }

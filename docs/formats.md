@@ -3,7 +3,7 @@
 Every file onscope keeps on disk, so the milestones that write and read them agree. A format changes only through the integrator, with this page updated in the same commit.
 
 **General rules**
-- All data lives under `D` = `<config dir>/onscope` (`dataDir()` in `scripts/lib/paths.mjs`), in hooks, mods and scripts alike. The config dir is `CLAUDE_CONFIG_DIR`; in a hook without it, the folder three levels above `CLAUDE_PLUGIN_DATA` (`<config>/plugins/data/<id>`); else `~/.claude`. `CLAUDE_PLUGIN_DATA` itself is never used for data: mods and the model's Bash do not get it, and its name depends on the marketplace.
+- All data lives under `D` = `<config dir>/onscope` (`dataDir()` in `scripts/lib/paths.mjs`), in hooks, mods and scripts alike. The config dir is `CLAUDE_CONFIG_DIR`; in a hook without it, the folder three levels above `CLAUDE_PLUGIN_DATA` (`<config>/plugins/data/<id>`); else `~/.claude`. Values are normalised. A set `CLAUDE_CONFIG_DIR` that is relative or `/` is an error, never replaced by another profile; a relative or root-level `CLAUDE_PLUGIN_DATA` is ignored; an empty or relative `HOME` falls back to the account's home, and `HOME=/` gives `/.claude`. `CLAUDE_PLUGIN_DATA` itself is never used for data: mods and the model's Bash do not get it, and its name depends on the marketplace.
 - Text is UTF-8. Times are local ISO 8601 to the minute (`2026-10-31T14:02`) in Markdown, full ISO with zone in JSON.
 - JSON files are written atomically: temp file, parse back, rename (`scripts/lib/io.mjs`).
 - Before anything is written, `<private>` spans are removed and lines with credential shapes are dropped (`scripts/lib/redact.mjs`).
@@ -25,11 +25,10 @@ D/
   queue/<id>.decision      the human decision for it (pane only)
   broker.json              broker config
   workers.json             worker registry
+  review-log.jsonl         one line per review finding (skills/review/scripts/log.mjs)
+  setup-state.json         what /setup added to settings.json
 ```
-One file lives outside `D`, in the config dir itself:
-```
-<config dir>/onscope/setup-state.json   what /setup added to settings.json
-```
+`D` is outside `CLAUDE_PLUGIN_DATA`, so Claude Code does not delete it when the plugin is uninstalled, and `--keep-data` does not apply to it. Delete the folder by hand to remove onscope's data.
 
 ## domain.md
 YAML frontmatter, then a short Markdown description.
@@ -201,12 +200,26 @@ The broker acts only for session ids listed here. Every other session gets no ou
 ```
 - Written by the master skill when it starts a worker (`claude --bg --name <name> --permission-mode default`); an entry is removed when the worker ends.
 
+## Review log: review-log.jsonl
+Append-only, one JSON object per line, written only by `skills/review/scripts/log.mjs` (`add`), read by its `summary`.
+```json
+{"date":"2026-11-01T10:15:00.123+07:00","repo":"shop-demo-api","depth":1,"check":"off-by-one","finding":"pagination loop reads one past the end","outcome":"fixed"}
+```
+- **Fields:** exactly `date`, `repo`, `depth`, `check`, `finding`, `outcome`.
+- **date:** full ISO with milliseconds and the local zone. All findings of one review share one date, so a review is one `date` + `repo` pair; a review with no findings writes nothing.
+- **repo:** `--repo`, else the repository's name from the git common dir (the same in every linked worktree), else the top-level folder, else the current folder.
+- **depth:** 0 (self-check), 1 (quick) or 2 (deep).
+- **check:** a short stable name (the lens or the bug kind), at most 80 chars. **finding:** one line (newlines become ` ⏎ `), at most 300 chars.
+- **outcome:** `fixed`, `dismissed` or `missed` (a bug found later that a review should have caught). Anything else is refused and nothing is written.
+- `<private>` spans are removed. A finding whose raw text or final row holds a credential shape is dropped.
+- **summary --since:** a date alone (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) means local midnight; an out-of-range month or day is refused. Rows with a bad date or a non-string check are skipped.
+
 ## Setup record: `<config dir>/onscope/setup-state.json`
 The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
 ```json
 { "version": 1, "original": "backup", "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
 ```
-- **Path:** always `<config dir>/onscope/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`), never under `D`. `CLAUDE_PLUGIN_DATA` is set in some runs and not in others, and the record must not split between two places.
+- **Path:** `D/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`).
 - **`added`:** keys are `<section>.<list>` in settings.json; values are the exact entries.
 - **`original`:** what the first onscope run found. `backup` means settings.json existed and was copied once to `<config dir>/settings.json.onscope-backup`. `none` means there was no settings.json, so no backup is ever made. A backup is only taken while this file does not exist yet.
 - Written atomically after settings.json, only with `--yes`.
