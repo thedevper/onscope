@@ -732,3 +732,16 @@ test('a failed set gives its yes back: the mark is unused again and no log entry
   assert.equal(mark.used, undefined, 'the yes is not used up');
   assert.equal(mark.usedAt, undefined);
 });
+
+test('a switch that is set but unconfirmed can be confirmed again: no "already" short-circuit', () => {
+  const { repo, key, env, safetyFile, safetyCli, owner } = sandbox();
+  const switches = { [key]: { push: 'auto' } };
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: confirmedLog(switches) })); // no marks: unconfirmed
+  const res = arm(env, ['push', 'auto', '--scope', 'repo', '--cwd', repo], 'test-session-reconfirm');
+  assert.doesNotMatch(res.stdout, /already auto/);
+  assert.match(res.stdout, /confirm push auto /);
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
+  // Set and confirmed: still the short-circuit.
+  assert.match(safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', repo).stdout, /already auto/);
+});

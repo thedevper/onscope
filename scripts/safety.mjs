@@ -312,7 +312,8 @@ function setUnlocked(args, write, key) {
   const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const from = effective(state, line, [scope, 'global'], defaults(settings)).value;
-  if (state.switches[scope]?.[line] === value && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
+  // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
+  if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
