@@ -44,6 +44,7 @@ test('with markers in rules.md, the marked lines are the list', () => {
   const lens = read('agents/review-lens.md');
   const marked = read('rules/rules.md')
     .split('\n')
+    .map((l) => l.replace(` ${MARK}`, ''))
     .map((l) => (FALLBACK.some((re) => re.test(l.trim())) ? `${l} ${MARK}` : l))
     .join('\n');
   assert.doesNotThrow(() => checkDrift(marked, lens));
