@@ -14,7 +14,8 @@ import { ROOT, tempDir } from './helpers.mjs';
 const dir = tempDir('onscope-mod-');
 const source = readFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), 'utf8')
   .replace("import { dataDir } from './lib/paths'", 'const dataDir = async () => undefined')
-  .replace("'../scripts/safety-lines.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'safety-lines.mjs')).href));
+  .replace("'../scripts/safety-lines.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'safety-lines.mjs')).href))
+  .replace("'../scripts/shell-words.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'shell-words.mjs')).href));
 writeFileSync(join(dir, 'rm-trash.mts'), source);
 const { trashCommand } = await import(pathToFileURL(join(dir, 'rm-trash.mts')).href);
 

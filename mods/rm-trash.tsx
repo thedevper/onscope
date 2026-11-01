@@ -7,8 +7,9 @@
 // git clean other than a dry run; unlink, shred; interpreter one-liners that delete or shell out
 // to a delete, or that read their code from a pipe or here-document; osascript `do shell script`
 // with rm; a command name built from $ in a line naming rm; paths built from $ or `...`.
-// The `rm-trash` switch at `off` (global, repo or domain scope in safety.json, its log line
-// carrying the owner's yes mark) turns the rewrite off. Not covered: git checkout -- ., git reset
+// The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
+// for the session folder (that script owns the scopes and the owner's yes), turns the rewrite off;
+// if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset
 // --hard, git rm -r, truncate and scripts in files (the auto-mode rules are the line there).
 //
 // Also, whatever the switch: safety.json changes only through the plugin's own scripts/safety.mjs
@@ -16,7 +17,9 @@
 // /setup puts in front of the owner. Edit, Write and NotebookEdit of safety.json or its side files,
 // a shell write to them (redirect, sponge, tar, unzip, git checkout), moving or copying the onscope
 // folder or safety.*, inline code naming them, and `safety.mjs set` in any other spelling or copy
-// are denied. Known limit: code run another way by the same user can still write the files.
+// are denied. While a switch change waits for the owner's yes (safety.pending.json exists), a
+// nested `claude -p`, `--continue` or `--resume` is denied: its prompt would arrive as typed.
+// Known limit: code run another way by the same user can still write the files.
 //
 // Fails closed for rm and for those guards: if a hook throws before passing the call on, the call
 // is denied (nothing is lost; the model can retry or the owner can switch the line off), while
@@ -24,6 +27,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { LINES } from '../scripts/safety-lines.mjs'
+import { shellWords } from '../scripts/shell-words.mjs'
 import { dataDir } from './lib/paths'
 
 const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
@@ -44,110 +48,11 @@ const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
 const denied = (why: string) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
 
-// Top-level &&, || and ; or newline cuts, outside quotes, $( ), ` ` and ( ): [start, end) spans.
-function chain(command: string): [number, number][] {
-  const spans: [number, number][] = []
-  let start = 0
-  let q = ''
-  let depth = 0
-  for (let k = 0; k < command.length; k++) {
-    const c = command[k] as string
-    if (q) {
-      if (c === '\\' && q === '"') k++
-      else if (c === q) q = ''
-      continue
-    }
-    if (c === '\\') k++
-    else if (c === "'" || c === '"' || (c === '`' && depth === 0)) q = c === '`' ? '`' : c
-    else if (c === '(') depth++
-    else if (c === ')') depth = Math.max(0, depth - 1)
-    else if (depth === 0 && (c === ';' || c === '\n' || ((c === '&' || c === '|') && command[k + 1] === c))) {
-      spans.push([start, k])
-      if (c !== ';' && c !== '\n') k++
-      start = k + 1
-    }
-  }
-  spans.push([start, command.length])
-  return spans
-}
-
 type Word = { t: string; dyn: boolean }
-type Cmd = { w: Word[]; piped: boolean; here: boolean }
+type Cmd = { w: Word[]; out: Word[]; piped: boolean; here: boolean; raw: string; start: number; end: number; depth: number }
 
-// The simple commands of a shell line with quotes and backslashes removed: each word's text, and
-// whether it holds an expansion. $( ), ` ` and <( ) bodies come out as commands of their own.
-export function commands(command: string): Cmd[] {
-  const out: Cmd[] = []
-  const subs: string[] = []
-  let cur: Cmd = { w: [], piped: false, here: false }
-  let word: Word | null = null
-  let q = ''
-  let delimiter = false
-  const at = () => (word ??= { t: '', dyn: false })
-  // The word after << or <<< is the here-document's delimiter or the here-string: input, not an argument.
-  const end = () => {
-    if (word && !delimiter) cur.w.push(word)
-    if (word) delimiter = false
-    word = null
-  }
-  const cut = (piped: boolean) => {
-    end()
-    if (cur.w.length || cur.here) out.push(cur)
-    cur = { w: [], piped, here: false }
-  }
-  for (let k = 0; k < command.length; k++) {
-    const c = command[k] as string
-    if (q === "'") {
-      if (c === "'") q = ''
-      else at().t += c
-      continue
-    }
-    if (c === '\\' && k + 1 < command.length) {
-      if (q === '"' && !'"\\$`'.includes(command[k + 1] as string)) at().t += c
-      at().t += command[++k]
-      continue
-    }
-    if (c === '`' || ((c === '$' || c === '<' || c === '>') && command[k + 1] === '(')) {
-      let depth = 0
-      let j = k + (c === '`' ? 1 : 2)
-      for (; j < command.length; j++) {
-        if (c === '`' ? command[j] === '`' : command[j] === ')' && depth-- === 0) break
-        if (command[j] === '(') depth++
-      }
-      subs.push(command.slice(k + (c === '`' ? 1 : 2), j))
-      at().dyn = true
-      k = j
-      continue
-    }
-    if (q === '"') {
-      if (c === '"') q = ''
-      else {
-        if (c === '$') at().dyn = true
-        at().t += c
-      }
-      continue
-    }
-    if (c === "'" || c === '"') {
-      at()
-      q = c
-    } else if (c === '|' && command[k + 1] !== '|') cut(true)
-    else if (/[;&|\n()]/.test(c)) {
-      cut(false)
-      if (command[k + 1] === c) k++
-    } else if (c === '<' && command[k + 1] === '<') {
-      end()
-      cur.here = true
-      delimiter = true
-      while (command[k + 1] === '<' || command[k + 1] === '-') k++
-    } else if (/\s/.test(c)) end()
-    else {
-      if (c === '$') at().dyn = true
-      at().t += c
-    }
-  }
-  cut(false)
-  return [...out, ...subs.flatMap(commands)]
-}
+// The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan).
+export const commands = (command: string): Cmd[] => shellWords(command) as Cmd[]
 
 // Assignments, keywords and wrappers (with their flags) removed from the front of a command.
 function bare(words: Word[]): { w: Word[]; wrapped: boolean; inner?: string } {
@@ -287,16 +192,17 @@ export function trashCommand(command: string, trash: string, stamp: string, top?
   let out = ''
   let last = 0
   let changed = false
-  for (const [start, end] of chain(command)) {
-    const seg = command.slice(start, end)
-    const found = deleteForm(seg, command)
+  for (const c of commands(command)) {
+    const found = form(c, command)
     if (!found) continue
-    if (!/^\s*rm\s/.test(seg) || SHELL_CHARS.test(seg)) return denied(/\$|`/.test(seg) ? 'paths built from $ or `...`' : found)
-    const r = rewrite(seg, trash, stamp, top)
+    // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution.
+    const plain = c.depth === 0 && !c.piped && !c.here && !c.out.length && !/^\s*\|(?!\|)/.test(command.slice(c.end))
+    if (!plain || !/^\s*rm\s/.test(c.raw) || SHELL_CHARS.test(c.raw)) return denied(/\$|`/.test(c.raw) ? 'paths built from $ or `...`' : found)
+    const r = rewrite(c.raw, trash, stamp, top)
     if (r.deny) return r
     if (!r.command) continue
-    out += command.slice(last, start) + r.command
-    last = end
+    out += command.slice(last, c.start) + r.command
+    last = c.end
     changed = true
   }
   return changed ? { command: out + command.slice(last) } : {}
@@ -345,6 +251,8 @@ export function safetyBypass(command: string): string | undefined {
     const args = w.slice(1).map(x => x.t)
     const line = args.join(' ')
     const names = args.some(a => SAFETY_NAME.test(base(a))) || /safety\.[\w.]*json/i.test(line)
+    // Every redirect target (> >> >| &> &>> n>), whatever the operator.
+    if (c.out.some(o => o.dyn || SAFETY_NAME.test(base(o.t)) || /(^|\/)onscope(\/|$)/i.test(o.t))) return FILE
     if (/(^|\s)set\s/.test(line) && lineWord.test(line) && /(^|\s)(off|auto)(\s|$)/.test(line)) return SET
     if (INTERP.test(name) && args.some(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a)) && /safety|writeJsonAtomic|onscope/i.test(line)) return FILE
     if (/^(mv|cp|ln|rsync|install|ditto|tar|zip|unzip|rename|scp)$/.test(name) && args.some(a => /^onscope$/i.test(base(a.replace(/\/+$/, ''))) || SAFETY_NAME.test(base(a)))) return FILE
@@ -360,64 +268,25 @@ async function ownScript($: EngineInterface, word: string, cwd: string): Promise
   return ((await real($, path)) ?? path).toLowerCase() === ((await real($, own)) ?? own).toLowerCase()
 }
 
-const within = (dir: string, root: string) => {
-  const [d, r] = [dir.toLowerCase(), root.toLowerCase()]
-  return d === r || d.startsWith(r.endsWith('/') ? r : `${r}/`)
-}
-
-type Repo = { common?: string; top?: string; here: string }
-
-// The session folder's repo, as scripts/safety.mjs scopesFor resolves it: the real git common dir
-// and top folder; neither when the repo's top folder is HOME (a dotfiles repo).
-async function repoOf($: EngineInterface, cwd: string, home: string | undefined): Promise<Repo> {
-  const git = async (arg: string) => {
-    const r = await $.process.run(['git', 'rev-parse', '--path-format=absolute', arg], { cwd })
-    return r.exitCode === 0 ? r.stdout.trim() : undefined
-  }
-  const here = (await real($, cwd)) ?? cwd
-  const common = await git('--git-common-dir')
-  const toplevel = common ? await git('--show-toplevel') : undefined
-  if (!common || !toplevel) return { here }
-  const top = (await real($, toplevel)) ?? toplevel
-  const homeReal = home ? ((await real($, home)) ?? home) : undefined
-  if (top.toLowerCase() === homeReal?.toLowerCase()) return { here }
-  return { common: (await real($, common)) ?? common, top, here }
-}
-
-// The rm-trash switch for the session's folder: the repo scope, the domains whose snapshot binds
-// the folder or its top folder, then global. Keys match whatever their case, and a loosening value
-// counts only when its log line's request carries the owner's yes mark (safety.confirmed.json).
-async function switchValue($: EngineInterface, data: string | undefined, repo: Repo): Promise<string> {
-  if (!data) return 'ask'
-  type Entry = { scope?: string; line?: string; to?: string; request?: string }
-  let state: { switches?: Record<string, Record<string, string>>; domains?: Record<string, string[]>; log?: Entry[] } = {}
-  let marks: Entry[] = []
+// The rm-trash value in force for the session folder and its repo top folder, from the plugin's
+// own `safety.mjs show --json`. A failure or an answer it cannot read keeps the rewrite on.
+async function shown($: EngineInterface, cwd: string): Promise<{ off: boolean; top: string | null }> {
   try {
-    if (!(await $.fs.exists(`${data}/safety.json`))) return 'ask'
-    state = JSON.parse(String(await $.fs.read(`${data}/safety.json`)))
-    const m = (await $.fs.exists(`${data}/safety.confirmed.json`)) ? JSON.parse(String(await $.fs.read(`${data}/safety.confirmed.json`))) : {}
-    marks = Array.isArray(m?.marks) ? m.marks : []
+    const r = await $.process.run(['node', `${$.plugin.root}/scripts/safety.mjs`, 'show', '--json', '--cwd', cwd], { cwd })
+    const j = JSON.parse(r.stdout)
+    return { off: r.exitCode === 0 && j?.lines?.['rm-trash']?.value === 'off', top: r.exitCode === 0 && typeof j?.top === 'string' ? j.top : null }
   } catch {
-    return 'ask'
+    return { off: false, top: null }
   }
-  const keys = new Map(Object.keys(state.switches ?? {}).map(k => [k.toLowerCase(), k]))
-  const scopes: string[] = []
-  if (repo.common) scopes.push(`repo:${repo.common}`)
-  for (const [name, folders] of Object.entries(state.domains ?? {})) {
-    if (Array.isArray(folders) && folders.some(f => within(repo.here, f) || (repo.top && within(repo.top, f)))) scopes.push(`domain:${name}`)
-  }
-  scopes.push('global')
-  for (const s of scopes) {
-    const key = keys.get(s.toLowerCase())
-    const v = key ? state.switches?.[key]?.['rm-trash'] : undefined
-    if (v === 'ask') return v
-    if (v === 'auto' || v === 'off') {
-      const last = [...(Array.isArray(state.log) ? state.log : [])].reverse().find(e => e?.scope === key && e?.line === 'rm-trash')
-      if (last?.to === v && marks.some(m => m?.request === last.request && m.scope === key && m.line === 'rm-trash' && m.to === v)) return v
-    }
-  }
-  return 'ask'
 }
+
+// A nested claude that would carry a prompt into a session (-p, --continue, --resume).
+const NESTED = /^(-p|--print|-c|--continue|-r|--resume|--session-id|--fork-session)(=|$)/
+const nestedClaude = (command: string) =>
+  commands(command).some(c => {
+    const k = c.w.findIndex(x => base(x.t) === 'claude')
+    return k >= 0 && c.w.slice(k + 1).some(x => NESTED.test(x.t) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(x.t))
+  })
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
 function absPath(value: string | undefined): string | undefined {
@@ -457,18 +326,19 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const bypass = safetyBypass(e.command)
     if (bypass) return SAFETY_DENY(bypass)
+    const data = await dataDir($)
+    if (nestedClaude(e.command) && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s yes, and a nested claude prompt would count as typed by the owner; ask the owner first')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
     const probe = trashCommand(e.command, '/T', stamp)
     if (!probe.command && !probe.deny) return next(e)
-    const home = absPath(await $.env.get('HOME')) ?? ((await $.env.get('HOME')) === '/' ? '/' : undefined)
-    const repo = await repoOf($, await $.session.cwd(), home)
-    if ((await switchValue($, await dataDir($), repo)) === 'off') return next(e)
+    const here = await shown($, await $.session.cwd())
+    if (here.off) return next(e)
     if (probe.deny) return { deny: probe.deny }
     const trash = await trashDir($)
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
-    return next({ ...e, command: trashCommand(e.command, trash, stamp, repo.top).command as string })
+    return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
     next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
