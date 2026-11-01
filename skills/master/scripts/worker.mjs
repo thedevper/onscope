@@ -130,10 +130,13 @@ function masterSettings(rec) {
 }
 // A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and
 // has no allow rule: every permission request goes to the owner. The map write commands are excluded so
-// thread writes can work, each one approved by the owner.
-function workerSettings(rec, clone, token) {
-  const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude')]);
-  return { env: { ONSCOPE_CLAIM: token }, sandbox, permissions: { deny } };
+// thread writes can work, each one approved by the owner. ~/.gnupg and ~/.ssh are never writable; with
+// signing (signingSetup) the sandbox may also reach the signing agent's socket, and nothing else.
+function workerSettings(rec, clone, token, sign) {
+  const keys = [...new Set([join(HOME, '.gnupg'), join(HOME, '.ssh'), ...(sign?.deny ?? [])])];
+  const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude'), ...keys]);
+  if (sign) sandbox.network = { allowUnixSockets: [sign.socket] };
+  return { env: { ONSCOPE_CLAIM: token, ...sign?.env }, sandbox, permissions: { deny } };
 }
 
 const { values: o } = parseArgs({
@@ -189,6 +192,57 @@ const SAFE_GIT = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'
 const git = (args) => sh(rec.git, [...SAFE_GIT, ...args], { env: GIT_ENV });
 const gitTry = (args) => spawnSync(rec.git, [...SAFE_GIT, ...args], { encoding: 'utf8', env: GIT_ENV });
 const claude = (args, opts = {}) => sh(rec.claude, args, { env: CLAUDE_ENV, ...opts });
+
+// Signing: a worker signs its commits the way the user does. The user's own git config is read the way the
+// worker's git will read it (system, ~/.config/git/config and ~/.gitconfig, last value wins; --global would
+// skip the XDG file once ~/.gitconfig exists), outside any repo, with only PATH, HOME and LANG. With
+// commit.gpgsign on, the clone gets the resolved settings, and the worker sandbox gets only the agent
+// socket (openpgp: gpgconf's agent-socket; ssh: SSH_AUTH_SOCK) plus that env. ~/.gnupg, ~/.ssh and the gpg
+// home stay write-denied either way. Signing that cannot work stops the start; it never falls back to
+// unsigned commits.
+function userConfig(key, type) {
+  const args = ['config', '--show-origin', '-z', ...(type ? [`--type=${type}`] : []), '--get-all', key];
+  const res = spawnSync(rec.git, [...SAFE_GIT, ...args], { cwd: '/', encoding: 'utf8', env: { PATH, HOME, ...pick(['LANG']) } });
+  if (res.status === 1 && !res.stderr) return null;
+  if (res.status !== 0) throw new Error(`could not read ${key} from your git config: ${(res.stderr || res.error?.message || '').trim()}`);
+  const parts = res.stdout.split('\0');
+  return parts.length >= 3 ? parts[parts.length - 2] : null;
+}
+const isSocket = (p) => isAbsolute(p || '') && Boolean(lstatSync(p, { throwIfNoEntry: false })?.isSocket());
+function signingSetup() {
+  if (userConfig('commit.gpgsign', 'bool') !== 'true') return null;
+  const no = (why) => {
+    throw new Error(`your git config signs commits (commit.gpgsign), but ${why}. A worker never commits unsigned instead: fix signing, or turn commit.gpgsign off, then start again`);
+  };
+  const format = userConfig('gpg.format') ?? 'openpgp';
+  const key = userConfig('user.signingkey');
+  const binary = (name, configured) => {
+    try {
+      return checkTool(name, configured ? (isAbsolute(configured) ? configured : which(configured)) : which(name));
+    } catch (err) {
+      return no(`the signing program cannot run: ${err.message}`);
+    }
+  };
+  if (format === 'openpgp') {
+    const program = binary('gpg', userConfig('gpg.openpgp.program') ?? userConfig('gpg.program'));
+    const sibling = join(dirname(program), 'gpgconf');
+    const conf = binary('gpgconf', lstatSync(sibling, { throwIfNoEntry: false }) ? sibling : null);
+    const out = spawnSync(conf, ['--list-dirs'], { encoding: 'utf8', env: { PATH, HOME, ...pick(['LANG', 'GNUPGHOME']) } });
+    if (out.status !== 0) no(`gpgconf --list-dirs failed: ${(out.stderr || out.error?.message || '').trim()}`);
+    const dir = (k) => new RegExp(`^${k}:(.*)$`, 'm').exec(out.stdout)?.[1].replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const [home, socket] = [dir('homedir'), dir('agent-socket')];
+    if (!isAbsolute(home || '')) no('gpgconf names no gpg home');
+    if (!isSocket(socket)) no(`the gpg agent socket ${socket || '(none)'} is not there; start gpg-agent (gpgconf --launch gpg-agent)`);
+    return { format, key, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home] };
+  }
+  if (format === 'ssh') {
+    const program = binary('ssh-keygen', userConfig('gpg.ssh.program'));
+    const socket = process.env.SSH_AUTH_SOCK;
+    if (!isSocket(socket)) no('SSH_AUTH_SOCK names no ssh agent socket, and ssh signing in the sandbox needs the agent');
+    return { format, key, config: { 'gpg.ssh.program': program }, env: { SSH_AUTH_SOCK: socket }, socket, deny: [] };
+  }
+  return no(`gpg.format ${format} is not supported for workers (openpgp and ssh are)`);
+}
 
 // <dir>/.git must be a plain folder of its own: not a link, not a `gitdir:` file, and with no commondir,
 // which would point git at another folder's config and filters (review round 4: reproduced).
@@ -404,7 +458,7 @@ try {
   fail(err.message);
 }
 
-let repo, registered, clone, base;
+let repo, registered, clone, base, sign;
 try {
   ({ repo, registered } = resolveRepo(o.repo));
   // One base, read once: the hooks check and the clone use this exact commit.
@@ -413,6 +467,8 @@ try {
   if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks or tool grants onscope refuses, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
   clone = join(WROOT, basename(repo), o.name);
   checkDestination(clone);
+  sign = signingSetup();
+  if (sign) noGlob([sign.socket, ...sign.deny]);
 } catch (err) {
   fail(err.message);
 }
@@ -456,6 +512,10 @@ try {
   git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
   cloned = true;
   git(['-C', clone, 'checkout', '-q', '-b', branch, base]);
+  if (sign) {
+    const config = { 'commit.gpgsign': 'true', 'gpg.format': sign.format, ...(sign.key ? { 'user.signingkey': sign.key } : {}), ...sign.config };
+    for (const [k, v] of Object.entries(config)) git(['-C', clone, 'config', '--local', k, v]);
+  }
 } catch (err) {
   // Only a clone this run made: a folder that appeared meanwhile belongs to another start.
   if (cloned) rmSync(clone, { recursive: true, force: true });
@@ -464,7 +524,7 @@ try {
 }
 let shortId;
 try {
-  const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token)), brief], { cwd: clone });
+  const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token, sign)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
   if (!shortId) throw new Error(`claude --bg printed no session id: ${out}`);
   let session;

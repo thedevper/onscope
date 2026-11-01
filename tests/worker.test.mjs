@@ -4,6 +4,7 @@ import { chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSyn
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { createServer } from 'node:net';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
@@ -375,8 +376,13 @@ test('the worker gets the same sandbox: D, the plugin, the config dir and its .c
   assert.equal(w.sandbox.failIfUnavailable, true);
   const clone = realpathSync.native(s.worktree);
   // A nested .claude (api/.claude/skills) is denied too: the sandbox runtime takes ** globs (local probe).
-  const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude')];
+  // ~/.gnupg and ~/.ssh are always write-denied; with no signing set up there is no socket and no extra env.
+  const home = realpathSync.native(s.home);
+  const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude'), join(home, '.gnupg'), join(home, '.ssh')];
   assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue')] }, 'only its own clone, never the repo');
+  assert.equal(w.sandbox.network, undefined, 'no signing: no unix socket allowance');
+  assert.deepEqual(Object.keys(w.env), ['ONSCOPE_CLAIM'], 'no signing: no extra env');
+  assert.equal(gitIn(s.worktree, 'config', '--local', '--get', 'commit.gpgsign').stdout, '', 'no signing: the clone gets no signing config');
   assert.deepEqual(w.permissions, { deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'no allow rule: every request goes to the owner');
   assert.deepEqual(w.sandbox.excludedCommands, MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`), 'only the map write commands run outside, each after the owner approves it');
 });
@@ -1110,5 +1116,87 @@ test('allowed-tools may not grant the recorded node binary by its path, name or 
     assert.notEqual(res.status, 0, label);
     assert.match(res.stderr, /allowed-tools grants Bash\(/, label);
     assert.deepEqual(s.calls(), [], label);
+  }
+});
+
+// --- signing: workers sign their commits the way the user does ---
+
+const listen = (p) => new Promise((resolve) => { const srv = createServer().listen(p, () => resolve(srv)); });
+const tool = (s, name, body) => {
+  const p = join(s.bin, name);
+  writeFileSync(p, `#!/bin/sh\n${body}\n`);
+  chmodSync(p, 0o755);
+  return p;
+};
+const localConfig = (s, key) => gitIn(s.worktree, 'config', '--local', '--get', key).stdout.trim();
+
+test('openpgp signing: read from the XDG config behind ~/.gitconfig, the clone inherits it, the agent socket is the only allowance', async () => {
+  const s = setup();
+  const home = realpathSync.native(s.home);
+  const gnupg = join(home, '.gnupg');
+  mkdirSync(gnupg, { mode: 0o700 });
+  mkdirSync(join(home, '.config', 'git'), { recursive: true });
+  writeFileSync(join(home, '.config', 'git', 'config'), '[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = TESTKEY0001\n');
+  writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Test Owner\n');
+  const gpg = tool(s, 'gpg', 'exit 0');
+  tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
+  const srv = await listen(join(gnupg, 'S.gpg-agent'));
+  try {
+    const res = run(s, BASE);
+    assert.equal(res.code, 0, res.stderr);
+  } finally {
+    srv.close();
+  }
+  const w = settingsOf(bgCall(s));
+  assert.deepEqual(w.sandbox.network, { allowUnixSockets: [join(gnupg, 'S.gpg-agent')] });
+  assert.equal(w.env.GNUPGHOME, gnupg);
+  assert.ok(w.sandbox.filesystem.denyWrite.includes(gnupg) && w.sandbox.filesystem.denyWrite.includes(join(home, '.ssh')), 'never writable');
+  assert.deepEqual(w.sandbox.filesystem.allowWrite, [realpathSync.native(s.worktree)], 'the sandbox gets no write access to ~/.gnupg');
+  assert.ok(w.permissions.deny.includes(`Write(/${gnupg}/**)`));
+  assert.equal(localConfig(s, 'commit.gpgsign'), 'true');
+  assert.equal(localConfig(s, 'gpg.format'), 'openpgp');
+  assert.equal(localConfig(s, 'user.signingkey'), 'TESTKEY0001');
+  assert.equal(localConfig(s, 'gpg.program'), gpg);
+});
+
+test('ssh signing: ssh-keygen and SSH_AUTH_SOCK, nothing else', async () => {
+  const s = setup();
+  const home = realpathSync.native(s.home);
+  writeFileSync(join(home, '.gitconfig'), '[commit]\n\tgpgsign = yes\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = key::ssh-ed25519 AAAATEST test\n');
+  const keygen = tool(s, 'ssh-keygen', 'exit 0');
+  const sock = join(home, 'agent.sock');
+  const srv = await listen(sock);
+  try {
+    const res = run(s, BASE, { SSH_AUTH_SOCK: sock });
+    assert.equal(res.code, 0, res.stderr);
+  } finally {
+    srv.close();
+  }
+  const w = settingsOf(bgCall(s));
+  assert.deepEqual(w.sandbox.network, { allowUnixSockets: [sock] });
+  assert.equal(w.env.SSH_AUTH_SOCK, sock);
+  assert.equal(w.env.GNUPGHOME, undefined);
+  assert.ok(w.sandbox.filesystem.denyWrite.includes(join(home, '.ssh')));
+  assert.equal(localConfig(s, 'gpg.format'), 'ssh');
+  assert.equal(localConfig(s, 'gpg.ssh.program'), keygen);
+  assert.equal(localConfig(s, 'user.signingkey'), 'key::ssh-ed25519 AAAATEST test');
+});
+
+test('signing that cannot work in the sandbox stops the start with a clear message, never an unsigned fallback', () => {
+  for (const [label, config, prep, env, want] of [
+    ['x509', '[commit]\n\tgpgsign = true\n[gpg]\n\tformat = x509\n', () => {}, {}, /x509/],
+    ['missing gpg.program', '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg\n', () => {}, {}, /gpg/],
+    ['no agent socket', '[commit]\n\tgpgsign = true\n', (s) => { tool(s, 'gpg', 'exit 0'); tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${s.home}/.gnupg' '${s.home}/.gnupg/S.gpg-agent'`); }, {}, /agent socket/],
+    ['ssh without an agent', '[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n', (s) => tool(s, 'ssh-keygen', 'exit 0'), { SSH_AUTH_SOCK: '' }, /SSH_AUTH_SOCK/],
+  ]) {
+    const s = setup();
+    writeFileSync(join(s.home, '.gitconfig'), config);
+    prep(s);
+    const res = run(s, BASE, env);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, /sign/, label);
+    assert.match(res.stderr, want, label);
+    assert.deepEqual(s.calls(), [], label);
+    assert.equal(existsSync(s.worktree), false, `${label}: nothing cloned`);
   }
 });
