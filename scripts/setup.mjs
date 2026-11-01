@@ -5,17 +5,17 @@
 //
 // default: commits run without asking, git push asks.  owner: push runs without asking too.
 import { copyFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
-import { settingsPath } from './lib/paths.mjs';
+import { dataDir, settingsPath } from './lib/paths.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
 const PUSH_ASK = 'Bash(git push *)';
 
-// Every entry onscope may manage. An entry here but not in the chosen preset is removed,
-// so switching presets leaves nothing of the other one behind.
+// Every entry onscope may manage. An entry here but not in the chosen preset is removed only
+// when onscope added it (recorded in the state file); an entry the user had before stays.
 const MANAGED = {
   'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
   // soft_deny: the user's own explicit message can clear these (FULL CONTROL for production).
@@ -46,15 +46,19 @@ export const PRESETS = {
   },
 };
 
-// Return a new settings object with the preset applied. The input is not changed.
+// Apply a preset. added = { key: [entries onscope added earlier] } from the state file.
+// Returns the new settings, the new added map and notes on entries kept because the user
+// had them before onscope. The inputs are not changed.
 // Both presets turn auto mode on: the safety lines are auto-mode classifier rules.
-export function applyPreset(settings, presetName) {
+export function applyPreset(settings, presetName, added = {}) {
   const preset = PRESETS[presetName];
   if (!preset) throw new Error(`unknown preset "${presetName}" (use default or owner)`);
   const out = structuredClone(settings);
   const permissions = out.permissions ?? {};
   if (typeof permissions !== 'object' || Array.isArray(permissions)) throw new Error('"permissions" in settings must be an object');
   out.permissions = { ...permissions, defaultMode: 'auto' };
+  const addedNext = {};
+  const notes = [];
   for (const [key, managed] of Object.entries(MANAGED)) {
     const [section, list] = key.split('.');
     const wanted = preset[key];
@@ -65,13 +69,24 @@ export function applyPreset(settings, presetName) {
     // A new autoMode list starts with "$defaults" so the built-in rules stay. An existing list
     // is kept as the user wrote it, "$defaults" or not.
     let next = current ? [...current] : isAutoMode && wanted.length ? ['$defaults'] : [];
-    next = next.filter((entry) => !managed.includes(entry) || wanted.includes(entry));
-    for (const entry of wanted) if (!next.includes(entry)) next.push(entry);
+    const ours = added[key] ?? [];
+    for (const entry of next) {
+      if (managed.includes(entry) && !ours.includes(entry)) notes.push(`kept ${key} entry "${entry}": it was there before onscope, so onscope leaves it alone`);
+    }
+    next = next.filter((entry) => !(ours.includes(entry) && !wanted.includes(entry)));
+    const nowOurs = ours.filter((entry) => wanted.includes(entry) && next.includes(entry));
+    for (const entry of wanted) {
+      if (!next.includes(entry)) {
+        next.push(entry);
+        nowOurs.push(entry);
+      }
+    }
+    if (nowOurs.length) addedNext[key] = nowOurs;
     if (current || next.length) {
       out[section] = { ...parent, [list]: next };
     }
   }
-  return out;
+  return { settings: out, added: addedNext, notes };
 }
 
 // Line diff of two texts (LCS), printed as hunks with two lines of context.
@@ -118,10 +133,13 @@ function main() {
   const path = settingsPath();
   const before = readJson(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
-  const after = applyPreset(before, args.preset);
+  const statePath = join(dataDir(), 'setup-state.json');
+  const state = readJson(statePath) ?? { version: 1, added: {} };
+  const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
   const newText = JSON.stringify(after, null, 2);
   console.log(`onscope setup, preset "${args.preset}", file ${path}`);
+  for (const note of notes) console.log(`Note: ${note}.`);
   if (oldText === newText) {
     console.log('No changes: the settings already match this preset.');
     return;
@@ -143,6 +161,8 @@ function main() {
     writeJsonAtomic(path, after);
     console.log('\nWritten.');
   }
+  mkdirSync(dirname(statePath), { recursive: true });
+  writeJsonAtomic(statePath, { version: 1, added });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
