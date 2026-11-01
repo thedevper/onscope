@@ -40,6 +40,14 @@ D/
   scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
   scan/scan.log            one line per scan, skip, refused write or error
 
+**Growth, and what is not trimmed.** Nothing here is trimmed automatically; each file has a known bound or a known reason to stay whole:
+- `safety.json` `log` grows by one entry per `set`. It is not trimmed: `confirmed()` reads the newest entry of each scope and line, and the replay rule reads the first entry that carries a request, so cutting old entries could change which switches count. A trim would have to keep, for every scope and line, the first and last entry. At a few entries a day this is small; if it ever matters, add that trim.
+- `safety.confirmed.json` keeps used marks and any mark whose request is in the log (see the retention rule), so it grows with the log; unused marks go after 15 minutes.
+- `safety.pending.json` drops unconsumed entries after 60 s (armed previews, set tokens) or 15 minutes (a proposed request).
+- `scan/scan.log` gets one line per scan, skip or error and is never rotated; delete it by hand when it is long.
+- `scan/<domain>.json` holds one entry per repo still bound and present (others are pruned).
+- Journals are append-only, one file per session per day, and are never trimmed.
+
 Side files next to a file the map script writes (threads, nodes, inbox.md, domain.md):
   <file>.lock                          "<pid> <nonce>" while one process writes the file
   <file>.lock.guard                    held for microseconds while a lock is removed
@@ -169,7 +177,7 @@ Proposals waiting for an answer. One block per item, newest last.
 - At most 5 proposed at the end of a task. An answered item is removed from the inbox and written to its node.
 - **Asked twice:** an item in `asked_by` of 2 or more sessions is no longer shown to a new session. It stays until a session answers it, or until 24 h after `asked_at`. The removal is lazy: an expired item is dropped on the next `propose` or `asked` write to that inbox, not on a timer, and an item without `asked_at` counts as expired once asked twice.
 - The `text` is already in the user's words; ids and file names are not shown to non-tech users.
-- **Stray text in `inbox.md`:** a line that is neither an item's `- id:` line nor an indented `key: value` of an item (a heading or a note typed by hand) is kept when the inbox is rewritten: in order, above the items, without its blank lines. A hand-written indented `key: value` line outside an item block is read as part of the previous item.
+- **Stray text in `inbox.md`:** a line that is neither an item's `- id:` line nor an indented `key: value` of an item (a heading or a note typed by hand) is kept when the inbox is rewritten: in order, above the items, without its blank lines. Stray text that sat between items therefore moves above them on the first rewrite; it is never lost. A hand-written indented `key: value` line outside an item block is read as part of the previous item.
 
 ## Parked ideas
 `map.mjs park` picks the place itself:
