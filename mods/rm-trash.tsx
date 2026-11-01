@@ -12,23 +12,34 @@
 // if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset
 // --hard, git rm -r, truncate and scripts in files (the auto-mode rules are the line there).
 //
-// Also, whatever the switch: safety.json changes only through the plugin's own scripts/safety.mjs
-// (by real path) run as one plain `node …/safety.mjs …` command, which the native ask rule from
-// /setup puts in front of the owner. Edit, Write and NotebookEdit of safety.json or its side files,
-// a shell write to them (redirect, sponge, tar, unzip, git checkout), moving or copying the onscope
-// folder or safety.*, inline code naming them, and `safety.mjs set` in any other spelling or copy
-// are denied, and so is a writer (cp, mv, tar, unzip, rsync, ln, install, ditto, git that writes
-// files) run in the data folder or a folder above it, following cd, pushd and popd. While a switch
-// change waits for the owner's yes (safety.pending.json exists), a nested `claude -p`, `--continue`
-// or `--resume` is denied; a nested claude that skips permissions is always denied.
-// Known limit: code run another way by the same user can still write the files.
+// Also, whatever the switch, the switch files are guarded by resolved path (text and real path):
+// safety*.json and workers.json in the onscope data folder, and the plugin's own scripts/safety.mjs.
+// - Edit, Write and NotebookEdit of a switch file are denied.
+// - In the data folder (the shell folder, or git -C / tar -C / unzip -d there) only the read set
+//   runs: cat, less, head, tail, ls, stat, wc, grep, diff, file, jq (no -i), with no redirect.
+// - Elsewhere, a command outside the read set is denied when a word or redirect resolves into the
+//   data folder or onto the plugin's own safety.mjs, or is built from $ and names onscope,
+//   claude, home, safety.* or workers.json; also an extraction (tar -x, unzip) or recursive copy
+//   (cp -r, rsync, ditto) into a folder above the data folder.
+// - In the config folder, git may not bring in a tree that has onscope/ (each revision is
+//   checked with ls-tree; a pull or merge from a path or URL, another --git-dir or --work-tree,
+//   git config of core.fsmonitor, core.hooksPath or core.sshCommand, and a patch naming onscope/
+//   are denied; git that cannot tell is denied).
+// - `safety.mjs set` runs only as one plain `node …/safety.mjs …` command of the plugin's own
+//   file; inline code naming the switch files is denied.
+// Lines are read through scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings
+// opened up (segments). While a switch change waits for the owner's yes (safety.pending.json
+// exists), a nested `claude -p`, `--continue` or `--resume` is denied (also as a program word built
+// from $, $0 or {}); a nested claude that skips permissions is always denied. Every git call
+// starts with GIT_SAFE. Known limit: code run another way by the same user can still write the
+// files; only an OS sandbox closes that.
 //
 // Fails closed for rm and for those guards: if a hook throws before passing the call on, the call
 // is denied (nothing is lost; the model can retry or the owner can switch the line off), while
 // every other call goes ahead, so a broken mod never locks the session out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
-import { LINES } from '../scripts/safety-lines.mjs'
+import { GIT_SAFE, LINES } from '../scripts/safety-lines.mjs'
 import { shellWords } from '../scripts/shell-words.mjs'
 import { dataDir } from './lib/paths'
 
@@ -216,15 +227,15 @@ export function trashCommand(command: string, trash: string, stamp: string, top?
 async function real($: EngineInterface, path: string): Promise<string | undefined> {
   return (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
 }
-async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<boolean> {
-  if (/(^|\/)onscope\/(safety\.[\w.]*|workers\.)json$/i.test(path)) return true
+async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<string | undefined> {
   const cut = path.lastIndexOf('/')
   const name = path.slice(cut + 1)
-  if (!data || !SAFETY_NAME.test(name) || /\.mjs$/i.test(name)) return false
+  if (!data || !SAFETY_NAME.test(name) || /\.mjs$/i.test(name)) return undefined
   const target = `${(await real($, data)) ?? data}/${name}`
   const own = await real($, path)
-  const placed = own ?? ((await real($, cut < 0 ? '.' : path.slice(0, cut + 1))) ?? '') + path.slice(cut)
-  return placed.toLowerCase() === target.toLowerCase()
+  const parent = cut < 0 ? '.' : path.slice(0, cut + 1)
+  const placed = own ?? ((await real($, parent)) ?? parent).replace(/\/$/, '') + '/' + name
+  return placed.toLowerCase() === target.toLowerCase() ? target : undefined
 }
 
 // The script word of the one plain form `node <path>/safety.mjs …` (which the native ask rule
@@ -245,7 +256,6 @@ export function safetyBypass(command: string): string | undefined {
   const cs = commands(command)
   const text = cs.map(c => c.w.map(x => x.t).join(' ')).join(' ; ')
   const lineWord = new RegExp(`(^|\\s)(${LINES.join('|')})(\\s|$)`)
-  const redirects = />/.test(command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, ''))
   if (/safety\.mjs/i.test(text) && /(^|\s)set(\s|$)/.test(text)) return SET
   if (cs.some(c => c.w.some(x => x.dyn)) && /safety|onscope/i.test(command.replace(/["'\\]/g, ''))) return SET
   for (const c of cs) {
@@ -253,13 +263,8 @@ export function safetyBypass(command: string): string | undefined {
     const name = base(w[0]?.t ?? '')
     const args = w.slice(1).map(x => x.t)
     const line = args.join(' ')
-    const names = args.some(a => SAFETY_NAME.test(base(a))) || /safety\.[\w.]*json|workers\.json/i.test(line)
-    // Every redirect target (> >> >| &> &>> n>), whatever the operator.
-    if (c.out.some(o => o.dyn || SAFETY_NAME.test(base(o.t)) || /(^|\/)onscope(\/|$)/i.test(o.t))) return FILE
     if (/(^|\s)set\s/.test(line) && lineWord.test(line) && /(^|\s)(off|auto)(\s|$)/.test(line)) return SET
-    if (INTERP.test(name) && args.some(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a)) && /safety|writeJsonAtomic|onscope/i.test(line)) return FILE
-    if (/^(mv|cp|ln|rsync|install|ditto|tar|zip|unzip|rename|scp)$/.test(name) && args.some(a => /^onscope$/i.test(base(a.replace(/\/+$/, ''))) || SAFETY_NAME.test(base(a)))) return FILE
-    if (names && (redirects || /^(tee|sponge|cp|mv|ln|sed|dd|truncate|rm|chmod|touch|install|rsync|ed|ex|vi|vim|nano|jq|tar|unzip|ditto)$/.test(name) || (name === 'git' && args.some(a => /^(checkout|restore|show|apply|am)$/.test(a))))) return FILE
+    if (INTERP.test(name) && args.some(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a)) && /safety|writeJsonAtomic|onscope|workers\.json/i.test(line)) return FILE
   }
   return undefined
 }
@@ -292,18 +297,18 @@ const CLAUDE = (t: string) => /^claude(-code)?$/.test(base(t)) || /(^|\/)claude\
 // a session (-p, --continue, --resume), else undefined.
 export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
   let found: 'nested' | undefined
-  const cs = commands(command)
+  const cs = segments(command)
   const skips = (args: string[]) => args.some((a, j) => /^--(allow-)?dangerously-skip-permissions$/.test(a) || /^--permission-mode=bypassPermissions$/.test(a) || (a === '--permission-mode' && args[j + 1] === 'bypassPermissions'))
   // A program word built from $ may be claude: a skip flag anywhere on its line counts.
-  const dynamic = cs.some(c => bare(c.w).w[0]?.dyn)
+  const dyn = (x?: Word) => Boolean(x && (x.dyn || x.t.includes('{}')))
+  const dynamic = cs.some(c => dyn(bare(c.w).w[0]))
   if (dynamic && skips(cs.flatMap(c => c.w.map(x => x.t)))) return 'bypass'
   for (const c of cs) {
     const k = c.w.findIndex(x => CLAUDE(x.t))
-    const dyn = bare(c.w).w[0]?.dyn
-    if (k < 0 && !dyn) continue
+    if (k < 0 && !dyn(bare(c.w).w[0])) continue
     const args = (k < 0 ? bare(c.w).w.slice(1) : c.w.slice(k + 1)).map(x => x.t)
     if (skips(args)) return 'bypass'
-    if (args.some(a => NESTED.test(a) || (k >= 0 && /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a)))) found = 'nested'
+    if (args.some(a => NESTED.test(a) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a))) found = 'nested'
   }
   return found
 }
@@ -321,21 +326,39 @@ function reach(dir: string | undefined, p: string, home: string | undefined): st
   return `/${parts.join('/')}`
 }
 
-const FOLDER_WRITERS = /^(cp|mv|tar|unzip|rsync|git|ln|install|ditto|bsdtar|gtar|tee|dd|truncate|rm)$/
-// A program that writes files where it runs: those above, and sed or perl editing in place.
-const isWriter = (name: string, args: Word[]) => FOLDER_WRITERS.test(name) || (/^(g?sed|perl)$/.test(name) && args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a.t)))
-// git subcommands that write files of the working folder from elsewhere.
-const GIT_WRITES = /^(init|pull|clone|checkout|restore|reset|merge|rebase|apply|am|stash|switch|cherry-pick|revert|read-tree|checkout-index|worktree|submodule|bisect)$/
+// The read set: in the data folder nothing else runs, and elsewhere only these may name a path in
+// it. No redirect, and jq without -i.
+const READ = /^(cat|less|head|tail|ls|stat|wc|grep|diff|file|jq)$/
+const READ_LIST = 'cat, less, head, tail, ls, stat, wc, grep, diff, file and jq'
+const reads = (c: Cmd, name: string, args: Word[]) => READ.test(name) && !c.out.length && !(name === 'jq' && args.some(a => /^(-i|--in-place)$/.test(a.t)))
 
-// The folders that writers in the line work in, following cd, pushd and popd from `cwd` (as the
-// secret scan does), with tar -C, unzip -d and git -C. undefined stands for a folder that cannot be
-// known (cd to an expansion, cd -). Each comes with the writer's words after its name.
-type Writer = { name: string; dir: string | undefined; args: Word[] }
-export function writerFolders(command: string, cwd: string | undefined, home: string | undefined): Writer[] {
+// The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
+// fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
+// bare): the forms trashCommand reads as well.
+export function segments(command: string, depth = 0): Cmd[] {
+  const out: Cmd[] = []
+  for (const c of commands(command)) {
+    out.push(c)
+    if (depth > 4) continue
+    const { w } = bare(c.w)
+    const name = base(w[0]?.t ?? '')
+    const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
+    if (SHELLS.test(name) && k > 0 && w[k + 1]) out.push(...segments(w[k + 1]?.t ?? '', depth + 1))
+    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1))
+    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1))
+  }
+  return out
+}
+
+// The commands of a line with the folder each runs in, following cd, pushd and popd from `cwd` as
+// the secret scan does. `at` is where it works (git -C, tar -C, unzip -d). undefined stands for a
+// folder that cannot be known (cd to an expansion, cd -).
+type Step = { c: Cmd; name: string; args: Word[]; dir: string | undefined; at: string | undefined }
+export function steps(command: string, cwd: string | undefined, home: string | undefined): Step[] {
   let dir = cwd
   const stack: (string | undefined)[] = []
-  const out: Writer[] = []
-  for (const c of commands(command)) {
+  const out: Step[] = []
+  for (const c of segments(command)) {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
     const args = w.slice(1)
@@ -349,7 +372,7 @@ export function writerFolders(command: string, cwd: string | undefined, home: st
       if (stack.length) dir = stack.pop()
       continue
     }
-    if (!isWriter(name, args)) continue
+    if (!w.length && !c.out.length) continue
     const t = args.map(x => x.t)
     const valueOf = (re: RegExp) => {
       const k = t.findIndex(a => re.test(a))
@@ -357,20 +380,75 @@ export function writerFolders(command: string, cwd: string | undefined, home: st
       const v = t[k]?.includes('=') ? t[k]?.slice(t[k].indexOf('=') + 1) : t[k + 1]
       return v === undefined || args[k + 1]?.dyn ? undefined : reach(dir, v, home)
     }
+    let at: string | undefined | null = null
     if (name === 'git') {
-      let k = 0
-      let at: string | undefined | null = null
-      while (k < t.length && t[k]?.startsWith('-')) {
+      for (let k = 0; k < t.length && t[k]?.startsWith('-'); k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1) {
         if (t[k] === '-C') at = args[k + 1]?.dyn ? undefined : reach(at ?? dir, t[k + 1] ?? '', home)
-        k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1
       }
-      if (GIT_WRITES.test(t[k] ?? '')) out.push({ name, dir: at === null ? dir : at, args })
-      continue
-    }
-    const at = /tar$/.test(name) ? valueOf(/^(-C|--directory)(=|$)/) : name === 'unzip' ? valueOf(/^-d$/) : null
-    out.push({ name, dir: at === null ? dir : at, args })
+    } else if (/tar$/.test(name)) at = valueOf(/^(-C|--directory)(=|$)/)
+    else if (name === 'unzip') at = valueOf(/^-d$/)
+    out.push({ c, name, args, dir, at: at === null ? dir : at })
   }
   return out
+}
+
+// git subcommands that bring a tree into the working folder.
+const GIT_TREE = /^(checkout|switch|merge|pull|reset|rebase|cherry-pick|restore|read-tree|am|apply|stash|worktree)$/
+
+// Why a git command run in the config folder (a repo there, such as dotclaude) could write the
+// switch files, or undefined. Every revision it may bring in is checked with ls-tree for onscope/;
+// anything git cannot tell is a reason.
+async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: string, home: string | undefined): Promise<string | undefined> {
+  const t = args.map(a => a.t)
+  if (/(^|[\s;&|(])GIT_(DIR|WORK_TREE)=/.test(line) || t.some(a => /^--(git-dir|work-tree)(=|$)/.test(a))) return 'git with another --git-dir or --work-tree in the config folder'
+  let k = 0
+  while (k < t.length && t[k]?.startsWith('-')) k += /^(-C|-c|--namespace)$/.test(t[k] as string) ? 2 : 1
+  const sub = t[k] ?? ''
+  const rest = args.slice(k + 1)
+  const r = rest.map(a => a.t)
+  if (sub === 'config') {
+    const key = r.find(a => /^core\.(fsmonitor|hookspath|sshcommand)$/i.test(a))
+    return key && !r.some(a => /^(--get.*|--list|-l|get|list|--show-origin)$/.test(a)) ? `git config writes ${key} in the config folder` : undefined
+  }
+  if (!GIT_TREE.test(sub) || (sub === 'stash' && !/^(pop|apply)$/.test(r[0] ?? ''))) return undefined
+  if (sub === 'am' || sub === 'apply') {
+    const files = rest.filter(a => !a.t.startsWith('-'))
+    if (!files.length || files.some(a => a.dyn)) return `git ${sub} reads a patch that cannot be checked`
+    for (const f of files) {
+      const text = await $.fs.read(reach(dir, f.t, home) ?? f.t).catch(() => undefined)
+      if (text === undefined || /(^|[\s/])onscope\//.test(String(text))) return `git ${sub} ${f.t} may write onscope/ (or cannot be read)`
+    }
+    return undefined
+  }
+  const pos = rest.filter(a => !a.t.startsWith('-'))
+  if ((sub === 'pull' || sub === 'merge') && pos.some(a => a.dyn || /:\/\/|^[.~/]|^[^/\s]+:/.test(a.t))) return `git ${sub} from a path or URL in the config folder`
+  // Each word git accepts as a commit (and --source=), HEAD, the upstream and FETCH_HEAD for a pull
+  // or merge, the remote branch a pull names, and the stash entry with its untracked files.
+  const revs = new Set<string>(['HEAD'])
+  const end = r.indexOf('--')
+  for (const a of end < 0 ? rest : rest.slice(0, end)) {
+    if (a.dyn) return `git ${sub} with a revision built from $`
+    const v = a.t.startsWith('-') ? (a.t.includes('=') ? a.t.slice(a.t.indexOf('=') + 1) : '') : a.t
+    if (v) revs.add(v)
+  }
+  if (sub === 'pull' || sub === 'merge') ['@{u}', 'FETCH_HEAD'].forEach(v => revs.add(v))
+  if (sub === 'pull' && pos.length >= 2) revs.add(`${pos[0]?.t}/${pos[1]?.t}`)
+  if (sub === 'stash') {
+    const entry = r.find(a => /^stash@\{\d+\}$|^\d+$/.test(a)) ?? 'stash@{0}'
+    const e = /^\d+$/.test(entry) ? `stash@{${entry}}` : entry
+    revs.add(e)
+    revs.add(`${e}^3`)
+  }
+  const git = (...a: string[]) => $.process.run(['git', ...GIT_SAFE, ...a], { cwd: dir }).catch(() => undefined)
+  for (const rev of revs) {
+    const v = await git('rev-parse', '--verify', '-q', `${rev}^{commit}`)
+    if (!v || (v.exitCode !== 0 && v.exitCode !== 1)) return `git cannot tell what ${rev} brings in`
+    if (v.exitCode !== 0) continue
+    const ls = await git('ls-tree', '-r', '--name-only', v.stdout.trim(), '--', 'onscope')
+    if (!ls || ls.exitCode !== 0) return `git cannot tell what ${rev} brings in`
+    if (ls.stdout.trim()) return `${rev} holds ${ls.stdout.trim().split('\n')[0]}, which git ${sub} would write over the switch files`
+  }
+  return undefined
 }
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
@@ -396,80 +474,85 @@ async function trashDir($: EngineInterface): Promise<string | undefined> {
 }
 
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
-const hasWriter = (command: string) =>
-  commands(command).some(c => {
-    const { w } = bare(c.w)
-    return isWriter(base(w[0]?.t ?? ''), w.slice(1))
-  })
-
-// Whether a writer in the line can change the switch files, by text and by real path. In the data
-// folder any writer counts. In a folder above it (the config folder, HOME, /):
-//   - an extraction into that folder (tar -x, unzip) or a recursive copy or sync whose destination
-//     is a folder above the data folder;
-//   - a path word built from $, or one that reaches into the data folder (from above the config
-//     folder: into the config folder, or naming onscope, safety.*, workers.json, .claude or the
-//     config folder's name); a safety.* or workers.json name anywhere the older guard denies;
-//   - in the config folder, a git write when the repo tracks anything under onscope/ (or git
-//     cannot tell), since a pull or checkout would then write the switch files.
-// A folder that cannot be known counts when the line names onscope, claude or home.
-async function writesNearData($: EngineInterface, command: string, data: string | undefined): Promise<boolean> {
-  if (!hasWriter(command)) return false
-  // With no data folder known, fail closed for writers other than rm (which goes to the Trash).
-  if (!data) return commands(command).some(c => {
+// A path built from $ that may stand for the data folder, the plugin or a switch file.
+const NAMES = /onscope|claude|home|xdg|~|safety\.|workers\.json/i
+const onlyReads = (command: string) =>
+  segments(command).every(c => {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
-    return name !== 'rm' && isWriter(name, w.slice(1))
+    return /^(cd|pushd|popd)$/.test(name) || (!w.length && !c.out.length) || reads(c, name, w.slice(1))
   })
+
+// Why a Bash line could change the switch files, naming the file or folder it hit, or undefined.
+async function guard($: EngineInterface, command: string, data: string | undefined): Promise<string | undefined> {
+  if (onlyReads(command)) return undefined
+  if (!data) return /onscope|safety\.[\w.]*json|workers\.json/i.test(command) ? 'the onscope data folder is unknown here, so a command naming it cannot be checked' : undefined
   const home = absPath(await $.env.get('HOME'))
-  const config = data.slice(0, data.lastIndexOf('/')) || '/'
-  const both = async (p: string) => [...new Set([p, (await real($, p)) ?? p])].map(x => x.toLowerCase())
-  const datas = await both(data)
-  const configs = await both(config)
-  const under = (d: string, root: string) => d === root || d.startsWith(root.endsWith('/') ? root : `${root}/`)
-  const above = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|workers\\.json|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
-  for (const { name, dir, args } of writerFolders(command, await $.session.cwd(), home)) {
-    if (dir === undefined) {
-      if (/onscope|claude|home|xdg|~/i.test(command)) return true
-      continue
+  // A path and its real path (or its folder's), compared fold case.
+  const resolve = async (p: string) => {
+    const r = await real($, p)
+    const cut = p.lastIndexOf('/')
+    const parent = r ? undefined : cut > 0 ? await real($, p.slice(0, cut)) : undefined
+    return [p, ...(r ? [r] : parent ? [parent + p.slice(cut)] : [])]
+  }
+  const under = (d: string, root: string) => {
+    const [a, b] = [d.toLowerCase(), root.toLowerCase()]
+    return a === b || a.startsWith(b.endsWith('/') ? b : `${b}/`)
+  }
+  const datas = await resolve(data)
+  const configs = await resolve(data.slice(0, data.lastIndexOf('/')) || '/')
+  const owns = await resolve(`${$.plugin.root}/scripts/safety.mjs`)
+  const hit = async (p: string) => (await resolve(p)).find(r => datas.some(d => under(r, d)) || owns.some(o => o.toLowerCase() === r.toLowerCase()))
+  const above = async (p: string) => (await resolve(p)).some(r => datas.some(d => under(d, r)))
+  for (const { c, name, args, dir, at } of steps(command, await $.session.cwd(), home)) {
+    if (reads(c, name, args)) continue
+    const what = `\`${name || 'a redirect'}\``
+    if (dir === undefined || at === undefined) {
+      if (/onscope|claude|home|xdg|~/i.test(command)) return `${what} runs in a folder that cannot be known, on a line that names onscope, claude or home`
+    } else {
+      for (const d of new Set([dir, at])) {
+        const r = await hit(d)
+        if (r && datas.some(x => under(r, x))) return `${what} runs in the onscope data folder ${data}, where only ${READ_LIST} run`
+      }
     }
-    const here = await both(dir)
-    if (!here.some(r => datas.some(d => under(d, r)))) continue
-    if (here.some(r => datas.includes(r))) return true
-    const inConfig = here.some(r => configs.some(c => under(r, c)))
-    // -C and -d are already applied to dir.
+    for (const word of [...args, ...c.out]) {
+      if (word.dyn) {
+        if (NAMES.test(word.t)) return `${what} has a path built from $ that may name the onscope data folder (${word.t})`
+        continue
+      }
+      for (const v of new Set([word.t, word.t.slice(word.t.indexOf('=') + 1)])) {
+        const p = reach(dir, v, home)
+        const r = p && (await hit(p))
+        if (r) return `${what} touches ${r}, a switch file or the onscope data folder; outside \`safety.mjs set\` only ${READ_LIST} may`
+      }
+    }
+    if (dir === undefined || at === undefined || !(await above(at))) continue
+    // A folder above the data folder: an extraction into it, or a recursive copy or sync whose
+    // destination is a folder above the data folder.
     const t = args.map(a => a.t)
     const flags = t.filter(a => a.startsWith('-'))
-    if (/tar$/.test(name) && (flags.some(f => /^-[a-zA-Z]*x/.test(f) || /^--(extract|get)$/.test(f)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(t[0] ?? ''))) return true
-    if (name === 'unzip' && !flags.some(f => /^-[a-zA-Z]*[lvtzZ]/.test(f))) return true
+    if (/tar$/.test(name) && (flags.some(f => /^-[a-zA-Z]*x/.test(f) || /^--(extract|get)$/.test(f)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(t[0] ?? ''))) return `${what} extracts into ${at}, a folder above the onscope data folder`
+    if (name === 'unzip' && !flags.some(f => /^-[a-zA-Z]*[lvtzZ]/.test(f))) return `${what} extracts into ${at}, a folder above the onscope data folder`
     if ((name === 'cp' && flags.some(f => /^-[a-zA-Z]*[rRa]/.test(f) || /^--(recursive|archive)$/.test(f))) || name === 'rsync' || name === 'ditto') {
       const k = t.findIndex(a => a === '-t' || a.startsWith('--target-directory'))
       const word = k >= 0 ? (t[k]?.includes('=') ? { t: t[k].slice(t[k].indexOf('=') + 1), dyn: !!args[k]?.dyn } : args[k + 1]) : [...args].reverse().find(a => !a.t.startsWith('-'))
-      if (!word || word.dyn) return true
-      const dest = reach(dir, word.t, home)
-      if (!dest || (await both(dest)).some(r => datas.some(d => under(d, r)))) return true
+      const dest = word && !word.dyn ? reach(dir, word.t, home) : undefined
+      if (!dest || (await above(dest))) return `${what} copies a folder into ${dest ?? 'a folder built from $'}, above the onscope data folder`
     }
-    if (name === 'git' && inConfig) {
-      const rel = data.startsWith(`${dir}/`) ? data.slice(dir.length + 1) : data
-      const r = await $.process.run(['git', 'ls-files', '--', rel], { cwd: dir }).catch(() => undefined)
-      if (!r || r.exitCode !== 0 || r.stdout.trim()) return true
-    }
-    const reaches = inConfig ? datas : configs
-    for (const a of args) {
-      if (a.t.startsWith('-') && !a.t.includes('=')) continue
-      const text = a.t.slice(a.t.indexOf('=') + 1)
-      if (a.dyn || (!inConfig && above.test(text))) return true
-      const to = reach(dir, text, home)
-      if (to && (await both(to)).some(r => reaches.some(c => under(r, c)))) return true
+    if (name === 'git' && (await resolve(at)).some(r => configs.some(x => under(r, x)))) {
+      const why = await gitInConfig($, at, args, command, home)
+      if (why) return why
     }
   }
-  return false
+  return undefined
 }
 
 export const register: Register = on => {
   for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
     on('tool.call', { tool }, async ($, e, next) => {
       const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-      return (await isSafetyFile($, await dataDir($), path)) ? SAFETY_DENY('safety.json changes only through `safety.mjs set`, which asks the owner') : next(e)
+      const file = await isSafetyFile($, await dataDir($), path)
+      return file ? SAFETY_DENY(`${file} is an onscope switch file; it changes only through \`safety.mjs set\`, which asks the owner`) : next(e)
     }).catch(($, e, next) => {
       const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
       return next.called || !/(safety|workers)\.json$/i.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
@@ -483,11 +566,12 @@ export const register: Register = on => {
     const nested = nestedClaude(e.command)
     if (nested === 'bypass') return SAFETY_DENY('a nested claude may not skip permissions')
     if (nested && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
-    if (await writesNearData($, e.command, data)) return SAFETY_DENY('this writes files in the onscope data folder or a folder above it, where it could replace the safety switches; run it from another folder or name the files one by one elsewhere')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
     const probe = trashCommand(e.command, '/T', stamp)
+    const why = script ? undefined : await guard($, e.command, data)
+    if (why) return { deny: [probe.deny, SAFETY_DENY(why).deny].filter(Boolean).join(' ') }
     if (!probe.command && !probe.deny) return next(e)
     const here = await shown($, await $.session.cwd())
     if (here.off) return next(e)
@@ -496,7 +580,7 @@ export const register: Register = on => {
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
     return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
-    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && !hasWriter(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
+    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && (onlyReads(e.command) || !NAMES.test(e.command)) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
       : { deny: `${$.plugin.name}: the rm → Trash check failed, so this command did not run and nothing was deleted. Retry it, or the owner can say "turn rm-trash off".` },
   )
