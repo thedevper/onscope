@@ -1,0 +1,87 @@
+// The review log: one JSONL line per finding in <plugin data>/review-log.jsonl.
+//   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
+//   summary [--since <date>]            prints {"reviews", "checks": {check: {fixed, dismissed, missed}}}
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { dataDir } from '../../../scripts/lib/paths.mjs';
+import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
+
+const OUTCOMES = ['fixed', 'dismissed', 'missed'];
+const file = join(dataDir(), 'review-log.jsonl');
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' } },
+});
+
+function fail(msg) {
+  console.error(`review log: ${msg}`);
+  process.exit(1);
+}
+
+// Full ISO time with ms and the local zone (2026-11-01T10:15:00.123+07:00); ms keep two reviews apart.
+function now() {
+  const d = new Date();
+  const off = -d.getTimezoneOffset();
+  const local = new Date(d.getTime() + off * 60000).toISOString().slice(0, 23);
+  const abs = Math.abs(off);
+  return `${local}${off < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+}
+
+const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
+
+function add() {
+  const depth = Number(values.depth);
+  if (![0, 1, 2].includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
+  const repo = (values.repo || basename(process.cwd())).trim();
+  let findings;
+  try {
+    findings = JSON.parse(readFileSync(0, 'utf8'));
+  } catch {
+    fail('stdin must be a JSON array of {check, finding, outcome}');
+  }
+  if (!Array.isArray(findings)) fail('stdin must be a JSON array of {check, finding, outcome}');
+  const date = now();
+  const rows = [];
+  let dropped = 0;
+  for (const [i, f] of findings.entries()) {
+    if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
+    if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
+    if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
+    const row = { date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome };
+    if (hasCredential(JSON.stringify(row))) dropped++;
+    else rows.push(row);
+  }
+  if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
+  if (!rows.length) return;
+  mkdirSync(dataDir(), { recursive: true });
+  appendFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  console.log(`review log: ${rows.length} finding(s) written to ${file}`);
+}
+
+function summary() {
+  const since = values.since ? new Date(values.since) : null;
+  if (since && Number.isNaN(since.getTime())) fail('--since must be a date');
+  const reviews = new Set();
+  const checks = {};
+  const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  for (const line of text.split('\n')) {
+    let r;
+    try {
+      r = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!r || !OUTCOMES.includes(r.outcome) || (since && new Date(r.date) < since)) continue;
+    // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
+    // not counted; log a review id if the 30-review tune trigger turns out to need it.
+    reviews.add(`${r.date}|${r.repo}`);
+    checks[r.check] ??= { fixed: 0, dismissed: 0, missed: 0 };
+    checks[r.check][r.outcome]++;
+  }
+  console.log(JSON.stringify({ reviews: reviews.size, checks }));
+}
+
+if (positionals[0] === 'add') add();
+else if (positionals[0] === 'summary') summary();
+else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>]');

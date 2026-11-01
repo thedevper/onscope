@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { run, tempDir } from './helpers.mjs';
+
+const LOG = 'skills/review/scripts/log.mjs';
+const ISO_ZONE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?[+-]\d\d:\d\d$/;
+
+function setup() {
+  const home = tempDir();
+  const data = join(home, 'data');
+  return { env: { HOME: home, CLAUDE_PLUGIN_DATA: data }, file: join(data, 'review-log.jsonl') };
+}
+
+const add = (env, args, findings) => run(LOG, { args: ['add', ...args], env, input: JSON.stringify(findings) });
+const lines = (file) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+test('add writes one JSONL line per finding with the fixed schema', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'shop-demo-api', '--depth', '1'], [
+    { check: 'off-by-one', finding: 'loop runs one past the end', outcome: 'fixed' },
+    { check: 'test-hygiene', finding: 'test can never fail', outcome: 'dismissed' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const rows = lines(file);
+  assert.equal(rows.length, 2);
+  for (const r of rows) {
+    assert.deepEqual(Object.keys(r).sort(), ['check', 'date', 'depth', 'finding', 'outcome', 'repo']);
+    assert.match(r.date, ISO_ZONE);
+    assert.equal(r.repo, 'shop-demo-api');
+    assert.equal(r.depth, 1);
+  }
+  assert.equal(rows[0].date, rows[1].date, 'one review shares one date');
+  assert.deepEqual(rows.map((r) => r.outcome), ['fixed', 'dismissed']);
+});
+
+test('an outcome outside fixed / dismissed / missed is refused and nothing is written', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'a', finding: 'b', outcome: 'fixed' },
+    { check: 'a', finding: 'b', outcome: 'ignored' },
+  ]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /outcome/);
+  assert.equal(existsSync(file), false);
+});
+
+test('a depth outside 0-2, a missing check or bad stdin is refused', () => {
+  const { env, file } = setup();
+  assert.notEqual(add(env, ['--repo', 'r', '--depth', '3'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]).code, 0);
+  assert.notEqual(add(env, ['--repo', 'r', '--depth', '1'], [{ finding: 'b', outcome: 'fixed' }]).code, 0);
+  assert.notEqual(run(LOG, { args: ['add', '--repo', 'r', '--depth', '1'], env, input: 'not json' }).code, 0);
+  assert.equal(existsSync(file), false);
+});
+
+test('a finding is kept to one line, and one holding a credential shape is dropped', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '0'], [
+    { check: 'a', finding: 'first\nsecond', outcome: 'missed' },
+    { check: 'b', finding: 'leaked AKIAABCDEFGHIJKLMNOP in config', outcome: 'fixed' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const rows = lines(file);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].finding, 'first ⏎ second');
+  assert.match(res.stderr, /dropped/);
+});
+
+test('without CLAUDE_PLUGIN_DATA the log goes to the plugin data dir in the config dir', () => {
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const res = add({ HOME: home, CLAUDE_CONFIG_DIR: cfg }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(lines(join(cfg, 'plugins', 'data', 'onscope-onscope', 'review-log.jsonl')).length, 1);
+});
+
+test('summary counts reviews and outcomes per check, optionally since a date', () => {
+  const { env } = setup();
+  add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'naming', finding: 'x', outcome: 'dismissed' },
+    { check: 'off-by-one', finding: 'y', outcome: 'fixed' },
+  ]);
+  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'naming', finding: 'z', outcome: 'dismissed' }]);
+  const res = run(LOG, { args: ['summary'], env });
+  assert.equal(res.code, 0, res.stderr);
+  const s = JSON.parse(res.stdout);
+  assert.equal(s.reviews, 2);
+  assert.deepEqual(s.checks.naming, { fixed: 0, dismissed: 2, missed: 0 });
+  assert.deepEqual(s.checks['off-by-one'], { fixed: 1, dismissed: 0, missed: 0 });
+  const later = JSON.parse(run(LOG, { args: ['summary', '--since', '2999-01-01'], env }).stdout);
+  assert.equal(later.reviews, 0);
+});
+
+test('summary with no log yet reports zero', () => {
+  const { env } = setup();
+  const res = run(LOG, { args: ['summary'], env });
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout), { reviews: 0, checks: {} });
+});
