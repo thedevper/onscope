@@ -10,8 +10,9 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
+import { withLock } from './lib/lock.mjs';
 
 // A rule the user must fix (a bad CLAUDE_CONFIG_DIR or HOME, an unknown option) is one line;
 // anything else keeps its stack, so a real bug stays visible.
@@ -32,7 +33,7 @@ function fail(msg) {
 
 const items = readJson(join(pluginRoot(), 'skills', 'recommend', 'catalog.json')).items;
 const statePath = join(dataDir(), 'recommend.json');
-const state = readJson(statePath) ?? { version: 1, answers: {} };
+const state = readJsonStrict(statePath) ?? { version: 1, answers: {} };
 const item = (n) => items.find((i) => i.name === n) ?? fail(`unknown item "${n}"`);
 
 const root = () => {
@@ -163,9 +164,13 @@ if (cmd === 'match') {
   item(name);
   if (!['yes', 'no'].includes(answer)) fail('the answer must be yes or no');
   const key = opt.global ? '*' : root();
-  state.answers[key] = { ...state.answers[key], [name]: { answer, at: new Date().toISOString() } };
-  mkdirSync(dirname(statePath), { recursive: true });
-  writeJsonAtomic(statePath, state);
+  // Read again under the lock: an answer recorded since the read at the top must not be lost.
+  withLock(statePath, () => {
+    const latest = readJsonStrict(statePath) ?? { version: 1, answers: {} };
+    latest.answers = { ...latest.answers, [key]: { ...latest.answers?.[key], [name]: { answer, at: new Date().toISOString() } } };
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeJsonAtomic(statePath, latest);
+  });
   console.log(`Recorded ${answer} for ${name} in ${key === '*' ? 'every project' : key}.`);
 } else if (cmd === 'command') {
   // The install line is printed only once a yes is recorded, for this project or for every

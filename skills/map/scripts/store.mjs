@@ -5,6 +5,9 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, 
 import { basename, dirname, join, sep } from 'node:path';
 import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
 import { atOrAboveHome, dataDir, home, real } from '../../../scripts/lib/paths.mjs';
+import { gone, withLock } from '../../../scripts/lib/lock.mjs';
+
+export { withLock };
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -64,12 +67,21 @@ export function frontmatter(text) {
   return out;
 }
 
+// Set one frontmatter key. A text without a closing `---` is returned unchanged (there is no frontmatter to
+// write into); a key held as a block list (`key:` then `  - item` lines) is replaced as a whole.
 export function setFrontmatter(text, key, value) {
   const end = text.indexOf('\n---', 4);
-  const head = text.slice(0, end);
-  const re = new RegExp(`^${key}:.*$`, 'm');
+  if (end < 0) return text;
+  const lines = text.slice(0, end).split('\n');
+  const i = lines.findIndex((l) => l.startsWith(`${key}:`));
   const line = `${key}: ${value}`;
-  return (re.test(head) ? head.replace(re, line) : `${head}\n${line}`) + text.slice(end);
+  if (i < 0) lines.push(line);
+  else {
+    let j = i + 1;
+    while (j < lines.length && /^\s+- /.test(lines[j])) j++;
+    lines.splice(i, j - i, line);
+  }
+  return lines.join('\n') + text.slice(end);
 }
 
 export { atOrAboveHome, real };
@@ -97,7 +109,15 @@ export const boundDomains = (cwd) => bound(cwd).map((x) => x.d);
 export const journalDir = (d) => join(domainDir(d), 'journal');
 
 export const listFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')) : []);
-export const journalFiles = (d) => listFiles(journalDir(d));
+// A `<name>.md.<pid>.<uuid>.moving` file is a journal file claimed by a mover (mergeJournal). When that
+// mover is gone (or the name has no pid, the old format) it is a leftover of a crash, listed under its own name so the next merge finishes it.
+const MOVING = /^(.+\.md)\.(?:(\d+)\.)?[0-9a-f-]{36}\.moving$/; // the pid is absent in the old format: a gone mover
+export function journalFiles(d) {
+  const dir = journalDir(d);
+  const names = new Set(listFiles(dir));
+  if (existsSync(dir)) for (const n of readdirSync(dir)) if (MOVING.test(n) && gone(MOVING.exec(n)[2])) names.add(MOVING.exec(n)[1]);
+  return [...names];
+}
 export function mtime(file) {
   try {
     return statSync(file).mtimeMs;
@@ -141,112 +161,43 @@ export function writeText(file, text) {
 }
 
 export const readText = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
-const readOr = (file, fallback = null) => {
-  try {
-    return readFileSync(file, 'utf8');
-  } catch {
-    return fallback;
-  }
-};
 
-const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const gone = (body) => {
-  const pid = Number(String(body).split(' ')[0]);
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (err) {
-    return err.code === 'ESRCH';
-  }
-};
-
-// Create `path` holding `body` atomically (link of a full temp file), so a reader never sees it empty.
-function create(path, body) {
-  const tmp = `${path}.${randomUUID()}.new`;
-  writeFileSync(tmp, body);
-  try {
-    linkSync(tmp, path);
-    return true;
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    return false;
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
-// Every removal of a lock runs under its guard file, so "read the lock, then remove it" cannot
-// remove a lock that another process created in between. A guard is held for microseconds; it is
-// broken only when its holder is gone or it is older than 10 s.
-function guarded(lock, fn) {
-  const guard = `${lock}.guard`;
-  const body = `${process.pid} ${randomUUID()}`;
-  const until = Date.now() + 10_000;
-  while (!create(guard, body)) {
-    const held = readOr(guard);
-    const at = mtime(guard); // 0 when the guard was just released: not stale, try again
-    if (held !== null && at && (gone(held) || Date.now() - at > 10_000)) {
-      // One breaker per dead guard: the break token is named after the guard's nonce, so only one
-      // process wins it, and a nonce never comes back, so a late breaker finds nothing to remove.
-      const token = `${guard}.${held.split(' ')[1] || 'x'}.break`;
-      if (create(token, body)) {
-        if (readOr(guard) === held) rmSync(guard, { force: true });
-        rmSync(token, { force: true });
-      }
-      continue;
-    }
-    if (Date.now() > until) throw new Error(`${lock} guard is stuck; try again`);
-    pause(2);
-  }
-  try {
-    return fn();
-  } finally {
-    if (readOr(guard) === body) rmSync(guard, { force: true });
-  }
-}
-
-const removeIf = (lock, body) => guarded(lock, () => readOr(lock) === body && (rmSync(lock, { force: true }), true));
-
-// Per-file lock: <file>.lock holds "<pid> <nonce>". A lock is stale when its holder process is gone,
-// or after 10 minutes (pid reuse, another machine); a stale one is removed under the guard and only
-// if it still holds what was judged stale. Release removes the lock only while it holds our nonce.
-export function withLock(file, fn) {
-  const lock = `${file}.lock`;
-  mkdirSync(dirname(file), { recursive: true });
-  const body = `${process.pid} ${randomUUID()}`;
-  const until = Date.now() + Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000);
-  while (!create(lock, body)) {
-    const held = readOr(lock);
-    const at = mtime(lock);
-    const age = Date.now() - at;
-    if (held !== null && at && (age > 600_000 || (gone(held) && (age > 30_000 || /^\d+ /.test(held))))) {
-      removeIf(lock, held);
-      continue;
-    }
-    if (Date.now() > until) throw new Error(`${file} is locked by another session; try again`);
-    pause(20 + Math.floor(Math.random() * 30));
-  }
-  try {
-    return fn();
-  } finally {
-    removeIf(lock, body);
-  }
-}
 
 // Move a journal file into another (append), claiming it by rename first so two movers never
-// both copy it. Used by `map bind` and by the journal hook for a stray left by a bind race.
+// both copy it. Used by `map bind` and by the journal hook for a stray left by a bind race. A failed
+// append puts the file back under its name (when that name is free) and throws; a leftover claim of
+// a mover that is gone is finished first.
 export function mergeJournal(from, to) {
-  const aside = `${from}.${randomUUID()}.moving`;
-  try {
-    renameSync(from, aside);
-  } catch {
-    return false;
+  const dir = dirname(from);
+  const own = `${basename(from)}.`;
+  const claim = (src) => {
+    const aside = `${from}.${process.pid}.${randomUUID()}.moving`;
+    try {
+      renameSync(src, aside);
+    } catch {
+      return false;
+    }
+    try {
+      mkdirSync(dirname(to), { recursive: true });
+      appendFileSync(to, readFileSync(aside));
+    } catch (err) {
+      try {
+        linkSync(aside, from);
+        rmSync(aside, { force: true });
+      } catch {} // the name is taken again: the claim stays, and is finished once this process is gone
+      throw err;
+    }
+    rmSync(aside, { force: true });
+    return true;
+  };
+  let moved = false;
+  if (existsSync(dir)) {
+    for (const n of readdirSync(dir).sort()) {
+      const m = n.startsWith(own) && MOVING.exec(n);
+      if (m && gone(m[2]) && claim(join(dir, n))) moved = true;
+    }
   }
-  mkdirSync(dirname(to), { recursive: true });
-  appendFileSync(to, readFileSync(aside));
-  rmSync(aside, { force: true });
-  return true;
+  return claim(from) || moved;
 }
 
 // Fact lines: `- [from → to] text`, an indented `source:` and optional `superseded-by:` below.
@@ -300,12 +251,40 @@ export function readInbox(d) {
   return items;
 }
 
+// Text outside the item blocks (a heading, a note the owner typed): a line that is neither `- id:` nor an
+// indented `key: value` of an item. Kept, in order, above the items on every rewrite.
+const strayInbox = (d) => {
+  let inItem = false;
+  const out = [];
+  for (const line of readText(join(domainDir(d), 'inbox.md')).split('\n')) {
+    if (/^- id:/.test(line)) inItem = true;
+    else if (inItem && /^\s+[\w-]+:/.test(line)) continue;
+    else if (line.trim()) out.push(line);
+  }
+  return out;
+};
+
 export function writeInbox(d, items) {
-  const text = items.map(({ id, ...rest }) => `- id: ${id}\n` + Object.entries(rest).map(([k, v]) => `  ${k}: ${v}\n`).join('')).join('');
+  const stray = strayInbox(d).map((l) => `${l}\n`).join('');
+  const text = stray + items.map(({ id, ...rest }) => `- id: ${id}\n` + Object.entries(rest).map(([k, v]) => `  ${k}: ${v}\n`).join('')).join('');
   writeText(join(domainDir(d), 'inbox.md'), text);
 }
 
 export const inboxFile = (d) => join(domainDir(d), 'inbox.md');
+
+// The next inbox id of the day, `<date>-<n>`, never reused: n goes past every item in the inbox and past the
+// last id handed out (kept in `inbox.seq` as `<date> <n>`), so an answered item's id does not come back when
+// the inbox empties. Call it under the inbox lock; each call records the id it hands out.
+export function inboxIds(d, inbox, date) {
+  const seqFile = join(domainDir(d), 'inbox.seq');
+  const [sd, sn] = readText(seqFile).trim().split(' ');
+  let n = Math.max(0, sd === date ? Number(sn) || 0 : 0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
+  return () => {
+    n++;
+    writeText(seqFile, `${date} ${n}\n`);
+    return `${date}-${n}`;
+  };
+}
 
 // Sessions that asked an item (`asked_by: [s1, s2]`); a proposal made without a session counts as "nosession".
 export const askedBy = (item) => [...new Set(String(item.asked_by ?? '').replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean))];

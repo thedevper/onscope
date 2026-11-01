@@ -97,7 +97,7 @@ test('a fact is invalidated, never deleted', () => {
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'Refunds are done by hand.', source: 'owner' }]));
   ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'done by hand', by: 'refunds go through POST /refunds' }]));
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  ok(['answer', 'shop-demo', '--yes', `${today}-2`]);
   const node = readFileSync(dom('nodes', 'table-orders.md'), 'utf8');
   assert.match(node, new RegExp(`- \\[${today} → ${today}\\] ~~Refunds are done by hand\\.~~\\n  source: owner\\n  superseded-by: refunds go through POST /refunds\\n`));
 });
@@ -248,7 +248,7 @@ test('invalidate needs a unique match (review LOW)', () => {
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days' }, { kind: 'fact', node: 'table:orders', text: 'refunds done by hand' }]));
   ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'refund' }]));
-  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-3`]);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /2 current facts/);
   assert.doesNotMatch(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /~~/);
@@ -408,4 +408,35 @@ test('the HOME stop holds through a symlinked HOME, on any volume', () => {
   const res = run(MAP, { args: ['park', 'an idea', '--cwd', join(realHome, 'notes', 'sub'), '--domain', 'shop-demo'], env });
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(join(realHome, '.onscope')), false);
+});
+
+test('thread: adding a note or a decision keeps the paragraph breaks the owner wrote in that section', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--title', 'Refund flow', '--destination', 'd', '--next', 'n', '--session', 'sess-t', '--note', 'first']);
+  const file = dom('threads', 'refund-flow.md');
+  const text = readFileSync(file, 'utf8');
+  writeFileSync(file, text.replace(/^(## Notes\n[^\n]*\n)/m, '$1\nA paragraph the owner added.\n\nAnd another after a blank line.\n'));
+  ok(['thread', 'shop-demo', 'refund-flow', '--note', 'second', '--decision', 'go', '--session', 'sess-t']);
+  const t = readFileSync(file, 'utf8');
+  assert.match(t, /## Notes\n- [^\n]*first\n\nA paragraph the owner added\.\n\nAnd another after a blank line\.\n- [^\n]*second\n/);
+});
+
+test('inbox ids are never reused, even when the inbox empties on the same day', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const one = (text) => ok(['propose', 'shop-demo', '--session', 's'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text }]));
+  one('first');
+  const ids = () => [...readFileSync(dom('inbox.md'), 'utf8').matchAll(/^- id: (\S+)$/gm)].map((m) => m[1]);
+  const [first] = ids();
+  writeFileSync(dom('inbox.md'), ''); // answered: the inbox is empty again
+  one('second');
+  const [second] = ids();
+  assert.notEqual(second, first, 'a new item never takes the id of an answered one');
+  assert.match(second, /^\d{4}-\d\d-\d\d-\d+$/);
+  writeFileSync(dom('inbox.md'), '');
+  one('third');
+  assert.deepEqual(ids().length, 1);
+  assert.notEqual(ids()[0], second);
+  assert.notEqual(ids()[0], first);
 });

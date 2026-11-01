@@ -7,7 +7,8 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
+import { withLock } from './lib/lock.mjs';
+import { isDanglingLink, readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { masterStartLine, noBackslash } from './lib/master.mjs';
 import { configDir, dataDir, settingsPath, setupStatePath } from './lib/paths.mjs';
 
@@ -180,11 +181,11 @@ function main() {
   // Stat before reading: if the file moves on after this, the write aborts instead of overwriting.
   const seen = existsSync(path) ? statSync(path) : undefined;
   const rawText = seen ? readFileSync(path, 'utf8') : '';
-  const before = readJson(path) ?? {};
+  const before = readJsonStrict(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
   const statePath = setupStatePath();
   if (isDanglingLink(statePath)) throw new Error(`${statePath} is a dangling symlink; fix or remove the link first`);
-  const state = readJson(statePath) ?? { version: 1, added: {} };
+  const state = readJsonStrict(statePath) ?? { version: 1, added: {} };
   const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
   const newText = JSON.stringify(after, null, 2);
@@ -237,7 +238,10 @@ function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    main();
+    // A run that writes holds the settings lock (beside settings.json; withLock creates the config folder if it is missing, as the write would) from its read to its last write, so a run that fails and rolls
+    // back never removes the record or the backup of another run. A dry run writes nothing and takes none.
+    if (process.argv.includes('--yes')) withLock(settingsPath(), main);
+    else main();
   } catch (err) {
     console.error(`onscope setup: ${err.message}. Nothing was written.`);
     process.exit(1);

@@ -5,11 +5,30 @@
 // Ported from dotclaude scripts/sysmap.mjs (the owner's own code): TS/JS and Go imports, SQL tables, compose services.
 // shortcut: regex rules for common stacks (no drizzle/prisma, no tsconfig paths); add a rule when a stack shows gaps.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, posix, sep } from 'node:path';
+import { readJsonStrict } from '../../../scripts/lib/io.mjs';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential } from '../../../scripts/lib/redact.mjs';
 import * as S from './store.mjs';
+
+// One repo's saved scan: an object whose nodes, links and proposed, when present, are arrays of strings
+// (and commit a string). Anything else is skipped, as if that repo had never been scanned.
+const sane = (e) => (e && typeof e === 'object' && !Array.isArray(e) && ['nodes', 'links', 'proposed'].every((k) => e[k] === undefined || (Array.isArray(e[k]) && e[k].every((x) => typeof x === 'string'))) && (e.commit === undefined || typeof e.commit === 'string') ? e : null);
+
+// A saved repo is dropped only when it is no longer under a folder bound to the domain (it was unbound or
+// moved out). One that is still bound but whose folder is missing (an unmounted volume) is kept as written
+// and still claims its nodes; the scan says so in scan.log.
+const tracked = (d, key) => {
+  try {
+    const r = S.real(key);
+    if (!S.domainFolders(d).some((f) => r === f || r.startsWith(f + sep))) return false;
+    if (!existsSync(r)) log(`keep: ${key} is missing but still bound to ${d}; its saved state is kept for this scan`);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 20000;
@@ -162,12 +181,13 @@ function write(d, commit, g, prev, others) {
   }));
   // What reads as a fact in prose is a proposal, never a write. It goes first and is idempotent, so a scan
   // that stops later proposes the same text again without duplicating it.
+  const asked = new Set(prev.proposed ?? []); // proposed once while gone, whatever the owner answered
   if (gone.size) {
     S.withLock(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
-      let n = Math.max(0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
-      const items = [...gone].map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
-      S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: `${date}-${++n}`, asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
+      const nextId = S.inboxIds(d, inbox, date);
+      const items = [...gone].filter((id) => !asked.has(id)).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
+      S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: nextId(), asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
     });
   }
   let refused = 0;
@@ -195,8 +215,10 @@ function write(d, commit, g, prev, others) {
   }
   // A node whose marks did not land stays in the saved state with its old links, so the next scan
   // sees it as gone again and retries; otherwise it would never be marked.
-  const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id));
-  return { refused, kept, keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
+  const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id) && gone.has(id));
+  // Only ids still tracked (kept in the saved nodes): a retired node, or one seen again, is proposable afresh.
+  const proposed = [...asked, ...gone].filter((id) => kept.includes(id));
+  return { refused, kept, proposed: [...new Set(proposed)], keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
 }
 
 function main() {
@@ -215,17 +237,27 @@ function main() {
       if (wait === undefined) delete process.env.ONSCOPE_LOCK_WAIT_MS;
       else process.env.ONSCOPE_LOCK_WAIT_MS = wait; // node and inbox locks wait as usual
       const stateFile = join(dataDir(), 'scan', `${d}.json`);
+      // Missing is a first scan. Anything else that cannot be used (unreadable, not JSON, not an object) skips
+      // the scan: the save below would drop the state of every other repo of the domain.
       let state = {};
       try {
-        state = JSON.parse(readFileSync(stateFile, 'utf8'));
-      } catch {}
-      if (state[top]?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
+        state = readJsonStrict(stateFile) ?? {};
+        if (typeof state !== 'object' || Array.isArray(state) || state === null) throw new Error(`${stateFile} is not a JSON object`);
+      } catch (err) {
+        return log(`skip: ${err.message}`);
+      }
+      state = Object.fromEntries(Object.entries(state).filter(([k]) => k === top || tracked(d, k))); // prune what is no longer here
+      if (sane(state[top])?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
       const g = build(top);
-      const { refused, kept, keptLinks } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
+      const { refused, kept, keptLinks, proposed } = write(d, commit, g, sane(state[top]) ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => sane(v)).filter(Boolean));
       const links = [...new Set([...[...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`)), ...keptLinks])];
-      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit, nodes: [...g.nodes.keys(), ...kept], links } }));
+      // A gone node whose marks did not land is owed a retry: save the previous commit so the next scan at this
+      // HEAD runs again. A node the scan still sees (an inline links list, a refused write) is a standing
+      // problem, not a retry, so it never holds the cursor.
+      const owed = kept.length > 0;
+      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? sane(state[top])?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });
   } catch (err) {

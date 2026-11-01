@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 const PUSH_ASK = 'Bash(git push *)';
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
@@ -455,4 +456,43 @@ test('a config folder with a backslash: no master start line, a clear refusal, a
   assert.doesNotMatch(res.stdout, /claude --strict-mcp-config/);
   assert.match(res.stdout, /Master session: no start line: .*backslash/);
   assert.ok(existsSync(join(config, 'settings.json')));
+});
+
+test('setup and recommend refuse when their state folder cannot be searched, instead of treating the state as missing', (t) => {
+  const { home, config, file, setup } = sandbox({ model: 'opus' });
+  assert.equal(setup('--yes').code, 0);
+  const data = join(config, 'onscope');
+  const settings = readFileSync(file, 'utf8');
+  const state = readFileSync(join(data, 'setup-state.json'), 'utf8');
+  chmodSync(data, 0o000);
+  try {
+    if (process.getuid?.() === 0) return t.skip('root ignores modes');
+    for (const res of [setup('--yes'), setup(), run('scripts/recommend.mjs', { args: ['answer', 'context7', 'yes', '--global'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } })]) {
+      assert.notEqual(res.code, 0, res.stdout);
+      assert.match(res.stdout + res.stderr, /could not be read \(EACCES\)/);
+    }
+  } finally {
+    chmodSync(data, 0o755);
+  }
+  assert.equal(readFileSync(file, 'utf8'), settings);
+  assert.equal(readFileSync(join(data, 'setup-state.json'), 'utf8'), state);
+});
+
+test('two first runs at once: the failing one never removes the record or the only backup of the other', async () => {
+  const original = '{\n  "model": "opus"\n}\n';
+  const { home, config, file } = sandbox(original);
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const go = (extra) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'setup.mjs'), '--yes'], { env: { ...env, ...extra } });
+    p.on('close', resolve);
+  });
+  const failing = go({ NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'slow-fail-settings-rename.mjs')}` });
+  await new Promise((r) => setTimeout(r, 400));
+  const second = go({}); // starts while the first is still in its slow settings write
+  const [a, b] = [await failing, await second];
+  assert.equal(a, 1, 'the run whose settings write fails exits 1');
+  assert.equal(b, 0);
+  assert.ok(existsSync(join(config, 'onscope', 'setup-state.json')), 'the record of the run that wrote survives');
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), original, 'the only pristine backup survives');
+  assert.ok(load(file).autoMode);
 });

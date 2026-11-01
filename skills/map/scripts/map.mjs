@@ -42,7 +42,8 @@ function section(text, name, lines, append) {
   const re = new RegExp(`(^## ${name}\\n)([\\s\\S]*?)(?=\\n## |$(?![\\s\\S]))`, 'm');
   if (!re.test(text)) text = `${text.trimEnd()}\n\n## ${name}\n`;
   return text.replace(re, (_, head, body) => {
-    const kept = append ? body.split('\n').filter((l) => l.trim()) : [];
+    // Appending keeps the body as written, blank lines included (paragraph breaks); only trailing blanks go.
+    const kept = append && body.trim() ? body.replace(/\s+$/, '').split('\n') : [];
     return head + [...kept, ...lines].join('\n') + '\n';
   });
 }
@@ -178,7 +179,7 @@ const cmds = {
     S.withLock(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
       const { date } = S.stamp();
-      let n = Math.max(0, ...inbox.filter((i) => i.id.startsWith(date + '-')).map((i) => Number(i.id.slice(11)) || 0));
+      const nextId = S.inboxIds(d, inbox, date);
       let dropped = 0;
       const added = [];
       for (const it of items) {
@@ -189,7 +190,7 @@ const cmds = {
         }
         nodeId(d, it.node);
         if (it.kind === 'link') nodeId(d, it.to);
-        const item = { id: `${date}-${++n}`, asked: 1, kind: it.kind, node: it.node, text, source: S.oneLine(it.source || `session ${date}`, 200) || `session ${date}` };
+        const item = { id: nextId(), asked: 1, kind: it.kind, node: it.node, text, source: S.oneLine(it.source || `session ${date}`, 200) || `session ${date}` };
         for (const k of ['until', 'to', 'type', 'by']) if (it[k]) item[k] = S.oneLine(it[k], 200);
         if (o.session) item.session = S.sessionSlug(o.session);
         item.asked_by = `[${S.sessionSlug(o.session)}]`;

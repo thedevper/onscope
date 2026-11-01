@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -451,4 +451,169 @@ test('answering a link proposal refuses a type or source that could split or imp
     assert.ok(!existsSync(join(s.nodes, 'table-a.md')), 'nothing written');
     map(s, 'answer', 'shop', id, '--no');
   }
+});
+
+test('a scan that kept a node unwritten retries at the same commit once the owner fixes the file', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  const good = readFileSync(file, 'utf8');
+  writeFileSync(file, good.replace(/^links:.*$/m, 'links: [x]'));
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  writeFileSync(file, good); // the owner fixes the file; no new commit
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
+});
+
+test('a gone node that stays unwritable is proposed once, not again at every new commit', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^links:.*$/m, 'links: [x]')); // stays unwritable
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  const inboxFile = join(s.home, '.claude', 'onscope', 'domains', 'shop', 'inbox.md');
+  const proposals = () => (existsSync(inboxFile) ? readFileSync(inboxFile, 'utf8') : '').split('\n').filter((l) => l.includes('module:migrations is gone')).length;
+  assert.equal(proposals(), 1);
+  writeFileSync(inboxFile, ''); // the owner answered no
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scan(s).code, 0);
+  assert.equal(proposals(), 0, 'not proposed again while it stays gone');
+  const state = JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'));
+  assert.ok(state[s.repo].proposed.includes('module:migrations'));
+  // Seen again: cleared from the list, so a later disappearance is proposed afresh.
+  write(s.repo, 'migrations/001.sql', 'CREATE TABLE orders (id int);\n');
+  commitAll(s.repo, 'back');
+  assert.equal(scan(s).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'))[s.repo].proposed.filter((id) => id === 'module:migrations'), []);
+});
+
+test('only a gone node is kept in the state: a hand-owned node with an inline links list is not', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  writeFileSync(join(s.nodes, 'module-hand.md'), '---\nid: module:hand\ntype: module\nsource: owner\nlinks: [x]\n---\n# hand\n');
+  state[s.repo].nodes.push('module:hand');
+  writeFileSync(stateFile, JSON.stringify(state));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  assert.equal(scan(s).code, 0);
+  const after = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.ok(!after[s.repo].nodes.includes('module:hand'));
+});
+
+test('proposed keeps only ids still tracked: it clears once the node is retired', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  const good = readFileSync(file, 'utf8');
+  writeFileSync(file, good.replace(/^links:.*$/m, 'links: [x]'));
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8'))[s.repo].proposed.includes('module:migrations'));
+  writeFileSync(file, good); // the owner fixes the file: the retry marks it stale, which retires it
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8'))[s.repo].proposed, []);
+});
+
+test('a permanent problem on a node the scan still sees does not stop the commit cursor', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-api.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^links:.*$/m, 'links: [x]')); // a hand-edited inline list, never rewritten
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scan(s).code, 0);
+  const head = git(s.repo, 'rev-parse', '--short', 'HEAD');
+  const state = JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'));
+  assert.equal(state[s.repo].commit, head, 'the node is seen, not gone: nothing is owed a retry');
+});
+
+test('an unreadable or unparseable scan state skips the scan and is never overwritten', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const good = readFileSync(stateFile, 'utf8');
+  for (const broken of ['{"' + s.repo + '": {"commit": "abc", "nodes": [', '[]']) {
+    writeFileSync(stateFile, broken);
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', `next ${broken.length}`);
+    assert.equal(scan(s).code, 0);
+    assert.equal(readFileSync(stateFile, 'utf8'), broken, 'the state of every repo is left as it was');
+    assert.match(logOf(s), /skip: .*shop\.json/);
+  }
+  writeFileSync(stateFile, good);
+  chmodSync(stateFile, 0o000);
+  try {
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'unreadable');
+    assert.equal(scan(s).code, 0);
+    assert.match(logOf(s), /could not be read \(EACCES\)/);
+  } finally {
+    chmodSync(stateFile, 0o600);
+  }
+  assert.equal(readFileSync(stateFile, 'utf8'), good);
+});
+
+test('a state entry of the wrong shape is skipped: another repo\'s, or this repo\'s own', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  const other = join(s.home, 'work', 'web');
+  second(s); // a real second repo bound to the domain
+  for (const bad of [null, 'text', { nodes: 'module:db', links: 5 }, { nodes: [1, {}], proposed: {} }]) {
+    writeFileSync(stateFile, JSON.stringify({ ...state, [other]: bad }));
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', `bad ${JSON.stringify(bad)}`);
+    assert.equal(scan(s).code, 0);
+    assert.doesNotMatch(logOf(s).split('\n').filter(Boolean).at(-1), /error:/, JSON.stringify(bad));
+  }
+  writeFileSync(stateFile, JSON.stringify({ ...state, [s.repo]: { commit: 'old', nodes: 'x', links: null, proposed: 3 } }));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'own bad');
+  assert.equal(scan(s).code, 0);
+  assert.doesNotMatch(logOf(s).split('\n').filter(Boolean).at(-1), /error:/);
+});
+
+test('a repo that was moved or unbound stops blocking gone detection and leaves the state', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  const ghost = join(s.home, 'work', 'moved-away'); // no such folder any more
+  const outside = join(s.home, 'elsewhere'); // exists, but is not under a folder of the domain
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(stateFile, JSON.stringify({ ...state, [ghost]: { commit: 'x', nodes: ['module:db'], links: [] }, [outside]: { commit: 'y', nodes: ['module:db'], links: [] } }));
+  rmSync(join(s.repo, 'src', 'db'), { recursive: true });
+  write(s.repo, 'src/api/handler.ts', "export const q = 'SELECT * FROM orders';\n");
+  commitAll(s.repo, 'drop db');
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-db.md'), /^stale: /m, 'the moved and unbound entries no longer claim module:db');
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(stateFile, 'utf8'))), [s.repo]);
+});
+
+test('a bound repo that is only missing for now (an unmounted volume) keeps its state and still claims its nodes', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const web = second(s);
+  write(web, 'src/lib/x.ts', 'export const x = 1;\n');
+  commitAll(web, 'web');
+  const scanWeb = () => run('skills/map/scripts/scan.mjs', { env: s.env, cwd: web });
+  assert.equal(scanWeb().code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  state[web].nodes.push('module:db'); // both repos had seen module:db
+  writeFileSync(stateFile, JSON.stringify(state));
+  const away = `${s.repo}-unmounted`;
+  renameSync(s.repo, away); // the volume is gone for now
+  git(web, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scanWeb().code, 0);
+  const after = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.ok(after[s.repo], 'the missing repo keeps its entry');
+  assert.doesNotMatch(read1(s, 'module-db.md'), /^stale:/m, 'module:db is still claimed by the repo that is away');
+  assert.doesNotMatch(map(s, 'inbox', 'shop').stdout, /module:db is gone/);
+  assert.match(logOf(s), /keep: .* is missing but still bound/);
+  renameSync(away, s.repo);
 });

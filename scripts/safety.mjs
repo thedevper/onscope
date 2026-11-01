@@ -16,11 +16,12 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, wr
 import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
+import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, propose, readMarks, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
+import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
 export { LINES, VALUES };
@@ -31,20 +32,36 @@ const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /produc
 
 export const safetyPath = () => join(dataDir(), 'safety.json');
 
-// A missing or unreadable safety.json counts as empty: every line at its default.
+const EMPTY = () => ({ version: 1, switches: {}, log: [] });
+// For set: a missing safety.json is empty, but one that cannot be read, does not parse or has the wrong
+// shape throws (codes EACCES, EPERM, EPARSE, ESHAPE), because the write that follows would replace it
+// and wipe every switch and the log.
+export function readSafetyStrict() {
+  const s = readJsonStrict(safetyPath());
+  if (s === undefined) return EMPTY();
+  if (!s || typeof s !== 'object' || !s.switches || typeof s.switches !== 'object' || Array.isArray(s.switches) || !Array.isArray(s.log)) {
+    throw Object.assign(new Error(`${safetyPath()} has the wrong shape (it must hold "switches" and "log")`), { code: 'ESHAPE' });
+  }
+  return s;
+}
+
+// For readers (show, effective): a missing, unparseable or wrong-shape safety.json counts as empty, every
+// line at its default, which is the safe value. One that cannot be read (EACCES, EPERM) throws
+// "could not be read (<code>)": it never reads as empty.
 export function readSafety() {
   try {
-    const s = readJson(safetyPath());
-    if (s && typeof s.switches === 'object' && Array.isArray(s.log)) return s;
-  } catch {}
-  return { version: 1, switches: {}, log: [] };
+    return readSafetyStrict();
+  } catch (err) {
+    if (err.code !== 'EPARSE' && err.code !== 'ESHAPE') throw err;
+  }
+  return EMPTY();
 }
 
 function readSettings() {
   const path = settingsPath();
   if (isDanglingLink(path)) throw new Error(`${path} is a dangling symlink; fix or remove the link first`);
   const seen = existsSync(path) ? statSync(path) : undefined;
-  const settings = readJson(path) ?? {};
+  const settings = readJsonStrict(path) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings) || settings === null) throw new Error(`${path} must hold a JSON object`);
   return { path, seen, settings };
 }
@@ -120,18 +137,19 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
-// UserPromptSubmit hook, never by this script). A hand-written entry is ignored.
-export function confirmed(state, scope, line, value) {
+// UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
+export function confirmed(state, scope, line, value, marks) {
   if (value === 'ask') return true;
   const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
-  return Boolean(last && last.to === value && marked(last));
+  return Boolean(last && last.to === value && marked(last, state.log, marks));
 }
 
 // The value of a line in the first scope that sets it (confirmed), else the default.
-export function effective(state, line, scopes, defs = defaults()) {
+// marks: read once by the caller (read lazily here, on the first switch that is set, when omitted).
+export function effective(state, line, scopes, defs = defaults(), marks) {
   for (const scope of scopes) {
     const value = state.switches?.[scope]?.[line];
-    if (VALUES.includes(value) && confirmed(state, scope, line, value)) return { value, scope };
+    if (VALUES.includes(value) && confirmed(state, scope, line, value, (marks ??= readMarks()))) return { value, scope };
   }
   return { value: defs[line], scope: 'default' };
 }
@@ -209,20 +227,21 @@ function show(args) {
     defs = defaults(readSettings().settings);
   } catch {}
   const scopes = scopesFor(cwd, {}, state);
+  const marks = readMarks(); // once for every line and scope below
   if (args.json) {
     // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
     // and for a repo at HOME), so the mod never resolves scopes itself.
     const toplevel = repoScope(cwd) && rev(cwd, ['--show-toplevel']);
-    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs)]));
+    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs, marks)]));
     console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));
     return;
   }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
-    const { value, scope } = effective(state, line, scopes, defs);
+    const { value, scope } = effective(state, line, scopes, defs, marks);
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
   }
-  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x) ? '' : ' (ignored: the owner did not confirm it)'}`));
+  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x, marks) ? '' : ' (ignored: the owner did not confirm it)'}`));
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
     console.log('History (newest last):');
@@ -251,10 +270,17 @@ function scopeKey(args) {
   throw new Error(`unknown scope "${scope}" (use global, repo, repo:<folder> or domain:<domain>)`);
 }
 
+// An exit-2 refusal raised inside set: thrown, not process.exit, so the safety.json lock is released.
+class Stop extends Error {}
+
+// set writes safety.json read-modify-write, so a write runs under its lock; a preview writes nothing.
 function set(args, write, key) {
+  return write ? withLock(safetyPath(), () => setUnlocked(args, write, key)) : setUnlocked(args, write, key);
+}
+
+function setUnlocked(args, write, key) {
   if (args.source !== undefined && args.source !== 'owner') {
-    console.error(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
-    process.exit(2);
+    throw new Stop(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
   }
   const [line, value, ...extra] = args._;
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
@@ -270,58 +296,90 @@ function set(args, write, key) {
     if (write) throw err;
     unread = err;
   }
-  const state = readSafety();
+  let state;
+  try {
+    state = readSafetyStrict();
+  } catch (err) {
+    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+  }
   const next = structuredClone(state);
   // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
   const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const from = effective(state, line, [scope, 'global'], defaults(settings)).value;
-  if (state.switches[scope]?.[line] === value && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
+  // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
+  if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
-  const at = isoLocal(Date.now());
+  let at = isoLocal(Date.now());
+  let taken;
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   const loosens = value !== 'ask';
   if (write && loosens) {
     const mark = takeMark({ scope, line, to: value }, key);
     if (!mark) {
-      console.error(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
-      process.exit(2);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
     }
     request = mark.request;
+    taken = mark;
+    at = isoLocal(Date.now()); // after the wait for the yes: the entry's time is the one the mark is bound to
+    bindMark(mark, at);
   }
-  next.switches[scope] = { ...next.switches[scope], [line]: value };
-  next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
-  const after = mirror(settings, next, line);
-  const oldText = seen ? JSON.stringify(settings, null, 2) : '';
-  const newText = JSON.stringify(after, null, 2);
-  const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-  console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
-  if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
-  if (unread) console.log(`The settings diff could not be shown: ${path} could not be read (${unread.code ?? unread.message}).`);
-  else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
-  if (!write) {
-    if (loosens) {
-      const asked = propose({ request, scope, line, to: value }, key);
-      console.log(asked ? `\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})` : '\nThis preview did not run inside a Claude Code session, so no answer yes can confirm it.');
-    }
-    console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
-    return;
-  }
+  // From here on any failure gives the yes back and undoes what was written. Each undo step is tried on its
+  // own, so one failing never hides the original error or skips the next step.
   const file = safetyPath();
-  const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  let before;
+  let wrote = false;
   try {
+    next.switches[scope] = { ...next.switches[scope], [line]: value };
+    next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
+    const after = mirror(settings, next, line);
+    const oldText = seen ? JSON.stringify(settings, null, 2) : '';
+    const newText = JSON.stringify(after, null, 2);
+    const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
+    console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
+    if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
+    if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
+    else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
+    if (!write) {
+      if (loosens) {
+        let asked;
+        try {
+          asked = propose({ request, scope, line, to: value }, key);
+        } catch (err) {
+          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+        }
+        if (!asked) {
+          console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+          return;
+        }
+        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
+      }
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
+      return;
+    }
+    before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
     mkdirSync(dirname(file), { recursive: true });
+    wrote = true;
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
-    if (settingsChange) writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
+    console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
   } catch (err) {
-    if (before === undefined) rmSync(file, { force: true });
-    else writeFileSync(file, before);
+    if (wrote) {
+      try {
+        if (before === undefined) rmSync(file, { force: true });
+        else writeFileSync(file, before);
+      } catch {}
+    }
+    if (taken) {
+      try {
+        bindMark(taken); // nothing was logged: the yes is not used up
+      } catch {}
+    }
     throw err;
   }
-  console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
@@ -340,6 +398,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes, argsKey(process.argv.slice(3)));
     else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
   } catch (err) {
+    if (err instanceof Stop) {
+      console.error(err.message);
+      process.exit(2);
+    }
     console.error(`onscope safety: ${err.message}. Nothing was written.`);
     process.exit(1);
   }

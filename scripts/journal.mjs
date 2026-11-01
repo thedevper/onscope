@@ -35,7 +35,10 @@ try {
   if (input.hook_event_name === 'UserPromptSubmit') {
     try {
       confirmPrompt(input);
-    } catch {}
+    } catch (err) {
+      // A file the hook cannot reach (an fs error code) is expected in a sandbox; anything else is said once.
+      if (!/^E[A-Z]+$/.test(String(err?.code ?? ''))) console.error(`onscope: confirming the safety request failed: ${err?.message ?? err}`);
+    }
   }
   const e = entry(input);
   if (e) {
@@ -47,7 +50,14 @@ try {
       const dir = journalDir(d);
       const slug = sessionSlug(input.session_id);
       // A line that landed in _unsorted while `map bind` moved this session's journal: merge it back.
-      if (d !== '_unsorted') for (const n of journalFiles('_unsorted').filter((f) => isJournalOf(f, slug))) mergeJournal(join(journalDir('_unsorted'), n), join(dir, n));
+      // A failed merge puts the stray back (mergeJournal) and must never cost the current line.
+      if (d !== '_unsorted') {
+        for (const n of journalFiles('_unsorted').filter((f) => isJournalOf(f, slug))) {
+          try {
+            mergeJournal(join(journalDir('_unsorted'), n), join(dir, n));
+          } catch {}
+        }
+      }
       mkdirSync(dir, { recursive: true });
       appendFileSync(join(dir, `${date}-${slug}.md`), `${time} ${kind.padEnd(7)} ${text}`.trimEnd() + '\n');
     }

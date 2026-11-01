@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -145,4 +146,24 @@ test('session "a" is not confused with session "b-a": domain lookup and stray me
   writeFileSync(join(uj, `${today}-a.md`), '09:00 prompt  a\n');
   hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 'b-a', cwd: home, prompt: 'from b-a' });
   assert.ok(existsSync(join(uj, `${today}-a.md`)), 'b-a does not merge a\'s stray');
+});
+
+test('a stray merge that fails never drops the current line', () => {
+  const { data, env, home } = setup();
+  bindDomain(data, 'shop-demo', join(home, 'elsewhere'));
+  const dj = join(data, 'domains', 'shop-demo', 'journal');
+  const uj = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(dj, { recursive: true });
+  mkdirSync(uj, { recursive: true });
+  writeFileSync(join(dj, '2020-01-01-sess-f.md'), 'old\n');
+  chmodSync(join(dj, '2020-01-01-sess-f.md'), 0o444); // the stray's destination refuses the append
+  writeFileSync(join(uj, '2020-01-01-sess-f.md'), 'stray\n');
+  try {
+    if (userInfo().uid === 0) return;
+    hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 'sess-f', cwd: home, prompt: 'still here' });
+    assert.match(readFileSync(join(dj, `${today}-sess-f.md`), 'utf8'), /prompt {2}still here\n$/);
+    assert.equal(readFileSync(join(uj, '2020-01-01-sess-f.md'), 'utf8'), 'stray\n', 'the stray is put back for the next try');
+  } finally {
+    chmodSync(join(dj, '2020-01-01-sess-f.md'), 0o644);
+  }
 });
