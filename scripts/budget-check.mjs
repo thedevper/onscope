@@ -1,6 +1,8 @@
-// Budgets B2-B7 from budgets.md, counted from the repo. Prints one table and always exits 0:
+// Budgets B2-B7 from budgets.md, counted from the repo (B3 by running the SessionStart hook). Prints one table and always exits 0:
 // every budget only warns. B1 (startup tokens) comes from the benchmark smoke run, not from here.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { pluginRoot } from './lib/paths.mjs';
 
@@ -46,7 +48,39 @@ row('B1', 'startup context', '≤ 3,000 tokens', 'measured by the benchmark', nu
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
 row('B2', 'rules page', '≤ 4,000 chars', String(rulesChars), rulesChars <= 4000);
 
-row('B3', 'resume injection', '≤ 2,000 chars', 'not built yet (M2)', null);
+// B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
+// items) and count the memory part it injects after the rules.
+function resumeChars() {
+  if (!existsSync(join(root, 'scripts/session-start.mjs'))) return null;
+  const tmp = mkdtempSync(join(tmpdir(), 'onscope-b3-'));
+  try {
+    const repo = join(tmp, 'repo');
+    const dom = join(tmp, 'config', 'onscope', 'domains', 'demo');
+    for (const d of ['threads', 'journal', 'nodes']) mkdirSync(join(dom, d), { recursive: true });
+    mkdirSync(repo);
+    const t = (n) => 'ที่'.repeat(n);
+    const day = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
+    writeFileSync(join(dom, 'domain.md'), `---\nname: demo\nkind: tech\nfolders:\n  - ${realpathSync.native(repo)}\n---\n`);
+    writeFileSync(join(dom, 'threads', 'big.md'), `---\nstatus: in-progress\nupdated: 2026-01-01T00:00\n---\n# big\n**Destination:** ${t(900)}\n\n## Next\n- ${t(900)}\n`);
+    writeFileSync(join(dom, 'journal', '2026-01-01-old.md'), `10:00 stop    ${t(300)}\n`.repeat(20));
+    writeFileSync(join(dom, 'inbox.md'), Array.from({ length: 20 }, (_, i) => `- id: 2026-01-01-${i}\n  kind: fact\n  node: a:b\n  text: ${t(300)}\n  asked_by: [x]\n`).join(''));
+    writeFileSync(join(dom, 'nodes', 'a-b.md'), `---\nid: a:b\n---\n## Facts\n` + `- [2026-01-01 → ${day}] ${t(200)}\n`.repeat(40));
+    const res = spawnSync(process.execPath, [join(root, 'scripts/session-start.mjs')], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'b3', cwd: repo }),
+      env: { PATH: process.env.PATH, HOME: tmp, CLAUDE_CONFIG_DIR: join(tmp, 'config'), CLAUDE_PLUGIN_ROOT: root },
+      encoding: 'utf8',
+    });
+    const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+    const rules = read('rules/rules.md').trim();
+    return chars(ctx.slice(ctx.indexOf(rules) + rules.length).trim());
+  } catch {
+    return null;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+const b3 = resumeChars();
+row('B3', 'resume injection', '≤ 2,000 chars', b3 === null ? 'not measured' : String(b3), b3 === null ? null : b3 <= 2000);
 
 const hooks = existsSync(join(root, 'hooks/hooks.json')) ? JSON.parse(read('hooks/hooks.json')).hooks ?? {} : {};
 let handlers = 0;

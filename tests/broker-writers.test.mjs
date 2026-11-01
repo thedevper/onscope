@@ -18,8 +18,16 @@ function walk(dir) {
   });
 }
 
+// The decision file's name, not a `.decision` property (map.mjs reads o.decision for a thread's Decisions).
+const DECISION_FILE = /(?<![\w$)\]])\.decision\b|[\w$]\.decision['"`]/;
+
+test('policy lint: the decision-file pattern tells file names from properties', () => {
+  for (const hit of ['join(queue, `${id}.decision`)', "f.replace(/x/, '.decision')", 'queue/<id>.decision', 'echo allow > "abc.decision"']) assert.match(hit, DECISION_FILE, hit);
+  for (const miss of ['if (o.decision !== undefined)', 'val(o.decision, "decision")', 'input.decision?.behavior']) assert.doesNotMatch(miss, DECISION_FILE, miss);
+});
+
 test('policy lint: only the master pane and the broker name the decision file', () => {
-  const offenders = walk(ROOT).filter((f) => !ALLOWED.has(f) && /\.decision\b/.test(readFileSync(join(ROOT, f), 'utf8')));
+  const offenders = walk(ROOT).filter((f) => !ALLOWED.has(f) && DECISION_FILE.test(readFileSync(join(ROOT, f), 'utf8')));
   assert.deepEqual(offenders, []);
 });
 
@@ -34,7 +42,7 @@ test('policy lint: the broker has no plain file-write call; stdout goes through 
 test('policy lint: the master skill and its scripts carry no way to write an approval', () => {
   for (const f of walk(join(ROOT, 'skills', 'master'))) {
     const text = readFileSync(join(ROOT, f), 'utf8');
-    assert.doesNotMatch(text, /\.decision\b/, f);
+    assert.doesNotMatch(text, DECISION_FILE, f);
     assert.doesNotMatch(text, /(echo|printf)[^\n]*\ballow\b[^\n]*>/, f);
   }
 });
