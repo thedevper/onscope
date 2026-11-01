@@ -94,7 +94,7 @@ const cmds = {
       const text = S.readText(join(dir, n));
       const f = S.frontmatter(text);
       const facts = text.split('\n').filter((l) => S.FACT.test(l) && !l.includes('] ~~')).length;
-      return { id: f.id, links: (f.links || []).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
+      return { id: f.stale === undefined ? f.id : `${f.id} [stale]`, links: (f.links || []).filter((l) => !/stale: /.test(l)).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
     });
     const out = [`# ${d}`, '## Nodes (most linked first)'];
     for (const n of nodes.sort((a, b) => b.links - a.links)) out.push(`- ${n.id}: ${n.links} links, ${n.facts} facts. ${n.summary}`);
