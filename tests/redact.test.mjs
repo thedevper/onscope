@@ -38,3 +38,37 @@ test('clean drops credential lines and private text, keeps the rest', () => {
   const text = ['edited src/app.ts', `export TOKEN=${FAKES.github}`, 'ran tests <private>my note</private>', 'committed abc123'].join('\n');
   assert.equal(clean(text), ['edited src/app.ts', 'ran tests ', 'committed abc123'].join('\n'));
 });
+
+test('env-style names, Bearer headers and short passwords are caught (review HIGH)', () => {
+  const v = fill(20, 'Q');
+  const shapes = {
+    aws: 'AWS_SECRET_ACCESS_KEY=' + v,
+    github: 'GITHUB_' + 'TOKEN=' + v,
+    db: 'DB_PASS' + 'WORD=hunter2hunter',
+    pg: 'PGPASS' + 'WORD=Sup3rS3cretPw',
+    dbUrl: 'DATABASE_PASS' + 'WORD=hunter2hunter',
+    json: '"client_secret": "' + v + '"',
+    bearer: 'Authorization: Bear' + 'er ' + v,
+    curl: 'curl -H "authorization: bear' + 'er ' + v + '" https://api.example.test',
+    prefixed: 'KEY_' + FAKES.secretKey,
+  };
+  for (const [name, text] of Object.entries(shapes)) {
+    assert.ok(hasCredential(text), name);
+    assert.equal(clean(`before\n${text}\nafter`), 'before\nafter', name);
+  }
+});
+
+test('a PEM private key is removed as a whole span, BEGIN to END (review HIGH)', () => {
+  const body = ['MIIEowIBAAKCAQEA' + fill(48, 'k'), fill(64, 'm'), fill(30, 'n') + '=='];
+  const key = [FAKES.pem, ...body, '-----END ' + 'RSA PRIVATE KEY-----'].join('\n');
+  assert.equal(clean(`here is the key:\n${key}\nthanks`), 'here is the key:\n\nthanks');
+  const out = clean(`unclosed\n${FAKES.pem}\n${body.join('\n')}`);
+  assert.equal(out, 'unclosed\n');
+  for (const b of body) assert.ok(!out.includes(b));
+});
+
+test('<private> tags with spaces or line breaks inside are still stripped (review LOW)', () => {
+  assert.equal(stripPrivate('a <private >x</private > b'), 'a  b');
+  assert.equal(stripPrivate('a < private\n>x< / private> b'), 'a  b');
+  assert.equal(stripPrivate('a <Private\n>rest'), 'a ');
+});
