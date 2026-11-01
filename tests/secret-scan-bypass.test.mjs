@@ -1,0 +1,264 @@
+// Every bypass probe from the security reviews, run through the real hooks.json entry. The rule
+// under test: a form the scanner does not fully understand scans everything.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { git, sandbox } from './secret-scan-helpers.mjs';
+
+const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
+
+const asks = (res, what) => {
+  assert.equal(res.code, 0, `${what}: ${res.stderr}`);
+  assert.equal(res.decision, 'ask', what);
+  assert.match(res.reason, /secret scan/, what);
+};
+
+test('quoted or escaped spellings of git are scanned', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ["g''it commit -m x", 'g\\it commit -m x', '"git" commit -m x', "'git' commit -m x", 'gi""t commit -m x']) asks(scan(cmd), cmd);
+});
+
+test('wrapper flags and unknown programs in front of git scan everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['nice -n 5 git commit -m x', 'time -p git commit -m x', 'command -p git commit -m x', 'caffeinate -i git commit -m x', 'stdbuf -o0 git commit -m x', 'xcrun git commit -m x', 'mytool git commit -m x', 'G=git; $G commit -m x']) {
+    asks(scan(cmd), cmd);
+  }
+});
+
+test('a subcommand that is neither built in nor an alias scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['git commit-tree HEAD^{tree} -m x', 'git send-pack ../r main', 'git http-push x main', 'git subtree push --prefix=a origin main', 'git lfs push origin main']) asks(scan(cmd), cmd);
+});
+
+test('git config, export GIT_* or -c alias/remote/push/branch earlier in the line scan everything', () => {
+  const { home, repo, stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['git config alias.ci commit && git ci -m x', 'git -c alias.ci=commit ci -m x', 'git --config-env=alias.ci=CI ci -m x', 'git -c branch.main.remote=x commit -m x']) asks(scan(cmd), cmd);
+  for (const cmd of [`export GIT_DIR=${repo}/.git; git commit -m x`, `declare -x GIT_DIR=${repo}/.git; git commit -m x`, `pushd ${repo} && git commit -m x`]) asks(scan(cmd, home), cmd);
+});
+
+function remoteRepo() {
+  const s = sandbox();
+  const remote = join(s.home, 'remote.git');
+  git(s.home, 'init', '-q', '--bare', remote);
+  git(s.repo, 'remote', 'add', 'origin', remote);
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  git(s.repo, 'fetch', '-q', 'origin');
+  git(s.repo, 'checkout', '-q', '-b', 'feat');
+  s.stage('k.txt', `${AWS}\n`);
+  git(s.repo, 'commit', '-q', '-m', 'k');
+  git(s.repo, 'checkout', '-q', 'main');
+  return s;
+}
+
+test('push range: -c remote.*.push, push.default, an earlier git config and a mirror remote all go wide', () => {
+  const { repo, scan } = remoteRepo();
+  for (const cmd of ['git -c remote.origin.push=refs/heads/feat:refs/heads/main push origin', 'git -c push.default=matching push origin', 'git config remote.origin.push refs/heads/feat:refs/heads/main && git push origin']) asks(scan(cmd), cmd);
+  const m = remoteRepo();
+  const sha = git(m.repo, 'rev-parse', 'feat').trim();
+  git(m.repo, 'update-ref', 'refs/custom/x', sha);
+  git(m.repo, 'branch', '-q', '-D', 'feat');
+  git(m.repo, 'config', 'remote.origin.mirror', 'true');
+  asks(m.scan('git push origin'), 'mirror remote pushes every ref');
+  void repo;
+});
+
+test('commit messages: -F <file> and messages of pushed commits are scanned', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  writeFileSync(join(repo, 'msg.txt'), `deploy key ${AWS}\n`);
+  asks(scan('git commit -F msg.txt'), '-F file');
+  const p = remoteRepo();
+  p.stage('ok2.txt', 'fine\n');
+  git(p.repo, 'commit', '-q', '-m', `key ${AWS}`);
+  asks(p.scan('git push origin main'), 'pushed message');
+});
+
+test('password and secret keys: quoted values of 8+ characters; ordinary words and placeholders pass', () => {
+  for (const line of ['password = "Tr0ub4dor"', "db_secret: 'S3cr3t!x'", 'PASSWORD="CorrectHorseBattery"', 'client_secret = "abcdefghijklmnopqrstu"']) {
+    const { stage, scan } = sandbox();
+    stage('c.cfg', `${line}\n`);
+    asks(scan('git commit -m x'), line);
+  }
+  const clean = sandbox();
+  clean.stage('c.cfg', 'password: "required"\nsecret = "Optional"\npassword = "changeme"\nPASSWORD=${DB_PASSWORD}\nlabel = "Password"\npassword: "<your password>"\n');
+  assert.equal(clean.scan('git commit -m x').stdout, '');
+});
+
+test('more vendor token shapes are caught', () => {
+  const tokens = [
+    'https://hooks.slack.com/services/' + 'T0ABCDEFG/B0ABCDEFG/' + 'a1b2c3d4e5f6g7h8i9j0k1l2',
+    'glpat-' + 'a1B2c3D4e5F6g7H8i9J0',
+    'npm_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
+    'SG.' + 'a1B2c3D4e5F6g7H8i9J0k1' + '.' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V',
+    'pypi-' + 'AgEIcHlwaS5vcmc' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5Z6',
+    'ya29.' + 'a0AfH6SMBa1B2c3D4e5F6g7H8i9J0',
+    'sk_test_' + 'a1B2c3D4e5F6g7H8i9J0k1L2',
+  ];
+  for (const tok of tokens) {
+    const { stage, scan } = sandbox();
+    stage('c.txt', `x ${tok}\n`);
+    asks(scan('git commit -m x'), tok.slice(0, 8));
+  }
+});
+
+test('a scan that runs out of time asks instead of passing', () => {
+  const { stage, scan } = sandbox();
+  stage('c.txt', 'fine\n');
+  const res = scan('git commit -m x', undefined, { ONSCOPE_SCAN_BUDGET_MS: '1' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.decision, 'ask');
+  assert.match(res.reason, /ran out of time/);
+});
+
+test('a git add through a case-swapped path still counts for the commit (native real path)', () => {
+  const { repo, scan } = sandbox();
+  const swapped = repo.replace(/[a-z]/g, (c) => c.toUpperCase());
+  const insensitive = spawnSync('test', ['-d', swapped]).status === 0;
+  writeFileSync(join(repo, 'new.txt'), `${AWS}\n`);
+  if (!insensitive) return assert.ok(realpathSync(repo));
+  mkdirSync(join(repo, 'sub'), { recursive: true });
+  asks(scan(`git -C ${swapped} add . && git commit -m x`), 'case-swapped add');
+});
+
+test('a computed program word or a git-core binary that may run git scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['$(echo git) commit -m x', '`which git` commit -m x', '"$(which git)" commit -m x', '/usr/libexec/git-core/git-commit -m x', 'git-commit -m x', 'git-push origin main']) asks(scan(cmd), cmd);
+});
+
+// A repo whose only secret is in an ignored .env, as in most real repos.
+function ignoredEnv() {
+  const s = sandbox();
+  writeFileSync(join(s.repo, '.gitignore'), '.env\n');
+  writeFileSync(join(s.repo, '.env'), `KEY=${AWS}\n`);
+  git(s.repo, 'add', '.gitignore');
+  git(s.repo, 'commit', '-q', '-m', 'ignore');
+  return s;
+}
+
+test('rtk, brew/apt/man/which/npm/pip naming git, and command -p do not ask about ignored files', () => {
+  const { scan } = ignoredEnv();
+  for (const cmd of ['rtk git status', 'rtk proxy git status', 'brew info git', 'brew install git', 'apt-get install git', 'man git', 'which git', 'npm i git', 'pip install git', 'command -p git status', 'mytool git status']) {
+    const res = scan(cmd);
+    assert.equal(res.code, 0, `${cmd}: ${res.stderr}`);
+    assert.equal(res.stdout, '', cmd);
+  }
+  asks(scan('mytool git add -f .env'), 'an uncertain line with -f scans ignored files too');
+});
+
+test('pinned: push --repo, --receive-pack and --exec go wide', () => {
+  for (const cmd of ['git push --repo origin main', 'git push --receive-pack=git-receive-pack origin main', 'git push --exec git-receive-pack origin main']) {
+    const { scan } = remoteRepo();
+    asks(scan(cmd), cmd);
+  }
+});
+
+test('pinned: wrapper flag tables (nice -n takes a value; command -p does not) keep the narrow scan', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  writeFileSync(join(repo, 'untracked.txt'), `${AWS}\n`);
+  for (const cmd of ['nice -n 5 git commit -m x', 'command -p git commit -m x', 'rtk git commit -m x']) assert.equal(scan(cmd).stdout, '', cmd);
+});
+
+test('brew, apt, man, which, npm and pip naming git never scan; npm exec git does', () => {
+  const { repo, scan } = sandbox();
+  writeFileSync(join(repo, 'untracked.txt'), `${AWS}\n`);
+  for (const cmd of ['brew info git', 'brew install git', 'apt-get install git', 'man git', 'which git', 'npm i git', 'pip install git']) assert.equal(scan(cmd).stdout, '', cmd);
+  asks(scan('npm exec -- git commit -m x'), 'npm exec runs git');
+});
+
+test('interpreter code that names git (python -c, node -e, perl, ruby, bun, deno) scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of [
+    `python3 -c "import subprocess; subprocess.run(['git', 'commit', '-m', 'x'])"`,
+    `node -e "require('child_process').execSync('git push')"`,
+    `perl -e 'system("git", "commit", "-m", "x")'`,
+    `ruby -e 'system("git commit -m x")'`,
+    `bun -e "Bun.spawnSync(['git', 'push'])"`,
+    `deno eval "new Deno.Command('git', { args: ['push'] }).outputSync()"`,
+  ]) asks(scan(cmd), cmd);
+  assert.equal(scan('python3 -c "print(1)"').stdout, '');
+});
+
+test('every output redirect earlier in the line is a write the scan cannot see (> >> >| &> &>>)', () => {
+  for (const op of ['>', '>>', '>|', '&>', '&>>']) {
+    const { stage, scan } = sandbox();
+    stage('ok.txt', 'fine\n');
+    const res = scan(`echo key ${op} new.txt; git commit -m x`);
+    assert.equal(res.decision, 'ask', op);
+    assert.match(res.reason, /writes files the scan cannot see/, op);
+  }
+  const { stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  for (const cmd of ['git status 2>&1 | head; git commit -m x', 'git log >/dev/null; git commit -m x', 'git commit -m x |& tee /dev/null']) assert.equal(scan(cmd).stdout, '', cmd);
+});
+
+test('a here-document fed to a shell or interpreter that names git scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ["bash <<'EOF'\ngit commit -m x\nEOF", 'python3 - <<EOF\nimport os; os.system("git push")\nEOF']) asks(scan(cmd), cmd);
+});
+
+test('a redirect on a git step is a write the scan cannot see for the commit after it', () => {
+  const { stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  const res = scan('git show HEAD:ok.txt > copy.txt; git commit -m x');
+  assert.equal(res.decision, 'ask');
+  assert.match(res.reason, /writes files the scan cannot see/);
+  assert.equal(scan('git commit -m x > log.txt').stdout, '', 'the redirect of the commit itself writes after it');
+});
+
+test("ANSI-C quoting $'…' spells git and is decoded, so the push is scanned", () => {
+  const s = remoteRepo();
+  for (const cmd of ["$'\\x67it' push origin feat", "$'\\147it' push origin feat", "$'g\\u0069t' push origin feat"]) asks(s.scan(cmd), cmd);
+});
+
+test('git text fed to a shell through a pipe, here-string or here-document scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['echo "git commit -m x" | sh', 'printf %s "git push origin main" | bash', 'sh -s <<<"git commit -m x"', 'zsh <<< "git push"', 'cat cmds.txt git | dash', "fish <<'EOF'\ngit commit -m x\nEOF"]) asks(scan(cmd), cmd);
+  assert.equal(scan('echo "ls" | sh').stdout, '');
+});
+
+test('git runs with core.fsmonitor off, so a repo setting never runs a program during the scan', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('c.js', 'fine\n');
+  const marker = join(repo, '..', 'fsmonitor-ran');
+  writeFileSync(join(repo, '..', 'mon.sh'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  git(repo, 'config', 'core.fsmonitor', join(repo, '..', 'mon.sh'));
+  scan('git commit -m x');
+  assert.equal(spawnSync('test', ['-e', marker]).status, 1, 'the fsmonitor hook ran');
+});
+
+test('a known-safe program counts only by its bare name, not a path that ends in it', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['/tmp/x/echo git commit -m x', './grep git commit -m x']) asks(scan(cmd), cmd);
+});
+
+test('cd ~ and cd ~/<folder> follow the home folder', () => {
+  const { home, stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['cd ~/shop-demo-api && git commit -m x', 'cd ~ && cd shop-demo-api && git commit -m x', 'pushd ~/shop-demo-api && git commit -m x']) asks(scan(cmd, home), cmd);
+});
+
+test('every git call of the scan and of safety.mjs scopes starts with the shared GIT_SAFE options', () => {
+  const s = sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { commit: 'auto' } }) });
+  s.stage('ok.txt', 'fine\n');
+  const bin = join(s.home, 'bin');
+  mkdirSync(bin);
+  const log = join(s.home, 'git.log');
+  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  s.scan('git commit -m x', s.repo, { PATH: `${bin}:${process.env.PATH}` });
+  const calls = readFileSync(log, 'utf8').trim().split('\n');
+  assert.ok(calls.length > 1, calls.join('\n'));
+  for (const call of calls) assert.ok(call.startsWith('-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks '), call);
+});

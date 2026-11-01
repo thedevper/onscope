@@ -3,6 +3,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
+import { confirmPrompt } from './safety-confirm.mjs';
 import { domainForSession, isJournalOf, journalDir, journalFiles, mergeJournal, oneLine, sessionSlug, stamp } from '../skills/map/scripts/store.mjs';
 
 function entry(input) {
@@ -30,6 +31,12 @@ function entry(input) {
 
 try {
   const input = await readStdin();
+  // The owner's next prompt after a safety switch preview: a yes confirms it (safety-confirm.mjs).
+  if (input.hook_event_name === 'UserPromptSubmit') {
+    try {
+      confirmPrompt(input);
+    } catch {}
+  }
   const e = entry(input);
   if (e) {
     const [kind, raw, max] = e;

@@ -1,0 +1,287 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { run, tempDir } from './helpers.mjs';
+import { git, sandbox } from './secret-scan-helpers.mjs';
+
+// Credential shapes are built at run time, so this file itself never holds one.
+const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
+const GH = 'ghp' + '_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
+const PEM = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
+const LONG = 'Zx9Q' + 'w3Er5Ty7Ui9Op1As3Df5';
+
+const asks = (res, what) => {
+  assert.equal(res.code, 0, `${what}: ${res.stderr}`);
+  assert.equal(res.decision, 'ask', what);
+  assert.match(res.reason, /secret scan/, what);
+};
+
+test('a clean staged diff passes with no output', () => {
+  const { stage, scan } = sandbox();
+  stage('app.js', 'const token = process.env.API_TOKEN;\nconst key = "${API_KEY}";\nconsole.log("hello");\n');
+  const res = scan('git commit -m "add app"');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, '');
+});
+
+test('a credential shape in the staged diff of git commit is caught, named by file and line, never echoed', () => {
+  for (const secret of [AWS, GH, PEM]) {
+    const { stage, scan } = sandbox();
+    stage('config.js', `// settings\nexport const key = "${secret}";\n`);
+    const res = scan('git commit -m "config"');
+    asks(res, secret.slice(0, 4));
+    assert.match(res.reason, /config\.js:2/);
+    assert.ok(!res.stdout.includes(secret), 'the secret must not be echoed');
+  }
+});
+
+test('key=value shapes: prefixed keys, unquoted values, Bearer tokens; env references pass', () => {
+  for (const line of [`GITHUB_TOKEN=${LONG}`, `export MY_API_KEY="${LONG}"`, `DB_PASSWORD='${LONG}'`, `Authorization: Bearer ${LONG}`, `API_KEY=${LONG}`, `password="${LONG}"`, `client_secret: ${LONG}`]) {
+    const { stage, scan } = sandbox();
+    stage('.env', `${line}\n`);
+    asks(scan('git commit -m k'), line);
+  }
+  const clean = sandbox();
+  clean.stage('app.js', 'token: process.env.TOKEN\nAPI_KEY=${API_KEY}\npassword: <your password here>\nsecret_name = "x"\n');
+  assert.equal(clean.scan('git commit -m k').stdout, '');
+});
+
+test('a YAML key with its value on the next, indented line is caught', () => {
+  const { stage, scan } = sandbox();
+  stage('config.yml', `db:\n  password:\n    ${LONG}\n`);
+  asks(scan('git commit -m y'), 'yaml split');
+  const block = sandbox();
+  block.stage('config.yml', `api_key: |\n  ${LONG}\n`);
+  asks(block.scan('git commit -m y'), 'yaml block');
+});
+
+test('an added line that starts with "++" is still scanned', () => {
+  const { stage, scan } = sandbox();
+  stage('notes.txt', `-- old\n++ ${AWS}\n`);
+  asks(scan('git commit -m x'), '++ line');
+});
+
+test('only commit and push are scanned', () => {
+  const { stage, scan } = sandbox();
+  stage('config.js', `const k = "${AWS}";\n`);
+  for (const cmd of ['git status', 'git diff --cached', 'git log -1', 'git stash list', 'ls -la', 'echo commit']) assert.equal(scan(cmd).stdout, '', cmd);
+});
+
+test('git add before commit in one command: unstaged and untracked files are scanned too', () => {
+  const { repo, scan } = sandbox();
+  writeFileSync(join(repo, 'README.md'), `# demo\n${GH}\n`);
+  asks(scan('git add -A && git commit -m wip'), 'add -A');
+  const second = sandbox();
+  writeFileSync(join(second.repo, 'new.txt'), `${AWS}\n`);
+  const res = second.scan('git add . && git commit -m wip');
+  asks(res, 'add .');
+  assert.match(res.reason, /new\.txt:1/);
+  assert.equal(second.scan('git commit -am wip').decision, undefined, 'commit -a takes tracked files only');
+  const third = sandbox();
+  writeFileSync(join(third.repo, 'README.md'), `${AWS}\n`);
+  asks(third.scan('git commit -am wip'), 'commit -am');
+});
+
+test('git stage, git add -f of an ignored file, pathspec, -i and -o commits are scanned', () => {
+  const a = sandbox();
+  writeFileSync(join(a.repo, 'new.txt'), `${AWS}\n`);
+  asks(a.scan('git stage new.txt && git commit -m x'), 'stage');
+  const b = sandbox();
+  writeFileSync(join(b.repo, '.gitignore'), 'secret.txt\n');
+  writeFileSync(join(b.repo, 'secret.txt'), `${AWS}\n`);
+  asks(b.scan('git add -f secret.txt && git commit -m x'), 'add -f');
+  const c = sandbox();
+  writeFileSync(join(c.repo, 'README.md'), `${AWS}\n`);
+  asks(c.scan('git commit -m x README.md'), 'pathspec');
+  asks(c.scan('git commit -i README.md -m x'), '-i');
+  asks(c.scan('git commit -o -m x -- README.md'), '-o');
+});
+
+test('wrapped and redirected forms of git commit are scanned', () => {
+  const { home, repo, stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  const abs = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  for (const cmd of ['(git commit -m x)', '{ git commit -m x; }', 'command git commit -m x', `${abs} commit -m x`, 'env git commit -m x', 'sudo git commit -m x', 'FOO=1 git commit -m x', 'git --no-pager commit -m x']) {
+    asks(scan(cmd), cmd);
+  }
+  for (const cmd of [`git --git-dir=${repo}/.git --work-tree=${repo} commit -m x`, `git --git-dir ${repo}/.git commit -m x`, `GIT_DIR=${repo}/.git git commit -m x`, `GIT_DIR=${repo}/.git GIT_WORK_TREE=${repo} git commit -m x`, `git -C ${repo} commit -m x`, `cd ${repo} && git commit -m x`]) {
+    asks(scan(cmd, home), cmd);
+  }
+});
+
+test('a git alias is resolved through git config', () => {
+  const { repo, stage, scan } = sandbox();
+  git(repo, 'config', 'alias.ci', 'commit -v');
+  git(repo, 'config', 'alias.save', '!git add -A && git commit');
+  stage('c.js', `${AWS}\n`);
+  asks(scan('git ci -m x'), 'alias ci');
+  asks(scan('git save'), 'shell alias: scan everything');
+});
+
+test('a line that cannot be parsed with certainty scans everything; ignored files only when it forces', () => {
+  const { repo, scan } = sandbox();
+  writeFileSync(join(repo, 'README.md'), `${AWS}\n`);
+  asks(scan('sh -c "git commit -am x"'), 'sh -c tracked');
+  const b = sandbox();
+  writeFileSync(join(b.repo, '.gitignore'), 'local/\n');
+  mkdirSync(join(b.repo, 'local'));
+  writeFileSync(join(b.repo, 'local', 'key.txt'), `${AWS}\n`);
+  asks(b.scan('bash -c "git add -f local && git commit -m x"'), 'forced add');
+  for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) assert.equal(b.scan(cmd).stdout, '', `${cmd}: an ignored file alone is not scanned`);
+  writeFileSync(join(b.repo, 'new.txt'), `${AWS}\n`);
+  for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) asks(b.scan(cmd), cmd);
+});
+
+test('.gitattributes cannot hide added lines as binary or through a textconv driver', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('.gitattributes', '*.txt -diff\n*.cfg diff=hide\n');
+  git(repo, 'commit', '-q', '-m', 'attrs');
+  git(repo, 'config', 'diff.hide.textconv', 'true');
+  stage('a.txt', `${AWS}\n`);
+  asks(scan('git commit -m x'), '-diff');
+  const b = sandbox();
+  b.stage('.gitattributes', '*.cfg diff=hide\n');
+  git(b.repo, 'commit', '-q', '-m', 'attrs');
+  git(b.repo, 'config', 'diff.hide.textconv', 'true');
+  b.stage('a.cfg', `${AWS}\n`);
+  asks(b.scan('git commit -m x'), 'textconv');
+});
+
+test('git -C <dir> commit scans that repo', () => {
+  const { home, repo, stage, scan } = sandbox();
+  stage('config.js', `const k = "${AWS}";\n`);
+  asks(scan(`git -C ${repo} commit -m x`, home), '-C');
+  asks(scan(`cd ${repo} && git commit -m x`, home), 'cd');
+});
+
+test('a git add in one repo does not pull untracked files of another repo into its commit', () => {
+  const a = sandbox();
+  const b = sandbox();
+  writeFileSync(join(b.repo, 'scratch.txt'), `${AWS}\n`);
+  writeFileSync(join(a.repo, 'ok.txt'), 'fine\n');
+  assert.equal(a.scan(`git -C ${a.repo} add . && git -C ${b.repo} commit -m x`).stdout, '');
+});
+
+function pushed() {
+  const s = sandbox();
+  const remote = join(s.home, 'remote.git');
+  git(s.home, 'init', '-q', '--bare', remote);
+  git(s.repo, 'remote', 'add', 'origin', remote);
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  git(s.repo, 'fetch', '-q', 'origin');
+  return s;
+}
+
+test('git push scans the commits no remote has yet', () => {
+  const { repo, scan, stage } = pushed();
+  assert.doesNotMatch(scan('git push origin HEAD:main').reason, /secret scan/, 'nothing new to push');
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  const res = scan('git push origin HEAD:main');
+  asks(res, 'push HEAD');
+  assert.match(res.reason, /deploy\.sh:1/);
+});
+
+test('push of another branch, --all, a renaming refspec, --tags and --mirror are scanned', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'feat');
+  stage('k.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'k');
+  git(repo, 'tag', 'v1');
+  git(repo, 'checkout', '-q', 'main');
+  for (const cmd of ['git push origin feat', 'git push --all', 'git push origin feat:main', 'git push origin +feat', 'git push --tags', 'git push origin v1', 'git push --mirror', 'git push origin refs/heads/*:refs/heads/*']) asks(scan(cmd), cmd);
+});
+
+test('a secret added while resolving a merge is caught on push', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'side');
+  stage('README.md', 'side\n');
+  git(repo, 'commit', '-q', '-m', 'side');
+  git(repo, 'checkout', '-q', 'main');
+  stage('README.md', 'main\n');
+  git(repo, 'commit', '-q', '-m', 'main');
+  spawnSync('git', ['merge', 'side'], { cwd: repo });
+  writeFileSync(join(repo, 'README.md'), `merged ${AWS}\n`);
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-q', '--no-edit');
+  asks(scan('git push origin main'), 'merge');
+});
+
+test('the secret-scan switch: off skips the scan, auto lets it through with a warning', () => {
+  const off = sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { 'secret-scan': 'off' } }) });
+  off.stage('c.js', `${AWS}\n`);
+  assert.equal(off.scan('git commit -m x').stdout, '');
+  const auto = sandbox({ safety: () => ({ global: { 'secret-scan': 'auto' } }) });
+  auto.stage('c.js', `${AWS}\n`);
+  const res = auto.scan('git commit -m x');
+  assert.equal(res.decision, undefined);
+  assert.match(res.out.systemMessage, /c\.js:1/);
+});
+
+test('a hand-written secret-scan off with no confirmed log line is ignored', () => {
+  const s = sandbox({ handWritten: true, safety: (repo) => ({ global: { 'secret-scan': 'off' }, [`repo:${repo}/.git`]: { 'secret-scan': 'off' } }) });
+  s.stage('c.js', `${AWS}\n`);
+  asks(s.scan('git commit -m x'), 'hand-written off');
+});
+
+test('a repo switch keyed by another folder of the same name does not apply', () => {
+  const s = sandbox({ safety: () => ({ 'repo:shop-demo-api': { 'secret-scan': 'off' } }) });
+  s.stage('c.js', `${AWS}\n`);
+  asks(s.scan('git commit -m x'), 'name-only key');
+});
+
+test('push asks per scope; no second ask while the native ask rule matches', () => {
+  const plain = sandbox();
+  const res = plain.scan('git push');
+  assert.equal(res.decision, 'ask');
+  assert.match(res.reason, /push/);
+  assert.equal(sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } }).scan('git push').stdout, '');
+  assert.equal(sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } }).scan('git -C . push').decision, 'ask', 'the native rule does not match -C');
+  assert.equal(sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { push: 'auto' } }) }).scan('git push').stdout, '');
+  assert.equal(sandbox({ safety: () => ({ global: { push: 'off' } }) }).scan('git push').stdout, '');
+  assert.equal(sandbox({ safety: () => ({ global: { commit: 'ask' } }) }).scan('git commit -m x').decision, 'ask');
+  assert.equal(plain.scan('git commit -m x').stdout, '', 'commit defaults to auto');
+});
+
+test('untracked files: symlinks and folders are skipped; big or binary files ask by name', () => {
+  const { repo, scan } = sandbox();
+  symlinkSync(join(repo, 'nowhere'), join(repo, 'dangling'));
+  symlinkSync('/etc', join(repo, 'outside'));
+  const res = scan('git add . && git commit -m x');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, '');
+  const big = sandbox();
+  writeFileSync(join(big.repo, 'dump.sql'), 'x'.repeat(1100 * 1024));
+  const r1 = big.scan('git add . && git commit -m x');
+  assert.equal(r1.decision, 'ask');
+  assert.match(r1.reason, /dump\.sql/);
+  const bin = sandbox();
+  writeFileSync(join(bin.repo, 'blob.bin'), `a\0b ${AWS}`);
+  const r2 = bin.scan('git add . && git commit -m x');
+  assert.equal(r2.decision, 'ask');
+  assert.match(r2.reason, /blob\.bin/);
+});
+
+test('a git error never passes as a clean scan: the scanner exits 2', () => {
+  const { home, scan } = sandbox();
+  const gone = scan(`GIT_DIR=${join(home, 'none')}/.git git commit -m x`, home);
+  assert.equal(gone.code, 2);
+  assert.match(gone.stderr, /could not run/);
+  assert.equal(scan('git commit -m x', join(home, 'no-such-dir')).code, 2);
+});
+
+test('a commit in a repo with no commits yet is scanned', () => {
+  const home = tempDir();
+  const repo = join(home, 'fresh');
+  mkdirSync(repo);
+  git(repo, 'init', '-q');
+  writeFileSync(join(repo, 'k.txt'), `${AWS}\n`);
+  git(repo, 'add', 'k.txt');
+  const res = run('scripts/secret-scan.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c') }, input: JSON.stringify({ cwd: repo, tool_input: { command: 'git commit -am x' } }) });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /k\.txt:1/);
+  const push = run('scripts/secret-scan.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c'), }, input: JSON.stringify({ cwd: repo, tool_input: { command: 'git push origin main' } }) });
+  assert.equal(push.code, 0, push.stderr);
+});
