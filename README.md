@@ -11,12 +11,12 @@ A Claude Code plugin that keeps Claude on the job you asked for: a short page of
 
 ## /setup
 
-A plugin cannot ship permission rules, so `/setup` writes them into your own `settings.json` (`CLAUDE_CONFIG_DIR`, else `~/.claude`). Ask Claude to "set up onscope". It asks one question:
+A plugin cannot ship permission rules, so `/setup` writes them into your own `settings.json` (`CLAUDE_CONFIG_DIR`, else `~/.claude`). onscope runs Claude Code in auto mode; the safety lines rely on it. `/setup` sets `permissions.defaultMode` to `auto`, and the diff shows it when you had another mode. Ask Claude to "set up onscope". It asks one question:
 
 - **default:** commits run without asking; `git push` asks until you switch it.
 - **owner:** commits and plain `git push` run without asking. Force push stays blocked.
 
-It also adds auto-mode rules: no spending money, no production changes without `FULL CONTROL <project>`, no permanent deletes of your files (move them to the Trash instead), and nobody else's uncommitted work is swept up. Claude shows the exact diff first and writes only after your yes. The write is atomic and validated, keeps every key it does not manage (including `"$defaults"`), and leaves a backup at `settings.json.onscope-backup`. These rules stay in your settings if you remove the plugin; delete them by hand or restore the backup.
+It also adds auto-mode rules: no spending money (a hard line), no production changes unless your own message says `FULL CONTROL <project>`, no permanent deletes of your files (move them to the Trash instead), and nobody else's uncommitted work is swept up. Claude shows the exact diff first and writes only after your yes. The write is atomic and validated, keeps every key it does not manage (including `"$defaults"`), and leaves a backup at `settings.json.onscope-backup`. These rules stay in your settings if you remove the plugin; delete them by hand or restore the backup.
 
 ## rodu
 

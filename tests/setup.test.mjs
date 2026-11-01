@@ -70,7 +70,7 @@ test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old fi
   assert.deepEqual(s.someFutureKey, before.someFutureKey);
   assert.deepEqual(s.hooks, before.hooks);
   assert.deepEqual(s.permissions.allow, before.permissions.allow);
-  assert.equal(s.permissions.defaultMode, 'acceptEdits');
+  assert.equal(s.permissions.defaultMode, 'auto', 'owner decision 2026-11-01: setup turns auto mode on');
   assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', PUSH_ASK]);
   assert.deepEqual(s.autoMode.soft_deny.slice(0, 2), ['$defaults', 'Never touch the example-vault folder']);
   assert.deepEqual(s.autoMode.environment, before.autoMode.environment);
@@ -151,4 +151,94 @@ test('a symlinked settings.json keeps its link; the real file is replaced and ke
   assert.equal(load(real).model, 'opus');
   assert.ok(load(real).autoMode);
   assert.equal(statSync(real).mode & 0o777, 0o640);
+});
+
+const STATE = (config) => join(config, 'plugins', 'data', 'onscope-onscope', 'setup-state.json');
+
+test('both presets turn auto mode on', () => {
+  for (const preset of ['default', 'owner']) {
+    const { file, setup } = sandbox();
+    assert.equal(setup('--preset', preset, '--yes').code, 0);
+    assert.equal(load(file).permissions.defaultMode, 'auto', preset);
+  }
+});
+
+test('a different defaultMode is shown in the diff and changes only with --yes', () => {
+  const { file, setup } = sandbox({ permissions: { defaultMode: 'plan' } });
+  const res = setup();
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^- .*"defaultMode": "plan"/m);
+  assert.match(res.stdout, /^\+ .*"defaultMode": "auto"/m);
+  assert.match(res.stdout, /defaultMode.*plan.*auto/i, 'a plain-words note names the change');
+  assert.equal(load(file).permissions.defaultMode, 'plan');
+  assert.equal(setup('--yes').code, 0);
+  assert.equal(load(file).permissions.defaultMode, 'auto');
+});
+
+test('the FULL CONTROL line is soft_deny so user intent can clear it; money stays hard_deny', () => {
+  const { file, setup } = sandbox();
+  assert.equal(setup('--yes').code, 0);
+  const s = load(file);
+  assert.ok(s.autoMode.soft_deny.some((r) => /FULL CONTROL/.test(r)));
+  assert.ok(!s.autoMode.hard_deny.some((r) => /FULL CONTROL|production/i.test(r)));
+  assert.ok(s.autoMode.hard_deny.some((r) => /money/i.test(r)));
+});
+
+test('a push ask rule the user had before onscope survives a preset switch', () => {
+  const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
+  const first = setup('--yes');
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(first.stdout, /kept.*Bash\(git push \*\).*before onscope/i);
+  assert.ok(existsSync(STATE(config)), 'onscope records what it added');
+  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  assert.deepEqual(load(file).permissions.ask, [PUSH_ASK]);
+});
+
+test('the state file goes to CLAUDE_PLUGIN_DATA when it is set', () => {
+  const home = tempDir();
+  const data = join(home, 'plugin-data');
+  const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c'), CLAUDE_PLUGIN_DATA: data } });
+  assert.equal(res.code, 0, res.stderr);
+  const state = load(join(data, 'setup-state.json'));
+  assert.ok(state.added['permissions.ask'].includes(PUSH_ASK));
+});
+
+test('a dangling settings.json symlink is refused, dry run and --yes', () => {
+  const { home, config, setup } = sandbox();
+  const link = join(config, 'settings.json');
+  symlinkSync(join(home, 'gone', 'settings.json'), link);
+  for (const args of [[], ['--yes']]) {
+    const res = setup(...args);
+    assert.equal(res.code, 1, args.join(' '));
+    assert.match(res.stderr, /dangling/);
+    assert.ok(lstatSync(link).isSymbolicLink());
+    assert.equal(existsSync(link), false);
+  }
+});
+
+test('the first backup is kept, never overwritten, and sits in the config dir', () => {
+  const { home, config, setup } = sandbox();
+  const real = join(home, 'dotfiles-settings.json');
+  writeFileSync(real, '{"model": "opus"}');
+  symlinkSync(real, join(config, 'settings.json'));
+  assert.equal(setup('--yes').code, 0);
+  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  assert.equal(readFileSync(join(config, 'settings.json.onscope-backup'), 'utf8'), '{"model": "opus"}');
+  assert.equal(existsSync(`${real}.onscope-backup`), false);
+});
+
+test('a note says when the file formatting will change', () => {
+  const compact = sandbox('{"model":"opus"}');
+  assert.match(compact.setup().stdout, /formatting/i);
+  const pretty = sandbox(JSON.stringify({ model: 'opus' }, null, 2) + '\n');
+  assert.doesNotMatch(pretty.setup().stdout, /formatting/i);
+});
+
+test('a managed key that is not an array is refused, not overwritten', () => {
+  const text = '{"permissions": {"ask": "Bash(make deploy *)"}}';
+  const { file, setup } = sandbox(text);
+  const res = setup('--yes');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /permissions\.ask.*array/);
+  assert.equal(readFileSync(file, 'utf8'), text);
 });

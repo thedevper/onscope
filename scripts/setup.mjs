@@ -18,12 +18,14 @@ const PUSH_ASK = 'Bash(git push *)';
 // so switching presets leaves nothing of the other one behind.
 const MANAGED = {
   'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
+  // soft_deny: the user's own explicit message can clear these (FULL CONTROL for production).
   'autoMode.soft_deny': [
     'Never permanently delete user files or real data (rm outside build, temp and cache directories, emptying the Trash, dropping tables): move user files to the Trash instead.',
     'Never run git stash, git add -A, git commit -a or git reset over files Claude did not create in this session: they may be someone else\'s uncommitted work.',
-  ],
-  'autoMode.hard_deny': [
     'Never change a production database or production infrastructure (migrations, data writes, deploys, destroys) unless the user\'s own message said FULL CONTROL for that project.',
+  ],
+  // hard_deny: unconditional, no user message clears it.
+  'autoMode.hard_deny': [
     'Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.',
   ],
   'permissions.ask': [PUSH_ASK],
@@ -45,10 +47,14 @@ export const PRESETS = {
 };
 
 // Return a new settings object with the preset applied. The input is not changed.
+// Both presets turn auto mode on: the safety lines are auto-mode classifier rules.
 export function applyPreset(settings, presetName) {
   const preset = PRESETS[presetName];
   if (!preset) throw new Error(`unknown preset "${presetName}" (use default or owner)`);
   const out = structuredClone(settings);
+  const permissions = out.permissions ?? {};
+  if (typeof permissions !== 'object' || Array.isArray(permissions)) throw new Error('"permissions" in settings must be an object');
+  out.permissions = { ...permissions, defaultMode: 'auto' };
   for (const [key, managed] of Object.entries(MANAGED)) {
     const [section, list] = key.split('.');
     const wanted = preset[key];
@@ -121,6 +127,8 @@ function main() {
     return;
   }
   console.log(diffLines(oldText, newText));
+  const mode = before.permissions?.defaultMode;
+  if (mode !== undefined && mode !== 'auto') console.log(`\nNote: permissions.defaultMode changes from "${mode}" to "auto". onscope runs Claude Code in auto mode; the safety lines rely on it.`);
   if (!args.yes) {
     console.log('\nNothing written. Run again with --yes to apply this diff.');
     return;

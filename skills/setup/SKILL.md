@@ -7,6 +7,8 @@ description: Set up onscope on this machine - writes its safety lines (commits r
 
 Writes onscope's settings into the user's own `settings.json` (in `CLAUDE_CONFIG_DIR`, else `~/.claude`). A plugin cannot ship permission rules, so this is the one place they get written. They stay if the plugin is removed.
 
+onscope runs Claude Code in auto mode; the safety lines rely on it. Both presets set `permissions.defaultMode` to `auto`; if the user had another mode, say so in plain words before asking for the yes.
+
 1. **Ask one question, nothing else** (never ask about persona):
    - `default`: commits run without asking; `git push` asks every time until the user switches it.
    - `owner`: commits and plain `git push` both run without asking. Force push stays blocked.
