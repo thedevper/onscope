@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -28,12 +29,12 @@ test('hooks.json holds the 8 planned entries', () => {
   }
 });
 
-test('journal entries are async; only secret-scan and the broker block', () => {
+test('journal entries are async; secret-scan and the broker are the only sync tool hooks', () => {
   for (const h of handlers.filter((x) => script(x) === 'scripts/journal.mjs')) assert.equal(h.async, true, h.event);
   const scan = handlers.find((h) => h.event === 'PreToolUse');
   assert.equal(scan.matcher, 'Bash');
   assert.equal(scan.if, 'Bash(git *)');
-  assert.equal(scan.onFailure, 'block');
+  assert.equal(scan.onFailure, undefined, 'M1 stub must not fail closed; M4 adds block with the real scanner');
   const broker = handlers.find((h) => h.event === 'PermissionRequest');
   assert.equal(broker.matcher, '*');
   assert.equal(broker.timeout, 610);
@@ -52,5 +53,20 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
       assert.equal(res.stdout, '', file);
       assert.equal(res.stderr, '', file);
     }
+  }
+});
+
+test('no hook in M1 fails closed', () => {
+  for (const h of handlers) assert.notEqual(h.onFailure, 'block', `${h.event} must not block when it fails`);
+});
+
+test('with no node on PATH every hook command fails, and none is configured to block', () => {
+  const emptyPath = tempDir('onscope-nopath-');
+  for (const h of handlers) {
+    const args = h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
+    const res = spawnSync(h.command, args, { env: { PATH: emptyPath, HOME: tempDir() }, input: '{}', encoding: 'utf8' });
+    assert.equal(res.error?.code, 'ENOENT', `${h.event}: node must not be found`);
+    // A failing command hook with onFailure unset or "continue" does not block the action (hooks.md).
+    assert.ok(h.onFailure === undefined || h.onFailure === 'continue', `${h.event}: onFailure is ${h.onFailure}`);
   }
 });
