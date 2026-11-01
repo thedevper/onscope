@@ -1,6 +1,7 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
 //   summary [--since <date>]            prints {"reviews", "checks": {check: {fixed, dismissed, missed}}}
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -34,12 +35,16 @@ function now() {
   return `${local}${off < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
 }
 
-// The git top-level folder name: walk up to the folder holding .git; else the current folder.
+// The repository's name. The git common dir is shared by every worktree, so <repo>/.git names
+// the repo even from a linked worktree; otherwise the top-level folder, else the current folder.
 function repoName() {
-  for (let dir = process.cwd(); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.git'))) return basename(dir);
-    if (dirname(dir) === dir) return basename(process.cwd());
-  }
+  const rev = (arg) => {
+    const r = spawnSync('git', ['rev-parse', '--path-format=absolute', arg], { encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim() : '';
+  };
+  const common = rev('--git-common-dir');
+  if (basename(common) === '.git') return basename(dirname(common));
+  return basename(rev('--show-toplevel') || process.cwd());
 }
 
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
@@ -82,8 +87,11 @@ function add() {
 function summary() {
   // A date alone (YYYY, YYYY-MM or YYYY-MM-DD) means local midnight; new Date('2026-11-01') is UTC.
   const ymd = /^(\d{4})(?:-(\d\d))?(?:-(\d\d))?$/.exec(values.since ?? '');
-  const since = ymd ? new Date(+ymd[1], (+ymd[2] || 1) - 1, +ymd[3] || 1) : values.since ? new Date(values.since) : null;
+  const [y, m, d] = ymd ? [+ymd[1], +(ymd[2] ?? 1), +(ymd[3] ?? 1)] : [];
+  const since = ymd ? new Date(y, m - 1, d) : values.since ? new Date(values.since) : null;
   if (since && Number.isNaN(since.getTime())) fail('--since must be a date');
+  // Date rolls 2026-13 or 2026-02-31 over into the next month; a round trip catches it.
+  if (ymd && (since.getFullYear() !== y || since.getMonth() !== m - 1 || since.getDate() !== d)) fail(`--since ${values.since} is not a real date`);
   const reviews = new Set();
   const checks = {};
   const text = existsSync(file) ? readFileSync(file, 'utf8') : '';

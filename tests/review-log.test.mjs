@@ -170,15 +170,60 @@ test('a partial --since (YYYY or YYYY-MM) means local time too', () => {
   assert.deepEqual(Object.keys(sum('2026-11').checks), ['november']);
 });
 
-test('without --repo the repo is the git top-level folder name; --repo still wins', () => {
-  const { env, file } = setup();
-  const deep = join(env.HOME, 'shop-demo-api', 'src', 'deep');
-  mkdirSync(join(env.HOME, 'shop-demo-api', '.git'), { recursive: true });
-  mkdirSync(deep, { recursive: true });
-  const call = (args) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '1', ...args], {
-    cwd: deep, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8',
+// A real repo: git init, one commit. Identity comes from -c so the temp HOME needs no config.
+function gitRepo(dir, env) {
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', ...args], { cwd, env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  mkdirSync(join(dir, 'src', 'deep'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'a.txt'), 'a\n');
+  git(dir, 'init', '-q');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-qm', 'one');
+  return git;
+}
+
+function addFrom(cwd, env, args = []) {
+  return spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '1', ...args], {
+    cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8',
   });
-  assert.equal(call([]).status, 0);
-  assert.equal(call(['--repo', 'named']).status, 0);
+}
+
+test('without --repo the repo is the repository name, from any subfolder; --repo still wins', () => {
+  const { env, file } = setup();
+  const repo = join(env.HOME, 'shop-demo-api');
+  gitRepo(repo, env);
+  assert.equal(addFrom(join(repo, 'src', 'deep'), env).status, 0);
+  assert.equal(addFrom(join(repo, 'src', 'deep'), env, ['--repo', 'named']).status, 0);
   assert.deepEqual(lines(file).map((r) => r.repo), ['shop-demo-api', 'named']);
+});
+
+test('in a linked worktree the repo is the repository name, not the worktree folder', () => {
+  const { env, file } = setup();
+  const repo = join(env.HOME, 'shop-demo-api');
+  const git = gitRepo(repo, env);
+  const wt = join(env.HOME, 'wt-feature');
+  git(repo, 'worktree', 'add', '-q', wt);
+  const res = addFrom(join(wt, 'src'), env); // src holds a tracked file, so the worktree has it
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(lines(file).map((r) => r.repo), ['shop-demo-api']);
+});
+
+test('outside any repo the repo is the current folder name', () => {
+  const { env, file } = setup();
+  const dir = join(env.HOME, 'loose-folder');
+  mkdirSync(dir, { recursive: true });
+  assert.equal(addFrom(dir, { ...env, GIT_CEILING_DIRECTORIES: env.HOME }).status, 0);
+  assert.deepEqual(lines(file).map((r) => r.repo), ['loose-folder']);
+});
+
+test('--since with an out-of-range month or day is refused, not rolled over', () => {
+  const { env } = setup();
+  for (const bad of ['2026-13', '2026-00', '2026-02-31', '2026-11-00', '2026-04-31']) {
+    const res = run(LOG, { args: ['summary', '--since', bad], env });
+    assert.equal(res.code, 1, `${bad} is refused`);
+    assert.match(res.stderr, /^review log: --since/);
+  }
+  assert.equal(run(LOG, { args: ['summary', '--since', '2028-02-29'], env }).code, 0, 'a real leap day is fine');
 });
