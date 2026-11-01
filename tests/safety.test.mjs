@@ -1,10 +1,32 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
+import { runEntry } from './secret-scan-helpers.mjs';
+
+// The owner's way to loosen a line, end to end through the real hooks: the PreToolUse entry sees
+// `preview` run in a session, preview names the request, the owner's next prompt in that session
+// is a yes (UserPromptSubmit runs journal.mjs), then `set --yes`. `env` is used as given.
+let sessions = 0;
+const node = (script, env, args = [], input = '') => {
+  const res = spawnSync(process.execPath, [join(ROOT, 'scripts', script), ...args], { env: { PATH: process.env.PATH, ...env }, input, encoding: 'utf8' });
+  return { code: res.status, stdout: res.stdout, stderr: res.stderr };
+};
+function arm(env, args, session) {
+  const command = `node '${join(ROOT, 'scripts', 'safety.mjs')}' preview ${args.join(' ')}`;
+  runEntry({ env, input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: env.HOME || '/', tool_name: 'Bash', tool_input: { command } }) });
+  return node('safety.mjs', env, ['preview', ...args]);
+}
+const say = (env, session, prompt) => node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME || '/', prompt }));
+function ownerSet(env, ...args) {
+  const session = `test-session-${++sessions}`;
+  arm(env, args, session);
+  say(env, session, 'yes');
+  return node('safety.mjs', env, ['set', ...args, '--yes']);
+}
 
 const PUSH_ASK = 'Bash(git push *)';
 const gitq = (...args) => spawnSync('git', args, { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, encoding: 'utf8' });
@@ -26,13 +48,16 @@ function sandbox({ settings, folders = ['~/work/shop-demo-api'] } = {}) {
   if (settings) writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
   const safetyCli = (...args) => run('scripts/safety.mjs', { args, env });
+  const owner = (...args) => ownerSet(env, ...args);
   const key = `repo:${realpathSync(repo)}/.git`;
-  return { home, repo, key, env, domainFile, settingsFile, safetyFile, safetyCli };
+  const marksFile = join(data, 'safety.confirmed.json');
+  return { home, repo, key, env, domainFile, settingsFile, safetyFile, marksFile, safetyCli, owner };
 }
 
 const load = (file) => JSON.parse(readFileSync(file, 'utf8'));
 // The log lines `set` writes for each switch, so a written fixture counts as confirmed.
-const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })));
+const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: '0123456789abcdef' })));
+const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request })) });
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
@@ -60,16 +85,16 @@ test('preview (and set without --yes) shows the change and the settings diff and
   assert.equal(readFileSync(settingsFile, 'utf8'), before);
 });
 
-test('--yes stores the switch, logs the confirmed request by hash, and prints a quoted absolute undo line', () => {
-  const { repo, key, safetyFile, safetyCli } = sandbox();
-  const res = safetyCli('set', 'push', 'auto', '--scope', 'repo', '--cwd', repo, '--yes');
+test('the owner flow stores the switch, logs the confirmed request by its id, and prints a quoted absolute undo line', () => {
+  const { repo, key, safetyFile, owner } = sandbox();
+  const res = owner( 'push', 'auto', '--scope', 'repo', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   const s = load(safetyFile);
   assert.equal(s.version, 1);
   assert.equal(s.switches[key].push, 'auto');
   assert.equal(s.log.length, 1);
   const [entry] = s.log;
-  assert.deepEqual([entry.scope, entry.line, entry.from, entry.to, entry.by], [key, 'push', 'ask', 'auto', 'permission prompt']);
+  assert.deepEqual([entry.scope, entry.line, entry.from, entry.to, entry.by], [key, 'push', 'ask', 'auto', 'owner yes']);
   assert.match(entry.request, /^[0-9a-f]{16}$/);
   assert.match(entry.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
   assert.ok(res.stdout.includes(`node '${join(ROOT, 'scripts', 'safety.mjs')}' set 'push' 'ask' --scope '${key}' --yes`), res.stdout);
@@ -81,7 +106,7 @@ test('the printed undo line is one shell command whose words are exactly the val
   mkdirSync(repo, { recursive: true });
   gitq('init', '-q', repo);
   const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
-  const res = run('scripts/safety.mjs', { args: ['set', 'push', 'auto', '--scope', `repo:${repo}`, '--yes'], env });
+  const res = ownerSet(env, 'push', 'auto', '--scope', `repo:${repo}`);
   assert.equal(res.code, 0, res.stderr);
   const line = /\((node '.*--yes)\)\.$/m.exec(res.stdout)[1];
   const words = spawnSync('sh', ['-c', `printf '%s\\n' ${line.slice(5)}`], { cwd: home, encoding: 'utf8' }).stdout.trim().split('\n');
@@ -90,14 +115,14 @@ test('the printed undo line is one shell command whose words are exactly the val
 });
 
 test('repo scopes are keyed by the real git common dir: worktrees share it, a same-named clone does not', () => {
-  const { home, repo, key, safetyCli } = sandbox();
+  const { home, repo, key, safetyCli, owner } = sandbox();
   gitq('-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'i');
   const wt = join(home, 'wt', 'feature');
   gitq('-C', repo, 'worktree', 'add', '-q', wt);
   const clone = join(home, 'scratch', 'shop-demo-api');
   mkdirSync(clone, { recursive: true });
   gitq('init', '-q', clone);
-  assert.equal(safetyCli('set', 'push', 'auto', '--scope', `repo:${repo}`, '--yes').code, 0);
+  assert.equal(owner('push', 'auto', '--scope', `repo:${repo}`).code, 0);
   assert.match(safetyCli('show', '--cwd', wt).stdout, new RegExp(`push +auto +\\(${esc(key)}\\)`));
   assert.match(safetyCli('show', '--cwd', clone).stdout, /push +ask +\(default\)/);
 });
@@ -118,9 +143,9 @@ test('a dotfiles repo at HOME gives no repo scope to the folders under it', () =
 // and must give the same scope keys and the same HOME check.
 const swap = (p) => p.replace(/[a-z]/g, (c) => c.toUpperCase());
 test('a case-swapped path gives the same repo key and the same HOME check', () => {
-  const { home, repo, key, safetyFile, safetyCli } = sandbox();
+  const { home, repo, key, safetyFile, safetyCli, owner } = sandbox();
   const insensitive = existsSync(swap(repo));
-  const res = safetyCli('set', 'push', 'auto', '--scope', `repo:${swap(repo)}`, '--yes');
+  const res = owner('push', 'auto', '--scope', `repo:${swap(repo)}`);
   if (!insensitive) return assert.equal(res.code, 1, 'a case-sensitive volume has no such folder');
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(Object.keys(load(safetyFile).switches), [key]);
@@ -150,9 +175,10 @@ test('bad line, value or scope is refused and nothing is written', () => {
 });
 
 test('the most specific scope wins: repo over domain over global', () => {
-  const { repo, key, safetyFile, safetyCli } = sandbox();
+  const { repo, key, safetyFile, marksFile, safetyCli } = sandbox();
   const switches = { global: { push: 'ask', production: 'ask' }, 'domain:shop-demo': { push: 'off', production: 'auto' }, [key]: { push: 'auto' } };
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, domains: { 'shop-demo': [realpathSync(repo)] }, log: confirmedLog(switches) }));
+  writeFileSync(marksFile, marksFor(confirmedLog(switches)));
   const res = safetyCli('show', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`push +auto +\\(${esc(key)}\\)`));
@@ -161,8 +187,8 @@ test('the most specific scope wins: repo over domain over global', () => {
 });
 
 test('a domain switch snapshots its folders; later edits to domain.md change nothing', () => {
-  const { repo, home, domainFile, safetyFile, safetyCli } = sandbox();
-  assert.equal(safetyCli('set', 'production', 'auto', '--scope', 'domain:shop-demo', '--yes').code, 0);
+  const { repo, home, domainFile, safetyFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('production', 'auto', '--scope', 'domain:shop-demo').code, 0);
   assert.deepEqual(load(safetyFile).domains, { 'shop-demo': [realpathSync(repo)] });
   writeFileSync(domainFile, '---\nname: shop-demo\nfolders:\n  - /\n  - ~\n---\n');
   const other = join(home, 'elsewhere');
@@ -182,16 +208,16 @@ test('domain folders must be absolute, not / or the home folder, and hold no ":"
 
 test('an empty HOME never turns ~/x into /x', () => {
   const { env, safetyFile } = sandbox();
-  const res = spawnSync(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', 'production', 'auto', '--scope', 'domain:shop-demo', '--yes'], { env: { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR, HOME: '' }, encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
+  const res = ownerSet({ CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR, HOME: '' }, 'production', 'auto', '--scope', 'domain:shop-demo');
+  assert.equal(res.code, 0, res.stderr);
   const [folder] = load(safetyFile).domains['shop-demo'];
   assert.notEqual(folder, '/work/shop-demo-api');
   assert.ok(folder.startsWith(userInfo().homedir), folder);
 });
 
 test('every change is logged, and an unchanged value is not a change', () => {
-  const { safetyFile, safetyCli } = sandbox();
-  safetyCli('set', 'rm-trash', 'off', '--yes');
+  const { safetyFile, safetyCli, owner } = sandbox();
+  owner('rm-trash', 'off');
   safetyCli('set', 'rm-trash', 'ask', '--yes');
   const same = safetyCli('set', 'rm-trash', 'ask', '--yes');
   assert.match(same.stdout, /already/);
@@ -209,8 +235,8 @@ test('defaults: commit auto, push ask; push auto when /setup wrote the owner pre
 });
 
 test('the mirror: a repo push auto drops the global ask rule and names the repo path in auto-mode prose', () => {
-  const { repo, settingsFile, safetyCli } = sandbox({ settings: { model: 'opus', permissions: { ask: [PUSH_ASK, 'Bash(make deploy *)'] } } });
-  const res = safetyCli('set', 'push', 'auto', '--scope', 'repo', '--cwd', repo, '--yes');
+  const { repo, settingsFile, owner } = sandbox({ settings: { model: 'opus', permissions: { ask: [PUSH_ASK, 'Bash(make deploy *)'] } } });
+  const res = owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   const s = load(settingsFile);
   assert.equal(s.model, 'opus');
@@ -220,8 +246,8 @@ test('the mirror: a repo push auto drops the global ask rule and names the repo 
 });
 
 test('the mirror: global push ask keeps the ask rule; switching back removes the repo prose', () => {
-  const { repo, settingsFile, safetyCli } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
-  safetyCli('set', 'push', 'auto', '--scope', 'repo', '--cwd', repo, '--yes');
+  const { repo, settingsFile, safetyCli, owner } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
   safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes');
   const s = load(settingsFile);
   assert.deepEqual(s.permissions.ask, [PUSH_ASK]);
@@ -229,8 +255,8 @@ test('the mirror: global push ask keeps the ask rule; switching back removes the
 });
 
 test('the mirror: FULL CONTROL is production auto for the domain, in auto-mode prose with its snapshot folders', () => {
-  const { repo, settingsFile, safetyCli } = sandbox();
-  const res = safetyCli('set', 'production', 'auto', '--scope', 'domain:shop-demo', '--yes');
+  const { repo, settingsFile, owner } = sandbox();
+  const res = owner('production', 'auto', '--scope', 'domain:shop-demo');
   assert.equal(res.code, 0, res.stderr);
   const allow = load(settingsFile).autoMode.allow;
   assert.ok(allow.some((r) => /FULL CONTROL/.test(r) && r.includes(`project shop-demo (folders ${realpathSync(repo)})`)), JSON.stringify(allow));
@@ -243,7 +269,7 @@ test('the mirror: global production auto removes the production soft_deny line /
   assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
   const hasProd = () => load(join(config, 'settings.json')).autoMode.soft_deny.some((r) => /production/.test(r));
   assert.equal(hasProd(), true);
-  assert.equal(run('scripts/safety.mjs', { args: ['set', 'production', 'auto', '--yes'], env }).code, 0);
+  assert.equal(ownerSet(env, 'production', 'auto').code, 0);
   assert.equal(hasProd(), false);
   assert.equal(run('scripts/safety.mjs', { args: ['set', 'production', 'ask', '--yes'], env }).code, 0);
   assert.equal(hasProd(), true);
@@ -258,23 +284,73 @@ test('a settings file it cannot write leaves safety.json untouched', () => {
   assert.equal(existsSync(safetyFile), false);
 });
 
-test('a loosening entry counts only with its confirmed log line; hand-written ones are ignored', () => {
-  const { repo, key, safetyFile, safetyCli } = sandbox();
-  const confirmed = { at: '2026-11-01T10:00:00+07:00', scope: key, line: 'push', from: 'ask', to: 'auto', by: 'permission prompt', request: '0123456789abcdef' };
+test('a loosening entry counts only with the owner-yes mark for its request; a log line alone is ignored', () => {
+  const { repo, key, safetyFile, marksFile, safetyCli } = sandbox();
+  const line = { at: '2026-11-01T10:00:00+07:00', scope: key, line: 'push', from: 'ask', to: 'auto', by: 'owner yes', request: '0123456789abcdef' };
+  const mark = JSON.parse(marksFor([line])).marks[0];
   const cases = [
-    [{ global: { push: 'auto' } }, [], /push +ask +\(default\)/],
-    [{ [key]: { push: 'off' } }, [{ ...confirmed, to: 'off', by: 'owner message' }], /push +ask +\(default\)/],
-    [{ [key]: { push: 'off' } }, [{ ...confirmed, to: 'off', request: 'nothex' }], /push +ask +\(default\)/],
-    [{ [key]: { push: 'off' } }, [confirmed], /push +ask +\(default\)/],
-    [{ [key]: { push: 'auto' } }, [confirmed], /push +auto +\(repo:/],
-    [{ global: { commit: 'ask' } }, [], /commit +ask +\(global\)/],
+    [{ global: { push: 'auto' } }, [], [], /push +ask +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [line], [], /push +ask +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [line], [{ ...mark, request: 'fedcba9876543210' }], /push +ask +\(default\)/],
+    [{ [key]: { push: 'off' } }, [{ ...line, to: 'off' }], [mark], /push +ask +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [line], [mark], /push +auto +\(repo:/],
+    [{ global: { commit: 'ask' } }, [], [], /commit +ask +\(global\)/],
   ];
-  for (const [switches, log, want] of cases) {
+  for (const [switches, log, marks, want] of cases) {
     writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log }));
-    assert.match(safetyCli('show', '--cwd', repo).stdout, want, JSON.stringify({ switches, log }));
+    writeFileSync(marksFile, JSON.stringify({ marks }));
+    assert.match(safetyCli('show', '--cwd', repo).stdout, want, JSON.stringify({ switches, log, marks }));
   }
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' } }, log: [] }));
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /ignored: no confirmed log line/);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /ignored: the owner did not confirm it/);
+});
+
+test('set refuses to loosen a line until the owner answers yes in the session that ran preview', () => {
+  const { env, safetyFile, safetyCli } = sandbox();
+  const refused = safetyCli('set', 'push', 'auto', '--yes');
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.match(refused.stderr, /the owner has not confirmed/);
+  assert.equal(existsSync(safetyFile), false);
+  const args = ['push', 'auto', '--scope', 'global'];
+  const pre = arm(env, args, 'session-a');
+  assert.match(pre.stdout, /answer yes/);
+  say(env, 'session-b', 'yes');
+  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'a yes typed in another session confirms nothing');
+  arm(env, args, 'session-a');
+  say(env, 'session-a', 'what does this change?');
+  say(env, 'session-a', 'yes');
+  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'only the very next prompt counts');
+  arm(env, args, 'session-a');
+  say(env, 'session-a', 'yes');
+  assert.equal(safetyCli('set', 'push', 'off', '--scope', 'global', '--yes').code, 2, 'the yes is for the previewed value only');
+  const ok = safetyCli('set', ...args, '--yes');
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.match(safetyCli('show').stdout, /push +auto +\(global\)/);
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes').code, 0, 'tightening needs no yes');
+  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'a yes is used once');
+});
+
+test('Thai and short English yes answers confirm; anything longer does not', () => {
+  for (const [prompt, ok] of [['ใช่', true], ['ยืนยันครับ', true], ['OK.', true], ['yes please', true], ['yes, and also delete the logs', false], ['no', false]]) {
+    const { env, safetyCli } = sandbox();
+    arm(env, ['rm-trash', 'off'], 's');
+    say(env, 's', prompt);
+    assert.equal(safetyCli('set', 'rm-trash', 'off', '--yes').code, ok ? 0 : 2, prompt);
+  }
+});
+
+test('a copy of safety.mjs refuses to run: under another name, or outside the plugin folder', () => {
+  const { env, safetyFile } = sandbox();
+  const copy = join(tempDir(), 'plugin');
+  cpSync(ROOT, copy, { recursive: true, filter: (src) => !/[/\\](\.git|node_modules|evals)([/\\]|$)/.test(src.slice(ROOT.length)) });
+  renameSync(join(copy, 'scripts', 'safety.mjs'), join(copy, 'scripts', 'sw.mjs'));
+  const renamed = spawnSync(process.execPath, [join(copy, 'scripts', 'sw.mjs'), 'set', 'production', 'auto', '--yes'], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' });
+  assert.equal(renamed.status, 2, renamed.stderr);
+  assert.match(renamed.stderr, /only the plugin's own safety\.mjs/);
+  renameSync(join(copy, 'scripts', 'sw.mjs'), join(copy, 'scripts', 'safety.mjs'));
+  const moved = spawnSync(process.execPath, [join(copy, 'scripts', 'safety.mjs'), 'set', 'production', 'auto', '--yes'], { env: { PATH: process.env.PATH, ...env, CLAUDE_PLUGIN_ROOT: ROOT }, encoding: 'utf8' });
+  assert.equal(moved.status, 2, moved.stderr);
+  assert.equal(existsSync(safetyFile), false);
 });
 
 test('preview still shows the change and the undo line when settings.json cannot be read', () => {
@@ -294,7 +370,7 @@ test('preview still shows the change and the undo line when settings.json cannot
 });
 
 test('show lists the history', () => {
-  const { repo, safetyCli } = sandbox();
-  safetyCli('set', 'secret-scan', 'off', '--scope', 'repo', '--cwd', repo, '--yes');
-  assert.match(safetyCli('show').stdout, /repo:\S+\/\.git +secret-scan ask → off \(permission prompt\)/);
+  const { repo, safetyCli, owner } = sandbox();
+  owner('secret-scan', 'off', '--scope', 'repo', '--cwd', repo);
+  assert.match(safetyCli('show').stdout, /repo:\S+\/\.git +secret-scan ask → off \(owner yes\)/);
 });

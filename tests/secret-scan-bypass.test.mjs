@@ -125,3 +125,43 @@ test('a git add through a case-swapped path still counts for the commit (native 
   mkdirSync(join(repo, 'sub'), { recursive: true });
   asks(scan(`git -C ${swapped} add . && git commit -m x`), 'case-swapped add');
 });
+
+test('a computed program word or a git-core binary that may run git scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['$(echo git) commit -m x', '`which git` commit -m x', '"$(which git)" commit -m x', '/usr/libexec/git-core/git-commit -m x', 'git-commit -m x', 'git-push origin main']) asks(scan(cmd), cmd);
+});
+
+// A repo whose only secret is in an ignored .env, as in most real repos.
+function ignoredEnv() {
+  const s = sandbox();
+  writeFileSync(join(s.repo, '.gitignore'), '.env\n');
+  writeFileSync(join(s.repo, '.env'), `KEY=${AWS}\n`);
+  git(s.repo, 'add', '.gitignore');
+  git(s.repo, 'commit', '-q', '-m', 'ignore');
+  return s;
+}
+
+test('rtk, brew/apt/man/which/npm/pip naming git, and command -p do not ask about ignored files', () => {
+  const { scan } = ignoredEnv();
+  for (const cmd of ['rtk git status', 'rtk proxy git status', 'brew info git', 'brew install git', 'apt-get install git', 'man git', 'which git', 'npm i git', 'pip install git', 'command -p git status', 'mytool git status']) {
+    const res = scan(cmd);
+    assert.equal(res.code, 0, `${cmd}: ${res.stderr}`);
+    assert.equal(res.stdout, '', cmd);
+  }
+  asks(scan('mytool git add -f .env'), 'an uncertain line with -f scans ignored files too');
+});
+
+test('pinned: push --repo, --receive-pack and --exec go wide', () => {
+  for (const cmd of ['git push --repo origin main', 'git push --receive-pack=git-receive-pack origin main', 'git push --exec git-receive-pack origin main']) {
+    const { scan } = remoteRepo();
+    asks(scan(cmd), cmd);
+  }
+});
+
+test('pinned: wrapper flag tables (nice -n takes a value; command -p does not) keep the narrow scan', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  writeFileSync(join(repo, 'untracked.txt'), `${AWS}\n`);
+  for (const cmd of ['nice -n 5 git commit -m x', 'command -p git commit -m x', 'rtk git commit -m x']) assert.equal(scan(cmd).stdout, '', cmd);
+});

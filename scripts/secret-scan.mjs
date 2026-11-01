@@ -14,6 +14,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { readStdin } from './lib/io.mjs';
 import { settingsPath } from './lib/paths.mjs';
+import { arm } from './safety-confirm.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
 // The scanner owns its patterns: vendor-prefixed shapes, then key = value, Bearer and a YAML key
@@ -61,10 +62,12 @@ const BUILTIN = new Set(
 );
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
 // Wrappers that run their argument as the command, with the flags that take a value.
-const WRAPPERS = { command: /^-p$/, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain|log)$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/ };
-const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'which', 'type', 'whereis', 'help']);
+const WRAPPERS = { command: null, rtk: null, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain|log)$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/ };
+// Programs that only name git as an argument (search it, document it, install it); they never run it.
+const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'info', 'whatis', 'which', 'type', 'whereis', 'help', 'brew', 'port', 'apt', 'apt-get', 'dnf', 'yum', 'apk', 'npm', 'yarn', 'pnpm', 'pip', 'pip3']);
 const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'install', 'dd', 'unzip', 'tar', 'scp']);
-const gitWord = (t) => basename(t) === 'git' || /(^|[\s;&|(`/])git(\s|$)/.test(t);
+// git itself, or a git-core binary (git-commit, git-push) that runs the same step.
+const gitWord = (t) => /^git(-[a-z-]+)?$/.test(basename(t)) || /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
 
 // Split a shell line into simple commands, each a list of words { t: text without quotes,
 // dyn: holds an unquoted or double-quoted $ or backtick }. Quotes and $( ) nesting are honoured.
@@ -155,6 +158,7 @@ function unwrap(words, env) {
     } else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return { w: [] };
       w.shift();
+      if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
       const val = WRAPPERS[a];
       while (w[0]?.t.startsWith('-') || (a === 'env' && /^[A-Za-z_]\w*=/.test(w[0]?.t ?? ''))) {
         const f = w.shift();
@@ -198,12 +202,14 @@ export function gitActions(command, cwd) {
   const stack = [];
   let blind = '';
   let unsure = false;
+  // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
+  const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
   for (const seg of segments(command)) {
     const env = {};
     const u = unwrap(seg.words, env);
     const ctx = { dir, env };
     const anyGit = seg.words.some((x) => gitWord(x.t));
-    const uncertain = () => actions.push({ kind: 'any', ctx: { dir, env: {} } });
+    const uncertain = () => actions.push({ kind: 'any', ctx: { dir, env: {} }, force });
     if (u.uncertain) {
       if (anyGit || unsure) uncertain();
       continue;
@@ -230,7 +236,8 @@ export function gitActions(command, cwd) {
       continue;
     }
     if (prog.dyn || name !== 'git') {
-      if ((prog.dyn && unsure) || (anyGit && !KNOWN_SAFE.has(name))) uncertain();
+      const safe = KNOWN_SAFE.has(name) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
+      if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || (anyGit && !safe)) uncertain();
       else if (/(^|[^<&0-9])>(?![>&]?\s*\/dev\/null)/.test(seg.raw.replace(/'[^']*'|"[^"]*"/g, '')) || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
       continue;
     }
@@ -381,7 +388,7 @@ function pushRevs(ctx, args) {
     else if (a.t === '--mirror') revs.add('--all');
     else if (/^--(tags|follow-tags)$/.test(a.t)) revs.add('--tags');
     else if (/^(-d|--delete)$/.test(a.t)) del = true;
-    else if (/^(--repo|-o|--push-option|--receive-pack|--exec)$/.test(a.t)) wide = true;
+    else if (/^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t)) wide = true;
     else if (!a.t.startsWith('-')) positional.push(a.t);
   }
   const specs = positional.slice(1);
@@ -444,7 +451,7 @@ function scan(action) {
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', '--remotes']));
   }
   if (action.kind === 'commit' || everything) {
-    const add = everything ? { force: true, specs: null } : action.added.get(repoKey(ctx));
+    const add = everything ? { force: action.force, specs: null } : action.added.get(repoKey(ctx));
     diffs.push(git(ctx, ['diff', '--cached', ...DIFF]));
     if (everything || action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
     else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
@@ -505,7 +512,12 @@ function main(input) {
 }
 
 try {
-  main(await readStdin());
+  const input = await readStdin();
+  // A safety.mjs preview run in this session: the owner's next prompt may confirm it.
+  try {
+    arm(input);
+  } catch {}
+  main(input);
 } catch (err) {
   if (err instanceof OutOfTime) {
     // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.

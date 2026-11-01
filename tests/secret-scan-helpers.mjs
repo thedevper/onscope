@@ -20,8 +20,8 @@ export const git = (cwd, ...args) => {
   return res.stdout;
 };
 
-// A written safety.json counts only with the log lines `set` writes; handWritten leaves them out.
-const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })));
+// A written safety.json counts only with the log lines `set` writes and the owner's yes marks; handWritten leaves both out.
+const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: '0123456789abcdef' })));
 
 export function sandbox({ safety, settings, name = 'shop-demo-api', handWritten = false } = {}) {
   const home = tempDir();
@@ -38,7 +38,10 @@ export function sandbox({ safety, settings, name = 'shop-demo-api', handWritten 
   git(repo, 'commit', '-q', '-m', 'init');
   if (safety) {
     const switches = safety(realpathSync(repo));
-    writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches, log: handWritten ? [] : confirmedLog(switches) }));
+    const log = handWritten ? [] : confirmedLog(switches);
+    writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches, log }));
+    // The owner's yes for each logged request, as the UserPromptSubmit hook writes it.
+    writeFileSync(join(data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request })) }));
   }
   if (settings) writeFileSync(join(config, 'settings.json'), JSON.stringify(settings));
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config };

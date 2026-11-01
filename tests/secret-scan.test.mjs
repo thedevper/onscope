@@ -120,7 +120,7 @@ test('a git alias is resolved through git config', () => {
   asks(scan('git save'), 'shell alias: scan everything');
 });
 
-test('a line that cannot be parsed with certainty scans everything, ignored files included', () => {
+test('a line that cannot be parsed with certainty scans everything; ignored files only when it forces', () => {
   const { repo, scan } = sandbox();
   writeFileSync(join(repo, 'README.md'), `${AWS}\n`);
   asks(scan('sh -c "git commit -am x"'), 'sh -c tracked');
@@ -128,7 +128,10 @@ test('a line that cannot be parsed with certainty scans everything, ignored file
   writeFileSync(join(b.repo, '.gitignore'), 'local/\n');
   mkdirSync(join(b.repo, 'local'));
   writeFileSync(join(b.repo, 'local', 'key.txt'), `${AWS}\n`);
-  for (const cmd of ['bash -c "git add -f local && git commit -m x"', 'eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) asks(b.scan(cmd), cmd);
+  asks(b.scan('bash -c "git add -f local && git commit -m x"'), 'forced add');
+  for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) assert.equal(b.scan(cmd).stdout, '', `${cmd}: an ignored file alone is not scanned`);
+  writeFileSync(join(b.repo, 'new.txt'), `${AWS}\n`);
+  for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) asks(b.scan(cmd), cmd);
 });
 
 test('.gitattributes cannot hide added lines as binary or through a textconv driver', () => {
