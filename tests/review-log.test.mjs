@@ -9,8 +9,8 @@ const ISO_ZONE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?[+-]\d\d:\d\d$/;
 
 function setup() {
   const home = tempDir();
-  const data = join(home, 'data');
-  return { env: { HOME: home, CLAUDE_PLUGIN_DATA: data }, file: join(data, 'review-log.jsonl') };
+  const cfg = join(home, 'cfg');
+  return { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg }, file: join(cfg, 'onscope', 'review-log.jsonl') };
 }
 
 const add = (env, args, findings) => run(LOG, { args: ['add', ...args], env, input: JSON.stringify(findings) });
@@ -67,12 +67,14 @@ test('a finding is kept to one line, and one holding a credential shape is dropp
   assert.match(res.stderr, /dropped/);
 });
 
-test('without CLAUDE_PLUGIN_DATA the log goes to the plugin data dir in the config dir', () => {
+test('the log goes to <config dir>/onscope even when CLAUDE_PLUGIN_DATA is set', () => {
   const home = tempDir();
   const cfg = join(home, 'cfg');
-  const res = add({ HOME: home, CLAUDE_CONFIG_DIR: cfg }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_DATA: join(home, 'plugin-data') };
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
   assert.equal(res.code, 0, res.stderr);
-  assert.equal(lines(join(cfg, 'plugins', 'data', 'onscope-onscope', 'review-log.jsonl')).length, 1);
+  assert.equal(lines(join(cfg, 'onscope', 'review-log.jsonl')).length, 1);
+  assert.equal(existsSync(join(home, 'plugin-data')), false);
 });
 
 test('summary counts reviews and outcomes per check, optionally since a date', () => {
@@ -103,7 +105,7 @@ test('an unwritable data dir gives one plain error line, not a stack trace', () 
   const home = tempDir();
   const blocker = join(home, 'not-a-dir');
   writeFileSync(blocker, '');
-  const res = add({ HOME: home, CLAUDE_PLUGIN_DATA: join(blocker, 'data') }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  const res = add({ HOME: home, CLAUDE_CONFIG_DIR: blocker }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
   assert.equal(res.code, 1);
   assert.match(res.stderr, /^review log: could not write /);
   assert.doesNotMatch(res.stderr, /at .*log\.mjs/);

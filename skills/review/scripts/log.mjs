@@ -1,4 +1,4 @@
-// The review log: one JSONL line per finding in <plugin data>/review-log.jsonl.
+// The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
 //   summary [--since <date>]            prints {"reviews", "checks": {check: {fixed, dismissed, missed}}}
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';

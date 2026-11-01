@@ -21,7 +21,7 @@ Read it from what the diff touches (paths, size, risky areas), never from a scor
 | 1 quick | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent |
 | 2 deep | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review`; the full test suite; the lens agent |
 
-Open the report with the depth, by number and name, as its own line: `Review depth <n> (<name>): <the reason, read from the diff>`. Keep that line even in a plain-words reply.
+Open the report with the depth, by number and name, as its own plain line (no bold or other markup around it): `Review depth <n> (<name>): <the reason, read from the diff>`. Keep that line even in a plain-words reply.
 
 ## 3. Run it
 Do every item the depth row lists. One you skip or cannot run is named in the report as skipped.
@@ -40,7 +40,7 @@ After the depth line, one line per finding: name the bug in plain words (for exa
 ## 6. Log every finding
 One call per review, so its findings share one date:
 ```bash
-CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" add --repo <repo folder name> --depth <0|1|2> <<'JSON'
+node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" add --repo <repo folder name> --depth <0|1|2> <<'JSON'
 [{"check": "off-by-one", "finding": "pagination loop reads one past the end", "outcome": "fixed"}]
 JSON
 ```
@@ -48,10 +48,10 @@ JSON
 - `outcome` is `fixed`, `dismissed` (looked real, was not) or `missed`.
 - **missed:** when a bug turns up later that a review should have caught, log it with outcome `missed` and the depth that change got.
 - A review with no findings writes nothing.
-- If the script cannot write (a sandboxed session cannot write the plugin data dir), say so in one line; the review still stands.
+- If the script cannot write (a sandboxed session cannot write the onscope data dir), say so in one line; the review still stands.
 
 ## 7. Self-tune (monthly, or after 30 reviews)
-1. Run `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" summary --since <date of the last tune note>`.
+1. Run `node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" summary --since <date of the last tune note>`.
 2. Retire a check that only ever produced `dismissed`.
 3. Add a check for every `missed` pattern, worded from the real incident.
 4. Move a change type down a depth when deeper reviews of it never found anything real; move it up after a `missed`.
