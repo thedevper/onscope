@@ -23,12 +23,15 @@ import { shellWords } from './shell-words.mjs';
 export const pendingPath = () => join(dataDir(), 'safety.pending.json');
 export const marksPath = () => join(dataDir(), 'safety.confirmed.json');
 const WINDOW = 15 * 60 * 1000;
+// Pending state is disposable: a missing or unparseable file is empty (the next save repairs it), but
+// a file that cannot be read (EACCES, EPERM: a sandbox hides the folder) throws, never reads as empty.
 const read = (path) => {
   try {
-    const v = readJson(path);
+    const v = readJsonStrict(path);
     return v && typeof v === 'object' ? v : {};
-  } catch {
-    return {};
+  } catch (err) {
+    if (err.code === 'EPARSE') return {};
+    throw err;
   }
 };
 const pending = () => {
@@ -74,7 +77,12 @@ export function note(input) {
   const cmds = shellWords(command);
   const w = cmds[0]?.w.map((x) => x.t) ?? [];
   if (cmds.length !== 1 || w[0] !== 'node' || basename(w[1] ?? '') !== 'safety.mjs' || !/^(preview|set)$/.test(w[2] ?? '')) return;
-  const p = pending();
+  let p;
+  try {
+    p = pending();
+  } catch {
+    return; // unreadable from here: the hook records nothing, and preview says why
+  }
   if (w[2] === 'preview') p.sessions[sid] = { armed: Date.now(), args: argsKey(w.slice(3)) };
   else p.sets[argsKey(w.slice(3))] = { session: sid, at: Date.now() };
   save(p);

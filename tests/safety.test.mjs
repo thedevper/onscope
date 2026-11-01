@@ -520,3 +520,47 @@ test('the marks file is written under a lock: a held lock stops a yes from being
   say(lockedEnv, session, 'yes', transcript(pre.stdout));
   assert.equal(existsSync(marksFile), false, 'no mark was written while the lock was held');
 });
+
+test('a preview nothing can confirm hands out no set --yes command, and the armed readable path still does', () => {
+  const { env, safetyCli } = sandbox();
+  const args = ['push', 'auto', '--scope', 'global'];
+  const bare = safetyCli('preview', ...args); // no hook saw it: not run inside a Claude Code session
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.match(bare.stdout, /global: push ask → auto/);
+  assert.match(bare.stdout, /Nothing written/);
+  assert.match(bare.stdout, /nothing can record a yes from here/);
+  assert.match(bare.stdout, /Undo .*set push back to ask/);
+  assert.doesNotMatch(bare.stdout.slice(bare.stdout.indexOf('Nothing written')), /--yes|safety\.mjs/);
+  const armed = arm(env, args, 'test-session-armed');
+  assert.equal(armed.code, 0, armed.stderr);
+  assert.match(armed.stdout, /confirm push auto global \(request [0-9a-f]{16}\)/);
+  assert.match(armed.stdout, /Apply it with: node .* set 'push' 'auto' --scope 'global' --yes/);
+});
+
+test('a preview that cannot read its state says so, exits 2, proposes nothing and hands out no --yes', () => {
+  const { env, home } = sandbox();
+  const data = join(home, 'config', 'onscope');
+  const args = ['push', 'auto', '--scope', 'global'];
+  if (userInfo().uid === 0) return;
+  const pending = join(data, 'safety.pending.json');
+  writeFileSync(pending, '{}');
+  chmodSync(pending, 0o000); // the pending file is there but unreadable
+  try {
+    const res = arm(env, args, 'test-session-eperm');
+    assert.equal(res.code, 2, res.stderr);
+    assert.match(res.stderr, /safety\.pending\.json could not be read \(EACCES\)/);
+    assert.doesNotMatch(res.stdout, /--yes|confirm push/);
+  } finally {
+    chmodSync(pending, 0o600);
+  }
+  chmodSync(data, 0o000); // the whole onscope folder is hidden, as in a sandbox
+  try {
+    const res = node('safety.mjs', env, ['preview', ...args]);
+    assert.equal(res.code, 2, res.stderr);
+    assert.match(res.stderr, /could not be read \(EACCES\)/);
+    assert.doesNotMatch(res.stdout, /--yes|confirm push/);
+    assert.equal(node('safety.mjs', env, ['show']).code, 1, 'show fails closed too');
+  } finally {
+    chmodSync(data, 0o755);
+  }
+});

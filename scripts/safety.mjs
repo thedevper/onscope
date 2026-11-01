@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, wr
 import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
+import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
@@ -30,12 +30,15 @@ const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /produc
 
 export const safetyPath = () => join(dataDir(), 'safety.json');
 
-// A missing or unreadable safety.json counts as empty: every line at its default.
+// A missing or unparseable safety.json counts as empty: every line at its default. One that cannot be
+// read (EACCES, EPERM) throws "could not be read (<code>)": it never reads as empty.
 export function readSafety() {
   try {
-    const s = readJson(safetyPath());
+    const s = readJsonStrict(safetyPath());
     if (s && typeof s.switches === 'object' && Array.isArray(s.log)) return s;
-  } catch {}
+  } catch (err) {
+    if (err.code !== 'EPARSE') throw err;
+  }
   return { version: 1, switches: {}, log: [] };
 }
 
@@ -43,7 +46,7 @@ function readSettings() {
   const path = settingsPath();
   if (isDanglingLink(path)) throw new Error(`${path} is a dangling symlink; fix or remove the link first`);
   const seen = existsSync(path) ? statSync(path) : undefined;
-  const settings = readJson(path) ?? {};
+  const settings = readJsonStrict(path) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings) || settings === null) throw new Error(`${path} must hold a JSON object`);
   return { path, seen, settings };
 }
@@ -277,7 +280,13 @@ function set(args, write, key) {
     if (write) throw err;
     unread = err;
   }
-  const state = readSafety();
+  let state;
+  try {
+    state = readSafety();
+  } catch (err) {
+    console.error(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+    process.exit(2);
+  }
   const next = structuredClone(state);
   // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
   const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
@@ -310,8 +319,18 @@ function set(args, write, key) {
   else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
   if (!write) {
     if (loosens) {
-      const asked = propose({ request, scope, line, to: value }, key);
-      console.log(asked ? `\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})` : '\nThis preview did not run inside a Claude Code session, so no answer yes can confirm it.');
+      let asked;
+      try {
+        asked = propose({ request, scope, line, to: value }, key);
+      } catch (err) {
+        console.error(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+        process.exit(2);
+      }
+      if (!asked) {
+        console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+        return;
+      }
+      console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
     }
     console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
     return;
