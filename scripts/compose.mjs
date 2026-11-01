@@ -12,6 +12,9 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, projectRoot } from './lib/paths.mjs';
 
+// A thrown rule (a bad CLAUDE_CONFIG_DIR, an unreadable file) is the user's to fix: one line, no stack.
+process.on('uncaughtException', (e) => fail(e.message));
+
 const TRAITS = {
   length: {
     silent: 'Length: one line when that is enough; let the code and the diff speak. No preamble, no recap.',

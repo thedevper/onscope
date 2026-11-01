@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
 
 const PUSH_ASK = 'Bash(git push *)';
+const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
 
 // A temp home with its own config dir; returns paths and a runner bound to them.
 function sandbox(initial) {
@@ -46,7 +47,7 @@ test('--yes on a fresh config writes the default preset with "$defaults" first',
     assert.equal(s.autoMode[list][0], '$defaults', list);
     assert.ok(s.autoMode[list].length > 1, list);
   }
-  assert.deepEqual(s.permissions.ask, [PUSH_ASK]);
+  assert.deepEqual(s.permissions.ask, [PUSH_ASK, ...INSTALL_ASK]);
   assert.ok(s.autoMode.allow.some((r) => /commit/.test(r)));
   assert.ok(!s.autoMode.allow.some((r) => /push/.test(r)), 'default preset must not allow push');
 });
@@ -71,7 +72,7 @@ test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old fi
   assert.deepEqual(s.hooks, before.hooks);
   assert.deepEqual(s.permissions.allow, before.permissions.allow);
   assert.equal(s.permissions.defaultMode, 'auto', 'owner decision 2026-11-01: setup turns auto mode on');
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', PUSH_ASK]);
+  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', PUSH_ASK, ...INSTALL_ASK]);
   assert.deepEqual(s.autoMode.soft_deny.slice(0, 2), ['$defaults', 'Never touch the example-vault folder']);
   assert.deepEqual(s.autoMode.environment, before.autoMode.environment);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), originalText);
@@ -89,12 +90,12 @@ test('owner preset: push runs without asking; switching presets leaves nothing o
   const { file, setup } = sandbox({ permissions: { ask: ['Bash(make deploy *)'] } });
   assert.equal(setup('--preset', 'owner', '--yes').code, 0);
   let s = load(file);
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)']);
+  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...INSTALL_ASK]);
   assert.ok(s.autoMode.allow.some((r) => /push/.test(r)));
 
   assert.equal(setup('--preset', 'default', '--yes').code, 0);
   s = load(file);
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', PUSH_ASK]);
+  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...INSTALL_ASK, PUSH_ASK], 'entries added later go last');
   assert.ok(!s.autoMode.allow.some((r) => /push/.test(r)));
 });
 
@@ -196,7 +197,7 @@ test('a push ask rule the user had before onscope survives a preset switch', () 
   const owner = setup('--preset', 'owner', '--yes');
   assert.equal(owner.code, 0, owner.stderr);
   assert.match(owner.stdout, /^Note: kept.*Bash\(git push \*\).*before onscope/im, 'note only where it would otherwise be removed');
-  assert.deepEqual(load(file).permissions.ask, [PUSH_ASK]);
+  assert.deepEqual(load(file).permissions.ask, [PUSH_ASK, ...INSTALL_ASK]);
 });
 
 test('the state file stays in the config dir whether or not CLAUDE_PLUGIN_DATA is set', () => {
@@ -377,5 +378,13 @@ test('a relative or root CLAUDE_CONFIG_DIR stops setup before anything is writte
     assert.equal(res.code, 1, bad);
     assert.match(res.stderr, /CLAUDE_CONFIG_DIR must be an absolute path.*Nothing was written/);
     assert.deepEqual(readdirSync(home), [], bad);
+  }
+});
+
+test('both presets make every install recommend prints ask first', () => {
+  for (const preset of ['default', 'owner']) {
+    const { file, setup } = sandbox({});
+    assert.equal(setup('--preset', preset, '--yes').code, 0);
+    for (const rule of INSTALL_ASK) assert.ok(load(file).permissions.ask.includes(rule), `${preset}: ${rule}`);
   }
 });

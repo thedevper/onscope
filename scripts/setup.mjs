@@ -13,6 +13,10 @@ import { settingsPath, setupStatePath } from './lib/paths.mjs';
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
 const PUSH_ASK = 'Bash(git push *)';
+// Every install recommend.mjs prints goes through the native permission dialog: a recorded
+// yes is typed by the model, so it is a reminder, not consent. The git clone rule matches only
+// the form recommend prints (`git clone -q -- <source> "$d"`), not an ordinary clone.
+const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
 
 // Every entry onscope may manage. An entry here but not in the chosen preset is removed only
 // when onscope added it (recorded in the state file); an entry the user had before stays.
@@ -28,7 +32,7 @@ const MANAGED = {
   'autoMode.hard_deny': [
     'Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.',
   ],
-  'permissions.ask': [PUSH_ASK],
+  'permissions.ask': [PUSH_ASK, ...INSTALL_ASK],
 };
 
 export const PRESETS = {
@@ -36,13 +40,13 @@ export const PRESETS = {
     'autoMode.allow': [COMMIT_ALLOW],
     'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
     'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [PUSH_ASK],
+    'permissions.ask': [PUSH_ASK, ...INSTALL_ASK],
   },
   owner: {
     'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
     'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
     'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [],
+    'permissions.ask': [...INSTALL_ASK],
   },
 };
 
