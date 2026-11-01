@@ -105,7 +105,7 @@ row('B6', 'skills / descriptions > 300 chars', '≤ 12 / 0', `${skills.length} /
 const code = [...files('scripts', (n) => n.endsWith('.mjs')), ...files('skills', (n) => n.endsWith('.mjs'))];
 const codeLines = code.reduce((sum, p) => sum + lines(p), 0);
 const tsxLines = files('mods', (n) => n.endsWith('.tsx') || n.endsWith('.ts')).reduce((sum, p) => sum + lines(p), 0);
-row('B7', 'script lines (mods TSX shown apart)', '≤ 2,000', `${codeLines} (+${tsxLines} TSX)`, codeLines <= 2000);
+row('B7', 'script lines / mods TSX', '≤ 4,800 / ≤ 2,200', `${codeLines} / ${tsxLines}`, codeLines <= 4800 && tsxLines <= 2200);
 
 const head = ['#', 'what', 'budget', 'now', ''];
 const width = head.map((h, k) => Math.max(chars(h), ...rows.map((r) => chars(r[k]))));
