@@ -387,6 +387,17 @@ test('a yes typed into a master or worker session never confirms a switch', () =
   assert.equal(setAs(env, 'owner', args).code, 0, 'a session that is neither still confirms');
 });
 
+test('an unreadable or malformed workers.json counts as listing every session', () => {
+  const args = ['rm-trash', 'off'];
+  for (const text of ['{ not json', JSON.stringify({ version: 1, workers: 'worker-1' })]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), text);
+    const pre = arm(env, args, 'owner');
+    say(env, 'owner', 'yes', transcript(pre.stdout));
+    assert.equal(setAs(env, 'owner', args).code, 2, text);
+  }
+});
+
 test('parallel previews in two sessions keep their own pending requests', () => {
   const { env, safetyCli } = sandbox();
   const a = arm(env, ['rm-trash', 'off'], 'A');

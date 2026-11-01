@@ -10,7 +10,9 @@
 //      mark from that same session for exactly that request.
 // UserPromptSubmit carries what was typed into the session; a tool result, a file or a subagent's
 // text never arrives there. Only the owner's own message approves, so a yes in a master or worker
-// session (where the master may type) never marks. Same-user code can still write these files.
+// session of onscope's own master (where the master may type) never marks. Other prompt drivers
+// (tmux send-keys, another orchestrator, the SDK) are not told apart. Same-user code can still
+// write these files.
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
