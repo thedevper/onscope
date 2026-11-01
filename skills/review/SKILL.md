@@ -1,0 +1,62 @@
+---
+name: review
+description: Review a code change once it is finished in this session, or a diff or PR the user asks about. Picks a depth from the diff (0 self-check, 1 quick, 2 deep), fixes real findings in the user's own change, only reports on another author's, cards the rest, logs outcomes. Never blocks.
+---
+
+# onscope review
+
+Runs once when a code change made in this session is finished, never per turn, and when the user asks for a review of a diff or PR. A master worker runs it before it reports done. Not for questions, explanations, plans or turns that changed no code. Nothing here blocks: findings are fixed or carded, then the work goes on.
+
+## 1. Destination and diff
+- **Destination:** the one line from the thread (`**Destination:**`) or, without a thread, the task in the user's words.
+- **Whose change:** made in this session, or the user's own change they ask you to review: fix as in step 4. A PR, branch or commit by another author: **report only**, no edits or commits (rule 4: don't touch others' work).
+- **Diff:** `git diff HEAD` plus untracked files from `git status --short`; for committed work, the task's commit range. Read the diff yourself first.
+
+## 2. Pick the depth from the diff
+Read it from what the diff touches (paths, size, risky areas), never from a score someone declared. When two rows fit, take the deeper one.
+
+| Depth | When the diff touches | Runs |
+|---|---|---|
+| 0 self-check | docs, comments, config values, a tiny edit with no logic | re-read the diff against the destination; run the touched tests |
+| 1 quick | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent |
+| 2 deep | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review`; the full test suite; the lens agent |
+
+Open the report with the depth, by number and name, as its own plain line (no bold or other markup around it): `Review depth <n> (<name>): <the reason, read from the diff>`. Keep that line even in a plain-words reply.
+
+## 3. Run it
+Do every item the depth row lists. One you skip or cannot run is named in the report as skipped.
+- **Lens agent** (depths 1 and 2, always): start the `onscope:review-lens` agent with the destination, the depth and the diff command, then do your own pass while it runs. Built-in `/code-review` does not see onscope's rules; the lens carries them (destination fit, test hygiene, least code, truthful report).
+- **Bundled reviewers, in this order, each through the Skill tool:** (1) `simplify`, before you fix anything; (2) `code-review` with args `medium` (depth 1) or `high` (depth 2); (3) `security-review` (depth 2). None is optional: not a small diff, not a fix you already made, not another reviewer having covered it. Skip one only when it is missing from your skill list or its Skill call returned an error. Then quote that error (or "not in my skill list") in the report and do its pass yourself: read every hunk for off-by-one and boundary errors, injection (SQL, shell, path), unchecked input, lost errors and wrong logic.
+- **Tests:** run what the depth says. A test you could not run is reported as not run.
+
+## 4. Fix or card
+- A real finding inside the destination of the user's own change: fix it now, without asking, then rerun its tests. On another author's change, report it and change nothing.
+- Anything else (outside the destination, a matter of taste, too big for this task): a backlog card (rodu if installed, else the thread's `## Parked`). Never block on it.
+- Rotted tests the lens flags are deleted in the same change when they are inside the destination, else carded.
+
+## 5. Report
+After the depth line, one line per finding: name the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. At depth 0 the row lists no reviewers, so the line is `Reviewers: none at depth 0`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
+
+## 6. Log every finding
+One call per review, so its findings share one date:
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" add --repo <repo folder name> --depth <0|1|2> <<'JSON'
+[{"check": "off-by-one", "finding": "pagination loop reads one past the end", "outcome": "fixed"}]
+JSON
+```
+- `check` is a short stable name (the lens name or the bug kind), so the tune can count it.
+- `outcome` is `fixed`, `dismissed` (looked real, was not) or `missed`.
+- **missed:** when a bug turns up later that a review should have caught, log it with outcome `missed` and the depth that change got.
+- A review with no findings writes nothing.
+- If the script cannot write (a sandboxed session cannot write the onscope data dir), say so in one line; the review still stands.
+
+## 7. Self-tune (monthly, or after 30 reviews)
+1. Run `node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" summary --since <date of the last tune note>`.
+2. Retire a check that only ever produced `dismissed`.
+3. Add a check for every `missed` pattern, worded from the real incident.
+4. Move a change type down a depth when deeper reviews of it never found anything real; move it up after a `missed`.
+5. Edit this file and add one dated line below: what changed and why.
+
+## Tune notes
+- 2026-11-01: first version (depths from the v1 design, two lenses plus rules carried by the lens agent).
+- 2026-11-01: beyond the design. Depth 2 also covers deploy config, sessions, passwords, tokens, queries built from input and deletes of user data, and "wide" is ~10 files or ~300 lines. The lens has 5 lenses (destination, test hygiene, least code, truthful report, bugs on the way), not 2. Why: the review-lens needs the rules /code-review cannot see (S9). `/security-review` runs at every depth 2, as the design says.
