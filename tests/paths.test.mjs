@@ -47,3 +47,39 @@ test('with no CLAUDE_CONFIG_DIR, a hook finds the config dir from CLAUDE_PLUGIN_
   assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: '' }).config, join(home, '.claude'));
   assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: '' }).config, join(home, '.claude'));
 });
+
+test('the documented trailing slash works; relative, root-level or id-less values fall back', () => {
+  const home = tempDir();
+  const config = join(home, 'example-config');
+  const fallback = join(home, '.claude');
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(config, 'plugins', 'data', 'onscope-x') + '/' }).config, config);
+  for (const bad of ['plugins/data/x', 'relative/plugins/data/x', '/plugins/data/x', join(config, 'plugins', 'data'), '~/plugins/data/x']) {
+    assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: bad }).config, fallback, bad);
+  }
+  // A path with .. is normalised before it is read.
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: config + '/sub/../plugins/data/x' }).config, config);
+});
+
+test('setup-state.json sits in the data dir', () => {
+  const home = tempDir();
+  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => console.log(JSON.stringify([p.setupStatePath(), p.dataDir()])))`;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
+  const [state, data] = JSON.parse(res.stdout);
+  assert.equal(state, join(data, 'setup-state.json'));
+});
+
+test('a relative or root CLAUDE_CONFIG_DIR is ignored, and a set one is normalised', () => {
+  const home = tempDir();
+  const fallback = join(home, '.claude');
+  for (const bad of ['relcfg', './relcfg', '/', '//']) assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: bad }).config, fallback, bad);
+  const config = join(home, 'example-config');
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config + '/sub/../' }).config, config);
+});
+
+test('an empty or relative HOME never gives a relative config dir', () => {
+  for (const home of ['', 'relhome']) {
+    const p = paths({ HOME: home });
+    assert.ok(p.config.startsWith('/'), `${JSON.stringify(home)} gave ${p.config}`);
+    assert.ok(p.data.startsWith('/'));
+  }
+});
