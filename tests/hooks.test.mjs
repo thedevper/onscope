@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -69,4 +69,13 @@ test('with no node on PATH every hook command fails, and none is configured to b
     // A failing command hook with onFailure unset or "continue" does not block the action (hooks.md).
     assert.ok(h.onFailure === undefined || h.onFailure === 'continue', `${h.event}: onFailure is ${h.onFailure}`);
   }
+});
+
+test('hooks.json loads the one hooks module, mods/index.tsx, which registers every mod', () => {
+  const { modules } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  assert.deepEqual(modules, ['../mods/index.tsx']);
+  assert.ok(existsSync(join(ROOT, 'hooks', modules[0])), 'the module path resolves from hooks/');
+  const index = readFileSync(join(ROOT, 'mods', 'index.tsx'), 'utf8');
+  const mods = readdirSync(join(ROOT, 'mods')).filter((n) => n.endsWith('.tsx') && n !== 'index.tsx');
+  for (const mod of mods) assert.match(index, new RegExp(`from '\\./${mod.replace('.tsx', '')}'`), `${mod} is registered`);
 });
