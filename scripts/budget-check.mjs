@@ -61,7 +61,7 @@ for (const [event, groups] of Object.entries(hooks)) {
 }
 row('B4', 'hooks (entries / blocking)', '≤ 8 / ≤ 2', `${handlers} / ${blocking}`, handlers <= 8 && blocking <= 2);
 
-const mods = files('mods', (n) => n.endsWith('.tsx')).filter((p) => !p.startsWith('mods/lib/'));
+const mods = files('mods', (n) => n.endsWith('.tsx')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);
 
 const skills = files('skills', (n) => n === 'SKILL.md');
