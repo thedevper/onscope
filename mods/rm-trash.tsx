@@ -320,11 +320,12 @@ const GIT_WRITES = /^(init|pull|clone|checkout|restore|reset|merge|rebase|apply|
 
 // The folders that writers in the line work in, following cd, pushd and popd from `cwd` (as the
 // secret scan does), with tar -C, unzip -d and git -C. undefined stands for a folder that cannot be
-// known (cd to an expansion, cd -).
-export function writerFolders(command: string, cwd: string | undefined, home: string | undefined): (string | undefined)[] {
+// known (cd to an expansion, cd -). Each comes with the writer's words after its name.
+type Writer = { dir: string | undefined; args: Word[] }
+export function writerFolders(command: string, cwd: string | undefined, home: string | undefined): Writer[] {
   let dir = cwd
   const stack: (string | undefined)[] = []
-  const out: (string | undefined)[] = []
+  const out: Writer[] = []
   for (const c of commands(command)) {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
@@ -354,11 +355,11 @@ export function writerFolders(command: string, cwd: string | undefined, home: st
         if (t[k] === '-C') at = args[k + 1]?.dyn ? undefined : reach(at ?? dir, t[k + 1] ?? '', home)
         k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1
       }
-      if (GIT_WRITES.test(t[k] ?? '')) out.push(at === null ? dir : at)
+      if (GIT_WRITES.test(t[k] ?? '')) out.push({ dir: at === null ? dir : at, args })
       continue
     }
     const at = /tar$/.test(name) ? valueOf(/^(-C|--directory)(=|$)/) : name === 'unzip' ? valueOf(/^-d$/) : null
-    out.push(at === null ? dir : at)
+    out.push({ dir: at === null ? dir : at, args })
   }
   return out
 }
@@ -388,22 +389,35 @@ async function trashDir($: EngineInterface): Promise<string | undefined> {
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
 const hasWriter = (command: string) => commands(command).some(c => FOLDER_WRITERS.test(base(bare(c.w).w[0]?.t ?? '')))
 
-// Whether a writer in the line works in the data folder or a folder above it (by real path when
-// it exists). A folder that cannot be known counts when the line names onscope, claude or home.
+// Whether a writer in the line works in the data folder or a folder above it, by text and by real
+// path. From the config folder down to the data folder any writer counts. Above the config folder
+// (HOME, /) a writer counts only when a path in its words reaches into the config folder or names
+// onscope, safety.*, .claude or the config folder; there `cp a b` stays allowed. A folder that
+// cannot be known counts when the line names onscope, claude or home.
 async function writesNearData($: EngineInterface, command: string, data: string | undefined): Promise<boolean> {
   if (!hasWriter(command)) return false
   if (!data) return true
   const home = absPath(await $.env.get('HOME'))
-  const folders = writerFolders(command, await $.session.cwd(), home)
-  const targets = [data.toLowerCase(), ((await real($, data)) ?? data).toLowerCase()]
-  for (const f of folders) {
-    if (f === undefined) {
+  const config = data.slice(0, data.lastIndexOf('/')) || '/'
+  const both = async (p: string) => [...new Set([p, (await real($, p)) ?? p])].map(x => x.toLowerCase())
+  const datas = await both(data)
+  const configs = await both(config)
+  const under = (d: string, root: string) => d === root || d.startsWith(root.endsWith('/') ? root : `${root}/`)
+  const named = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
+  for (const { dir, args } of writerFolders(command, await $.session.cwd(), home)) {
+    if (dir === undefined) {
       if (/onscope|claude|home|xdg|~/i.test(command)) return true
       continue
     }
-    for (const d of new Set([f, (await real($, f)) ?? f])) {
-      const r = d.toLowerCase()
-      if (targets.some(t => t === r || t.startsWith(r.endsWith('/') ? r : `${r}/`))) return true
+    const here = await both(dir)
+    if (!here.some(r => datas.some(d => under(d, r)))) continue
+    if (here.some(r => configs.some(c => under(r, c)))) return true
+    for (const a of args) {
+      if (a.t.startsWith('-') && !a.t.includes('=')) continue
+      const text = a.t.slice(a.t.indexOf('=') + 1)
+      if (a.dyn || named.test(text)) return true
+      const to = reach(dir, text, home)
+      if (to && (await both(to)).some(r => configs.some(c => under(r, c)))) return true
     }
   }
   return false

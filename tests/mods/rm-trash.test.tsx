@@ -317,3 +317,21 @@ test('show --json counts only when it exits 0', async ($, on) => {
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran[0]).toContain('mv -n')
 })
+
+test('at HOME or / a writer is denied only when a path names or reaches the config or data folder', async ($, on) => {
+  const w: World = {}
+  const ran = world(on, w)
+  for (const cwd of ['/home/test', '/']) {
+    w.cwd = cwd
+    const denied = [`cp x .claude/onscope/`, `cp x ${CONFIG}/`, 'cp x config/onscope/', 'mv /tmp/s.json safety.json', `tar -xf x.tar -C ${CONFIG}`, 'cp -r /tmp/o onscope', 'cd /home/test && cp x config/']
+    for (const command of denied) expect(`${cwd}: ${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+    expect([...ran]).toEqual([])
+    const allowed = ['cp a b', 'mv notes.txt old-notes.txt', 'git clone /tmp/r work', 'tar -xf /tmp/x.tar -C /tmp/out']
+    for (const command of allowed) await $.tool.call({ tool: 'Bash', command })
+    expect([...ran]).toEqual(allowed)
+    ran.length = 0
+  }
+  w.cwd = CONFIG
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cp a b' }))).toContain('Nothing was changed')
+  expect([...ran]).toEqual([])
+})
