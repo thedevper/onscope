@@ -28,6 +28,9 @@ D/
   workers.json             worker registry
   review-log.jsonl         one line per review finding (skills/review/scripts/log.mjs)
   setup-state.json         what /setup added to settings.json
+  scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...]}}
+  scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
+  scan/scan.log            one line per scan, skip, refused write or error
 
 Side files next to a file the map script writes (threads, nodes, inbox.md, domain.md):
   <file>.lock                          "<pid> <nonce>" while one process writes the file
@@ -78,6 +81,9 @@ One row per purchase.
 - **Fact line:** `- [valid_from → valid_to] text`. An empty end means still true. The next line is indented and starts `source:`.
 - **Invalidated fact:** text wrapped in `~~ ~~`, end date set, an optional `superseded-by:` line. Never deleted.
 - **Link sources:** `scan@<commit>` (code importer), `chat YYYY-MM-DD`, `owner`, `session YYYY-MM-DD`.
+- **Node keys written by the code importer:** `source: scan@<short commit>` marks a node the importer created; only such nodes are ever marked stale. `stale: YYYY-MM-DD` means the importer no longer sees the node; it is removed when the node is seen again.
+- **Link `stale:` field:** an importer link (source `scan@…`) that a later scan no longer sees, and no other repo of the domain still sees, gets `stale: YYYY-MM-DD` inside its braces, for example `  - {to: table:orders, type: uses, source: scan@a1b2c3d, stale: 2026-11-01}`. It stays in the file, never deleted. A hand link (any other source) is never marked. Seen again, the field is removed and the commit refreshed.
+- **Readers:** `map show` puts `[stale since <date>: the importer no longer sees this node]` above a stale node and `[stale]` after each stale link line; `map search` prefixes `[stale]` to the node id and suffixes stale link lines; `map overview` shows `[stale]` after the id and leaves stale links out of the link count. The importer proposes each node it marks stale to the inbox as a `fact` with source `scan@<commit>`.
 - **Expiry:** a fact with an end date in the next 7 days is shown at session start.
 
 ## Thread: threads/<name>.md
@@ -159,7 +165,7 @@ Proposals waiting for an answer. One block per item, newest last.
 ## Parked ideas
 `map.mjs park` picks the place itself:
 - **rodu**, when the folder has a rodu workspace below HOME (`.rodu`, or `RODU_DIR` holding the cwd and below HOME) and an executable `rodu` is on PATH: it prints the `rodu add` to run;
-- else **`<repo>/.onscope/parked.md`** in the nearest git repo below HOME (committed with the work);
+- else **`<repo>/.onscope/parked.md`** in the git repo (as `git rev-parse --show-toplevel` says, below HOME, holding the cwd; a folder only named `.git` does not count; no link is followed on the path) (committed with the work);
 - else the domain's **`parked.md`**.
 
 **Line** (`.onscope/parked.md` and `parked.md`, appended): `- [ ] YYYY-MM-DD <idea>`, plus ` (from: <destination>)` when `--from` is given. With `--thread`, the thread's `## Parked` also gets `- <idea> (card: <where>)`.

@@ -166,7 +166,8 @@ test('session-start spawns the scan detached and returns while a slow scan runs'
   assert.equal(second.code, 0);
   assert.ok(Date.now() - t1 < 1500, 'a running scan is skipped, not waited for');
   const until = Date.now() + 15000;
-  while (!existsSync(join(s.nodes, 'table-orders.md')) && Date.now() < until) spawnSync('sleep', ['0.2']);
+  const done = () => existsSync(join(s.home, '.claude', 'onscope', 'scan', 'scan.log')) && /scan shop @/.test(logOf(s)); // the whole scan, so cleanup never races it
+  while (!done() && Date.now() < until) spawnSync('sleep', ['0.2']);
   assert.ok(existsSync(join(s.nodes, 'table-orders.md')), 'the detached scan finished');
 });
 
