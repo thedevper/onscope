@@ -178,11 +178,13 @@ function workerSettings(rec, clone, token, sign, pin) {
   const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude'), ...keys]);
   const fs = sandbox.filesystem;
   fs.denyRead.push(HOME, ...(sign?.denyRead ?? []));
-  // A tool's install folder: <prefix>/bin/<tool> gives <prefix>, unless that is HOME or a folder right in it;
-  // a binary in any other folder (claude's versions/<v>) gives only that folder.
+  // A tool's install folder: <prefix>/bin/<tool> gives <prefix>, unless that is HOME, a folder right in it or
+  // a shared root; a binary in any other folder (claude's versions/<v>) gives only that folder.
+  const shared = ['.local/share', '.local', 'Library', '.config', '.cache'].map((f) => join(HOME, f));
   const prefix = (t) => {
     const r = realOr(t);
-    return basename(dirname(r)) === 'bin' && relative(HOME, dirname(dirname(r))).split(sep).length >= 2 ? dirname(dirname(r)) : dirname(r);
+    const up = dirname(dirname(r));
+    return basename(dirname(r)) === 'bin' && relative(HOME, up).split(sep).length >= 2 && !shared.includes(up) ? up : dirname(r);
   };
   const back = [clone, ROOT, ...readdirSync(D).filter((c) => c !== 'queue').map((c) => join(D, c)), ...READ_BACK.map((f) => join(HOME, f)).filter((f) => existsSync(f)).flatMap((f) => [f, realOr(f)]), ...[rec.node, rec.git, rec.claude].map(prefix), ...(sign?.read ?? []).map(realOr)];
   fs.allowRead = [...new Set(back)].filter((p) => under(p, HOME) && p !== HOME);
@@ -271,9 +273,10 @@ function signingSetup(repo) {
   const cfg = (k, t) => userConfig(repo, k, t);
   const prog = (k) => userConfig(repo, k, null, true);
   // A repo-local false never switches the --fetch check off: a true in the system or global scope counts.
-  if (cfg('commit.gpgsign', 'bool') !== 'true' && userConfig(repo, 'commit.gpgsign', 'bool', true) !== 'true') return null;
+  const local = cfg('commit.gpgsign', 'bool') !== 'true';
+  if (local && userConfig(repo, 'commit.gpgsign', 'bool', true) !== 'true') return null;
   const no = (why) => {
-    throw new Error(`your git config signs commits (commit.gpgsign), but ${why}. A worker never commits unsigned instead: fix signing, or turn commit.gpgsign off, then start again`);
+    throw new Error(`your git config signs commits (commit.gpgsign${local ? ' in the system or global config; a repo-local commit.gpgsign=false does not turn signing off for workers, so --fetch can still check signatures' : ''}), but ${why}. A worker never commits unsigned instead: fix signing, or turn commit.gpgsign off, then start again`);
   };
   const format = cfg('gpg.format') ?? 'openpgp';
   const noKey = (k) => no(`--fetch could not match signatures to your user.signingkey ${k || '(unset)'}: set it to a fingerprint or a long key id (16 hex or more), or for ssh a key:: literal or a .pub file`);
@@ -294,6 +297,7 @@ function signingSetup(repo) {
     const dir = (k) => new RegExp(`^${k}:(.*)$`, 'm').exec(out.stdout)?.[1].replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
     const [home, socket] = [dir('homedir'), dir('agent-socket')];
     if (!isAbsolute(home || '')) no('gpgconf names no gpg home');
+    if (/^\s*use-keyboxd\b/m.test(existsSync(join(home, 'common.conf')) ? readFileSync(join(home, 'common.conf'), 'utf8') : '')) no(`your gpg home ${home} keeps its keys in keyboxd (use-keyboxd in common.conf), which workers do not support yet`);
     if (!isSocket(socket)) no(`the gpg agent socket ${socket || '(none)'} is not there; start gpg-agent (gpgconf --launch gpg-agent)`);
     // The gpg client in the sandbox reads back only the keyrings, trust files and config of its home.
     const keep = ['pubring.kbx', 'pubring.gpg', 'trustdb.gpg', 'gpg.conf', 'gpg-agent.conf', 'tofu.db'].filter((c) => existsSync(join(realOr(home), c)));
@@ -463,8 +467,8 @@ const ownsMatcher = (owns) => {
 // Files that change how other tools behave: listed for the owner, not refused.
 const TOOLING = /(^|\/)(\.vscode|\.husky|\.github\/workflows)\/|(^|\/)(\.npmrc|\.envrc|\.lfsconfig|claude\.md|claude\.local\.md)$/iu;
 // Registry config files: listed when the branch adds or changes one that holds a credential-shaped key.
-const REGISTRY_RC = /(^|\/)(\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pypirc|pip\.conf)$/iu;
-const CREDENTIAL = /_authToken|npmAuthToken|password|token/i;
+const REGISTRY_RC = /(^|\/)(\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pypirc|pip\.conf|bunfig\.toml)$/iu;
+const CREDENTIAL = /_authToken|npmAuthToken|_auth\b|AuthIdent|password|token|\/\/[^/\s]+:[^@\s]+@/i;
 const q = (p) => `'${p.replaceAll("'", `'\\''`)}'`;
 
 // --fetch: the worker's branch comes into the repo only if it builds on its base, its objects pass fsck, it
@@ -523,10 +527,11 @@ function fetchWorker(name) {
       const bad = log.stdout.split('\n').filter(Boolean).map((l) => l.split('\x1f')).filter(([, g, t, ...ks]) => g !== 'G' || (sign.format === 'openpgp' && t !== 'ultimate') || !ks.some((x) => x && mine(x)));
       if (bad.length) throw new Error(`the owner reviews onscope/${name} by hand: commits not signed by your key ${sign.key}: ${bad.map(([h, g, t]) => `${h} ${g} ${t || '-'}`).join(', ')}`);
     }
+    // Read before the branch is taken, so a failed read never leaves it taken without the warning.
+    const creds = changes.filter((c) => c.status !== 'D' && folds(REGISTRY_RC, c.path) && CREDENTIAL.test(git(['-C', repo, 'cat-file', 'blob', `${tip}:${c.path}`])));
     git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
     const exe = changes.filter((c) => c.status === 'A' && c.to === '100755');
     const tooling = files.filter((f) => folds(TOOLING, f));
-    const creds = changes.filter((c) => c.status !== 'D' && folds(REGISTRY_RC, c.path) && CREDENTIAL.test(git(['-C', repo, 'cat-file', 'blob', `${tip}:${c.path}`])));
     return [
       `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}.`,
       ...(exe.length ? [`new executable files: ${list(exe)}`] : []),
@@ -626,8 +631,11 @@ try {
   git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
   cloned = true;
   git(['-C', clone, 'checkout', '-q', '-b', branch, base]);
-  for (const k of ['user.name', 'user.email']) {
-    const v = userConfig(repo, k);
+  // The worker's git reads no global config, so the clone gets what its commits need from it: name, email,
+  // line endings, and the LFS filters (programs: system or global only) when the repo uses LFS.
+  const lfs = gitTry(['-C', repo, 'grep', '-q', '-e', 'filter=lfs', base, '--', ':(glob)**/.gitattributes']).status === 0;
+  for (const k of ['user.name', 'user.email', 'core.autocrlf', ...(lfs ? ['filter.lfs.clean', 'filter.lfs.smudge', 'filter.lfs.process', 'filter.lfs.required'] : [])]) {
+    const v = userConfig(repo, k, null, k.startsWith('filter.'));
     if (v) git(['-C', clone, 'config', '--local', k, v]);
   }
   if (sign) {

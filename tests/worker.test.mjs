@@ -1651,7 +1651,89 @@ test('the master skill: publish asks are warnings, not walls, and the master rev
   assert.match(skill, /warnings, not walls/);
   assert.match(skill, /through a script/);
   assert.match(skill, /any npm token the worker is shown can publish anything it can read, including files outside the home folder/);
-  assert.match(skill, /run the `review` skill on the worker's diff/);
+  assert.match(skill, /run onscope's own review skill \(`onscope:review`, `skills\/review`\) on the worker's diff/);
   assert.match(skill, /credential/);
   assert.match(skill, /outside `owns`/);
+});
+
+// --- review round 13 residuals ---
+
+test('--fetch also notes _auth, npmAuthIdent, credentials in a URL, and bunfig.toml', () => {
+  const s = setup();
+  assert.equal(run(s, withOwns('**')).code, 0);
+  workerCommits(s, {
+    'a/.npmrc': '_auth=dXNlcjpwYXNz\n',
+    'b/.yarnrc.yml': 'npmAuthIdent: "user:pass"\n',
+    'bunfig.toml': '[install.registry]\nurl = "https://user:secret@registry.example.test/"\n',
+    'c/.npmrc': '_authorized=1\nregistry=https://registry.example.test/\n',
+    'd/bunfig.toml': '[install]\nregistry = "https://registry.example.test/"\n',
+  });
+  const res = fetch(s);
+  assert.equal(res.code, 0, res.stderr);
+  const line = /^.*registry credentials.*$/m.exec(res.stdout)?.[0] ?? '';
+  for (const f of ['a/.npmrc', 'b/.yarnrc.yml', 'bunfig.toml']) assert.ok(line.split(/[:,] /).includes(f), `${f} in: ${line}`);
+  for (const f of ['c/.npmrc', 'd/bunfig.toml']) assert.ok(!line.includes(f), f);
+});
+
+test('--fetch reads the registry files before it takes the branch: a read failure leaves no ref', () => {
+  const s = setup({ gitWrapper: (real, reg) => `#!/bin/sh\ncase " $* " in *" cat-file blob "*) [ -f "${reg}.failcat" ] && exit 1;; esac\nexec ${real} "$@"\n` });
+  assert.equal(run(s, withOwns('**')).code, 0);
+  workerCommits(s, { '.npmrc': '//registry.npmjs.org/:_authToken=x\n' });
+  writeFileSync(`${s.registry}.failcat`, '');
+  const res = fetch(s);
+  assert.notEqual(res.code, 0);
+  assert.notEqual(gitIn(s.repo, 'rev-parse', '-q', '--verify', 'refs/heads/onscope/worker-1').status, 0, 'the branch is not taken without the warning');
+});
+
+test('the clone gets the owner\'s LFS filters when the repo uses LFS, and core.autocrlf always', () => {
+  const lfs = '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n[core]\n\tautocrlf = input\n';
+  for (const [label, files, want] of [['an LFS repo', { '.gitattributes': '*.bin filter=lfs diff=lfs merge=lfs -text\n' }, true], ['a repo without LFS', {}, false]]) {
+    const s = setup({ files });
+    writeFileSync(join(s.home, '.gitconfig'), lfs);
+    assert.equal(run(s, BASE).code, 0, label);
+    assert.equal(localConfig(s, 'core.autocrlf'), 'input', label);
+    for (const [k, v] of [['filter.lfs.clean', 'git-lfs clean -- %f'], ['filter.lfs.smudge', 'git-lfs smudge -- %f'], ['filter.lfs.process', 'git-lfs filter-process'], ['filter.lfs.required', 'true']]) assert.equal(localConfig(s, k), want ? v : '', `${label}: ${k}`);
+  }
+});
+
+test('a repo-local commit.gpgsign=false overridden by the global true: the start error says why', async () => {
+  const s = setup();
+  const srv = await ownerSignsGpg(s, 'owner@example.test');
+  try {
+    s.git('config', '--local', 'commit.gpgsign', 'false');
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /repo-local commit\.gpgsign=false does not turn signing off/);
+  } finally {
+    srv.close();
+  }
+  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8'), /a repo-local `false` does not switch it off/);
+});
+
+test('a gpg home that uses keyboxd stops the start with a clear message', async () => {
+  const s = setup();
+  const srv = await ownerSignsGpg(s, OWNER_FPR);
+  writeFileSync(join(realpathSync.native(s.home), '.gnupg', 'common.conf'), '# keys in keyboxd\nuse-keyboxd\n');
+  try {
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /use-keyboxd/);
+    assert.deepEqual(s.calls(), [], 'no worker started');
+  } finally {
+    srv.close();
+  }
+});
+
+test('an install prefix that is a shared root (~/.local/share) falls back to the binary\'s own folder', () => {
+  const s = setup();
+  const home = realpathSync.native(s.home);
+  const sbin = join(home, '.local', 'share', 'bin');
+  mkdirSync(sbin, { recursive: true });
+  renameSync(join(s.bin, 'claude'), join(sbin, 'claude'));
+  symlinkSync(join(sbin, 'claude'), join(s.bin, 'claude'));
+  symlinkSync(join(s.bin, 'fake.json'), join(sbin, 'fake.json'));
+  assert.equal(run(s, BASE).code, 0);
+  const back = settingsOf(bgCall(s)).sandbox.filesystem.allowRead;
+  assert.ok(back.includes(sbin), 'the binary\'s own folder');
+  assert.ok(!back.includes(join(home, '.local', 'share')), 'never the shared root');
 });
