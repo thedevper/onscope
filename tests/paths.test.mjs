@@ -93,3 +93,11 @@ test('an empty or relative HOME never gives a relative config dir', () => {
     assert.ok(p.data.startsWith('/'));
   }
 });
+
+test('with no usable HOME and no passwd entry, a clear error, not a raw system error', () => {
+  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => p.configDir())`;
+  const res = spawnSync(process.execPath, ['--require', join(ROOT, 'tests/fixtures/no-passwd.cjs'), '--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: '' }, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /no usable home folder: set HOME or CLAUDE_CONFIG_DIR/);
+  assert.doesNotMatch(res.stderr, /uv_os_get_passwd/);
+});

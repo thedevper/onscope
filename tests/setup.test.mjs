@@ -370,11 +370,12 @@ test('a later run ignores a dangling backup link, since it never writes the back
   assert.equal(lstatSync(`${file}.onscope-backup`).isSymbolicLink(), true);
 });
 
-test('a relative CLAUDE_CONFIG_DIR stops setup before anything is written', () => {
-  const home = tempDir();
-  const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: 'relcfg' }, cwd: home });
-  assert.equal(res.code, 1);
-  assert.match(res.stderr, /CLAUDE_CONFIG_DIR must be an absolute path.*Nothing was written/);
-  assert.equal(existsSync(join(home, '.claude')), false);
-  assert.equal(existsSync(join(home, 'relcfg')), false);
+test('a relative or root CLAUDE_CONFIG_DIR stops setup before anything is written', () => {
+  for (const bad of ['relcfg', '/']) {
+    const home = tempDir();
+    const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: bad }, cwd: home });
+    assert.equal(res.code, 1, bad);
+    assert.match(res.stderr, /CLAUDE_CONFIG_DIR must be an absolute path.*Nothing was written/);
+    assert.deepEqual(readdirSync(home), [], bad);
+  }
 });
