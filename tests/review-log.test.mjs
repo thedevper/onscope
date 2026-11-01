@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { spawnSync } from 'node:child_process';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 const LOG = 'skills/review/scripts/log.mjs';
 const ISO_ZONE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?[+-]\d\d:\d\d$/;
@@ -167,4 +168,17 @@ test('a partial --since (YYYY or YYYY-MM) means local time too', () => {
   const sum = (since) => JSON.parse(run(LOG, { args: ['summary', '--since', since], env: { ...env, TZ: 'Asia/Bangkok' } }).stdout);
   assert.deepEqual(Object.keys(sum('2026').checks), ['new-year', 'october', 'november']);
   assert.deepEqual(Object.keys(sum('2026-11').checks), ['november']);
+});
+
+test('without --repo the repo is the git top-level folder name; --repo still wins', () => {
+  const { env, file } = setup();
+  const deep = join(env.HOME, 'shop-demo-api', 'src', 'deep');
+  mkdirSync(join(env.HOME, 'shop-demo-api', '.git'), { recursive: true });
+  mkdirSync(deep, { recursive: true });
+  const call = (args) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '1', ...args], {
+    cwd: deep, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8',
+  });
+  assert.equal(call([]).status, 0);
+  assert.equal(call(['--repo', 'named']).status, 0);
+  assert.deepEqual(lines(file).map((r) => r.repo), ['shop-demo-api', 'named']);
 });

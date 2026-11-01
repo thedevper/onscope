@@ -2,7 +2,7 @@
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
 //   summary [--since <date>]            prints {"reviews", "checks": {check: {fixed, dismissed, missed}}}
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
@@ -34,12 +34,20 @@ function now() {
   return `${local}${off < 0 ? '-' : '+'}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
 }
 
+// The git top-level folder name: walk up to the folder holding .git; else the current folder.
+function repoName() {
+  for (let dir = process.cwd(); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return basename(dir);
+    if (dirname(dir) === dir) return basename(process.cwd());
+  }
+}
+
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);
 
 function add() {
   const depth = Number(values.depth);
   if (![0, 1, 2].includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
-  const repo = (values.repo || basename(process.cwd())).trim();
+  const repo = (values.repo || repoName()).trim();
   let findings;
   try {
     findings = JSON.parse(readFileSync(0, 'utf8'));
