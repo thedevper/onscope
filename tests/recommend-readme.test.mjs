@@ -12,3 +12,9 @@ test('the README "Recommended, not carried" section matches the catalog', () => 
   assert.equal(res.code, 0, res.stderr);
   assert.equal(section, res.stdout.trim(), 'regenerate it with: node scripts/recommend.mjs readme');
 });
+
+test('the README /setup paragraph says installs go through the permission dialog', () => {
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
+  assert.match(readme, /It also asks before every `claude plugin install`, `claude plugin marketplace add` and the `git clone -q --`/);
+  assert.doesNotMatch(readme, /yes` is typed by the model/, 'no fragment of the integration notes');
+});

@@ -11,3 +11,9 @@ test('recommend and compose report a bad CLAUDE_CONFIG_DIR in one line', () => {
     assert.equal(res.stderr.trim().split('\n').length, 1, `${script}: ${res.stderr}`);
   }
 });
+
+test('an unknown option is one line too', () => {
+  const res = run('scripts/recommend.mjs', { args: ['list', '--bogus'], env: { HOME: tempDir() } });
+  assert.equal(res.code, 1);
+  assert.equal(res.stderr.trim().split('\n').length, 1, res.stderr);
+});

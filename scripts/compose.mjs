@@ -12,8 +12,12 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, projectRoot } from './lib/paths.mjs';
 
-// A thrown rule (a bad CLAUDE_CONFIG_DIR, an unreadable file) is the user's to fix: one line, no stack.
-process.on('uncaughtException', (e) => fail(e.message));
+// A rule the user must fix (a bad CLAUDE_CONFIG_DIR or HOME, an unknown option) is one line;
+// anything else keeps its stack, so a real bug stays visible.
+process.on('uncaughtException', (e) => {
+  const expected = String(e?.code ?? '').startsWith('ERR_PARSE_ARGS') || /CLAUDE_CONFIG_DIR|no usable home folder/.test(e?.message ?? '');
+  fail(expected ? e.message : (e?.stack ?? String(e)));
+});
 
 const TRAITS = {
   length: {

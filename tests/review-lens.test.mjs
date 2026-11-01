@@ -75,3 +75,10 @@ test('the review skill names its depths, the lens agent and the log script', () 
   assert.match(text, /onscope:review-lens/);
   assert.match(text, /skills\/review\/scripts\/log\.mjs/);
 });
+
+test('the real rules.md marks exactly the lines the lens carries', () => {
+  const lines = read('rules/rules.md').split('\n').map((l) => l.trim());
+  const marked = lines.filter((l) => l.includes(MARK)).map(strip);
+  assert.equal(marked.length, FALLBACK.length, 'one marker per carried rule');
+  for (const re of FALLBACK) assert.ok(marked.some((l) => re.test(l)), `marked: ${re}`);
+});
