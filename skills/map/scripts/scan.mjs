@@ -196,7 +196,7 @@ function write(d, commit, g, prev, others) {
   }
   // A node whose marks did not land stays in the saved state with its old links, so the next scan
   // sees it as gone again and retries; otherwise it would never be marked.
-  const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id));
+  const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id) && gone.has(id));
   const proposed = [...asked, ...gone].filter((id) => !g.nodes.has(id)); // seen again: proposable again
   return { refused, kept, proposed: [...new Set(proposed)], keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
 }

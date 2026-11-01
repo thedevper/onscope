@@ -490,3 +490,17 @@ test('a gone node that stays unwritable is proposed once, not again at every new
   assert.equal(scan(s).code, 0);
   assert.deepEqual(JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'))[s.repo].proposed.filter((id) => id === 'module:migrations'), []);
 });
+
+test('only a gone node is kept in the state: a hand-owned node with an inline links list is not', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  writeFileSync(join(s.nodes, 'module-hand.md'), '---\nid: module:hand\ntype: module\nsource: owner\nlinks: [x]\n---\n# hand\n');
+  state[s.repo].nodes.push('module:hand');
+  writeFileSync(stateFile, JSON.stringify(state));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  assert.equal(scan(s).code, 0);
+  const after = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.ok(!after[s.repo].nodes.includes('module:hand'));
+});
