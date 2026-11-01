@@ -361,6 +361,40 @@ test('the journal suffix is the session id slugged as M2 writes it', async ($, o
   expect(statuses.at(-1)).toBe('💾 14:06')
 })
 
+test("a slug that is a dash-suffix of another session's slug does not take that session's saves", async ($, on) => {
+  const files = base()
+  delete files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]
+  files[`${DATA}/domains/shop-demo/journal/2026-10-31-a.md`] = { text: 'mine\n', mtimeMs: SAVED }
+  files[`${DATA}/domains/shop-demo/journal/2026-10-31-b-a.md`] = { text: 'theirs\n', mtimeMs: NOW }
+  const { clock, statuses } = world(on, files, { session: 'a' })
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.at(-1)).toBe('💾 14:05')
+})
+
+test('a journal name must be exactly <date>-<slug>.md', async ($, on) => {
+  const files = base()
+  delete files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]
+  delete files[`${DATA}/domains/shop-demo/journal/2026-10-30-${SESSION}.md`]
+  delete files[`${DATA}/domains/shop-demo/journal/2026-10-31-${SESSION}.md`]
+  files[`${DATA}/domains/shop-demo/journal/notes-${SESSION}.md`] = { text: 'x\n', mtimeMs: NOW }
+  files[`${DATA}/domains/shop-demo/journal/2026-10-31-x-${SESSION}.md`] = { text: 'x\n', mtimeMs: NOW }
+  const { clock, statuses } = world(on, files)
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.filter(Boolean)).toEqual([])
+})
+
+test('the thread matches when M2 wrote the slugged session id', async ($, on) => {
+  const files = base()
+  files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]!.text = thread({ session: 'sessab', dest: 'slugged', check: '⏳', parked: [] })
+  world(on, files, { session: 'sess.a/b' })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui)).toBe('🎯 slugged · 🅿 0 · ⏳')
+  await ui.unmount()
+})
+
 test('a non-interactive session does not poll even after a band is drawn', async ($, on) => {
   const { clock, calls } = world(on, base())
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })

@@ -101,7 +101,9 @@ export async function listThreads($: Fs): Promise<Thread[]> {
 
 // The thread this session last wrote, or undefined: no thread, no band.
 export async function latestThreadForSession($: Fs, session: string): Promise<Thread | undefined> {
-  const mine = (await listThreads($)).filter(t => t.session === session && t.destination)
+  // M2 writes the thread's session as sessionSlug(id), so both sides go through the slug.
+  const slug = sessionSlug(session)
+  const mine = (await listThreads($)).filter(t => t.session && sessionSlug(t.session) === slug && t.destination)
   return mine.sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
 }
 
@@ -121,14 +123,15 @@ export const sessionSlug = (s: string) => String(s || '').replace(/[^A-Za-z0-9_-
 export async function savedAt($: Fs, session: string, domainDir: string | undefined): Promise<number | undefined> {
   const root = await dataDir($)
   if (!root) return undefined
-  const tail = `-${sessionSlug(session)}.md`
+  // The whole name, never a suffix: slug "a" must not match "b-a"'s file <date>-b-a.md.
+  const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`) // a slug holds only [A-Za-z0-9_-]
   const dirs = domainDir
     ? [domainDir, `${root}/domains/_unsorted`]
     : (await list($, `${root}/domains`)).filter(d => d.kind === 'dir').map(d => `${root}/domains/${d.name}`)
   let newest: number | undefined
   for (const dir of dirs) {
     for (const file of await list($, `${dir}/journal`)) {
-      if (file.kind === 'file' && file.name.endsWith(tail) && (newest === undefined || file.mtimeMs > newest)) newest = file.mtimeMs
+      if (file.kind === 'file' && mine.test(file.name) && (newest === undefined || file.mtimeMs > newest)) newest = file.mtimeMs
     }
   }
   return newest
