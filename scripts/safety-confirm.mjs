@@ -8,10 +8,10 @@
 //      request (`<line> <value> <scope>` and its id). Any prompt clears the pending request.
 //   4. takeMark: `set --yes` for auto or off uses its token's session and needs an unused, recent
 //      mark from that same session for exactly that request.
-// UserPromptSubmit carries what was typed into the session: by the owner, or by a program typing
-// into it (an orchestrator driving a worker), which therefore counts as the owner. A tool result, a
-// file or a subagent's text never arrives there. Same-user code can still write these files.
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+// UserPromptSubmit carries what was typed into the session; a tool result, a file or a subagent's
+// text never arrives there. Only the owner's own message approves, so a yes in a master or worker
+// session (where the master may type) never marks. Same-user code can still write these files.
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
@@ -97,6 +97,21 @@ export function lastReply(path) {
   return last.join('\n');
 }
 
+// A master or worker session: a prompt there may be typed by the master, never the owner's own
+// message. Known by the worker registry (workers.json, its session and master ids; unreadable
+// counts as listed) and by the env the master settings set (ONSCOPE_MASTER, ONSCOPE_CLAIM).
+function orchestrated(sid) {
+  if (process.env.ONSCOPE_MASTER || process.env.ONSCOPE_CLAIM) return true;
+  const file = join(dataDir(), 'workers.json');
+  if (!existsSync(file)) return false;
+  try {
+    const workers = readJson(file)?.workers;
+    return !Array.isArray(workers) || workers.some((w) => w?.session === sid || w?.master === sid);
+  } catch {
+    return true;
+  }
+}
+
 export function confirmPrompt(input) {
   const sid = input?.session_id;
   const p = pending();
@@ -107,6 +122,7 @@ export function confirmPrompt(input) {
   const r = entry.request;
   const reply = lastReply(input.transcript_path);
   if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
+  if (orchestrated(sid)) return;
   write(marksPath(), { marks: [...readMarks(), { ...r, session: sid, at: new Date().toISOString() }].slice(-200) });
 }
 

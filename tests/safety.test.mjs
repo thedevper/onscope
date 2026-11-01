@@ -371,6 +371,22 @@ test("a yes in another session (a worker, a nested claude) is never used by this
   assert.equal(setAs(env, 'worker', args).code, 0, 'the worker can');
 });
 
+test('a yes typed into a master or worker session never confirms a switch', () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of [['a worker in workers.json', 'worker-1', {}], ['the master of a worker', 'master-1', {}], ['a master session (ONSCOPE_MASTER)', 'm', { ONSCOPE_MASTER: '/x' }], ['a worker session (ONSCOPE_CLAIM)', 'w', { ONSCOPE_CLAIM: 'token' }]]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+    const pre = arm(env, args, session);
+    say({ ...env, ...extra }, session, 'yes', transcript(pre.stdout));
+    assert.equal(setAs(env, session, args).code, 2, label);
+  }
+  const { env } = sandbox();
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+  const pre = arm(env, args, 'owner');
+  say(env, 'owner', 'yes', transcript(pre.stdout));
+  assert.equal(setAs(env, 'owner', args).code, 0, 'a session that is neither still confirms');
+});
+
 test('parallel previews in two sessions keep their own pending requests', () => {
   const { env, safetyCli } = sandbox();
   const a = arm(env, ['rm-trash', 'off'], 'A');
