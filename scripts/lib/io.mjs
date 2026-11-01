@@ -38,7 +38,7 @@ export function isDanglingLink(path) {
 // The target is never replaced by invalid JSON. A symlinked target keeps its link: the real
 // file behind it is replaced. A dangling link is refused. The old file's mode is kept.
 // With unchangedSince (a fs.Stats from when the file was read), a file whose size or mtime
-// changed since then is not replaced.
+// changed since then is not replaced; with unchangedSince null, a file that now exists is not.
 export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
   if (isDanglingLink(path)) throw new Error(`${path} is a dangling symlink; fix or remove the link first`);
   const text = JSON.stringify(value, null, 2) + '\n';
@@ -55,6 +55,7 @@ export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
     }
     const back = readFileSync(tmp, 'utf8');
     if (JSON.stringify(JSON.parse(back)) !== JSON.stringify(value)) throw new Error('temp file does not match what was meant to be written');
+    if (unchangedSince === null && existsSync(target)) throw new Error(`${path} changed while setup was running; run it again`);
     if (existsSync(target)) {
       const now = statSync(target);
       if (unchangedSince && (now.size !== unchangedSince.size || now.mtimeMs !== unchangedSince.mtimeMs)) {

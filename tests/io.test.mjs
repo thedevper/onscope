@@ -74,3 +74,12 @@ test('a dangling symlink is refused, not replaced by a regular file', () => {
   assert.ok(lstatSync(link).isSymbolicLink());
   assert.deepEqual(readdirSync(dir), ['settings.json']);
 });
+
+test('a file that appeared after setup saw none is not replaced', () => {
+  const dir = tempDir();
+  const file = join(dir, 'settings.json');
+  writeFileSync(file, '{"created": "elsewhere"}');
+  assert.throws(() => writeJsonAtomic(file, { a: 1 }, { unchangedSince: null }), /changed/);
+  assert.equal(readFileSync(file, 'utf8'), '{"created": "elsewhere"}');
+  assert.deepEqual(readdirSync(dir), ['settings.json']);
+});

@@ -4,10 +4,10 @@
 //   node scripts/setup.mjs [--preset default|owner] [--yes]
 //
 // default: commits run without asking, git push asks.  owner: push runs without asking too.
-import { copyFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, settingsPath } from './lib/paths.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
@@ -65,7 +65,8 @@ export function applyPreset(settings, presetName, added = {}) {
     const parent = out[section] ?? {};
     if (typeof parent !== 'object' || Array.isArray(parent)) throw new Error(`"${section}" in settings must be an object`);
     const isAutoMode = section === 'autoMode';
-    const current = Array.isArray(parent[list]) ? parent[list] : undefined;
+    if (parent[list] !== undefined && !Array.isArray(parent[list])) throw new Error(`"${key}" in settings must be an array`);
+    const current = parent[list];
     // A new autoMode list starts with "$defaults" so the built-in rules stay. An existing list
     // is kept as the user wrote it, "$defaults" or not.
     let next = current ? [...current] : isAutoMode && wanted.length ? ['$defaults'] : [];
@@ -131,6 +132,10 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const path = settingsPath();
+  if (isDanglingLink(path)) throw new Error(`${path} is a dangling symlink; fix or remove the link first`);
+  // Stat before reading: if the file moves on after this, the write aborts instead of overwriting.
+  const seen = existsSync(path) ? statSync(path) : undefined;
+  const rawText = seen ? readFileSync(path, 'utf8') : '';
   const before = readJson(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
   const statePath = join(dataDir(), 'setup-state.json');
@@ -145,20 +150,23 @@ function main() {
     return;
   }
   console.log(diffLines(oldText, newText));
+  if (seen && rawText.trimEnd() !== oldText) console.log('\nNote: the file\'s formatting will change: it is rewritten as 2-space JSON. The diff above shows every change in content.');
   const mode = before.permissions?.defaultMode;
   if (mode !== undefined && mode !== 'auto') console.log(`\nNote: permissions.defaultMode changes from "${mode}" to "auto". onscope runs Claude Code in auto mode; the safety lines rely on it.`);
   if (!args.yes) {
     console.log('\nNothing written. Run again with --yes to apply this diff.');
     return;
   }
-  if (existsSync(path)) {
-    const backup = `${realpathSync(path)}.onscope-backup`;
-    copyFileSync(realpathSync(path), backup);
-    writeJsonAtomic(path, after);
-    console.log(`\nWritten. The previous file is kept as ${backup}.`);
+  if (seen) {
+    // The first backup is the file as it was before onscope; it is never overwritten. It sits in
+    // the config dir, next to settings.json, even when settings.json links elsewhere.
+    const backup = `${path}.onscope-backup`;
+    if (!existsSync(backup)) copyFileSync(realpathSync(path), backup);
+    writeJsonAtomic(path, after, { unchangedSince: seen });
+    console.log(`\nWritten. The file as it was before onscope is kept as ${backup}.`);
   } else {
     mkdirSync(dirname(path), { recursive: true });
-    writeJsonAtomic(path, after);
+    writeJsonAtomic(path, after, { unchangedSince: null });
     console.log('\nWritten.');
   }
   mkdirSync(dirname(statePath), { recursive: true });
