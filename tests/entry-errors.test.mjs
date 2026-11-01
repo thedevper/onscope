@@ -33,7 +33,7 @@ test('a corrupt state file is one line; a real bug keeps its stack', () => {
   const root = join(home, 'plugin');
   mkdirSync(join(root, 'skills', 'recommend'), { recursive: true });
   writeFileSync(join(root, 'skills', 'recommend', 'catalog.json'), '{}');
-  const bug = run('scripts/recommend.mjs', { args: ['list'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_ROOT: root } });
+  const bug = run('scripts/recommend.mjs', { args: ['list'], env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c2'), CLAUDE_PLUGIN_ROOT: root } });
   assert.equal(bug.code, 1);
   assert.match(bug.stderr, /^\s+at /m, 'the stack is kept');
 });
