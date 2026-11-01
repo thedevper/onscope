@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -532,4 +532,28 @@ test('a permanent problem on a node the scan still sees does not stop the commit
   const head = git(s.repo, 'rev-parse', '--short', 'HEAD');
   const state = JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'));
   assert.equal(state[s.repo].commit, head, 'the node is seen, not gone: nothing is owed a retry');
+});
+
+test('an unreadable or unparseable scan state skips the scan and is never overwritten', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const good = readFileSync(stateFile, 'utf8');
+  for (const broken of ['{"' + s.repo + '": {"commit": "abc", "nodes": [', '[]']) {
+    writeFileSync(stateFile, broken);
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', `next ${broken.length}`);
+    assert.equal(scan(s).code, 0);
+    assert.equal(readFileSync(stateFile, 'utf8'), broken, 'the state of every repo is left as it was');
+    assert.match(logOf(s), /skip: .*shop\.json/);
+  }
+  writeFileSync(stateFile, good);
+  chmodSync(stateFile, 0o000);
+  try {
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'unreadable');
+    assert.equal(scan(s).code, 0);
+    assert.match(logOf(s), /could not be read \(EACCES\)/);
+  } finally {
+    chmodSync(stateFile, 0o600);
+  }
+  assert.equal(readFileSync(stateFile, 'utf8'), good);
 });

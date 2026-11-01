@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, posix, sep } from 'node:path';
+import { readJsonStrict } from '../../../scripts/lib/io.mjs';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential } from '../../../scripts/lib/redact.mjs';
 import * as S from './store.mjs';
@@ -218,10 +219,15 @@ function main() {
       if (wait === undefined) delete process.env.ONSCOPE_LOCK_WAIT_MS;
       else process.env.ONSCOPE_LOCK_WAIT_MS = wait; // node and inbox locks wait as usual
       const stateFile = join(dataDir(), 'scan', `${d}.json`);
+      // Missing is a first scan. Anything else that cannot be used (unreadable, not JSON, not an object) skips
+      // the scan: the save below would drop the state of every other repo of the domain.
       let state = {};
       try {
-        state = JSON.parse(readFileSync(stateFile, 'utf8'));
-      } catch {}
+        state = readJsonStrict(stateFile) ?? {};
+        if (typeof state !== 'object' || Array.isArray(state) || state === null) throw new Error(`${stateFile} is not a JSON object`);
+      } catch (err) {
+        return log(`skip: ${err.message}`);
+      }
       if (state[top]?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
