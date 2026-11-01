@@ -1088,3 +1088,27 @@ test('the frontmatter allowlist follows YAML structure, refuses dangerous keys a
   const res = run(ok, BASE);
   assert.equal(res.code, 0, res.stderr);
 });
+
+test('allowed-tools may not grant the recorded node binary by its path, name or real path (node22)', () => {
+  for (const [label, rule] of [['name', 'Bash(node22:*)'], ['path', 'Bash(TOOLS/node22 *)'], ['real path', 'Bash(REAL/node22 *)']]) {
+    const s = setup();
+    const tools = join(s.home, 'tools');
+    mkdirSync(tools);
+    const node = join(tools, 'node22');
+    copyFileSync(process.execPath, node, fsConstants.COPYFILE_FICLONE);
+    chmodSync(node, 0o755);
+    const value = rule.replace('TOOLS', tools).replace('REAL', realpathSync.native(tools));
+    mkdirSync(join(s.repo, '.claude', 'skills', 'x'), { recursive: true });
+    writeFileSync(join(s.repo, '.claude', 'skills', 'x', 'SKILL.md'), `---\nname: x\nallowed-tools: ${value}\n---\nbody\n`);
+    s.git('add', '.');
+    s.git('commit', '-qm', 'skill');
+    const env = { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') };
+    const ms = spawnSync(node, [WORKER, '--master-settings'], { env, cwd: s.cwd, encoding: 'utf8' });
+    assert.equal(ms.status, 0, ms.stderr);
+    Object.assign(env, JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8')).env);
+    const res = spawnSync(node, [WORKER, '--repo', s.repo, ...BASE], { env, cwd: s.cwd, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, label);
+    assert.match(res.stderr, /allowed-tools grants Bash\(/, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+});

@@ -236,10 +236,21 @@ const FM_KEYS = {
 };
 const KIND = { skills: /(^|\/)\.claude\/skills\//iu, commands: /(^|\/)\.claude\/commands\//iu, agents: /(^|\/)\.claude\/agents\//iu };
 const kindOf = (path) => Object.keys(KIND).find((k) => folds(KIND[k], path));
+// The recorded node as a rule's first word may spell it: its path, its name (node22), its real path, or
+// any absolute path that resolves to it.
+const nodeNames = () => new Set([rec.node, basename(rec.node), realpathSync.native(rec.node), basename(realpathSync.native(rec.node))]);
+const realOr = (p) => {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return p;
+  }
+};
+const isNode = (w) => nodeNames().has(w) || (isAbsolute(w) && nodeNames().has(realOr(w)));
 function grantProblem(key, value) {
   if (/worker\.mjs|map\.mjs/iu.test(value)) return 'names worker.mjs or map.mjs';
   if (/[\\!]|(^|[\s[{,])[*&][A-Za-z0-9_-]/.test(value)) return 'uses an escape, a tag or an alias';
-  for (const m of value.matchAll(/\bBash\s*\(\s*([^\s:)]*)/giu)) if (!m[1] || m[1].includes('*') || /(^|\/)node$/iu.test(m[1])) return `grants ${m[0]})`;
+  for (const m of value.matchAll(/\bBash\s*\(\s*([^\s:)]*)/giu)) if (!m[1] || m[1].includes('*') || /(^|\/)node$/iu.test(m[1]) || isNode(m[1])) return `grants ${m[0]})`;
   if (key === 'allowed-tools' && /\bBash\b(?!\s*\()/iu.test(value)) return 'grants every Bash command';
   return null;
 }
