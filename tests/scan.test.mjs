@@ -251,7 +251,72 @@ test('a stale proposal is written once even when the scan runs again before the 
   const file = join(s.nodes, 'module-migrations.md');
   writeFileSync(file, readFileSync(file, 'utf8').replace(/^stale:.*\n/m, ''));
   assert.equal(scan(s).code, 0);
-  assert.equal(map(s, 'inbox', 'shop').stdout.split('\n').filter((l) => l.includes('module:migrations')).length, 1);
+  const proposals = () => map(s, 'inbox', 'shop').stdout.split('\n').filter((l) => l.includes('module:migrations')).length;
+  assert.equal(proposals(), 1);
+  // Again at another commit: the text names the commit, but it is the same proposal.
+  writeFileSync(stateFile, first);
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^stale:.*\n/m, ''));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  assert.equal(scan(s).code, 0);
+  assert.equal(proposals(), 1, 'deduped on the node and the scan@ source, not on the commit');
+});
+
+test('a hand-edited state file cannot make the scan act on a bad node id', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  writeFileSync(join(s.nodes, 'module-foo-bar.md'), '---\nid: module:foo bar\ntype: module\nsource: scan@abc1234\nlinks: []\n---\n# foo bar\n');
+  state[s.repo].nodes.push('module:foo bar');
+  writeFileSync(stateFile, JSON.stringify(state));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  assert.equal(scan(s).code, 0);
+  assert.doesNotMatch(read1(s, 'module-foo-bar.md'), /^stale:/m, 'an id that fails the id rule is never acted on');
+  assert.doesNotMatch(map(s, 'inbox', 'shop').stdout, /foo bar/);
+});
+
+test('two repos both see an import: removing it from one keeps it, from both marks it stale', () => {
+  const s = scaffold();
+  const web = second(s);
+  write(web, 'src/api/h.ts', "import '../db/s';\n");
+  write(web, 'src/db/s.ts', 'export {};\n');
+  commitAll(web, 'web');
+  const scanWeb = () => run('skills/map/scripts/scan.mjs', { env: s.env, cwd: web });
+  assert.equal(scan(s).code, 0);
+  assert.equal(scanWeb().code, 0);
+  const apiFile = join(s.nodes, 'module-api.md');
+  const handLink = '  - {to: module:db, type: relates-to, source: owner}';
+  writeFileSync(apiFile, readFileSync(apiFile, 'utf8').replace('\nlinks:', `\nlinks:\n${handLink}`));
+  const imports = /to: module:db, type: imports, source: scan@[0-9a-f]+(, stale: [\d-]+)?\}/;
+  // A drops the import; B still has it.
+  write(s.repo, 'src/api/handler.ts', 'export const q = 1;\n');
+  commitAll(s.repo, 'a drops it');
+  assert.equal(scan(s).code, 0);
+  assert.doesNotMatch(imports.exec(read1(s, 'module-api.md'))[0], /stale/, 'B still sees it');
+  // B drops it too: now it is stale.
+  write(web, 'src/api/h.ts', 'export {};\n');
+  commitAll(web, 'b drops it');
+  assert.equal(scanWeb().code, 0);
+  assert.match(imports.exec(read1(s, 'module-api.md'))[0], /stale: /);
+  assert.ok(read1(s, 'module-api.md').includes(`${handLink}\n`), 'the hand link on a scan node is untouched');
+  // A scan@ link that no repo's state owns (a lost state entry) is not stale-marked by anyone else.
+  writeFileSync(apiFile, readFileSync(apiFile, 'utf8').replace('\nlinks:', '\nlinks:\n  - {to: module:zzz, type: imports, source: scan@abc1234}'));
+  git(web, 'commit', '-q', '--allow-empty', '-m', 'empty');
+  assert.equal(scanWeb().code, 0);
+  assert.ok(read1(s, 'module-api.md').includes('{to: module:zzz, type: imports, source: scan@abc1234}\n'), 'an unowned link is left alone');
+});
+
+test('a tracked folder replaced by a link to an outside folder is not read through', () => {
+  const s = scaffold();
+  const outside = join(s.home, 'outside');
+  write(s.repo, 'src/ext/a.ts', 'export {};\n');
+  commitAll(s.repo, 'ext');
+  write(outside, 'a.ts', "import '../api/handler';\n");
+  rmSync(join(s.repo, 'src', 'ext'), { recursive: true });
+  symlinkSync(outside, join(s.repo, 'src', 'ext'));
+  assert.equal(scan(s).code, 0);
+  assert.ok(!existsSync(join(s.nodes, 'module-ext.md')), 'the outside file was never read');
+  assert.doesNotMatch(read1(s, 'module-api.md'), /module:ext/);
 });
 
 test('readers show stale nodes and links as stale, and prose never counts', () => {

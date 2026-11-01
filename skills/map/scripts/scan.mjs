@@ -17,6 +17,7 @@ const SKIP = new Set(['node_modules', 'vendor', 'dist', 'build', '.git', '.next'
 const TS = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const SQL_DIR = /(^|\/)[^/]*(migrat|quer|schema|sql)[^/]*\//i;
 
+const ID_OK = (id) => typeof id === 'string' && /^[a-z0-9_-]+:[\w./@-]+$/i.test(id);
 const git = (top, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd: top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, maxBuffer: 64 << 20 }).trim();
 const log = (msg) => {
   try {
@@ -25,7 +26,6 @@ const log = (msg) => {
   } catch {}
 };
 
-// ---- read the repo into { nodes: Map id -> type, links: Map from -> [{to, type}] }
 function build(top) {
   const listed = git(top, 'ls-files', '-z', '-co', '--exclude-standard').split('\0').filter(Boolean);
   const hasSrc = listed.some((f) => f.startsWith('src/'));
@@ -108,7 +108,7 @@ function build(top) {
     }
   }
   // An id is stored in frontmatter: one token, no credential, no characters that could end a link or the block.
-  for (const id of nodes.keys()) if (S.oneLine(id) !== id || !/^[a-z0-9_-]+:[\w./@-]+$/i.test(id) || hasCredential(id) || hasCredential(id.slice(id.indexOf(':') + 1))) nodes.delete(id);
+  for (const id of nodes.keys()) if (S.oneLine(id) !== id || !ID_OK(id) || hasCredential(id) || hasCredential(id.slice(id.indexOf(':') + 1))) nodes.delete(id);
   for (const [from, set] of links) for (const l of set.values()) if (!nodes.has(l.to) || !nodes.has(from)) set.delete(`${l.type}|${l.to}`);
   return { nodes, links: new Map([...links].map(([k, v]) => [k, [...v.values()]])), skipped, count: files.length };
 }
@@ -150,16 +150,13 @@ function setLinks(text, id, mine, commit, date, owned, theirs) {
 // prev: this repo's last scan { nodes, links }; others: the other repos' of the domain. Returns writes refused.
 function write(d, commit, g, prev, others) {
   const { date } = S.stamp();
-  const theirs = { nodes: new Set(others.flatMap((o) => o.nodes ?? [])), links: new Set(others.flatMap((o) => o.links ?? [])) };
+  const theirs = { nodes: new Set(others.flatMap((o) => o.nodes ?? []).filter(ID_OK)), links: new Set(others.flatMap((o) => o.links ?? [])) };
   const owned = new Set(prev.links ?? []);
   const fileOf = (id) => {
-    try {
-      return S.nodeFile(d, id);
-    } catch {
-      return null;
-    }
+    try { return S.nodeFile(d, id); } catch { return null; }
   };
-  const gone = new Set((prev.nodes ?? []).filter((id) => {
+  const before = (prev.nodes ?? []).filter(ID_OK); // a hand-edited state file never names an id the rule refuses
+  const gone = new Set(before.filter((id) => {
     const fm = S.frontmatter(S.readText(fileOf(id)));
     return !g.nodes.has(id) && !theirs.nodes.has(id) && String(fm.source).startsWith('scan@') && fm.stale === undefined;
   }));
@@ -169,12 +166,12 @@ function write(d, commit, g, prev, others) {
     S.withLock(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
       let n = Math.max(0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
-      const items = [...gone].slice(0, 5).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && i.text === it.text));
+      const items = [...gone].slice(0, 5).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
       S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: `${date}-${++n}`, asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
     });
   }
   let refused = 0;
-  for (const id of new Set([...g.nodes.keys(), ...(prev.nodes ?? [])])) {
+  for (const id of new Set([...g.nodes.keys(), ...before])) {
     const seen = g.nodes.has(id);
     const file = fileOf(id);
     if (!file) continue;

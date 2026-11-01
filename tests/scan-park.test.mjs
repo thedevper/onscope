@@ -81,3 +81,14 @@ test('park still writes a plain line in a real repo', () => {
   assert.equal(map('park', 'good idea', '--cwd', repo).code, 0);
   assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /good idea/);
 });
+
+test('park does not trust a repo whose core.worktree points somewhere else', () => {
+  const { home, map } = setup();
+  const repo = join(home, 'work', 'r');
+  const other = join(home, 'work', 'other');
+  gitInit(repo);
+  mkdirSync(other);
+  execFileSync('git', ['config', 'core.worktree', other], { cwd: repo });
+  assert.notEqual(map('park', 'idea', '--cwd', repo).code, 0);
+  assert.ok(!existsSync(join(other, '.onscope')) && !existsSync(join(repo, '.onscope')));
+});

@@ -1,6 +1,6 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
 import { execFileSync } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
@@ -287,7 +287,8 @@ const cmds = {
 function gitTop(cwd) {
   try {
     const top = S.real(execFileSync('git', ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim());
-    return top.startsWith(S.real(home()) + sep) ? top : null;
+    // below HOME, holding cwd, with its own .git: a core.worktree pointing elsewhere is not this repo
+    return top.startsWith(S.real(home()) + sep) && (cwd === top || cwd.startsWith(top + sep)) && existsSync(join(top, '.git')) ? top : null;
   } catch {
     return null;
   }
@@ -307,6 +308,9 @@ function appendPlain(dir, line) {
   }
   const fd = openSync(file, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o644);
   try {
+    const a = fstatSync(fd);
+    const b = lstatSync(join(S.real(dir), 'parked.md')); // the file we hold is the one at the checked path
+    if (a.dev !== b.dev || a.ino !== b.ino) fail(`refusing ${file}: it changed while it was opened`);
     writeSync(fd, line);
   } finally {
     closeSync(fd);
