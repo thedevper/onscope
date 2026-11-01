@@ -25,6 +25,24 @@ export function readJson(path) {
   }
 }
 
+// Like readJson, but a file that cannot be read says why instead of passing for missing: undefined
+// only when the file or its folder does not exist; any other failure throws an Error with `code`
+// (the fs code, or EPARSE for text that is not JSON). existsSync would call an unreadable folder missing.
+export function readJsonStrict(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return undefined;
+    throw Object.assign(new Error(`${path} could not be read (${err.code})`), { code: err.code });
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw Object.assign(new Error(`${path} is not valid JSON: ${err.message}`), { code: 'EPARSE' });
+  }
+}
+
 // true when path is a symlink whose target does not exist.
 export function isDanglingLink(path) {
   try {

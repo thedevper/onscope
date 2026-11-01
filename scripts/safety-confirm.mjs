@@ -15,7 +15,7 @@
 // write these files.
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
 import { shellWords } from './shell-words.mjs';
 
@@ -39,7 +39,18 @@ const write = (path, value) => {
   writeJsonAtomic(path, value);
 };
 const save = (p) => (Object.keys(p.sessions).length || Object.keys(p.sets).length ? write(pendingPath(), p) : rmSync(pendingPath(), { force: true }));
-export const readMarks = () => (Array.isArray(read(marksPath()).marks) ? read(marksPath()).marks : []);
+// The marks, or the reason they cannot be trusted: a marks file that exists but cannot be read or
+// parsed is an error, never "no marks", because the next write would wipe every used mark.
+function loadMarks() {
+  try {
+    const v = readJsonStrict(marksPath());
+    return { marks: Array.isArray(v?.marks) ? v.marks : [] };
+  } catch (err) {
+    return { error: err };
+  }
+}
+const refuse = (error, what) => console.error(`onscope safety: ${error.message}; ${what}. Fix or remove the file; the owner confirms again.`);
+export const readMarks = () => loadMarks().marks ?? [];
 const same = (a, b) => a?.scope === b.scope && a?.line === b.line && a?.to === b.to;
 // The words after preview/set, as one key: the hook sees them in the command, the script in argv.
 export const argsKey = (words) => JSON.stringify(words);
@@ -127,7 +138,9 @@ export function confirmPrompt(input) {
   if (orchestrated(sid)) return;
   // A used mark is the lasting proof of a switch (safety.mjs confirmed), so it is never trimmed; an
   // unused mark past the window can no longer be taken and goes.
-  const live = readMarks().filter((m) => m.used || Date.now() - Date.parse(m.at) < WINDOW);
+  const { marks, error } = loadMarks();
+  if (error) return refuse(error, 'no yes was recorded');
+  const live = marks.filter((m) => m.used || Date.now() - Date.parse(m.at) < WINDOW);
   write(marksPath(), { marks: [...live, { ...r, session: sid, at: new Date().toISOString() }] });
 }
 
@@ -143,7 +156,8 @@ export function takeMark(request, args) {
   if (!(Date.now() - token.at < 60_000)) return undefined;
   const until = Date.now() + 3000;
   for (;;) {
-    const marks = readMarks();
+    const { marks, error } = loadMarks();
+    if (error) return void refuse(error, 'no mark was taken');
     const k = marks.findIndex((m) => same(m, request) && m.session === token.session && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
     if (k >= 0) {
       marks[k] = { ...marks[k], used: true };

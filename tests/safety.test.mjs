@@ -475,3 +475,21 @@ test('show lists the history', () => {
   owner('secret-scan', 'off', '--scope', 'repo', '--cwd', repo);
   assert.match(safetyCli('show').stdout, /repo:\S+\/\.git +secret-scan ask → off \(owner yes\)/);
 });
+
+test('a marks file that exists but does not parse is never overwritten: the yes fails closed with a message', () => {
+  const { repo, env, marksFile, safetyFile } = sandbox();
+  mkdirSync(join(marksFile, '..'), { recursive: true });
+  const junk = '{"marks": [{"request": "kept", "used": true';
+  writeFileSync(marksFile, junk);
+  const session = 'test-session-corrupt';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, session);
+  const yes = say(env, session, 'yes', transcript(pre.stdout));
+  assert.match(yes.stderr, /safety\.confirmed\.json/);
+  assert.match(yes.stderr, /not valid JSON/);
+  assert.equal(readFileSync(marksFile, 'utf8'), junk, 'the file is left as it was');
+  const res = setAs(env, session, args);
+  assert.equal(res.code, 2, res.stderr);
+  assert.equal(readFileSync(marksFile, 'utf8'), junk);
+  assert.equal(existsSync(safetyFile), false, 'nothing was switched');
+});
