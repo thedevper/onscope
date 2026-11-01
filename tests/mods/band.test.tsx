@@ -283,16 +283,24 @@ test('dataDir: a relative, root-level or id-less CLAUDE_PLUGIN_DATA falls back t
   }
 })
 
-test('dataDir: a relative or root CLAUDE_CONFIG_DIR is ignored', async () => {
+// A set CLAUDE_CONFIG_DIR names the profile the user chose: a bad one is refused (scripts throw),
+// never replaced by HOME or CLAUDE_PLUGIN_DATA, so the band shows another profile's data never.
+test('dataDir: a relative or root CLAUDE_CONFIG_DIR gives no data dir, never a fallback', async () => {
   for (const bad of ['relcfg', './relcfg', '/', '//', '/..']) {
-    expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: bad }))).toBe('/home/someone/.claude/onscope')
+    expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: bad, CLAUDE_PLUGIN_DATA: '/cfg/plugins/data/x' })))
+      .toBeUndefined()
   }
 })
 
 // A mod has no os.userInfo(), so where scripts fall back to the account's home, the band gives
 // no data dir and draws nothing rather than guess.
-test('dataDir: an empty, relative or root HOME gives no data dir', async () => {
-  for (const home of ['', 'relhome', './relhome', '/']) expect(await dataDir(envOf({ HOME: home }))).toBeUndefined()
+test('dataDir: an empty or relative HOME gives no data dir', async () => {
+  for (const home of ['', 'relhome', './relhome']) expect(await dataDir(envOf({ HOME: home }))).toBeUndefined()
+})
+
+test('dataDir: HOME=/ is a real home (root in a container)', async () => {
+  expect(await dataDir(envOf({ HOME: '/' }))).toBe('/.claude/onscope')
+  expect(await dataDir(envOf({ HOME: '//' }))).toBe('/.claude/onscope')
 })
 
 test('with only HOME set the band reads HOME/.claude/onscope, not plugins/data', async ($, on) => {

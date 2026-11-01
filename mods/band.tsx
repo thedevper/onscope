@@ -6,6 +6,22 @@
 //   is not drawn; v1 shows the one-line band only.
 // - The "(changed HH:MM)" suffix after a destination change is not shown; it needs the thread's
 //   Decisions entry for the change, which v1 does not read.
+//
+// ## Integration (applied by the integrator; M3 owns none of these files)
+// - mods/index.tsx, the one hooks module:
+//     // The plugin's one hooks module (hooks/hooks.json names it under "modules"). Each mod exports
+//     // its own register; this file only calls them in turn.
+//     import type { Register } from 'claude-code'
+//
+//     import { register as band } from './band'
+//
+//     export const register: Register = (on, options) => {
+//       band(on, options)
+//     }
+// - hooks/hooks.json, a top-level key beside "hooks": "modules": ["../mods/index.tsx"]
+// - package.json "scripts": "test:mods": "claude plugin test ."
+// - mods/lib/paths.ts and M4's mods/lib/data-dir.ts hold the same dataDir rule, to be merged into
+//   one file; threads.ts imports { dataDir } from './paths'.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { checkMark, clockTime, latestThreadForSession, savedAt } from './lib/threads'
