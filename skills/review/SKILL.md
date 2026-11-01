@@ -26,7 +26,7 @@ Open the report with the depth, by number and name, as its own plain line (no bo
 ## 3. Run it
 Do every item the depth row lists. One you skip or cannot run is named in the report as skipped.
 - **Lens agent** (depths 1 and 2, always): start the `onscope:review-lens` agent with the destination, the depth and the diff command, then do your own pass while it runs. Built-in `/code-review` does not see onscope's rules; the lens carries them (destination fit, test hygiene, least code, truthful report).
-- **Bundled reviewers:** call each one the row lists with the Skill tool: `simplify`, `code-review` (args `medium` or `high`), `security-review`. A small diff is no reason to skip one. Skip only when it is missing from your skill list or the Skill call fails, and quote that reason in the report. Then do its pass yourself: read every hunk for off-by-one and boundary errors, injection (SQL, shell, path), unchecked input, lost errors and wrong logic.
+- **Bundled reviewers, in this order, each through the Skill tool:** (1) `simplify`, before you fix anything; (2) `code-review` with args `medium` (depth 1) or `high` (depth 2); (3) `security-review` (depth 2). None is optional: not a small diff, not a fix you already made, not another reviewer having covered it. Skip one only when it is missing from your skill list or its Skill call returned an error. Then quote that error (or "not in my skill list") in the report and do its pass yourself: read every hunk for off-by-one and boundary errors, injection (SQL, shell, path), unchecked input, lost errors and wrong logic.
 - **Tests:** run what the depth says. A test you could not run is reported as not run.
 
 ## 4. Fix or card
@@ -35,7 +35,7 @@ Do every item the depth row lists. One you skip or cannot run is named in the re
 - Rotted tests the lens flags are deleted in the same change when they are inside the destination, else carded.
 
 ## 5. Report
-After the depth line, one line per finding: name the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
+After the depth line, one line per finding: name the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
 
 ## 6. Log every finding
 One call per review, so its findings share one date:
