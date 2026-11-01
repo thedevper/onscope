@@ -252,3 +252,16 @@ test('park --thread without --domain is refused before anything is written (revi
   assert.match(res.stderr, /--domain/);
   assert.equal(existsSync(join(repo, '.onscope')), false);
 });
+
+test('bind moves only this session\'s journal, not one whose slug ends the same (M3 sweep)', () => {
+  const { data, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const unsorted = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(unsorted, { recursive: true });
+  writeFileSync(join(unsorted, `${today}-a.md`), '10:00 prompt  a\n');
+  writeFileSync(join(unsorted, `${today}-b-a.md`), '10:00 prompt  b-a\n');
+  ok(['bind', 'shop-demo', '--session', 'a']);
+  assert.equal(readFileSync(dom('journal', `${today}-a.md`), 'utf8'), '10:00 prompt  a\n');
+  assert.equal(existsSync(join(unsorted, `${today}-b-a.md`)), true);
+  assert.equal(existsSync(dom('journal', `${today}-b-a.md`)), false);
+});

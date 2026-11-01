@@ -129,3 +129,20 @@ test('a YAML key with its value on the next line is not journalled (M5 sweep)', 
   assert.doesNotMatch(text, /abcdef1234567890/);
   assert.match(text, /prompt {2}config: ⏎ end\n$/);
 });
+
+test('session "a" is not confused with session "b-a": domain lookup and stray merge match the whole slug (M3 sweep)', () => {
+  const { data, env, home } = setup();
+  bindDomain(data, 'shop-demo', join(home, 'elsewhere'));
+  const dj = join(data, 'domains', 'shop-demo', 'journal');
+  const uj = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(dj, { recursive: true });
+  mkdirSync(uj, { recursive: true });
+  writeFileSync(join(dj, `${today}-b-a.md`), '09:00 prompt  session b-a\n');
+  writeFileSync(join(uj, `${today}-a.md`), '09:00 prompt  session a so far\n');
+  hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 'a', cwd: home, prompt: 'from a' });
+  assert.deepEqual(lines(join(uj, `${today}-a.md`)).map((l) => l.slice(6)), ['prompt  session a so far', 'prompt  from a'], 'a stays unsorted');
+  assert.equal(readFileSync(join(dj, `${today}-b-a.md`), 'utf8'), '09:00 prompt  session b-a\n');
+  writeFileSync(join(uj, `${today}-a.md`), '09:00 prompt  a\n');
+  hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 'b-a', cwd: home, prompt: 'from b-a' });
+  assert.ok(existsSync(join(uj, `${today}-a.md`)), 'b-a does not merge a\'s stray');
+});

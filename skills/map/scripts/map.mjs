@@ -71,8 +71,8 @@ const cmds = {
   // Move this session's _unsorted journal into the domain, so later lines land there too.
   bind() {
     const d = domain();
-    const tail = `-${S.sessionSlug(o.session || fail('--session is required'))}.md`;
-    const moved = S.journalFiles('_unsorted').filter((n) => n.endsWith(tail));
+    const slug = S.sessionSlug(o.session || fail('--session is required'));
+    const moved = S.journalFiles('_unsorted').filter((n) => S.isJournalOf(n, slug));
     mkdirSync(S.journalDir(d), { recursive: true });
     for (const n of moved) S.mergeJournal(join(S.journalDir('_unsorted'), n), join(S.journalDir(d), n));
     console.log(`session bound to ${d}; ${moved.length} journal file(s) moved`);

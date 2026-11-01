@@ -30,6 +30,10 @@ export function checkName(name, what = 'name') {
 
 export const sessionSlug = (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'nosession';
 
+// A journal file of this session: `<date>-<slug>.md` exactly, so session `a` never matches `<date>-b-a.md`.
+// The slug holds only [A-Za-z0-9_-], so it needs no escaping.
+export const isJournalOf = (name, slug) => new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${slug}\\.md$`).test(name);
+
 // Text that may be stored: private spans and credential lines removed, then one line.
 export function oneLine(raw, max = Infinity) {
   const text = clean(String(raw ?? '')).split('\n').map((l) => l.trim()).filter(Boolean).join(' ⏎ ');
@@ -106,9 +110,8 @@ export function mtime(file) {
 
 // The session's domain: where its journal already lives, else the one domain bound to cwd, else _unsorted.
 export function domainForSession(session, cwd) {
-  const tail = `-${sessionSlug(session)}.md`;
-  const named = listDomains();
-  const found = session && named.find((d) => journalFiles(d).some((n) => n.endsWith(tail)));
+  const slug = sessionSlug(session);
+  const found = session && listDomains().find((d) => journalFiles(d).some((n) => isJournalOf(n, slug)));
   if (found) return found;
   const hits = boundDomains(cwd);
   return hits.length === 1 ? hits[0] : '_unsorted';

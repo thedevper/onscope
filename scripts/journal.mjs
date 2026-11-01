@@ -3,7 +3,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
-import { domainForSession, journalDir, journalFiles, mergeJournal, oneLine, sessionSlug, stamp } from '../skills/map/scripts/store.mjs';
+import { domainForSession, isJournalOf, journalDir, journalFiles, mergeJournal, oneLine, sessionSlug, stamp } from '../skills/map/scripts/store.mjs';
 
 function entry(input) {
   const tool = input.tool_input || {};
@@ -38,11 +38,11 @@ try {
       const { date, time } = stamp();
       const d = domainForSession(input.session_id, input.cwd);
       const dir = journalDir(d);
-      const tail = `-${sessionSlug(input.session_id)}.md`;
+      const slug = sessionSlug(input.session_id);
       // A line that landed in _unsorted while `map bind` moved this session's journal: merge it back.
-      if (d !== '_unsorted') for (const n of journalFiles('_unsorted').filter((f) => f.endsWith(tail))) mergeJournal(join(journalDir('_unsorted'), n), join(dir, n));
+      if (d !== '_unsorted') for (const n of journalFiles('_unsorted').filter((f) => isJournalOf(f, slug))) mergeJournal(join(journalDir('_unsorted'), n), join(dir, n));
       mkdirSync(dir, { recursive: true });
-      appendFileSync(join(dir, `${date}${tail}`), `${time} ${kind.padEnd(7)} ${text}`.trimEnd() + '\n');
+      appendFileSync(join(dir, `${date}-${slug}.md`), `${time} ${kind.padEnd(7)} ${text}`.trimEnd() + '\n');
     }
   }
 } catch {}
