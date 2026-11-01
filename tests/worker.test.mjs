@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 
@@ -51,7 +51,7 @@ if (argv[0] === 'agents') {
 
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-function setup({ register = true } = {}) {
+function setup({ register = true, gitWrapper, files = {} } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -67,7 +67,15 @@ function setup({ register = true } = {}) {
   const git = (...a) => gitIn(repo, ...a);
   git('init', '-q');
   writeFileSync(join(repo, 'README.md'), 'demo\n');
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(repo, f, '..'), { recursive: true });
+    writeFileSync(join(repo, f), text);
+  }
   git('add', '.');
+  if (gitWrapper) {
+    writeFileSync(join(bin, 'git'), gitWrapper(spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), join(data, 'workers.json')));
+    chmodSync(join(bin, 'git'), 0o755);
+  }
   git('commit', '-qm', 'init');
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp };
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
@@ -88,6 +96,7 @@ const run = (s, args, { FAKE_MODE, cwd, ...env } = {}, repo = s.repo) => {
   const res = spawnSync(process.execPath, [WORKER, '--repo', repo, ...args], { env: { ...s.env, ...env }, cwd: cwd ?? s.cwd, encoding: 'utf8' });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };
 };
+const withOwns = (owns) => BASE.map((a, i) => (BASE[i - 1] === '--owns' ? owns : a));
 const workers = (s) => JSON.parse(readFileSync(s.registry, 'utf8')).workers;
 const bgCall = (s) => s.calls().find((c) => c.argv.includes('--bg'));
 
@@ -324,7 +333,7 @@ test('--master-settings refuses inside a master, in the home folder, and binarie
     ['home folder', () => {}, (s) => ({ cwd: s.home }), /home folder/],
     ['group-writable claude', (s) => chmodSync(join(s.bin, 'claude'), 0o775), () => ({}), /writable by others/],
     ['claude under TMPDIR', () => {}, (s) => ({ env: { TMPDIR: s.home } }), /cwd or TMPDIR/],
-    ['claude under the cwd', () => {}, (s) => ({ cwd: s.home, env: { HOME: join(s.home, 'tmp') } }), /cwd or TMPDIR/],
+    ['claude under the cwd', () => {}, (s) => ({ cwd: s.home, env: { HOME: tempDir() } }), /cwd or TMPDIR/],
   ]) {
     const s = setup();
     prep(s);
@@ -683,4 +692,183 @@ test('--fetch runs only inside a master, and refuses an unknown worker', () => {
   assert.match(fetch(s, 'worker-1', { env: { ONSCOPE_MASTER: '' } }).stderr, /not an onscope master/);
   assert.match(fetch(s, 'nobody').stderr, /no worker named nobody/);
   assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '');
+});
+
+// --- round 5 ---
+
+test('--fetch classifies special files case-insensitively (.Claude, .GITATTRIBUTES on a case-insensitive volume)', () => {
+  for (const [owns, file] of [['**', '.Claude/settings.json'], ['api/**', 'api/.GITATTRIBUTES'], ['**', '.MCP.json'], ['**', 'x/.Gitmodules']]) {
+    const s = setup();
+    assert.equal(run(s, withOwns(owns)).code, 0);
+    workerCommits(s, { [file]: 'x\n' });
+    const res = fetch(s);
+    assert.notEqual(res.code, 0, file);
+    assert.match(res.stderr, /owner reviews/, file);
+    assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '', file);
+  }
+});
+
+test('--fetch sees both paths of a rename: moving a non-owned file into an owned folder is refused', () => {
+  const s = setup({ files: { 'web/secret.txt': 'not yours\n' } });
+  assert.equal(run(s, BASE).code, 0);
+  mkdirSync(join(s.worktree, 'api', 'refunds'), { recursive: true });
+  assert.equal(gitIn(s.worktree, 'mv', 'web/secret.txt', 'api/refunds/secret.txt').status, 0);
+  gitIn(s.worktree, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'move');
+  const res = fetch(s);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /outside --owns[\s\S]*web\/secret\.txt/);
+  assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '');
+});
+
+test('--fetch refuses a new symlink and a mode change, and lists new executables', () => {
+  const s = setup({ files: { 'api/refunds/old.sh': 'echo old\n' } });
+  assert.equal(run(s, BASE).code, 0);
+  symlinkSync('/etc/hosts', join(s.worktree, 'api', 'refunds', 'link'));
+  workerCommits(s, {});
+  const link = fetch(s);
+  assert.notEqual(link.code, 0);
+  assert.match(link.stderr, /link[\s\S]*api\/refunds\/link/);
+
+  const t = setup({ files: { 'api/refunds/old.sh': 'echo old\n' } });
+  assert.equal(run(t, BASE).code, 0);
+  chmodSync(join(t.worktree, 'api', 'refunds', 'old.sh'), 0o755);
+  workerCommits(t, {});
+  const mode = fetch(t);
+  assert.notEqual(mode.code, 0);
+  assert.match(mode.stderr, /mode[\s\S]*api\/refunds\/old\.sh/);
+
+  const u = setup();
+  assert.equal(run(u, BASE).code, 0);
+  writeFileSync(join(u.worktree, 'api-run.sh'), '');
+  mkdirSync(join(u.worktree, 'api', 'refunds'), { recursive: true });
+  writeFileSync(join(u.worktree, 'api', 'refunds', 'run.sh'), 'echo hi\n');
+  chmodSync(join(u.worktree, 'api', 'refunds', 'run.sh'), 0o755);
+  rmSync(join(u.worktree, 'api-run.sh'));
+  workerCommits(u, {});
+  const exe = fetch(u);
+  assert.equal(exe.code, 0, exe.stderr);
+  assert.match(exe.stdout, /executable[\s\S]*api\/refunds\/run\.sh/);
+});
+
+test('--fetch refuses objects that fail fsck (a tree entry named .git)', () => {
+  const s = setup();
+  assert.equal(run(s, withOwns('**')).code, 0);
+  const readme = gitIn(s.worktree, 'rev-parse', 'HEAD:README.md').stdout.trim();
+  const blob = spawnSync('git', ['-C', s.worktree, 'hash-object', '-w', '--stdin'], { input: 'x\n', encoding: 'utf8' }).stdout.trim();
+  const inner = spawnSync('git', ['-C', s.worktree, 'mktree'], { input: `100644 blob ${blob}\tconfig\n`, encoding: 'utf8' }).stdout.trim();
+  const api = spawnSync('git', ['-C', s.worktree, 'mktree'], { input: `040000 tree ${inner}\t.git\n`, encoding: 'utf8' }).stdout.trim();
+  const top = spawnSync('git', ['-C', s.worktree, 'mktree'], { input: `040000 tree ${api}\tapi\n100644 blob ${readme}\tREADME.md\n`, encoding: 'utf8' }).stdout.trim();
+  const commit = gitIn(s.worktree, 'commit-tree', top, '-p', 'HEAD', '-m', 'bad').stdout.trim();
+  gitIn(s.worktree, 'update-ref', 'refs/heads/onscope/worker-1', commit);
+  const res = fetch(s);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /dotgit|fsck/i, 'refused by the transfer fsck, not another check');
+  assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '');
+});
+
+test('the master folder may not be HOME or a folder that holds it', () => {
+  for (const [label, cwd] of [['root', '/'], ['parent of HOME', (s) => dirname(s.home)]]) {
+    const s = setup();
+    const dir = typeof cwd === 'function' ? cwd(s) : cwd;
+    const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') }, cwd: dir, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, label);
+    assert.match(res.stderr, /home folder/, label);
+  }
+});
+
+test('a failed clone never removes a clone folder this run did not create', () => {
+  // The wrapper stands in for a concurrent start that made the clone folder first.
+  const s = setup({ gitWrapper: (real) => `#!/bin/sh\nfor a; do last="$a"; done\ncase " $* " in *" clone "*) mkdir -p "$last" && echo theirs > "$last/other.txt";; esac\nexec ${real} "$@"\n` });
+  const res = run(s, BASE);
+  assert.notEqual(res.code, 0);
+  assert.equal(readFileSync(join(s.worktree, 'other.txt'), 'utf8'), 'theirs\n');
+});
+
+test('a failed start says never to run git or open an IDE in the kept clone', () => {
+  const s = setup();
+  const res = run(s, BASE, { FAKE_MODE: 'nolookup', ONSCOPE_LOOKUP_TRIES: '2' });
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /never run git or open an IDE in it; bring work in with --fetch/);
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  assert.match(skill, /never run git or open an IDE in a worker clone; bring work in with `--fetch`/i);
+});
+
+test('names are lowercase, so two workers cannot share a branch on a case-insensitive volume', () => {
+  const s = setup();
+  const res = run(s, ['--name', 'Worker-1', ...BASE.slice(2)]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /--name/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test('--owns **/ matches any folder depth, not any name prefix', () => {
+  const s = setup();
+  assert.equal(run(s, withOwns('**/foo.ts')).code, 0);
+  workerCommits(s, { 'xfoo.ts': 'x\n' });
+  const bad = fetch(s);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /outside --owns[\s\S]*xfoo\.ts/);
+  const t = setup();
+  assert.equal(run(t, withOwns('**/foo.ts')).code, 0);
+  workerCommits(t, { 'foo.ts': 'x\n', 'a/b/foo.ts': 'y\n' });
+  assert.equal(fetch(t).code, 0);
+});
+
+test('--fetch lists changed tool-behaviour files for the owner without refusing', () => {
+  const s = setup();
+  assert.equal(run(s, withOwns('**')).code, 0);
+  workerCommits(s, { '.vscode/settings.json': '{}\n', 'claude.md': 'x\n', '.github/workflows/ci.yml': 'x\n', 'src/a.ts': 'x\n' });
+  const res = fetch(s);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /owner should review[^\n]*\.vscode\/settings\.json/);
+  assert.match(res.stdout, /claude\.md/);
+  assert.match(res.stdout, /\.github\/workflows\/ci\.yml/);
+  assert.doesNotMatch(res.stdout, /review[^\n]*src\/a\.ts/);
+});
+
+test('the clone shares no object files with the repo (--no-local)', () => {
+  const s = setup();
+  assert.equal(run(s, BASE).code, 0);
+  const inodes = (dir) => {
+    const out = new Set();
+    const walk = (d) => readdirSync(d, { withFileTypes: true }).forEach((e) => (e.isDirectory() ? walk(join(d, e.name)) : out.add(statSync(join(d, e.name)).ino)));
+    walk(dir);
+    return out;
+  };
+  const repo = inodes(join(s.repo, '.git', 'objects'));
+  assert.ok(repo.size > 0);
+  for (const ino of inodes(join(s.worktree, '.git', 'objects'))) assert.ok(!repo.has(ino), 'an object file is hard-linked');
+});
+
+test('a repo whose .git is a gitdir file (separate git dir) is refused', () => {
+  const s = setup();
+  const sep = join(s.home, 'separate.git');
+  gitIn(s.repo, 'init', '-q', `--separate-git-dir=${sep}`);
+  const res = run(s, BASE);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /\.git is not a plain folder|not its own \.git/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test('a repo with project skills, agents or commands that declare hooks is refused (assumed worst, unverified)', () => {
+  for (const f of ['.claude/agents/helper.md', '.claude/skills/x/SKILL.md', '.claude/commands/go.md', 'sub/.claude/agents/a.md', '.CLAUDE/Agents/b.md']) {
+    const s = setup({ files: { [f]: '---\nname: x\nhooks:\n  PreToolUse: []\n---\nbody\n' } });
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0, f);
+    assert.match(res.stderr, /hooks[\s\S]*unverified/, f);
+    assert.deepEqual(s.calls(), [], f);
+  }
+  const ok = setup({ files: { '.claude/skills/x/SKILL.md': '---\nname: x\ndescription: no hooks here\n---\nhooks: in the body is fine\n' } });
+  assert.equal(run(ok, BASE).code, 0);
+});
+
+test('a name is reserved inside the registry lock, and a failed start removes only its own entry', () => {
+  // The wrapper stands in for a concurrent start that registered the same name while this one cloned.
+  const other = { name: 'worker-1', session: 'other-session', claim: 'other-claim' };
+  const s = setup({ gitWrapper: (real, reg) => `#!/bin/sh\ncase " $* " in *" clone "*) printf '%s' '${JSON.stringify({ version: 1, workers: [other] })}' > "${reg}";; esac\nexec ${real} "$@"\n` });
+  const res = run(s, BASE);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /already registered/);
+  assert.deepEqual(workers(s), [other], 'the other start keeps its entry');
+  assert.deepEqual(s.calls(), [], 'no session started');
 });

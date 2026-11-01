@@ -15,7 +15,8 @@
 // This script runs outside the master's sandbox, so it never runs code the repo, a worker or the caller's
 // env controls: git and claude are the binaries recorded by --master-settings, run with a minimal env (no
 // global or system git config, no NODE_OPTIONS, a fixed PATH), git runs with hooks and fsmonitor off, a
-// repo or clone whose .git is not a plain folder of its own is refused, and git never runs inside a clone.
+// repo or clone whose .git is not a plain folder of its own is refused, and the only git that touches a clone
+// is the upload-pack of --fetch (recorded git, minimal env, objects checked with fsck).
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -47,7 +48,7 @@ const WROOT = join(HOME, 'onscope-workers');
 const settingsFile = join(D, 'master-settings.json');
 const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
 const startLine = `claude ${MCP[0]} ${MCP[1]} '${MCP[2]}' --setting-sources user --settings "${settingsFile}"`;
-const under = (p, dir) => p === dir || p.startsWith(dir + sep);
+const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 function isoLocal(ms) {
   const off = -new Date(ms).getTimezoneOffset();
@@ -136,7 +137,7 @@ let rec;
 try {
   if (o['master-settings']) {
     if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
-    if (CWD === HOME) throw new Error('the master must run in a project folder, not your home folder');
+    if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
   } else {
     const env = readJson(settingsFile)?.env ?? {};
@@ -201,6 +202,15 @@ function resolveRepo(path) {
   return { repo, registered };
 }
 
+// Project skills, agents and commands may load in a worker even under --setting-sources user, and a hooks:
+// key in their frontmatter would run outside the sandbox. Spike F/G is not run yet, so this is the assumed
+// worst case: a repo that has such a file at HEAD is refused.
+function hookedProjectFiles(repo) {
+  return git(['-C', repo, 'ls-tree', '-r', '-z', '--name-only', 'HEAD']).split('\0')
+    .filter((f) => /(^|\/)\.claude\/(skills|agents|commands)\//i.test(f))
+    .filter((f) => /^hooks\s*:/m.test(/^---\r?\n([\s\S]*?)\r?\n---/.exec(git(['-C', repo, 'cat-file', 'blob', `HEAD:${f}`]))?.[1] ?? ''));
+}
+
 // The clone goes to ~/onscope-workers/<repo>/<name>. Both folders above it must be absent or real folders
 // (not links) whose real path is exactly that, and the clone itself must not exist.
 function checkDestination(clone) {
@@ -214,15 +224,24 @@ function checkDestination(clone) {
   if (lstatSync(clone, { throwIfNoEntry: false })) throw new Error(`${clone} already exists`);
 }
 
-// --owns globs: ** any path, * any name part, ? one character; comma or space separated.
+// --owns globs: **/ any folders (or none), ** anything, * any name part, ? one character; comma or space
+// separated. Matched case-sensitively, which only refuses more: git paths that differ in case are different
+// paths to git.
+const GLOB = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' };
 const ownsMatcher = (owns) => {
-  const res = owns.split(/[\s,]+/).filter(Boolean).map((g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?|\*|\?/g, (m) => (m === '?' ? '[^/]' : m === '*' ? '[^/]*' : '.*'))}$`));
+  const res = owns.split(/[\s,]+/).filter(Boolean).map((g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, (m) => GLOB[m])}$`));
   return (f) => res.some((re) => re.test(f));
 };
-const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/;
+// Case-insensitive: on a case-insensitive volume .Claude/ is .claude/.
+const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/i;
+// Files that change how other tools behave: listed for the owner, not refused.
+const TOOLING = /(^|\/)(\.vscode|\.husky|\.github\/workflows)\/|(^|\/)(\.npmrc|\.envrc|\.lfsconfig|claude\.md|claude\.local\.md)$/i;
+const q = (p) => `'${p.replaceAll("'", `'\\''`)}'`;
 
-// --fetch: the worker's branch comes into the repo only if it builds on its base, stays within --owns and
-// touches nothing that changes how git or Claude Code behave. git runs in the repo, never in the clone.
+// --fetch: the worker's branch comes into the repo only if it builds on its base, its objects pass fsck, it
+// stays within --owns (both sides of every change: renames are split), adds no link or gitlink, changes no
+// file mode, and touches nothing that changes how git or Claude Code behave. git runs in the repo; in the
+// clone only the recorded git's upload-pack runs, with the same minimal env.
 function fetchWorker(name) {
   const w = readRegistry().workers?.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name} in the registry`);
@@ -233,17 +252,37 @@ function fetchWorker(name) {
   ownGitDir(w.worktree);
   const incoming = `refs/onscope-incoming/${name}`;
   try {
-    git(['-C', repo, 'fetch', '-q', '--no-tags', join(w.worktree, '.git'), `+refs/heads/onscope/${name}:${incoming}`]);
+    git(['-c', 'transfer.fsckObjects=true', '-C', repo, 'fetch', '-q', '--no-tags', `--upload-pack=${q(rec.git)} upload-pack`, join(w.worktree, '.git'), `+refs/heads/onscope/${name}:${incoming}`]);
     const tip = git(['-C', repo, 'rev-parse', '--verify', incoming]);
     if (gitTry(['-C', repo, 'merge-base', '--is-ancestor', w.base, tip]).status !== 0) throw new Error(`onscope/${name} does not build on its base ${w.base.slice(0, 12)}`);
-    const files = git(['-C', repo, 'diff', '--name-only', '-z', w.base, tip]).split('\0').filter(Boolean);
+    // --raw -z: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0", with a second path for a
+    // rename or copy. --no-renames reports a rename as a delete plus an add; both paths are checked anyway.
+    const raw = git(['-C', repo, 'diff', '--raw', '--no-renames', '--no-abbrev', '-z', w.base, tip]).split('\0');
+    const changes = [];
+    for (let i = 0; raw[i]?.startsWith(':'); ) {
+      const [from, to, , , status] = raw[i++].slice(1).split(' ');
+      for (const path of /^[RC]/.test(status) ? [raw[i++], raw[i++]] : [raw[i++]]) changes.push({ from, to, status: status[0], path });
+    }
+    const files = changes.map((c) => c.path);
+    const list = (xs) => xs.map((c) => c.path).join(', ');
     const special = files.filter((f) => SPECIAL.test(f));
     if (special.length) throw new Error(`the owner reviews onscope/${name} by hand: it touches ${special.join(', ')}`);
+    const links = changes.filter((c) => c.status !== 'D' && /^(120000|160000)$/.test(c.to));
+    if (links.length) throw new Error(`the owner reviews onscope/${name} by hand: it adds a link or gitlink: ${list(links)}`);
+    const modes = changes.filter((c) => c.status === 'M' && c.from !== c.to);
+    if (modes.length) throw new Error(`the owner reviews onscope/${name} by hand: it changes a file mode: ${list(modes)}`);
     if (!w.owns) throw new Error(`${name} was started without --owns; the owner reviews this branch by hand`);
     const outside = files.filter((f) => !ownsMatcher(w.owns)(f));
     if (outside.length) throw new Error(`onscope/${name} changes files outside --owns (${w.owns}): ${outside.join(', ')}`);
     git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
-    return `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}. Merge with: git merge --ff-only onscope/${name}`;
+    const exe = changes.filter((c) => c.status === 'A' && c.to === '100755');
+    const tooling = files.filter((f) => TOOLING.test(f));
+    return [
+      `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}.`,
+      ...(exe.length ? [`new executable files: ${list(exe)}`] : []),
+      ...(tooling.length ? [`the owner should review these tool settings before merging: ${tooling.join(', ')}`] : []),
+      `Merge with: git merge --ff-only onscope/${name}`,
+    ].join('\n');
   } finally {
     gitTry(['-C', repo, 'update-ref', '-d', incoming]);
   }
@@ -271,7 +310,8 @@ try {
     process.exit(0);
   }
   for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
-  if (!/^[a-z0-9][a-z0-9-]{0,39}$/i.test(o.name)) fail('--name must be letters, digits and dashes, at most 40');
+  // Lowercase only: on a case-insensitive volume Worker-1 and worker-1 would share a ref and a clone.
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
   if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
 } catch (err) {
   fail(err.message);
@@ -280,6 +320,8 @@ try {
 let repo, registered, clone;
 try {
   ({ repo, registered } = resolveRepo(o.repo));
+  const hooked = hookedProjectFiles(repo);
+  if (hooked.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks (${hooked.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
   clone = join(WROOT, basename(repo), o.name);
   checkDestination(clone);
 } catch (err) {
@@ -300,6 +342,7 @@ if (o['dry-run']) {
   process.exit(0);
 }
 
+let cloned = false;
 try {
   // Make the folders here, then check again: they must still be real folders, so git never follows a link.
   mkdirSync(dirname(clone), { recursive: true, mode: 0o755 });
@@ -307,14 +350,21 @@ try {
   entry.base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD']);
   // --no-local: objects come through the pack protocol, never copied or hard-linked from the repo's .git.
   git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
+  cloned = true;
   git(['-C', clone, 'checkout', '-q', '-b', branch, entry.base]);
 } catch (err) {
-  if (lstatSync(clone, { throwIfNoEntry: false })) rmSync(clone, { recursive: true, force: true });
+  // Only a clone this run made: a folder that appeared meanwhile belongs to another start.
+  if (cloned) rmSync(clone, { recursive: true, force: true });
   fail(err.message);
 }
 let shortId;
 try {
-  updateRegistry((ws) => [...ws, entry]);
+  // The name is reserved inside the lock: the check above runs before it, so a concurrent start may have
+  // taken the name meanwhile.
+  updateRegistry((ws) => {
+    if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
+    return [...ws, entry];
+  });
   const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
   if (!shortId) throw new Error(`claude --bg printed no session id: ${out}`);
@@ -338,12 +388,13 @@ try {
   if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
   let session;
   try {
-    updateRegistry((ws) => ws.filter((w) => (w.name === o.name ? ((session = w.session), false) : true)));
+    // Only this run's entry (its claim hash), never a concurrent start's entry with the same name.
+    updateRegistry((ws) => ws.filter((w) => (w.name === o.name && w.claim === entry.claim ? ((session = w.session), false) : true)));
   } catch {}
   // The session is stopped, so its marker goes too.
   const marker = markerPath(session);
   if (marker) rmSync(marker, { force: true });
-  // A session that started may have written to the clone, and git never runs there, so the clone stays.
+  // A session that started may have written to the clone, which is then worker-controlled, so it stays.
   if (!shortId) rmSync(clone, { recursive: true, force: true });
-  fail(`${err.message}; stopped and rolled back (session, registry entry; ${shortId ? `clone kept at ${clone}` : 'clone removed'})`);
+  fail(`${err.message}; stopped and rolled back (session, registry entry; ${shortId ? `clone kept at ${clone}: it is worker-controlled, so never run git or open an IDE in it; bring work in with --fetch, or delete the folder` : 'clone removed'})`);
 }
