@@ -39,6 +39,7 @@ if (argv.includes('--bg')) {
     if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
   };
   if (!mode.includes('noclaim')) runHook('startup', '${SESSION}');
+  if (mode.includes('corrupt')) fs.writeFileSync(cfg.corrupt, 'null');
   if (mode.includes('noid')) { console.log('Starting background service…'); process.exit(0); }
   console.log('Starting background service…\\nbackgrounded · ab12cd34 · ' + argv[argv.indexOf('--name') + 1] + '\\n  claude stop ab12cd34    stop this session');
 }
@@ -188,6 +189,16 @@ for (const [mode, why] of [['nolookup', 'lookup failure'], ['mismatch', 'session
     assert.ok(existsSync(s.worktree));
   });
 }
+
+test('a rollback whose registry entry cannot be removed says so and how to fix it, instead of claiming it was removed', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));
+  const res = run(s, BASE, { FAKE_MODE: 'nolookup corrupt', ONSCOPE_LOOKUP_TRIES: '1' });
+  assert.notEqual(res.code, 0);
+  assert.ok(s.calls().some((c) => c.argv[0] === 'stop'), 'the session is still stopped');
+  assert.match(res.stderr, /registry entry was not removed \(.*workers\.json is malformed.*\).*--end worker-1/);
+  assert.doesNotMatch(res.stderr, /rolled back \(session, registry entry/);
+});
 
 test('when claude starts no session, the fresh clone is removed', () => {
   const s = setup();

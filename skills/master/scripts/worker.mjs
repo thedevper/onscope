@@ -609,12 +609,15 @@ if (o['dry-run']) {
 }
 
 // Only this run's entry (its claim hash), never a concurrent start's entry with the same name.
+// A failed removal is returned as `error`, for the caller's message: the entry stays registered.
 const dropEntry = () => {
   let session;
   try {
     updateRegistry((ws) => ws.filter((w) => (w.name === o.name && w.claim === entry.claim ? ((session = w.session), false) : true)));
-  } catch {}
-  return session;
+    return { session };
+  } catch (err) {
+    return { session, error: `the registry entry was not removed (${err.message}); fix the registry, then run --end ${o.name}` };
+  }
 };
 let cloned = false;
 let reserved = false;
@@ -647,8 +650,8 @@ try {
 } catch (err) {
   // Only a clone this run made: a folder that appeared meanwhile belongs to another start.
   if (cloned) rmSync(clone, { recursive: true, force: true });
-  if (reserved) dropEntry();
-  fail(err.message);
+  const dropped = reserved ? dropEntry() : {};
+  fail(dropped.error ? `${err.message}; ${dropped.error}` : err.message);
 }
 let shortId;
 try {
@@ -673,11 +676,11 @@ try {
   process.stdout.write(`started ${o.name} in ${clone} (branch ${branch}, session ${session})\n`);
 } catch (err) {
   if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
-  const session = dropEntry();
+  const { session, error } = dropEntry();
   // The session is stopped, so its marker goes too.
   const marker = markerPath(session);
   if (marker) rmSync(marker, { force: true });
   // A session that started may have written to the clone, which is then worker-controlled, so it stays.
   if (!shortId) rmSync(clone, { recursive: true, force: true });
-  fail(`${err.message}; stopped and rolled back (session, registry entry; ${shortId ? `clone kept at ${clone}: it is worker-controlled, so never run git or open an IDE in it; bring work in with --fetch, or delete the folder` : 'clone removed'})`);
+  fail(`${err.message}; stopped and rolled back (session, ${error ? '' : 'registry entry; '}${shortId ? `clone kept at ${clone}: it is worker-controlled, so never run git or open an IDE in it; bring work in with --fetch, or delete the folder` : 'clone removed'})${error ? `; ${error}` : ''}`);
 }
