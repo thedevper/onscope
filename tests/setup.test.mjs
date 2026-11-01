@@ -348,3 +348,14 @@ test('a dangling setup-state.json link is refused up front and never removed', (
   assert.match(res.stderr + res.stdout, /dangling symlink/);
   assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
 });
+
+test('a dangling backup link is refused up front and never replaced', () => {
+  const { file, setup, config } = sandbox({ theme: 'dark' });
+  const link = `${file}.onscope-backup`;
+  symlinkSync(join(config, 'missing', 'backup.json'), link);
+  const res = setup('--yes');
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr + res.stdout, /dangling symlink/);
+  assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
+  assert.deepEqual(load(file), { theme: 'dark' }, 'settings untouched');
+});

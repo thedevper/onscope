@@ -178,6 +178,7 @@ function main() {
   const firstRun = !existsSync(statePath);
   const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
   const backup = `${path}.onscope-backup`;
+  if (isDanglingLink(backup)) throw new Error(`${backup} is a dangling symlink; fix or remove the link first`);
   const makeBackup = firstRun && seen && !existsSync(backup);
   if (makeBackup) copyAtomic(realpathSync(path), backup);
   // The record goes first, so a settings.json that was written always has its record. If the
