@@ -80,7 +80,6 @@ async function listChecked($: Fs, dir: string, scan: { complete: boolean }) {
   }
 }
 
-
 // Parsed threads by path, kept while mtime and size match; paths gone from the last scan drop out.
 const cache = new Map<string, Thread>()
 

@@ -1282,3 +1282,11 @@ test('a worker that never wrote its thread is still stalled when the thread list
   expect(await rowOf(ui, 'worker-3')).toContain('⚠ ค้าง 30 นาที')
   await ui.unmount()
 })
+
+test('with no domains folder at all, a worker whose thread is missing can still be stalled', async ($, on) => {
+  const w = world(on, { ...workers() }) // nothing under the data dir's domains: the folder does not exist
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(1_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  expect(stallToasts(w)[0]).toContain('worker-3')
+})
