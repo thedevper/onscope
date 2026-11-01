@@ -788,3 +788,23 @@ test('show reads the marks file once, however many lines and scopes it checks', 
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stderr, /marks-reads=1\n/);
 });
+
+test('pending entries nothing will consume expire: armed previews and set tokens after 60 s, a proposed request after the 15 minute window', () => {
+  const { env, home } = sandbox();
+  const pendingFile = join(home, 'config', 'onscope', 'safety.pending.json');
+  const now = Date.now();
+  const req = { request: 'r', scope: 'global', line: 'push', to: 'auto' };
+  writeFileSync(pendingFile, JSON.stringify({
+    sessions: {
+      oldArmed: { armed: now - 5 * 60_000, args: '[]' },
+      freshArmed: { armed: now - 5_000, args: '[]' },
+      oldProposed: { armed: now - 20 * 60_000, args: '[]', ...req, request: req, at: now - 20 * 60_000 },
+      liveProposed: { armed: now - 5 * 60_000, args: '[]', request: req, at: now - 5 * 60_000 },
+    },
+    sets: { '["old"]': { session: 'x', at: now - 5 * 60_000 }, '["fresh"]': { session: 'x', at: now - 5_000 } },
+  }));
+  hookSees(env, 'trigger', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', 'push', 'ask'])}`); // any note rewrites the file
+  const p = load(pendingFile);
+  assert.deepEqual(Object.keys(p.sessions).sort(), ['freshArmed', 'liveProposed', 'trigger']);
+  assert.deepEqual(Object.keys(p.sets), ['["fresh"]']);
+});

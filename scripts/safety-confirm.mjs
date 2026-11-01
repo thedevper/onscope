@@ -34,9 +34,14 @@ const read = (path) => {
     throw err;
   }
 };
+// Entries nothing will consume go: an armed preview that never got a request (a non-loosening preview) and a
+// set token after 60 s, a proposed request after the confirm window.
 const pending = () => {
   const p = read(pendingPath());
-  return { sessions: p.sessions && typeof p.sessions === 'object' ? p.sessions : {}, sets: p.sets && typeof p.sets === 'object' ? p.sets : {} };
+  const now = Date.now();
+  const sessions = Object.fromEntries(Object.entries(p.sessions && typeof p.sessions === 'object' ? p.sessions : {}).filter(([, e]) => (e?.request ? now - e.at < WINDOW : now - e?.armed < 60_000)));
+  const sets = Object.fromEntries(Object.entries(p.sets && typeof p.sets === 'object' ? p.sets : {}).filter(([, t]) => now - t?.at < 60_000));
+  return { sessions, sets };
 };
 const write = (path, value) => {
   mkdirSync(dirname(path), { recursive: true });
