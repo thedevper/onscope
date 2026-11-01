@@ -10,7 +10,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
 import { withLock } from '../skills/map/scripts/store.mjs';
 
@@ -33,7 +33,7 @@ function fail(msg) {
 
 const items = readJson(join(pluginRoot(), 'skills', 'recommend', 'catalog.json')).items;
 const statePath = join(dataDir(), 'recommend.json');
-const state = readJson(statePath) ?? { version: 1, answers: {} };
+const state = readJsonStrict(statePath) ?? { version: 1, answers: {} };
 const item = (n) => items.find((i) => i.name === n) ?? fail(`unknown item "${n}"`);
 
 const root = () => {
@@ -164,7 +164,7 @@ if (cmd === 'match') {
   const key = opt.global ? '*' : root();
   // Read again under the lock: an answer recorded since the read at the top must not be lost.
   withLock(statePath, () => {
-    const latest = readJson(statePath) ?? { version: 1, answers: {} };
+    const latest = readJsonStrict(statePath) ?? { version: 1, answers: {} };
     latest.answers = { ...latest.answers, [key]: { ...latest.answers?.[key], [name]: { answer, at: new Date().toISOString() } } };
     mkdirSync(dirname(statePath), { recursive: true });
     writeJsonAtomic(statePath, latest);

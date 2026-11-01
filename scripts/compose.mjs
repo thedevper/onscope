@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readJson, writeJsonAtomic } from './lib/io.mjs';
+import { readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, projectRoot } from './lib/paths.mjs';
 
 // A rule the user must fix (a bad CLAUDE_CONFIG_DIR or HOME, an unknown option) is one line;
@@ -107,7 +107,7 @@ if (!a.use) {
 
 if (a.select) {
   const seen = existsSync(file) ? statSync(file) : undefined; // as setup.mjs: a file edited since is not replaced
-  const settings = readJson(file) ?? {};
+  const settings = readJsonStrict(file) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings)) fail(`${file} is not a JSON object`);
   mkdirSync(join(file, '..'), { recursive: true });
   try {

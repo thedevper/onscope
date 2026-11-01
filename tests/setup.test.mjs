@@ -399,3 +399,23 @@ test('both presets make a safety switch change ask the owner first', () => {
     assert.ok(load(file).permissions.ask.includes(SAFETY_ASK), preset);
   }
 });
+
+test('setup and recommend refuse when their state folder cannot be searched, instead of treating the state as missing', (t) => {
+  const { home, config, file, setup } = sandbox({ model: 'opus' });
+  assert.equal(setup('--yes').code, 0);
+  const data = join(config, 'onscope');
+  const settings = readFileSync(file, 'utf8');
+  const state = readFileSync(join(data, 'setup-state.json'), 'utf8');
+  chmodSync(data, 0o000);
+  try {
+    if (process.getuid?.() === 0) return t.skip('root ignores modes');
+    for (const res of [setup('--yes'), setup(), run('scripts/recommend.mjs', { args: ['answer', 'context7', 'yes', '--global'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } })]) {
+      assert.notEqual(res.code, 0, res.stdout);
+      assert.match(res.stdout + res.stderr, /could not be read \(EACCES\)/);
+    }
+  } finally {
+    chmodSync(data, 0o755);
+  }
+  assert.equal(readFileSync(file, 'utf8'), settings);
+  assert.equal(readFileSync(join(data, 'setup-state.json'), 'utf8'), state);
+});

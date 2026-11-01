@@ -7,7 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
+import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { settingsPath, setupStatePath } from './lib/paths.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
@@ -157,11 +157,11 @@ function main() {
   // Stat before reading: if the file moves on after this, the write aborts instead of overwriting.
   const seen = existsSync(path) ? statSync(path) : undefined;
   const rawText = seen ? readFileSync(path, 'utf8') : '';
-  const before = readJson(path) ?? {};
+  const before = readJsonStrict(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
   const statePath = setupStatePath();
   if (isDanglingLink(statePath)) throw new Error(`${statePath} is a dangling symlink; fix or remove the link first`);
-  const state = readJson(statePath) ?? { version: 1, added: {} };
+  const state = readJsonStrict(statePath) ?? { version: 1, added: {} };
   const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
   const newText = JSON.stringify(after, null, 2);
