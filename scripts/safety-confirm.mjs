@@ -195,5 +195,11 @@ export function takeMark(request, args) {
   }
 }
 
-// Whether a log entry's request carries the owner's yes.
-export const marked = (entry, marks = readMarks()) => marks.some((m) => m.request === entry.request && same(m, entry));
+// Whether a log entry's request carries the owner's yes. Only a mark that was taken (`used`) counts, only
+// for the first entry of the log that carries its request, and only when that entry is not earlier than
+// the mark (whole seconds: the log keeps no milliseconds). A copy of an entry, a backdated entry or an
+// unused mark proves nothing.
+export const marked = (entry, log = [], marks = readMarks()) => {
+  if (log.find((e) => e?.request === entry.request) !== entry) return false;
+  return marks.some((m) => m?.used === true && m.request === entry.request && same(m, entry) && Math.floor(Date.parse(entry.at) / 1000) >= Math.floor(Date.parse(m.at) / 1000));
+};

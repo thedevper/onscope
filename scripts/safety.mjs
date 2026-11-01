@@ -122,11 +122,11 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
-// UserPromptSubmit hook, never by this script). A hand-written entry is ignored.
+// UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
 export function confirmed(state, scope, line, value) {
   if (value === 'ask') return true;
   const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
-  return Boolean(last && last.to === value && marked(last));
+  return Boolean(last && last.to === value && marked(last, state.log));
 }
 
 // The value of a line in the first scope that sets it (confirmed), else the default.

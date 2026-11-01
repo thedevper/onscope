@@ -70,8 +70,9 @@ function sandbox({ settings, folders = ['~/work/shop-demo-api'] } = {}) {
 
 const load = (file) => JSON.parse(readFileSync(file, 'utf8'));
 // The log lines `set` writes for each switch, so a written fixture counts as confirmed.
-const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: '0123456789abcdef' })));
-const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request })) });
+// One request per log entry: a request counts for the first entry that carries it.
+const confirmedLog = (switches, n = 0) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to], i) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n++).padStart(3, '0')}` })));
+const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true })) });
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
@@ -506,7 +507,8 @@ test('a mark whose used flag was lost is still kept while the safety log names i
   assert.equal(owner('push', 'auto', '--scope', 'global').code, 0);
   assert.ok(load(marksFile).marks.some((m) => m.request === lost.request), 'the logged request keeps its mark');
   const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
-  assert.deepEqual(show.lines.push, { value: 'auto', scope: key });
+  // The mark is kept as evidence, but a mark that lost `used` proves nothing: the switch fails closed.
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: 'global' }, 'the repo switch is not confirmed any more; the global one the owner just set is');
 });
 
 test('the marks file is written under a lock: a held lock stops a yes from being recorded', () => {
@@ -563,4 +565,33 @@ test('a preview that cannot read its state says so, exits 2, proposes nothing an
   } finally {
     chmodSync(data, 0o755);
   }
+});
+
+test('an unused mark plus a hand-appended log entry does not confirm a switch', () => {
+  const { repo, key, safetyFile, marksFile, safetyCli } = sandbox();
+  const switches = { [key]: { push: 'auto' } };
+  const [entry] = confirmedLog(switches);
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: [entry] }));
+  writeFileSync(marksFile, JSON.stringify({ marks: [{ at: entry.at, scope: entry.scope, line: entry.line, to: entry.to, request: entry.request, session: 's' }] })); // never used
+  const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' });
+});
+
+test('a used mark cannot be replayed: not by a later copy of its log entry, and not by an entry older than the mark', () => {
+  const { repo, key, safetyFile, marksFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
+  let s = load(safetyFile);
+  const first = s.log[0];
+  assert.equal(s.log.length, 2);
+  // Replay: the same request appended again after the owner set the line back to ask.
+  writeFileSync(safetyFile, JSON.stringify({ ...s, switches: { [key]: { push: 'auto' } }, log: [...s.log, { ...first, at: '2099-01-01T00:00:00+00:00' }] }));
+  let show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' }, 'a request counts for its first entry only');
+  // Backdated: a first entry that predates the mark it claims.
+  s = load(safetyFile);
+  writeFileSync(safetyFile, JSON.stringify({ ...s, log: [{ ...first, at: '2020-01-01T00:00:00+00:00' }] }));
+  show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' }, 'an entry earlier than the mark does not count');
+  assert.ok(load(marksFile).marks.some((m) => m.used));
 });
