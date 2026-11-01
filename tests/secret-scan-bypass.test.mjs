@@ -199,3 +199,18 @@ test('every output redirect earlier in the line is a write the scan cannot see (
   stage('ok.txt', 'fine\n');
   for (const cmd of ['git status 2>&1 | head; git commit -m x', 'git log >/dev/null; git commit -m x', 'git commit -m x |& tee /dev/null']) assert.equal(scan(cmd).stdout, '', cmd);
 });
+
+test('a here-document fed to a shell or interpreter that names git scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ["bash <<'EOF'\ngit commit -m x\nEOF", 'python3 - <<EOF\nimport os; os.system("git push")\nEOF']) asks(scan(cmd), cmd);
+});
+
+test('a redirect on a git step is a write the scan cannot see for the commit after it', () => {
+  const { stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  const res = scan('git show HEAD:ok.txt > copy.txt; git commit -m x');
+  assert.equal(res.decision, 'ask');
+  assert.match(res.reason, /writes files the scan cannot see/);
+  assert.equal(scan('git commit -m x > log.txt').stdout, '', 'the redirect of the commit itself writes after it');
+});
