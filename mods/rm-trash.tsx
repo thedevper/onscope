@@ -17,8 +17,10 @@
 // /setup puts in front of the owner. Edit, Write and NotebookEdit of safety.json or its side files,
 // a shell write to them (redirect, sponge, tar, unzip, git checkout), moving or copying the onscope
 // folder or safety.*, inline code naming them, and `safety.mjs set` in any other spelling or copy
-// are denied. While a switch change waits for the owner's yes (safety.pending.json exists), a
-// nested `claude -p`, `--continue` or `--resume` is denied: its prompt would arrive as typed.
+// are denied, and so is a writer (cp, mv, tar, unzip, rsync, ln, install, ditto, git that writes
+// files) run in the data folder or a folder above it, following cd, pushd and popd. While a switch
+// change waits for the owner's yes (safety.pending.json exists), a nested `claude -p`, `--continue`
+// or `--resume` is denied; a nested claude that skips permissions is always denied.
 // Known limit: code run another way by the same user can still write the files.
 //
 // Fails closed for rm and for those guards: if a hook throws before passing the call on, the call
@@ -282,11 +284,84 @@ async function shown($: EngineInterface, cwd: string): Promise<{ off: boolean; t
 
 // A nested claude that would carry a prompt into a session (-p, --continue, --resume).
 const NESTED = /^(-p|--print|-c|--continue|-r|--resume|--session-id|--fork-session)(=|$)/
-const nestedClaude = (command: string) =>
-  commands(command).some(c => {
-    const k = c.w.findIndex(x => base(x.t) === 'claude')
-    return k >= 0 && c.w.slice(k + 1).some(x => NESTED.test(x.t) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(x.t))
-  })
+// claude by name, an installed version (…/claude/versions/<v>), or the npm package run by npx,
+// bunx or pnpm dlx.
+const CLAUDE = (t: string) => /^claude(-code)?$/.test(base(t)) || /(^|\/)claude\/versions\/[^/]+$/.test(t) || /^@anthropic-ai\/claude-code(@[^/]*)?$/.test(t)
+// 'bypass' for a nested claude that skips permissions, 'nested' for one that carries a prompt into
+// a session (-p, --continue, --resume), else undefined.
+export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
+  let found: 'nested' | undefined
+  for (const c of commands(command)) {
+    const k = c.w.findIndex(x => CLAUDE(x.t))
+    if (k < 0) continue
+    const args = c.w.slice(k + 1).map(x => x.t)
+    if (args.some((a, j) => /^--(allow-)?dangerously-skip-permissions$/.test(a) || /^--permission-mode=bypassPermissions$/.test(a) || (a === '--permission-mode' && args[j + 1] === 'bypassPermissions'))) return 'bypass'
+    if (args.some(a => NESTED.test(a) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a))) found = 'nested'
+  }
+  return found
+}
+
+// A path as the shell would reach it from `dir`: ~ is home, a relative path needs a known dir.
+// undefined when it cannot be known.
+function reach(dir: string | undefined, p: string, home: string | undefined): string | undefined {
+  const full = /^~(\/|$)/.test(p) ? (home ? home + p.slice(1) : undefined) : p.startsWith('/') ? p : dir ? `${dir}/${p}` : undefined
+  if (!full) return undefined
+  const parts: string[] = []
+  for (const x of full.split('/')) {
+    if (x === '..') parts.pop()
+    else if (x && x !== '.') parts.push(x)
+  }
+  return `/${parts.join('/')}`
+}
+
+const FOLDER_WRITERS = /^(cp|mv|tar|unzip|rsync|git|ln|install|ditto|bsdtar|gtar)$/
+// git subcommands that write files of the working folder from elsewhere.
+const GIT_WRITES = /^(init|pull|clone|checkout|restore|reset|merge|rebase|apply|am|stash|switch|cherry-pick|revert|read-tree|checkout-index|worktree|submodule|bisect)$/
+
+// The folders that writers in the line work in, following cd, pushd and popd from `cwd` (as the
+// secret scan does), with tar -C, unzip -d and git -C. undefined stands for a folder that cannot be
+// known (cd to an expansion, cd -).
+export function writerFolders(command: string, cwd: string | undefined, home: string | undefined): (string | undefined)[] {
+  let dir = cwd
+  const stack: (string | undefined)[] = []
+  const out: (string | undefined)[] = []
+  for (const c of commands(command)) {
+    const { w } = bare(c.w)
+    const name = base(w[0]?.t ?? '')
+    const args = w.slice(1)
+    if (name === 'cd' || name === 'pushd') {
+      if (name === 'pushd') stack.push(dir)
+      const a = args.find(x => !/^-[LPe@]+$/.test(x.t))
+      dir = !a ? home : a.dyn || a.t === '-' ? undefined : reach(dir, a.t, home)
+      continue
+    }
+    if (name === 'popd') {
+      if (stack.length) dir = stack.pop()
+      continue
+    }
+    if (!FOLDER_WRITERS.test(name)) continue
+    const t = args.map(x => x.t)
+    const valueOf = (re: RegExp) => {
+      const k = t.findIndex(a => re.test(a))
+      if (k < 0) return null
+      const v = t[k]?.includes('=') ? t[k]?.slice(t[k].indexOf('=') + 1) : t[k + 1]
+      return v === undefined || args[k + 1]?.dyn ? undefined : reach(dir, v, home)
+    }
+    if (name === 'git') {
+      let k = 0
+      let at: string | undefined | null = null
+      while (k < t.length && t[k]?.startsWith('-')) {
+        if (t[k] === '-C') at = args[k + 1]?.dyn ? undefined : reach(at ?? dir, t[k + 1] ?? '', home)
+        k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1
+      }
+      if (GIT_WRITES.test(t[k] ?? '')) out.push(at === null ? dir : at)
+      continue
+    }
+    const at = /tar$/.test(name) ? valueOf(/^(-C|--directory)(=|$)/) : name === 'unzip' ? valueOf(/^-d$/) : null
+    out.push(at === null ? dir : at)
+  }
+  return out
+}
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
 function absPath(value: string | undefined): string | undefined {
@@ -311,6 +386,28 @@ async function trashDir($: EngineInterface): Promise<string | undefined> {
 }
 
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
+const hasWriter = (command: string) => commands(command).some(c => FOLDER_WRITERS.test(base(bare(c.w).w[0]?.t ?? '')))
+
+// Whether a writer in the line works in the data folder or a folder above it (by real path when
+// it exists). A folder that cannot be known counts when the line names onscope, claude or home.
+async function writesNearData($: EngineInterface, command: string, data: string | undefined): Promise<boolean> {
+  if (!hasWriter(command)) return false
+  if (!data) return true
+  const home = absPath(await $.env.get('HOME'))
+  const folders = writerFolders(command, await $.session.cwd(), home)
+  const targets = [data.toLowerCase(), ((await real($, data)) ?? data).toLowerCase()]
+  for (const f of folders) {
+    if (f === undefined) {
+      if (/onscope|claude|home|xdg|~/i.test(command)) return true
+      continue
+    }
+    for (const d of new Set([f, (await real($, f)) ?? f])) {
+      const r = d.toLowerCase()
+      if (targets.some(t => t === r || t.startsWith(r.endsWith('/') ? r : `${r}/`))) return true
+    }
+  }
+  return false
+}
 
 export const register: Register = on => {
   for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
@@ -327,7 +424,10 @@ export const register: Register = on => {
     const bypass = safetyBypass(e.command)
     if (bypass) return SAFETY_DENY(bypass)
     const data = await dataDir($)
-    if (nestedClaude(e.command) && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s yes, and a nested claude prompt would count as typed by the owner; ask the owner first')
+    const nested = nestedClaude(e.command)
+    if (nested === 'bypass') return SAFETY_DENY('a nested claude may not skip permissions')
+    if (nested && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
+    if (await writesNearData($, e.command, data)) return SAFETY_DENY('this writes files in the onscope data folder or a folder above it, where it could replace the safety switches; run it from another folder or name the files one by one elsewhere')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
@@ -340,7 +440,7 @@ export const register: Register = on => {
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
     return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
-    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
+    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && !hasWriter(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
       : { deny: `${$.plugin.name}: the rm → Trash check failed, so this command did not run and nothing was deleted. Retry it, or the owner can say "turn rm-trash off".` },
   )

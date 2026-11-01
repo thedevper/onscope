@@ -9,9 +9,10 @@ const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CON
 
 // What `node <root>/scripts/safety.mjs show --json --cwd <cwd>` answers (that script owns the
 // scope and confirmation rules, tested in tests/safety.test.mjs): the rm-trash value in force here
-// and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1.
-type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show }
+// and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
+// 'off-but-failed' prints off but exits 1.
+type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
+type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
 // path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
@@ -24,7 +25,7 @@ function world(on: any, w: World = {}) {
   const env = w.env ?? ENV
   const exists = (p: string) => p in files || Object.keys(files).some(f => f.startsWith(`${p}/`))
   on('env.get', (_: any, e: any) => ({ value: env[e.name] }))
-  on('session.cwd', () => ({ value: CWD }))
+  on('session.cwd', () => ({ value: w.cwd ?? CWD }))
   on('fs.exists', (_: any, e: any) => ({ value: exists(e.path) }))
   on('fs.read', (_: any, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
   on('fs.stat', (_: any, e: any) => {
@@ -34,6 +35,7 @@ function world(on: any, w: World = {}) {
   on('process.run', (_: any, e: any) => {
     runs.push(e.argv)
     const show = w.show ?? { rmTrash: 'ask', top: CWD }
+    if (show === 'off-but-failed') return { value: { exitCode: 1, stdout: JSON.stringify({ cwd: CWD, top: CWD, lines: { 'rm-trash': { value: 'off', scope: 'global' } } }), stderr: '' } }
     if (show === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'onscope safety: broken' } }
     const stdout = show === 'garbage' ? 'not json' : JSON.stringify({ cwd: CWD, top: show.top, lines: { 'rm-trash': { value: show.rmTrash, scope: 'global' } } })
     return { value: { exitCode: 0, stdout, stderr: '' } }
@@ -261,4 +263,57 @@ test('only the plugin\'s own safety.mjs is allowed; copies, other files named sa
   const allowed = ['node --test tests/safety.test.mjs', 'git diff scripts/safety.mjs', `node ${ROOT}/scripts/safety.mjs show`, 'cp tests/safety.test.mjs /tmp/backup.mjs', 'cat docs/safety.md > /tmp/notes.md', 'mv safety.txt old-safety.txt']
   for (const command of allowed) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(allowed)
+})
+
+test('every spelling of a nested claude is denied while a switch change waits; bypass flags always', async ($, on) => {
+  const nested = ['claude-code -p yes', '/home/test/.local/share/claude/versions/2.1.0 -p yes', 'npx @anthropic-ai/claude-code -p yes', 'bunx @anthropic-ai/claude-code@latest --continue yes', 'pnpm dlx @anthropic-ai/claude-code -r abc yes', 'npx claude -p yes']
+  const waiting = world(on, { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sessions: { s: { request: { line: 'push' } } } }) } })
+  for (const command of nested) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  expect([...waiting]).toEqual([])
+})
+
+test('a nested claude that skips permissions is denied even with nothing waiting', async ($, on) => {
+  const ran = world(on)
+  for (const command of ['claude --dangerously-skip-permissions "fix it"', 'claude --permission-mode bypassPermissions', 'claude --permission-mode=bypassPermissions -p x', 'npx @anthropic-ai/claude-code --dangerously-skip-permissions']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'claude --permission-mode plan' })
+  expect([...ran]).toEqual(['claude --permission-mode plan'])
+})
+
+test('writers run in the data folder or a folder above it are denied, whatever their arguments', async ($, on) => {
+  const ran = world(on)
+  for (const command of [
+    `cd ${DATA} && cp /tmp/d/s* .`,
+    `cd ${DATA} && cp /tmp/d/* .`,
+    `cd ${CONFIG} && tar -xf /tmp/x.tar`,
+    `cd ${CONFIG} && unzip -o /tmp/x.zip`,
+    `cd ${DATA} && git init && git pull /tmp/r`,
+    `pushd ${DATA} && mv /tmp/x .`,
+    `cd ${CONFIG}; cd onscope; ln -s /tmp/x s`,
+    'cd ~/config && rsync -a /tmp/x/ .',
+    `cd /tmp && cd ${CONFIG} && install /tmp/x .`,
+    `tar -xf /tmp/x.tar -C ${CONFIG}`,
+    `git -C ${DATA} pull /tmp/r`,
+  ]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  const allowed = [`cd ${DATA} && ls`, `cd ${DATA} && cat safety.json`, `cd /tmp && cp a b`, 'cp a.txt b.txt', `cd ${DATA}; cd /work/shop-demo-api; cp a b`, `pushd ${DATA} && popd && mv a b`, `cd ${CONFIG} && git status`]
+  for (const command of allowed) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(allowed)
+})
+
+test('a session started in the data folder denies writers too', async ($, on) => {
+  const ran = world(on, { cwd: DATA })
+  const r = await $.tool.call({ tool: 'Bash', command: 'cp /tmp/x/* .' })
+  expect(text(r)).toContain('Nothing was changed')
+  expect([...ran]).toEqual([])
+})
+
+test('show --json counts only when it exits 0', async ($, on) => {
+  const ran = world(on, { show: 'off-but-failed' })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran[0]).toContain('mv -n')
 })
