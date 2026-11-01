@@ -1,10 +1,10 @@
 // The domain map on disk (docs/formats.md): paths, frontmatter, journal files, facts, inbox, locks.
 // Shared by map.mjs, the journal hook and the session-start hook. Stdlib only.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
 import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
-import { dataDir, home } from '../../../scripts/lib/paths.mjs';
+import { atOrAboveHome, dataDir, home, real } from '../../../scripts/lib/paths.mjs';
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -72,25 +72,8 @@ export function setFrontmatter(text, key, value) {
   return (re.test(head) ? head.replace(re, line) : `${head}\n${line}`) + text.slice(end);
 }
 
-// The canonical path: links resolved and, on a case-insensitive volume, the case on disk
-// (realpath.native). A path that does not exist yet keeps its missing tail on the real parent.
-export function real(p) {
-  const abs = resolve(p);
-  try {
-    return realpathSync.native(abs);
-  } catch {
-    const up = dirname(abs);
-    return up === abs ? abs : join(real(up), basename(abs));
-  }
-}
+export { atOrAboveHome, real };
 export const expand = (p) => real(String(p).replace(/^~(?=\/|$)/, home()));
-
-// HOME itself, a folder above it, or the root: never a project folder.
-export function atOrAboveHome(p) {
-  const h = real(home());
-  const d = real(p);
-  return d === h || d === dirname(d) || h.startsWith(d + sep);
-}
 
 export function domainFolders(d) {
   const file = join(domainDir(d), 'domain.md');

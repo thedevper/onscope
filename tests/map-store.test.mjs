@@ -43,3 +43,14 @@ test('the memory block is dropped when its frame alone reaches the cap (third re
   const out = JSON.parse(store(`JSON.stringify([S.memoryBlock('t'.repeat(10), 'body text', 'e'.repeat(10), 20), S.memoryBlock('t'.repeat(10), 'body', 'e'.repeat(5), 20), S.units(S.memoryBlock('top\\n', 'x'.repeat(50), '\\nend', 30))])`, { HOME: tempDir() }));
   assert.deepEqual(out, ['', 'ttttttttttbodyeeeee', 30]);
 });
+
+test('one real() and one atOrAboveHome(): store uses the ones in scripts/lib/paths.mjs (third re-review LOW)', () => {
+  const code = `(await import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((P) => P.real === S.real && P.atOrAboveHome === S.atOrAboveHome))`;
+  assert.equal(store(code, { HOME: tempDir() }), 'true');
+});
+
+test('paths.real keeps a missing tail on the real parent, as projectRoot callers now get', () => {
+  const base = tempDir();
+  const code = `(await import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))})).real(${JSON.stringify(join(base, 'missing', 'child'))})`;
+  assert.equal(store(code, { HOME: base }), join(realpathSync.native(base), 'missing', 'child'));
+});

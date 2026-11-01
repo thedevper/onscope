@@ -68,13 +68,22 @@ export function dataDir() {
 
 // The real path, case and links resolved by the OS. The .native form matters on a
 // case-insensitive volume: the JS form keeps the case it was given, so /USERS/x would not
-// equal /Users/x. A path that does not exist is only normalised.
+// equal /Users/x. A path that does not exist yet keeps its missing tail on the real parent.
 export function real(p) {
+  const abs = resolve(p);
   try {
-    return realpathSync.native(p);
+    return realpathSync.native(abs);
   } catch {
-    return resolve(p);
+    const up = dirname(abs);
+    return up === abs ? abs : join(real(up), basename(abs));
   }
+}
+
+// HOME itself, a folder above it, or the root: never a project folder.
+export function atOrAboveHome(p) {
+  const h = real(home());
+  const d = real(p);
+  return d === h || d === dirname(d) || h.startsWith(d + sep);
 }
 
 // The project a per-project write goes to: the nearest folder above dir (or the cwd) holding
@@ -95,9 +104,8 @@ export function projectRoot(dir) {
     if (dirname(d) === d) break;
   }
   if (root === undefined) throw new Error(`no .git found ${underHome ? 'below the home folder' : 'above this folder'}: pass --dir <project root>`);
-  const r = real(root);
-  if (r === h) throw new Error(`${root} is the home folder, not a project: pass --dir <project root>`);
+  if (real(root) === h) throw new Error(`${root} is the home folder, not a project: pass --dir <project root>`);
   // "/" or any folder that holds HOME is far too wide to be one project.
-  if (dirname(r) === r || h.startsWith(r.endsWith(sep) ? r : r + sep)) throw new Error(`${root} holds the home folder, not a project: pass --dir <project root>`);
+  if (atOrAboveHome(root)) throw new Error(`${root} holds the home folder, not a project: pass --dir <project root>`);
   return root;
 }
