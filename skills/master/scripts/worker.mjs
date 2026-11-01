@@ -11,7 +11,7 @@
 // This script runs outside the master's sandbox, so it never runs code the repo controls: git runs with
 // hooks and fsmonitor off, and the worker skips the repo's project settings (--setting-sources user).
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
@@ -26,8 +26,9 @@ const fail = (msg) => {
   process.exit(1);
 };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const D = dataDir();
-const SELF = fileURLToPath(import.meta.url);
+mkdirSync(dataDir(), { recursive: true });
+const D = realpathSync.native(dataDir());
+const SELF = realpathSync.native(fileURLToPath(import.meta.url));
 const settingsFile = join(D, 'master-settings.json');
 
 function isoLocal(ms) {
@@ -52,8 +53,10 @@ const gitTry = (args) => spawnSync('git', [...SAFE_GIT, ...args], { encoding: 'u
 // (a compound call, env prefix or other quoting stays sandboxed: spike 2026-11-01): this one (registry,
 // worktrees, worker start) and the map script (threads and facts under D/domains). Neither can be changed
 // by the model, because the plugin root is write-denied.
+// Paths are resolved to their on-disk case (realpathSync.native): macOS is case-insensitive, and a
+// deny rule or a comparison must name the folder exactly as it is.
 function masterSettings() {
-  const root = pluginRoot();
+  const root = realpathSync.native(pluginRoot());
   const map = join(root, 'skills', 'map', 'scripts', 'map.mjs');
   return {
     env: { ONSCOPE_MASTER: D },
@@ -82,12 +85,12 @@ const startLine = `node ${SELF} --master-settings, then start the master with: c
 function resolveRepo(path) {
   const top = git(['-C', path, 'rev-parse', '--show-toplevel']);
   const common = git(['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
-  const repo = realpathSync(basename(common) === '.git' ? dirname(common) : top);
-  if (repo === realpathSync(process.env.HOME || homedir())) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
+  const repo = realpathSync.native(basename(common) === '.git' ? dirname(common) : top);
+  if (repo === realpathSync.native(process.env.HOME || homedir())) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
   if (!lstatSync(join(repo, '.git')).isDirectory()) throw new Error(`${repo}/.git is not a folder; pass a normal repo`);
   const registered = (readJson(join(D, 'broker.json'))?.repos ?? []).some((r) => {
     try {
-      return realpathSync(r) === repo;
+      return realpathSync.native(r) === repo;
     } catch {
       return false;
     }
@@ -150,7 +153,7 @@ try {
 }
 let shortId;
 try {
-  entry.worktree = realpathSync(worktree);
+  entry.worktree = realpathSync.native(worktree);
   updateRegistry((ws) => [...ws, entry]);
   const out = sh('claude', [...flags, JSON.stringify({ env: { ONSCOPE_CLAIM: token } }), brief], { cwd: worktree });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];

@@ -79,7 +79,7 @@ export function claimWorker(input) {
   if (input.hook_event_name !== 'SessionStart' || !token || !marker || !input.cwd) return;
   let cwd;
   try {
-    cwd = realpathSync(input.cwd);
+    cwd = realpathSync.native(input.cwd);
   } catch {
     return;
   }

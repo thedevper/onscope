@@ -7,7 +7,6 @@ import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 const REGISTRY = join(ROOT, 'skills', 'master', 'scripts', 'registry.mjs');
-const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const SESSION = 'ab12cd34-aaaa-bbbb-cccc-000000000001';
 
 // A fake `claude` on PATH that behaves like the real one (spikes 2026-11-01):
@@ -60,7 +59,7 @@ function setup({ register = true } = {}) {
   git('add', '.');
   git('commit', '-qm', 'init');
   const log = join(home, 'claude-calls.jsonl');
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, ONSCOPE_MASTER: data, FAKE_CLAUDE_LOG: log, FAKE_ROOT: ROOT };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, ONSCOPE_MASTER: realpathSync.native(data), FAKE_CLAUDE_LOG: log, FAKE_ROOT: ROOT };
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
   const worktree = join(home, 'work', 'demo-api-wt', 'worker-1');
   // The owner registers repos in broker.json (from a normal session; the master cannot write D).
@@ -208,6 +207,32 @@ test('refuses when the repo top level is HOME (an untracked folder in a dotfiles
   assert.equal(existsSync(join(s.home, '..', `${realpathSync(s.home).split('/').pop()}-wt`)), false);
 });
 
+// macOS file systems are case-insensitive, and fs.realpathSync keeps the input's case.
+const swapCase = (p) => p.replace(/[^/]+$/, (last) => [...last].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join(''));
+const caseInsensitive = (() => {
+  const d = tempDir('onscope-Case-');
+  return existsSync(swapCase(d));
+})();
+
+test('case-swapped paths: HOME is still refused, and a registered repo still matches', { skip: !caseInsensitive && 'file system is case-sensitive' }, () => {
+  const s = setup();
+  gitIn(s.home, 'init', '-q');
+  writeFileSync(join(s.home, '.profile'), 'x\n');
+  gitIn(s.home, 'add', '.profile');
+  gitIn(s.home, 'commit', '-qm', 'dotfiles');
+  mkdirSync(join(s.home, 'scratch-folder'));
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [swapCase(realpathSync(s.home))] }));
+  const res = run(s, BASE, { HOME: swapCase(s.home) }, join(swapCase(s.home), 'scratch-folder'));
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /home folder/);
+  assert.deepEqual(s.calls(), []);
+  const t = setup();
+  writeFileSync(join(t.data, 'broker.json'), JSON.stringify({ version: 1, repos: [swapCase(realpathSync(t.repo))] }));
+  const ok = run(t, BASE, {}, swapCase(t.repo));
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(workers(t)[0].worktree, realpathSync.native(t.worktree), 'the registry keeps the on-disk case, so the claim matches');
+});
+
 test('from a linked worktree, the main working tree is the repo and worktrees go beside it', () => {
   const s = setup();
   const linked = join(s.home, 'work', 'demo-api-feature');
@@ -241,17 +266,19 @@ test('--master-settings: sandbox on, all of D and the plugin denied, queue unrea
   const s = setup();
   const file = join(s.data, 'master-settings.json');
   const m = JSON.parse(readFileSync(file, 'utf8'));
-  assert.equal(m.env.ONSCOPE_MASTER, s.data);
+  // Every path is in its on-disk form (realpathSync.native), as the sandbox and the deny rules match it.
+  const [d, root, w, map] = [s.data, ROOT, WORKER].map((p) => realpathSync.native(p)).concat([join(realpathSync.native(ROOT), 'skills', 'map', 'scripts', 'map.mjs')]);
+  assert.equal(m.env.ONSCOPE_MASTER, d);
   assert.equal(m.sandbox.enabled, true);
   assert.equal(m.sandbox.allowUnsandboxedCommands, false);
   assert.equal(m.sandbox.failIfUnavailable, true);
-  assert.deepEqual(m.sandbox.filesystem.denyWrite, [s.data, ROOT]);
-  assert.deepEqual(m.sandbox.filesystem.denyRead, [join(s.data, 'queue')]);
-  assert.deepEqual(m.permissions.deny, [`Edit(/${s.data}/**)`, `Edit(/${ROOT}/**)`, `Write(/${s.data}/**)`, `Write(/${ROOT}/**)`]);
-  assert.deepEqual(m.sandbox.excludedCommands, [`node ${WORKER} *`, `node ${MAP} *`]);
-  assert.deepEqual(m.permissions.allow, [`Bash(node ${WORKER} *)`, `Bash(node ${MAP} *)`]);
+  assert.deepEqual(m.sandbox.filesystem.denyWrite, [d, root]);
+  assert.deepEqual(m.sandbox.filesystem.denyRead, [join(d, 'queue')]);
+  assert.deepEqual(m.permissions.deny, [`Edit(/${d}/**)`, `Edit(/${root}/**)`, `Write(/${d}/**)`, `Write(/${root}/**)`]);
+  assert.deepEqual(m.sandbox.excludedCommands, [`node ${w} *`, `node ${map} *`]);
+  assert.deepEqual(m.permissions.allow, [`Bash(node ${w} *)`, `Bash(node ${map} *)`]);
   const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: s.env, encoding: 'utf8' });
-  assert.match(res.stdout, new RegExp(`claude --settings "${file}"`));
+  assert.ok(res.stdout.includes(`claude --settings "${join(realpathSync.native(s.data), 'master-settings.json')}"`), res.stdout);
 });
 
 test('--dry-run prints the plan and starts nothing, even outside a master session', () => {
