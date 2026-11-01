@@ -4,7 +4,8 @@
 //
 // shellWords(line) gives the simple commands in run order. Each has:
 //   w      its words, quotes and backslashes removed: { t: text, dyn: holds a $ expansion or a
-//          command substitution }
+//          command substitution, sub: holds a $( ) ` ` <( ) >( ) substitution (its text is not in t),
+//          glob: an unquoted * ? or [, br: an unquoted { }
 //   out    the words its output redirects write to (> >> >| &> &>> n>), not n>&m duplicates
 //   piped  its input comes from a pipe (| or |&); here: from a here-document or here-string
 //   body   its here-document text; raw, start, end: its source text and span in the line
@@ -105,6 +106,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       }
       out.push(...shellWords(line.slice(from, j), depth + group + 1, offset + from));
       at().dyn = true;
+      at().sub = true;
       k = j;
     } else if (q === '"') {
       if (c === '"') q = '';
@@ -178,6 +180,8 @@ export function shellWords(line, depth = 0, offset = 0) {
     } else if (/\s/.test(c)) end();
     else {
       if (c === '$') at().dyn = true;
+      if (c === '*' || c === '?' || c === '[') at().glob = true;
+      if (c === '{') at().br = true;
       at().t += c;
     }
     // A command starts at its first word or redirect; until then its span moves along.

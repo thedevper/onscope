@@ -16,15 +16,24 @@
 // safety*.json and workers.json in the onscope data folder, and the plugin's own scripts/safety.mjs.
 // - Edit, Write and NotebookEdit of a switch file are denied.
 // - In the data folder (the shell folder, or git -C / tar -C / unzip -d there) only the read set
-//   runs: cat, less, head, tail, ls, stat, wc, grep, diff, file, jq (no -i), with no redirect.
-// - Elsewhere, a command outside the read set is denied when a word or redirect resolves into the
-//   data folder or onto the plugin's own safety.mjs, or is built from $ and names onscope,
-//   claude, home, safety.* or workers.json; also an extraction (tar -x, unzip) or recursive copy
-//   (cp -r, rsync, ditto) into a folder above the data folder.
+//   runs: cat, head, tail, ls, stat, wc, grep, diff, file (no -C), jq (no -i), echo, printf, test,
+//   realpath, readlink, du, tree (no -o), rg (no --pre), sed -n (no -i, -f or w/W/e), find (no
+//   -exec, -ok, -delete, -fprint, -fls), with no redirect but /dev/null and no assignment before it.
+// - Elsewhere, a command outside the read set is denied when a word (the program word and a
+//   wrapper's words too) or redirect resolves into the data folder or onto the plugin's own
+//   safety.mjs. HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD are
+//   expanded first; a word with another $ or a substitution is denied when it names onscope,
+//   claude, home, safety.* or workers.json or starts in a folder at or above the data folder. An
+//   unquoted glob or brace is read the same way; find -exec and xargs are denied when a path on
+//   the line is the data folder or above it; also an extraction (tar -x, unzip) or recursive copy
+//   (cp -r, rsync, ditto) into a folder above the data folder. git log, diff, show, grep, status
+//   and the other reads are not checked word by word.
 // - In the config folder, git may not bring in a tree that has onscope/ (each revision is
 //   checked with ls-tree; a pull or merge from a path or URL, another --git-dir or --work-tree,
-//   git config of core.fsmonitor, core.hooksPath or core.sshCommand, and a patch naming onscope/
-//   are denied; git that cannot tell is denied).
+//   an alias, -c or git config of a key outside a short allowlist, and a patch naming onscope/
+//   are denied; git that cannot tell is denied). git config --global keeps the same allowlist.
+// - The plugin's own scripts/worker.mjs and skills/map/scripts/map.mjs (by real path) do not run
+//   with a substitution, process substitution, ${…} operator or zsh glob qualifier in their words.
 // - `safety.mjs set` runs only as one plain `node …/safety.mjs …` command of the plugin's own
 //   file; inline code naming the switch files is denied.
 // Lines are read through scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings
@@ -62,7 +71,7 @@ const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
 const denied = (why: string) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
 
-type Word = { t: string; dyn: boolean }
+type Word = { t: string; dyn: boolean; sub?: boolean; glob?: boolean; br?: boolean; rest?: string }
 type Cmd = { w: Word[]; out: Word[]; piped: boolean; here: boolean; raw: string; start: number; end: number; depth: number }
 
 // The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan).
@@ -327,10 +336,33 @@ function reach(dir: string | undefined, p: string, home: string | undefined): st
 }
 
 // The read set: in the data folder nothing else runs, and elsewhere only these may name a path in
-// it. No redirect, and jq without -i.
-const READ = /^(cat|less|head|tail|ls|stat|wc|grep|diff|file|jq)$/
-const READ_LIST = 'cat, less, head, tail, ls, stat, wc, grep, diff, file and jq'
-const reads = (c: Cmd, name: string, args: Word[]) => READ.test(name) && !c.out.length && !(name === 'jq' && args.some(a => /^(-i|--in-place)$/.test(a.t)))
+// it. Output only to /dev/null (fd copies are not redirects), no assignment or `script` before it,
+// and none of the options that write or run code.
+const READ = /^(cat|head|tail|ls|stat|wc|grep|diff|file|jq|echo|printf|test|\[|realpath|readlink|du|tree|rg|sed|find|pwd|true|false|which|type|basename|dirname|export|unset|declare|typeset|readonly|local)$/
+const READ_LIST = 'the read set (cat, head, tail, ls, stat, wc, grep, diff, file, jq, echo, printf, test, realpath, readlink, du, tree, rg, sed -n, find, without their write options)'
+const SINK = /^\/dev\/(null|stdout|stderr)$/
+function reads(c: Cmd, w: Word[]): boolean {
+  const name = base(w[0]?.t ?? '')
+  if (!READ.test(name) || c.out.some(o => o.dyn || !SINK.test(o.t))) return false
+  if (c.w.some(x => !w.includes(x) && (/^[A-Za-z_]\w*=/.test(x.t) || base(x.t) === 'script'))) return false
+  const t = w.slice(1).map(a => a.t)
+  const has = (re: RegExp) => t.some(a => re.test(a))
+  if (name === 'jq') return !has(/^(-i|--in-place)$/)
+  if (name === 'tree') return !has(/^(-o|--output)/)
+  if (name === 'rg') return !has(/^--pre(=|$)/)
+  if (name === 'file') return !has(/^-[a-zA-Z]*C|^--compile/)
+  if (name === 'find') return !has(/^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/)
+  if (name !== 'sed') return true
+  if (has(/^--(in-place|file)|^-[a-zA-Z]*[if]/) || !has(/^--(quiet|silent)$|^-[a-zA-Z]*n/)) return false
+  const scripts: string[] = []
+  for (let k = 0; k < t.length; k++) {
+    const a = t[k] as string
+    if (a === '--expression' || /^-[a-zA-Z]*e$/.test(a)) scripts.push(t[++k] ?? '')
+    else if (a.startsWith('--expression=')) scripts.push(a.slice(13))
+  }
+  if (!scripts.length) scripts.push(t.find(a => !a.startsWith('-')) ?? '')
+  return !scripts.some(x => /[wWe]/.test(x.replace(/\\./g, '').replace(/\/[^/]*\//g, '')))
+}
 
 // The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
 // fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
@@ -350,15 +382,36 @@ export function segments(command: string, depth = 0): Cmd[] {
   return out
 }
 
+// A word with HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD (the folder
+// the command runs in) expanded. It stays dynamic only while another $ or a substitution remains;
+// `rest` is its text without the expanded parts, for the name check.
+type Env = Record<string, string | undefined>
+async function knownEnv($: EngineInterface): Promise<Env> {
+  return {
+    HOME: absPath(await $.env.get('HOME')),
+    CLAUDE_CONFIG_DIR: absPath(await $.env.get('CLAUDE_CONFIG_DIR')),
+    CLAUDE_PLUGIN_ROOT: absPath(await $.env.get('CLAUDE_PLUGIN_ROOT')),
+    CLAUDE_PROJECT_DIR: absPath(await $.env.get('CLAUDE_PROJECT_DIR')),
+  }
+}
+function expand(x: Word, env: Env, dir: string | undefined): Word {
+  if (!x.dyn) return x
+  const value = (n: string) => (n === 'PWD' ? dir : env[n])
+  const ref = /\$\{(\w+)\}|\$(\w+)/g
+  const t = x.t.replace(ref, (m, a, b) => value(a ?? b) ?? m)
+  return { ...x, t, rest: x.t.replace(ref, (m, a, b) => (value(a ?? b) ? '' : m)), dyn: Boolean(x.sub) || t.includes('$') }
+}
+
 // The commands of a line with the folder each runs in, following cd, pushd and popd from `cwd` as
 // the secret scan does. `at` is where it works (git -C, tar -C, unzip -d). undefined stands for a
-// folder that cannot be known (cd to an expansion, cd -).
-type Step = { c: Cmd; name: string; args: Word[]; dir: string | undefined; at: string | undefined }
-export function steps(command: string, cwd: string | undefined, home: string | undefined): Step[] {
+// folder that cannot be known (cd to an expansion, cd -). Known variables are expanded first.
+type Step = { c: Cmd; w: Word[]; name: string; args: Word[]; dir: string | undefined; at: string | undefined }
+export function steps(command: string, cwd: string | undefined, home: string | undefined, env: Env = {}): Step[] {
   let dir = cwd
   const stack: (string | undefined)[] = []
   const out: Step[] = []
-  for (const c of segments(command)) {
+  for (const raw of segments(command)) {
+    const c = { ...raw, w: raw.w.map(x => expand(x, env, dir)), out: raw.out.map(x => expand(x, env, dir)) }
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
     const args = w.slice(1)
@@ -382,18 +435,45 @@ export function steps(command: string, cwd: string | undefined, home: string | u
     }
     let at: string | undefined | null = null
     if (name === 'git') {
-      for (let k = 0; k < t.length && t[k]?.startsWith('-'); k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1) {
+      for (let k = 0; k < t.length && t[k]?.startsWith('-'); k += /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(t[k] as string) ? 2 : 1) {
         if (t[k] === '-C') at = args[k + 1]?.dyn ? undefined : reach(at ?? dir, t[k + 1] ?? '', home)
       }
     } else if (/tar$/.test(name)) at = valueOf(/^(-C|--directory)(=|$)/)
     else if (name === 'unzip') at = valueOf(/^-d$/)
-    out.push({ c, name, args, dir, at: at === null ? dir : at })
+    out.push({ c, w, name, args, dir, at: at === null ? dir : at })
   }
   return out
 }
 
+// The subcommand of a git command and its index in args.
+function gitSub(args: Word[]): { sub: string; k: number } {
+  const t = args.map(a => a.t)
+  let k = 0
+  while (k < t.length && t[k]?.startsWith('-')) k += /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/.test(t[k] as string) ? 2 : 1
+  return { sub: t[k] ?? '', k }
+}
+// git subcommands that only read the work tree: their words are not checked as paths.
+const GIT_READS = /^(log|diff|show|grep|status|blame|branch|tag|commit|push|fetch|remote|rev-parse|rev-list|ls-files|ls-tree|describe|shortlog|reflog|cat-file|check-ignore|var|version|help|whatchanged|count-objects)$/
+// git config keys that run no program and move no file; the rest are not written in the config
+// folder, nor with --global or --system.
+const SAFE_KEY = /^(user\.[\w.-]+|branch\.[^\s]+\.description|color\.[\w.-]+|core\.quotepath|init\.defaultbranch|pull\.(rebase|ff)|push\.(default|autosetupremote)|fetch\.prune|log\.(date|decorate|abbrevcommit)|advice\.[\w.-]+|diff\.(algorithm|renames|colormoved)|merge\.conflictstyle|rerere\.enabled)$/i
+function configWrite(r: string[]): string | undefined {
+  if (r.some(a => /^(--get.*|--list|-l|get|list)$/.test(a))) return undefined
+  if (r.some(a => /^(-e|--edit|edit|--remove-section|--rename-section|remove-section|rename-section)$/.test(a))) return 'git config edits or moves a whole section'
+  const words: string[] = []
+  for (let k = 0; k < r.length; k++) {
+    const a = r[k] as string
+    if (/^(-f|--file|--blob|--type|--default|--comment|--value)$/.test(a)) k++
+    else if (!a.startsWith('-') && !/^(set|unset)$/.test(a)) words.push(a)
+  }
+  const key = words[0]
+  return key && SAFE_KEY.test(key) ? undefined : `git config writes ${key ?? 'a key it does not name'}; only user.*, branch.*.description and display keys may be set here`
+}
+
 // git subcommands that bring a tree into the working folder.
-const GIT_TREE = /^(checkout|switch|merge|pull|reset|rebase|cherry-pick|restore|read-tree|am|apply|stash|worktree)$/
+const GIT_TREE = /^(checkout|switch|merge|pull|reset|rebase|cherry-pick|revert|restore|read-tree|am|apply|stash|worktree)$/
+// Built-in subcommands, which no alias can stand for.
+const GIT_BUILTIN = /^(add|rm|mv|config|init|clone|gc|clean|notes|archive|bisect|bundle|format-patch|range-diff|sparse-checkout|submodule|maintenance|prune|repack|fsck|mergetool|difftool|replace|request-pull)$/
 
 // Why a git command run in the config folder (a repo there, such as dotclaude) could write the
 // switch files, or undefined. Every revision it may bring in is checked with ls-tree for onscope/;
@@ -401,15 +481,23 @@ const GIT_TREE = /^(checkout|switch|merge|pull|reset|rebase|cherry-pick|restore|
 async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: string, home: string | undefined): Promise<string | undefined> {
   const t = args.map(a => a.t)
   if (/(^|[\s;&|(])GIT_(DIR|WORK_TREE)=/.test(line) || t.some(a => /^--(git-dir|work-tree)(=|$)/.test(a))) return 'git with another --git-dir or --work-tree in the config folder'
-  let k = 0
-  while (k < t.length && t[k]?.startsWith('-')) k += /^(-C|-c|--namespace)$/.test(t[k] as string) ? 2 : 1
-  const sub = t[k] ?? ''
+  const { sub, k } = gitSub(args)
   const rest = args.slice(k + 1)
   const r = rest.map(a => a.t)
-  if (sub === 'config') {
-    const key = r.find(a => /^core\.(fsmonitor|hookspath|sshcommand)$/i.test(a))
-    return key && !r.some(a => /^(--get.*|--list|-l|get|list|--show-origin)$/.test(a)) ? `git config writes ${key} in the config folder` : undefined
+  const git = (...a: string[]) => $.process.run(['git', ...GIT_SAFE, ...a], { cwd: dir }).catch(() => undefined)
+  for (let j = 0; j < k; j++) {
+    const a = t[j] as string
+    const set = /^(-c|--config-env)$/.test(a) ? t[j + 1] ?? '' : /^-c./.test(a) ? a.slice(2) : a.startsWith('--config-env=') ? a.slice(13) : undefined
+    const key = set?.split('=')[0] ?? ''
+    if (set !== undefined && (args[j + 1]?.dyn || !SAFE_KEY.test(key))) return `git -c ${key} in the config folder (an alias or a program setting)`
   }
+  if (args[k]?.dyn) return 'git with a subcommand built from $ in the config folder'
+  if (sub && !GIT_TREE.test(sub) && !GIT_READS.test(sub) && !GIT_BUILTIN.test(sub)) {
+    const a = await git('config', '--get', `alias.${sub}`)
+    if (!a || (a.exitCode !== 0 && a.exitCode !== 1)) return `git cannot tell whether ${sub} is an alias`
+    if (a.exitCode === 0) return `git ${sub} is an alias (${a.stdout.trim()}), which is not run in the config folder`
+  }
+  if (sub === 'config') return configWrite(r)
   if (!GIT_TREE.test(sub) || (sub === 'stash' && !/^(pop|apply)$/.test(r[0] ?? ''))) return undefined
   if (sub === 'am' || sub === 'apply') {
     const files = rest.filter(a => !a.t.startsWith('-'))
@@ -430,7 +518,10 @@ async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: 
     if (a.dyn) return `git ${sub} with a revision built from $`
     const v = a.t.startsWith('-') ? (a.t.includes('=') ? a.t.slice(a.t.indexOf('=') + 1) : '') : a.t
     if (v) revs.add(v)
+    if (v && sub === 'revert') revs.add(`${v}^`)
   }
+  if (rest.some(a => a.t === '-')) revs.add('@{-1}')
+  if (sub === 'rebase' && !pos.length) revs.add('@{u}')
   if (sub === 'pull' || sub === 'merge') ['@{u}', 'FETCH_HEAD'].forEach(v => revs.add(v))
   if (sub === 'pull' && pos.length >= 2) revs.add(`${pos[0]?.t}/${pos[1]?.t}`)
   if (sub === 'stash') {
@@ -439,7 +530,6 @@ async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: 
     revs.add(e)
     revs.add(`${e}^3`)
   }
-  const git = (...a: string[]) => $.process.run(['git', ...GIT_SAFE, ...a], { cwd: dir }).catch(() => undefined)
   for (const rev of revs) {
     const v = await git('rev-parse', '--verify', '-q', `${rev}^{commit}`)
     if (!v || (v.exitCode !== 0 && v.exitCode !== 1)) return `git cannot tell what ${rev} brings in`
@@ -479,9 +569,32 @@ const NAMES = /onscope|claude|home|xdg|~|safety\.|workers\.json/i
 const onlyReads = (command: string) =>
   segments(command).every(c => {
     const { w } = bare(c.w)
-    const name = base(w[0]?.t ?? '')
-    return /^(cd|pushd|popd)$/.test(name) || (!w.length && !c.out.length) || reads(c, name, w.slice(1))
+    return /^(cd|pushd|popd)$/.test(base(w[0]?.t ?? '')) || (!w.length && !c.out.length) || reads(c, w)
   })
+// The runners of onscope's master and map, which take ids and paths in their words.
+const RUNNERS = ['scripts/worker.mjs', 'skills/map/scripts/map.mjs']
+const RUNNER_NAME = /(^|\/)(worker|map)\.mjs$/i
+const CODE_IN_LINE = /\$\(|`|<\(|>\(|=\(|\$\{(?!\w+\})|[*?\]]\([^)]*\)|\(#q/
+
+// Why a line runs the plugin's own worker.mjs or map.mjs (by real path) with a word that carries
+// a substitution, a process substitution, a ${…} operator or a zsh glob qualifier, or undefined.
+async function runnerCode($: EngineInterface, command: string): Promise<string | undefined> {
+  if (!/(worker|map)\.mjs/i.test(command) || !CODE_IN_LINE.test(command)) return undefined
+  const home = absPath(await $.env.get('HOME'))
+  const owns = await Promise.all(RUNNERS.map(async r => ((await real($, `${$.plugin.root}/${r}`)) ?? `${$.plugin.root}/${r}`).toLowerCase()))
+  const lineCode = /=\(|[*?\]]\([^)]*\)|\(#q/.test(command)
+  for (const { c, dir } of steps(command, await $.session.cwd(), home, await knownEnv($))) {
+    const code = lineCode || c.w.some(x => x.sub || /\$\{(?!\w+\})/.test(x.t))
+    if (!code) continue
+    for (const x of c.w) {
+      if (!RUNNER_NAME.test(x.t)) continue
+      const p = x.dyn ? undefined : reach(dir, x.t, home)
+      if (!p) return `${x.t} may be the plugin's own runner, and this command has a substitution in its words`
+      if (owns.includes(((await real($, p)) ?? p).toLowerCase())) return `${p} is the plugin's own runner; run it with plain words, without a substitution, process substitution, \${…} operator or glob qualifier`
+    }
+  }
+  return undefined
+}
 
 // Why a Bash line could change the switch files, naming the file or folder it hit, or undefined.
 async function guard($: EngineInterface, command: string, data: string | undefined): Promise<string | undefined> {
@@ -504,27 +617,73 @@ async function guard($: EngineInterface, command: string, data: string | undefin
   const owns = await resolve(`${$.plugin.root}/scripts/safety.mjs`)
   const hit = async (p: string) => (await resolve(p)).find(r => datas.some(d => under(r, d)) || owns.some(o => o.toLowerCase() === r.toLowerCase()))
   const above = async (p: string) => (await resolve(p)).some(r => datas.some(d => under(d, r)))
-  for (const { c, name, args, dir, at } of steps(command, await $.session.cwd(), home)) {
-    if (reads(c, name, args)) continue
+  const isConfig = async (p: string) => (await resolve(p)).some(r => configs.some(x => x.toLowerCase() === r.toLowerCase()))
+  const all = steps(command, await $.session.cwd(), home, await knownEnv($))
+  // Every plain path on the line, for find -exec and xargs.
+  const paths = all.flatMap(s => s.c.w.filter(x => !x.dyn && !x.glob && (/^[/~.]/.test(x.t) || x.t.includes('/'))).map(x => reach(s.dir, x.t, home)))
+  for (const { c, w, name, args, dir, at } of all) {
+    if (reads(c, w)) continue
     const what = `\`${name || 'a redirect'}\``
+    const outs = c.out.filter(o => o.dyn || !SINK.test(o.t))
     if (dir === undefined || at === undefined) {
-      if (/onscope|claude|home|xdg|~/i.test(command)) return `${what} runs in a folder that cannot be known, on a line that names onscope, claude or home`
+      const risky = [...args, ...outs].find(x => (x.dyn ? NAMES.test(x.rest ?? x.t) : x.t !== '' && !/^[-/~]/.test(x.t)))
+      if (risky) return `${what} runs in a folder that cannot be known, and ${risky.t} could reach the onscope data folder`
     } else {
       for (const d of new Set([dir, at])) {
         const r = await hit(d)
-        if (r && datas.some(x => under(r, x))) return `${what} runs in the onscope data folder ${data}, where only ${READ_LIST} run`
+        if (r && datas.some(x => under(r, x))) return `${what} runs in the onscope data folder ${data}, where only ${READ_LIST} runs`
       }
     }
-    for (const word of [...args, ...c.out]) {
+    const viaXargs = c.w.some(x => !w.includes(x) && base(x.t) === 'xargs')
+    const findExec = name === 'find' && args.some(a => /^-(exec|execdir|ok|okdir)$/.test(a.t))
+    if (viaXargs || findExec) {
+      for (const p of [...paths, ...(findExec ? [dir] : [])]) {
+        if (p && ((await hit(p)) || (await above(p)))) return `${what} runs a command for each file found, and ${p} is the onscope data folder or a folder above it`
+      }
+    }
+    const gitRead = name === 'git' && GIT_READS.test(gitSub(args).sub) && !args.some(a => /^--output(=|$)/.test(a.t))
+    for (const word of [...(gitRead ? [] : c.w), ...outs]) {
+      const values = (t: string) => [t, ...(t.includes('=') ? [t.slice(t.indexOf('=') + 1)] : [])]
+      const literal = async (t: string) => {
+        for (const v of values(t)) {
+          const p = reach(dir, v, home)
+          const r = p && (await hit(p))
+          if (r) return `${what} touches ${r}, a switch file or the onscope data folder; outside \`safety.mjs set\` only ${READ_LIST} may`
+        }
+        return undefined
+      }
       if (word.dyn) {
-        if (NAMES.test(word.t)) return `${what} has a path built from $ that may name the onscope data folder (${word.t})`
+        if (NAMES.test(word.rest ?? word.t)) return `${what} has a path built from $ that may name the onscope data folder (${word.t})`
+        for (const v of values(word.t)) {
+          const pre = word.sub ? '' : v.slice(0, Math.max(0, v.indexOf('$')))
+          const p = /^[/~]/.test(pre) && pre.includes('/') ? reach(dir, pre.slice(0, pre.lastIndexOf('/')) || '/', home) : undefined
+          if (p && ((await hit(p)) || (await above(p)))) return `${what} has a path built from $ that starts in ${p}, at or above the onscope data folder`
+        }
         continue
       }
-      for (const v of new Set([word.t, word.t.slice(word.t.indexOf('=') + 1)])) {
-        const p = reach(dir, v, home)
-        const r = p && (await hit(p))
-        if (r) return `${what} touches ${r}, a switch file or the onscope data folder; outside \`safety.mjs set\` only ${READ_LIST} may`
+      if (word.glob || (word.br && /\{[^{}]*(,|\.\.)[^{}]*\}/.test(word.t))) {
+        if (NAMES.test(word.t)) return `${what} has a pattern that may name the onscope data folder (${word.t})`
+        const m = /\{([^{}]*,[^{}]*)\}/.exec(word.t)
+        for (const alt of m ? (m[1] as string).split(',').map(x => word.t.replace(m[0], x)) : [word.t]) {
+          const g = alt.search(/[*?[{]/)
+          if (g < 0) {
+            const why = await literal(alt)
+            if (why) return why
+            continue
+          }
+          const pre = alt.slice(0, g)
+          const folder = reach(dir, pre.includes('/') ? pre.slice(0, pre.lastIndexOf('/')) || '/' : '.', home)
+          if (folder && ((await hit(folder)) || ((await above(folder)) && (alt.slice(g).includes('/') || (await isConfig(folder)))))) return `${what} has a pattern (${word.t}) that may match the onscope data folder`
+        }
+        continue
       }
+      const why = await literal(word.t)
+      if (why) return why
+    }
+    if (name === 'git') {
+      const { sub, k } = gitSub(args)
+      const why = sub === 'config' && args.slice(k + 1).some(a => /^--(global|system)$/.test(a.t)) ? configWrite(args.slice(k + 1).map(a => a.t)) : undefined
+      if (why) return why
     }
     if (dir === undefined || at === undefined || !(await above(at))) continue
     // A folder above the data folder: an extraction into it, or a recursive copy or sync whose
@@ -568,6 +727,8 @@ export const register: Register = on => {
     if (nested && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
+    const runner = await runnerCode($, e.command)
+    if (runner) return SAFETY_DENY(runner)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
     const probe = trashCommand(e.command, '/T', stamp)
     const why = script ? undefined : await guard($, e.command, data)
@@ -580,7 +741,7 @@ export const register: Register = on => {
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
     return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
-    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && (onlyReads(e.command) || !NAMES.test(e.command)) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
+    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && !(/(worker|map)\.mjs/i.test(e.command) && CODE_IN_LINE.test(e.command)) && (onlyReads(e.command) || !NAMES.test(e.command)) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
       : { deny: `${$.plugin.name}: the rm → Trash check failed, so this command did not run and nothing was deleted. Retry it, or the owner can say "turn rm-trash off".` },
   )

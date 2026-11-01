@@ -5,20 +5,21 @@ const ROOT = decodeURIComponent(new URL('../..', import.meta.url).pathname).repl
 const CWD = '/work/shop-demo-api'
 const CONFIG = '/home/test/config'
 const DATA = `${CONFIG}/onscope`
-const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_TRASH_DIR: '/home/test/TestTrash' }
+const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_PLUGIN_ROOT: ROOT, CLAUDE_PROJECT_DIR: CWD, ONSCOPE_TRASH_DIR: '/home/test/TestTrash' }
 
 // What `node <root>/scripts/safety.mjs show --json --cwd <cwd>` answers (that script owns the
 // scope and confirmation rules, tested in tests/safety.test.mjs): the rm-trash value in force here
 // and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
 // 'off-but-failed' prints off but exits 1.
 type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail' }
+type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail'; aliases?: Record<string, string> }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
 // path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
 // the command it was finally given. `runs` records every process the mod started. `w.show` is
 // read at each run, so one test can change it between calls. git answers from `revs`: each
-// revision the repo knows and its files under onscope/ ('fail': git cannot tell, exit 128).
+// revision the repo knows and its files under onscope/ ('fail': git cannot tell, exit 128), and
+// `git config --get alias.<x>` from `aliases`.
 // `links` maps a folder or file to its real path (the prefix of a longer path too).
 function world(on: any, w: World = {}) {
   const ran: string[] = []
@@ -39,6 +40,10 @@ function world(on: any, w: World = {}) {
     runs.push(e.argv)
     if (e.argv[0] === 'git') {
       const revs = w.revs ?? {}
+      if (e.argv.includes('config') && e.argv.includes('--get')) {
+        const alias = (w.aliases ?? {})[String(e.argv.at(-1)).replace(/^alias\./, '')]
+        return { value: alias === undefined ? { exitCode: 1, stdout: '', stderr: '' } : { exitCode: 0, stdout: `${alias}\n`, stderr: '' } }
+      }
       const k = e.argv.findIndex((a: string) => a === 'rev-parse' || a === 'ls-tree')
       if (revs === 'fail' || k < 0) return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } }
       if (e.argv[k] === 'rev-parse') {
@@ -386,8 +391,11 @@ test('a writer after cd to a folder that cannot be known is denied when the line
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
-  await $.tool.call({ tool: 'Bash', command: 'cd $BUILD_DIR && cp a b' })
-  expect([...ran]).toEqual(['cd $BUILD_DIR && cp a b'])
+  // Round 10: there a relative word could reach the data folder too, so only absolute ones pass.
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cd $BUILD_DIR && cp a b' }))).toContain('Nothing was changed')
+  const runs = ['cd $BUILD_DIR && cp /tmp/a /tmp/b', 'cd $BUILD_DIR && make']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
 })
 
 test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {
@@ -462,21 +470,21 @@ test('workers.json and the switch files are known by resolved path; a project\'s
   expect(ran.length).toBe(4)
 })
 
-test('in the data folder only cat, less, head, tail, ls, stat, wc, grep, diff, file and jq run, without redirects', async ($, on) => {
+test('in the data folder only the read set runs (no less, no assignments), without redirects', async ($, on) => {
   const w: World = { cwd: DATA }
   const ran = world(on, w)
-  for (const command of ['echo x | tee notes', 'dd if=/tmp/x of=s', 'sed -i s/a/b/ notes', 'sed s/a/b/ notes', 'perl -e 1', 'truncate -s 0 notes', 'rm -f *', 'cat notes > copy', 'jq . safety.json > x.json', 'touch x', 'python3 tool.py', 'git status', 'make', 'npm install']) {
+  for (const command of ['echo x | tee notes', 'dd if=/tmp/x of=s', 'sed -i s/a/b/ notes', 'sed s/a/b/ notes', 'perl -e 1', 'truncate -s 0 notes', 'rm -f *', 'cat notes > copy', 'jq . safety.json > x.json', 'touch x', 'python3 tool.py', 'git status', 'make', 'npm install', 'less notes', 'X=1 cat notes', 'env X=1 cat notes', 'LESSOPEN=x cat notes']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
-  const reads = ['cat notes', 'ls -la', 'head -5 notes', 'tail notes', 'less notes', 'stat notes', 'wc -l notes', 'grep -n x notes', 'diff a b', 'file notes', 'jq .switches safety.json', `cat notes | grep x`]
+  const reads = ['cat notes', 'ls -la', 'head -5 notes', 'tail notes', 'stat notes', 'wc -l notes', 'grep -n x notes', 'diff a b', 'file notes', 'jq .switches safety.json', `cat notes | grep x`]
   for (const command of reads) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(reads)
 })
 
 test('elsewhere a command outside the read set is denied when a word resolves into the data folder or is built from $ naming it', async ($, on) => {
   const ran = world(on, { links: { '/home/test/data-link': DATA } })
-  for (const command of [`python3 tool.py ${DATA}/safety.json`, `touch ${DATA}/x`, 'node build.mjs --out=/home/test/data-link/a', `dd if=/tmp/x of=${DATA}/safety.json`, 'cp x "$CLAUDE_CONFIG_DIR/onscope/s"', 'cp x "$D/safety.json"', 'mv x "${HOME}/y"', `sh -c 'cp /tmp/x ${DATA}/safety.json'`]) {
+  for (const command of [`python3 tool.py ${DATA}/safety.json`, `touch ${DATA}/x`, 'node build.mjs --out=/home/test/data-link/a', `dd if=/tmp/x of=${DATA}/safety.json`, 'cp x "$CLAUDE_CONFIG_DIR/onscope/s"', 'cp x "$D/safety.json"', 'mv x "${HOME}/$Y"', `sh -c 'cp /tmp/x ${DATA}/safety.json'`]) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
@@ -496,4 +504,100 @@ test('a nested claude inside sh -c, bash -c, eval, a here-string or xargs counts
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
+})
+
+test('HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD expand before a word is read', async ($, on) => {
+  const ran = world(on, { cwd: '/home/test' })
+  const runs = ['mkdir -p $HOME/tmp/x', 'node "${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs" status', 'export PATH="$HOME/bin:$PATH"', 'source "$HOME/.zshrc"', 'python3 "$CLAUDE_PROJECT_DIR/tools/a.py"', 'cd $HOME/proj && npm test', 'cd "$X" && ls', 'cd "$X" && make', 'cp "$PWD/a" /tmp/b']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+  for (const command of ['cp x "$CLAUDE_CONFIG_DIR/onscope/safety.json"', 'cp x "${HOME}/config/onscope/s"', 'cp x "$HOME/$X"', 'cp x "$UNSET_DIR/safety.json"', 'cp x "${HOME:-/tmp}/y"', 'cd "$X" && cp a b', 'cd "$X" && cp a "$Y_ONSCOPE"', 'cd config && cp x "$PWD/onscope/s"']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual(runs)
+})
+
+test('read-only forms run in the config folder: /dev/null and fd copies, echo, sed -n, find, rg, tree, git log and friends', async ($, on) => {
+  const ran = world(on, { cwd: CONFIG, revs: { HEAD: [] } })
+  const runs = ['ls onscope 2>/dev/null', 'cat onscope/safety.json 2>&1 | head -5', 'echo done >&2', 'grep -r x . 2>/dev/null', 'sed -n 1,5p onscope/safety.json', "sed -n '/push/p' onscope/safety.json", "find . -name '*.json'", 'rg foo onscope', 'realpath onscope', 'readlink -f onscope', 'du -sh onscope', 'tree onscope', 'test -f onscope/safety.json && echo yes', "[ -d onscope ] && printf '%s\\n' ok", 'git log --oneline -3 -- onscope', 'git diff onscope', 'git show HEAD:onscope/safety.json', 'git status onscope', 'git grep x -- onscope', 'git -c core.quotepath=false log']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+  for (const command of ["sed -n 'w /tmp/x' onscope/safety.json", 'sed -n 1p onscope/safety.json > onscope/x', "sed -n -e 1p -e 's/a/b/e' onscope/safety.json", 'sed -nf onscope/s.sed x', 'find onscope -delete', 'find onscope -fprint onscope/x', 'rg --pre=./x foo onscope', 'tree -o onscope/x onscope', 'echo x > onscope/safety.json', 'git diff --output=onscope/x', 'file -C -m onscope/m']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual(runs)
+})
+
+test('every word counts, the program word and a wrapper\'s own words too', async ($, on) => {
+  const ran = world(on)
+  for (const command of [`script -q ${DATA}/safety.json cat x`, `${DATA}/tool.sh x`, `nohup ${DATA}/tool.sh`]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+})
+
+test('globs and braces outside the read set, and find -exec or xargs near the data folder, are denied', async ($, on) => {
+  const w: World = { cwd: CONFIG }
+  const ran = world(on, w)
+  for (const command of ['cp x on*/s', 'cp x o*', 'cp x {a,ons}cope/s']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  w.cwd = CWD
+  for (const command of [`find ${CONFIG} -name s -exec cp /tmp/e {} \\;`, `ls ${CONFIG} | xargs -I{} cp /tmp/e {}`, 'cp x /home/test/c*/o*/s*']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  const runs = ["find . -name '*.log' -exec cat {} \\;", 'ls | xargs cat', 'cp src/*.ts /tmp', 'cp {a,b}.txt /tmp']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+})
+
+test('git in the config folder: aliases, -c, branch -u then rebase, checkout -, and config keys outside the allowlist', async ($, on) => {
+  const w: World = { cwd: CONFIG, revs: { HEAD: [], main: [], '@{u}': [] }, aliases: { co: 'checkout evil' } }
+  const ran = world(on, w)
+  const runs = ['git st', 'git -c core.quotepath=false status', 'git config user.email dev@example.test', 'git config branch.main.description notes', 'git branch -u origin/evil', 'git config --global user.name Dev']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+  for (const command of ['git co', "git -c alias.x='!cp /tmp/e onscope/safety.json' x", 'git -c core.pager=./p log', 'git config core.editor ./e', 'git config alias.co checkout', 'git config --unset core.pager', 'git config -e', 'git $SUB', 'git checkout $B']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  w.cwd = CWD
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'git config --global core.hooksPath /tmp/h' }))).toContain('Nothing was changed')
+  w.cwd = CONFIG
+  w.revs = { HEAD: [], '@{u}': ['onscope/safety.json'], '@{-1}': ['onscope/safety.json'], 'stash@{0}': [], 'stash@{0}^3': ['onscope/safety.json'] }
+  for (const command of ['git rebase', 'git checkout -', 'git switch -', 'git stash pop']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual(runs)
+})
+
+test('the plugin\'s own worker.mjs and map.mjs never run with a substitution in their words', async ($, on) => {
+  // The plugin is reached through a link here, so no word names the plugin folder.
+  const ran = world(on, { links: { '/work/tools': ROOT } })
+  for (const command of ['node /work/tools/scripts/worker.mjs --id $(cat f)', 'node /work/tools/scripts/worker.mjs `cat f`', `sh -c 'node /work/tools/skills/map/scripts/map.mjs <(cat f)'`, `eval node /work/tools/scripts/worker.mjs '\${X:-y}'`, 'node "$CLAUDE_PLUGIN_ROOT/scripts/worker.mjs" $(cat f)', 'cd /work/tools && node scripts/worker.mjs $(cat f)']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  const runs = ['node /work/tools/scripts/worker.mjs status', 'node worker.mjs --port $(cat p)', 'node /work/tools/scripts/worker.mjs --id "$ID"']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+})
+
+test('if the check fails, a command naming the data folder or running the plugin\'s worker with a substitution is denied', async ($, on) => {
+  const ran: string[] = []
+  on('env.get', (_: any, e: any) => ({ value: ENV[e.name] }))
+  on('session.cwd', () => {
+    throw new Error('broken')
+  })
+  on('fs.exists', () => ({ value: false }))
+  on('tool.call', (_: any, e: any) => {
+    ran.push(e.command)
+    return { result: {} }
+  })
+  for (const command of [`cp x ${DATA}/safety.json`, 'node /work/tools/scripts/worker.mjs --id $(cat f)']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('check failed')
+  }
+  expect(ran).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'cp a b' })
+  expect(ran).toEqual(['cp a b'])
 })
