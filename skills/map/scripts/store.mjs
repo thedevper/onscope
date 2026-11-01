@@ -1,6 +1,7 @@
 // The domain map on disk (docs/formats.md): paths, frontmatter, journal files, facts, inbox, locks.
 // Shared by map.mjs, the journal hook and the session-start hook. Stdlib only.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { clean } from '../../../scripts/lib/redact.mjs';
@@ -113,44 +114,119 @@ export function domainForSession(session, cwd) {
   return hits.length === 1 ? hits[0] : '_unsorted';
 }
 
-// Atomic text write: temp file beside the target, then rename.
+// Atomic text write: temp file beside the target, fsynced, then rename and fsync the folder.
 export function writeText(file, text) {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${Date.now()}.tmp`);
-  writeFileSync(tmp, text);
-  renameSync(tmp, file);
+  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    const fd = openSync(tmp, 'wx');
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+  try {
+    const dir = openSync(dirname(file), 'r');
+    fsyncSync(dir);
+    closeSync(dir);
+  } catch {} // some file systems refuse a directory fsync; the rename is still atomic
 }
 
 export const readText = (file) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
+const readOr = (file, fallback = null) => {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return fallback;
+  }
+};
 
-// Per-file lock: <file>.lock made with O_EXCL. A lock older than 30 s is stale and taken over.
+// A lock is stale when its holder process is gone, or after 10 minutes (pid reuse, another machine).
+function stale(lock, body) {
+  const pid = Number(String(body).split(' ')[0]);
+  if (Date.now() - mtime(lock) > 600_000) return true;
+  if (!Number.isInteger(pid) || pid <= 0) return Date.now() - mtime(lock) > 30_000;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === 'ESRCH';
+  }
+}
+
+// Move the lock aside under a unique name, then confirm it still held `body`. Only one process
+// can win the rename, so a lock is never removed on the strength of an old read. If it no longer
+// held `body`, it is put back.
+function claim(lock, body) {
+  const aside = `${lock}.${randomUUID()}.aside`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return false;
+  }
+  if (readOr(aside) === body) {
+    rmSync(aside, { force: true });
+    return true;
+  }
+  try {
+    linkSync(aside, lock);
+  } catch {}
+  rmSync(aside, { force: true });
+  return false;
+}
+
+// Per-file lock: <file>.lock holds "<pid> <nonce>", created whole with link() so readers never
+// see it empty. A stale lock is taken over through claim(); release removes the lock only while
+// it still holds our nonce.
 export function withLock(file, fn) {
   const lock = `${file}.lock`;
   mkdirSync(dirname(file), { recursive: true });
+  const body = `${process.pid} ${randomUUID()}`;
+  const tmp = `${lock}.${randomUUID()}.new`;
+  writeFileSync(tmp, body);
   const until = Date.now() + Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000);
-  for (;;) {
-    try {
-      closeSync(openSync(lock, 'wx'));
-      break;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+  try {
+    for (;;) {
       try {
-        if (Date.now() - statSync(lock).mtimeMs > 30_000) {
-          unlinkSync(lock);
-          continue;
-        }
-      } catch {}
+        linkSync(tmp, lock);
+        break;
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+      const held = readOr(lock);
+      if (held !== null && stale(lock, held) && claim(lock, held)) continue;
       if (Date.now() > until) throw new Error(`${file} is locked by another session; try again`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 + Math.floor(Math.random() * 30));
     }
+  } finally {
+    rmSync(tmp, { force: true });
   }
   try {
     return fn();
   } finally {
-    try {
-      unlinkSync(lock);
-    } catch {}
+    claim(lock, body);
   }
+}
+
+// Move a journal file into another (append), claiming it by rename first so two movers never
+// both copy it. Used by `map bind` and by the journal hook for a stray left by a bind race.
+export function mergeJournal(from, to) {
+  const aside = `${from}.${randomUUID()}.moving`;
+  try {
+    renameSync(from, aside);
+  } catch {
+    return false;
+  }
+  mkdirSync(dirname(to), { recursive: true });
+  appendFileSync(to, readFileSync(aside));
+  rmSync(aside, { force: true });
+  return true;
 }
 
 // Fact lines: `- [from → to] text`, an indented `source:` and optional `superseded-by:` below.
