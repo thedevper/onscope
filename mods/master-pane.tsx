@@ -379,6 +379,13 @@ async function tickNow($: EngineInterface) {
   const live = await readAgents($, await $.clock.now())
   // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
   const reg = await readWorkers($, D)
+  // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean.
+  // A registry that cannot be read says nothing about who left, so it prunes nothing.
+  if (typeof reg !== 'string') {
+    const names = new Set(reg.map(w => w.name))
+    for (const k of [...statuses.keys()]) if (!names.has(k)) statuses.delete(k)
+    for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
+  }
   const threads = await listThreads($).catch(() => [] as Thread[])
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
@@ -429,9 +436,11 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
   }
   const reg = await readWorkers($, D)
   if (!s || s.worker !== sender || typeof reg === 'string' || !reg.some(w => w.name === sender)) return next(e)
-  const id = typeof s.id === 'string' && s.id ? `id ${s.id}` : `text ${line}`
-  if (!seenStatus.has(id)) {
-    seenStatus.add(id)
+  // Deduped by sender and message id; a STATUS without an id is taken every time (its body may
+  // repeat an earlier one legitimately: A, B, A).
+  const id = typeof s.id === 'string' && s.id ? `${sender} ${s.id}` : undefined
+  if (!id || !seenStatus.has(id)) {
+    if (id) seenStatus.add(id)
     if (seenStatus.size > 500) seenStatus.delete(seenStatus.values().next().value as string)
     statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
     $.ui.invalidate('ui.render')

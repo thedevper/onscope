@@ -469,6 +469,34 @@ test('STATUS messages from peers are taken by the mod and deduped by id', async 
   expect(await $.session.receive({ origin: { kind: 'bridge' }, text: status('m3', 'x') })).toMatchObject({ text: expect.any(String) })
 })
 
+test('STATUS dedupe is per sender and message id: another worker\'s same id, and a repeated body without an id, both count', async ($, on) => {
+  world(on, { ...workers(), ...threads() }, { agents: [] })
+  await $.session.start(START)
+  const status = (from: string, id: string | undefined, next: string) => `<cross-session-message from-name="${from}">\nONSCOPE-STATUS {${id ? `"id":"${id}",` : ''}"worker":"${from}","state":"working","next":"${next}"}\n</cross-session-message>`
+  await $.session.receive({ origin: { kind: 'peer' }, text: status('worker-2', 'm1', 'fix refunds') })
+  await $.session.receive({ origin: { kind: 'peer' }, text: status('worker-3', 'm1', 'style checkout') })
+  for (const next of ['write tests', 'open the PR', 'write tests']) await $.session.receive({ origin: { kind: 'peer' }, text: status('worker-2', undefined, next) })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('ถัดไป: style checkout')
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('ถัดไป: write tests')
+  await ui.unmount()
+})
+
+test('a STATUS of a worker that left workers.json is forgotten: the same name registered again starts clean', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { agents: [] })
+  await $.session.start(START)
+  await $.session.receive({ origin: { kind: 'peer' }, text: `<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"p1","worker":"worker-3","state":"working","next":"old work"}\n</cross-session-message>` })
+  const full = w.files[`${DATA}/workers.json`]
+  Object.assign(w.files, workers(JSON.parse('text' in full! ? full.text : '{}').workers.slice(0, 1)))
+  await w.clock.advance(1_000)
+  Object.assign(w.files, { [`${DATA}/workers.json`]: full! })
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toMatch(/ไม่ได้รัน/)
+  expect(row).not.toContain('old work')
+  await ui.unmount()
+})
+
 test('views: t tree (default), b board, l timeline', async ($, on) => {
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)
