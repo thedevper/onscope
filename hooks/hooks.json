@@ -7,7 +7,7 @@
       { "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }
     ],
     "PostToolUse": [
-      { "matcher": "Edit|Write|Bash", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }

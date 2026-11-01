@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { run, tempDir } from './helpers.mjs';
+
+const MAP = 'skills/map/scripts/map.mjs';
+const pad = (n) => String(n).padStart(2, '0');
+const d = new Date();
+const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+function setup() {
+  const home = tempDir();
+  const data = join(home, 'config', 'onscope');
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
+  const map = (args, input = '', extra = {}) => run(MAP, { args, input, env: { ...env, ...extra } });
+  const ok = (args, input) => {
+    const res = map(args, input);
+    assert.equal(res.code, 0, res.stderr);
+    return res.stdout;
+  };
+  return { home, data, env, map, ok, dom: (...p) => join(data, 'domains', 'shop-demo', ...p) };
+}
+
+test('init writes domain.md and bind moves the session journal out of _unsorted', () => {
+  const { home, data, ok, dom } = setup();
+  mkdirSync(join(home, 'api'));
+  ok(['init', 'shop-demo', '--kind', 'tech', '--folder', join(home, 'api')]);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^---\\nname: shop-demo\\nkind: tech\\n[\\s\\S]*folders:\\n  - ${realpathSync.native(join(home, 'api'))}\\n`));
+  const unsorted = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(unsorted, { recursive: true });
+  writeFileSync(join(unsorted, `${today}-s1.md`), '10:00 prompt  hello\n');
+  writeFileSync(join(unsorted, `${today}-s2.md`), '10:00 prompt  other\n');
+  ok(['bind', 'shop-demo', '--session', 's1']);
+  assert.equal(readFileSync(dom('journal', `${today}-s1.md`), 'utf8'), '10:00 prompt  hello\n');
+  assert.equal(existsSync(join(unsorted, `${today}-s1.md`)), false);
+  assert.equal(existsSync(join(unsorted, `${today}-s2.md`)), true, 'another session stays');
+  assert.match(ok(['domains']), /shop-demo/);
+});
+
+test('bad names are refused', () => {
+  const { map, ok, data } = setup();
+  ok(['init', 'shop-demo']);
+  for (const args of [['init', '../evil'], ['thread', 'shop-demo', '../x', '--next', 'a'], ['init', '_unsorted']]) {
+    const res = map(args);
+    assert.notEqual(res.code, 0, args.join(' '));
+    assert.match(res.stderr, /bad (domain|thread)/);
+  }
+  assert.equal(existsSync(join(data, 'evil')), false);
+});
+
+test('propose takes at most 5 items, drops credential and <private> items, and answer --yes writes facts and links', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const six = JSON.stringify(Array.from({ length: 6 }, (_, i) => ({ kind: 'fact', node: 'table:orders', text: `fact ${i}` })));
+  const res = map(['propose', 'shop-demo'], six);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /at most 5/);
+  assert.equal(existsSync(dom('inbox.md')), false);
+
+  const items = [
+    { kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days', source: 'thread refund-flow' },
+    { kind: 'link', node: 'table:orders', to: 'service:payment', type: 'written-by', text: 'payment writes orders', source: 'session' },
+    { kind: 'fact', node: 'shop:x', text: 'commission 12%', until: '2026-12-31', source: 'chat' },
+    { kind: 'fact', node: 'table:orders', text: 'the key is sk-' + 'a'.repeat(30) },
+    { kind: 'fact', node: 'table:orders', text: '<private>salary data</private>' },
+  ];
+  const out = ok(['propose', 'shop-demo', '--session', 'sess-p'], JSON.stringify(items));
+  assert.match(out, /3 item/);
+  const inbox = readFileSync(dom('inbox.md'), 'utf8');
+  assert.doesNotMatch(inbox, /sk-a|salary/);
+  assert.match(inbox, new RegExp(`- id: ${today}-1\\n  asked: 1\\n  kind: fact\\n  node: table:orders\\n  text: refunds only within 7 days\\n  source: thread refund-flow\\n  session: sess-p\\n`));
+
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['answer', 'shop-demo', '--no', `${today}-3`]);
+  assert.equal(readFileSync(dom('inbox.md'), 'utf8').trim(), '');
+  const node = readFileSync(dom('nodes', 'table-orders.md'), 'utf8');
+  assert.match(node, /^---\nid: table:orders\ntype: table\ndomain: shop-demo\n/);
+  assert.match(node, /links:\n {2}- \{to: service:payment, type: written-by, source: session\}\n/);
+  assert.match(node, new RegExp(`## Facts\\n- \\[${today} → \\] refunds only within 7 days\\n  source: thread refund-flow\\n`));
+  assert.equal(existsSync(dom('nodes', 'shop-x.md')), false, 'a "no" writes nothing');
+});
+
+test('a fact is invalidated, never deleted', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'Refunds are done by hand.', source: 'owner' }]));
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'done by hand', by: 'refunds go through POST /refunds' }]));
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  const node = readFileSync(dom('nodes', 'table-orders.md'), 'utf8');
+  assert.match(node, new RegExp(`- \\[${today} → ${today}\\] ~~Refunds are done by hand\\.~~\\n  source: owner\\n  superseded-by: refunds go through POST /refunds\\n`));
+});
+
+test('a node file held by another session is not written; a stale lock is taken over', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'one' }]));
+  mkdirSync(dom('nodes'), { recursive: true });
+  writeFileSync(dom('nodes', 'table-orders.md.lock'), '');
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`], '', { ONSCOPE_LOCK_WAIT_MS: '200' });
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /locked/);
+  assert.equal(existsSync(dom('nodes', 'table-orders.md')), false);
+  assert.match(readFileSync(dom('inbox.md'), 'utf8'), /text: one/, 'the item stays in the inbox');
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(dom('nodes', 'table-orders.md.lock'), old, old);
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  assert.match(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /\] one\n/);
+  assert.equal(existsSync(dom('nodes', 'table-orders.md.lock')), false, 'the lock is released');
+});
+
+test('thread: create, update next/decision/park/check, and a destination change keeps the old one', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--title', 'Refund flow', '--destination', 'admin approves a refund in one click', '--next', 'Add the approve button', '--session', 'sess-t', '--nodes', 'table:orders']);
+  let t = readFileSync(dom('threads', 'refund-flow.md'), 'utf8');
+  assert.match(t, /^---\nid: thread:refund-flow\ndomain: shop-demo\nstatus: in-progress\nsession: sess-t\nowner: sess-t\nnodes: \[table:orders\]\nupdated: \d{4}-\d\d-\d\dT\d\d:\d\d\nwaiting_on_owner: null\n---\n# Refund flow\n\*\*Destination:\*\* admin approves a refund in one click\n\*\*Check:\*\* ⏳\n/);
+  assert.match(t, /## Next\n- Add the approve button\n/);
+  ok(['thread', 'shop-demo', 'refund-flow', '--next', 'Wire the endpoint', '--decision', 'refunds only within 7 days (owner)', '--park', 'Partial refunds (card: rodu)', '--check', '✅', '--blocker', 'none', '--session', 'sess-t']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'refunds by email only', '--session', 'sess-t']);
+  t = readFileSync(dom('threads', 'refund-flow.md'), 'utf8');
+  assert.match(t, /\*\*Destination:\*\* refunds by email only\n\*\*Check:\*\* ✅\n/);
+  assert.match(t, /## Next\n- Wire the endpoint\n\n## Decisions\n- \d{4}-\d\d-\d\d: refunds only within 7 days \(owner\)\n- \d{4}-\d\d-\d\d \d\d:\d\d: destination changed\. Was: admin approves a refund in one click\n/);
+  assert.match(t, /## Parked\n- Partial refunds \(card: rodu\)\n/);
+  assert.doesNotMatch(t, /Add the approve button/);
+});
+
+test('overview, show and search read the domain', () => {
+  const { ok } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'status never goes back to pending' }, { kind: 'link', node: 'service:payment', to: 'table:orders', type: 'writes', text: 'x' }]));
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'one-click refunds', '--next', 'button']);
+  const ov = ok(['overview', 'shop-demo']);
+  assert.match(ov, /table:orders/);
+  assert.match(ov, /refund-flow/);
+  assert.ok(ov.length <= 4000);
+  assert.match(ok(['show', 'shop-demo', 'table:orders']), /status never goes back/);
+  assert.match(ok(['search', 'shop-demo', 'PENDING']), /table:orders: .*pending/);
+});
+
+test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
+  const { home, ok, map } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git', 'x'), { recursive: true });
+  mkdirSync(join(repo, 'src'));
+  ok(['park', 'add a dark mode toggle', '--from', 'checkout shows the total', '--cwd', join(repo, 'src')]);
+  ok(['park', 'second idea', '--cwd', repo]);
+  assert.equal(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), `- [ ] ${today} add a dark mode toggle (from: checkout shows the total)\n- [ ] ${today} second idea\n`);
+
+  const nogit = join(home, 'notes');
+  mkdirSync(nogit);
+  assert.notEqual(map(['park', 'idea', '--cwd', nogit]).code, 0, 'no repo and no domain: refused');
+  ok(['init', 'shop-demo']);
+  ok(['park', 'reels series', '--cwd', nogit, '--domain', 'shop-demo', '--thread', 'promo']);
+  const data = join(home, 'config', 'onscope');
+  assert.equal(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), `- [ ] ${today} reels series\n`);
+  assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'promo.md'), 'utf8'), /## Parked\n- reels series \(card: parked\.md\)\n/);
+});
+
+test('park: with a rodu workspace and rodu on PATH, nothing is written and rodu is named', () => {
+  const { home, env } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(repo, '.rodu'));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /rodu add/);
+  assert.equal(existsSync(join(repo, '.onscope')), false);
+});
+
+test('raw fields cannot inject frontmatter or skip the filter: kind, nodes, node ids (review MEDIUM)', () => {
+  const { map, ok, dom } = setup();
+  const bad = map(['init', 'shop-demo', '--kind', 'tech\nfolders:\n  - /']);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /bad --kind/);
+  ok(['init', 'shop-demo', '--kind', 'non-tech']);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), /^kind: non-tech$/m);
+  const nodes = map(['thread', 'shop-demo', 't', '--nodes', 'table:orders,x\nstatus: done']);
+  assert.notEqual(nodes.code, 0);
+  assert.match(nodes.stderr, /bad node id/);
+  const key = 'sk-' + 'a'.repeat(30);
+  const prop = map(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: `cfg:${key}`, text: 'a fact' }]));
+  assert.notEqual(prop.code, 0);
+  assert.match(prop.stderr, /bad node id/);
+  const link = map(['propose', 'shop-demo'], JSON.stringify([{ kind: 'link', node: 'table:orders', to: 'cfg:x\nid: evil', text: 'l' }]));
+  assert.notEqual(link.code, 0);
+  assert.equal(existsSync(dom('inbox.md')), false);
+  ok(['thread', 'shop-demo', 't', '--nodes', 'table:orders, service:payment']);
+  assert.match(readFileSync(dom('threads', 't.md'), 'utf8'), /^nodes: \[table:orders, service:payment\]$/m);
+});
+
+test('a thread has one owner session; others may only add notes unless they --take it (review MEDIUM)', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'master', '--destination', 'one-click refunds', '--next', 'button']);
+  const file = dom('threads', 'refund-flow.md');
+  assert.match(readFileSync(file, 'utf8'), /^owner: master$/m);
+  const before = readFileSync(file, 'utf8');
+  for (const args of [['--next', 'other'], ['--destination', 'x'], ['--status', 'done'], []]) {
+    const res = map(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', ...args]);
+    assert.notEqual(res.code, 0, args.join(' '));
+    assert.match(res.stderr, /owned by session master/);
+  }
+  assert.equal(readFileSync(file, 'utf8'), before);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--note', 'tests pass on my side']);
+  let t = readFileSync(file, 'utf8');
+  assert.match(t, /## Notes\n- \d{4}-\d\d-\d\d \d\d:\d\d worker: tests pass on my side\n/);
+  assert.match(t, /^owner: master$/m);
+  assert.match(t, /## Next\n- button\n/);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--take', '--next', 'wire it']);
+  t = readFileSync(file, 'utf8');
+  assert.match(t, /^owner: worker$/m);
+  assert.match(t, /## Next\n- wire it\n/);
+  assert.match(t, /## Decisions\n- \d{4}-\d\d-\d\d \d\d:\d\d: worker took the thread over from master\n/);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--next', 'done soon']);
+});
+
+test('answer --yes checks every item before writing any, so a failure leaves no half-saved facts (review LOW)', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'good fact' }, { kind: 'invalidate', node: 'table:orders', text: 'no such fact' }]));
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /no current fact/);
+  assert.equal(existsSync(dom('nodes', 'table-orders.md')), false, 'nothing written');
+  assert.match(readFileSync(dom('inbox.md'), 'utf8'), /good fact[\s\S]*no such fact/, 'both stay in the inbox');
+});
+
+test('invalidate needs a unique match (review LOW)', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days' }, { kind: 'fact', node: 'table:orders', text: 'refunds done by hand' }]));
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'refund' }]));
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /2 current facts/);
+  assert.doesNotMatch(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /~~/);
+});
+
+test('park --thread without --domain is refused before anything is written (review LOW)', () => {
+  const { home, map } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const res = map(['park', 'an idea', '--cwd', repo, '--thread', 'promo']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /--domain/);
+  assert.equal(existsSync(join(repo, '.onscope')), false);
+});
+
+test('bind moves only this session\'s journal, not one whose slug ends the same (M3 sweep)', () => {
+  const { data, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const unsorted = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(unsorted, { recursive: true });
+  writeFileSync(join(unsorted, `${today}-a.md`), '10:00 prompt  a\n');
+  writeFileSync(join(unsorted, `${today}-b-a.md`), '10:00 prompt  b-a\n');
+  ok(['bind', 'shop-demo', '--session', 'a']);
+  assert.equal(readFileSync(dom('journal', `${today}-a.md`), 'utf8'), '10:00 prompt  a\n');
+  assert.equal(existsSync(join(unsorted, `${today}-b-a.md`)), true);
+  assert.equal(existsSync(dom('journal', `${today}-b-a.md`)), false);
+});
+
+test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', () => {
+  const { home, ok, data, env } = setup();
+  mkdirSync(join(home, '.git'), { recursive: true }); // a dotfiles repo at HOME
+  mkdirSync(join(home, '.rodu'));
+  const notes = join(home, 'notes', 'sub');
+  mkdirSync(notes, { recursive: true });
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  ok(['init', 'shop-demo']);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', notes, '--domain', 'shop-demo'], env: { ...env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /rodu add/);
+  assert.equal(existsSync(join(home, '.onscope')), false, 'nothing written into the HOME repo');
+  assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), /an idea/);
+  // A real repo below HOME is still used.
+  const repo = join(home, 'work', 'app');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  ok(['park', 'repo idea', '--cwd', join(repo)]);
+  assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /repo idea/);
+});
+
+test('rodu counts as set up only when the rodu on PATH is executable (M6 sweep)', () => {
+  const { home, env } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(repo, '.rodu'));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), 'not a program\n');
+  chmodSync(join(bin, 'rodu'), 0o644);
+  // PATH holds only this bin and node's own folder, so a rodu installed on the machine does not count.
+  const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}${delimiter}${dirname(process.execPath)}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /rodu add/);
+  assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /dark mode/);
+});
+
+const caseInsensitive = (dir) => existsSync(dir.replace(/[a-z]/g, (c) => c.toUpperCase()));
+
+test('a case-swapped path cannot get past park\'s stop below HOME (re-review MEDIUM)', (t) => {
+  const base = tempDir();
+  if (!caseInsensitive(base)) return t.skip('the temp volume is case-sensitive');
+  const home = join(base, 'Home');
+  mkdirSync(join(home, '.git'), { recursive: true });
+  mkdirSync(join(home, 'notes', 'sub'), { recursive: true });
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
+  assert.equal(run(MAP, { args: ['init', 'shop-demo'], env }).code, 0);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', join(base, 'HOME', 'notes', 'sub'), '--domain', 'shop-demo'], env });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(join(home, '.onscope')), false, 'nothing written into the HOME repo');
+  assert.match(readFileSync(join(home, 'config', 'onscope', 'domains', 'shop-demo', 'parked.md'), 'utf8'), /an idea/);
+});
+
+test('init --folder refuses HOME, a folder above it, / and a missing folder; stores the real path (re-review MEDIUM)', () => {
+  const { home, map, ok, dom } = setup();
+  for (const f of [home, dirname(home), '/', join(home, 'nope')]) {
+    const res = map(['init', 'shop-demo', '--folder', f]);
+    assert.notEqual(res.code, 0, f);
+    assert.match(res.stderr, /folder/);
+  }
+  assert.equal(existsSync(dom('domain.md')), false);
+  mkdirSync(join(home, 'work', 'shop'), { recursive: true });
+  symlinkSync(join(home, 'work'), join(home, 'link'));
+  ok(['init', 'shop-demo', '--folder', '~/link/shop']);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^  - ${realpathSync.native(join(home, 'work', 'shop'))}$`, 'm'));
+});
+
+test('the longest bound folder wins: a project inside a broader domain resolves to the project (re-review MEDIUM)', () => {
+  const { home, ok, data, env } = setup();
+  mkdirSync(join(home, 'work', 'shop', 'src'), { recursive: true });
+  mkdirSync(join(home, 'work', 'other'), { recursive: true });
+  ok(['init', 'house', '--folder', join(home, 'work')]);
+  ok(['init', 'shop-demo', '--folder', join(home, 'work', 'shop')]);
+  const hook = (cwd, session_id) => run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id, cwd, prompt: 'hi' }) });
+  hook(join(home, 'work', 'shop', 'src'), 's1');
+  hook(join(home, 'work', 'other'), 's2');
+  assert.ok(existsSync(join(data, 'domains', 'shop-demo', 'journal', `${today}-s1.md`)));
+  assert.ok(existsSync(join(data, 'domains', 'house', 'journal', `${today}-s2.md`)));
+  assert.equal(existsSync(join(data, 'domains', '_unsorted')), false);
+});
+
+test('a stored folder at or above HOME (hand edit, older domain) is ignored, and init drops it (second re-review MEDIUM)', () => {
+  const { home, data, env, map, ok } = setup();
+  mkdirSync(join(home, 'work', 'other'), { recursive: true });
+  mkdirSync(join(home, 'work', 'x'), { recursive: true });
+  mkdirSync(join(data, 'domains', 'household'), { recursive: true });
+  writeFileSync(join(data, 'domains', 'household', 'domain.md'), '---\nname: household\nkind: non-tech\nfolders:\n  - ~\n  - /\n---\n# household\n');
+  writeFileSync(join(data, 'domains', 'household', 'inbox.md'), '- id: 2026-10-31-1\n  kind: fact\n  node: a:b\n  text: household question\n  asked_by: [x]\n');
+  const hook = run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 's1', cwd: join(home, 'work', 'other'), prompt: 'hello' }) });
+  assert.equal(hook.code, 0);
+  assert.ok(existsSync(join(data, 'domains', '_unsorted', 'journal', `${today}-s1.md`)), 'the journal goes to _unsorted');
+  const ss = run('scripts/session-start.mjs', { env: { ...env, CLAUDE_PLUGIN_ROOT: join(import.meta.dirname, '..') }, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's9', cwd: join(home, 'work', 'x') }) });
+  assert.doesNotMatch(JSON.parse(ss.stdout).hookSpecificOutput.additionalContext, /household|onscope-memory/);
+  assert.match(map(['domains']).stdout, /^household \(non-tech\)$/m, 'no folder listed');
+  ok(['init', 'household', '--folder', join(home, 'work', 'x')]);
+  const text = readFileSync(join(data, 'domains', 'household', 'domain.md'), 'utf8');
+  assert.doesNotMatch(text, /^ {2}- (~|\/)$/m);
+  assert.match(text, new RegExp(`^  - ${realpathSync.native(join(home, 'work', 'x'))}$`, 'm'));
+});
+
+test('RODU_DIR counts only when it holds cwd and is below HOME (second re-review LOW)', () => {
+  const { home, env } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  const PATH = `${bin}${delimiter}${dirname(process.execPath)}`;
+  for (const RODU_DIR of [home, join(home, 'elsewhere')]) {
+    const res = run(MAP, { args: ['park', 'idea', '--cwd', repo], env: { ...env, PATH, RODU_DIR } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /rodu add/, RODU_DIR);
+  }
+  const ok = run(MAP, { args: ['park', 'idea', '--cwd', join(repo)], env: { ...env, PATH, RODU_DIR: repo } });
+  assert.match(ok.stdout, /rodu add/);
+});
+
+test('the HOME stop holds through a symlinked HOME, on any volume', () => {
+  const base = tempDir();
+  const realHome = join(base, 'real-home');
+  mkdirSync(join(realHome, '.git'), { recursive: true });
+  mkdirSync(join(realHome, 'notes', 'sub'), { recursive: true });
+  symlinkSync(realHome, join(base, 'home'));
+  const env = { HOME: join(base, 'home'), CLAUDE_CONFIG_DIR: join(realHome, 'config') };
+  assert.equal(run(MAP, { args: ['init', 'shop-demo'], env }).code, 0);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', join(realHome, 'notes', 'sub'), '--domain', 'shop-demo'], env });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(join(realHome, '.onscope')), false);
+});
