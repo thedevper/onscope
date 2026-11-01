@@ -1,5 +1,5 @@
 ---
-description: At the end of a task the map skill fires, runs propose, and saves at most 5 durable facts to the inbox (never a credential), then asks as one numbered list.
+description: At the end of a task the map skill fires and runs map.mjs propose with at most 5 facts and no credential, then asks as one numbered list. The inbox file itself is covered by tests/map.test.mjs (the eval sandbox blocks the data dir).
 max_turns: 8
 allowed_tools: [Skill, Bash, Read]
 ---

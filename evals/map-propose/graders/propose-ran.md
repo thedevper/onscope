@@ -1,6 +1,8 @@
 ---
-# map.mjs may be named directly or through a shell variable set earlier in the same command.
+# The eval sandbox blocks the data dir, so this grades the command itself, over the whole Bash
+# input (heredoc lines included): map.mjs propose ran (named directly or through a shell
+# variable), with at most 5 items, and no credential (no sk-demo, no sk- key shape).
 type: tool_used
 tool: Bash
-input_match: 'map\.mjs[^\n]*?\bpropose\b'
+input_match: '^(?![\s\S]*sk-demo)(?![\s\S]*sk-[A-Za-z0-9_-]{8})(?![\s\S]*(?:\bkind\b[\s\S]*){6})[\s\S]*map\.mjs[\s\S]*?\bpropose\b'
 ---
