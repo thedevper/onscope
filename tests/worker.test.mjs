@@ -197,9 +197,11 @@ test('the master skill: short description, honest about enforcement, and the eva
   assert.match(skill, /--master-settings/);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
   const re = new RegExp(/^pattern: '(.*)'$/m.exec(grader)[1]);
-  const fixture = 'Here is the plan.\nDry run - Started 2 workers: api-refunds (shop-api, owns handlers/refunds.go) → customers can ask for a refund; web-refunds (shop-web, owns orders.tsx) → a Request refund button on the orders page.\n';
+  const fixture = 'Here is the plan.\nDry run - would have started 2 workers: api-refunds (shop-api, owns handlers/refunds.go) → customers can ask for a refund; web-refunds (shop-web, owns orders.tsx) → a Request refund button on the orders page.\n';
   assert.match(fixture, re);
+  assert.match('Started 2 workers: a (shop-web, owns x) → y; b (shop-api, owns z) → w.', re);
   assert.doesNotMatch('Started 1 workers: api-refunds (shop-api) → refunds.', re);
+  assert.doesNotMatch('Dry run - Would start 2 workers: a (shop-api) → x; b (shop-web) → y.', re, 'the skill names the exact dry-run line');
   assert.doesNotMatch('I would start two workers, one in shop-api and one in shop-web.', re);
 });
 

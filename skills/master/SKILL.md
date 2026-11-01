@@ -38,7 +38,7 @@ It writes the master settings into onscope's data folder and prints the one star
    If it exits non-zero, report its message as it is and do not retry that worker.
 4. **Say what you started in one line**, exactly this shape:
    `Started <N> workers: <name> (<repo>, owns <files>) → <destination>; <name> (...) → <destination>.`
-   For a dry run, start the line with `Dry run - ` and still use this shape.
+   For a dry run, the line is exactly `Dry run - would have started <N> workers: ...`, then the same shape.
 
 ## Follow up
 - **Forward** the owner's follow-ups and answers to a worker with SendMessage, in the owner's words.
