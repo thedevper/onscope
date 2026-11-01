@@ -117,11 +117,16 @@ const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
 // sum database, which fetch from an origin the request names) is denied without a prompt (strictAllowlist,
 // honoured from --settings). It reads nothing in HOME but READ_BACK (when present), its clone, onscope's
 // data except the queue, the plugin, the install folders of the recorded tools and the signing files it
-// needs; its git gets no credential helper and no prompt (NO_CREDS). Spike S12: npm and git work, a file
-// outside the set is denied, and the keychain returned nothing.
+// needs. Caches come back per tool, and no git config file in HOME does: its git reads no global config and
+// gets no credential helper and no prompt, and npm reads no user config (NO_CREDS); the clone's own config
+// carries the owner's name, email and signing settings. Spike S12: npm and git work, a file outside the set
+// is denied, and the keychain returned nothing.
 const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'pypi.org', 'files.pythonhosted.org', 'codeload.github.com', 'objects.githubusercontent.com'];
-const READ_BACK = ['.gitconfig', '.config/git/config', '.config/git/ignore', '.config/git/attributes', '.npm', '.cache', 'Library/Caches', 'go/pkg/mod', '.cargo/registry', '.nvm', '.volta', '.bun', '.local/bin', '.local/share/mise', '.asdf', '.pyenv', '.rustup', '.cargo/bin'];
-const NO_CREDS = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/usr/bin/false' };
+const READ_BACK = ['.config/git/ignore', '.config/git/attributes', '.npm/_cacache', '.cache/uv', '.cache/pip', '.cache/node-gyp', 'Library/Caches/pip', 'Library/Caches/go-build', 'Library/Caches/Yarn', 'Library/Caches/pnpm', 'Library/Caches/node-gyp', 'go/pkg/mod', '.cargo/registry', '.nvm', '.volta', '.bun', '.local/bin', '.local/share/mise', '.asdf', '.pyenv', '.rustup', '.cargo/bin'];
+// Owner decision (finding 2): the registries stay reachable, so a publish or registry-login command asks
+// the owner. A warning, not a wall: a script or another spelling runs without the ask.
+const PUBLISH = ['npm publish', 'yarn publish', 'yarn npm publish', 'pnpm publish', 'bun publish', 'npm adduser', 'npm login', 'npm token', 'twine upload', 'poetry publish', 'uv publish', 'cargo publish', 'gem push'];
+const NO_CREDS = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/usr/bin/false', GIT_CONFIG_GLOBAL: '/dev/null', NPM_CONFIG_USERCONFIG: '/dev/null' };
 
 // Owner decision: worker clones sit beside their repo, in <parent>/<repo>-workers/<name>. That folder may
 // not be in HOME or above it, inside onscope's data, the plugin or the config folder, or inside another
@@ -173,13 +178,18 @@ function workerSettings(rec, clone, token, sign, pin) {
   const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude'), ...keys]);
   const fs = sandbox.filesystem;
   fs.denyRead.push(HOME, ...(sign?.denyRead ?? []));
-  // A tool's install folder: <prefix>/bin/<tool> gives <prefix>, unless that is HOME or a folder right in it.
-  const prefix = (t) => (relative(HOME, dirname(dirname(realOr(t)))).split(sep).length >= 2 ? dirname(dirname(realOr(t))) : dirname(realOr(t)));
+  // A tool's install folder: <prefix>/bin/<tool> gives <prefix>, unless that is HOME or a folder right in it;
+  // a binary in any other folder (claude's versions/<v>) gives only that folder.
+  const prefix = (t) => {
+    const r = realOr(t);
+    return basename(dirname(r)) === 'bin' && relative(HOME, dirname(dirname(r))).split(sep).length >= 2 ? dirname(dirname(r)) : dirname(r);
+  };
   const back = [clone, ROOT, ...readdirSync(D).filter((c) => c !== 'queue').map((c) => join(D, c)), ...READ_BACK.map((f) => join(HOME, f)).filter((f) => existsSync(f)).flatMap((f) => [f, realOr(f)]), ...[rec.node, rec.git, rec.claude].map(prefix), ...(sign?.read ?? []).map(realOr)];
   fs.allowRead = [...new Set(back)].filter((p) => under(p, HOME) && p !== HOME);
   sandbox.network = { allowedDomains: DOMAINS, strictAllowlist: true, ...(sign ? { allowUnixSockets: [sign.socket] } : {}) };
   const allow = pin.map((c) => `Bash(${rec.node} ${MAP} ${c} *)`);
-  return { env: { ONSCOPE_CLAIM: token, ...NO_CREDS, ...sign?.env }, sandbox, permissions: { ...(allow.length ? { allow } : {}), deny } };
+  const ask = PUBLISH.flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]);
+  return { env: { ONSCOPE_CLAIM: token, ...NO_CREDS, ...sign?.env }, sandbox, permissions: { ...(allow.length ? { allow } : {}), ask, deny } };
 }
 
 const { values: o } = parseArgs({
@@ -260,11 +270,13 @@ const isSocket = (p) => isAbsolute(p || '') && Boolean(lstatSync(p, { throwIfNoE
 function signingSetup(repo) {
   const cfg = (k, t) => userConfig(repo, k, t);
   const prog = (k) => userConfig(repo, k, null, true);
-  if (cfg('commit.gpgsign', 'bool') !== 'true') return null;
+  // A repo-local false never switches the --fetch check off: a true in the system or global scope counts.
+  if (cfg('commit.gpgsign', 'bool') !== 'true' && userConfig(repo, 'commit.gpgsign', 'bool', true) !== 'true') return null;
   const no = (why) => {
     throw new Error(`your git config signs commits (commit.gpgsign), but ${why}. A worker never commits unsigned instead: fix signing, or turn commit.gpgsign off, then start again`);
   };
   const format = cfg('gpg.format') ?? 'openpgp';
+  const noKey = (k) => no(`--fetch could not match signatures to your user.signingkey ${k || '(unset)'}: set it to a fingerprint or a long key id (16 hex or more), or for ssh a key:: literal or a .pub file`);
   const key = cfg('user.signingkey');
   const binary = (name, configured) => {
     try {
@@ -283,9 +295,13 @@ function signingSetup(repo) {
     const [home, socket] = [dir('homedir'), dir('agent-socket')];
     if (!isAbsolute(home || '')) no('gpgconf names no gpg home');
     if (!isSocket(socket)) no(`the gpg agent socket ${socket || '(none)'} is not there; start gpg-agent (gpgconf --launch gpg-agent)`);
-    // The gpg client in the sandbox reads its home back, without the private keys or revocation certificates.
-    const keep = existsSync(home) ? readdirSync(realOr(home)).filter((c) => !['private-keys-v1.d', 'openpgp-revocs.d', 'secring.gpg'].includes(c)) : [];
-    return { format, key, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home], denyRead: [join(realOr(home), 'private-keys-v1.d')], read: keep.map((c) => join(realOr(home), c)) };
+    // The gpg client in the sandbox reads back only the keyrings, trust files and config of its home.
+    const keep = ['pubring.kbx', 'pubring.gpg', 'trustdb.gpg', 'gpg.conf', 'gpg-agent.conf', 'tofu.db'].filter((c) => existsSync(join(realOr(home), c)));
+    const want = ownerKey({ format, key }) ?? noKey(key);
+    // --fetch takes only signatures at ultimate trust, so the owner's key must be there now.
+    const keys = spawnSync(program, ['--batch', '--with-colons', '--list-keys', want], { encoding: 'utf8', env: { PATH, HOME, GNUPGHOME: home, ...pick(['LANG']) } });
+    if (keys.status !== 0 || /^pub:([^:]*)/m.exec(keys.stdout)?.[1] !== 'u') no(`your key ${want} is not at ultimate trust in ${home} (gpg --edit-key ${want} trust), so --fetch would refuse every commit`);
+    return { format, key, want, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home], denyRead: [join(realOr(home), 'private-keys-v1.d')], read: [...keep.map((c) => join(realOr(home), c)), socket] };
   }
   if (format === 'ssh') {
     const program = binary('ssh-keygen', prog('gpg.ssh.program'));
@@ -299,7 +315,9 @@ function signingSetup(repo) {
       isPub = isAbsolute(pub) && pub.endsWith('.pub') && /^(ssh-|ecdsa-sha2-|sk-)/.test(readFileSync(pub, 'utf8'));
     } catch {}
     const verify = Object.fromEntries(['allowedSignersFile', 'revocationFile'].map((k) => [`gpg.ssh.${k}`, prog(`gpg.ssh.${k}`)]).filter(([, v]) => v));
-    return { format, key, config: { 'gpg.ssh.program': program }, verify, env: { SSH_AUTH_SOCK: socket }, socket, deny: [], read: [socket, ...(isPub ? [pub] : [])] };
+    const want = ownerKey({ format, key }) ?? noKey(key);
+    if (!verify['gpg.ssh.allowedSignersFile']) no('your git config sets no gpg.ssh.allowedSignersFile (system or global), so --fetch could not verify ssh signatures; set it');
+    return { format, key, want, config: { 'gpg.ssh.program': program }, verify, env: { SSH_AUTH_SOCK: socket }, socket, deny: [], read: [socket, ...(isPub ? [pub] : [])] };
   }
   return no(`gpg.format ${format} is not supported for workers (openpgp and ssh are)`);
 }
@@ -444,6 +462,9 @@ const ownsMatcher = (owns) => {
 };
 // Files that change how other tools behave: listed for the owner, not refused.
 const TOOLING = /(^|\/)(\.vscode|\.husky|\.github\/workflows)\/|(^|\/)(\.npmrc|\.envrc|\.lfsconfig|claude\.md|claude\.local\.md)$/iu;
+// Registry config files: listed when the branch adds or changes one that holds a credential-shaped key.
+const REGISTRY_RC = /(^|\/)(\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pypirc|pip\.conf)$/iu;
+const CREDENTIAL = /_authToken|npmAuthToken|password|token/i;
 const q = (p) => `'${p.replaceAll("'", `'\\''`)}'`;
 
 // --fetch: the worker's branch comes into the repo only if it builds on its base, its objects pass fsck, it
@@ -494,9 +515,7 @@ function fetchWorker(name) {
     // No x509 verifier ever runs.
     const sign = signingSetup(repo);
     if (sign) {
-      const want = ownerKey(sign);
-      if (!want) throw new Error(`--fetch cannot match signatures to your user.signingkey ${sign.key ?? '(unset)'}: set it to a fingerprint or a long key id (16 hex or more), or for ssh a key:: literal or a .pub file`);
-      if (sign.format === 'ssh' && !sign.verify['gpg.ssh.allowedSignersFile']) throw new Error('your git config sets no gpg.ssh.allowedSignersFile (system or global), so --fetch cannot verify ssh signatures; set it, then fetch again');
+      const { want } = sign;
       const cfg = Object.entries({ ...sign.config, ...sign.verify, 'gpg.x509.program': '/usr/bin/false', 'gpg.minTrustLevel': 'ultimate' }).flatMap(([k, v]) => ['-c', `${k}=${v}`]);
       const log = spawnSync(rec.git, [...SAFE_GIT, ...cfg, '-C', repo, 'log', '--format=%h%x1f%G?%x1f%GT%x1f%GF%x1f%GK%x1f%GP', `${w.base}..${tip}`], { encoding: 'utf8', env: { ...GIT_ENV, ...sign.env } });
       if (log.status !== 0) throw new Error(`could not check the signatures of onscope/${name}: ${log.stderr.trim()}`);
@@ -507,10 +526,12 @@ function fetchWorker(name) {
     git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
     const exe = changes.filter((c) => c.status === 'A' && c.to === '100755');
     const tooling = files.filter((f) => folds(TOOLING, f));
+    const creds = changes.filter((c) => c.status !== 'D' && folds(REGISTRY_RC, c.path) && CREDENTIAL.test(git(['-C', repo, 'cat-file', 'blob', `${tip}:${c.path}`])));
     return [
       `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}.`,
       ...(exe.length ? [`new executable files: ${list(exe)}`] : []),
       ...(tooling.length ? [`the owner should review these tool settings before merging: ${tooling.join(', ')}`] : []),
+      ...(creds.length ? [`the owner should check these files for registry credentials before merging: ${list(creds)}`] : []),
       `Merge with: git merge --ff-only onscope/${name}`,
     ].join('\n');
   } finally {
@@ -605,6 +626,10 @@ try {
   git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
   cloned = true;
   git(['-C', clone, 'checkout', '-q', '-b', branch, base]);
+  for (const k of ['user.name', 'user.email']) {
+    const v = userConfig(repo, k);
+    if (v) git(['-C', clone, 'config', '--local', k, v]);
+  }
   if (sign) {
     const config = { 'commit.gpgsign': 'true', 'gpg.format': sign.format, ...(sign.key ? { 'user.signingkey': sign.key } : {}), ...sign.config };
     for (const [k, v] of Object.entries(config)) git(['-C', clone, 'config', '--local', k, v]);
