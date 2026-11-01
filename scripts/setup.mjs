@@ -157,20 +157,25 @@ function main() {
     console.log('\nNothing written. Run again with --yes to apply this diff.');
     return;
   }
+  // The backup is taken once, on the first onscope run (no record yet), so it is always the
+  // file as it was before onscope. It sits in the config dir, next to settings.json, even when
+  // settings.json links elsewhere. With no settings.json then, the record says so and no
+  // backup is ever made later from onscope's own file.
+  const firstRun = !existsSync(statePath);
+  const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
+  const backup = `${path}.onscope-backup`;
+  if (firstRun && seen && !existsSync(backup)) copyFileSync(realpathSync(path), backup);
   if (seen) {
-    // The first backup is the file as it was before onscope; it is never overwritten. It sits in
-    // the config dir, next to settings.json, even when settings.json links elsewhere.
-    const backup = `${path}.onscope-backup`;
-    if (!existsSync(backup)) copyFileSync(realpathSync(path), backup);
     writeJsonAtomic(path, after, { unchangedSince: seen });
-    console.log(`\nWritten. The file as it was before onscope is kept as ${backup}.`);
   } else {
     mkdirSync(dirname(path), { recursive: true });
     writeJsonAtomic(path, after, { unchangedSince: null });
-    console.log('\nWritten.');
   }
   mkdirSync(dirname(statePath), { recursive: true });
-  writeJsonAtomic(statePath, { version: 1, added });
+  writeJsonAtomic(statePath, { version: 1, original, added });
+  if (original === 'backup' && existsSync(backup)) console.log(`\nWritten. The file as it was before onscope is kept as ${backup}.`);
+  else if (original === 'none') console.log('\nWritten. There was no settings.json before onscope, so there is no backup.');
+  else console.log('\nWritten.');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
