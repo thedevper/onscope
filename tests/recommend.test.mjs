@@ -490,3 +490,18 @@ test('a corrupt installed_plugins.json is said in one line and counts nothing as
   assert.doesNotMatch(res.stderr, /\n\s+at /);
   assert.ok(JSON.parse(res.stdout).offer.some((o) => o.name === 'slidev'));
 });
+
+test('the install chain skips a dangling symlink where a skill installs and leaves it alone', () => {
+  const { home, config, goRepo } = sandbox();
+  const plugin = localRepo(home);
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'data'), CLAUDE_PLUGIN_ROOT: plugin };
+  assert.equal(run('scripts/recommend.mjs', { args: ['answer', 'pack', 'yes', '--global'], env }).code, 0);
+  const cmd = run('scripts/recommend.mjs', { args: ['command', 'pack', '--dir', goRepo], env }).stdout;
+  mkdirSync(join(config, 'skills'), { recursive: true });
+  symlinkSync(join(home, 'nowhere'), join(config, 'skills', 'alpha'));
+  const sh = spawnSync('sh', ['-c', cmd], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
+  assert.equal(sh.status, 0, sh.stderr + sh.stdout);
+  assert.match(sh.stdout, /skipped .*alpha.*exists, not from onscope/);
+  assert.equal(existsSync(join(home, 'nowhere')), false, 'nothing was written through the link');
+  assert.ok(existsSync(join(config, 'skills', 'beta', '.onscope-source')));
+});
