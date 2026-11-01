@@ -10,9 +10,11 @@ Needs Claude Code (local files). Memory follows the **domain** (a system, a busi
 Run every step with `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <command>`. This session's id is `${CLAUDE_SESSION_ID}`.
 
 ## Which domain
-- A folder bound to a domain is known at once. Otherwise infer it from the user's words; ask once per session when unsure (`domains` lists them).
+- A domain the user names is the domain: use it, no lookup. A folder bound to a domain is known at once. Otherwise infer it from the user's words; ask once per session when unsure (`domains` lists them).
 - New domain: `init <domain> [--kind non-tech] [--folder <path>]`. Binding a folder is durable: ask first.
 - Once known, run `bind <domain> --session ${CLAUDE_SESSION_ID}` so this session's autosave journal moves out of `_unsorted` and keeps landing in the domain.
+
+- A failed map.mjs call never ends the turn silently: show its error in one line and carry on with the next step; at the end of a task, still run `propose` and still ask the list.
 
 ## Read before acting
 - `overview <domain>`: most-linked things, open threads, facts expiring soon, inbox count.
