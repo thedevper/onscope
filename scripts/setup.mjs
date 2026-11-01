@@ -4,7 +4,7 @@
 //   node scripts/setup.mjs [--preset default|owner] [--yes]
 //
 // default: commits run without asking, git push asks.  owner: push runs without asking too.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
@@ -166,15 +166,18 @@ function main() {
   const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
   const backup = `${path}.onscope-backup`;
   if (firstRun && seen && !existsSync(backup)) copyFileSync(realpathSync(path), backup);
-  // The record goes first: if settings.json then fails to write, the record only lists entries
-  // that are not there (a later switch skips them) and still knows what the original was.
+  // The record goes first, so a settings.json that was written always has its record. If the
+  // settings write then fails, the record is put back as it was (or removed on a first run).
+  const stateBefore = firstRun ? undefined : readFileSync(statePath, 'utf8');
   mkdirSync(dirname(statePath), { recursive: true });
   writeJsonAtomic(statePath, { version: 1, original, added });
-  if (seen) {
-    writeJsonAtomic(path, after, { unchangedSince: seen });
-  } else {
-    mkdirSync(dirname(path), { recursive: true });
-    writeJsonAtomic(path, after, { unchangedSince: null });
+  try {
+    if (!seen) mkdirSync(dirname(path), { recursive: true });
+    writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+  } catch (err) {
+    if (stateBefore === undefined) rmSync(statePath, { force: true });
+    else writeFileSync(statePath, stateBefore);
+    throw err;
   }
   if (original === 'backup' && existsSync(backup)) console.log(`\nWritten. The file as it was before onscope is kept as ${backup}.`);
   else if (original === 'none') console.log('\nWritten. There was no settings.json before onscope, so there is no backup.');

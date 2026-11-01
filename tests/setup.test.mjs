@@ -286,3 +286,18 @@ test('a failed record write never leads to a backup of onscope\'s own file', () 
   assert.doesNotMatch(again.stdout, /as it was before onscope is kept/);
   assert.match(again.stdout, /no settings\.json before onscope/);
 });
+
+test('a failed settings write leaves the record as it was', () => {
+  const { setup, home, config } = sandbox();
+  const preload = join(import.meta.dirname, 'fixtures', 'fail-settings-rename.mjs');
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: config, NODE_OPTIONS: `--import=${preload}` };
+  const state = join(config, 'onscope', 'setup-state.json');
+  const failedFirst = run('scripts/setup.mjs', { args: ['--yes'], env });
+  assert.notEqual(failedFirst.code, 0);
+  assert.equal(existsSync(state), false, 'no record claims a first run that never wrote');
+  assert.equal(setup('--yes').code, 0);
+  const recorded = readFileSync(state, 'utf8');
+  const failedSwitch = run('scripts/setup.mjs', { args: ['--yes', '--preset', 'owner'], env });
+  assert.notEqual(failedSwitch.code, 0);
+  assert.equal(readFileSync(state, 'utf8'), recorded, 'the record is restored byte for byte');
+});
