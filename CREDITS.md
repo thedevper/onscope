@@ -10,5 +10,8 @@ Every borrowed piece is listed here: what we took, from whom, and under what lic
 | [everything-claude-code](https://github.com/affaan-m/everything-claude-code) | Affaan Mustafa | MIT | plugin packaging and the per-language skill layout |
 | [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) | Yeachan Heo | MIT | orchestration roles |
 
+## Ported code
+- Code importer (`skills/map/scripts/scan.mjs`): ported from dotclaude scripts/sysmap.mjs, the owner's own code (TS/JS and Go imports, SQL tables, compose services; simplified).
+
 ## Listed in the marketplace, not bundled
 - [rodu](https://github.com/thedevper/rodu): Apache-2.0, a separate plugin. Recommended, never a dependency.

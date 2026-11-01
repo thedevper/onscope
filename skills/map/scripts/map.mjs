@@ -1,8 +1,10 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
+import { home } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 
 const { values: o, positionals: [cmd, ...pos] } = parseArgs({
@@ -94,7 +96,7 @@ const cmds = {
       const text = S.readText(join(dir, n));
       const f = S.frontmatter(text);
       const facts = text.split('\n').filter((l) => S.FACT.test(l) && !l.includes('] ~~')).length;
-      return { id: f.id, links: (f.links || []).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
+      return { id: f.stale === undefined ? f.id : `${f.id} [stale]`, links: (f.links || []).filter((l) => !S.STALE_LINK.test(`  - ${l}`)).length, facts, summary: /^# .*\n+([^#\n-].*)/m.exec(text)?.[1] || '' };
     });
     const out = [`# ${d}`, '## Nodes (most linked first)'];
     for (const n of nodes.sort((a, b) => b.links - a.links)) out.push(`- ${n.id}: ${n.links} links, ${n.facts} facts. ${n.summary}`);
@@ -107,7 +109,7 @@ const cmds = {
   },
 
   show() {
-    process.stdout.write(S.readText(S.nodeFile(domain(), pos[1])) || fail(`no node ${pos[1]}`));
+    process.stdout.write(S.markStale(S.readText(S.nodeFile(domain(), pos[1])) || fail(`no node ${pos[1]}`)));
   },
 
   search() {
@@ -118,7 +120,8 @@ const cmds = {
       for (const n of S.listFiles(dir)) {
         const text = S.readText(join(dir, n));
         const id = S.frontmatter(text).id || n;
-        for (const l of text.split('\n')) if (l.toLowerCase().includes(words)) console.log(`${id}: ${l.trim()}`);
+        const gone = typeof S.frontmatter(text).stale === 'string' ? ' [stale]' : '';
+        for (const l of text.split('\n')) if (l.toLowerCase().includes(words)) console.log(`${id}${gone}: ${l.trim()}${S.STALE_LINK.test(l) ? ' [stale]' : ''}`);
       }
     }
   },
@@ -254,13 +257,16 @@ const cmds = {
   park() {
     const idea = val(pos[0], 'idea');
     if (o.thread && !o.domain) fail('--thread needs --domain');
-    const cwd = resolve(o.cwd || process.cwd());
+    // --cwd is free text: a real folder below HOME, resolved through links, or nothing is written.
+    const below = (p) => S.real(p).startsWith(S.real(home()) + sep);
+    if (o.cwd !== undefined && !(existsSync(resolve(o.cwd)) && statSync(resolve(o.cwd)).isDirectory() && below(o.cwd))) fail('--cwd must be an existing folder below HOME');
+    const cwd = S.real(resolve(o.cwd || process.cwd()));
     // RODU_DIR counts only when it holds cwd and sits below HOME.
     const rd = process.env.RODU_DIR && S.real(process.env.RODU_DIR);
     const inRodu = rd && !S.atOrAboveHome(rd) && (S.real(cwd) === rd || S.real(cwd).startsWith(rd + sep));
     const rodu = (inRodu || up(cwd, '.rodu')) && roduOnPath();
-    const repo = up(cwd, '.git');
-    const file = rodu ? null : repo ? join(dirname(repo), '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
+    const repo = gitTop(cwd);
+    const file = rodu ? null : repo ? join(repo, '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
     const line = `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`;
     // The thread card first: it checks the domain and thread ownership before anything is written.
     if (o.thread) {
@@ -271,12 +277,45 @@ const cmds = {
     }
     if (rodu) console.log(`rodu is set up here: add the card with: rodu add ${JSON.stringify(idea)}`);
     else {
-      mkdirSync(dirname(file), { recursive: true });
-      appendFileSync(file, line);
+      appendPlain(repo ? join(repo, '.onscope') : dirname(file), line);
       console.log(`parked in ${file}`);
     }
   },
 };
+
+// The top of a real git repository (git itself says so; a folder named .git is not enough), below HOME.
+function gitTop(cwd) {
+  try {
+    const top = S.real(execFileSync('git', ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 }).trim());
+    // below HOME, holding cwd, with its own .git: a core.worktree pointing elsewhere is not this repo
+    return top.startsWith(S.real(home()) + sep) && (cwd === top || cwd.startsWith(top + sep)) && existsSync(join(top, '.git')) ? top : null;
+  } catch {
+    return null;
+  }
+}
+
+// Append one line to <dir>/parked.md. No link anywhere on the path
+// is followed: each part is checked with lstat and the file is opened with O_NOFOLLOW.
+function appendPlain(dir, line) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'parked.md');
+  for (const [p, isDir] of [[dir, true], [file, false]]) {
+    let st = null;
+    try {
+      st = lstatSync(p);
+    } catch {} // not there yet
+    if (st && (st.isSymbolicLink() || (isDir ? !st.isDirectory() : !st.isFile()))) fail(`refusing ${p}: it is a link or not a plain ${isDir ? 'folder' : 'file'}`);
+  }
+  const fd = openSync(file, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o644);
+  try {
+    const a = fstatSync(fd);
+    const b = lstatSync(join(S.real(dir), 'parked.md')); // the file we hold is the one at the checked path
+    if (a.dev !== b.dev || a.ino !== b.ino) fail(`refusing ${file}: it changed while it was opened`);
+    writeSync(fd, line);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function threads(d) {
   const dir = join(S.domainDir(d), 'threads');
@@ -294,7 +333,11 @@ function nodeText(d, it, text) {
   if (it.kind === 'fact') {
     text = section(text, 'Facts', [`- [${date} → ${/^\d{4}-\d{2}-\d{2}$/.test(it.until || '') ? it.until : ''}] ${it.text}`, `  source: ${it.source}`], true);
   } else if (it.kind === 'link') {
-    const line = `  - {to: ${it.to}, type: ${it.type || 'relates-to'}, source: ${it.source}}`;
+    // The braces hold one link: type and source lose characters that could end or split it, and a hand source is never the importer's.
+    const type = /^[\w-]+$/.test(it.type || 'relates-to') ? it.type || 'relates-to' : fail(`bad link type ${JSON.stringify(it.type)}`);
+    const source = String(it.source).replace(/[{},]/g, ' ').trim();
+    if (source.startsWith('scan@')) fail('a scan@ source is the importer\'s; propose it from the chat or the owner');
+    const line = `  - {to: ${nodeId(d, it.to)}, type: ${type}, source: ${source}}`;
     text = text.replace(/^links:.*$/m, (l) => `links:${l.slice(6).trim() === '[]' ? '' : l.slice(6)}\n${line}`);
   } else {
     const lines = text.split('\n');

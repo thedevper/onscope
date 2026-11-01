@@ -1,6 +1,7 @@
 // SessionStart hook: inject onscope's rules page, then the memory part (resume + expiring facts, ≤2,000 chars).
 // It reads and never writes (domain-map-examples.md). A broken memory file, or a memory scan past its
 // deadline, never stops the rules: the memory part is skipped instead.
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
@@ -66,5 +67,13 @@ let context = `onscope rules for this session. The user's own CLAUDE.md and mess
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;
+} catch {}
+// The code importer runs detached and silent, only for a folder bound to a domain; it never delays the hook.
+try {
+  if (input.cwd && S.boundDomains(input.cwd).length) {
+    const child = spawn(process.execPath, [join(pluginRoot(), 'skills', 'map', 'scripts', 'scan.mjs')], { cwd: input.cwd, detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+  }
 } catch {}
 process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }));
