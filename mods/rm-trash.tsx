@@ -406,9 +406,9 @@ const hasWriter = (command: string) =>
 // folder any writer counts. In a folder above it (the config folder, HOME, /):
 //   - an extraction into that folder (tar -x, unzip) or a recursive copy or sync whose destination
 //     is a folder above the data folder;
-//   - a path word that reaches into the data folder (from above the config folder: into the
-//     config folder) or names onscope, safety.*, workers.json (from above: also .claude and the
-//     config folder's name), or is built from $;
+//   - a path word built from $, or one that reaches into the data folder (from above the config
+//     folder: into the config folder, or naming onscope, safety.*, workers.json, .claude or the
+//     config folder's name); a safety.* or workers.json name anywhere the older guard denies;
 //   - in the config folder, a git write when the repo tracks anything under onscope/ (or git
 //     cannot tell), since a pull or checkout would then write the switch files.
 // A folder that cannot be known counts when the line names onscope, claude or home.
@@ -427,7 +427,6 @@ async function writesNearData($: EngineInterface, command: string, data: string 
   const configs = await both(config)
   const under = (d: string, root: string) => d === root || d.startsWith(root.endsWith('/') ? root : `${root}/`)
   const above = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|workers\\.json|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
-  const inside = /(^|\/)(onscope|safety\.[^/]*|workers\.json)(\/|$)/i
   for (const { name, dir, args } of writerFolders(command, await $.session.cwd(), home)) {
     if (dir === undefined) {
       if (/onscope|claude|home|xdg|~/i.test(command)) return true
@@ -458,7 +457,7 @@ async function writesNearData($: EngineInterface, command: string, data: string 
     for (const a of args) {
       if (a.t.startsWith('-') && !a.t.includes('=')) continue
       const text = a.t.slice(a.t.indexOf('=') + 1)
-      if (a.dyn || (inConfig ? inside : above).test(text)) return true
+      if (a.dyn || (!inConfig && above.test(text))) return true
       const to = reach(dir, text, home)
       if (to && (await both(to)).some(r => reaches.some(c => under(r, c)))) return true
     }

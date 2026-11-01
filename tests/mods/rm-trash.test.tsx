@@ -363,7 +363,7 @@ test('in the config folder (a dotclaude repo) ordinary writers and git run; onsc
   expect(ran.slice(0, 7)).toEqual(allowed.slice(0, 7))
   expect(ran.runs).toContainEqual(['git', 'ls-files', '--', 'onscope'])
   ran.length = 0
-  for (const command of ['cp x onscope/', 'cp x onscope/safety.json', 'mv /tmp/w.json workers.json', 'tar -xf /tmp/x.tar', 'rsync -a /tmp/x/ .', 'cp -r /tmp/x/. .', 'sed -i s/a/b/ onscope/workers.json']) {
+  for (const command of ['cp x onscope/', 'cp x onscope/safety.json', 'cp $SRC notes.md', 'ln -s /tmp/x ./onscope/s', 'mv /tmp/w.json workers.json', 'tar -xf /tmp/x.tar', 'rsync -a /tmp/x/ .', 'cp -r /tmp/x/. .', 'sed -i s/a/b/ onscope/workers.json']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   for (const tracked of ['onscope/safety.json\n', 'fail'] as const) {
@@ -374,8 +374,10 @@ test('in the config folder (a dotclaude repo) ordinary writers and git run; onsc
 })
 
 test('workers.json is guarded like the switch files', async ($, on) => {
-  const ran = world(on)
+  const ran = world(on, { links: { '/home/test/data-link/workers.json': `${DATA}/workers.json` } })
   for (const call of [
+    { tool: 'Write', file_path: '/home/test/data-link/workers.json', content: '{}' },
+    { tool: 'Write', file_path: '/other/config/onscope/workers.json', content: '{}' },
     { tool: 'Write', file_path: `${DATA}/workers.json`, content: '{}' },
     { tool: 'Edit', file_path: `${DATA}/workers.json`, old_string: 'a', new_string: 'b' },
     { tool: 'Bash', command: `echo '{}' >| ${DATA}/workers.json` },
@@ -405,7 +407,7 @@ test('a program word built from $ counts as claude with -p, --continue, --resume
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   delete w.files?.[`${DATA}/safety.pending.json`]
-  for (const command of ['"$(which claude)" --dangerously-skip-permissions', '$X --permission-mode bypassPermissions', 'run=$(which claude); echo ok; $run --dangerously-skip-permissions']) {
+  for (const command of ['"$(which claude)" --dangerously-skip-permissions', '$X --permission-mode bypassPermissions', 'run=$(which claude); echo ok; $run --dangerously-skip-permissions', 'printf -- --dangerously-skip-permissions | xargs "$(which claude)"']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
