@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -305,7 +305,8 @@ const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, roo
 
 // The map commands that write only under D (store.mjs: checked names, atomic writes). park writes into the
 // repo and the readers need no exclusion, so they stay sandboxed.
-const MAP_WRITES = ['init', 'bind', 'thread', 'propose', 'asked', 'answer'];
+// init, bind and answer write text the owner's own sessions read, so they go through the normal prompt.
+const MAP_WRITES = ['thread', 'propose', 'asked'];
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
 
 test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
@@ -517,7 +518,7 @@ test('the master skill: short description, honest about enforcement, and the eva
   const desc = /^description: (.*)$/m.exec(skill)[1];
   assert.ok(desc.length <= 300, `description is ${desc.length} chars`);
   assert.doesNotMatch(skill, /no way to make one/);
-  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /map\.mjs init/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
+  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /`init`, `bind` and `answer` are not excluded/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
   assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /each map write asks the owner/i);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
@@ -598,7 +599,7 @@ test('a stale lock (over 30 s) is taken over; a fresh one makes the writer give 
   writeFileSync(lock, '');
   const res2 = spawnSync(process.execPath, [file], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '300' }, encoding: 'utf8' });
   assert.notEqual(res2.status, 0);
-  assert.match(res2.stderr, /held by another writer/);
+  assert.match(res2.stderr, /locked by another session/);
   assert.equal(workers(s).length, 1);
   assert.ok(existsSync(lock), 'a fresh lock is never taken over');
 });
@@ -614,15 +615,21 @@ test('unlock removes only its own lock: a lock another writer put in its place s
   assert.equal(readFileSync(lock, 'utf8'), 'other-writer');
 });
 
-test('a stale lock replaced between the stale check and the takeover is put back', () => {
+test('the registry uses the map store lock: a live holder keeps it, a dead holder loses it at once', () => {
+  // The takeover race itself is covered by tests/map-lock.test.mjs, which tests the same withLock.
   const s = setup();
   const lock = `${s.registry}.lock`;
-  const file = join(s.home, 'take.mjs');
-  writeFileSync(file, `import { statSync, rmSync, writeFileSync } from 'node:fs';\nimport { takeStale } from ${JSON.stringify(REGISTRY)};\nwriteFileSync(${JSON.stringify(lock)}, 'old');\nconst seen = statSync(${JSON.stringify(lock)});\nrmSync(${JSON.stringify(lock)});\nwriteFileSync(${JSON.stringify(lock)}, 'fresh-writer');\ntakeStale(${JSON.stringify(lock)}, seen);`);
-  const res = spawnSync(process.execPath, [file], { env: s.env, encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
-  assert.equal(readFileSync(lock, 'utf8'), 'fresh-writer');
-  assert.deepEqual(readdirSync(s.data).filter((f) => f.includes('.lock.')), [], 'no renamed copy left');
+  const file = join(s.home, 'writer.mjs');
+  writeFileSync(file, `import { updateRegistry } from ${JSON.stringify(REGISTRY)};\nupdateRegistry((ws) => [...ws, { name: 'x', session: null }]);`);
+  writeFileSync(lock, `${process.pid} live-holder`);
+  const res = spawnSync(process.execPath, [file], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '300' }, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.equal(readFileSync(lock, 'utf8'), `${process.pid} live-holder`);
+  writeFileSync(lock, '999999999 dead-holder');
+  const res2 = spawnSync(process.execPath, [file], { env: s.env, encoding: 'utf8' });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.equal(workers(s).length, 1);
+  assert.equal(existsSync(lock), false);
 });
 
 // --- --fetch: the master takes a worker's branch into the repo, after checks ---
@@ -965,4 +972,64 @@ test('--fetch runs the recorded git as upload-pack', () => {
   workerCommits(s, { 'api/refunds/a.go': 'x\n' });
   assert.equal(fetch(s).code, 0);
   assert.match(readFileSync(join(s.home, log), 'utf8'), /^upload-pack /m);
+});
+
+// --- round 7 ---
+
+test('the hooks check is an allowlist: escaped and folded keys are refused with a reason, a plain skill passes', () => {
+  const FM = (body) => `---\n${body}\n---\nbody\n`;
+  for (const [label, body, why] of [
+    ['hex-escaped key', 'name: a\n"\\x68ooks": []', /line 3/],
+    ['double-quoted key folded across a line', 'name: a\n"ho\\\n  oks": []', /line 3/],
+    ['unknown key', 'name: a\nhooks: []', /line 3.*hooks/],
+    ['merge key', 'name: a\n<<: *base', /line 3/],
+    ['tab-indented line', 'name: a\n\thooks: []', /line 3/],
+    ['flow mapping', '{name: a, hooks: {}}', /line 2/],
+  ]) {
+    const s = setup({ files: { '.claude/agents/a.md': FM(body) } });
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, why, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+  const skill = FM('name: x\ndescription: Does a thing,\n  over two lines.\nallowed-tools:\n  - Bash\n  - Read\nmodel: sonnet\n\nargument-hint: "[file]"\ndisable-model-invocation: true');
+  const ok = setup({ files: { '.claude/skills/x/SKILL.md': skill, '.claude/commands/go.md': 'no frontmatter\n' } });
+  const res = run(ok, BASE);
+  assert.equal(res.code, 0, res.stderr);
+});
+
+test('glob characters in a path that becomes a settings pattern are refused, at --master-settings and at start', () => {
+  for (const [label, prep, want] of [
+    ['cwd', (s) => ({ cwd: mkdirSync(join(s.home, 'work', 'desk[1]'), { recursive: true }) }), /desk\[1\][\s\S]*glob/],
+    ['home', (s) => ({ env: { HOME: mkdirSync(join(s.home, 'h{a,b}'), { recursive: true }) } }), /h\{a,b\}[\s\S]*glob/],
+    ['config dir', (s) => ({ env: { CLAUDE_CONFIG_DIR: mkdirSync(join(s.home, 'cfg*'), { recursive: true }) } }), /cfg\*[\s\S]*glob/],
+  ]) {
+    const s = setup();
+    const o = prep(s);
+    const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp'), ...o.env }, cwd: o.cwd ?? s.cwd, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, label);
+    assert.match(res.stderr, want, label);
+  }
+  const s = setup();
+  const odd = join(s.home, 'work', 'api?');
+  mkdirSync(odd);
+  for (const a of [['init', '-q'], ['commit', '-q', '--allow-empty', '-m', 'x']]) gitIn(odd, ...a);
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 600, pollMs: 200, repos: [realpathSync(odd)] }));
+  const res = run(s, BASE, {}, odd);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /api\?[\s\S]*glob/);
+  assert.deepEqual(s.calls(), []);
+  assert.equal(existsSync(join(s.home, 'onscope-workers', 'api?')), false, 'nothing cloned');
+});
+
+test('a node binary whose path has a glob character is refused: it becomes the allow and exclusion pattern', () => {
+  const s = setup();
+  const dir = join(s.home, 'tools', 'n*de');
+  mkdirSync(dir, { recursive: true });
+  const node = join(dir, 'node');
+  copyFileSync(process.execPath, node, fsConstants.COPYFILE_FICLONE);
+  chmodSync(node, 0o755);
+  const res = spawnSync(node, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') }, cwd: s.cwd, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /n\*de[\s\S]*glob/);
 });

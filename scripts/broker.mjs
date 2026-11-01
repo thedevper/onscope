@@ -13,15 +13,10 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { isoLocal } from '../skills/master/scripts/registry.mjs';
 
 let cleanup = () => {};
 
-// Full ISO time with the local zone offset, e.g. 2026-11-01T10:15:00+07:00.
-function isoLocal(ms) {
-  const off = -new Date(ms).getTimezoneOffset();
-  const pad = (n) => String(Math.floor(Math.abs(n))).padStart(2, '0');
-  return `${new Date(ms + off * 60000).toISOString().slice(0, 19)}${off < 0 ? '-' : '+'}${pad(off / 60)}:${pad(off % 60)}`;
-}
 
 // The answer is written synchronously before anything is removed, so a cleanup error cannot lose it.
 function answer(behavior, message) {

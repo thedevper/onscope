@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
-import { claimHash, markerPath, readRegistry, updateRegistry } from './registry.mjs';
+import { claimHash, isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -55,12 +55,10 @@ const CLAUDE_DIR = /(^|\/)\.claude(\/|$)/iu;
 const HOOKABLE = /(^|\/)\.claude\/(skills|agents|commands)\//iu;
 const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/iu;
 const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
-
-function isoLocal(ms) {
-  const off = -new Date(ms).getTimezoneOffset();
-  const pad = (n) => String(Math.floor(Math.abs(n))).padStart(2, '0');
-  return `${new Date(ms + off * 60000).toISOString().slice(0, 19)}${off < 0 ? '-' : '+'}${pad(off / 60)}:${pad(off % 60)}`;
-}
+// These paths become sandbox and permission patterns, where * ? [ ] { } would match more than the folder.
+const noGlob = (paths) => {
+  for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a sandbox or permission rule, so rename the folder`);
+};
 
 // A binary this script may run: absolute, executable, and neither it nor its target writable by group or
 // others, nor inside the cwd or TMPDIR (where the master's shell can write).
@@ -111,8 +109,10 @@ function block(rec, allowWrite, excluded, extraDirs, files = []) {
 // The map commands that write only under D/domains (store.mjs: names pass checkName, so no / or ..; files
 // are written to a temp file and renamed over, so a link at the target is replaced, not followed). park
 // writes into the repo (<repo>/.onscope/parked.md, through links) and stays sandboxed; the readers
-// (domains, overview, show, search, inbox) need no exclusion.
-const MAP_WRITES = ['init', 'bind', 'thread', 'propose', 'asked', 'answer'].map((c) => `${MAP} ${c}`);
+// (domains, overview, show, search, inbox) need no exclusion. init, bind and answer also write only under
+// D, but their text lands in the owner's own unsandboxed sessions (domain folders, owner answers), so a
+// sandboxed session never gets them past the normal prompt.
+const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
 
 // The master session's settings, passed with --settings so only that session gets them. Its shell writes
 // only to its cwd and TMPDIR (the sandbox defaults), minus any .claude under its cwd and its .mcp.json,
@@ -152,6 +152,7 @@ try {
     if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
+    noGlob([CWD, HOME, D, ROOT, CFG, rec.node]);
   } else {
     const file = readJson(settingsFile);
     const env = file?.env ?? {};
@@ -164,6 +165,7 @@ try {
       if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
       for (const k of ['GIT', 'CLAUDE', 'NODE']) if (process.env[`ONSCOPE_${k}`] !== env[`ONSCOPE_${k}`]) throw new Error(`ONSCOPE_${k} in this session differs from ${settingsFile}. ${redo}`);
       if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo}`);
+      noGlob([CWD, HOME, D, ROOT, CFG, rec.node]);
       for (const k of ['git', 'claude', 'node']) checkTool(k, rec[k]);
     } else {
       rec = { git: which('git'), claude: which('claude'), node: process.execPath, cwd: CWD };
@@ -220,7 +222,21 @@ function resolveRepo(path) {
 // key in their frontmatter would run outside the sandbox. Spike F/G is not run yet, so this is the assumed
 // worst case, checked on the exact commit the worker will get: a repo whose tree at that commit has such a
 // file, a link or gitlink in any .claude folder, or frontmatter this check cannot be sure about, is refused.
-// Without a YAML parser, "unsure" is any line naming hooks (quoted or not) or any { in the frontmatter.
+// Without a YAML parser the frontmatter is checked against an allowlist: every line must be blank, an
+// unquoted top-level key from FM_KEYS, or a space-indented line (a list item or a continuation). Anything
+// else, such as a quoted or escaped key, a flow mapping, a merge key or a tab, is refused with its line.
+const FM_KEYS = new Set(['name', 'description', 'allowed-tools', 'model', 'argument-hint', 'disable-model-invocation', 'license', 'version', 'when_to_use', 'tools', 'color']);
+function frontmatterProblem(text) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text);
+  if (!fm) return /^\s*---/.test(text) ? 'frontmatter without a closing ---' : null;
+  const lines = fm[1].split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
+    const key = /^([A-Za-z0-9_-]+):( .*)?$/.exec(line);
+    if (key ? FM_KEYS.has(key[1]) : line === '' || /^ +\S/.test(line)) continue;
+    return `line ${i + 2} of the file is not an allowed key or an indented line: ${JSON.stringify(line.slice(0, 40))}`;
+  }
+  return null;
+}
 function unsafeProjectFiles(repo, base) {
   const entries = git(['-C', repo, 'ls-tree', '-r', '-z', '--full-tree', base]).split('\0');
   if (entries.pop() !== '' && entries.length) throw new Error(`could not read the tree of ${base.slice(0, 12)}; refused`);
@@ -232,8 +248,8 @@ function unsafeProjectFiles(repo, base) {
     if (folds(CLAUDE_DIR, path) && /^(120000|160000)$/.test(mode)) found.push(`${path} (a link)`);
     else if (folds(HOOKABLE, path) && type === 'blob') {
       const text = git(['-C', repo, 'cat-file', 'blob', sha]).replace(/^\uFEFF/, '');
-      const fm = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text);
-      if (fm ? /["']?hooks["']?\s*:/iu.test(fm[1]) || fm[1].includes('{') : /^\s*---/.test(text)) found.push(path);
+      const why = frontmatterProblem(text);
+      if (why) found.push(`${path} (${why})`);
     }
   }
   return found;
@@ -242,6 +258,7 @@ function unsafeProjectFiles(repo, base) {
 // The clone goes to ~/onscope-workers/<repo>/<name>. Both folders above it must be absent or real folders
 // (not links) whose real path is exactly that, and the clone itself must not exist.
 function checkDestination(clone) {
+  noGlob([clone]);
   if ([D, ROOT, CFG].some((p) => under(clone, p))) throw new Error(`${clone} would be inside onscope's data, the plugin or the Claude config folder`);
   for (const dir of [WROOT, dirname(clone)]) {
     const st = lstatSync(dir, { throwIfNoEntry: false });
