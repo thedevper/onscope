@@ -258,7 +258,7 @@ export function plainSafety(command: string): string | undefined {
 
 // A Bash command that could change the safety switches other than through that plain form.
 // Words are read with quotes, backslashes and $( ) taken apart first.
-export function safetyBypass(command: string): string | undefined {
+export function safetyBypass(command: string, env: Env = {}): string | undefined {
   const FILE = 'safety.json changes only through `safety.mjs set`, which asks the owner'
   const SET = 'run `safety.mjs set` as its own plain `node …/safety.mjs set …` command, so the owner is asked'
   if (plainSafety(command)) return undefined
@@ -268,7 +268,7 @@ export function safetyBypass(command: string): string | undefined {
   if (/safety\.mjs/i.test(text) && /(^|\s)set(\s|$)/.test(text)) return SET
   // A word built from $ counts only when it names a switch file or folder itself, not when the
   // line does elsewhere (the plugin's own path holds "onscope").
-  if (cs.some(c => c.w.some(x => x.dyn && /onscope|safety\.|workers\.json|\.claude/i.test(x.t)))) return SET
+  if (cs.some(c => c.w.some(x => expand(x, env, undefined).dyn && /onscope|safety\.|workers\.json/i.test(expand(x, env, undefined).t)))) return SET
   for (const c of cs) {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
@@ -351,7 +351,7 @@ function reads(c: Cmd, w: Word[]): boolean {
   const has = (re: RegExp) => t.some(a => re.test(a))
   if (name === 'jq') return !has(/^(-i|--in-place)$/)
   if (name === 'tree') return !has(/^(-o|--output)/)
-  if (name === 'rg') return !has(/^--pre(=|$)/)
+  if (name === 'rg') return !has(/^--(pre|hostname-bin)(=|$)/)
   if (name === 'file') return !has(/^-[a-zA-Z]*C|^--compile/)
   if (name === 'find') return !has(/^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/)
   if (name !== 'sed') return true
@@ -576,12 +576,13 @@ const onlyReads = (command: string) =>
 // The runners of onscope's master and map, which take ids and paths in their words.
 const RUNNERS = ['scripts/worker.mjs', 'skills/map/scripts/map.mjs']
 const RUNNER_NAME = /(^|\/)(worker|map)\.mjs$/i
+const runnerNamed = (command: string) => /(worker|map)\.mjs/i.test(segments(command).flatMap(c => c.w.map(x => x.t)).join(' '))
 const CODE_IN_LINE = /\$\(|`|<\(|>\(|=\(|\$\{(?!\w+\})|[*?\]]\([^)]*\)|\(#q/
 
 // Why a line runs the plugin's own worker.mjs or map.mjs (by real path) with a word that carries
 // a substitution, a process substitution, a ${…} operator or a zsh glob qualifier, or undefined.
 async function runnerCode($: EngineInterface, command: string): Promise<string | undefined> {
-  if (!/(worker|map)\.mjs/i.test(command) || !CODE_IN_LINE.test(command)) return undefined
+  if (!runnerNamed(command) || !CODE_IN_LINE.test(command)) return undefined
   const home = absPath(await $.env.get('HOME'))
   const owns = await Promise.all(RUNNERS.map(async r => ((await real($, `${$.plugin.root}/${r}`)) ?? `${$.plugin.root}/${r}`).toLowerCase()))
   const lineCode = /=\(|[*?\]]\([^)]*\)|\(#q/.test(command)
@@ -596,6 +597,30 @@ async function runnerCode($: EngineInterface, command: string): Promise<string |
     }
   }
   return undefined
+}
+
+// A glob segment (* ? [..] {a,b}) as a regex for one whole name.
+function globRegex(seg: string): RegExp {
+  let re = ''
+  for (let k = 0; k < seg.length; k++) {
+    const c = seg[k] as string
+    const close = seg.indexOf(']', k + 2)
+    if (c === '*') re += '[^/]*'
+    else if (c === '?') re += '[^/]'
+    else if (c === '[' && close > 0) {
+      const body = seg.slice(k + 1, close)
+      re += `[${body.startsWith('!') ? `^${body.slice(1)}` : body}]`
+      k = close
+    } else if (c === '{') re += '('
+    else if (c === '}') re += ')'
+    else if (c === ',') re += '|'
+    else re += c.replace(/[.+^$()|\\]/g, '\\$&')
+  }
+  try {
+    return new RegExp(`^${re}$`, 'i')
+  } catch {
+    return /^/
+  }
 }
 
 // Why a Bash line could change the switch files, naming the file or folder it hit, or undefined.
@@ -619,7 +644,15 @@ async function guard($: EngineInterface, command: string, data: string | undefin
   const owns = await resolve(`${$.plugin.root}/scripts/safety.mjs`)
   const hit = async (p: string) => (await resolve(p)).find(r => datas.some(d => under(r, d)) || owns.some(o => o.toLowerCase() === r.toLowerCase()))
   const above = async (p: string) => (await resolve(p)).some(r => datas.some(d => under(d, r)))
-  const isConfig = async (p: string) => (await resolve(p)).some(r => configs.some(x => x.toLowerCase() === r.toLowerCase()))
+  // The name of the folder below `p` on the way down to the data folder, if p is above it.
+  const nextName = async (p: string) => {
+    for (const r of await resolve(p)) {
+      const root = r.endsWith('/') ? r : `${r}/`
+      const d = datas.find(x => x.toLowerCase().startsWith(root.toLowerCase()))
+      if (d) return d.slice(root.length).split('/')[0]
+    }
+    return undefined
+  }
   const all = steps(command, await $.session.cwd(), home, await knownEnv($))
   // Every plain path on the line, for find -exec and xargs.
   const paths = all.flatMap(s => s.c.w.filter(x => !x.dyn && !x.glob && (/^[/~.]/.test(x.t) || x.t.includes('/'))).map(x => reach(s.dir, x.t, home)))
@@ -674,8 +707,16 @@ async function guard($: EngineInterface, command: string, data: string | undefin
             continue
           }
           const pre = alt.slice(0, g)
-          const folder = reach(dir, pre.includes('/') ? pre.slice(0, pre.lastIndexOf('/')) || '/' : '.', home)
-          if (folder && ((await hit(folder)) || ((await above(folder)) && (alt.slice(g).includes('/') || (await isConfig(folder)))))) return `${what} has a pattern (${word.t}) that may match the onscope data folder`
+          const cut = pre.lastIndexOf('/')
+          const folder = reach(dir, cut >= 0 ? pre.slice(0, cut) || '/' : '.', home)
+          if (!folder) continue
+          if (await hit(folder)) return `${what} has a pattern (${word.t}) inside the onscope data folder`
+          // The segment that names the next folder down must be able to match its name; the
+          // folder right above the data folder counts as well when the pattern stops there.
+          const next = await nextName(folder)
+          const seg = alt.slice(cut + 1).split('/')[0] as string
+          const last = !alt.slice(cut + 1).includes('/')
+          if (next && globRegex(seg).test(next) && (!last || datas.some(d => d.toLowerCase().endsWith(`/${next.toLowerCase()}`)))) return `${what} has a pattern (${word.t}) that may match ${folder}/${next}, on the way to the onscope data folder`
         }
         continue
       }
@@ -721,7 +762,7 @@ export const register: Register = on => {
   }
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const bypass = safetyBypass(e.command)
+    const bypass = safetyBypass(e.command, await knownEnv($))
     if (bypass) return SAFETY_DENY(bypass)
     const data = await dataDir($)
     const nested = nestedClaude(e.command)
@@ -743,7 +784,7 @@ export const register: Register = on => {
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
     return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
-    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && !(/(worker|map)\.mjs/i.test(e.command) && CODE_IN_LINE.test(e.command)) && (onlyReads(e.command) || !NAMES.test(e.command)) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
+    next.called || (!safetyBypass(e.command) && !plainSafety(e.command) && !nestedClaude(e.command) && !(runnerNamed(e.command) && CODE_IN_LINE.test(e.command)) && (onlyReads(e.command) || !NAMES.test(e.command)) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
       : { deny: `${$.plugin.name}: the rm → Trash check failed, so this command did not run and nothing was deleted. Retry it, or the owner can say "turn rm-trash off".` },
   )
