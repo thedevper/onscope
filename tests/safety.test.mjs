@@ -667,3 +667,42 @@ test('every read-modify-write of safety.pending.json runs under its lock', () =>
   assert.notEqual(node('safety.mjs', held, ['set', ...args, '--yes']).code, 0);
   assert.equal(readFileSync(pendingFile, 'utf8'), before, 'takeMark changed it while the lock was held');
 });
+
+test('takeMark waiting for a yes gets the mark the prompt hook writes while it waits', async () => {
+  const { repo, env, safetyFile } = sandbox();
+  const session = 'test-session-race';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, session);
+  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+  const setting = new Promise((resolve) => {
+    let err = '';
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'], { env: { PATH: process.env.PATH, ...env } });
+    p.stderr.on('data', (c) => (err += c));
+    p.on('close', (code) => resolve({ code, err }));
+  });
+  await new Promise((r) => setTimeout(r, 400)); // set is polling now
+  assert.equal(say(env, session, 'yes', transcript(pre.stdout)).code, 0);
+  const res = await setting;
+  assert.equal(res.code, 0, res.err);
+  assert.equal(load(safetyFile).switches[`repo:${realpathSync(repo)}/.git`].push, 'auto');
+});
+
+test('an unreadable safety.json (EACCES) is reported by show and refused by set, never read as empty', (t) => {
+  const { repo, safetyFile, safetyCli } = sandbox();
+  if (userInfo().uid === 0) return t.skip('root ignores file modes');
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
+  const text = JSON.stringify({ version: 1, switches: {}, log: [] });
+  writeFileSync(safetyFile, text);
+  chmodSync(safetyFile, 0o000);
+  try {
+    const show = safetyCli('show', '--cwd', repo);
+    assert.notEqual(show.code, 0);
+    assert.match(show.stderr, /safety\.json could not be read \(EACCES\)/);
+    const set = safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes');
+    assert.equal(set.code, 2, set.stderr);
+    assert.match(set.stderr, /could not be read \(EACCES\)/);
+  } finally {
+    chmodSync(safetyFile, 0o600);
+  }
+  assert.equal(readFileSync(safetyFile, 'utf8'), text);
+});
