@@ -116,3 +116,16 @@ test('the new shapes leave ordinary text alone', () => {
     assert.equal(hasCredential(text), false, text);
   }
 });
+
+test('ordinary lines from the second re-review are kept (false positives)', () => {
+  const lines = [
+    'Basic configuration/setup for the API', 'Basic auth/session handling', 'Basic Auth+OAuth2 support', 'Digest 2026/11/01 summary',
+    'go build -pgo=default.pgo', 'gcc -pthread -pg2', 'xcodebuild -project App2.xcodeproj', 'clang -pedantic -std=c11', 'ffmpeg -pix_fmt yuv420p',
+    'docker run -p127.0.0.1:8080:80 app', 'rsync -pavz src2/ dst/', 'tar -pczf out2.tgz dir', 'ssh -p2222 host', 'cp -pR a1 b', 'lsof -p12345abc',
+    'set max_tokens: 200000', 'the token: expired yesterday', 'authorization: required for admin2', 'secret_santa: assigned', 'Authorization: missing header returns 401',
+    'the pwd is /tmp/build2', 'password was reset2fa today', 'the password is 8 chars minimum', 'password is required!',
+    'รหัสผ่าน: ต้องมี 8 ตัวขึ้นไป', 'ตั้งรหัสผ่านคือ ขั้นแรก1',
+    'git log --pretty=oneline', '--passes 1234567', 'pytest -p no:cacheprovider2', 'npm i -P react18',
+  ];
+  for (const line of lines) assert.equal(clean(line), line, line);
+});

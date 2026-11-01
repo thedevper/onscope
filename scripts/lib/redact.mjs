@@ -17,20 +17,28 @@ export const CREDENTIAL_SHAPES = [
   re('<S>glpat-[A-Za-z0-9_-]{20,}'), // GitLab personal access token
   re('<S>npm_[A-Za-z0-9]{36}<E>'), // npm token
   re('<S>hf_[A-Za-z0-9]{30,}<E>'), // Hugging Face token
-  re('<S>(?:Basic|Digest)\\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{12,}'), // Authorization: Basic / Digest
+  // Basic / Digest: after an Authorization name, or a base64 value of 16+ characters (no '/', a digit or =).
+  re('authorization["\']?\\s*[:=]\\s*["\']?(?:Basic|Digest)\\s+[A-Za-z0-9+/=]{8,}', 'i'),
+  re('<S>(?:Basic|Digest)\\s+(?=[A-Za-z0-9+=]*[0-9=])[A-Za-z0-9+=]{16,}'),
   re('(?<![A-Za-z0-9-])--pass(?:word)?[ =](?!-)\\S{6,}'), // --password <value> on a command line
-  // -p<value> after a database client (-p alone prompts; psql's -p<digits> is a port)
-  re('<S>(?:mysql|mysqldump|mysqladmin|mariadb|psql|pg_dump)<E>[^\\n]*?\\s-p(?!\\d+(?:\\s|$))\\S{4,}'),
-  /(?<=\s)-p(?=\S*[A-Za-z])(?=\S*[0-9])\S{6,}/, // any command: -p<value> attached, letters and digits
-  // "password is X" in prose, the value holding a digit or symbol; and the Thai "รหัสผ่านคือ X"
-  re('(?:passw(?:or)?d|passphrase|pwd)\\s+(?:is|was)\\s*:?\\s*["\']?(?=[^\\s"\']*[0-9!@#$%^&*])[^\\s"\']{6,}', 'i'),
-  /รหัสผ่าน\s*(?:คือ|:|=)\s*(?=\S*[0-9!@#$%^&*])\S{6,}/,
+  // -p<value> attached, on any command (mysql -pSecret1): starts with a letter and holds a digit,
+  // so -p2222, -p12345abc and -pthread stay
+  /(?<=\s)-p(?=[A-Za-z])(?=\S*[0-9])\S{6,}/,
+  // "password is X" ending its clause, and the Thai "รหัสผ่านคือ X": X is 8+ ASCII characters mixing
+  // letters and digits, not a path
+  re('(?:passw(?:or)?d|passphrase)\\s+(?:is|was)\\s*:?\\s*["\']?(?=[^\\s"\']*[A-Za-z])(?=[^\\s"\']*[0-9])[!-&(-.0-~]{8,}["\']?\\s*(?:[.,;!)]|$)', 'i'),
+  /รหัสผ่าน\s*(?:คือ|:|=)\s*(?=[!-~]*[A-Za-z])(?=[!-~]*[0-9])[!-~]{8,}(?!\S)/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/, // PEM private key (clean() also strips the whole span)
   re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
   re('<S>[a-z][a-z0-9+.-]*://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'), // URL with user:password@
   re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'), // Authorization: Bearer <token>
-  // key = value, the name anywhere in an identifier: api_key, GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, PGPASSWORD, "client_secret":
-  re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd|authorization)[A-Za-z0-9_-]*["\']?\\s*[:=]\\s*["\']?[^\\s"\']{6,}', 'i'),
+  // key = value, the name anywhere in an identifier: api_key, GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, PGPASSWORD.
+  // With `=` (an assignment) any 6+ value; with `:` (prose, YAML) a quoted value, or 8+ characters
+  // mixing letters and digits, so "the token: expired" and "max_tokens: 200000" stay.
+  re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*["\']?\\s*=\\s*["\']?[^\\s"\']{6,}', 'i'),
+  re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*["\']?\\s*:\\s*(?:["\'][^\\s"\']{6,}|(?=[^\\s"\']*[A-Za-z])(?=[^\\s"\']*[0-9])[^\\s"\'/]{8,}(?![^\\s"\']))', 'i'),
+  // Authorization = a token, or a scheme then a token of 16+ characters
+  re('authorization["\']?\\s*[:=]\\s*["\']?(?:[A-Za-z]+\\s+)?[A-Za-z0-9._~+/=-]{16,}', 'i'),
 ];
 
 export function hasCredential(text) {
