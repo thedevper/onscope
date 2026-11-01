@@ -862,3 +862,20 @@ test('set writes settings.json under the settings lock that setup and compose sh
   assert.equal(load(marksFile).marks[0].used, undefined, 'the yes came back');
   void home;
 });
+
+test('a copy of the entry one second after usedAt is ignored: only the exact entry the mark was bound to counts', () => {
+  const { repo, key, safetyFile, marksFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  const s = load(safetyFile);
+  const [mark] = load(marksFile).marks;
+  const [entry] = s.log;
+  assert.equal(mark.usedAt, entry.at, 'set bound the mark to the entry it wrote');
+  const m = /^(.*)([+-])(\d\d):(\d\d)$/.exec(entry.at);
+  const offset = (m[2] === '-' ? -1 : 1) * (Number(m[3]) * 60 + Number(m[4]));
+  const later = `${new Date(Date.parse(entry.at) + 1000 + offset * 60000).toISOString().slice(0, 19)}${m[2]}${m[3]}:${m[4]}`;
+  assert.notEqual(later, entry.at);
+  writeFileSync(safetyFile, JSON.stringify({ ...s, log: [{ ...entry, at: later }] })); // the real entry removed, a copy one second later
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'ask', scope: 'default' });
+  writeFileSync(safetyFile, JSON.stringify(s)); // the real entry back
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
+});
