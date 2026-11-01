@@ -185,3 +185,12 @@ test('credential lines in a hand-edited thread or journal are not injected (M5 s
   assert.match(mem, /ok line/);
   assert.doesNotMatch(mem, /QQQQ|Sup3r/);
 });
+
+test('budget-check B3 measures the real resume injection from a full memory', () => {
+  const res = run('scripts/budget-check.mjs', { env: { HOME: tempDir() } });
+  assert.equal(res.code, 0, res.stderr);
+  const m = /^B3 .*≤ 2,000 chars +(\d+) +(✅|⚠️)/m.exec(res.stdout);
+  assert.ok(m, res.stdout);
+  assert.ok(Number(m[1]) > 1500 && Number(m[1]) <= 2000, m[1]);
+  assert.equal(m[2], '✅');
+});
