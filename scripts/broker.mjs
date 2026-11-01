@@ -1,10 +1,14 @@
-// PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the plugin
-// data dir and waits for queue/<id>.decision, which only a button press in the master pane writes.
-// - Only sessions in workers.json are handled; every other session gets no output (native dialog).
+// PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the data dir
+// and waits for queue/<id>.decision, which only a button press in the master pane writes.
+// - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
+// - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
+//   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
+//   sandbox (skills/master/SKILL.md).
 // - Config comes from broker.json, never env (env does not reach hooks in --bg sessions).
-// - No decision before it expires: deny. Any failure: exit 1 with no output, never 2 and never an
-//   allow, so Claude Code falls back to its normal permission handling.
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+// - A bg worker has no one at its native dialog (spike S-b2: no output or exit 1 hangs it), so for a
+//   registered worker every failure answers deny. Never allow, never exit 2.
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
@@ -18,19 +22,26 @@ function isoLocal(ms) {
   return `${new Date(ms + off * 60000).toISOString().slice(0, 19)}${off < 0 ? '-' : '+'}${pad(off / 60)}:${pad(off % 60)}`;
 }
 
+// The answer is written synchronously before anything is removed, so a cleanup error cannot lose it.
 function answer(behavior, message) {
-  cleanup();
   const decision = behavior === 'allow' ? { behavior } : { behavior: 'deny', message };
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }));
+  writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } }));
+  try {
+    cleanup();
+  } catch {}
   process.exit(0);
 }
 
-async function main() {
-  const input = await readStdin();
-  const D = dataDir();
-  const worker = input.session_id && (readJson(join(D, 'workers.json'))?.workers ?? []).find((w) => w.session === input.session_id);
-  if (!worker) return;
+const readText = (path) => {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return '';
+    throw err;
+  }
+};
 
+async function serve(input, worker, D) {
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
   const pollMs = Number(cfg.pollMs ?? 200);
@@ -38,28 +49,40 @@ async function main() {
   if (!(pollMs >= 10 && pollMs <= 5000)) throw new Error('broker.json pollMs must be 10 to 5000');
 
   const queue = join(D, 'queue');
-  mkdirSync(queue, { recursive: true });
+  mkdirSync(queue, { recursive: true, mode: 0o700 });
+  chmodSync(queue, 0o700);
   const now = Date.now();
+  for (const f of readdirSync(queue).filter((n) => n.endsWith('.json'))) {
+    let expires;
+    try {
+      expires = Date.parse(JSON.parse(readText(join(queue, f))).expires);
+    } catch {
+      continue;
+    }
+    if (expires < now) for (const p of [f, f.replace(/\.json$/, '.decision')]) rmSync(join(queue, p), { force: true });
+  }
+
   const id = `${now}-${process.pid}`;
+  const nonce = randomBytes(16).toString('hex');
   const requestPath = join(queue, `${id}.json`);
   const decisionPath = join(queue, `${id}.decision`);
   cleanup = () => {
-    for (const f of [requestPath, decisionPath]) if (existsSync(f)) unlinkSync(f);
+    for (const f of [requestPath, decisionPath]) rmSync(f, { force: true });
   };
   // Killed by the hook timeout or a session end: remove the request and print nothing.
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => (cleanup(), process.exit(1)));
 
   const expires = now + timeoutSeconds * 1000;
   writeJsonAtomic(requestPath, {
-    id, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
+    id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
     worker: worker.name, created: isoLocal(now), expires: isoLocal(expires),
   });
 
   for (;;) {
     // An empty file may be a pane write still in progress: wait for the next poll.
-    const text = existsSync(decisionPath) ? readFileSync(decisionPath, 'utf8') : '';
+    const text = readText(decisionPath);
     if (text) {
-      if (/^allow\n?$/.test(text)) answer('allow');
+      if (text === `allow ${nonce}` || text === `allow ${nonce}\n`) answer('allow');
       answer('deny', 'Denied by the owner in the onscope master pane. Do not retry; record it in your thread and carry on.');
     }
     if (Date.now() >= expires) {
@@ -70,7 +93,16 @@ async function main() {
 }
 
 try {
-  await main();
+  const input = await readStdin();
+  const D = dataDir();
+  const worker = input.session_id && (readJson(join(D, 'workers.json'))?.workers ?? []).find((w) => w.session === input.session_id);
+  if (worker) {
+    try {
+      await serve(input, worker, D);
+    } catch (err) {
+      answer('deny', `onscope broker could not queue this request (${err.message}). Record "waiting for approval" in your thread and carry on.`);
+    }
+  }
 } catch (err) {
   try {
     cleanup();
