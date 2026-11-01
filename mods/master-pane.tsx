@@ -16,7 +16,7 @@
 // permitted", and $.env.get read an env value set by --settings.
 //
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
-import type { EngineInterface, Register, RenderSurface, SessionRateLimit, Timer } from 'claude-code'
+import type { EngineInterface, Next, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
@@ -46,9 +46,9 @@ type Card =
   | { stem: string; error: string }
 type Question = { worker: string; repo: string; text: string; options: string[] }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
-type Agent = { sessionId?: string; name?: string; status?: string; state?: string; waitingFor?: string }
+type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; state: string; pending: string; waitingFor: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
+type Row = { name: string; state: string; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
 type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
@@ -155,7 +155,11 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
   const questions = list.flatMap((w): Question[] => {
     const line = threadOf(w)?.waitingOnOwner
-    return line ? [{ worker: w.name, repo: w.repo ?? '', ...parseQuestion(line) }] : []
+    if (!line) return []
+    // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
+    // or, through an option, the prompt box.
+    const q = parseQuestion(line)
+    return [{ worker: w.name, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean) }]
   })
   const rows = list.map((w): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
@@ -165,12 +169,11 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       name: w.name,
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
       pending: pending && 'req' in pending ? pending.req.tool : '',
-      waitingFor: agent?.waitingFor ?? '',
       asking: Boolean(thread?.waitingOnOwner),
-      destination: thread?.destination ?? '',
-      thread: w.thread ?? '',
+      destination: clean(thread?.destination ?? ''),
+      thread: clean(w.thread ?? ''),
       check: thread ? checkMark(thread.check) : '⏳',
-      next: statuses.get(w.name)?.next ?? thread?.next ?? '',
+      next: clean(statuses.get(w.name)?.next ?? thread?.next ?? ''),
       parked: thread?.parked ?? 0,
       startedMs: Date.parse(w.started ?? '') || now,
     }
@@ -186,7 +189,7 @@ const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? '�
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
-// the queue folder, then a rename (mv in one folder is rename(2)), so the broker never reads half
+// the queue folder, then link(2) puts it at the decision path whole, so the broker never reads half
 // a decision. Nothing is written for a request that is gone or already decided.
 async function decide($: EngineInterface, stem: string, text: string): Promise<boolean> {
   if (!STEM.test(stem) || decided.has(stem) || deciding.has(stem)) return false
@@ -217,14 +220,15 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
 
 // `drawnArmed` and `drawnDanger` are what the pressed Button showed: only a Button drawn as the
 // confirm can allow a destructive request, and a request drawn destructive stays so at the press.
-async function pressAllow($: EngineInterface, stem: string, nonce: string, drawnArmed: boolean, drawnDanger: boolean) {
+async function pressAllow($: EngineInterface, stem: string, nonce: string, expiresMs: number, drawnArmed: boolean, drawnDanger: boolean) {
   const D = await masterData($)
   if (!D) return
-  // Read the request again: what is allowed is what is on disk now, with the nonce that was drawn.
+  // Read the request again: what is allowed is what is on disk now, with the nonce and expiry that
+  // were drawn (a rewrite keeping the nonce cannot stretch the time the person saw).
   const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
   const req = typeof text === 'string' ? parseRequest(stem, text) : 'gone'
   const now = await $.clock.now()
-  if (typeof req === 'string' || req.nonce !== nonce || req.expiresMs <= now) {
+  if (typeof req === 'string' || req.nonce !== nonce || req.expiresMs !== expiresMs || req.expiresMs <= now) {
     $.ui.toast('onscope: คำขอเปลี่ยน หมดเวลา หรือหายไปแล้ว จึงไม่ได้อนุมัติ')
     return
   }
@@ -406,6 +410,37 @@ function startPolling($: EngineInterface) {
 const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
   $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), ...(t === 'amber' ? { backgroundColor: AMBER_BACKDROP } : {}) })
 
+// The STATUS taker behind the session.receive hook (see there).
+async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next<'session.receive'>) {
+  if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
+  const wrap = /^<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>\s*$/.exec(e.text)
+  const sender = wrap?.[1]
+  const body = wrap?.[2] ?? ''
+  const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
+  const line = found?.[1]
+  if (!sender || !found || !line) return next(e)
+  const D = await masterData($)
+  if (!D) return next(e)
+  let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown }
+  try {
+    s = JSON.parse(line)
+  } catch {
+    return next(e)
+  }
+  const reg = await readWorkers($, D)
+  if (!s || s.worker !== sender || typeof reg === 'string' || !reg.some(w => w.name === sender)) return next(e)
+  const id = typeof s.id === 'string' && s.id ? `id ${s.id}` : `text ${line}`
+  if (!seenStatus.has(id)) {
+    seenStatus.add(id)
+    if (seenStatus.size > 500) seenStatus.delete(seenStatus.values().next().value as string)
+    statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
+    $.ui.invalidate('ui.render')
+  }
+  const rest = body.replace(found[0], '').trim()
+  if (!rest) return { consumed: 'onscope master pane: worker status' }
+  return next({ ...e, text: e.text.replace(`${found[0]}\n`, '').replace(found[0], '') })
+}
+
 export const register: Register = on => {
   // Matched on isInteractive: the band holds the module's one unmatched session.start hook.
   on('session.start', { isInteractive: true }, async ($, e, next) => {
@@ -447,35 +482,8 @@ export const register: Register = on => {
   // The sender is the outer <cross-session-message from-name="..."> the harness wraps a peer's
   // message in; a STATUS line counts only when its worker is that sender and is in workers.json.
   // A message that is only the STATUS line is consumed; any other text is passed on without it.
-  on('session.receive', async ($, e, next) => {
-    if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
-    const wrap = /^<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>\s*$/.exec(e.text)
-    const sender = wrap?.[1]
-    const body = wrap?.[2] ?? ''
-    const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
-    const line = found?.[1]
-    if (!sender || !found || !line) return next(e)
-    const D = await masterData($)
-    if (!D) return next(e)
-    let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown }
-    try {
-      s = JSON.parse(line)
-    } catch {
-      return next(e)
-    }
-    const reg = await readWorkers($, D)
-    if (!s || s.worker !== sender || typeof reg === 'string' || !reg.some(w => w.name === sender)) return next(e)
-    const id = typeof s.id === 'string' && s.id ? `id ${s.id}` : `text ${line}`
-    if (!seenStatus.has(id)) {
-      seenStatus.add(id)
-      if (seenStatus.size > 500) seenStatus.delete(seenStatus.values().next().value as string)
-      statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
-      $.ui.invalidate('ui.render')
-    }
-    const rest = body.replace(found[0], '').trim()
-    if (!rest) return { consumed: 'onscope master pane: worker status' }
-    return next({ ...e, text: e.text.replace(`${found[0]}\n`, '').replace(found[0], '') })
-  })
+  // A failure anywhere in it hands the message on unchanged: the model still gets it.
+  on('session.receive', ($, e, next) => takeStatus($, e, next)).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
@@ -580,10 +588,10 @@ export const register: Register = on => {
           ) : (
             <Box flexDirection="row" gap={2}>
               {!c.expired && (c.danger ? (
-                <Button key={`allow-${c.stem}`} variant="secondary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, isArmed, danger), c.stem)}>{isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
+                <Button key={`allow-${c.stem}`} variant="secondary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>{isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
               ) : (
                 // No Allow hotkey: as the first card leaves, a key pressed for it would land on the next.
-                <Button key={`allow-${c.stem}`} variant="primary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, isArmed, danger), c.stem)}>อนุมัติ</Button>
+                <Button key={`allow-${c.stem}`} variant="primary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>อนุมัติ</Button>
               ))}
               {deny}
               {openButton(req.worker)}
@@ -615,7 +623,6 @@ export const register: Register = on => {
           <Text wrap="truncate-end">
             <Text color={glyph[1]}>{glyph[0]}</Text> {r.name} <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
             {r.pending ? <Text color={P.accent}> · รออนุมัติ: {r.pending}</Text> : ''}
-            {r.waitingFor && !r.pending ? <Text color={P.accent}> · รอ: {r.waitingFor}</Text> : ''}
             {r.asking ? <Text color={P.accent}> · ? คำถาม</Text> : ''}
             {r.destination ? ` 🎯 ${r.destination} ${r.check}` : ''}
             {r.parked ? <Text color={P.dim}> 🅿 {r.parked}</Text> : ''}

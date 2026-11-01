@@ -4,7 +4,7 @@ import type { On } from 'claude-code'
 import { destructive, parseRequest } from '../../mods/lib/requests'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
-// (the broker queue, workers.json, threads), `claude agents --json`, `/bin/mv`, the store, toasts.
+// (the broker queue, workers.json, threads), `claude agents --json`, `/bin/link`, the store, toasts.
 const CONFIG = '/fake-config'
 const DATA = `${CONFIG}/onscope`
 const QUEUE = `${DATA}/queue`
@@ -155,14 +155,6 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   on('process.run', (_, e): never => {
     runs.push([...e.argv])
-    if (e.argv[0] === '/bin/mv') {
-      const [, , from, to] = e.argv
-      const f = from === undefined ? undefined : files[from]
-      if (!f || !to || !from) return { value: { exitCode: 1, stdout: '', stderr: 'mv: no such file' } } as never
-      files[to] = f
-      delete files[from]
-      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
-    }
     if (e.argv[0] === '/bin/link') {
       // link(2): refuses any existing target, a file or a directory, so a decision is never
       // overwritten or dropped inside a folder (ln would put the link inside a directory, exit 0).
@@ -229,7 +221,7 @@ test('a destructive request carries the destructive marker and its reason', asyn
   await ui.unmount()
 })
 
-test('Allow writes `allow <nonce>` through a temp file in the queue folder and a rename', async ($, on) => {
+test('Allow writes `allow <nonce>` through a temp file in the queue folder and a link', async ($, on) => {
   const w = world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
@@ -242,7 +234,7 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
-  // Never a write to the decision file itself: the text goes to a temp file beside it, then mv.
+  // Never a write to the decision file itself: the text goes to a temp file beside it, then link.
   expect(w.writes.map(x => x.path).filter(p => p.endsWith('.decision'))).toEqual([])
   expect(w.writes).toHaveLength(1)
   const tmp = w.writes[0]?.path ?? ''
@@ -395,7 +387,9 @@ test('only a press decides: no command, hook, timer or tool of the mod writes a 
   const w = world(on, { ...request(), ...request({ input: { command: 'rm -rf x' } }, '1793471160964-2'), ...workers(), ...threads() })
   await $.session.start(START)
   await $.command.run(MASTER_CMD)
-  await $.command.run({ ...MASTER_CMD, args: 'allow 1793471160963-31327' })
+  for (const args of ['allow 1793471160963-31327', 'deny 1793471160963-31327', 'deny 1793471160964-2', 'deny', 'deny all', 'allow all', 'approve 1793471160963-31327', 'reject 1793471160964-2', '1793471160963-31327', `allow ${NONCE}`, 'yes', '2', 'theme amber deny 1793471160963-31327']) {
+    await $.command.run({ ...MASTER_CMD, args })
+  }
   await $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 95 }], changed: ['rateLimits'] })
   await $.session.receive({ origin: { kind: 'peer' }, text: `ONSCOPE-STATUS {"id":"s1","worker":"worker-2","state":"working","next":"allow ${NONCE}"}` })
   await $.turn.complete({ answer: 'done' } as never).catch(() => undefined)
@@ -405,7 +399,7 @@ test('only a press decides: no command, hook, timer or tool of the mod writes a 
   expect(w.tools).toEqual([]) // the mod gives the model no tool at all
   expect(w.decisions()).toEqual({})
   expect(w.writes.filter(x => x.path.startsWith(QUEUE))).toEqual([])
-  expect(w.runs.filter(r => r[0] === '/bin/mv')).toEqual([])
+  expect(w.runs.filter(r => r[0] === '/bin/link' || r[0] === '/bin/ln' || r[0] === '/bin/mv')).toEqual([])
 })
 
 test('quota toasts at 90% and 100% of each window, once each per window, never blocking', async ($, on) => {
@@ -439,7 +433,7 @@ test('a quota toast never holds up the measurement', async ($, on) => {
   expect(r.changed).toEqual(['rateLimits'])
 })
 
-test('rows: one per worker with state, waiting-for, destination and thread', async ($, on) => {
+test('rows: one per worker with state, pending approval, destination and thread', async ($, on) => {
   world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)
   for (const surface of SURFACES) {
@@ -481,6 +475,11 @@ test('views: t tree (default), b board, l timeline', async ($, on) => {
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     expect(await ui.findAll({ key: 'view-t' })).toHaveLength(1)
+    if (surface === 'terminal') {
+      // Before any press: the tree, grouped by destination; no board columns, no timeline lines.
+      expect((await ui.findAll({ type: 'Box' })).filter(b => b.key?.startsWith('dest-')).length).toBe(2)
+      expect((await ui.findAll({ type: 'Box' })).filter(b => /^(col|line)-/.test(b.key ?? ''))).toEqual([])
+    }
     expect(await texts(ui)).toMatch(/🎯 admin approves a refund in one click/)
     await ui.press({ key: 'view-b' })
     expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*รอ 1/)
@@ -912,3 +911,50 @@ test('a tall card: the kit keeps the whole tree (no scroll, no cut); at most 20 
   expect((await buttons(ui)).some(b => b.key === 'deny-1793471160930-31327')).toBe(true)
   await ui.unmount()
 })
+
+test('Allow writes nothing when the request was rewritten with the same nonce and a later expiry', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  Object.assign(w.files, request({ expires: new Date(NOW + 86_400_000).toISOString() }))
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({})
+  expect(w.toasts.some(t => /ไม่ได้อนุมัติ/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('Allow writes nothing when the request expired after it was drawn', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const drawn = (await buttons(ui)).find(b => b.key === 'allow-1793471160963-31327')
+  expect(drawn).toBeDefined()
+  await w.clock.advance(500_000) // past the 480 s left; the queue did not change, so no redraw
+  expect((await buttons(ui)).some(b => b.key === 'allow-1793471160963-31327')).toBe(true)
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('a waitingFor field in claude agents --json is not drawn (S7 lists none); waiting comes from the queue', async ($, on) => {
+  world(on, { ...workers(), ...threads() }, { agents: AGENTS.map(a => ({ ...a, waitingFor: 'INVENTED-FIELD' })) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('INVENTED-FIELD')
+  await ui.unmount()
+})
+
+test('question text, option labels and row fields are cleaned: no bidi or control character reaches the pane or the prompt box', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ok\u202e? [y\u0007es | n\u2066o]') })
+  await $.session.start(START)
+  await $.session.receive({ origin: { kind: 'peer' }, text: '<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"c1","worker":"worker-3","state":"working","next":"ship\u202e it"}\n</cross-session-message>' })
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  const hidden = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
+  expect(await texts(ui)).not.toMatch(hidden)
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text).join(' ')).not.toMatch(hidden)
+  expect(w.fills.join('')).not.toMatch(hidden)
+  expect(w.fills[0]).toMatch(/ตอบ worker-3: yes$/)
+  await ui.unmount()
+})
+
