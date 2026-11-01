@@ -125,7 +125,10 @@ export function confirmPrompt(input) {
   const reply = lastReply(input.transcript_path);
   if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
   if (orchestrated(sid)) return;
-  write(marksPath(), { marks: [...readMarks(), { ...r, session: sid, at: new Date().toISOString() }].slice(-200) });
+  // A used mark is the lasting proof of a switch (safety.mjs confirmed), so it is never trimmed; an
+  // unused mark past the window can no longer be taken and goes.
+  const live = readMarks().filter((m) => m.used || Date.now() - Date.parse(m.at) < WINDOW);
+  write(marksPath(), { marks: [...live, { ...r, session: sid, at: new Date().toISOString() }] });
 }
 
 // The unused mark for this request from the session the set call runs in (its one-shot token),

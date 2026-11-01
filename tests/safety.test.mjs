@@ -114,6 +114,18 @@ test('the owner flow stores the switch, logs the confirmed request by its id, an
   assert.ok(res.stdout.includes(`node '${join(ROOT, 'scripts', 'safety.mjs')}' set 'push' 'ask' --scope '${key}' --yes`), res.stdout);
 });
 
+test('later yes marks never push out the mark that proves a live switch', () => {
+  const { repo, key, marksFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  // Hundreds of earlier yes marks that were never used and have expired.
+  const old = { at: '2026-01-01T00:00:00.000Z', scope: 'global', line: 'push', to: 'auto', session: 'old' };
+  const filler = Array.from({ length: 250 }, (_, i) => ({ ...old, request: `old-${i}` }));
+  writeFileSync(marksFile, JSON.stringify({ marks: [...load(marksFile).marks, ...filler] }));
+  assert.equal(owner('push', 'auto', '--scope', 'global').code, 0);
+  const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: key });
+});
+
 test('the printed undo line is one shell command whose words are exactly the values, even for odd folder names', () => {
   const home = tempDir();
   const repo = join(home, "it's $(touch pwned) `x`; y");
