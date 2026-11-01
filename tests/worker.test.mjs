@@ -992,7 +992,7 @@ test('the hooks check is an allowlist: escaped and folded keys are refused with 
     assert.match(res.stderr, why, label);
     assert.deepEqual(s.calls(), [], label);
   }
-  const skill = FM('name: x\ndescription: Does a thing,\n  over two lines.\nallowed-tools:\n  - Bash\n  - Read\nmodel: sonnet\n\nargument-hint: "[file]"\ndisable-model-invocation: true');
+  const skill = FM('name: x\ndescription: Does a thing,\n  over two lines.\nallowed-tools:\n  - Bash(git status:*)\n  - Read\nmodel: sonnet\n\nargument-hint: "[file]"\ndisable-model-invocation: true');
   const ok = setup({ files: { '.claude/skills/x/SKILL.md': skill, '.claude/commands/go.md': 'no frontmatter\n' } });
   const res = run(ok, BASE);
   assert.equal(res.code, 0, res.stderr);
@@ -1032,4 +1032,59 @@ test('a node binary whose path has a glob character is refused: it becomes the a
   const res = spawnSync(node, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') }, cwd: s.cwd, encoding: 'utf8' });
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /n\*de[\s\S]*glob/);
+});
+
+// --- round 8 ---
+
+test('the frontmatter allowlist follows YAML structure, refuses dangerous keys and tool grants, and passes real files', () => {
+  const FM = (body) => `---\n${body}\n---\nbody\n`;
+  const SK = '.claude/skills/x/SKILL.md';
+  const AG = '.claude/agents/a.md';
+  const CM = '.claude/commands/go.md';
+  const refused = [
+    ['indented root mapping', SK, ' hooks:\n   PreToolUse: []\n name: x'],
+    ['indented line with no key open', SK, '# a comment\n  hooks: []\nname: x'],
+    ['? at column 0', SK, 'name: x\n? hooks\n: []'],
+    [': at column 0', SK, 'name: x\n: hooks'],
+    ['lone CR line break', SK, 'name: x\n  y\rhooks: []'],
+    ['NEL line break', SK, 'name: x\n  y\u0085hooks: []'],
+    ...['hooks', 'mcpServers', 'permissionMode'].flatMap((k) => [[`${k} in a skill`, SK, `name: x\n${k}: []`], [`${k} in an agent`, AG, `name: a\n${k}: []`], [`${k} in a command`, CM, `description: d\n${k}: []`]]),
+    ['agent key in a command', CM, 'description: d\ntools: Read'],
+    ['skill key in an agent', AG, 'name: a\nallowed-tools: Read'],
+    ['allowed-tools naming worker.mjs', SK, 'name: x\nallowed-tools: Bash(node /p/skills/master/scripts/worker.mjs *)'],
+    ['allowed-tools item naming map.mjs', SK, 'name: x\nallowed-tools:\n  - Bash(node /p/skills/map/scripts/map.mjs thread *)'],
+    ['allowed-tools naming worker.mjs only', SK, 'name: x\nallowed-tools: Bash(git log /p/skills/master/scripts/worker.mjs)'],
+    ['agent tools naming Map.MJS only', AG, 'name: a\ntools: Read, Bash(git show /p/skills/map/scripts/Map.MJS)'],
+    ['allowed-tools Bash(*)', CM, 'description: d\nallowed-tools: Read, Bash(*)'],
+    ['allowed-tools bare Bash', SK, 'name: x\nallowed-tools: Read, Bash'],
+    ['allowed-tools Bash(node:*)', SK, 'name: x\nallowed-tools: [Read, "Bash(node:*)"]'],
+    ['allowed-tools Bash(:*)', SK, 'name: x\nallowed-tools: Bash(:*)'],
+    ['allowed-tools absolute node', SK, 'name: x\nallowed-tools: Bash(/opt/tools/bin/node /x *)'],
+    ['allowed-tools escape', SK, 'name: x\nallowed-tools: "B\\x61sh(*)"'],
+    ['allowed-tools alias', SK, 'name: x\ndescription: &t Bash(*)\nallowed-tools: *t'],
+    ['allowed-tools tag', SK, 'name: x\nallowed-tools: !!binary QmFzaCgqKQ=='],
+    ['agent tools Bash(*)', AG, 'name: a\ntools: Read, Bash(*)'],
+  ];
+  for (const [label, file, body] of refused) {
+    const s = setup({ files: { [file]: FM(body) } });
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, /line \d+ of the file/, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+  const skill = FM([
+    'name: release-notes', 'description: >-', '  Write release notes from the git log. Use when the user', '  asks for release notes.',
+    '# tools it may use without asking', 'allowed-tools:', '  - Read', '  - Grep', '  - Bash(git log:*)', 'argument-hint: "[version]"',
+    'model: sonnet', 'effort: low', 'disable-model-invocation: false', 'user-invocable: true', 'context: fork', 'agent: general-purpose',
+    'paths:', '  - "docs/**"', 'when_to_use: before a release', 'license: MIT', 'version: 1.2.0', 'metadata:', '  owner: docs-team', '  tags: [docs, release]',
+  ].join('\n'));
+  const command = FM('description: Run the unit tests\nargument-hint: "[pattern]"\nallowed-tools: Bash(npm test:*), Read\nmodel: haiku\ndisable-model-invocation: true');
+  const agent = FM([
+    'name: reviewer', 'description: Reviews a diff for bugs.', 'tools: Read, Grep, Glob, Bash', 'disallowedTools: Write', 'model: opus', 'color: blue',
+    'skills:', '  - release-notes', 'memory: project', 'maxTurns: 20', 'background: false', 'isolation: worktree', 'effort: high',
+    'initialPrompt: |', '  Start with git diff.', '', '  Then read the tests.',
+  ].join('\n'));
+  const ok = setup({ files: { [SK]: skill, [CM]: command, [AG]: agent } });
+  const res = run(ok, BASE);
+  assert.equal(res.code, 0, res.stderr);
 });

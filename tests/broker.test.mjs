@@ -233,3 +233,15 @@ test('node missing: the hook command is not found and the hook does not block', 
   const res = spawnSync(h.command, h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT)), { env: { PATH: tempDir(), HOME: tempDir() }, input: request(), encoding: 'utf8' });
   assert.equal(res.error?.code, 'ENOENT');
 });
+
+test('the broker imports only node built-ins and scripts/lib, so nothing can throw at load before its deny catch', () => {
+  const src = readFileSync(BROKER, 'utf8');
+  const specs = [...src.matchAll(/\bimport\s*(?:[^'"()]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1] ?? m[2]);
+  assert.ok(specs.length > 0);
+  for (const s of specs) assert.match(s, /^(node:|\.\/lib\/[a-z-]+\.mjs$)/, s);
+  assert.doesNotMatch(src, /\bimport\s*\(\s*[^'"\s]/, 'no computed dynamic import');
+  for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
+    const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
+    for (const m of inner.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) assert.match(m[1], /^(node:|\.\/[a-z-]+\.mjs$)/, `${lib} -> ${m[1]}`);
+  }
+});

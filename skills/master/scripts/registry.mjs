@@ -29,6 +29,9 @@ export function isoLocal(ms) {
   return `${new Date(ms + off * 60000).toISOString().slice(0, 19)}${off < 0 ? '-' : '+'}${pad(off / 60)}:${pad(off % 60)}`;
 }
 
+// store.mjs withLock: a writer waits up to ONSCOPE_LOCK_WAIT_MS (default 5 s), then fails without writing.
+// A lock is taken over once its holder process is gone, or after 10 minutes (pid reuse, another machine).
+// Registry writes hold it for one read and one atomic write, so 5 s is ample.
 export function updateRegistry(change) {
   const path = registryPath();
   return withLock(path, () => {

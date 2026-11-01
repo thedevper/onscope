@@ -222,18 +222,44 @@ function resolveRepo(path) {
 // key in their frontmatter would run outside the sandbox. Spike F/G is not run yet, so this is the assumed
 // worst case, checked on the exact commit the worker will get: a repo whose tree at that commit has such a
 // file, a link or gitlink in any .claude folder, or frontmatter this check cannot be sure about, is refused.
-// Without a YAML parser the frontmatter is checked against an allowlist: every line must be blank, an
-// unquoted top-level key from FM_KEYS, or a space-indented line (a list item or a continuation). Anything
-// else, such as a quoted or escaped key, a flow mapping, a merge key or a tab, is refused with its line.
-const FM_KEYS = new Set(['name', 'description', 'allowed-tools', 'model', 'argument-hint', 'disable-model-invocation', 'license', 'version', 'when_to_use', 'tools', 'color']);
-function frontmatterProblem(text) {
+// Without a YAML parser the frontmatter is checked against an allowlist that follows YAML's structure:
+// the first non-blank line is an unindented key, every unindented line is a key of that kind's set (plain
+// [A-Za-z0-9_-], so no quoted, escaped, ? or : key), a space-indented line belongs to the key above it, and
+// a comment is a whole # line. Every YAML line break (lone CR and NEL too) splits lines. hooks, mcpServers
+// and permissionMode are in no set. A tool grant (allowed-tools, tools) may not name worker.mjs or map.mjs,
+// nor hold a Bash rule that could match the excluded node commands (*, an empty prefix, a node binary) nor,
+// for allowed-tools, bare Bash; escapes, tags and aliases are refused there because they hide the value.
+const FM_KEYS = {
+  skills: ['name', 'description', 'allowed-tools', 'argument-hint', 'model', 'effort', 'disable-model-invocation', 'user-invocable', 'context', 'agent', 'paths', 'when_to_use', 'license', 'version', 'metadata'],
+  commands: ['description', 'argument-hint', 'allowed-tools', 'model', 'disable-model-invocation'],
+  agents: ['name', 'description', 'tools', 'disallowedTools', 'model', 'color', 'skills', 'memory', 'maxTurns', 'background', 'isolation', 'effort', 'initialPrompt'],
+};
+const KIND = { skills: /(^|\/)\.claude\/skills\//iu, commands: /(^|\/)\.claude\/commands\//iu, agents: /(^|\/)\.claude\/agents\//iu };
+const kindOf = (path) => Object.keys(KIND).find((k) => folds(KIND[k], path));
+function grantProblem(key, value) {
+  if (/worker\.mjs|map\.mjs/iu.test(value)) return 'names worker.mjs or map.mjs';
+  if (/[\\!]|(^|[\s[{,])[*&][A-Za-z0-9_-]/.test(value)) return 'uses an escape, a tag or an alias';
+  for (const m of value.matchAll(/\bBash\s*\(\s*([^\s:)]*)/giu)) if (!m[1] || m[1].includes('*') || /(^|\/)node$/iu.test(m[1])) return `grants ${m[0]})`;
+  if (key === 'allowed-tools' && /\bBash\b(?!\s*\()/iu.test(value)) return 'grants every Bash command';
+  return null;
+}
+function frontmatterProblem(text, kind) {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text);
   if (!fm) return /^\s*---/.test(text) ? 'frontmatter without a closing ---' : null;
-  const lines = fm[1].split(/\r?\n/);
-  for (const [i, line] of lines.entries()) {
+  const keys = new Set(FM_KEYS[kind]);
+  let open = null;
+  for (const [i, line] of fm[1].split(/\r\n|[\r\n\u0085\u2028\u2029]/).entries()) {
+    const at = `line ${i + 2} of the file`;
+    if (line === '' || /^#/.test(line)) continue;
     const key = /^([A-Za-z0-9_-]+):( .*)?$/.exec(line);
-    if (key ? FM_KEYS.has(key[1]) : line === '' || /^ +\S/.test(line)) continue;
-    return `line ${i + 2} of the file is not an allowed key or an indented line: ${JSON.stringify(line.slice(0, 40))}`;
+    let value;
+    if (key) {
+      if (!keys.has(key[1])) return `${at} sets ${JSON.stringify(key[1].slice(0, 40))}, which is not an allowed ${kind} key`;
+      [open, value] = [key[1], key[2] ?? ''];
+    } else if (open && /^ +\S/.test(line)) value = line;
+    else return `${at} is not an allowed key or a line indented under one: ${JSON.stringify(line.slice(0, 40))}`;
+    const why = (open === 'allowed-tools' || open === 'tools') && grantProblem(open, value);
+    if (why) return `${at}: ${open} ${why}`;
   }
   return null;
 }
@@ -248,7 +274,7 @@ function unsafeProjectFiles(repo, base) {
     if (folds(CLAUDE_DIR, path) && /^(120000|160000)$/.test(mode)) found.push(`${path} (a link)`);
     else if (folds(HOOKABLE, path) && type === 'blob') {
       const text = git(['-C', repo, 'cat-file', 'blob', sha]).replace(/^\uFEFF/, '');
-      const why = frontmatterProblem(text);
+      const why = frontmatterProblem(text, kindOf(path));
       if (why) found.push(`${path} (${why})`);
     }
   }
@@ -373,7 +399,7 @@ try {
   // One base, read once: the hooks check and the clone use this exact commit.
   base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD^{commit}']);
   const unsafe = unsafeProjectFiles(repo, base);
-  if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
+  if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks or tool grants onscope refuses, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
   clone = join(WROOT, basename(repo), o.name);
   checkDestination(clone);
 } catch (err) {
