@@ -654,6 +654,7 @@ try {
   fail(dropped.error ? `${err.message}; ${dropped.error}` : err.message);
 }
 let shortId;
+const runStart = Date.now();
 try {
   const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token, sign, pin)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
@@ -677,10 +678,25 @@ try {
 } catch (err) {
   if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
   const { session, error } = dropEntry();
-  // The session is stopped, so its marker goes too.
-  const marker = markerPath(session);
-  if (marker) rmSync(marker, { force: true });
+  // The session is stopped, so its marker goes too. When the registry could not say which session it
+  // was, the marker is the one this run's claim wrote: it names this worker and is newer than the start.
+  let marker = markerPath(session);
+  if (!marker) {
+    const dir = join(D, 'sessions');
+    for (const n of existsSync(dir) ? readdirSync(dir) : []) {
+      const p = markerPath(n);
+      try {
+        if (p && statSync(p).mtimeMs >= runStart - 2000 && readJson(p)?.worker === o.name) marker = p;
+      } catch {}
+    }
+  }
+  let markerKept = '';
+  try {
+    if (marker) rmSync(marker, { force: true });
+  } catch (err) {
+    markerKept = `; session marker kept: ${marker} (${err.code ?? err.message})`;
+  }
   // A session that started may have written to the clone, which is then worker-controlled, so it stays.
   if (!shortId) rmSync(clone, { recursive: true, force: true });
-  fail(`${err.message}; stopped and rolled back (session, ${error ? '' : 'registry entry; '}${shortId ? `clone kept at ${clone}: it is worker-controlled, so never run git or open an IDE in it; bring work in with --fetch, or delete the folder` : 'clone removed'})${error ? `; ${error}` : ''}`);
+  fail(`${err.message}; stopped and rolled back (session, ${error ? '' : 'registry entry; '}${shortId ? `clone kept at ${clone}: it is worker-controlled, so never run git or open an IDE in it; bring work in with --fetch, or delete the folder` : 'clone removed'})${error ? `; ${error}` : ''}${markerKept}`);
 }

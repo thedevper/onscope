@@ -40,6 +40,7 @@ if (argv.includes('--bg')) {
   };
   if (!mode.includes('noclaim')) runHook('startup', '${SESSION}');
   if (mode.includes('corrupt')) fs.writeFileSync(cfg.corrupt, 'null');
+  if (mode.includes('lockmarker')) fs.chmodSync(require('node:path').join(require('node:path').dirname(cfg.corrupt), 'sessions'), 0o500);
   if (mode.includes('noid')) { console.log('Starting background service…'); process.exit(0); }
   console.log('Starting background service…\\nbackgrounded · ab12cd34 · ' + argv[argv.indexOf('--name') + 1] + '\\n  claude stop ab12cd34    stop this session');
 }
@@ -198,6 +199,17 @@ test('a rollback whose registry entry cannot be removed says so and how to fix i
   assert.ok(s.calls().some((c) => c.argv[0] === 'stop'), 'the session is still stopped');
   assert.match(res.stderr, /registry entry was not removed \(.*workers\.json is malformed.*\).*--end worker-1/);
   assert.doesNotMatch(res.stderr, /rolled back \(session, registry entry/);
+  assert.equal(existsSync(join(s.data, 'sessions', SESSION)), false, 'the claimed session marker is removed all the same');
+});
+
+test('a rollback that cannot remove the session marker names the marker it kept', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));
+  const res = run(s, BASE, { FAKE_MODE: 'nolookup corrupt lockmarker', ONSCOPE_LOOKUP_TRIES: '1' });
+  chmodSync(join(s.data, 'sessions'), 0o700);
+  assert.notEqual(res.code, 0);
+  assert.ok(existsSync(join(s.data, 'sessions', SESSION)));
+  assert.ok(res.stderr.includes(`session marker kept: ${join(realpathSync(s.data), 'sessions', SESSION)}`) || res.stderr.includes(`session marker kept: ${join(s.data, 'sessions', SESSION)}`), res.stderr);
 });
 
 test('when claude starts no session, the fresh clone is removed', () => {
@@ -669,7 +681,7 @@ test('a registry that is not {workers: [objects]} is reported and left as it is,
   const s = setup();
   const file = join(s.home, 'writer.mjs');
   writeFileSync(file, `import { updateRegistry } from ${JSON.stringify(REGISTRY)};\nupdateRegistry((ws) => [...ws, { name: 'x', session: null }]);`);
-  for (const text of ['null', '[]', '{"workers": {}}', '{"workers": [1]}', '{"workers": [']) {
+  for (const text of ['null', '[]', '{}', '{"version": 1}', '{"workers": {}}', '{"workers": [1]}', '{"workers": [']) {
     writeFileSync(s.registry, text);
     const res = spawnSync(process.execPath, [file], { env: s.env, encoding: 'utf8' });
     assert.notEqual(res.status, 0, text);
