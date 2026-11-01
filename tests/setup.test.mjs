@@ -337,3 +337,14 @@ test('a failed record write on a first run also removes the backup it made', () 
   assert.equal(setup('--yes').code, 0);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), edited);
 });
+
+test('a dangling setup-state.json link is refused up front and never removed', () => {
+  const { setup, config } = sandbox({ theme: 'dark' });
+  mkdirSync(join(config, 'onscope'));
+  const link = join(config, 'onscope', 'setup-state.json');
+  symlinkSync(join(config, 'missing', 'state.json'), link);
+  const res = setup('--yes');
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr + res.stdout, /dangling symlink/);
+  assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
+});
