@@ -18,6 +18,7 @@ D/
     threads/<name>.md      one file per piece of work
     journal/<date>-<session>.md  autosave, append-only, one file per session per day
     inbox.md               proposals waiting for a yes or no
+    inbox.seq              the last inbox id handed out, `<date> <n>`: ids are never reused
     parked.md              parked ideas when there is no repo or rodu workspace
     .index/                search cache, rebuilt from the files, never edited
   domains/_unsorted/journal/<date>-<session>.md   journal while the domain is unknown

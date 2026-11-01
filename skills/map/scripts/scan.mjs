@@ -182,9 +182,9 @@ function write(d, commit, g, prev, others) {
   if (gone.size) {
     S.withLock(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
-      let n = Math.max(0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
+      const nextId = S.inboxIds(d, inbox, date);
       const items = [...gone].filter((id) => !asked.has(id)).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
-      S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: `${date}-${++n}`, asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
+      S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: nextId(), asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
     });
   }
   let refused = 0;

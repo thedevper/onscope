@@ -351,6 +351,20 @@ export function writeInbox(d, items) {
 
 export const inboxFile = (d) => join(domainDir(d), 'inbox.md');
 
+// The next inbox id of the day, `<date>-<n>`, never reused: n goes past every item in the inbox and past the
+// last id handed out (kept in `inbox.seq` as `<date> <n>`), so an answered item's id does not come back when
+// the inbox empties. Call it under the inbox lock; each call records the id it hands out.
+export function inboxIds(d, inbox, date) {
+  const seqFile = join(domainDir(d), 'inbox.seq');
+  const [sd, sn] = readText(seqFile).trim().split(' ');
+  let n = Math.max(0, sd === date ? Number(sn) || 0 : 0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
+  return () => {
+    n++;
+    writeText(seqFile, `${date} ${n}\n`);
+    return `${date}-${n}`;
+  };
+}
+
 // Sessions that asked an item (`asked_by: [s1, s2]`); a proposal made without a session counts as "nosession".
 export const askedBy = (item) => [...new Set(String(item.asked_by ?? '').replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean))];
 
