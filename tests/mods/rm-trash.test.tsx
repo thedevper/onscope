@@ -337,3 +337,18 @@ test('at HOME or / a writer is denied only when a path names or reaches the conf
   expect(text(await $.tool.call({ tool: 'Bash', command: 'cp /tmp/a /tmp/b' }))).toContain('Nothing was changed')
   expect([...ran]).toEqual([])
 })
+
+test('at HOME or / an extraction or recursive copy into that folder itself is denied', async ($, on) => {
+  const w: World = {}
+  const ran = world(on, w)
+  for (const cwd of ['/home/test', '/']) {
+    w.cwd = cwd
+    const denied = ['tar -xf /tmp/x.tar', 'tar xzf /tmp/x.tgz', 'tar --extract -f /tmp/x.tar', 'tar -xf /tmp/x.tar -C /', `tar -xf /tmp/x.tar -C ${cwd}`, 'unzip -o /tmp/x.zip', 'unzip /tmp/x.zip -d /', 'ditto -x -k /tmp/x.zip .', 'cp -r /tmp/x/. .', 'cp -R /tmp/x/ ./', 'cp -a /tmp/x/. /home', 'rsync -a /tmp/x/ .', 'ditto /tmp/x .', 'cp -r -t . /tmp/x/a']
+    for (const command of denied) expect(`${cwd}: ${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+    expect([...ran]).toEqual([])
+    const allowed = ['tar -xf x.tar -C /tmp/out', 'cp -r a b', 'tar -tf /tmp/x.tar', 'tar -cf /tmp/out.tar notes', 'unzip -l /tmp/x.zip', 'rsync -a /tmp/x/ backup/', 'cp a .']
+    for (const command of allowed) await $.tool.call({ tool: 'Bash', command })
+    expect([...ran]).toEqual(allowed)
+    ran.length = 0
+  }
+})

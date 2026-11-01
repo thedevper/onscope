@@ -321,7 +321,7 @@ const GIT_WRITES = /^(init|pull|clone|checkout|restore|reset|merge|rebase|apply|
 // The folders that writers in the line work in, following cd, pushd and popd from `cwd` (as the
 // secret scan does), with tar -C, unzip -d and git -C. undefined stands for a folder that cannot be
 // known (cd to an expansion, cd -). Each comes with the writer's words after its name.
-type Writer = { dir: string | undefined; args: Word[] }
+type Writer = { name: string; dir: string | undefined; args: Word[] }
 export function writerFolders(command: string, cwd: string | undefined, home: string | undefined): Writer[] {
   let dir = cwd
   const stack: (string | undefined)[] = []
@@ -355,11 +355,11 @@ export function writerFolders(command: string, cwd: string | undefined, home: st
         if (t[k] === '-C') at = args[k + 1]?.dyn ? undefined : reach(at ?? dir, t[k + 1] ?? '', home)
         k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(t[k] as string) ? 2 : 1
       }
-      if (GIT_WRITES.test(t[k] ?? '')) out.push({ dir: at === null ? dir : at, args })
+      if (GIT_WRITES.test(t[k] ?? '')) out.push({ name, dir: at === null ? dir : at, args })
       continue
     }
     const at = /tar$/.test(name) ? valueOf(/^(-C|--directory)(=|$)/) : name === 'unzip' ? valueOf(/^-d$/) : null
-    out.push({ dir: at === null ? dir : at, args })
+    out.push({ name, dir: at === null ? dir : at, args })
   }
   return out
 }
@@ -404,7 +404,7 @@ async function writesNearData($: EngineInterface, command: string, data: string 
   const configs = await both(config)
   const under = (d: string, root: string) => d === root || d.startsWith(root.endsWith('/') ? root : `${root}/`)
   const named = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
-  for (const { dir, args } of writerFolders(command, await $.session.cwd(), home)) {
+  for (const { name, dir, args } of writerFolders(command, await $.session.cwd(), home)) {
     if (dir === undefined) {
       if (/onscope|claude|home|xdg|~/i.test(command)) return true
       continue
@@ -412,6 +412,20 @@ async function writesNearData($: EngineInterface, command: string, data: string 
     const here = await both(dir)
     if (!here.some(r => datas.some(d => under(d, r)))) continue
     if (here.some(r => configs.some(c => under(r, c)))) return true
+    // Above the config folder: an extraction into this folder itself (tar -x, unzip; -C and -d
+    // are already applied to dir), or a recursive copy or sync whose destination is a folder above
+    // the config folder, can bring in .claude/onscope/safety.json from inside the source.
+    const t = args.map(a => a.t)
+    const flags = t.filter(a => a.startsWith('-'))
+    if (/tar$/.test(name) && (flags.some(f => /^-[a-zA-Z]*x/.test(f) || /^--(extract|get)$/.test(f)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(t[0] ?? ''))) return true
+    if (name === 'unzip' && !flags.some(f => /^-[a-zA-Z]*[lvtzZ]/.test(f))) return true
+    if ((name === 'cp' && flags.some(f => /^-[a-zA-Z]*[rRa]/.test(f) || /^--(recursive|archive)$/.test(f))) || name === 'rsync' || name === 'ditto') {
+      const k = t.findIndex(a => a === '-t' || a.startsWith('--target-directory'))
+      const word = k >= 0 ? (t[k]?.includes('=') ? { t: t[k].slice(t[k].indexOf('=') + 1), dyn: !!args[k]?.dyn } : args[k + 1]) : [...args].reverse().find(a => !a.t.startsWith('-'))
+      if (!word || word.dyn) return true
+      const dest = reach(dir, word.t, home)
+      if (!dest || (await both(dest)).some(r => datas.some(d => under(d, r)))) return true
+    }
     for (const a of args) {
       if (a.t.startsWith('-') && !a.t.includes('=')) continue
       const text = a.t.slice(a.t.indexOf('=') + 1)
