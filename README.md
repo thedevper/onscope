@@ -16,7 +16,7 @@ A plugin cannot ship permission rules, so `/setup` writes them into your own `se
 - **default:** commits run without asking; `git push` asks until you switch it.
 - **owner:** commits and plain `git push` run without asking. Force push stays blocked.
 
-It also adds auto-mode rules: no spending money (a hard line), no production changes unless your own message says `FULL CONTROL <project>`, no permanent deletes of your files (move them to the Trash instead), and nobody else's uncommitted work is swept up. Claude shows the exact diff first and writes only after your yes. The write is atomic and validated, keeps every key it does not manage (including `"$defaults"`), and leaves a backup at `settings.json.onscope-backup`. These rules stay in your settings if you remove the plugin; delete them by hand or restore the backup.
+It also adds auto-mode rules: no spending money (a hard line), no production changes unless your own message says `FULL CONTROL <project>`, no permanent deletes of your files (move them to the Trash instead), and nobody else's uncommitted work is swept up. Claude shows the exact diff first and writes only after your yes. The write is atomic and validated, keeps every key it does not manage (including `"$defaults"`), removes only entries it added itself, and keeps your original file once as `settings.json.onscope-backup` in the config dir. These rules stay in your settings if you remove the plugin; delete them by hand or restore the backup.
 
 ## rodu
 

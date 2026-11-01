@@ -25,6 +25,7 @@ D/
   queue/<id>.decision      the human decision for it (pane only)
   broker.json              broker config
   workers.json             worker registry
+  setup-state.json         settings entries /setup added
 ```
 
 ## domain.md
@@ -196,3 +197,11 @@ The broker acts only for session ids listed here. Every other session gets no ou
 }
 ```
 - Written by the master skill when it starts a worker (`claude --bg --name <name> --permission-mode default`); an entry is removed when the worker ends.
+
+## Setup record: setup-state.json
+The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
+```json
+{ "version": 1, "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
+```
+- Keys are `<section>.<list>` in settings.json; values are the exact entries.
+- Written atomically after settings.json, only with `--yes`.
