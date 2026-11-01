@@ -112,6 +112,8 @@ function command(it, scope, dir) {
     const add = it.install.marketplace ? `claude plugin marketplace add ${quote(it.install.marketplace)} && ` : '';
     return `${cd}${add}claude plugin install ${quote(it.install.plugin)} --scope ${scope}`;
   }
+  // A project's .claude or .claude/skills that is a link would send the copy somewhere else.
+  if (scope === 'project') for (const p of [join(dir, '.claude'), join(dir, '.claude', 'skills')]) if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) fail(`${p} is a link; install into a real folder`);
   // The resolved folder, the same one installed() and conflict() check, never the shell's guess.
   const dest = quote(scope === 'user' ? join(configDir(), 'skills') : join(dir, '.claude', 'skills'));
   const steps = ['d=$(mktemp -d)', `trap 'rm -rf "$d"' EXIT`, `git clone -q -- ${quote(it.source)} "$d"`, `git -C "$d" checkout -q --detach ${quote(it.ref)}`, `mkdir -p ${dest}`];
