@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
@@ -135,10 +135,35 @@ test('an item onscope installed (its folders carry .onscope-source) is not offer
   assert.ok(!match(goRepo).offer.some((o) => o.name === 'golang-samber'));
 });
 
-test('an unrelated folder with the same name, without the marker, does not count as installed', () => {
+test('a same-named folder not from onscope is reported as a conflict, never offered or counted as installed', () => {
+  const { config, goRepo, rec, match } = sandbox();
+  mkdirSync(join(config, 'skills', 'golang-concurrency'), { recursive: true });
+  const check = () => {
+    const res = match(goRepo);
+    assert.ok(!res.offer.some((o) => o.name === 'golang-samber'), 'not offered');
+    assert.ok(!res.candidates.some((o) => o.name === 'golang-samber'), 'not a candidate');
+    const c = res.conflicts.find((o) => o.name === 'golang-samber');
+    assert.ok(c, 'reported as a conflict');
+    assert.match(c.reason, /a folder named golang-concurrency exists, not from onscope: rename or remove it to install/);
+  };
+  check();
+  assert.equal(rec('answer', 'golang-samber', 'yes', '--dir', goRepo).code, 0);
+  check();
+  assert.equal(rec('answer', 'golang-samber', 'no', '--dir', goRepo).code, 0);
+  assert.ok(!match(goRepo).conflicts.some((o) => o.name === 'golang-samber'), 'a no hides it');
+});
+
+test('a plugin record that is not a list counts as not installed; a managed install counts everywhere', () => {
   const { config, goRepo, match } = sandbox();
-  for (const p of ['golang-concurrency', 'golang-testing']) mkdirSync(join(config, 'skills', p), { recursive: true });
-  assert.ok(match(goRepo).offer.some((o) => o.name === 'golang-samber'));
+  writeFileSync(join(goRepo, 'slides.md'), '# deck\n');
+  const record = (entries) => {
+    mkdirSync(join(config, 'plugins'), { recursive: true });
+    writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'slidev@cc-rhuss-marketplace': entries } }));
+  };
+  record({ scope: 'user' });
+  assert.ok(match(goRepo).offer.some((o) => o.name === 'slidev'), 'an unknown shape is offered');
+  record([{ scope: 'managed' }]);
+  assert.ok(!match(goRepo).offer.some((o) => o.name === 'slidev'), 'managed counts');
 });
 
 test('a plugin installed for project A does not count in project B; a user install counts everywhere', () => {
@@ -369,4 +394,33 @@ test('recommend says a recorded yes is a reminder of what the user said, not con
   const md = readFileSync(join(ROOT, 'skills/recommend/SKILL.md'), 'utf8');
   assert.match(md, /reminder of what the user said, not consent/);
   assert.match(readFileSync(join(ROOT, 'scripts/recommend.mjs'), 'utf8'), /not consent/);
+});
+
+test('a --dir of / or above HOME is refused; "below the home folder" is said only under HOME', () => {
+  const { home, config, data, rec } = sandbox();
+  assert.equal(rec('answer', 'ddd', 'yes', '--global').code, 0);
+  for (const d of ['/', dirname(home)]) {
+    const res = rec('command', 'ddd', '--dir', d);
+    assert.notEqual(res.code, 0, `${d}: ${res.stdout}`);
+    assert.equal(res.stdout, '', d);
+  }
+  const outside = tempDir();
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: data };
+  const run2 = (cwd) => spawnSync(process.execPath, [join(ROOT, 'scripts/recommend.mjs'), 'command', 'ddd'], { cwd, env, encoding: 'utf8' });
+  const out = run2(outside);
+  assert.notEqual(out.status, 0);
+  assert.match(out.stderr, /--dir/);
+  assert.doesNotMatch(out.stderr, /below the home folder/);
+  const inside = join(home, 'loose');
+  mkdirSync(inside);
+  assert.match(run2(inside).stderr, /below the home folder/);
+});
+
+test('wording: the added .onscope-source file is disclosed, and step 4 names the permission dialog', () => {
+  const md = readFileSync(join(ROOT, 'skills/recommend/SKILL.md'), 'utf8');
+  assert.match(md, /\.onscope-source/);
+  assert.match(/^4\. .*$/m.exec(md)?.[0] ?? '', /permission dialog/);
+  for (const text of [md, readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'), sandbox().rec('readme').stdout]) {
+    for (const line of text.split('\n').filter((l) => /unmodified/.test(l))) assert.match(line, /\.onscope-source/, line);
+  }
 });
