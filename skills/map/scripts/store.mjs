@@ -147,70 +147,88 @@ const readOr = (file, fallback = null) => {
   }
 };
 
-// A lock is stale when its holder process is gone, or after 10 minutes (pid reuse, another machine).
-function stale(lock, body) {
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const gone = (body) => {
   const pid = Number(String(body).split(' ')[0]);
-  if (Date.now() - mtime(lock) > 600_000) return true;
-  if (!Number.isInteger(pid) || pid <= 0) return Date.now() - mtime(lock) > 30_000;
+  if (!Number.isInteger(pid) || pid <= 0) return true;
   try {
     process.kill(pid, 0);
     return false;
   } catch (err) {
     return err.code === 'ESRCH';
   }
-}
+};
 
-// Move the lock aside under a unique name, then confirm it still held `body`. Only one process
-// can win the rename, so a lock is never removed on the strength of an old read. If it no longer
-// held `body`, it is put back.
-function claim(lock, body) {
-  const aside = `${lock}.${randomUUID()}.aside`;
-  try {
-    renameSync(lock, aside);
-  } catch {
-    return false;
-  }
-  if (readOr(aside) === body) {
-    rmSync(aside, { force: true });
-    return true;
-  }
-  try {
-    linkSync(aside, lock);
-  } catch {}
-  rmSync(aside, { force: true });
-  return false;
-}
-
-// Per-file lock: <file>.lock holds "<pid> <nonce>", created whole with link() so readers never
-// see it empty. A stale lock is taken over through claim(); release removes the lock only while
-// it still holds our nonce.
-export function withLock(file, fn) {
-  const lock = `${file}.lock`;
-  mkdirSync(dirname(file), { recursive: true });
-  const body = `${process.pid} ${randomUUID()}`;
-  const tmp = `${lock}.${randomUUID()}.new`;
+// Create `path` holding `body` atomically (link of a full temp file), so a reader never sees it empty.
+function create(path, body) {
+  const tmp = `${path}.${randomUUID()}.new`;
   writeFileSync(tmp, body);
-  const until = Date.now() + Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000);
   try {
-    for (;;) {
-      try {
-        linkSync(tmp, lock);
-        break;
-      } catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-      }
-      const held = readOr(lock);
-      if (held !== null && stale(lock, held) && claim(lock, held)) continue;
-      if (Date.now() > until) throw new Error(`${file} is locked by another session; try again`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 + Math.floor(Math.random() * 30));
-    }
+    linkSync(tmp, path);
+    return true;
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    return false;
   } finally {
     rmSync(tmp, { force: true });
+  }
+}
+
+// Every removal of a lock runs under its guard file, so "read the lock, then remove it" cannot
+// remove a lock that another process created in between. A guard is held for microseconds; it is
+// broken only when its holder is gone or it is older than 10 s.
+function guarded(lock, fn) {
+  const guard = `${lock}.guard`;
+  const body = `${process.pid} ${randomUUID()}`;
+  const until = Date.now() + 10_000;
+  while (!create(guard, body)) {
+    const held = readOr(guard);
+    const at = mtime(guard); // 0 when the guard was just released: not stale, try again
+    if (held !== null && at && (gone(held) || Date.now() - at > 10_000)) {
+      // One breaker per dead guard: the break token is named after the guard's nonce, so only one
+      // process wins it, and a nonce never comes back, so a late breaker finds nothing to remove.
+      const token = `${guard}.${held.split(' ')[1] || 'x'}.break`;
+      if (create(token, body)) {
+        if (readOr(guard) === held) rmSync(guard, { force: true });
+        rmSync(token, { force: true });
+      }
+      continue;
+    }
+    if (Date.now() > until) throw new Error(`${lock} guard is stuck; try again`);
+    pause(2);
   }
   try {
     return fn();
   } finally {
-    claim(lock, body);
+    if (readOr(guard) === body) rmSync(guard, { force: true });
+  }
+}
+
+const removeIf = (lock, body) => guarded(lock, () => readOr(lock) === body && (rmSync(lock, { force: true }), true));
+
+// Per-file lock: <file>.lock holds "<pid> <nonce>". A lock is stale when its holder process is gone,
+// or after 10 minutes (pid reuse, another machine); a stale one is removed under the guard and only
+// if it still holds what was judged stale. Release removes the lock only while it holds our nonce.
+export function withLock(file, fn) {
+  const lock = `${file}.lock`;
+  mkdirSync(dirname(file), { recursive: true });
+  const body = `${process.pid} ${randomUUID()}`;
+  const until = Date.now() + Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000);
+  while (!create(lock, body)) {
+    const held = readOr(lock);
+    const at = mtime(lock);
+    const age = Date.now() - at;
+    if (held !== null && at && (age > 600_000 || (gone(held) && (age > 30_000 || /^\d+ /.test(held))))) {
+      removeIf(lock, held);
+      continue;
+    }
+    if (Date.now() > until) throw new Error(`${file} is locked by another session; try again`);
+    pause(20 + Math.floor(Math.random() * 30));
+  }
+  try {
+    return fn();
+  } finally {
+    removeIf(lock, body);
   }
 }
 
@@ -240,10 +258,11 @@ export function nodeFile(d, id) {
 }
 
 // Facts ending between today and today+days, not struck through, across every domain.
-export function expiringFacts(days = 7, today = stamp().date) {
+export function expiringFacts(days = 7, today = stamp().date, tick = () => {}) {
   const last = addDays(today, days);
   const out = [];
   for (const d of listDomains()) {
+    tick();
     const dir = join(domainDir(d), 'nodes');
     for (const n of listFiles(dir)) {
       const text = readText(join(dir, n));
@@ -275,3 +294,12 @@ export function writeInbox(d, items) {
 }
 
 export const inboxFile = (d) => join(domainDir(d), 'inbox.md');
+
+// Sessions that asked an item (`asked_by: [s1, s2]`); a proposal made without a session counts as "nosession".
+export const askedBy = (item) => [...new Set(String(item.asked_by ?? '').replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean))];
+
+// An item is open for a session until 2 distinct sessions have asked it; a session that asked it keeps it.
+export function openFor(item, session) {
+  const by = askedBy(item);
+  return by.length < 2 || by.includes(sessionSlug(session));
+}

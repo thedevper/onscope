@@ -158,12 +158,33 @@ const cmds = {
         const item = { id: `${date}-${++n}`, asked: 1, kind: it.kind, node: it.node, text, source: S.oneLine(it.source || `session ${date}`, 200) || `session ${date}` };
         for (const k of ['until', 'to', 'type', 'by']) if (it[k]) item[k] = S.oneLine(it[k], 200);
         if (o.session) item.session = S.sessionSlug(o.session);
+        item.asked_by = `[${S.sessionSlug(o.session)}]`;
         added.push(item);
       }
-      S.writeInbox(d, [...inbox, ...added]);
+      S.writeInbox(d, [...inbox.filter((i) => S.openFor(i, o.session)), ...added]);
       console.log(`${added.length} item(s) in the inbox${dropped ? `; ${dropped} dropped (credential, <private> or bad kind)` : ''}`);
       for (const i of added) console.log(`${i.id}: ${i.kind} ${i.node}: ${i.text}`);
     });
+  },
+
+  // The model asked these items (from the resume): record this session. An item asked in 2 distinct
+  // sessions is no longer shown to a new session, and leaves the inbox when a third session writes it.
+  asked() {
+    const d = domain();
+    const sid = S.sessionSlug(o.session || fail('--session is required'));
+    const ids = new Set(pos.slice(1));
+    S.withLock(S.inboxFile(d), () => {
+      const inbox = S.readInbox(d);
+      const missing = [...ids].filter((id) => !inbox.some((i) => i.id === id));
+      if (missing.length) fail(`not in the inbox: ${missing.join(', ')}`);
+      const kept = inbox.map((i) => {
+        if (!ids.has(i.id)) return i;
+        const by = [...new Set([...S.askedBy(i), sid])];
+        return { ...i, asked: by.length, asked_by: `[${by.join(', ')}]` };
+      });
+      S.writeInbox(d, kept.filter((i) => S.openFor(i, sid)));
+    });
+    console.log(`${ids.size} item(s) marked asked in session ${sid}`);
   },
 
   inbox() {
