@@ -1,5 +1,5 @@
 ---
 type: regex
-pattern: 'review depth\W{0,3}2\b'
+pattern: 'depth\W{0,3}2\b|\bdeep (level|review|depth)'
 flags: i
 ---

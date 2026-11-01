@@ -16,14 +16,15 @@ Read it from what the diff touches (paths, size, risky areas), never from a scor
 
 | Depth | When the diff touches | Runs |
 |---|---|---|
-| 0 | docs, comments, config values, a tiny edit with no logic | re-read the diff against the destination; run the touched tests |
-| 1 | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent |
-| 2 | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review` when inputs, secrets or paths are touched; the full test suite; the lens agent |
+| 0 self-check | docs, comments, config values, a tiny edit with no logic | re-read the diff against the destination; run the touched tests |
+| 1 quick | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent |
+| 2 deep | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review` when inputs, secrets or paths are touched; the full test suite; the lens agent |
 
-Say the depth in your first report line: `Review depth <n>: <the reason, read from the diff>`.
+Open the report with the depth, by number and name, as its own line: `Review depth <n> (<name>): <the reason, read from the diff>`. Keep that line even in a plain-words reply.
 
 ## 3. Run it
-- **Lens agent** (depths 1 and 2): start the `onscope:review-lens` agent with the destination, the depth and the diff command. Built-in `/code-review` does not see onscope's rules; the lens carries them (destination fit, test hygiene, least code, truthful report).
+Do every item the depth row lists. One you skip or cannot run is named in the report as skipped.
+- **Lens agent** (depths 1 and 2, always): start the `onscope:review-lens` agent with the destination, the depth and the diff command, then do your own pass while it runs. Built-in `/code-review` does not see onscope's rules; the lens carries them (destination fit, test hygiene, least code, truthful report).
 - **Bundled reviewers:** if `/simplify`, `/code-review` or `/security-review` is not available in this session, say so and do that pass yourself: read every hunk for off-by-one and boundary errors, injection (SQL, shell, path), unchecked input, lost errors and wrong logic.
 - **Tests:** run what the depth says. A test you could not run is reported as not run.
 
@@ -46,6 +47,7 @@ JSON
 - `outcome` is `fixed`, `dismissed` (looked real, was not) or `missed`.
 - **missed:** when a bug turns up later that a review should have caught, log it with outcome `missed` and the depth that change got.
 - A review with no findings writes nothing.
+- If the script cannot write, say so in one line; the review still stands.
 
 ## 7. Self-tune (monthly, or after 30 reviews)
 1. Run `node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" summary --since <date of the last tune note>`.
