@@ -22,6 +22,8 @@ D/
     .index/                search cache, rebuilt from the files, never edited
   domains/_unsorted/journal/<date>-<session>.md   journal while the domain is unknown
   safety.json              safety switches and their history
+  safety.pending.json      previews waiting for the owner's yes, per session, and one-shot set tokens
+  safety.confirmed.json    owner-yes marks (scripts/safety-confirm.mjs)
   queue/<id>.json          a pending permission request (broker)
   queue/<id>.decision      the human decision for it (pane only)
   broker.json              broker config
@@ -180,15 +182,24 @@ One switch per safety line, per scope, plus a log of every change.
     "domain:shop-demo": { "production": "auto" }
   },
   "log": [
-    { "at": "2026-11-01T10:15:00+07:00", "scope": "repo:shop-demo-api", "line": "push", "from": "ask", "to": "auto", "by": "owner message" }
+    { "at": "2026-11-01T10:15:00+07:00", "scope": "repo:shop-demo-api", "line": "push", "from": "ask", "to": "auto", "by": "owner yes", "request": "<id>" }
   ]
 }
 ```
 - **Values:** `ask` (default), `auto` (don't ask), `off`.
 - **Lines:** `commit`, `push`, `production`, `secret-scan`, `rm-trash`, `sandbox`.
-- **Scopes:** `global`, `repo:<folder name>`, `domain:<domain>`. The most specific scope wins.
+- **Lines** come from one list, `scripts/safety-lines.mjs`, which the scripts and the rm-trash mod import.
+- **Scopes:** `global`, `repo:<real path of the repo's .git folder>` (shared by its worktrees), `domain:<domain>`. The most specific scope wins.
 - `FULL CONTROL <project>` = `production: auto` for that domain.
-- **Only the owner's own chat message changes a switch.** `by` is always `owner message`; there is no other writer.
+- **Only the owner's own chat message loosens a switch.** `by` is `owner yes` for `auto`/`off` and `owner` for a change back to `ask`. A loosening entry counts only when its `request` matches a used mark in `safety.confirmed.json`; a hand-edited entry is ignored.
+- **The yes, step by step:**
+  1. `safety.mjs preview` prints `confirm <line> <value> <scope> (request <id>)`; the id carries a random nonce. The secret-scan PreToolUse hook records the preview in `safety.pending.json` under the session that ran it.
+  2. On the next prompt in that session, `journal.mjs` (UserPromptSubmit) calls `confirmPrompt`. It writes a mark `{request, scope, line, to, session, at}` only when the prompt is a short yes and Claude's last reply in the transcript holds that confirm line and id. Any prompt clears the pending entry.
+  3. No mark is written for a session listed in `workers.json` (as a worker or as its master), when `workers.json` cannot be read, or when `ONSCOPE_MASTER`/`ONSCOPE_CLAIM` is set.
+  4. The PreToolUse hook leaves a one-shot token for the exact `set` arguments and session. `set --yes` takes an unused mark from that session for exactly that request, waiting up to 3 s, or exits 2.
+- **`safety.mjs show --json --cwd <dir>`** prints `{cwd, scopes, top, lines: {<line>: {value, scope}}}`; `top` is the repo top folder, or null for no repo or a repo at HOME. The rm-trash mod reads switches only through it; a failure or a non-zero exit keeps the rewrite on.
+- **Shared readers:** `scripts/shell-words.mjs` (no imports) splits a Bash line into commands and words for the secret scan and the mod: redirects (`>`, `>>`, `>|`, `&>`, `n>`), pipes (`|`, `|&`), here-documents and here-strings (kept in `body`), ANSI-C `$'…'` decoded, and word flags `dyn`, `sub`, `glob`, `br`. Every git call the scan, `safety.mjs` and the mod make starts with `GIT_SAFE` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks`, in `safety-lines.mjs`).
+- **rm-trash guard:** in `D` only a read set runs; elsewhere a command outside it is denied when a word resolves into `D` (by text or real path, after expanding HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD); in the config folder git may not bring in a tree holding `onscope/`, run an alias or set a config key outside a short allowlist. Known limits: `skills/safety/SKILL.md`.
 - `/setup` mirrors switches into native settings (`autoMode` prose, `permissions.ask`, `sandbox.enabled`).
 
 ## Broker queue: queue/<id>.json and queue/<id>.decision
