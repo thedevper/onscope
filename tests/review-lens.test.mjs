@@ -9,17 +9,50 @@ const frontmatter = (text) => /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? '';
 const field = (fm, key) => new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1].trim();
 
 // S9: built-in /code-review ignores the injected rules page, so the lens prompt must carry the
-// rules a review judges by, word for word as the rules page states them.
-const LENS_RULES = [/^3\. /, /^4\. /, /\*\*Anchor:\*\*/, /\*\*Park\*\*/, /\*\*Check\*\*/, /^6a\. /, /^7\. /, /^10\. /];
+// rules a review judges by, word for word. rules.md marks them with <!-- lens -->; until that
+// marker lands there, the same lines are picked by pattern.
+const MARK = '<!-- lens -->';
+const FALLBACK = [/^3\. /, /^4\. /, /\*\*Anchor:\*\*/, /\*\*Park\*\*/, /\*\*Check\*\*/, /^6a\. /, /^7\. /, /^10\. /];
+const strip = (l) => l.replace(MARK, '').trim();
 
-test('the review-lens prompt carries the rules a review judges by, verbatim', () => {
-  const rules = read('rules/rules.md').split('\n').map((l) => l.trim());
+function carriedRules(rulesText) {
+  const lines = rulesText.split('\n').map((l) => l.trim());
+  const marked = lines.filter((l) => l.includes(MARK)).map(strip);
+  if (marked.length) return marked;
+  return FALLBACK.map((re) => lines.find((l) => re.test(l)) ?? assert.fail(`rules.md has a line for ${re}`));
+}
+
+// The rule lines in the lens: the list under "## The rules you judge by".
+function lensRuleLines(lensText) {
+  const section = /## The rules you judge by\n([\s\S]*?)\n## /.exec(lensText)?.[1] ?? '';
+  return section.split('\n').map((l) => l.trim()).filter((l) => /^(\d+a?\.|-) /.test(l));
+}
+
+function checkDrift(rulesText, lensText) {
+  for (const line of carriedRules(rulesText)) assert.ok(lensText.includes(line), `review-lens.md carries: ${line}`);
+  const rules = rulesText.split('\n').map(strip);
+  const lines = lensRuleLines(lensText);
+  assert.ok(lines.length > 0, 'the lens lists its rules');
+  for (const line of lines) assert.ok(rules.includes(line), `rules.md still says: ${line}`);
+}
+
+test('the lens carries every lens rule verbatim, and every lens rule line is in rules.md', () => {
+  checkDrift(read('rules/rules.md'), read('agents/review-lens.md'));
+});
+
+test('with markers in rules.md, the marked lines are the list', () => {
   const lens = read('agents/review-lens.md');
-  for (const re of LENS_RULES) {
-    const line = rules.find((l) => re.test(l));
-    assert.ok(line, `rules.md has a line for ${re}`);
-    assert.ok(lens.includes(line), `review-lens.md carries: ${line}`);
-  }
+  const marked = read('rules/rules.md')
+    .split('\n')
+    .map((l) => (FALLBACK.some((re) => re.test(l.trim())) ? `${l} ${MARK}` : l))
+    .join('\n');
+  assert.doesNotThrow(() => checkDrift(marked, lens));
+  const extra = marked.replace(/^(11\. .*)$/m, `$1 ${MARK}`);
+  assert.throws(() => checkDrift(extra, lens), /carries: 11\./);
+  const stale = lens.replace('**Report truthfully.**', '**Report honestly.**');
+  assert.throws(() => checkDrift(marked, stale), /carries|still says/);
+  const invented = lens.replace('## Lenses', '- **Invented** a rule rules.md never had.\n\n## Lenses');
+  assert.throws(() => checkDrift(marked, invented), /still says: - \*\*Invented\*\*/);
 });
 
 test('review-lens is a read-only Sonnet agent', () => {
