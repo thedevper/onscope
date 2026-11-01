@@ -1163,3 +1163,41 @@ test('a stalled worker is re-checked at most every 30 s for its journal, branch 
   expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
   await ui.unmount()
 })
+
+test('a request that cannot be read for a moment never lets its worker pass for stalled', async ($, on) => {
+  const path = Object.keys(request())[0]!
+  const w = world(on, stale({ [path]: { unreadable: true, mtimeMs: NOW }, ...FIVE }), { agents: AGENTS.map(a => ({ ...a, status: 'busy', state: 'working' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  Object.assign(w.files, request())
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง')
+  await ui.unmount()
+  expect(stallToasts(w).filter(t => t.includes('worker-2'))).toEqual([])
+})
+
+test('during a stall a known waiting state, or leaving a listing that worked, ends the episode; an unknown state keeps it', async ($, on) => {
+  const w = world(on, stale())
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const as = (state: string, status: string) => AGENTS.map(a => (a.name === 'worker-3' ? { ...a, state, status } : a))
+  const row3 = async () => {
+    const ui = await $.ui.mount(pane('terminal'))
+    const r = await rowOf(ui, 'worker-3')
+    await ui.unmount()
+    return r
+  }
+  w.live.agents = as('mystery', 'mystery')
+  await w.clock.advance(6_000)
+  expect(await row3()).toContain('ค้าง')
+  w.live.agents = as('waiting', 'blocked')
+  await w.clock.advance(6_000)
+  expect(await row3()).not.toContain('ค้าง')
+  w.live.agents = AGENTS
+  await w.clock.advance(6_000)
+  expect(stallToasts(w)).toHaveLength(2) // stalled again: a new episode
+  w.live.agents = AGENTS.filter(a => a.name !== 'worker-3')
+  await w.clock.advance(6_000)
+  expect(await row3()).not.toContain('ค้าง')
+})

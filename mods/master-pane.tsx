@@ -369,13 +369,15 @@ async function stallLimitMs($: EngineInterface, D: string): Promise<number> {
 }
 
 // The requests in the queue as `${session} ${worker}`, parsed again only when the listing changes.
+// undefined, and nothing kept, when a request could not be read: whose it is stays unknown.
 async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
   const sig = [...stems].sort().join()
   if (pendingMemo?.sig === sig) return pendingMemo.keys
   const keys = new Set<string>()
   for (const stem of stems) {
     const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
-    const req = typeof text === 'string' ? parseRequest(stem, text) : undefined
+    if (typeof text !== 'string') return undefined
+    const req = parseRequest(stem, text)
     if (req && typeof req !== 'string') keys.add(`${req.session} ${req.worker}`)
   }
   pendingMemo = { sig, keys }
@@ -388,11 +390,12 @@ async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
 // appears, the thread is done or parked, or the worker leaves the registry, never because the agents
 // state is unknown. The cheap signals (start, thread) are read every tick; the slow ones at most every
 // RECHECK_MS, and always afresh before an episode begins.
-async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], live: Agent[], stems: Set<string>, now: number) {
+async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], live: { list: Agent[]; error?: string }, stems: Set<string>, now: number) {
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
   const pending = await pendingOf($, D, stems)
+  if (!pending) return // a request that cannot be read may be any worker's: the stalls stand
   const config = D.slice(0, -'/onscope'.length)
   const slowRead = async (w: Worker, session: string) => {
     const clone = absDir(w.worktree)
@@ -413,13 +416,20 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     }
     let last = Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0)
     const began = stalls.get(w.name)
+    const agent = live.list.find(a => a.sessionId === session)
+    // A known waiting or finished state, or a worker missing from a listing that worked, ends an
+    // episode; an unknown or empty state, or a failed listing, keeps it (no flapping).
+    const over = live.error === undefined && (!agent || [agent.state, agent.status].some(v => v !== undefined && (isWaiting(v) || v === 'done')))
+    if (began !== undefined && over) {
+      stalls.delete(w.name)
+      continue
+    }
     if (began !== undefined) {
       const s = slow.get(w.name)
       if (last <= began) last = Math.max(last, (!s || now - s.checked >= RECHECK_MS ? await slowRead(w, session) : s).at)
       if (last > began) stalls.delete(w.name)
       continue
     }
-    const agent = live.find(a => a.sessionId === session)
     const state = agent?.state ?? agent?.status ?? ''
     if (!(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
     const s = slow.get(w.name)
@@ -471,7 +481,7 @@ async function tickNow($: EngineInterface) {
   }
   const threads = await listThreads($).catch(() => [] as Thread[])
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live.list, stems, await $.clock.now())
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live, stems, await $.clock.now())
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)

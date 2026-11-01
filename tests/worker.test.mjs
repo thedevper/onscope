@@ -202,6 +202,22 @@ test('a rollback whose registry entry cannot be removed says so and how to fix i
   assert.equal(existsSync(join(s.data, 'sessions', SESSION)), false, 'the claimed session marker is removed all the same');
 });
 
+test('a failed rollback never removes a tombstone of an ended worker with the same name, and still removes its own marker', () => {
+  for (const mode of ['nolookup corrupt', 'noid corrupt']) {
+    const s = setup();
+    writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));
+    mkdirSync(join(s.data, 'sessions'), { recursive: true, mode: 0o700 });
+    // Fresh tombstones (--end rewrote them a moment ago), one even starting with this run's short id.
+    const tombs = ['zz990000-0000-0000-0000-000000000001', 'ab12cd34-0000-0000-0000-00000000dead'];
+    for (const t of tombs) writeFileSync(join(s.data, 'sessions', t), JSON.stringify({ worker: 'worker-1', ended: '2026-11-02T10:00:00+07:00' }));
+    const res = run(s, BASE, { FAKE_MODE: mode, ONSCOPE_LOOKUP_TRIES: '1' });
+    assert.notEqual(res.code, 0, mode);
+    for (const t of tombs) assert.ok(existsSync(join(s.data, 'sessions', t)), `${mode}: tombstone ${t} kept`);
+    // With a short id, this run's own marker goes; without one, nothing is searched for.
+    assert.equal(existsSync(join(s.data, 'sessions', SESSION)), mode.includes('noid'), mode);
+  }
+});
+
 test('a rollback that cannot remove the session marker names the marker it kept', () => {
   const s = setup();
   writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));

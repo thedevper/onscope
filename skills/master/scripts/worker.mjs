@@ -679,20 +679,30 @@ try {
   if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
   const { session, error } = dropEntry();
   // The session is stopped, so its marker goes too. When the registry could not say which session it
-  // was, the marker is the one this run's claim wrote: it names this worker and is newer than the start.
+  // was, the marker is the one this run's claim wrote: its name starts with the short id claude --bg
+  // printed (no short id, no search), it names this worker and is newer than the start. A tombstone
+  // (`ended`, written by --end) is never removed: it keeps an ended session fail-closed.
+  const ours = (p) => {
+    try {
+      const m = readJson(p);
+      return m?.worker === o.name && !m.ended;
+    } catch {
+      return false;
+    }
+  };
   let marker = markerPath(session);
-  if (!marker) {
+  if (!marker && shortId) {
     const dir = join(D, 'sessions');
     for (const n of existsSync(dir) ? readdirSync(dir) : []) {
-      const p = markerPath(n);
+      const p = n.startsWith(shortId) ? markerPath(n) : null;
       try {
-        if (p && statSync(p).mtimeMs >= runStart - 2000 && readJson(p)?.worker === o.name) marker = p;
+        if (p && statSync(p).mtimeMs >= runStart - 2000 && ours(p)) marker = p;
       } catch {}
     }
   }
   let markerKept = '';
   try {
-    if (marker) rmSync(marker, { force: true });
+    if (marker && existsSync(marker) && ours(marker)) rmSync(marker, { force: true });
   } catch (err) {
     markerKept = `; session marker kept: ${marker} (${err.code ?? err.message})`;
   }
