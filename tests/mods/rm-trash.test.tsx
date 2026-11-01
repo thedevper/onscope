@@ -508,10 +508,10 @@ test('a nested claude inside sh -c, bash -c, eval, a here-string or xargs counts
 
 test('HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD expand before a word is read', async ($, on) => {
   const ran = world(on, { cwd: '/home/test' })
-  const runs = ['mkdir -p $HOME/tmp/x', 'node "${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs" status', 'export PATH="$HOME/bin:$PATH"', 'source "$HOME/.zshrc"', 'python3 "$CLAUDE_PROJECT_DIR/tools/a.py"', 'cd $HOME/proj && npm test', 'cd "$X" && ls', 'cd "$X" && make', 'cp "$PWD/a" /tmp/b']
+  const runs = ['mkdir -p $HOME/tmp/x', 'node "${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs" status', 'export PATH="$HOME/bin:$PATH"', 'source "$HOME/.zshrc"', 'python3 "$CLAUDE_PROJECT_DIR/tools/a.py"', 'cd $HOME/proj && npm test', 'cd "$X" && ls', 'cd "$X" && make', 'cp "$PWD/a" /tmp/b', 'cp "$CLAUDE_PROJECT_DIR/a-$N" /tmp']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
-  for (const command of ['cp x "$CLAUDE_CONFIG_DIR/onscope/safety.json"', 'cp x "${HOME}/config/onscope/s"', 'cp x "$HOME/$X"', 'cp x "$UNSET_DIR/safety.json"', 'cp x "${HOME:-/tmp}/y"', 'cd "$X" && cp a b', 'cd "$X" && cp a "$Y_ONSCOPE"', 'cd config && cp x "$PWD/onscope/s"']) {
+  for (const command of ['cp x "$CLAUDE_CONFIG_DIR/onscope/safety.json"', 'cp x "${HOME}/config/onscope/s"', 'cp x "$HOME/$X"', 'cp x "$UNSET_DIR/safety.json"', 'cp x "${HOME:-/tmp}/y"', 'cd "$X" && cp a b', 'cd "$X" && cp a "$Y_ONSCOPE"', 'cd config && cp x "$PWD/onscope/s"', 'cd config && tar -xf /tmp/x.tar -C "$PWD"']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual(runs)
@@ -522,7 +522,7 @@ test('read-only forms run in the config folder: /dev/null and fd copies, echo, s
   const runs = ['ls onscope 2>/dev/null', 'cat onscope/safety.json 2>&1 | head -5', 'echo done >&2', 'grep -r x . 2>/dev/null', 'sed -n 1,5p onscope/safety.json', "sed -n '/push/p' onscope/safety.json", "find . -name '*.json'", 'rg foo onscope', 'realpath onscope', 'readlink -f onscope', 'du -sh onscope', 'tree onscope', 'test -f onscope/safety.json && echo yes', "[ -d onscope ] && printf '%s\\n' ok", 'git log --oneline -3 -- onscope', 'git diff onscope', 'git show HEAD:onscope/safety.json', 'git status onscope', 'git grep x -- onscope', 'git -c core.quotepath=false log']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
-  for (const command of ["sed -n 'w /tmp/x' onscope/safety.json", 'sed -n 1p onscope/safety.json > onscope/x', "sed -n -e 1p -e 's/a/b/e' onscope/safety.json", 'sed -nf onscope/s.sed x', 'find onscope -delete', 'find onscope -fprint onscope/x', 'rg --pre=./x foo onscope', 'tree -o onscope/x onscope', 'echo x > onscope/safety.json', 'git diff --output=onscope/x', 'file -C -m onscope/m']) {
+  for (const command of ["sed -n 'w /tmp/x' onscope/safety.json", 'sed -n 1p onscope/safety.json > onscope/x', "sed -n -e 1p -e 's/a/b/e' onscope/safety.json", 'sed -nf onscope/s.sed x', 'sed -n -i 1p onscope/safety.json', 'find onscope -delete', 'find onscope -fprint onscope/x', 'rg --pre=./x foo onscope', 'tree -o onscope/x onscope', 'echo x > onscope/safety.json', 'git diff --output=onscope/x', 'file -C -m onscope/m']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual(runs)
@@ -537,13 +537,13 @@ test('every word counts, the program word and a wrapper\'s own words too', async
 })
 
 test('globs and braces outside the read set, and find -exec or xargs near the data folder, are denied', async ($, on) => {
-  const w: World = { cwd: CONFIG }
+  const w: World = { cwd: CONFIG, links: { '/work/dl': DATA } }
   const ran = world(on, w)
   for (const command of ['cp x on*/s', 'cp x o*', 'cp x {a,ons}cope/s']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   w.cwd = CWD
-  for (const command of [`find ${CONFIG} -name s -exec cp /tmp/e {} \\;`, `ls ${CONFIG} | xargs -I{} cp /tmp/e {}`, 'cp x /home/test/c*/o*/s*']) {
+  for (const command of [`find ${CONFIG} -name s -exec cp /tmp/e {} \\;`, `ls ${CONFIG} | xargs -I{} cp /tmp/e {}`, 'cp x /home/test/c*/o*/s*', 'cp x /work/{a,dl}/s', 'cp x /tmp/*onscope*']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
@@ -564,8 +564,8 @@ test('git in the config folder: aliases, -c, branch -u then rebase, checkout -, 
   w.cwd = CWD
   expect(text(await $.tool.call({ tool: 'Bash', command: 'git config --global core.hooksPath /tmp/h' }))).toContain('Nothing was changed')
   w.cwd = CONFIG
-  w.revs = { HEAD: [], '@{u}': ['onscope/safety.json'], '@{-1}': ['onscope/safety.json'], 'stash@{0}': [], 'stash@{0}^3': ['onscope/safety.json'] }
-  for (const command of ['git rebase', 'git checkout -', 'git switch -', 'git stash pop']) {
+  w.revs = { HEAD: [], '@{u}': ['onscope/safety.json'], '@{-1}': ['onscope/safety.json'], 'stash@{0}': [], 'stash@{0}^3': ['onscope/safety.json'], bad: [], 'bad^': ['onscope/safety.json'] }
+  for (const command of ['git rebase', 'git checkout -', 'git switch -', 'git stash pop', 'git revert bad']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual(runs)
