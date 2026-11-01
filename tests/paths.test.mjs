@@ -57,7 +57,7 @@ test('the documented trailing slash works; relative, root-level or id-less value
     assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: bad }).config, fallback, bad);
   }
   // A path with .. is normalised before it is read.
-  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(config, 'sub', '..', 'plugins', 'data', 'x') }).config, config);
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: config + '/sub/../plugins/data/x' }).config, config);
 });
 
 test('setup-state.json sits in the data dir', () => {
@@ -66,4 +66,20 @@ test('setup-state.json sits in the data dir', () => {
   const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
   const [state, data] = JSON.parse(res.stdout);
   assert.equal(state, join(data, 'setup-state.json'));
+});
+
+test('a relative or root CLAUDE_CONFIG_DIR is ignored, and a set one is normalised', () => {
+  const home = tempDir();
+  const fallback = join(home, '.claude');
+  for (const bad of ['relcfg', './relcfg', '/', '//']) assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: bad }).config, fallback, bad);
+  const config = join(home, 'example-config');
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config + '/sub/../' }).config, config);
+});
+
+test('an empty or relative HOME never gives a relative config dir', () => {
+  for (const home of ['', 'relhome']) {
+    const p = paths({ HOME: home });
+    assert.ok(p.config.startsWith('/'), `${JSON.stringify(home)} gave ${p.config}`);
+    assert.ok(p.data.startsWith('/'));
+  }
 });

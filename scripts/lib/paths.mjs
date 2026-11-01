@@ -1,6 +1,6 @@
 // Where onscope reads and writes. Every path comes from the environment so tests
 // can point HOME or CLAUDE_CONFIG_DIR at a temp dir.
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,19 +9,29 @@ export function pluginRoot() {
   return process.env.CLAUDE_PLUGIN_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 }
 
+// An absolute, normalised path that is not the filesystem root, or undefined. Every write
+// target is built from the config dir, so a relative value (it would follow each process's
+// cwd) or "/" is never used.
+function absDir(value) {
+  if (!value || !isAbsolute(value)) return undefined;
+  const dir = resolve(value);
+  return dir === dirname(dir) ? undefined : dir;
+}
+
 // The user's Claude Code config dir, honouring CLAUDE_CONFIG_DIR like Claude Code does. A hook
 // may run without CLAUDE_CONFIG_DIR (bg sessions drop env), but it always gets
 // CLAUDE_PLUGIN_DATA = <config>/plugins/data/<id>, so the config dir is read back from that.
 export function configDir() {
-  if (process.env.CLAUDE_CONFIG_DIR) return process.env.CLAUDE_CONFIG_DIR;
-  // Only an absolute path of that shape is trusted: settings.json is written into the result.
-  const raw = process.env.CLAUDE_PLUGIN_DATA;
-  if (raw && isAbsolute(raw)) {
-    const data = resolve(raw);
-    const config = dirname(dirname(dirname(data)));
-    if (basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins' && config !== dirname(config)) return config;
+  const set = absDir(process.env.CLAUDE_CONFIG_DIR);
+  if (set) return set;
+  const data = absDir(process.env.CLAUDE_PLUGIN_DATA);
+  if (data && basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins') {
+    const config = absDir(dirname(dirname(dirname(data))));
+    if (config) return config;
   }
-  return join(process.env.HOME || homedir(), '.claude');
+  // os.homedir() returns $HOME even when it is empty, so fall back to the account's home.
+  const home = absDir(process.env.HOME) ?? absDir(homedir()) ?? userInfo().homedir;
+  return join(home, '.claude');
 }
 
 export function settingsPath() {
