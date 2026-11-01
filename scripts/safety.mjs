@@ -333,47 +333,60 @@ function setUnlocked(args, write, key) {
     at = isoNow(); // after the wait for the yes: the entry's time is the one the mark is bound to
     bindMark(mark, at);
   }
-  next.switches[scope] = { ...next.switches[scope], [line]: value };
-  next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
-  const after = mirror(settings, next, line);
-  const oldText = seen ? JSON.stringify(settings, null, 2) : '';
-  const newText = JSON.stringify(after, null, 2);
-  const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-  console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
-  if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
-  if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
-  else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
-  if (!write) {
-    if (loosens) {
-      let asked;
-      try {
-        asked = propose({ request, scope, line, to: value }, key);
-      } catch (err) {
-        throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
-      }
-      if (!asked) {
-        console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
-        return;
-      }
-      console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
-    }
-    console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
-    return;
-  }
+  // From here on any failure gives the yes back and undoes what was written. Each undo step is tried on its
+  // own, so one failing never hides the original error or skips the next step.
   const file = safetyPath();
-  const before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  let before;
+  let wrote = false;
   try {
+    next.switches[scope] = { ...next.switches[scope], [line]: value };
+    next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
+    const after = mirror(settings, next, line);
+    const oldText = seen ? JSON.stringify(settings, null, 2) : '';
+    const newText = JSON.stringify(after, null, 2);
+    const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
+    console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
+    if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
+    if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
+    else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
+    if (!write) {
+      if (loosens) {
+        let asked;
+        try {
+          asked = propose({ request, scope, line, to: value }, key);
+        } catch (err) {
+          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+        }
+        if (!asked) {
+          console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+          return;
+        }
+        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
+      }
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
+      return;
+    }
+    before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
     mkdirSync(dirname(file), { recursive: true });
+    wrote = true;
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
   } catch (err) {
-    if (before === undefined) rmSync(file, { force: true });
-    else writeFileSync(file, before);
-    if (taken) bindMark(taken); // nothing was logged: the yes is not used up
+    if (wrote) {
+      try {
+        if (before === undefined) rmSync(file, { force: true });
+        else writeFileSync(file, before);
+      } catch {}
+    }
+    if (taken) {
+      try {
+        bindMark(taken); // nothing was logged: the yes is not used up
+      } catch {}
+    }
     throw err;
   }
-  console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

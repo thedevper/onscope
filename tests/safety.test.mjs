@@ -808,3 +808,24 @@ test('pending entries nothing will consume expire: armed previews and set tokens
   assert.deepEqual(Object.keys(p.sessions).sort(), ['freshArmed', 'liveProposed', 'trigger']);
   assert.deepEqual(Object.keys(p.sets), ['["fresh"]']);
 });
+
+// A set that fails after it took its yes: the yes comes back, and the error the owner sees is the first one.
+for (const [fixture, expected, label] of [['fail-second-safety-read.mjs', /EIO/, 'reading the file it is about to replace fails'], ['fail-safety-write-and-rollback.mjs', /EIO/, 'the write fails and so does its rollback']]) {
+  test(`a set whose step after the yes throws gives the yes back: ${label}`, () => {
+    const { repo, env, marksFile, safetyFile } = sandbox();
+    mkdirSync(join(safetyFile, '..'), { recursive: true });
+    const existing = JSON.stringify({ version: 1, switches: {}, log: [] });
+    writeFileSync(safetyFile, existing);
+    const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+    const session = `test-session-${fixture}`;
+    const pre = arm(env, args, session);
+    say(env, session, 'yes', transcript(pre.stdout));
+    const res = setAs({ ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', fixture)}` }, session, args);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, expected);
+    assert.doesNotMatch(res.stderr, /EROFS/, 'the original error, not the rollback\'s');
+    const [mark] = load(marksFile).marks;
+    assert.equal(mark.used, undefined, 'the yes is not used up');
+    assert.equal(readFileSync(safetyFile, 'utf8'), existing, 'safety.json is as it was');
+  });
+}
