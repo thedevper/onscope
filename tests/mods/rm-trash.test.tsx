@@ -465,7 +465,7 @@ test('workers.json and the switch files are known by resolved path; a project\'s
 test('in the data folder only cat, less, head, tail, ls, stat, wc, grep, diff, file and jq run, without redirects', async ($, on) => {
   const w: World = { cwd: DATA }
   const ran = world(on, w)
-  for (const command of ['echo x | tee notes', 'dd if=/tmp/x of=s', 'sed -i s/a/b/ notes', 'sed s/a/b/ notes', 'perl -e 1', 'truncate -s 0 notes', 'rm -f *', 'cat notes > copy', 'jq . safety.json > x.json', 'touch x', 'python3 tool.py', 'git status']) {
+  for (const command of ['echo x | tee notes', 'dd if=/tmp/x of=s', 'sed -i s/a/b/ notes', 'sed s/a/b/ notes', 'perl -e 1', 'truncate -s 0 notes', 'rm -f *', 'cat notes > copy', 'jq . safety.json > x.json', 'touch x', 'python3 tool.py', 'git status', 'make', 'npm install']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
