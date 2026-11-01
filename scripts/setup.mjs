@@ -215,7 +215,7 @@ function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    // A run that writes holds the settings lock (beside settings.json, so no folder is created for it) from its read to its last write, so a run that fails and rolls
+    // A run that writes holds the settings lock (beside settings.json; withLock creates the config folder if it is missing, as the write would) from its read to its last write, so a run that fails and rolls
     // back never removes the record or the backup of another run. A dry run writes nothing and takes none.
     if (process.argv.includes('--yes')) withLock(settingsPath(), main);
     else main();
