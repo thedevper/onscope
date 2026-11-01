@@ -829,3 +829,19 @@ for (const [fixture, expected, label] of [['fail-second-safety-read.mjs', /EIO/,
     assert.equal(readFileSync(safetyFile, 'utf8'), existing, 'safety.json is as it was');
   });
 }
+
+test('two yes prompts racing for one request make one mark', async () => {
+  const { repo, env, marksFile } = sandbox();
+  const session = 'test-session-double';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, session);
+  const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME, prompt: 'yes', transcript_path: transcript(pre.stdout) });
+  const slow = { PATH: process.env.PATH, ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'slow-transcript-read.mjs')}` }; // both read the pending entry before either clears it
+  const hook = () => new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'journal.mjs')], { env: slow });
+    p.on('close', resolve);
+    p.stdin.end(input);
+  });
+  assert.deepEqual(await Promise.all([hook(), hook()]), [0, 0]);
+  assert.equal(load(marksFile).marks.length, 1);
+});

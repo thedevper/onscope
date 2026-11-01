@@ -181,6 +181,7 @@ function record(entry, sid, input) {
   withLock(marksPath(), () => {
     const { marks, error } = loadMarks();
     if (error) return refuse(error, 'no yes was recorded');
+    if (marks.some((m) => m?.request === r.request)) return; // a double yes makes no second mark
     const logged = loggedRequests();
     const live = marks.filter((m) => !logged || m.used || logged.has(m.request) || Date.now() - Date.parse(m.at) < WINDOW);
     write(marksPath(), { marks: [...live, { ...r, session: sid, at: new Date().toISOString() }] });
