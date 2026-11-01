@@ -171,6 +171,7 @@ function write(d, commit, g, prev, others) {
     });
   }
   let refused = 0;
+  const unwritten = new Set();
   for (const id of new Set([...g.nodes.keys(), ...before])) {
     const seen = g.nodes.has(id);
     const file = fileOf(id);
@@ -181,18 +182,21 @@ function write(d, commit, g, prev, others) {
       const name = id.slice(id.indexOf(':') + 1);
       text ||= `---\nid: ${id}\ntype: ${g.nodes.get(id)}\ndomain: ${d}\naliases: []\nsource: scan@${commit}\nlinks: []\n---\n# ${name}\n\n## Facts\n`;
       text = setLinks(text, id, g.links.get(id) ?? [], commit, date, owned, theirs.links);
-      if (text === null) return;
+      if (text === null) return unwritten.add(id);
       const fm = S.frontmatter(text);
       if (String(fm.source).startsWith('scan@')) {
         if (seen) text = S.setFrontmatter(text, 'source', `scan@${commit}`);
         if (seen && fm.stale !== undefined) text = text.replace(/^stale:.*\n/m, '');
         if (gone.has(id)) text = S.setFrontmatter(text, 'stale', date);
       }
-      if (hasCredential(text)) refused++;
+      if (hasCredential(text)) refused++, unwritten.add(id);
       else S.writeText(file, text);
     });
   }
-  return refused;
+  // A node whose marks did not land stays in the saved state with its old links, so the next scan
+  // sees it as gone again and retries; otherwise it would never be marked.
+  const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id));
+  return { refused, kept, keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
 }
 
 function main() {
@@ -219,9 +223,9 @@ function main() {
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
       const g = build(top);
-      const refused = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
-      const links = [...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`));
-      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit, nodes: [...g.nodes.keys()], links } }));
+      const { refused, kept, keptLinks } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
+      const links = [...new Set([...[...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`)), ...keptLinks])];
+      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit, nodes: [...g.nodes.keys(), ...kept], links } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });
   } catch (err) {

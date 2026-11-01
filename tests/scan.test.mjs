@@ -262,6 +262,22 @@ test('a stale proposal is written once even when the scan runs again before the 
   assert.equal(proposals(), 1, 'deduped on the node and the scan@ source, not on the commit');
 });
 
+test('a gone node whose file could not be written is retried by the next scan, not forgotten', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  const good = readFileSync(file, 'utf8');
+  writeFileSync(file, good.replace(/^links:.*$/m, 'links: [x]')); // a hand-edited inline list the scan will not rewrite
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  assert.doesNotMatch(read1(s, 'module-migrations.md'), /^stale:/m);
+  writeFileSync(file, good); // the owner fixes the file
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
+});
+
 test('every node a scan marks stale is proposed, not only the first few', () => {
   const s = scaffold();
   for (let i = 1; i <= 7; i++) write(s.repo, `src/m${i}/x.ts`, `export const m${i} = ${i};\n`);
