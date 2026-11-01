@@ -16,12 +16,15 @@ import * as S from './store.mjs';
 // (and commit a string). Anything else is skipped, as if that repo had never been scanned.
 const sane = (e) => (e && typeof e === 'object' && !Array.isArray(e) && ['nodes', 'links', 'proposed'].every((k) => e[k] === undefined || (Array.isArray(e[k]) && e[k].every((x) => typeof x === 'string'))) && (e.commit === undefined || typeof e.commit === 'string') ? e : null);
 
-// A saved repo still counts only while its folder exists and lies under a folder bound to the domain: a repo
-// that was moved, deleted or unbound must not keep claiming nodes (gone detection) or keep its state.
+// A saved repo is dropped only when it is no longer under a folder bound to the domain (it was unbound or
+// moved out). One that is still bound but whose folder is missing (an unmounted volume) is kept as written
+// and still claims its nodes; the scan says so in scan.log.
 const tracked = (d, key) => {
   try {
     const r = S.real(key);
-    return existsSync(r) && S.domainFolders(d).some((f) => r === f || r.startsWith(f + sep));
+    if (!S.domainFolders(d).some((f) => r === f || r.startsWith(f + sep))) return false;
+    if (!existsSync(r)) log(`keep: ${key} is missing but still bound to ${d}; its saved state is kept for this scan`);
+    return true;
   } catch {
     return false;
   }

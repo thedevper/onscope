@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -592,4 +592,28 @@ test('a repo that was moved or unbound stops blocking gone detection and leaves 
   assert.equal(scan(s).code, 0);
   assert.match(read1(s, 'module-db.md'), /^stale: /m, 'the moved and unbound entries no longer claim module:db');
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(stateFile, 'utf8'))), [s.repo]);
+});
+
+test('a bound repo that is only missing for now (an unmounted volume) keeps its state and still claims its nodes', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const web = second(s);
+  write(web, 'src/lib/x.ts', 'export const x = 1;\n');
+  commitAll(web, 'web');
+  const scanWeb = () => run('skills/map/scripts/scan.mjs', { env: s.env, cwd: web });
+  assert.equal(scanWeb().code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  state[web].nodes.push('module:db'); // both repos had seen module:db
+  writeFileSync(stateFile, JSON.stringify(state));
+  const away = `${s.repo}-unmounted`;
+  renameSync(s.repo, away); // the volume is gone for now
+  git(web, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scanWeb().code, 0);
+  const after = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.ok(after[s.repo], 'the missing repo keeps its entry');
+  assert.doesNotMatch(read1(s, 'module-db.md'), /^stale:/m, 'module:db is still claimed by the repo that is away');
+  assert.doesNotMatch(map(s, 'inbox', 'shop').stdout, /module:db is gone/);
+  assert.match(logOf(s), /keep: .* is missing but still bound/);
+  renameSync(away, s.repo);
 });

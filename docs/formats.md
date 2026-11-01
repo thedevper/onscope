@@ -36,7 +36,7 @@ D/
                            `commit` is the last HEAD scanned. A scan that kept a gone node unwritten saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again or the node is retired (marked stale).
   scan/<domain>.json also: a state file that cannot be read or is not a JSON object skips the scan (one `skip:` line in the log) and is never rewritten.
   scan/<domain>.json entry shape: `commit` a string; `nodes`, `links`, `proposed` arrays of strings. An entry of another shape is skipped (another repo's) or read as a first scan (this repo's own); the next save replaces it.
-  scan/<domain>.json pruning: when a scan saves, entries of other repos whose folder is gone or no longer under a folder bound to the domain are dropped, and they no longer count when deciding that a node is gone.
+  scan/<domain>.json pruning: when a scan saves, entries of other repos that are no longer under a folder bound to the domain are dropped; one that is still bound but whose folder is missing (an unmounted volume) is kept as written, still claims its nodes, and the scan logs a `keep:` line, and they no longer count when deciding that a node is gone.
   scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
   scan/scan.log            one line per scan, skip, refused write or error
 
