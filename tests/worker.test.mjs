@@ -233,6 +233,18 @@ test('a rollback that leaves a malformed or ended session marker in place says s
   }
 });
 
+test('a failed rollback leaves a fresh marker of the same name alone when its session has another short id', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));
+  mkdirSync(join(s.data, 'sessions'), { recursive: true, mode: 0o700 });
+  const other = join(s.data, 'sessions', 'zz990000-1111-2222-3333-000000000004');
+  writeFileSync(other, JSON.stringify({ worker: 'worker-1' })); // live, not a tombstone, written just now
+  const res = run(s, BASE, { FAKE_MODE: 'nolookup corrupt', ONSCOPE_LOOKUP_TRIES: '1' });
+  assert.notEqual(res.code, 0);
+  assert.ok(existsSync(other), 'a marker of another session prefix stays');
+  assert.equal(existsSync(join(s.data, 'sessions', SESSION)), false, "this run's own marker goes");
+});
+
 test('a rollback that cannot remove the session marker names the marker it kept', () => {
   const s = setup();
   writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));

@@ -435,8 +435,9 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
       if (last > began) stalls.delete(w.name)
       continue
     }
-    // A request that cannot be read may be any worker's: no new stall starts while one fails.
-    if (!complete || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    // A request that cannot be read may be any worker's, and a thread that was not found (unreadable,
+    // or its listing failed) may be done, parked or asking: no new stall starts while either holds.
+    if (!complete || (w.thread && !thread) || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
     const s = slow.get(w.name)
     if (s && now - s.checked < RECHECK_MS && now - Math.max(last, s.at) < (await limit())) continue
     last = Math.max(last, (await slowRead(w, session)).at)

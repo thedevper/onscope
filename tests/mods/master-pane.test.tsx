@@ -68,7 +68,7 @@ const AGENTS = [
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string } = {}) {
-  const live = { agents: o.agents ?? AGENTS, listFails: false }
+  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>() }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -152,7 +152,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const under = (dir: string) => Object.entries(files).filter(([p]) => p.startsWith(`${dir}/`))
   on('fs.list', (_, e) => {
     listed.push(e.path)
-    if (live.listFails) throw new Error(`EIO ${e.path}`)
+    if (live.listFails || live.failPaths.has(e.path)) throw new Error(`EIO ${e.path}`)
     const seen = new Map<string, Entry>()
     for (const [path, f] of under(e.path)) {
       const [name, ...rest] = path.slice(e.path.length + 1).split('/')
@@ -1231,4 +1231,41 @@ test('the stall start and end read one state: state, else status', async ($, on)
   const ui = await $.ui.mount(pane('terminal'))
   expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
   await ui.unmount()
+})
+
+test('a thread that cannot be read starts no stall, even for a moment (its status may be done)', async ($, on) => {
+  const path = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, stale({ ...withStatus('checkout', 'done'), [path]: { unreadable: true, mtimeMs: OLD } }))
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  Object.assign(w.files, withStatus('checkout', 'done'))
+  await w.clock.advance(1_000)
+  expect(stallToasts(w)).toEqual([])
+})
+
+test('a thread listing that fails starts no stall', async ($, on) => {
+  const idle = AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' }))
+  const fresh = world(on, stale(FIVE), { agents: idle })
+  fresh.live.failPaths.add(`${DATA}/domains/shop-demo/threads`)
+  await $.session.start(START)
+  await fresh.clock.advance(1_000)
+  expect(stallToasts(fresh)).toEqual([])
+})
+
+test('an existing stall still ends on a real change while the thread listing fails', async ($, on) => {
+  const w = world(on, stale())
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  w.live.failPaths.add(`${DATA}/domains/shop-demo/threads`)
+  await w.clock.advance(2_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+  w.files['/work/shop-demo-web-workers/worker-3/.git/refs/heads/onscope/worker-3'] = { text: 'abc\n', mtimeMs: NOW + 3_000 }
+  await w.clock.advance(31_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  await ui.unmount()
+  expect(stallToasts(w)).toHaveLength(1)
 })
