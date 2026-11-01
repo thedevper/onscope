@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
@@ -133,5 +133,13 @@ test('--select project with a dotfiles repo at HOME: an explicit --dir wins, HOM
   const link = join(tempDir(), 'home-link');
   symlinkSync(home, link);
   assert.notEqual(compose('--use', 'onscope:owner', '--select', 'project', '--dir', link).code, 0);
+  assert.equal(existsSync(join(home, '.claude')), false);
+});
+
+test('--select project refuses a case-swapped HOME on a case-insensitive volume', (t) => {
+  const { home, compose } = sandbox();
+  const up = join(dirname(home), basename(home).toUpperCase());
+  if (up === home || !existsSync(up)) return t.skip('the temp volume is case-sensitive');
+  assert.notEqual(compose('--use', 'onscope:owner', '--select', 'project', '--dir', up).code, 0);
   assert.equal(existsSync(join(home, '.claude')), false);
 });

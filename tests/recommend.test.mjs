@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
@@ -437,4 +437,56 @@ test('every trigger grader matches only the onscope skill, never a same-named sk
     assert.ok(re.test(`"skill": "onscope:${name}"`) && re.test(`"skill": "${name}"`), c);
     assert.ok(!re.test(`"skill": "oh-my-claudecode:${name}"`), `${c}: another plugin's ${name} must not pass`);
   }
+});
+
+// The temp volume decides whether a case-swapped path names the same folder; probe it.
+function caseSwapped(p) {
+  const swapped = join(dirname(p), basename(p).toUpperCase());
+  return swapped !== p && existsSync(swapped) ? swapped : undefined;
+}
+
+test('a case-swapped HOME, HOME parent or path under HOME is no way past the HOME rules', (t) => {
+  const { home, config, data, rec } = sandbox();
+  const upHome = caseSwapped(home);
+  if (!upHome) return t.skip('the temp volume is case-sensitive');
+  mkdirSync(join(home, '.git'));
+  const loose = join(home, 'loose');
+  mkdirSync(join(loose, 'sub'), { recursive: true });
+  assert.equal(rec('answer', 'ddd', 'yes', '--global').code, 0);
+  for (const d of [upHome, caseSwapped(dirname(home)) ?? upHome]) {
+    const res = rec('command', 'ddd', '--dir', d);
+    assert.notEqual(res.code, 0, `${d}: ${res.stdout}`);
+    assert.equal(res.stdout, '', d);
+  }
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: data };
+  const walk = spawnSync(process.execPath, [join(ROOT, 'scripts/recommend.mjs'), 'command', 'ddd'], { cwd: join(upHome, 'loose', 'sub'), env, encoding: 'utf8' });
+  assert.notEqual(walk.status, 0, `took HOME's .git through a case-swapped cwd: ${walk.stdout}`);
+});
+
+test('the printed user install targets the same resolved skills folder that installed() checks', () => {
+  const { config, goRepo, rec } = sandbox();
+  assert.equal(rec('answer', 'golang-samber', 'yes', '--global').code, 0);
+  const out = rec('command', 'golang-samber', '--dir', goRepo).stdout;
+  assert.ok(out.includes(`mkdir -p '${join(config, 'skills')}'`), out);
+  assert.doesNotMatch(out, /CLAUDE_CONFIG_DIR/);
+});
+
+test('a dangling symlink where a skill installs counts as a conflict', () => {
+  const { config, goRepo, match } = sandbox();
+  mkdirSync(join(config, 'skills'), { recursive: true });
+  symlinkSync(join(config, 'nowhere'), join(config, 'skills', 'golang-concurrency'));
+  assert.ok(match(goRepo).conflicts.some((o) => o.name === 'golang-samber'));
+});
+
+test('a corrupt installed_plugins.json is said in one line and counts nothing as installed', () => {
+  const { config, goRepo, rec } = sandbox();
+  writeFileSync(join(goRepo, 'slides.md'), '# deck\n');
+  mkdirSync(join(config, 'plugins'), { recursive: true });
+  writeFileSync(join(config, 'plugins', 'installed_plugins.json'), '{ not json');
+  const res = rec('match', '--dir', goRepo);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stderr.trim().split('\n').length, 1, res.stderr);
+  assert.match(res.stderr, /installed_plugins\.json is not valid JSON.*counting no plugin as installed/);
+  assert.doesNotMatch(res.stderr, /\n\s+at /);
+  assert.ok(JSON.parse(res.stdout).offer.some((o) => o.name === 'slidev'));
 });
