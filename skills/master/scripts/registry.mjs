@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readJson, readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
+import { readJson, readJsonStrict, readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
 import { withLock } from '../../map/scripts/store.mjs';
 
@@ -31,8 +31,15 @@ export { isoLocal } from '../../../scripts/lib/time.mjs';
 export function updateRegistry(change) {
   const path = registryPath();
   return withLock(path, () => {
-    const reg = readRegistry();
-    reg.workers = change(reg.workers ?? []);
+    // Strict: a registry that cannot be read or is not {workers: [objects]} stops the write, so it is
+    // reported and kept, never replaced by an empty one (the broker's rule, scripts/broker.mjs).
+    const read = readJsonStrict(path);
+    const reg = read === undefined ? { version: 1, workers: [] } : read;
+    const ws = reg?.workers ?? [];
+    if (!reg || typeof reg !== 'object' || Array.isArray(reg) || !Array.isArray(ws) || !ws.every((w) => w && typeof w === 'object')) {
+      throw new Error(`${path} is malformed (it must be {"workers": [objects]}); fix or remove it`);
+    }
+    reg.workers = change(ws);
     writeJsonAtomic(path, reg);
     return reg;
   });

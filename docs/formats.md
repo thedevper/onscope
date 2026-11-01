@@ -326,7 +326,7 @@ claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources us
 When the owner signs, `git log --format=%h%x1f%G?%x1f%GT%x1f%GF%x1f%GK%x1f%GP base..tip` runs with the owner's program and verify files, `-c gpg.x509.program=/usr/bin/false` and `-c gpg.minTrustLevel=ultimate`. Every commit needs `%G?` = `G`; for openpgp `%GT` = `ultimate`; and one of `%GF`, `%GK`, `%GP` matching the owner's key (openpgp: `user.signingkey` as hex of 16 to 40 digits, the field ends with it; ssh: the key's SHA256 fingerprint, the field equals it). Otherwise the branch is refused with the reason and left to the owner. A passing check proves the commit was signed through the owner's agent, not that the owner wrote it.
 
 ## Worker registry: workers.json
-`D/workers.json`, written only by `skills/master/scripts/registry.mjs` (`updateRegistry`). Every read-modify-write holds the map store's lock (`withLock`, waits up to `ONSCOPE_LOCK_WAIT_MS`, default 5 s, then fails without writing). The broker acts only for session ids listed here (or marked, below). Every other session gets no output, so its native dialog stays.
+`D/workers.json`, written only by `skills/master/scripts/registry.mjs` (`updateRegistry`). Every read-modify-write holds the map store's lock (`withLock`, waits up to `ONSCOPE_LOCK_WAIT_MS`, default 5 s, then fails without writing) and reads the file strictly (`readJsonStrict`): a registry that cannot be read, is not JSON or is not `{workers: [objects]}` fails the write with that reason and is left as it is, never replaced by an empty one. The broker acts only for session ids listed here (or marked, below). Every other session gets no output, so its native dialog stays.
 ```json
 {
   "version": 1,

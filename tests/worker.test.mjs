@@ -654,6 +654,19 @@ test('concurrent registry writers all land (O_EXCL lock)', async () => {
   assert.equal(existsSync(`${s.registry}.lock`), false);
 });
 
+test('a registry that is not {workers: [objects]} is reported and left as it is, never replaced by an empty one', () => {
+  const s = setup();
+  const file = join(s.home, 'writer.mjs');
+  writeFileSync(file, `import { updateRegistry } from ${JSON.stringify(REGISTRY)};\nupdateRegistry((ws) => [...ws, { name: 'x', session: null }]);`);
+  for (const text of ['null', '[]', '{"workers": {}}', '{"workers": [1]}', '{"workers": [']) {
+    writeFileSync(s.registry, text);
+    const res = spawnSync(process.execPath, [file], { env: s.env, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, text);
+    assert.match(res.stderr, /workers\.json (is malformed|is not valid JSON)/, text);
+    assert.equal(readFileSync(s.registry, 'utf8'), text, `${text}: left as it is`);
+  }
+});
+
 test('a stale lock (over 30 s) is taken over; a fresh one makes the writer give up', () => {
   const s = setup();
   const lock = `${s.registry}.lock`;
