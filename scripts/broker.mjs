@@ -5,9 +5,10 @@
 //   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
 //   sandbox (skills/master/SKILL.md).
 // - Config comes from broker.json, never env (env does not reach hooks in --bg sessions).
-// - A bg worker has no one at its native dialog (spike S-b2: no output or exit 1 hangs it), so for a
-//   registered worker every failure answers deny. Never allow, never exit 2.
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeSync } from 'node:fs';
+// - A bg worker has no one at its native dialog (spike S-b2: no output or exit 1 hangs it), so a session
+//   onscope started (its registry entry, or its D/sessions/<id> marker written by the claim) gets a deny
+//   on every failure. Other sessions get no output. Never allow on a failure, never exit 2.
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
@@ -59,7 +60,14 @@ async function serve(input, worker, D) {
     } catch {
       continue;
     }
-    if (expires < now) for (const p of [f, f.replace(/\.json$/, '.decision')]) rmSync(join(queue, p), { force: true });
+    // Both the recorded expiry and the file's own age must agree, so a clock jump cannot sweep a live request.
+    let mtime;
+    try {
+      mtime = statSync(join(queue, f)).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (expires < now && mtime < expires) for (const p of [f, f.replace(/\.json$/, '.decision')]) rmSync(join(queue, p), { force: true });
   }
 
   const id = `${now}-${process.pid}`;
@@ -92,18 +100,26 @@ async function serve(input, worker, D) {
   }
 }
 
+const failed = (why) => `onscope broker could not queue this request (${why}). Record "waiting for approval" in your thread and carry on.`;
+let marked = false;
 try {
   const input = await readStdin();
   const D = dataDir();
-  const worker = input.session_id && (readJson(join(D, 'workers.json'))?.workers ?? []).find((w) => w.session === input.session_id);
+  // The marker is checked before the registry is parsed, so a corrupt registry still answers deny.
+  const plain = /^[A-Za-z0-9-]{1,100}$/.test(input.session_id ?? '');
+  marked = plain && existsSync(join(D, 'sessions', input.session_id));
+  const worker = plain && (readJson(join(D, 'workers.json'))?.workers ?? []).find((w) => w.session === input.session_id);
   if (worker) {
     try {
       await serve(input, worker, D);
     } catch (err) {
-      answer('deny', `onscope broker could not queue this request (${err.message}). Record "waiting for approval" in your thread and carry on.`);
+      answer('deny', failed(err.message));
     }
+  } else if (marked) {
+    answer('deny', failed('this worker is no longer in the registry'));
   }
 } catch (err) {
+  if (marked) answer('deny', failed(err.message));
   try {
     cleanup();
   } catch {}

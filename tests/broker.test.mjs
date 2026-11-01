@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -136,31 +136,39 @@ test('with no broker.json the timeout is 600 s', async () => {
   await done;
 });
 
-test('the queue folder is private (0700) and expired requests are swept at start', async () => {
+test('the queue folder is private (0700); requests expired by both their time and their mtime are swept', async () => {
   const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
   mkdirSync(s.queue, { mode: 0o755 });
+  const put = (id, expires, mtime) => {
+    writeFileSync(join(s.queue, `${id}.json`), JSON.stringify({ id, expires }));
+    if (mtime) utimesSync(join(s.queue, `${id}.json`), mtime, mtime);
+  };
   const old = '1700000000000-1';
-  writeFileSync(join(s.queue, `${old}.json`), JSON.stringify({ id: old, expires: '2023-11-14T22:23:20+00:00' }));
+  put(old, '2023-11-14T22:23:20+00:00', new Date('2023-11-14T22:13:20Z'));
   writeFileSync(join(s.queue, `${old}.decision`), 'deny\n');
   const live = '9999999999999-1';
-  writeFileSync(join(s.queue, `${live}.json`), JSON.stringify({ id: live, expires: '2286-11-20T17:46:39+00:00' }));
+  put(live, '2286-11-20T17:46:39+00:00');
+  // A clock jump: the expiry says past, but the file was written just now. Not swept.
+  const jumped = '1700000000001-2';
+  put(jumped, '2023-11-14T22:23:20+00:00');
   const { done } = start(s.env);
   await waitFor(() => !existsSync(join(s.queue, `${old}.json`)));
   assert.equal(statSync(s.queue).mode & 0o777, 0o700);
   await done;
-  assert.deepEqual(readdirSync(s.queue), [`${live}.json`], 'only the expired request and its decision are removed');
+  assert.deepEqual(readdirSync(s.queue).sort(), [`${jumped}.json`, `${live}.json`]);
 });
 
-// Fail-closed review. S-b2 (2026-11-01): in a bg worker a hook that prints nothing or exits 1 leaves the
+// Failure handling. S-b2 (2026-11-01): in a bg worker a hook that prints nothing or exits 1 leaves the
 // request on a native dialog nobody can answer, and the worker hangs. So:
-// - an unknown session keeps getting no output (its own dialog), never exit 2 (a block);
-// - a registered worker gets an explicit deny with a message on any error, never an allow.
+// - a session onscope started (registry entry, or its D/sessions/<id> marker) gets an explicit deny on
+//   any error, never an allow;
+// - any other session keeps getting no output (its own native dialog), never exit 2 (a block).
 function assertNoOutput(res, label) {
   assert.equal(res.stdout, '', `${label}: must print nothing`);
   assert.notEqual(res.code ?? res.status, 2, `${label}: exit 2 would block`);
 }
 
-test('fail-closed, registered worker: broken config or queue answers an explicit deny', () => {
+test('registered worker: broken config or queue answers an explicit deny', () => {
   const cases = {
     'broker.json is not JSON': setup({ config: '{' }),
     'broker.json timeout above 600 s': setup({ config: { version: 1, timeoutSeconds: 700, pollMs: 50 } }),
@@ -178,7 +186,7 @@ test('fail-closed, registered worker: broken config or queue answers an explicit
   }
 });
 
-test('fail-closed, unknown session: broken config gives no output; a corrupt registry exits 1 with no output', () => {
+test('session without a marker: broken config gives no output; a corrupt registry exits 1 with no output (native dialog)', () => {
   const bad = setup({ config: '{' });
   const res = spawnSync(process.execPath, [BROKER], { env: bad.env, input: request('someone-else'), encoding: 'utf8' });
   assertNoOutput(res, 'unknown session, bad config');
@@ -190,7 +198,23 @@ test('fail-closed, unknown session: broken config gives no output; a corrupt reg
   assert.match(res2.stderr, /onscope broker/);
 });
 
-test('fail-closed: a broker killed while waiting (hook timeout) prints nothing and leaves no request', async () => {
+test('session with a marker: a corrupt registry or a missing entry answers deny, never a hang', () => {
+  for (const workers of ['{"workers": [', { version: 1, workers: [] }]) {
+    const s = setup({ workers, config: FAST });
+    mkdirSync(join(s.data, 'sessions'), { recursive: true });
+    writeFileSync(join(s.data, 'sessions', SESSION), '{}');
+    const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request(), encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const d = decisionOf(res);
+    assert.equal(d.behavior, 'deny', JSON.stringify(workers));
+    assert.match(d.message, /onscope broker/);
+  }
+  const s = setup({ config: FAST });
+  const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request('../../etc/passwd'), encoding: 'utf8' });
+  assert.equal(res.stdout, '', 'an id that is not a plain session id is never used as a path');
+});
+
+test('a broker killed while waiting (hook timeout) prints nothing and leaves no request', async () => {
   const s = setup({ config: FAST });
   const { child, done } = start(s.env);
   await pending(s.queue);
@@ -200,7 +224,7 @@ test('fail-closed: a broker killed while waiting (hook timeout) prints nothing a
   assert.deepEqual(readdirSync(s.queue), []);
 });
 
-test('fail-closed: node missing means the hook command is not found and the hook does not block', () => {
+test('node missing: the hook command is not found and the hook does not block', () => {
   const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
   const [group] = hooks.PermissionRequest;
   const [h] = group.hooks;
