@@ -16,6 +16,7 @@ import { readStdin } from './lib/io.mjs';
 import { settingsPath } from './lib/paths.mjs';
 import { note } from './safety-confirm.mjs';
 import { shellWords } from './shell-words.mjs';
+import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
 // The scanner owns its patterns: vendor-prefixed shapes, then key = value, Bearer and a YAML key
@@ -122,7 +123,7 @@ function cleanEnv(extra = {}) {
 function git(ctx, args, ok = [0]) {
   const left = deadline - Date.now();
   if (left <= 0) throw new OutOfTime();
-  const fixed = ['-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
+  const fixed = [...GIT_SAFE, '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
   const res = spawnSync('git', [...fixed, ...args], { cwd: ctx.dir, env: cleanEnv(ctx.env), encoding: 'utf8', maxBuffer: MAX, timeout: Math.min(left, 15000) });
   if (res.error?.code === 'ETIMEDOUT' || (res.signal && Date.now() >= deadline - 5)) throw new OutOfTime();
   if (res.error?.code === 'ENOBUFS') return { tooLarge: true, text: '', status: 0 };

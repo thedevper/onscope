@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
-import { LINES, VALUES } from './safety-lines.mjs';
+import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
 export { LINES, VALUES };
@@ -93,7 +93,7 @@ export function domainFolders(name) {
 
 function rev(cwd, args, env = {}) {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
-  const res = spawnSync('git', ['rev-parse', '--path-format=absolute', ...args], { cwd, env: { ...clean, ...env }, encoding: 'utf8' });
+  const res = spawnSync('git', [...GIT_SAFE, 'rev-parse', '--path-format=absolute', ...args], { cwd, env: { ...clean, ...env }, encoding: 'utf8' });
   return res.status === 0 ? res.stdout.trim() : undefined;
 }
 

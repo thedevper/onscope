@@ -2,7 +2,7 @@
 // under test: a form the scanner does not fully understand scans everything.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { git, sandbox } from './secret-scan-helpers.mjs';
@@ -247,4 +247,18 @@ test('cd ~ and cd ~/<folder> follow the home folder', () => {
   const { home, stage, scan } = sandbox();
   stage('c.js', `${AWS}\n`);
   for (const cmd of ['cd ~/shop-demo-api && git commit -m x', 'cd ~ && cd shop-demo-api && git commit -m x', 'pushd ~/shop-demo-api && git commit -m x']) asks(scan(cmd, home), cmd);
+});
+
+test('every git call of the scan and of safety.mjs scopes starts with the shared GIT_SAFE options', () => {
+  const s = sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { commit: 'auto' } }) });
+  s.stage('ok.txt', 'fine\n');
+  const bin = join(s.home, 'bin');
+  mkdirSync(bin);
+  const log = join(s.home, 'git.log');
+  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  s.scan('git commit -m x', s.repo, { PATH: `${bin}:${process.env.PATH}` });
+  const calls = readFileSync(log, 'utf8').trim().split('\n');
+  assert.ok(calls.length > 1, calls.join('\n'));
+  for (const call of calls) assert.ok(call.startsWith('-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks '), call);
 });
