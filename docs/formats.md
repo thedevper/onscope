@@ -34,6 +34,8 @@ Side files next to a file the map script writes (threads, nodes, inbox.md, domai
   <file>.lock.guard                    held for microseconds while a lock is removed
   <file>.lock.guard.<nonce>.break      one process's claim to break a dead guard
   .<file>.<pid>.<random>.tmp           atomic-write temp file, renamed over the target
+  <file>.lock.<uuid>.new / <file>.lock.guard.<uuid>.new   a lock or guard being created, linked into place
+  journal/.<name>.<uuid>.moving        a stray journal file claimed for merging
 ```
 A lock or guard whose holder process is gone, or that is older than its limit, is broken. A leftover `.tmp` file is never read.
 `D` is outside `CLAUDE_PLUGIN_DATA`, so Claude Code does not delete it when the plugin is uninstalled, and `--keep-data` does not apply to it. Delete the folder by hand to remove onscope's data.
