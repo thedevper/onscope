@@ -86,7 +86,7 @@ test('hooks.json loads the one hooks module, mods/index.tsx, which registers eve
 
 test('the journal hook sees every file-editing tool, not only Edit and Write', () => {
   const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
-  const journal = (hooks.PostToolUse ?? []).find((e) => e.hooks?.some((h) => /journal\.mjs/.test(h.command)));
+  const journal = (hooks.PostToolUse ?? []).find((e) => e.hooks?.some((h) => /journal\.mjs/.test([h.command, ...(h.args ?? [])].join(' '))));
   assert.ok(journal, 'a PostToolUse entry runs journal.mjs');
   for (const tool of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash']) assert.ok(journal.matcher.split('|').includes(tool), tool);
 });
