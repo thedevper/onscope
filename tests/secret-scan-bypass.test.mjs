@@ -165,3 +165,10 @@ test('pinned: wrapper flag tables (nice -n takes a value; command -p does not) k
   writeFileSync(join(repo, 'untracked.txt'), `${AWS}\n`);
   for (const cmd of ['nice -n 5 git commit -m x', 'command -p git commit -m x', 'rtk git commit -m x']) assert.equal(scan(cmd).stdout, '', cmd);
 });
+
+test('brew, apt, man, which, npm and pip naming git never scan; npm exec git does', () => {
+  const { repo, scan } = sandbox();
+  writeFileSync(join(repo, 'untracked.txt'), `${AWS}\n`);
+  for (const cmd of ['brew info git', 'brew install git', 'apt-get install git', 'man git', 'which git', 'npm i git', 'pip install git']) assert.equal(scan(cmd).stdout, '', cmd);
+  asks(scan('npm exec -- git commit -m x'), 'npm exec runs git');
+});
