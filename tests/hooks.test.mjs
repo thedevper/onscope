@@ -77,5 +77,9 @@ test('hooks.json loads the one hooks module, mods/index.tsx, which registers eve
   assert.ok(existsSync(join(ROOT, 'hooks', modules[0])), 'the module path resolves from hooks/');
   const index = readFileSync(join(ROOT, 'mods', 'index.tsx'), 'utf8');
   const mods = readdirSync(join(ROOT, 'mods')).filter((n) => n.endsWith('.tsx') && n !== 'index.tsx');
-  for (const mod of mods) assert.match(index, new RegExp(`from '\\./${mod.replace('.tsx', '')}'`), `${mod} is registered`);
+  for (const mod of mods) {
+    const alias = new RegExp(`register as (\\w+) \\} from '\\./${mod.replace('.tsx', '')}'`).exec(index)?.[1];
+    assert.ok(alias, `${mod} is imported`);
+    assert.match(index, new RegExp(`\\b${alias}\\(on, options\\)`), `${mod} is called`);
+  }
 });
