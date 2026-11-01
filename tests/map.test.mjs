@@ -11,8 +11,8 @@ const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
 function setup() {
   const home = tempDir();
-  const data = join(home, 'data');
-  const env = { HOME: home, CLAUDE_PLUGIN_DATA: data };
+  const data = join(home, 'config', 'onscope');
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
   const map = (args, input = '', extra = {}) => run(MAP, { args, input, env: { ...env, ...extra } });
   const ok = (args, input) => {
     const res = map(args, input);
@@ -153,7 +153,7 @@ test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   assert.notEqual(map(['park', 'idea', '--cwd', nogit]).code, 0, 'no repo and no domain: refused');
   ok(['init', 'shop-demo']);
   ok(['park', 'reels series', '--cwd', nogit, '--domain', 'shop-demo', '--thread', 'promo']);
-  const data = join(home, 'data');
+  const data = join(home, 'config', 'onscope');
   assert.equal(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), `- [ ] ${today} reels series\n`);
   assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'promo.md'), 'utf8'), /## Parked\n- reels series \(card: parked\.md\)\n/);
 });

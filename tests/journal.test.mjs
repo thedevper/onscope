@@ -10,8 +10,8 @@ const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
 function setup() {
   const home = tempDir();
-  const data = join(home, 'data');
-  return { home, data, env: { HOME: home, CLAUDE_PLUGIN_DATA: data } };
+  const data = join(home, 'config', 'onscope');
+  return { home, data, env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') } };
 }
 
 function hook(env, input) {
@@ -93,6 +93,31 @@ test('the prompt is cut to 200 chars; bad or empty input exits 0 silently', () =
 test('an unwritable data dir still exits 0 with no output', () => {
   const home = tempDir();
   writeFileSync(join(home, 'file'), 'x');
-  const res = run('scripts/journal.mjs', { env: { HOME: home, CLAUDE_PLUGIN_DATA: join(home, 'file', 'data') }, input: JSON.stringify({ hook_event_name: 'Stop', session_id: 's', last_assistant_message: 'done' }) });
+  const res = run('scripts/journal.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'file', 'config') }, input: JSON.stringify({ hook_event_name: 'Stop', session_id: 's', last_assistant_message: 'done' }) });
   assert.deepEqual([res.code, res.stdout, res.stderr], [0, '', '']);
+});
+
+test('env-style secrets, Bearer headers and a pasted PEM key body never reach the journal (review HIGH)', () => {
+  const { data, env, home } = setup();
+  const v = 'Q'.repeat(20);
+  const pem = ['-----BEGIN ' + 'RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEA' + 'k'.repeat(40), 'm'.repeat(60), '-----END ' + 'RSA PRIVATE KEY-----'].join('\n');
+  const prompt = ['set these', 'DATABASE_PASS' + 'WORD=hunter2hunter', 'PGPASS' + 'WORD=Sup3rS3cretPw', 'AWS_SECRET_ACCESS_KEY=' + v, 'GITHUB_' + 'TOKEN=' + v, 'Authorization: Bear' + 'er ' + v, pem, 'then deploy'].join('\n');
+  hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: home, prompt });
+  const text = readFileSync(join(data, 'domains', '_unsorted', 'journal', `${today}-s.md`), 'utf8');
+  assert.doesNotMatch(text, /hunter2|Sup3r|QQQQ|MIIE|kkkk|mmmm|PRIVATE KEY/);
+  assert.match(text, /prompt {2}set these ⏎ then deploy\n$/);
+});
+
+test('a stray _unsorted journal left by a bind race is merged into the bound domain on the next event (review LOW)', () => {
+  const { data, env, home } = setup();
+  bindDomain(data, 'shop-demo', join(home, 'elsewhere'));
+  const dj = join(data, 'domains', 'shop-demo', 'journal');
+  const uj = join(data, 'domains', '_unsorted', 'journal');
+  mkdirSync(dj, { recursive: true });
+  mkdirSync(uj, { recursive: true });
+  writeFileSync(join(dj, `${today}-sess-r.md`), '09:00 prompt  moved by bind\n');
+  writeFileSync(join(uj, `${today}-sess-r.md`), '09:01 edit    landed after the move\n');
+  hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 'sess-r', cwd: home, prompt: 'next' });
+  assert.equal(existsSync(join(uj, `${today}-sess-r.md`)), false);
+  assert.deepEqual(lines(join(dj, `${today}-sess-r.md`)).map((l) => l.slice(6)), ['prompt  moved by bind', 'edit    landed after the move', 'prompt  next']);
 });

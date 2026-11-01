@@ -1,5 +1,5 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
@@ -65,14 +65,7 @@ const cmds = {
     const tail = `-${S.sessionSlug(o.session || fail('--session is required'))}.md`;
     const moved = S.journalFiles('_unsorted').filter((n) => n.endsWith(tail));
     mkdirSync(S.journalDir(d), { recursive: true });
-    for (const n of moved) {
-      const from = join(S.journalDir('_unsorted'), n);
-      const to = join(S.journalDir(d), n);
-      if (existsSync(to)) {
-        appendFileSync(to, readFileSync(from));
-        unlinkSync(from);
-      } else renameSync(from, to);
-    }
+    for (const n of moved) S.mergeJournal(join(S.journalDir('_unsorted'), n), join(S.journalDir(d), n));
     console.log(`session bound to ${d}; ${moved.length} journal file(s) moved`);
   },
 

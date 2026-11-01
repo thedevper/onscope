@@ -14,7 +14,7 @@ const rules = readFileSync(join(ROOT, 'rules', 'rules.md'), 'utf8').trim();
 
 function world() {
   const home = tempDir();
-  const data = join(home, 'data');
+  const data = join(home, 'config', 'onscope');
   const repo = join(home, 'work', 'shop-demo-api');
   const dom = (...p) => join(data, 'domains', 'shop-demo', ...p);
   mkdirSync(dom('threads'), { recursive: true });
@@ -22,7 +22,7 @@ function world() {
   mkdirSync(dom('nodes'), { recursive: true });
   writeFileSync(dom('domain.md'), `---\nname: shop-demo\nkind: tech\nfolders:\n  - ${repo}\n---\n# Shop Demo\n`);
   const start = (input = {}) => {
-    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_PLUGIN_DATA: data, CLAUDE_PLUGIN_ROOT: ROOT }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'new', cwd: repo, ...input }) });
+    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'new', cwd: repo, ...input }) });
     assert.equal(res.code, 0, res.stderr);
     const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
     assert.ok(ctx.includes(rules), 'the rules are still injected');
