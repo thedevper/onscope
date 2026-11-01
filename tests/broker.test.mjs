@@ -185,6 +185,22 @@ test('the sweep removes orphan decisions, old orphan temp files and requests tha
   }
 });
 
+test('a sweep that cannot remove something logs it and still queues the request, which the owner can allow', async () => {
+  const s = setup({ config: FAST });
+  mkdirSync(join(s.queue, '1700000000000-7.decision'), { recursive: true }); // a folder: rmSync cannot remove it
+  const tmp = join(s.queue, '.1700000000000-8.x.tmp');
+  mkdirSync(tmp);
+  const longAgo = new Date(Date.now() - 3_600_000);
+  utimesSync(tmp, longAgo, longAgo);
+  const { done } = start(s.env);
+  const req = await pending(s.queue);
+  writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}`);
+  const res = await done;
+  assert.equal(decisionOf(res).behavior, 'allow');
+  assert.match(res.stderr, /onscope broker: could not sweep 1700000000000-7\.decision \(/);
+  assert.match(res.stderr, /onscope broker: could not sweep \.1700000000000-8\.x\.tmp \(/);
+});
+
 // Failure handling. S-b2 (2026-11-01): in a bg worker a hook that prints nothing or exits 1 leaves the
 // request on a native dialog nobody can answer, and the worker hangs. So:
 // - a session onscope started (registry entry, or its D/sessions/<id> marker) gets an explicit deny on

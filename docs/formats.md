@@ -259,7 +259,7 @@ One switch per safety line, per scope, plus a log of every change.
   - a request that cannot be parsed, or whose `expires` is missing or not a valid time, and its decision (a folder named `<id>.json` is left alone);
   - a `<id>.decision` whose request is gone;
   - a `.<id>.….tmp` temp file whose request is gone, once it is older than 60 s (a younger one may be a write in progress).
-  A valid pending request and its decision are never removed.
+  A valid pending request and its decision are never removed. A removal that fails (a folder of that name, a permission) is logged as `onscope broker: could not sweep <file> (<code>)` and skipped; a sweep failure never stops the request from being queued.
 
 ## Master pane (mods/master-pane.tsx)
 Shown only in the master session: `ONSCOPE_MASTER` equals `D` and `ONSCOPE_CLAIM` is empty. It runs in the engine, not the master sandbox, so it reads `D/queue`, which the sandbox read-denies.

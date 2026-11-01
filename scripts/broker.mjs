@@ -37,9 +37,15 @@ const readText = (path) => {
 };
 
 const TMP_AGE_MS = 60_000; // a temp file younger than this may be a write in progress (a broker's request, a pane's decision)
+// A removal that fails (a folder of that name, a permission) is logged and skipped: a sweep never
+// stops a request from being queued.
 const swept = (queue, f, why) => {
-  rmSync(join(queue, f), { force: true });
-  process.stderr.write(`onscope broker: swept ${f} (${why})\n`);
+  try {
+    rmSync(join(queue, f), { force: true });
+    process.stderr.write(`onscope broker: swept ${f} (${why})\n`);
+  } catch (err) {
+    process.stderr.write(`onscope broker: could not sweep ${f} (${err.code ?? err.message})\n`);
+  }
 };
 
 // Run at each request. Removes: a request whose expiry is past by both its recorded time and the file's
@@ -94,7 +100,11 @@ async function serve(input, worker, D) {
   mkdirSync(queue, { recursive: true, mode: 0o700 });
   chmodSync(queue, 0o700);
   const now = Date.now();
-  sweep(queue, now);
+  try {
+    sweep(queue, now);
+  } catch (err) {
+    process.stderr.write(`onscope broker: could not sweep the queue (${err.message})\n`);
+  }
 
   const id = `${now}-${process.pid}`;
   const nonce = randomBytes(16).toString('hex');
