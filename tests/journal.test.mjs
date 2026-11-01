@@ -121,3 +121,11 @@ test('a stray _unsorted journal left by a bind race is merged into the bound dom
   assert.equal(existsSync(join(uj, `${today}-sess-r.md`)), false);
   assert.deepEqual(lines(join(dj, `${today}-sess-r.md`)).map((l) => l.slice(6)), ['prompt  moved by bind', 'edit    landed after the move', 'prompt  next']);
 });
+
+test('a YAML key with its value on the next line is not journalled (M5 sweep)', () => {
+  const { data, env, home } = setup();
+  hook(env, { hook_event_name: 'UserPromptSubmit', session_id: 's', cwd: home, prompt: 'config:\ntoken:\n  abcdef1234567890\nend' });
+  const text = readFileSync(join(data, 'domains', '_unsorted', 'journal', `${today}-s.md`), 'utf8');
+  assert.doesNotMatch(text, /abcdef1234567890/);
+  assert.match(text, /prompt {2}config: ⏎ end\n$/);
+});

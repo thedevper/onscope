@@ -36,10 +36,19 @@ export function stripPrivate(text) {
 const PEM_SPAN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 
 // What may be written: private spans and PEM keys removed, then every line holding a credential shape dropped.
+// A key and its value split across two lines (YAML `token:` then the value) drop both lines; if the
+// result as a whole still reads as a credential, nothing is kept.
 export function clean(text) {
-  return stripPrivate(text)
+  const lines = stripPrivate(text)
     .replace(PEM_SPAN, '')
     .split('\n')
-    .filter((line) => !hasCredential(line))
-    .join('\n');
+    .filter((line) => !hasCredential(line));
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (hasCredential(`${lines[i]} ${lines[i + 1]}`)) {
+      lines.splice(i, 2);
+      i = Math.max(-1, i - 2);
+    }
+  }
+  const out = lines.join('\n');
+  return hasCredential(out) ? '' : out;
 }

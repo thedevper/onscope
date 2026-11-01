@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { clean } from '../../../scripts/lib/redact.mjs';
+import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -33,7 +33,7 @@ export const sessionSlug = (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '')
 // Text that may be stored: private spans and credential lines removed, then one line.
 export function oneLine(raw, max = Infinity) {
   const text = clean(String(raw ?? '')).split('\n').map((l) => l.trim()).filter(Boolean).join(' ⏎ ');
-  return [...text].slice(0, max).join('');
+  return hasCredential(text) ? '' : [...text].slice(0, max).join('');
 }
 
 export function listDomains() {

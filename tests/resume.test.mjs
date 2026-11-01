@@ -163,3 +163,14 @@ test('when the memory part runs past its deadline, it is skipped and the rules s
   assert.ok(ctx.includes(rules));
   assert.doesNotMatch(ctx, /onscope-memory|refund-flow/);
 });
+
+test('credential lines in a hand-edited thread or journal are not injected (M5 sweep)', () => {
+  const { dom, start } = world();
+  const v = 'Q'.repeat(20);
+  thread(dom, 'refund-flow', { next: 'export GITHUB_' + 'TOKEN=' + v, dest: 'deploy with PGPASS' + 'WORD=Sup3rS3cretPw' });
+  writeFileSync(dom('journal', '2026-10-31-old.md'), `14:02 prompt  ok line\n14:03 prompt  Authorization: Bear${'er'} ${v}\n`);
+  const mem = start();
+  assert.match(mem, /refund-flow title/);
+  assert.match(mem, /ok line/);
+  assert.doesNotMatch(mem, /QQQQ|Sup3r/);
+});

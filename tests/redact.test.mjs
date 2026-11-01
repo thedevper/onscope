@@ -72,3 +72,15 @@ test('<private> tags with spaces or line breaks inside are still stripped (revie
   assert.equal(stripPrivate('a < private\n>x< / private> b'), 'a  b');
   assert.equal(stripPrivate('a <Private\n>rest'), 'a ');
 });
+
+test('a key and its value split across lines are both dropped (M5 sweep)', () => {
+  const v = fill(16, 'a') + '1234';
+  assert.equal(clean(`config:\ntoken:\n  ${v}\nend`), 'config:\nend');
+  assert.equal(clean(`password =\n"${v}"\nok`), 'ok');
+  assert.equal(clean('the token:\nwas rotated yesterday by ops'), 'the token:\nwas rotated yesterday by ops', 'prose after a key is kept');
+});
+
+test('removing a <private> span cannot join a credential back together (M5 sweep)', () => {
+  const out = clean('id ' + 'AKIA' + '<private>x</private>' + fill(16, 'B') + ' end\nnext line');
+  assert.equal(out, 'next line');
+});
