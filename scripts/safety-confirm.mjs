@@ -43,12 +43,14 @@ const write = (path, value) => {
   writeJsonAtomic(path, value);
 };
 const save = (p) => (Object.keys(p.sessions).length || Object.keys(p.sets).length ? write(pendingPath(), p) : rmSync(pendingPath(), { force: true }));
-// The marks, or the reason they cannot be trusted: a marks file that exists but cannot be read or
-// parsed is an error, never "no marks", because the next write would wipe every used mark.
+// The marks, or the reason they cannot be trusted: a marks file that exists but cannot be read,
+// parsed or has no marks array is an error, never "no marks", because the next write would wipe every used mark.
 function loadMarks() {
   try {
     const v = readJsonStrict(marksPath());
-    return { marks: Array.isArray(v?.marks) ? v.marks : [] };
+    if (v === undefined) return { marks: [] };
+    if (!Array.isArray(v?.marks)) throw Object.assign(new Error(`${marksPath()} has no "marks" array`), { code: 'ESHAPE' });
+    return { marks: v.marks };
   } catch (err) {
     return { error: err };
   }
