@@ -505,3 +505,19 @@ test('the install chain skips a dangling symlink where a skill installs and leav
   assert.equal(existsSync(join(home, 'nowhere')), false, 'nothing was written through the link');
   assert.ok(existsSync(join(config, 'skills', 'beta', '.onscope-source')));
 });
+
+test('answer is a locked read-modify-write: an answer recorded meanwhile survives, and a held lock stops it', () => {
+  const { home, config } = sandbox();
+  const data = join(config, 'onscope');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'recommend.json'), JSON.stringify({ version: 1, answers: {} }));
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const raced = spawnSync(process.execPath, ['--import', join(import.meta.dirname, 'fixtures', 'edit-recommend-after-read.mjs'), join(ROOT, 'scripts', 'recommend.mjs'), 'answer', 'context7', 'yes', '--global'], { env, encoding: 'utf8' });
+  assert.equal(raced.status, 0, raced.stderr);
+  const answers = JSON.parse(readFileSync(join(data, 'recommend.json'), 'utf8')).answers['*'];
+  assert.deepEqual(Object.keys(answers).sort(), ['context7', 'rodu'], 'the answer recorded in between is not lost');
+  writeFileSync(join(data, 'recommend.json.lock'), `${process.pid} held-by-the-test`);
+  const held = run('scripts/recommend.mjs', { args: ['answer', 'frontend-design', 'yes', '--global'], env: { ...env, ONSCOPE_LOCK_WAIT_MS: '300' } });
+  assert.notEqual(held.code, 0);
+  assert.equal(JSON.parse(readFileSync(join(data, 'recommend.json'), 'utf8')).answers['*']['frontend-design'], undefined);
+});
