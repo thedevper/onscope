@@ -12,7 +12,7 @@ const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CON
 // and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
 // 'off-but-failed' prints off but exits 1.
 type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string }
+type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string> }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
 // path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
@@ -30,7 +30,7 @@ function world(on: any, w: World = {}) {
   on('fs.read', (_: any, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
   on('fs.stat', (_: any, e: any) => {
     if (!exists(e.path) && !e.path.startsWith('/work') && !e.path.startsWith('/home')) throw new Error(`ENOENT ${e.path}`)
-    return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
+    return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: w.links?.[e.path] ?? e.path } }
   })
   on('process.run', (_: any, e: any) => {
     runs.push(e.argv)
@@ -319,11 +319,13 @@ test('show --json counts only when it exits 0', async ($, on) => {
 })
 
 test('at HOME or / a writer is denied only when a path names or reaches the config or data folder', async ($, on) => {
-  const w: World = {}
+  const w: World = { links: { '/home/test/cfg-link': CONFIG } }
   const ran = world(on, w)
   for (const cwd of ['/home/test', '/']) {
     w.cwd = cwd
-    const denied = [`cp x .claude/onscope/`, `cp x ${CONFIG}/`, 'cp x config/onscope/', 'mv /tmp/s.json safety.json', `tar -xf x.tar -C ${CONFIG}`, 'cp -r /tmp/o onscope', 'cd /home/test && cp x config/']
+    // .claude, the config folder's name, and a link whose real path is the config folder: only
+    // the HOME and / rule catches these (onscope and safety.* the older guard catches as well).
+    const denied = [`cp x .claude/onscope/`, 'cp -r /tmp/x .claude', 'cp -r /tmp/x /home/test/config', 'cd /home/test && rsync -a /tmp/x/ config', 'cp -r /tmp/x /home/test/cfg-link', 'mv /tmp/s.json safety.json', 'cp -r /tmp/o onscope']
     for (const command of denied) expect(`${cwd}: ${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
     expect([...ran]).toEqual([])
     const allowed = ['cp a b', 'mv notes.txt old-notes.txt', 'git clone /tmp/r work', 'tar -xf /tmp/x.tar -C /tmp/out']
@@ -332,6 +334,6 @@ test('at HOME or / a writer is denied only when a path names or reaches the conf
     ran.length = 0
   }
   w.cwd = CONFIG
-  expect(text(await $.tool.call({ tool: 'Bash', command: 'cp a b' }))).toContain('Nothing was changed')
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cp /tmp/a /tmp/b' }))).toContain('Nothing was changed')
   expect([...ran]).toEqual([])
 })
