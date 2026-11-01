@@ -97,7 +97,15 @@ export const boundDomains = (cwd) => bound(cwd).map((x) => x.d);
 export const journalDir = (d) => join(domainDir(d), 'journal');
 
 export const listFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')) : []);
-export const journalFiles = (d) => listFiles(journalDir(d));
+// A `<name>.md.<pid>.<uuid>.moving` file is a journal file claimed by a mover (mergeJournal). When that
+// mover is gone it is a leftover of a crash, listed under its own name so the next merge finishes it.
+const MOVING = /^(.+\.md)\.(\d+)\.[0-9a-f-]{36}\.moving$/;
+export function journalFiles(d) {
+  const dir = journalDir(d);
+  const names = new Set(listFiles(dir));
+  if (existsSync(dir)) for (const n of readdirSync(dir)) if (MOVING.test(n) && gone(MOVING.exec(n)[2])) names.add(MOVING.exec(n)[1]);
+  return [...names];
+}
 export function mtime(file) {
   try {
     return statSync(file).mtimeMs;
@@ -235,18 +243,40 @@ export function withLock(file, fn) {
 }
 
 // Move a journal file into another (append), claiming it by rename first so two movers never
-// both copy it. Used by `map bind` and by the journal hook for a stray left by a bind race.
+// both copy it. Used by `map bind` and by the journal hook for a stray left by a bind race. A failed
+// append puts the file back under its name (when that name is free) and throws; a leftover claim of
+// a mover that is gone is finished first.
 export function mergeJournal(from, to) {
-  const aside = `${from}.${randomUUID()}.moving`;
-  try {
-    renameSync(from, aside);
-  } catch {
-    return false;
+  const dir = dirname(from);
+  const own = `${basename(from)}.`;
+  const claim = (src) => {
+    const aside = `${from}.${process.pid}.${randomUUID()}.moving`;
+    try {
+      renameSync(src, aside);
+    } catch {
+      return false;
+    }
+    try {
+      mkdirSync(dirname(to), { recursive: true });
+      appendFileSync(to, readFileSync(aside));
+    } catch (err) {
+      try {
+        linkSync(aside, from);
+        rmSync(aside, { force: true });
+      } catch {} // the name is taken again: the claim stays, and is finished once this process is gone
+      throw err;
+    }
+    rmSync(aside, { force: true });
+    return true;
+  };
+  let moved = false;
+  if (existsSync(dir)) {
+    for (const n of readdirSync(dir).sort()) {
+      const m = n.startsWith(own) && MOVING.exec(n);
+      if (m && gone(m[2]) && claim(join(dir, n))) moved = true;
+    }
   }
-  mkdirSync(dirname(to), { recursive: true });
-  appendFileSync(to, readFileSync(aside));
-  rmSync(aside, { force: true });
-  return true;
+  return claim(from) || moved;
 }
 
 // Fact lines: `- [from → to] text`, an indented `source:` and optional `superseded-by:` below.

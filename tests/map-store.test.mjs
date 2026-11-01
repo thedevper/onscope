@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -53,4 +53,45 @@ test('paths.real keeps a missing tail on the real parent, as projectRoot callers
   const base = tempDir();
   const code = `(await import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))})).real(${JSON.stringify(join(base, 'missing', 'child'))})`;
   assert.equal(store(code, { HOME: base }), join(realpathSync.native(base), 'missing', 'child'));
+});
+
+test('mergeJournal puts the source back and rethrows when the append fails', (t) => {
+  const base = tempDir();
+  const env = { HOME: base };
+  mkdirSync(join(base, 'a'));
+  mkdirSync(join(base, 'b'));
+  const from = join(base, 'a', 'x.md');
+  const to = join(base, 'b', 'x.md');
+  writeFileSync(from, 'line\n');
+  writeFileSync(to, 'dest\n');
+  chmodSync(to, 0o444); // the destination refuses the append
+  t.after(() => {
+    try {
+      chmodSync(to, 0o644);
+    } catch {} // the temp dir may be gone already
+  });
+  if (userInfo().uid === 0) return t.skip('root ignores file modes');
+  const out = store(`(() => { try { S.mergeJournal(${JSON.stringify(from)}, ${JSON.stringify(to)}); return 'ok'; } catch { return 'threw'; } })()`, env);
+  assert.equal(out, 'threw');
+  assert.equal(readFileSync(from, 'utf8'), 'line\n', 'the source is back under its own name');
+  assert.deepEqual(readdirSync(join(base, 'a')), ['x.md'], 'no .moving file is orphaned');
+});
+
+test('a .moving file left by a crashed mover is listed under its name and finished by the next merge', () => {
+  const base = tempDir();
+  const env = { HOME: base, CLAUDE_CONFIG_DIR: join(base, 'config') };
+  const dir = join(base, 'config', 'onscope', 'domains', 'd', 'journal');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(base, 'b'));
+  const to = join(base, 'b', '2026-11-01-s.md');
+  writeFileSync(join(dir, '2026-11-01-s.md.99999999.0123abcd-0123-0123-0123-0123456789ab.moving'), 'old\n'); // its mover's pid is gone
+  assert.deepEqual(JSON.parse(store(`JSON.stringify(S.journalFiles('d'))`, env)), ['2026-11-01-s.md']);
+  writeFileSync(join(dir, '2026-11-01-s.md'), 'new\n');
+  store(`S.mergeJournal(${JSON.stringify(join(dir, '2026-11-01-s.md'))}, ${JSON.stringify(to)})`, env);
+  assert.equal(readFileSync(to, 'utf8'), 'old\nnew\n');
+  assert.deepEqual(readdirSync(dir), [], 'nothing is left behind');
+  // Only the leftover, no current file: still finished.
+  writeFileSync(join(dir, '2026-11-01-s.md.99999999.0123abcd-0123-0123-0123-0123456789ac.moving'), 'more\n');
+  store(`S.mergeJournal(${JSON.stringify(join(dir, '2026-11-01-s.md'))}, ${JSON.stringify(to)})`, env);
+  assert.equal(readFileSync(to, 'utf8'), 'old\nnew\nmore\n');
 });
