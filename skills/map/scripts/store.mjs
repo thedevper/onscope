@@ -98,8 +98,8 @@ export const journalDir = (d) => join(domainDir(d), 'journal');
 
 export const listFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')) : []);
 // A `<name>.md.<pid>.<uuid>.moving` file is a journal file claimed by a mover (mergeJournal). When that
-// mover is gone it is a leftover of a crash, listed under its own name so the next merge finishes it.
-const MOVING = /^(.+\.md)\.(\d+)\.[0-9a-f-]{36}\.moving$/;
+// mover is gone (or the name has no pid, the old format) it is a leftover of a crash, listed under its own name so the next merge finishes it.
+const MOVING = /^(.+\.md)\.(?:(\d+)\.)?[0-9a-f-]{36}\.moving$/; // the pid is absent in the old format: a gone mover
 export function journalFiles(d) {
   const dir = journalDir(d);
   const names = new Set(listFiles(dir));

@@ -95,3 +95,17 @@ test('a .moving file left by a crashed mover is listed under its name and finish
   store(`S.mergeJournal(${JSON.stringify(join(dir, '2026-11-01-s.md'))}, ${JSON.stringify(to)})`, env);
   assert.equal(readFileSync(to, 'utf8'), 'old\nnew\nmore\n');
 });
+
+test('an old-format .moving leftover (no pid in its name) is recovered as a gone mover', () => {
+  const base = tempDir();
+  const env = { HOME: base, CLAUDE_CONFIG_DIR: join(base, 'config') };
+  const dir = join(base, 'config', 'onscope', 'domains', 'd', 'journal');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(base, 'b'));
+  const to = join(base, 'b', '2026-11-01-s.md');
+  writeFileSync(join(dir, '2026-11-01-s.md.0123abcd-0123-0123-0123-0123456789ab.moving'), 'legacy\n');
+  assert.deepEqual(JSON.parse(store(`JSON.stringify(S.journalFiles('d'))`, env)), ['2026-11-01-s.md']);
+  store(`S.mergeJournal(${JSON.stringify(join(dir, '2026-11-01-s.md'))}, ${JSON.stringify(to)})`, env);
+  assert.equal(readFileSync(to, 'utf8'), 'legacy\n');
+  assert.deepEqual(readdirSync(dir), []);
+});
