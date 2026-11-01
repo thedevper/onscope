@@ -945,7 +945,17 @@ test('a waitingFor field in claude agents --json is not drawn (S7 lists none); w
 })
 
 test('question text, option labels and row fields are cleaned: no bidi or control character reaches the pane or the prompt box', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ok\u202e? [y\u0007es | n\u2066o]') })
+  // Hidden characters in every field drawn: the question, its options, the thread's destination
+  // and worker-3's repo (the question header), and STATUS next.
+  const list = [
+    { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+    { name: 'worker-3', session: 'sess-w3', repo: 'shop\u202e-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+  ]
+  const w = world(on, {
+    ...workers(list),
+    ...threads(),
+    [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new\u202e checkout page', 'ok\u202e? [y\u0007es | n\u2066o]'), mtimeMs: NOW - 60_000 },
+  })
   await $.session.start(START)
   await $.session.receive({ origin: { kind: 'peer' }, text: '<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"c1","worker":"worker-3","state":"working","next":"ship\u202e it"}\n</cross-session-message>' })
   const ui = await $.ui.mount(pane('terminal'))
@@ -958,3 +968,13 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
   await ui.unmount()
 })
 
+test('a hidden character in a worker\'s thread id is not drawn in its row', async ($, on) => {
+  // Its own case: w.thread is also the key the thread file is found by, so no thread matches here.
+  world(on, workers([{ name: 'worker-9', session: 'sess-w9', repo: 'r', worktree: '/work/r-workers/worker-9', owns: null, thread: 'thread:odd\u202eid', started: new Date(NOW - 60_000).toISOString() }]), { agents: [] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-9' }))[0]?.text ?? ''
+  expect(row).toContain('thread:oddid')
+  expect(row).not.toMatch(/[\u202e]/)
+  await ui.unmount()
+})
