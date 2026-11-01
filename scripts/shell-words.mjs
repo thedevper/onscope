@@ -10,7 +10,43 @@
 //   body   its here-document text; raw, start, end: its source text and span in the line
 //   depth  how many ( ) groups or command substitutions hold it (0 at top level)
 // Command substitutions $( ) ` ` <( ) >( ) come out as commands of their own, before the command
-// that holds them. Comments are dropped.
+// that holds them. ANSI-C quotes $'…' are decoded (\xHH, \NNN, \uHHHH, \n …), so they are not
+// expansions. A here-string's word goes to body, like a here-document's text. Comments are dropped.
+const C_ESC = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+// The text of $'…' from just after the opening quote: [decoded text, index of the closing quote].
+function ansiC(line, k) {
+  let t = '';
+  for (; k < line.length && line[k] !== "'"; k++) {
+    if (line[k] !== '\\') {
+      t += line[k];
+      continue;
+    }
+    const c = line[++k] ?? '';
+    const run = (re, max) => {
+      let j = k + 1;
+      while (j < k + 1 + max && re.test(line[j] ?? '')) j++;
+      return line.slice(k + 1, j);
+    };
+    let m;
+    if (c === 'x' && (m = run(/[0-9a-fA-F]/, 2))) t += String.fromCharCode(parseInt(m, 16));
+    else if ((c === 'u' || c === 'U') && (m = run(/[0-9a-fA-F]/, c === 'u' ? 4 : 8))) t += String.fromCodePoint(Math.min(parseInt(m, 16), 0x10ffff));
+    else if (/[0-7]/.test(c)) {
+      m = c + run(/[0-7]/, 2);
+      t += String.fromCharCode(parseInt(m, 8) & 0xff);
+      k += m.length - 1;
+      continue;
+    } else if (c === 'c' && line[k + 1]) {
+      t += String.fromCharCode(line[++k].charCodeAt(0) & 0x1f);
+      continue;
+    } else {
+      t += Object.hasOwn(C_ESC, c) ? C_ESC[c] : `\\${c}`;
+      continue;
+    }
+    k += m.length;
+  }
+  return [t, k];
+}
+
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
   let cur;
@@ -22,7 +58,8 @@ export function shellWords(line, depth = 0, offset = 0) {
   const at = () => (word ??= { t: '', dyn: false });
   const open = (piped) => (cur = { w: [], out: [], piped, here: false, body: '', raw: '', start: 0, end: 0, depth: depth + group });
   const end = () => {
-    if (word && next === 'out') cur.out.push(word);
+    if (word && next === 'here') cur.body += `${word.t}\n`;
+    else if (word && next === 'out') cur.out.push(word);
     else if (word && next !== 'skip') cur.w.push(word);
     if (word) next = '';
     word = null;
@@ -50,6 +87,10 @@ export function shellWords(line, depth = 0, offset = 0) {
         if (q === '"' && !'"\\$`'.includes(line[k + 1])) at().t += c;
         at().t += line[++k];
       }
+    } else if (!q && two === "$'") {
+      const [t, j] = ansiC(line, k + 2);
+      at().t += t;
+      k = j;
     } else if (two === '$(' && line[k + 2] === '(') {
       const j = line.indexOf('))', k + 3);
       at().dyn = true;
@@ -110,7 +151,7 @@ export function shellWords(line, depth = 0, offset = 0) {
       const strip = line[k + 2] === '-';
       const string = line[k + 2] === '<';
       k += string || strip ? 2 : 1;
-      if (string) next = 'skip';
+      if (string) next = 'here';
       else {
         while (/[ \t]/.test(line[k + 1] ?? '')) k++;
         const m = /^(['"]?)([^\s;&|<>()'"]+)\1/.exec(line.slice(k + 1));

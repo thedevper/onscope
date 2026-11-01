@@ -148,7 +148,7 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
   const forms = [
     'sudo rm -rf src', '/bin/rm a.txt', '\\rm a.txt', 'command rm a.txt', 'ls | xargs rm', 'find . -name "*.o" -delete', 'find . -exec rm {} +',
     'unlink a.txt', 'git clean -fdx', 'rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'rm --one-file-system -r src', 'rm -x a',
-    'rm -P secret.txt', 'for f in a b; do rm $f; done', 'rm a | tee log', 'echo "$(rm -rf x)"', "sh -c 'rm -rf x'", 'bash -c "rm a"', 'eval rm a',
+    "$'\\x72m' -rf src", "$'\\x72\\x6d' -rf src", "$'\\162m' a", 'rm -P secret.txt', 'for f in a b; do rm $f; done', 'rm a | tee log', 'echo "$(rm -rf x)"', "sh -c 'rm -rf x'", 'bash -c "rm a"', 'eval rm a',
     'cd src && sudo rm -rf lib', 'rm a > log', 'shred -u a', 'if true; then rm a; fi', '(rm a)',
     // Review probes, round 2.
     "r''m a.txt", 'r\\m a.txt', '"rm" a.txt', "'rm' a.txt", '/bin/bash -c "rm a"', 'fish -c "rm a"', 'csh -c "rm a"', "tcsh -c 'rm a'", '/usr/bin/env bash -c "rm a"',

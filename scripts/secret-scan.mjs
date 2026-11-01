@@ -64,12 +64,16 @@ const BUILTIN = new Set(
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS = { command: null, rtk: null, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain|log)$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/ };
-// Programs that only name git as an argument (search it, document it, install it); they never run it.
+// Programs whose git argument is a word to print, search, document or install, not a command they
+// run (npm, yarn and pnpm exec/x/dlx/run excepted below). Their output piped into a shell is caught
+// by the shell rule; a package's own install scripts are outside this scan.
 const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'info', 'whatis', 'which', 'type', 'whereis', 'help', 'brew', 'port', 'apt', 'apt-get', 'dnf', 'yum', 'apk', 'npm', 'yarn', 'pnpm', 'pip', 'pip3']);
 const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'install', 'dd', 'unzip', 'tar', 'scp']);
 // git itself, or a git-core binary (git-commit, git-push) that runs the same step, as a word or
 // inside one (a path, a shell string).
 const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
+// Shells that run text fed through a pipe, here-document or here-string.
+const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/;
 // Interpreters whose code string (-c, -e, eval) can run git without naming it as a shell word.
 const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
 
@@ -118,7 +122,7 @@ function cleanEnv(extra = {}) {
 function git(ctx, args, ok = [0]) {
   const left = deadline - Date.now();
   if (left <= 0) throw new OutOfTime();
-  const fixed = ['-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
+  const fixed = ['-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
   const res = spawnSync('git', [...fixed, ...args], { cwd: ctx.dir, env: cleanEnv(ctx.env), encoding: 'utf8', maxBuffer: MAX, timeout: Math.min(left, 15000) });
   if (res.error?.code === 'ETIMEDOUT' || (res.signal && Date.now() >= deadline - 5)) throw new OutOfTime();
   if (res.error?.code === 'ENOBUFS') return { tooLarge: true, text: '', status: 0 };
@@ -142,7 +146,10 @@ export function gitActions(command, cwd) {
   // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
   const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
   let carry = '';
-  for (const seg of shellWords(command)) {
+  const segs = shellWords(command);
+  // Git named anywhere in the line: a word or a here-document or here-string text.
+  const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
+  for (const seg of segs) {
     // A redirect on a git command writes after it, so it blinds only the steps after that one.
     blind ||= carry;
     carry = '';
@@ -169,7 +176,7 @@ export function gitActions(command, cwd) {
       else if (name === 'popd') dir = stack.pop() ?? dir;
       else {
         if (name === 'pushd') stack.push(dir);
-        dir = resolve(dir, w[1]?.t ?? process.env.HOME ?? dir);
+        dir = resolve(dir, (w[1]?.t ?? '~').replace(/^~(?=\/|$)/, process.env.HOME || '~'));
       }
       continue;
     }
@@ -178,8 +185,8 @@ export function gitActions(command, cwd) {
       continue;
     }
     if (prog.dyn || name !== 'git') {
-      const safe = KNOWN_SAFE.has(name) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
-      const code = INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t));
+      const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
+      const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
       if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
       else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
       continue;

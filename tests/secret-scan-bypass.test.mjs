@@ -214,3 +214,37 @@ test('a redirect on a git step is a write the scan cannot see for the commit aft
   assert.match(res.reason, /writes files the scan cannot see/);
   assert.equal(scan('git commit -m x > log.txt').stdout, '', 'the redirect of the commit itself writes after it');
 });
+
+test("ANSI-C quoting $'…' spells git and is decoded, so the push is scanned", () => {
+  const s = remoteRepo();
+  for (const cmd of ["$'\\x67it' push origin feat", "$'\\147it' push origin feat", "$'g\\u0069t' push origin feat"]) asks(s.scan(cmd), cmd);
+});
+
+test('git text fed to a shell through a pipe, here-string or here-document scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['echo "git commit -m x" | sh', 'printf %s "git push origin main" | bash', 'sh -s <<<"git commit -m x"', 'zsh <<< "git push"', 'cat cmds.txt git | dash', "fish <<'EOF'\ngit commit -m x\nEOF"]) asks(scan(cmd), cmd);
+  assert.equal(scan('echo "ls" | sh').stdout, '');
+});
+
+test('git runs with core.fsmonitor off, so a repo setting never runs a program during the scan', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('c.js', 'fine\n');
+  const marker = join(repo, '..', 'fsmonitor-ran');
+  writeFileSync(join(repo, '..', 'mon.sh'), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  git(repo, 'config', 'core.fsmonitor', join(repo, '..', 'mon.sh'));
+  scan('git commit -m x');
+  assert.equal(spawnSync('test', ['-e', marker]).status, 1, 'the fsmonitor hook ran');
+});
+
+test('a known-safe program counts only by its bare name, not a path that ends in it', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['/tmp/x/echo git commit -m x', './grep git commit -m x']) asks(scan(cmd), cmd);
+});
+
+test('cd ~ and cd ~/<folder> follow the home folder', () => {
+  const { home, stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['cd ~/shop-demo-api && git commit -m x', 'cd ~ && cd shop-demo-api && git commit -m x', 'pushd ~/shop-demo-api && git commit -m x']) asks(scan(cmd, home), cmd);
+});
