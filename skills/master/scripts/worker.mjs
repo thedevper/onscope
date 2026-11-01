@@ -1,21 +1,24 @@
-// Start one onscope worker from a master session:
+// Start one onscope worker from a master session, and take its work back:
 //   node worker.mjs --repo <path> --name <n> --domain <d> --thread <thread:id> --destination <text>
 //                   [--owns <files>] [--master <session id>] [--dry-run]
+//   node worker.mjs --fetch <name>      take onscope/<name> from the worker's clone into the repo, after checks
 //   node worker.mjs --end <name>        remove a finished worker (its session marker stays as a tombstone)
 //   node worker.mjs --master-settings   write D/master-settings.json and print how to start a master
-// A start: checks (master settings, registered repo, worktree folder) -> own git worktree -> registry entry
+// A start: checks (master settings, recorded tools and cwd, registered repo, clone folder) -> a separate
+// clone of the repo under ~/onscope-workers/<repo>/<name> on branch onscope/<name> -> registry entry
 // (session pending, hash of a one-time claim token) -> `claude --strict-mcp-config --mcp-config <empty>
 // --bg --name <n> --permission-mode default --setting-sources user --settings <worker settings> "<brief>"`
 // -> the worker's SessionStart claims the entry -> the session id is checked against `claude agents
-// --json`. Any failure after the worktree exists stops the session and removes the entry; the worktree and
-// branch go only if the worktree is clean.
-// This script runs outside the master's sandbox, so it never runs code the repo or the caller's env
-// controls: git and claude are the binaries recorded by --master-settings, run with a minimal env (no
-// global or system git config, no NODE_OPTIONS, a fixed PATH), git runs with hooks and fsmonitor off, and
-// the worker skips the repo's project settings and MCP servers.
+// --json`. A failure stops the session and removes the entry; the clone goes only if no session started.
+// A clone, not a linked worktree: the worker's sandbox may write only its own clone, never the repo's .git,
+// so it cannot move the repo's branches or plant a commondir there.
+// This script runs outside the master's sandbox, so it never runs code the repo, a worker or the caller's
+// env controls: git and claude are the binaries recorded by --master-settings, run with a minimal env (no
+// global or system git config, no NODE_OPTIONS, a fixed PATH), git runs with hooks and fsmonitor off, a
+// repo or clone whose .git is not a plain folder of its own is refused, and git never runs inside a clone.
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +41,13 @@ const ROOT = realpathSync.native(pluginRoot());
 const SELF = realpathSync.native(fileURLToPath(import.meta.url));
 const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const HOME = real(isAbsolute(process.env.HOME || '') ? process.env.HOME : homedir());
+const CWD = real(process.cwd());
+// Every worker clone lives here, write-denied to the master.
+const WROOT = join(HOME, 'onscope-workers');
 const settingsFile = join(D, 'master-settings.json');
-const startLine = `claude --setting-sources user --settings "${settingsFile}"`;
+const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+const startLine = `claude ${MCP[0]} ${MCP[1]} '${MCP[2]}' --setting-sources user --settings "${settingsFile}"`;
+const under = (p, dir) => p === dir || p.startsWith(dir + sep);
 
 function isoLocal(ms) {
   const off = -new Date(ms).getTimezoneOffset();
@@ -47,76 +55,109 @@ function isoLocal(ms) {
   return `${new Date(ms + off * 60000).toISOString().slice(0, 19)}${off < 0 ? '-' : '+'}${pad(off / 60)}:${pad(off % 60)}`;
 }
 
-const executable = (p) => {
+// A binary this script may run: absolute, executable, and neither it nor its target writable by group or
+// others, nor inside the cwd or TMPDIR (where the master's shell can write).
+function checkTool(name, p) {
   try {
     accessSync(p, constants.X_OK);
-    return isAbsolute(p) && statSync(p).isFile();
   } catch {
-    return false;
+    throw new Error(`${name} ${p || '(none)'} is not an executable file`);
   }
-};
+  if (!isAbsolute(p) || !statSync(p).isFile()) throw new Error(`${name} ${p} is not an absolute path to a file`);
+  for (const q of [p, realpathSync.native(p)]) {
+    if (lstatSync(q).mode & 0o022) throw new Error(`${name} ${q} is writable by others`);
+    if ([CWD, real(process.env.TMPDIR || tmpdir())].some((d) => under(real(q), d) || under(q, d))) throw new Error(`${name} ${q} is inside the cwd or TMPDIR`);
+  }
+  return p;
+}
 function which(name) {
-  const hit = (process.env.PATH || '').split(':').filter(isAbsolute).map((d) => join(d, name)).find(executable);
+  const hit = (process.env.PATH || '').split(':').filter(isAbsolute).map((d) => join(d, name)).find((p) => {
+    try {
+      accessSync(p, constants.X_OK);
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  });
   if (!hit) throw new Error(`${name} was not found on PATH`);
   return hit;
 }
 
-// The Bash sandbox block shared by the master and its workers: writes denied to all of D, the plugin and
-// the config dir (user settings, and the jobs folder `claude --bg` needs: spike 2026-11-01), the queue
-// unreadable, no unsandboxed retry. An excluded script runs outside only as one exact, uncompounded call
-// (spike: an env prefix, other quoting or a chained call stays sandboxed).
-const sandbox = (allowWrite, excluded) => ({
-  enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
-  excludedCommands: excluded.map((s) => `node ${s} *`),
-  filesystem: { allowWrite, denyWrite: [D, ROOT, CFG], denyRead: [join(D, 'queue')] },
-});
-const denyFiles = () => ['Edit', 'Write'].flatMap((t) => [D, ROOT, CFG].map((p) => `${t}(/${p}/**)`));
-
-// The master session's settings, passed with --settings so only that session gets them. Its shell writes
-// only to its cwd and TMPDIR (the sandbox defaults; allowWrite adds nothing). Two scripts run outside, and
-// are allowed: this one (registry, worktrees, worker start) and the map script (threads and facts under
-// D/domains; it ships with the map skill, so until that is installed the exclusion names a missing file).
-// Neither can be changed by the model, because the plugin root is write-denied. The env records the git
-// and claude binaries this script will run, read back from this file, which the master cannot write.
-function masterSettings(tools) {
+// The Bash sandbox block shared by the master and its workers: writes denied to all of D, the plugin, the
+// config dir (user settings, and the jobs folder `claude --bg` needs: spike 2026-11-01) and the extra
+// folders; the queue unreadable; no unsandboxed retry. An excluded script runs outside only as one exact,
+// uncompounded call with the recorded node (spike: an env prefix, other quoting or a chain stays inside).
+function block(rec, allowWrite, excluded, extraDirs, files = []) {
+  const deny = [D, ROOT, CFG, ...extraDirs, ...files];
   return {
-    env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: tools.git, ONSCOPE_CLAUDE: tools.claude },
-    sandbox: sandbox([], [SELF, MAP]),
-    permissions: { allow: [SELF, MAP].map((s) => `Bash(node ${s} *)`), deny: denyFiles() },
+    sandbox: {
+      enabled: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
+      excludedCommands: excluded.map((s) => `${rec.node} ${s} *`),
+      filesystem: { allowWrite, denyWrite: deny, denyRead: [join(D, 'queue')] },
+    },
+    deny: ['Edit', 'Write'].flatMap((t) => deny.map((p) => `${t}(/${p}/**)`)).concat(['Edit', 'Write'].flatMap((t) => files.map((p) => `${t}(/${p})`))),
   };
 }
-// A worker gets the same block. It may write its repo's .git (objects, refs and its worktree's admin
-// folder; spike: a sandboxed commit works with it, .git/hooks and .git/config stay protected). The map
-// script is excluded so its thread writes can work, with no allow rule: each one goes to the owner.
-const workerSettings = (repo, token) => ({
-  env: { ONSCOPE_CLAIM: token },
-  sandbox: sandbox([join(repo, '.git')], [MAP]),
-  permissions: { deny: denyFiles() },
-});
+
+// The master session's settings, passed with --settings so only that session gets them. Its shell writes
+// only to its cwd and TMPDIR (the sandbox defaults), minus the cwd's .claude and .mcp.json, which a later
+// session there would load. Two scripts run outside, and are allowed: this one and the map script
+// (threads and facts under D/domains; it ships with the map skill, so until that is installed the exclusion
+// names a missing file). The plugin root is write-denied, so the model cannot change either. The env
+// records the git, claude and node this script runs and the cwd the master must run in, read back from
+// this file, which the master cannot write.
+function masterSettings(rec) {
+  const { sandbox, deny } = block(rec, [], [SELF, MAP], [WROOT, join(rec.cwd, '.claude')], [join(rec.cwd, '.mcp.json')]);
+  return {
+    env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
+    sandbox,
+    permissions: { allow: [SELF, MAP].map((s) => `Bash(${rec.node} ${s} *)`), deny },
+  };
+}
+// A worker gets the same block, writes only its own clone (minus its .claude), and has no allow rule: every
+// permission request goes to the owner. The map script is excluded so its thread writes can work, each one
+// approved by the owner.
+function workerSettings(rec, clone, token) {
+  const { sandbox, deny } = block(rec, [clone], [MAP], [join(clone, '.claude')]);
+  return { env: { ONSCOPE_CLAIM: token }, sandbox, permissions: { deny } };
+}
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'owns', 'master', 'end'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'owns', 'master', 'end', 'fetch'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }]]),
   ),
 });
-const redo = `Run node ${SELF} --master-settings, then start the master with: ${startLine}`;
+const redo = `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine}`;
+const master = !o['master-settings'] && !o.end && !o['dry-run'];
 
-// git and claude: the recorded binaries; a dry run outside a master falls back to PATH.
-let tools;
+// git, claude and node: the recorded ones; a dry run or --end outside a master falls back to PATH.
+let rec;
 try {
-  if (o['master-settings']) tools = { git: which('git'), claude: which('claude') };
-  else {
-    const env = readJson(settingsFile)?.env;
-    const recorded = env && executable(env.ONSCOPE_GIT ?? '') && executable(env.ONSCOPE_CLAUDE ?? '');
-    if (recorded) tools = { git: env.ONSCOPE_GIT, claude: env.ONSCOPE_CLAUDE };
-    else if (o['dry-run'] || o.end) tools = { git: which('git'), claude: which('claude') };
-    else fail(`${settingsFile} is missing or names no usable git and claude. ${redo}`);
+  if (o['master-settings']) {
+    if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
+    if (CWD === HOME) throw new Error('the master must run in a project folder, not your home folder');
+    rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
+  } else {
+    const env = readJson(settingsFile)?.env ?? {};
+    rec = { git: env.ONSCOPE_GIT, claude: env.ONSCOPE_CLAUDE, node: env.ONSCOPE_NODE, cwd: env.ONSCOPE_CWD };
+    if (master) {
+      // ONSCOPE_MASTER and the tool values in the env only show this session loaded the settings; the file
+      // must be the exact one onscope generates, and the binaries must still pass the checks.
+      if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session (the master-settings sandbox is off). ${redo}`);
+      const complete = Object.values(rec).every((v) => typeof v === 'string' && isAbsolute(v));
+      if (!complete || JSON.stringify(readJson(settingsFile) ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
+      for (const k of ['GIT', 'CLAUDE', 'NODE']) if (process.env[`ONSCOPE_${k}`] !== env[`ONSCOPE_${k}`]) throw new Error(`ONSCOPE_${k} in this session differs from ${settingsFile}. ${redo}`);
+      if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo}`);
+      for (const k of ['git', 'claude', 'node']) checkTool(k, rec[k]);
+    } else {
+      rec = { git: which('git'), claude: which('claude'), node: process.execPath, cwd: CWD };
+    }
   }
 } catch (err) {
   fail(err.message);
 }
-const PATH = [...new Set([tools.git, tools.claude, process.execPath].map((p) => dirname(p)).concat('/usr/bin', '/bin', '/usr/sbin', '/sbin'))].join(':');
+const PATH = [...new Set([rec.git, rec.claude, rec.node].map((p) => dirname(p)).concat('/usr/bin', '/bin', '/usr/sbin', '/sbin'))].join(':');
 const pick = (keys) => Object.fromEntries(keys.filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
 const GIT_ENV = { PATH, ...pick(['LANG']), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
 const CLAUDE_ENV = { PATH, ...pick(['HOME', 'USER', 'LOGNAME', 'LANG', 'TERM', 'TMPDIR', 'CLAUDE_CONFIG_DIR']) };
@@ -128,18 +169,28 @@ function sh(cmd, args, opts = {}) {
 }
 // git with every repo-controlled hook off: no hooks, no fsmonitor command.
 const SAFE_GIT = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
-const git = (args) => sh(tools.git, [...SAFE_GIT, ...args], { env: GIT_ENV });
-const gitTry = (args) => spawnSync(tools.git, [...SAFE_GIT, ...args], { encoding: 'utf8', env: GIT_ENV });
-const claude = (args, opts = {}) => sh(tools.claude, args, { env: CLAUDE_ENV, ...opts });
+const git = (args) => sh(rec.git, [...SAFE_GIT, ...args], { env: GIT_ENV });
+const gitTry = (args) => spawnSync(rec.git, [...SAFE_GIT, ...args], { encoding: 'utf8', env: GIT_ENV });
+const claude = (args, opts = {}) => sh(rec.claude, args, { env: CLAUDE_ENV, ...opts });
+
+// <dir>/.git must be a plain folder of its own: not a link, not a `gitdir:` file, and with no commondir,
+// which would point git at another folder's config and filters (review round 4: reproduced).
+function ownGitDir(dir) {
+  const st = lstatSync(join(dir, '.git'), { throwIfNoEntry: false });
+  if (!st?.isDirectory()) throw new Error(`${dir}/.git is not a plain folder (a link or a gitdir file); refused`);
+  if (lstatSync(join(dir, '.git', 'commondir'), { throwIfNoEntry: false })) throw new Error(`${dir}/.git has a commondir file; refused`);
+}
 
 // The repo is the main working tree (also when --repo is a linked worktree), and the owner must have
 // registered it in broker.json, which the master cannot write.
 function resolveRepo(path) {
+  // rev-parse runs no filter or hook; what it reports is checked before any git command that checks out.
   const top = git(['-C', path, 'rev-parse', '--show-toplevel']);
-  const common = git(['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const common = realpathSync.native(git(['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir']));
   const repo = realpathSync.native(basename(common) === '.git' ? dirname(common) : top);
   if (repo === HOME) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
-  if (!lstatSync(join(repo, '.git')).isDirectory()) throw new Error(`${repo}/.git is not a folder; pass a normal repo`);
+  ownGitDir(repo);
+  if (common !== join(repo, '.git')) throw new Error(`${repo}'s git dir is ${common}, not its own .git; refused`);
   const registered = (readJson(join(D, 'broker.json'))?.repos ?? []).some((r) => {
     try {
       return realpathSync.native(r) === repo;
@@ -150,33 +201,59 @@ function resolveRepo(path) {
   return { repo, registered };
 }
 
-// The worktree goes to <repo>-wt/<name> beside the repo. That folder must be absent or a real folder (not
-// a link) whose real path is exactly that, the worktree itself must not exist, and nothing may land in
-// onscope's data, the plugin or the config dir.
-function checkDestination(parent, worktree) {
-  if ([D, ROOT, CFG].some((p) => worktree.startsWith(p + sep))) throw new Error(`${worktree} would be inside onscope's data, the plugin or the Claude config folder`);
-  let st;
-  try {
-    st = lstatSync(parent);
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-    return;
+// The clone goes to ~/onscope-workers/<repo>/<name>. Both folders above it must be absent or real folders
+// (not links) whose real path is exactly that, and the clone itself must not exist.
+function checkDestination(clone) {
+  if ([D, ROOT, CFG].some((p) => under(clone, p))) throw new Error(`${clone} would be inside onscope's data, the plugin or the Claude config folder`);
+  for (const dir of [WROOT, dirname(clone)]) {
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) return;
+    if (st.isSymbolicLink()) throw new Error(`${dir} is a link; worker clones go only into real folders`);
+    if (!st.isDirectory() || realpathSync.native(dir) !== dir) throw new Error(`${dir} must be a real folder`);
   }
-  if (st.isSymbolicLink()) throw new Error(`${parent} is a link; worktrees go only into a real folder beside the repo`);
-  if (!st.isDirectory() || realpathSync.native(parent) !== parent) throw new Error(`${parent} must be a real folder beside the repo`);
+  if (lstatSync(clone, { throwIfNoEntry: false })) throw new Error(`${clone} already exists`);
+}
+
+// --owns globs: ** any path, * any name part, ? one character; comma or space separated.
+const ownsMatcher = (owns) => {
+  const res = owns.split(/[\s,]+/).filter(Boolean).map((g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?|\*|\?/g, (m) => (m === '?' ? '[^/]' : m === '*' ? '[^/]*' : '.*'))}$`));
+  return (f) => res.some((re) => re.test(f));
+};
+const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/;
+
+// --fetch: the worker's branch comes into the repo only if it builds on its base, stays within --owns and
+// touches nothing that changes how git or Claude Code behave. git runs in the repo, never in the clone.
+function fetchWorker(name) {
+  const w = readRegistry().workers?.find((x) => x.name === name);
+  if (!w) throw new Error(`no worker named ${name} in the registry`);
+  if (!w.repoPath || !w.base || !w.worktree) throw new Error(`${name} has no clone to fetch from`);
+  const { repo, registered } = resolveRepo(w.repoPath);
+  if (!registered) throw new Error(`${repo} is not registered for workers`);
+  if (realpathSync.native(w.worktree) !== w.worktree || !under(w.worktree, WROOT)) throw new Error(`${w.worktree} is not a real folder under ${WROOT}`);
+  ownGitDir(w.worktree);
+  const incoming = `refs/onscope-incoming/${name}`;
   try {
-    lstatSync(worktree);
-  } catch (err) {
-    if (err.code === 'ENOENT') return;
-    throw err;
+    git(['-C', repo, 'fetch', '-q', '--no-tags', join(w.worktree, '.git'), `+refs/heads/onscope/${name}:${incoming}`]);
+    const tip = git(['-C', repo, 'rev-parse', '--verify', incoming]);
+    if (gitTry(['-C', repo, 'merge-base', '--is-ancestor', w.base, tip]).status !== 0) throw new Error(`onscope/${name} does not build on its base ${w.base.slice(0, 12)}`);
+    const files = git(['-C', repo, 'diff', '--name-only', '-z', w.base, tip]).split('\0').filter(Boolean);
+    const special = files.filter((f) => SPECIAL.test(f));
+    if (special.length) throw new Error(`the owner reviews onscope/${name} by hand: it touches ${special.join(', ')}`);
+    if (!w.owns) throw new Error(`${name} was started without --owns; the owner reviews this branch by hand`);
+    const outside = files.filter((f) => !ownsMatcher(w.owns)(f));
+    if (outside.length) throw new Error(`onscope/${name} changes files outside --owns (${w.owns}): ${outside.join(', ')}`);
+    git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
+    return `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}. Merge with: git merge --ff-only onscope/${name}`;
+  } finally {
+    gitTry(['-C', repo, 'update-ref', '-d', incoming]);
   }
-  throw new Error(`${worktree} already exists`);
 }
 
 try {
   if (o['master-settings']) {
-    writeJsonAtomic(settingsFile, masterSettings(tools));
-    process.stdout.write(`wrote ${settingsFile}\nstart the master with: ${startLine}\nin the master, start workers with this exact path (the sandbox exclusion matches only it): node ${SELF} --repo ...\n`);
+    writeJsonAtomic(settingsFile, masterSettings(rec));
+    mkdirSync(WROOT, { recursive: true });
+    process.stdout.write(`wrote ${settingsFile}\nstart the master in ${CWD} with: ${startLine}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }
   if (o.end) {
@@ -189,62 +266,56 @@ try {
     process.stdout.write(`removed ${o.end} from the worker registry\n`);
     process.exit(0);
   }
+  if (o.fetch) {
+    process.stdout.write(`${fetchWorker(o.fetch)}\n`);
+    process.exit(0);
+  }
   for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/i.test(o.name)) fail('--name must be letters, digits and dashes, at most 40');
-  if (!o['dry-run']) {
-    // ONSCOPE_MASTER is only a hint that this session loaded the master settings; the file check below
-    // makes sure those settings are the exact ones onscope generates.
-    if (process.env.ONSCOPE_MASTER !== D) fail(`this is not an onscope master session (the master-settings sandbox is off). ${redo}`);
-    if (JSON.stringify(readJson(settingsFile) ?? null) !== JSON.stringify(masterSettings(tools))) fail(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
-    // In the home folder the master's shell could write dotfiles that later sessions run.
-    if (real(process.cwd()) === HOME) fail('the master is running in your home folder; start it from a project folder');
-  }
   if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
 } catch (err) {
   fail(err.message);
 }
 
-let repo, registered;
-const parentOf = (r) => join(dirname(r), `${basename(r)}-wt`);
+let repo, registered, clone;
 try {
   ({ repo, registered } = resolveRepo(o.repo));
-  checkDestination(parentOf(repo), join(parentOf(repo), o.name));
+  clone = join(WROOT, basename(repo), o.name);
+  checkDestination(clone);
 } catch (err) {
   fail(err.message);
 }
 if (!o['dry-run'] && !registered) fail(`${repo} is not registered for workers. The owner adds it to "repos" in ${join(D, 'broker.json')} from a normal session.`);
-const worktree = join(parentOf(repo), o.name);
 const branch = `onscope/${o.name}`;
-const fill = { name: o.name, destination: o.destination.trim(), domain: o.domain, thread: o.thread, worktree, branch, owns: o.owns || 'whatever the destination needs in this repo' };
+const fill = { name: o.name, destination: o.destination.trim(), domain: o.domain, thread: o.thread, worktree: clone, branch, owns: o.owns || 'whatever the destination needs in this repo' };
 const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8').replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k]);
 const token = randomBytes(16).toString('hex');
 // The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
-const flags = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--bg', '--name', o.name, '--permission-mode', 'default', '--setting-sources', 'user', '--settings'];
-const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), worktree, thread: o.thread, started: isoLocal(Date.now()) };
+const flags = [...MCP, '--bg', '--name', o.name, '--permission-mode', 'default', '--setting-sources', 'user', '--settings'];
+const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), repoPath: repo, base: null, owns: o.owns?.trim() || null, worktree: clone, thread: o.thread, started: isoLocal(Date.now()) };
 
 if (o['dry-run']) {
-  const { claim, ...shown } = entry;
-  process.stdout.write(JSON.stringify({ dryRun: true, registered, command: ['claude', ...flags, '<worker settings>'], cwd: worktree, branch, brief, entry: shown }, null, 2) + '\n');
+  const { claim, base, ...shown } = entry;
+  process.stdout.write(JSON.stringify({ dryRun: true, registered, command: ['claude', ...flags, '<worker settings>'], cwd: clone, branch, brief, entry: shown }, null, 2) + '\n');
   process.exit(0);
 }
 
 try {
-  // Make the parent here, then check again: it must still be the real folder, so git never follows a link.
-  mkdirSync(parentOf(repo), { recursive: false, mode: 0o755 });
+  // Make the folders here, then check again: they must still be real folders, so git never follows a link.
+  mkdirSync(dirname(clone), { recursive: true, mode: 0o755 });
+  checkDestination(clone);
+  entry.base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD']);
+  // --no-local: objects come through the pack protocol, never copied or hard-linked from the repo's .git.
+  git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
+  git(['-C', clone, 'checkout', '-q', '-b', branch, entry.base]);
 } catch (err) {
-  if (err.code !== 'EEXIST') fail(err.message);
-}
-try {
-  checkDestination(parentOf(repo), worktree);
-  git(['-C', repo, 'worktree', 'add', '-q', '-b', branch, worktree]);
-} catch (err) {
+  if (lstatSync(clone, { throwIfNoEntry: false })) rmSync(clone, { recursive: true, force: true });
   fail(err.message);
 }
 let shortId;
 try {
-  entry.worktree = realpathSync.native(worktree);
   updateRegistry((ws) => [...ws, entry]);
-  const out = claude([...flags, JSON.stringify(workerSettings(repo, token)), brief], { cwd: worktree });
+  const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
   if (!shortId) throw new Error(`claude --bg printed no session id: ${out}`);
   let session;
@@ -262,9 +333,9 @@ try {
     }
   }
   if (!session) throw new Error(`session ${shortId} was not confirmed (its SessionStart claim or the claude agents listing is missing)`);
-  process.stdout.write(`started ${o.name} in ${entry.worktree} (branch ${branch}, session ${session})\n`);
+  process.stdout.write(`started ${o.name} in ${clone} (branch ${branch}, session ${session})\n`);
 } catch (err) {
-  if (shortId) spawnSync(tools.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
+  if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
   let session;
   try {
     updateRegistry((ws) => ws.filter((w) => (w.name === o.name ? ((session = w.session), false) : true)));
@@ -272,8 +343,7 @@ try {
   // The session is stopped, so its marker goes too.
   const marker = markerPath(session);
   if (marker) rmSync(marker, { force: true });
-  // Never force: a worktree with changes is kept, with its branch, for the owner to look at.
-  const removed = gitTry(['-C', repo, 'worktree', 'remove', worktree]).status === 0;
-  if (removed) gitTry(['-C', repo, 'branch', '-D', branch]);
-  fail(`${err.message}; stopped and rolled back (session, registry entry${removed ? ', worktree, branch' : `; worktree kept at ${worktree} because it has changes`})`);
+  // A session that started may have written to the clone, and git never runs there, so the clone stays.
+  if (!shortId) rmSync(clone, { recursive: true, force: true });
+  fail(`${err.message}; stopped and rolled back (session, registry entry; ${shortId ? `clone kept at ${clone}` : 'clone removed'})`);
 }

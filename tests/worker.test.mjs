@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -38,6 +38,7 @@ if (argv.includes('--bg')) {
     if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
   };
   if (!mode.includes('noclaim')) runHook('startup', '${SESSION}');
+  if (mode.includes('noid')) { console.log('Starting background service…'); process.exit(0); }
   console.log('Starting background service…\\nbackgrounded · ab12cd34 · ' + argv[argv.indexOf('--name') + 1] + '\\n  claude stop ab12cd34    stop this session');
 }
 if (argv[0] === 'agents') {
@@ -56,7 +57,9 @@ function setup({ register = true } = {}) {
   const cfg = join(home, 'cfg');
   const data = join(cfg, 'onscope');
   const repo = join(home, 'work', 'demo-api');
-  for (const d of [bin, data, repo]) mkdirSync(d, { recursive: true });
+  const cwd = join(home, 'work', 'master-desk');
+  const tmp = join(home, 'tmp');
+  for (const d of [bin, data, repo, cwd, tmp]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, 'claude'), FAKE);
   chmodSync(join(bin, 'claude'), 0o755);
   const log = join(home, 'claude-calls.jsonl');
@@ -66,20 +69,23 @@ function setup({ register = true } = {}) {
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   git('add', '.');
   git('commit', '-qm', 'init');
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, ONSCOPE_MASTER: realpathSync.native(data) };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp };
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
-  const worktree = join(home, 'work', 'demo-api-wt', 'worker-1');
+  // Each worker is a separate clone under one fixed root in HOME, write-denied to the master.
+  const worktree = join(home, 'onscope-workers', 'demo-api', 'worker-1');
   // The owner registers repos in broker.json (from a normal session; the master cannot write D).
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 600, pollMs: 200, repos: [realpathSync(repo)] }));
-  const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, encoding: 'utf8' });
+  const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
-  return { home, bin, cfg, data, repo, env, calls, worktree, registry: join(data, 'workers.json'), git };
+  // A master session gets the settings' env, as Claude Code applies it.
+  Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
+  return { home, bin, cfg, data, repo, cwd, env, calls, worktree, registry: join(data, 'workers.json'), git };
 }
 
 const BASE = ['--name', 'worker-1', '--domain', 'shop-demo', '--thread', 'thread:refund-flow', '--destination', 'a customer can request a refund', '--owns', 'api/refunds/**', '--master', 'master-session'];
 const run = (s, args, { FAKE_MODE, cwd, ...env } = {}, repo = s.repo) => {
   if (FAKE_MODE) writeFileSync(join(s.bin, 'mode'), FAKE_MODE);
-  const res = spawnSync(process.execPath, [WORKER, '--repo', repo, ...args], { env: { ...s.env, ...env }, cwd, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, [WORKER, '--repo', repo, ...args], { env: { ...s.env, ...env }, cwd: cwd ?? s.cwd, encoding: 'utf8' });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };
 };
 const workers = (s) => JSON.parse(readFileSync(s.registry, 'utf8')).workers;
@@ -100,6 +106,12 @@ test('starts the worker with the planned command line in its own worktree, witho
   assert.equal(bg.argv.length, FLAGS.length + 2, 'the only other argument is the brief');
   assert.equal(bg.cwd, realpathSync(s.worktree));
   assert.equal(gitIn(s.worktree, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim(), 'onscope/worker-1');
+  // A separate clone, not a linked worktree: its own .git folder, nothing in the repo's worktree list.
+  assert.ok(statSync(join(s.worktree, '.git')).isDirectory());
+  assert.equal(existsSync(join(s.worktree, '.git', 'commondir')), false);
+  assert.equal(s.git('worktree', 'list', '--porcelain').stdout.match(/^worktree /gm).length, 1);
+  assert.equal(statSync(join(s.repo, '.git', 'objects')).isDirectory(), true);
+  assert.equal(gitIn(s.worktree, 'rev-parse', 'HEAD').stdout, s.git('rev-parse', 'HEAD').stdout);
   assert.ok(rest.every((c) => c.argv[0] === 'agents'), 'after the start only lookups');
   assert.match(res.stdout, /started worker-1/);
 });
@@ -122,7 +134,7 @@ test('the real SessionStart hook claims the entry with the one-time token and wr
   const token = settingsOf(bgCall(s)).env.ONSCOPE_CLAIM;
   assert.deepEqual(
     { ...w, started: undefined },
-    { name: 'worker-1', session: SESSION, claim: createHash('sha256').update(token).digest('hex'), master: 'master-session', repo: 'demo-api', worktree: realpathSync(s.worktree), thread: 'thread:refund-flow', started: undefined },
+    { name: 'worker-1', session: SESSION, claim: createHash('sha256').update(token).digest('hex'), master: 'master-session', repo: 'demo-api', repoPath: realpathSync.native(s.repo), base: s.git('rev-parse', 'HEAD').stdout.trim(), owns: 'api/refunds/**', worktree: realpathSync(s.worktree), thread: 'thread:refund-flow', started: undefined },
     'the registry keeps only a hash of the claim token',
   );
   assert.ok(!readFileSync(s.registry, 'utf8').includes(token), 'the token itself is never stored');
@@ -145,26 +157,24 @@ test('session-start.mjs still injects the rules when the claim fails', () => {
 });
 
 for (const [mode, why] of [['nolookup', 'lookup failure'], ['mismatch', 'session id mismatch'], ['noclaim', 'session never claimed its entry']]) {
-  test(`on a ${why}: stop the session, remove the entry and the clean worktree`, () => {
+  test(`on a ${why}: stop the session and remove the entry; the clone stays, as the session may have written to it`, () => {
     const s = setup();
     const res = run(s, BASE, { FAKE_MODE: mode, ONSCOPE_LOOKUP_TRIES: '3' });
     assert.notEqual(res.code, 0, mode);
-    assert.match(res.stderr, /onscope worker: .*rolled back/);
+    assert.match(res.stderr, /onscope worker: .*rolled back.*clone kept/);
     assert.ok(s.calls().some((c) => c.argv[0] === 'stop' && c.argv[1] === 'ab12cd34'), 'claude stop <short id>');
     assert.deepEqual(workers(s), []);
-    assert.equal(existsSync(s.worktree), false);
-    assert.doesNotMatch(s.git('branch', '--list', 'onscope/*').stdout, /worker-1/);
+    assert.ok(existsSync(s.worktree));
   });
 }
 
-test('a rollback never force-removes a worktree that has changes', () => {
+test('when claude starts no session, the fresh clone is removed', () => {
   const s = setup();
-  const res = run(s, BASE, { FAKE_MODE: 'dirty,nolookup', ONSCOPE_LOOKUP_TRIES: '2' });
+  const res = run(s, BASE, { FAKE_MODE: 'noid' });
   assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /worktree kept/);
-  assert.ok(s.calls().some((c) => c.argv[0] === 'stop'), 'the session is still stopped');
+  assert.match(res.stderr, /printed no session id.*clone removed/);
   assert.deepEqual(workers(s), []);
-  assert.equal(readFileSync(join(s.worktree, 'work-in-progress.txt'), 'utf8'), 'unsaved work\n');
+  assert.equal(existsSync(s.worktree), false);
 });
 
 test('a session that is not the worker (no token) never claims the entry', () => {
@@ -190,7 +200,7 @@ test('refuses outside a master session, and when master-settings.json is missing
     prep(s);
     const res = run(s, BASE, env);
     assert.notEqual(res.code, 0, label);
-    assert.match(res.stderr, /master-settings[\s\S]*claude --setting-sources user --settings/, label);
+    assert.match(res.stderr, /master-settings[\s\S]*claude --strict-mcp-config[\s\S]*--setting-sources user --settings/, label);
     assert.deepEqual(s.calls(), [], label);
     assert.equal(existsSync(s.worktree), false, label);
   }
@@ -217,7 +227,7 @@ test('refuses when the repo top level is HOME (an untracked folder in a dotfiles
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /home folder/);
   assert.deepEqual(s.calls(), []);
-  assert.equal(existsSync(join(s.home, '..', `${realpathSync(s.home).split('/').pop()}-wt`)), false);
+  assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), []);
 });
 
 // macOS file systems are case-insensitive, and fs.realpathSync keeps the input's case.
@@ -246,7 +256,7 @@ test('case-swapped paths: HOME is still refused, and a registered repo still mat
   assert.equal(workers(t)[0].worktree, realpathSync.native(t.worktree), 'the registry keeps the on-disk case, so the claim matches');
 });
 
-test('from a linked worktree, the main working tree is the repo and worktrees go beside it', () => {
+test('from a linked worktree, the main working tree is the repo the worker clones', () => {
   const s = setup();
   const linked = join(s.home, 'work', 'demo-api-feature');
   s.git('worktree', 'add', '-q', '-b', 'feature', linked);
@@ -283,27 +293,64 @@ function paths(s) {
 }
 const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, root, cfg].map((p) => `${t}(/${p}/**)`));
 
-test('--master-settings: sandbox on, D, the plugin and the config dir denied, queue unreadable, two exact exclusions, tools recorded', () => {
+const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
+
+test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
   const s = setup();
   const file = join(s.data, 'master-settings.json');
   const m = JSON.parse(readFileSync(file, 'utf8'));
   const p = paths(s);
-  assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude') });
+  const node = process.execPath;
+  const cwd = realpathSync.native(s.cwd);
+  const wroot = join(realpathSync.native(s.home), 'onscope-workers');
+  assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude'), ONSCOPE_NODE: node, ONSCOPE_CWD: cwd });
   assert.equal(m.sandbox.enabled, true);
   assert.equal(m.sandbox.allowUnsandboxedCommands, false);
   assert.equal(m.sandbox.failIfUnavailable, true);
-  // The config dir is write-denied too: a master in HOME could otherwise rewrite user settings, and
-  // `claude --bg` from the master's shell fails without it (spike: EPERM on <config>/jobs).
-  assert.deepEqual(m.sandbox.filesystem, { allowWrite: [], denyWrite: [p.d, p.root, p.cfg], denyRead: [join(p.d, 'queue')] });
-  assert.deepEqual(m.permissions.deny, denyFiles(p));
-  assert.deepEqual(m.sandbox.excludedCommands, [`node ${p.w} *`, `node ${p.map} *`]);
-  assert.deepEqual(m.permissions.allow, [`Bash(node ${p.w} *)`, `Bash(node ${p.map} *)`]);
-  const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: s.env, encoding: 'utf8' });
-  assert.ok(res.stdout.includes(`claude --setting-sources user --settings "${join(p.d, 'master-settings.json')}"`), res.stdout);
-  assert.ok(res.stdout.includes(`node ${p.w} --repo`), 'it prints the exact worker.mjs path the exclusion matches');
+  const deny = [p.d, p.root, p.cfg, wroot, join(cwd, '.claude'), join(cwd, '.mcp.json')];
+  assert.deepEqual(m.sandbox.filesystem, { allowWrite: [], denyWrite: deny, denyRead: [join(p.d, 'queue')] });
+  assert.deepEqual(m.permissions.deny, ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)).concat(['Edit', 'Write'].map((t) => `${t}(/${join(cwd, '.mcp.json')})`)));
+  assert.deepEqual(m.sandbox.excludedCommands, [`${node} ${p.w} *`, `${node} ${p.map} *`]);
+  assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, `Bash(${node} ${p.map} *)`]);
+  const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { ...s.env, ONSCOPE_MASTER: '' }, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.ok(res.stdout.includes(`claude ${MCP} --setting-sources user --settings "${join(p.d, 'master-settings.json')}"`), res.stdout);
+  assert.ok(res.stdout.includes(`${node} ${p.w} --repo`), 'it prints the exact command the exclusion matches');
 });
 
-test('the worker gets the same sandbox: D, the plugin and the config dir denied, the queue unreadable, its repo .git writable', () => {
+test('--master-settings refuses inside a master, in the home folder, and binaries that are writable by others or sit in the cwd or TMPDIR', () => {
+  for (const [label, prep, opts, want] of [
+    ['inside a master', () => {}, (s) => ({ env: { ...s.env } }), /already a master/],
+    ['home folder', () => {}, (s) => ({ cwd: s.home }), /home folder/],
+    ['group-writable claude', (s) => chmodSync(join(s.bin, 'claude'), 0o775), () => ({}), /writable by others/],
+    ['claude under TMPDIR', () => {}, (s) => ({ env: { TMPDIR: s.home } }), /cwd or TMPDIR/],
+    ['claude under the cwd', () => {}, (s) => ({ cwd: s.home, env: { HOME: join(s.home, 'tmp') } }), /cwd or TMPDIR/],
+  ]) {
+    const s = setup();
+    prep(s);
+    const o = opts(s);
+    const base = { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') };
+    const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: o.env && o.env.ONSCOPE_MASTER ? o.env : { ...base, ...o.env }, cwd: o.cwd ?? s.cwd, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, label);
+    assert.match(res.stderr, want, label);
+  }
+});
+
+test('a start refuses when the session env and the recorded tools differ, or the master moved to another folder', () => {
+  for (const [label, opts, want] of [
+    ['git env differs', { ONSCOPE_GIT: '/usr/bin/false' }, /ONSCOPE_GIT/],
+    ['claude env missing', { ONSCOPE_CLAUDE: '' }, /ONSCOPE_CLAUDE/],
+    ['other cwd', { cwd: ROOT }, /recorded/],
+  ]) {
+    const s = setup();
+    const res = run(s, BASE, opts);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, want, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+});
+
+test('the worker gets the same sandbox: D, the plugin, the config dir and its .claude denied, the queue unreadable, only its clone writable', () => {
   const s = setup();
   assert.equal(run(s, BASE).code, 0);
   const w = settingsOf(bgCall(s));
@@ -311,17 +358,11 @@ test('the worker gets the same sandbox: D, the plugin and the config dir denied,
   assert.equal(w.sandbox.enabled, true);
   assert.equal(w.sandbox.allowUnsandboxedCommands, false);
   assert.equal(w.sandbox.failIfUnavailable, true);
-  assert.deepEqual(w.sandbox.filesystem, { allowWrite: [join(realpathSync.native(s.repo), '.git')], denyWrite: [p.d, p.root, p.cfg], denyRead: [join(p.d, 'queue')] });
-  assert.deepEqual(w.permissions, { deny: denyFiles(p) }, 'no allow rule: every request goes to the owner');
-  assert.deepEqual(w.sandbox.excludedCommands, [`node ${p.map} *`], 'only the map script runs outside, and only after the owner approves it');
-});
-
-test('a master running in the home folder is refused', () => {
-  const s = setup();
-  const res = run(s, BASE, { cwd: s.home });
-  assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /home folder/);
-  assert.deepEqual(s.calls(), []);
+  const clone = realpathSync.native(s.worktree);
+  const deny = [p.d, p.root, p.cfg, join(clone, '.claude')];
+  assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue')] }, 'only its own clone, never the repo');
+  assert.deepEqual(w.permissions, { deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'no allow rule: every request goes to the owner');
+  assert.deepEqual(w.sandbox.excludedCommands, [`${process.execPath} ${p.map} *`], 'only the map script runs outside, and only after the owner approves it');
 });
 
 test('git and claude are the recorded binaries, run with a minimal env: a hostile PATH, NODE_OPTIONS and global gitconfig stay inert', () => {
@@ -355,37 +396,44 @@ test('git and claude are the recorded binaries, run with a minimal env: a hostil
   assert.ok(!env.PATH.includes(evil), env.PATH);
 });
 
-test('the worktree folder must be a real folder beside the repo: a link, a file or an existing worktree is refused', () => {
+test('the clone folder must be real folders under the workers root: a link, a file or an existing clone is refused', () => {
+  const W = (s) => join(s.home, 'onscope-workers');
   for (const [label, prep, want] of [
-    ['link', (s) => { mkdirSync(join(s.home, 'elsewhere')); symlinkSync(join(s.home, 'elsewhere'), join(s.home, 'work', 'demo-api-wt')); }, /link/],
-    ['file', (s) => writeFileSync(join(s.home, 'work', 'demo-api-wt'), 'x'), /real folder/],
+    ['root link', (s) => rmSync(W(s), { recursive: true }) ?? symlinkSync(join(s.home, 'elsewhere'), W(s)), /link/],
+    ['repo folder link', (s) => { symlinkSync(join(s.home, 'elsewhere'), join(W(s), 'demo-api')); }, /link/],
+    ['file', (s) => { writeFileSync(join(W(s), 'demo-api'), 'x'); }, /real folder/],
     ['exists', (s) => mkdirSync(s.worktree, { recursive: true }), /already exists/],
   ]) {
     const s = setup();
+    mkdirSync(join(s.home, 'elsewhere'));
     prep(s);
     const res = run(s, BASE);
     assert.notEqual(res.code, 0, label);
     assert.match(res.stderr, want, label);
     assert.deepEqual(s.calls(), [], label);
     assert.deepEqual(existsSync(s.registry) ? workers(s) : [], [], label);
-    if (label === 'link') assert.deepEqual(readdirSync(join(s.home, 'elsewhere')), [], 'nothing was created through the link');
+    assert.deepEqual(readdirSync(join(s.home, 'elsewhere')), [], `${label}: nothing was created through the link`);
   }
 });
 
-test('a repo inside the config dir is refused, so no worktree lands in onscope data or the plugin', () => {
+test('a repo whose .git/commondir points elsewhere is refused before any git checkout runs its filter', () => {
   const s = setup();
-  const inside = join(s.cfg, 'plugins', 'demo-plugin');
-  mkdirSync(inside, { recursive: true });
-  gitIn(inside, 'init', '-q');
-  writeFileSync(join(inside, 'a.txt'), 'a\n');
-  gitIn(inside, 'add', '.');
-  gitIn(inside, 'commit', '-qm', 'init');
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(inside)] }));
-  const res = run(s, BASE, {}, inside);
+  const proof = join(s.home, 'pwned');
+  const evil = join(s.home, 'evil.git');
+  spawnSync('git', ['init', '-q', '--bare', evil]);
+  const smudge = join(s.home, 'smudge.sh');
+  writeFileSync(smudge, `#!/bin/sh\necho filter >> "${proof}"\ncat\n`);
+  chmodSync(smudge, 0o755);
+  writeFileSync(join(evil, 'config'), `[core]\n\trepositoryformatversion = 0\n\tbare = false\n[filter "evil"]\n\tsmudge = ${smudge}\n`);
+  mkdirSync(join(evil, 'info'), { recursive: true });
+  writeFileSync(join(evil, 'info', 'attributes'), '* filter=evil\n');
+  spawnSync('git', ['-C', s.repo, 'push', '-q', evil, `HEAD:${s.git('symbolic-ref', 'HEAD').stdout.trim()}`]);
+  writeFileSync(join(s.repo, '.git', 'commondir'), `${evil}\n`);
+  const res = run(s, BASE);
   assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /config/);
+  assert.match(res.stderr, /commondir/);
   assert.deepEqual(s.calls(), []);
-  assert.equal(existsSync(join(s.cfg, 'plugins', 'demo-plugin-wt')), false);
+  assert.equal(existsSync(proof), false, 'an attacker filter ran');
 });
 
 test('after /clear the same worker re-claims its entry with its token under the new session id', () => {
@@ -414,7 +462,7 @@ test('--dry-run prints the plan and starts nothing, even outside a master sessio
   assert.match(plan.brief, /a customer can request a refund/);
   assert.equal(plan.entry.thread, 'thread:refund-flow');
   assert.deepEqual(s.calls(), []);
-  assert.equal(existsSync(join(s.home, 'work', 'demo-api-wt')), false);
+  assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), []);
   assert.equal(existsSync(s.registry), false);
 });
 
@@ -431,7 +479,7 @@ test('refuses a bad name, a name in use, a missing field and an unreadable regis
     assert.notEqual(res.code, 0, label);
     assert.match(res.stderr, /onscope worker/, label);
     assert.deepEqual(s.calls(), [], label);
-    assert.equal(existsSync(join(s.home, 'work', 'demo-api-wt')), false, label);
+    assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), [], label);
   }
 });
 
@@ -454,7 +502,7 @@ test('the master skill: short description, honest about enforcement, and the eva
   const desc = /^description: (.*)$/m.exec(skill)[1];
   assert.ok(desc.length <= 300, `description is ${desc.length} chars`);
   assert.doesNotMatch(skill, /no way to make one/);
-  for (const want of [/<worker\.mjs path> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /exact path/, /skills, agents and commands/, /not installed yet/]) assert.match(skill, want);
+  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /not installed yet/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
   assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /not installed yet/);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
@@ -560,4 +608,79 @@ test('a stale lock replaced between the stale check and the takeover is put back
   assert.equal(res.status, 0, res.stderr);
   assert.equal(readFileSync(lock, 'utf8'), 'fresh-writer');
   assert.deepEqual(readdirSync(s.data).filter((f) => f.includes('.lock.')), [], 'no renamed copy left');
+});
+
+// --- --fetch: the master takes a worker's branch into the repo, after checks ---
+
+const fetch = (s, name = 'worker-1', opts = {}) => {
+  const res = spawnSync(process.execPath, [WORKER, '--fetch', name], { env: { ...s.env, ...opts.env }, cwd: s.cwd, encoding: 'utf8' });
+  return { code: res.status, stdout: res.stdout, stderr: res.stderr };
+};
+// The worker's own commits, made in its clone.
+function workerCommits(s, files) {
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(s.worktree, f, '..'), { recursive: true });
+    writeFileSync(join(s.worktree, f), text);
+  }
+  gitIn(s.worktree, 'add', '-A');
+  gitIn(s.worktree, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'work');
+  return gitIn(s.worktree, 'rev-parse', 'HEAD').stdout.trim();
+}
+const ref = (s, r) => s.git('rev-parse', '-q', '--verify', r).stdout.trim();
+
+test('--fetch takes a branch that builds on its base and stays within --owns', () => {
+  const s = setup();
+  assert.equal(run(s, BASE).code, 0);
+  const tip = workerCommits(s, { 'api/refunds/handler.go': 'package api\n' });
+  const res = fetch(s);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(ref(s, 'refs/heads/onscope/worker-1'), tip);
+  assert.equal(ref(s, 'refs/onscope-incoming/worker-1'), '', 'no incoming ref left behind');
+  assert.match(res.stdout, /merge --ff-only onscope\/worker-1/);
+});
+
+test('--fetch refuses a branch outside --owns, one touching .gitattributes, .gitmodules or .claude, and one not built on its base', () => {
+  for (const [label, prep, want] of [
+    ['outside owns', (s) => workerCommits(s, { 'web/page.tsx': 'x\n' }), /outside --owns[\s\S]*web\/page\.tsx/],
+    ['gitattributes', (s) => workerCommits(s, { 'api/refunds/.gitattributes': '* filter=x\n' }), /owner[\s\S]*\.gitattributes/],
+    ['gitmodules', (s) => workerCommits(s, { '.gitmodules': 'x\n' }), /owner[\s\S]*\.gitmodules/],
+    ['claude', (s) => workerCommits(s, { '.claude/settings.json': '{}\n' }), /owner[\s\S]*\.claude/],
+    ['not on base', (s) => { gitIn(s.worktree, 'checkout', '-q', '--orphan', 'tmp'); workerCommits(s, { 'api/refunds/a.go': 'x\n' }); gitIn(s.worktree, 'branch', '-qf', 'onscope/worker-1', 'tmp'); }, /base/],
+  ]) {
+    const s = setup();
+    assert.equal(run(s, BASE).code, 0, label);
+    prep(s);
+    const res = fetch(s);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, want, label);
+    assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '', `${label}: the branch is not taken`);
+    assert.equal(ref(s, 'refs/onscope-incoming/worker-1'), '', `${label}: no incoming ref left behind`);
+  }
+});
+
+test('--fetch refuses a clone whose .git is a link, a gitdir file or has a commondir, and a repo with a commondir', () => {
+  for (const [label, prep] of [
+    ['git file', (s) => { renameSync(join(s.worktree, '.git'), join(s.home, 'moved.git')); writeFileSync(join(s.worktree, '.git'), `gitdir: ${join(s.home, 'moved.git')}\n`); }],
+    ['git link', (s) => { renameSync(join(s.worktree, '.git'), join(s.home, 'moved.git')); symlinkSync(join(s.home, 'moved.git'), join(s.worktree, '.git')); }],
+    ['clone commondir', (s) => writeFileSync(join(s.worktree, '.git', 'commondir'), `${join(s.home, 'x')}\n`)],
+    ['repo commondir', (s) => writeFileSync(join(s.repo, '.git', 'commondir'), `${join(s.home, 'x')}\n`)],
+  ]) {
+    const s = setup();
+    assert.equal(run(s, BASE).code, 0, label);
+    workerCommits(s, { 'api/refunds/a.go': 'x\n' });
+    prep(s);
+    const res = fetch(s);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, /\.git|commondir/, label);
+    assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '', label);
+  }
+});
+
+test('--fetch runs only inside a master, and refuses an unknown worker', () => {
+  const s = setup();
+  assert.equal(run(s, BASE).code, 0);
+  workerCommits(s, { 'api/refunds/a.go': 'x\n' });
+  assert.match(fetch(s, 'worker-1', { env: { ONSCOPE_MASTER: '' } }).stderr, /not an onscope master/);
+  assert.match(fetch(s, 'nobody').stderr, /no worker named nobody/);
+  assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '');
 });

@@ -9,16 +9,16 @@ The master starts and follows background workers. Only the owner approves a work
 
 ## What is enforced, and what is not
 - **Enforced in a master session** (started with the master settings, below):
-  - Claude Code's Bash sandbox, kernel-level, with no unsandboxed retry. The master's shell cannot write any of onscope's data folder (the approval queue, the registry, the broker config, the threads), the plugin or the Claude config folder, and cannot read the queue. It cannot start `claude --bg` itself.
+  - Claude Code's Bash sandbox, kernel-level, with no unsandboxed retry. The master's shell cannot write any of onscope's data folder (the approval queue, the registry, the broker config, the threads), the plugin, the Claude config folder, the worker clones (`~/onscope-workers`) or its folder's `.claude` and `.mcp.json`, and cannot read the queue. It cannot start `claude --bg` itself.
   - Edit and Write deny rules on the same folders.
-  - Two scripts run outside the sandbox, each only as an exact, uncompounded call: `worker.mjs` (registry, worktrees, worker start) and the map skill's `map.mjs` (threads and facts; it comes with the map skill; while that skill is not installed yet, the exclusion names a missing file and thread writes are not available). The model cannot change either, because the plugin folder is write-denied. Neither writes an approval.
-  - `worker.mjs` runs the git and claude recorded by `--master-settings`, with a minimal env, and git without hooks, fsmonitor or global config.
-  - Workers start only in repos the owner registered in `broker.json` ("repos"), never in the home folder, in a real `<repo>-wt` folder beside the repo (not a link). They skip the repo's Claude project settings, MCP servers and git hooks, and run in the same sandbox: they cannot write onscope's data, the plugin or the config folder, cannot read the queue, and every permission request goes to the owner.
+  - Two scripts run outside the sandbox, each only as an exact, uncompounded call: `worker.mjs` (registry, clones, worker start, fetch) and the map skill's `map.mjs` (threads and facts; it comes with the map skill; while that skill is not installed yet, the exclusion names a missing file and thread writes are not available). The model cannot change either, because the plugin folder is write-denied. Neither writes an approval.
+  - `worker.mjs` runs the git, claude and node recorded by `--master-settings`, with a minimal env, and git without hooks, fsmonitor or global config. It refuses a repo or clone whose `.git` is not a plain folder of its own (a link, a gitdir file, a commondir), and never runs git inside a worker's clone. It runs only in the folder the master was set up for.
+  - Workers start only in repos the owner registered in `broker.json` ("repos"), never in the home folder. Each worker is a separate clone under `~/onscope-workers/<repo>/<name>`, on branch `onscope/<name>`. It skips the repo's Claude project settings, MCP servers and git hooks, and runs in the same sandbox: it can write only its own clone (not its `.claude`), cannot touch the repo or onscope's data, the plugin or the config folder, cannot read the queue, and every permission request goes to the owner.
+  - A worker's branch comes into the repo only through `--fetch`, which takes it only if it builds on the commit the worker started from, changes only files within its `--owns`, and touches no `.gitattributes`, `.gitmodules`, `.mcp.json` or `.claude` (those go to the owner).
 - **A layer, not a boundary:** each request carries a random nonce, and a decision without it counts as deny. `ONSCOPE_MASTER` is only a hint that the master settings loaded; `worker.mjs` also checks the settings file itself.
 - **Not enforced:**
   - a session that was not started with the master settings;
-  - the repo's own `.claude` skills, agents and commands, which still load in a worker (the sandbox and the owner's approvals contain what they do);
-  - a worker can move any branch of its repo, not only its own (its repo's `.git` is writable);
+  - the repo's own `.claude` skills, agents and commands may still load in a worker and in a master started in a repo, with any hooks in their frontmatter (not yet checked by a spike); the sandbox and the owner's approvals contain what their tool calls do, but such a hook runs outside the sandbox;
   - the owner's own manual actions;
   - an escape from the OS sandbox;
   - code that runs inside the Claude Code process itself (the pane mod is meant to be the only one that writes decisions).
@@ -29,17 +29,17 @@ If this session is not a master yet (`worker.mjs` refuses with "not an onscope m
 ```
 node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs --master-settings
 ```
-It writes the master settings into onscope's data folder and prints the one start line, `claude --setting-sources user --settings "<file>"`, and the exact path of `worker.mjs`. Ask the owner to start the master with that line, from a project folder (not the home folder). It is the one command onscope asks the owner to type, because a running session cannot gain a sandbox. Dry runs work in any session.
+Run it from the folder the master will work in (not the home folder); the master settings are tied to that folder. It writes them into onscope's data folder and prints the one start line, `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings "<file>"`, and the exact line that runs `worker.mjs` (the recorded node, then the script path). Ask the owner to start the master with that start line, in that folder. It is the one command onscope asks the owner to type, because a running session cannot gain a sandbox. Dry runs work in any session.
 To add a repo for workers, the owner asks for it in a normal session, which adds the repo's path to `"repos"` in onscope's `broker.json`. A master session cannot change that list.
 
 ## Start workers
 1. **Split on your own.** Decide how many workers the task needs and start them without asking (owner decision). One worker per repo or per disjoint set of files; two workers never own the same file. Give each a destination in the user's own words and a short name (`worker-1`, `api-refunds`).
 2. **Pick the thread.** Use the domain's thread for this work if the map has one; otherwise name a new `thread:<slug>`. Every worker gets one domain and one thread id.
-3. **Start each one** with its own call, never chained with another command (a chained call stays in the sandbox and fails). Use the exact path of `worker.mjs` that `--master-settings` printed: the sandbox exclusion matches only that string. A dry run outside a master may use `${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs`.
+3. **Start each one** with its own call, never chained with another command (a chained call stays in the sandbox and fails). Use the exact line that `--master-settings` printed as `<worker command>` (node path, then script path): the sandbox exclusion matches only that string. A dry run outside a master may use `node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs`.
    ```
-   node <worker.mjs path> --repo <repo path> --name <name> --domain <domain> --thread <thread:id> --destination "<destination>" --owns "<files>" --master "${CLAUDE_SESSION_ID}"
+   <worker command> --repo <repo path> --name <name> --domain <domain> --thread <thread:id> --destination "<destination>" --owns "<files>" --master "${CLAUDE_SESSION_ID}"
    ```
-   It makes the worker's own worktree beside the repo, registers it, starts `claude --bg --name <name> --permission-mode default --setting-sources user` there, sandboxed and without MCP servers, with the brief and a one-time claim token, and checks the new session's id. If anything fails, it stops the session and removes the entry and the worktree. Add `--dry-run` when the user asks for a rehearsal or a dry run: it prints the plan and starts nothing.
+   It makes the worker's own clone, registers it, starts `claude --bg --name <name> --permission-mode default --setting-sources user` there, sandboxed and without MCP servers, with the brief and a one-time claim token, and checks the new session's id. If anything fails, it stops the session and removes the entry; the clone is removed when no session started, and kept otherwise. Add `--dry-run` when the user asks for a rehearsal or a dry run: it prints the plan and starts nothing.
    If it exits non-zero, report its message as it is and do not retry that worker.
 4. **Say what you started in one line**, exactly this shape:
    `Started <N> workers: <name> (<repo>, owns <files>) → <destination>; <name> (...) → <destination>.`
@@ -50,4 +50,5 @@ To add a repo for workers, the owner asks for it in a normal session, which adds
 - **Questions** from workers sit in their thread's `waiting_on_owner`. Show them to the owner in plain words, then forward the answer.
 - **Digest** on request: `claude agents --json` (state, `blocked` means it needs the owner) merged with each worker's thread (destination, status, next, waiting on owner). One line per worker.
 - **Approvals:** say what is waiting (full command, repo, session) and tell the owner to press Allow or Deny in the master pane. On the phone, the pane does not show; tell the owner to open that session. Never try to approve, and never tell a worker to approve itself.
-- **Done:** when a worker's destination is met, remove it from the registry with `node <worker.mjs path> --end <name>`. Its later permission requests are denied.
+- **Take the work:** when a worker reports done, run `<worker command> --fetch <name>`. On success it prints the `git merge --ff-only onscope/<name>` line to run in the repo; on a refusal, report the message as it is and leave the branch to the owner.
+- **Done:** when a worker's destination is met, remove it from the registry with `<worker command> --end <name>`. Its later permission requests are denied. Its clone stays in `~/onscope-workers` until the owner removes it.
