@@ -504,3 +504,20 @@ test('only a gone node is kept in the state: a hand-owned node with an inline li
   const after = JSON.parse(readFileSync(stateFile, 'utf8'));
   assert.ok(!after[s.repo].nodes.includes('module:hand'));
 });
+
+test('proposed keeps only ids still tracked: it clears once the node is retired', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  const good = readFileSync(file, 'utf8');
+  writeFileSync(file, good.replace(/^links:.*$/m, 'links: [x]'));
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  assert.ok(JSON.parse(readFileSync(stateFile, 'utf8'))[s.repo].proposed.includes('module:migrations'));
+  writeFileSync(file, good); // the owner fixes the file: the retry marks it stale, which retires it
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8'))[s.repo].proposed, []);
+});
