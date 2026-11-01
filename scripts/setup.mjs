@@ -4,7 +4,7 @@
 //   node scripts/setup.mjs [--preset default|owner] [--yes]
 //
 // default: commits run without asking, git push asks.  owner: push runs without asking too.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
@@ -130,6 +130,18 @@ function parseArgs(argv) {
   return args;
 }
 
+// Copy to a temp name, then rename, so a copy that dies halfway never leaves a partial backup.
+function copyAtomic(from, to) {
+  const tmp = `${to}.tmp-${process.pid}`;
+  try {
+    copyFileSync(from, tmp);
+    renameSync(tmp, to);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const path = settingsPath();
@@ -165,9 +177,11 @@ function main() {
   const firstRun = !existsSync(statePath);
   const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
   const backup = `${path}.onscope-backup`;
-  if (firstRun && seen && !existsSync(backup)) copyFileSync(realpathSync(path), backup);
+  const makeBackup = firstRun && seen && !existsSync(backup);
+  if (makeBackup) copyAtomic(realpathSync(path), backup);
   // The record goes first, so a settings.json that was written always has its record. If the
-  // settings write then fails, the record is put back as it was (or removed on a first run).
+  // settings write then fails, the record is put back as it was (or removed on a first run),
+  // and a backup this run made is removed, so the next first run backs up the file as it is then.
   const stateBefore = firstRun ? undefined : readFileSync(statePath, 'utf8');
   mkdirSync(dirname(statePath), { recursive: true });
   writeJsonAtomic(statePath, { version: 1, original, added });
@@ -177,6 +191,7 @@ function main() {
   } catch (err) {
     if (stateBefore === undefined) rmSync(statePath, { force: true });
     else writeFileSync(statePath, stateBefore);
+    if (makeBackup) rmSync(backup, { force: true });
     throw err;
   }
   if (original === 'backup' && existsSync(backup)) console.log(`\nWritten. The file as it was before onscope is kept as ${backup}.`);

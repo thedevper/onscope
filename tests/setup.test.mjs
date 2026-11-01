@@ -301,3 +301,27 @@ test('a failed settings write leaves the record as it was', () => {
   assert.notEqual(failedSwitch.code, 0);
   assert.equal(readFileSync(state, 'utf8'), recorded, 'the record is restored byte for byte');
 });
+
+test('a backup copy that dies halfway never stands in for the original', () => {
+  const original = '{\n  "theme": "dark",\n  "model": "opus"\n}\n';
+  const { file, setup, home, config } = sandbox(original);
+  const preload = join(import.meta.dirname, 'fixtures', 'fail-backup-copy.mjs');
+  const failed = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, NODE_OPTIONS: `--import=${preload}` } });
+  assert.notEqual(failed.code, 0);
+  assert.equal(readFileSync(file, 'utf8'), original, 'settings untouched when the backup failed');
+  assert.deepEqual(readdirSync(config).filter((n) => n.includes('onscope-backup')), [], 'no partial backup left');
+  assert.equal(setup('--yes').code, 0);
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), original);
+});
+
+test('a failed first run removes the backup it made, so the next first run backs up the current file', () => {
+  const { file, setup, home, config } = sandbox({ theme: 'dark' });
+  const preload = join(import.meta.dirname, 'fixtures', 'fail-settings-rename.mjs');
+  const failed = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, NODE_OPTIONS: `--import=${preload}` } });
+  assert.notEqual(failed.code, 0);
+  assert.equal(existsSync(`${file}.onscope-backup`), false, 'the backup made by the failed run is gone');
+  const edited = '{\n  "theme": "light"\n}\n';
+  writeFileSync(file, edited);
+  assert.equal(setup('--yes').code, 0);
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), edited);
+});
