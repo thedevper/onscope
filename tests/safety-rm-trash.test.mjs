@@ -12,7 +12,9 @@ import { ROOT, tempDir } from './helpers.mjs';
 
 // The data-dir import is only used by the hooks, which these tests do not run.
 const dir = tempDir('onscope-mod-');
-const source = readFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), 'utf8').replace("import { dataDir } from './lib/paths'", 'const dataDir = async () => undefined');
+const source = readFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), 'utf8')
+  .replace("import { dataDir } from './lib/paths'", 'const dataDir = async () => undefined')
+  .replace("'../scripts/safety-lines.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'safety-lines.mjs')).href));
 writeFileSync(join(dir, 'rm-trash.mts'), source);
 const { trashCommand } = await import(pathToFileURL(join(dir, 'rm-trash.mts')).href);
 
@@ -153,6 +155,11 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
     'find . -name x -exec mv {} /tmp \\;', 'find . -execdir rm {} +', 'find . -ok rm {} \\;', 'find . -okdir shred {} \\;',
     `python3 -c "import shutil; shutil.rmtree('x')"`, `python -c "import os; os.remove('a')"`, "perl -e 'unlink \"a\"'", `node -e "require('fs').rmSync('x', { recursive: true })"`, "ruby -e 'File.unlink(\"a\")'",
     'git clean -fen', 'git clean -f -e -n', 'git clean -fd --exclude -n', 'git -C sub clean -fdx', `osascript -e 'do shell script "rm -rf x"'`, 'caffeinate -i rm a', 'nice -n 5 rm a', 'stdbuf -o0 rm a',
+    // Review probes, round 5: interpreters shelling out, code from a pipe, computed names, more wrappers.
+    `python3 -c "import os; os.system('rm -rf x')"`, `python3 -c "import subprocess; subprocess.run(['rm', '-rf', 'x'])"`, `node -e "require('child_process').execSync('rm -rf x')"`,
+    `perl -e 'system("rm", "a")'`, `ruby -e '\`rm a\`'`, `echo "import shutil; shutil.rmtree('x')" | python3`, `python3 - <<'EOF'\nimport os\nEOF`, 'cat s.js | node',
+    '$(echo rm) a', '${RM:-rm} a', 'X=rm; $X a', '`echo unlink` a', 'busybox rm a', 'watch -n 1 rm a', 'watch "rm a"', 'parallel rm ::: a b', 'script -q /dev/null rm a',
+    'find . -exec sh -c "rm $1" _ {} \\;', 'find . -exec mv {} /tmp \\;', 'find . -execdir python3 -c "import os; os.remove(1)" \\;',
   ];
   for (const cmd of forms) {
     const out = trashCommand(cmd, '/T', 'S');
@@ -163,7 +170,8 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
 
 test('commands that only mention rm are left alone', () => {
   for (const cmd of ['ls -la', 'npm rm left-pad', 'git rm --cached a.txt', 'git commit -m "rm old file"', 'echo rm a', 'grep -rn "rm -rf" .', 'git clean -n', 'git clean --dry-run -d', 'rmdir empty', 'make clean',
-    'git clean -nd', 'git clean -n -e build', 'bash script.sh', 'python3 -c "print(1)"', 'rsync -a src/ dst/', 'find . -name x -print', `osascript -e 'display notification "hi"'`, "fish -c 'ls'", 'echo "rm a" > notes.txt']) {
+    'git clean -nd', 'git clean -n -e build', 'bash script.sh', 'python3 -c "print(1)"', 'rsync -a src/ dst/', 'find . -name x -print', `osascript -e 'display notification "hi"'`, "fish -c 'ls'", 'echo "rm a" > notes.txt',
+    'find . -name "*.ts" -exec grep -l foo {} +', 'find . -type f -exec wc -l {} \\;', 'python3 -c "xs = [1]; xs.remove(1)"', 'cat data.json | node script.js', 'echo x | python3 tool.py', '$EDITOR notes.md']) {
     assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
   }
 });

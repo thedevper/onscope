@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+// The plugin folder the engine loads the mod from: two levels above this test file.
+const ROOT = decodeURIComponent(new URL('../..', import.meta.url).pathname).replace(/\/$/, '')
 const CWD = '/work/shop-demo-api'
 const CONFIG = '/home/test/config'
 const DATA = `${CONFIG}/onscope`
@@ -37,10 +39,14 @@ function world(on: any, w: World = {}) {
   return ran
 }
 
-// As safety.mjs set writes it: each loosening value with its confirmed log line, unless handWritten.
-const safety = (switches: Record<string, Record<string, string>>, domains: object = {}, handWritten = false) => {
-  const log = handWritten ? [] : Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })))
-  return JSON.stringify({ version: 1, switches, domains, log })
+// As safety.mjs set writes it: each loosening value with its log line, and the owner's yes for it
+// in safety.confirmed.json (written by the UserPromptSubmit hook). `forged` keeps the log line but
+// drops the mark; handWritten drops both.
+const safety = (switches: Record<string, Record<string, string>>, domains: object = {}, handWritten = false, forged = false) => {
+  const entries = Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ scope, line, to, request: '0123456789abcdef' })))
+  const log = handWritten ? [] : entries.map(e => ({ at: '2026-11-01T10:00:00+07:00', from: 'ask', by: 'owner yes', ...e }))
+  const marks = handWritten || forged ? [] : entries.map(e => ({ at: '2026-11-01T10:00:00+07:00', ...e }))
+  return { [`${DATA}/safety.json`]: JSON.stringify({ version: 1, switches, domains, log }), [`${DATA}/safety.confirmed.json`]: JSON.stringify({ marks }) }
 }
 const text = (r: unknown) => JSON.stringify(r)
 
@@ -69,25 +75,25 @@ test('a delete that cannot be rewritten is denied and never runs', async ($, on)
 })
 
 test('the global off switch is honoured', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { files: { ...safety({ global: { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
 test('a repo switch is keyed by the real git common dir, and wins over global', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'ask' }, [REPO]: { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { files: { ...safety({ global: { 'rm-trash': 'ask' }, [REPO]: { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
 test('a switch for another repo of the same folder name does not apply', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ 'repo:/elsewhere/shop-demo-api/.git': { 'rm-trash': 'off' }, 'repo:shop-demo-api': { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { files: { ...safety({ 'repo:/elsewhere/shop-demo-api/.git': { 'rm-trash': 'off' }, 'repo:shop-demo-api': { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran[0]).toContain('mv -n')
 })
 
 test('a repo whose top folder is HOME gives no repo scope', async ($, on) => {
-  const ran = world(on, { git: { common: '/home/test/.git', top: '/home/test' }, files: { [`${DATA}/safety.json`]: safety({ 'repo:/home/test/.git': { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { git: { common: '/home/test/.git', top: '/home/test' }, files: { ...safety({ 'repo:/home/test/.git': { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran[0]).toContain('mv -n')
 })
@@ -96,7 +102,7 @@ test('a domain switch applies to the folders in its snapshot, not to domain.md',
   const ran = world(on, {
     git: null,
     files: {
-      [`${DATA}/safety.json`]: safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/elsewhere', '/work/shop-demo-api'] }),
+      ...safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/elsewhere', '/work/shop-demo-api'] }),
       [`${DATA}/domains/other/domain.md`]: '---\nname: other\nfolders:\n  - /work\n---\n',
     },
   })
@@ -123,28 +129,31 @@ test('a relative Trash folder or no usable HOME denies the rm; the real rm never
 })
 
 test('safety.json can be changed only through safety.mjs set, even with rm-trash off', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { files: { ...safety({ global: { 'rm-trash': 'off' } }) } })
   for (const call of [
     { tool: 'Write', file_path: `${DATA}/safety.json`, content: '{}' },
     { tool: 'Edit', file_path: `${DATA}/safety.json`, old_string: 'a', new_string: 'b' },
     { tool: 'Bash', command: `echo '{}' > ${DATA}/safety.json` },
     { tool: 'Bash', command: `cat x | tee ${DATA}/safety.json` },
     { tool: 'Bash', command: `node -e "require('fs').writeFileSync('${DATA}/safety.json','{}')"` },
-    { tool: 'Bash', command: 'node /p/scripts/safety.mjs set rm-trash off --yes && echo ok' },
-    { tool: 'Bash', command: 'sh -c "node /p/scripts/safety.mjs set rm-trash off --yes"' },
+    { tool: 'Bash', command: `node ${ROOT}/scripts/safety.mjs set rm-trash off --yes && echo ok` },
+    { tool: 'Bash', command: `sh -c "node ${ROOT}/scripts/safety.mjs set rm-trash off --yes"` },
+    { tool: 'Write', file_path: `${DATA}/safety.confirmed.json`, content: '{}' },
+    { tool: 'Write', file_path: `${DATA}/safety.pending.json`, content: '{}' },
+    { tool: 'Bash', command: `echo '{}' > ${DATA}/safety.confirmed.json` },
   ] as any[]) {
     const r = await $.tool.call(call)
     expect(text(r)).toContain('Nothing was changed')
   }
   expect(ran).toEqual([])
-  await $.tool.call({ tool: 'Bash', command: 'node "/p/scripts/safety.mjs" set push auto --scope global --yes' })
+  await $.tool.call({ tool: 'Bash', command: `node "${ROOT}/scripts/safety.mjs" set push auto --scope global --yes` })
   await $.tool.call({ tool: 'Edit', file_path: '/work/shop-demo-api/a.txt', old_string: 'a', new_string: 'b' } as any)
-  expect(ran).toEqual(['node "/p/scripts/safety.mjs" set push auto --scope global --yes', '/work/shop-demo-api/a.txt'])
+  expect(ran).toEqual([`node "${ROOT}/scripts/safety.mjs" set push auto --scope global --yes`, '/work/shop-demo-api/a.txt'])
 })
 
 // Real paths here keep the spelling's case, as on a case-insensitive volume a stat may.
 test('case-swapped spellings: safety.json stays guarded and a HOME repo still gives no repo scope', async ($, on) => {
-  const ran = world(on, { git: { common: '/HOME/TEST/.git', top: '/HOME/TEST' }, files: { [`${DATA}/safety.json`]: safety({ 'repo:/HOME/TEST/.git': { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { git: { common: '/HOME/TEST/.git', top: '/HOME/TEST' }, files: { ...safety({ 'repo:/HOME/TEST/.git': { 'rm-trash': 'off' } }) } })
   for (const call of [
     { tool: 'Write', file_path: `${DATA.toUpperCase()}/SAFETY.JSON`, content: '{}' },
     { tool: 'Bash', command: `echo x > ${DATA}/Safety.Json` },
@@ -176,19 +185,19 @@ test('if the check fails, rm is denied and nothing runs; other commands still ru
 })
 
 test('a hand-written off with no confirmed log line is ignored', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }, {}, true) } })
+  const ran = world(on, { files: { ...safety({ global: { 'rm-trash': 'off' } }, {}, true) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran[0]).toContain('mv -n')
 })
 
 test('repo and domain scope keys match whatever their case', async ($, on) => {
-  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ 'repo:/WORK/Shop-Demo-Api/.git': { 'rm-trash': 'off' } }) } })
+  const ran = world(on, { files: { ...safety({ 'repo:/WORK/Shop-Demo-Api/.git': { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
 test('a domain folder spelled in another case still binds', async ($, on) => {
-  const ran = world(on, { git: null, files: { [`${DATA}/safety.json`]: safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/WORK/Shop-Demo-Api'] }) } })
+  const ran = world(on, { git: null, files: { ...safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/WORK/Shop-Demo-Api'] }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
@@ -226,8 +235,37 @@ test('cheap ways around the safety switch guard are denied', async ($, on) => {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect(ran).toEqual([])
-  for (const command of ['node /p/scripts/safety.mjs show', `cat ${DATA}/safety.json`, `ls ${CONFIG}/onscope`, 'node /p/scripts/safety.mjs preview rm-trash off --scope global', "node '/p/scripts/safety.mjs' set push ask --yes"]) {
+  const own = `${ROOT}/scripts/safety.mjs`
+  for (const command of [`node ${own} show`, `cat ${DATA}/safety.json`, `ls ${CONFIG}/onscope`, `node ${own} preview rm-trash off --scope global`, `node '${own}' set push ask --yes`]) {
     await $.tool.call({ tool: 'Bash', command })
   }
   expect(ran.length).toBe(5)
+})
+
+test('a log line without the owner-yes mark is ignored', async ($, on) => {
+  const ran = world(on, { files: { ...safety({ global: { 'rm-trash': 'off' } }, {}, false, true) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran[0]).toContain('mv -n')
+})
+
+test('only the plugin\'s own safety.mjs is allowed; copies, other files named safety.mjs and every line are guarded', async ($, on) => {
+  const ran = world(on)
+  for (const command of [
+    'node /tmp/a/safety.mjs go now',
+    'node /tmp/a/safety.mjs show',
+    'cat /p/scripts/safety.mjs > /p/scripts/sw.mjs',
+    `cat ${ROOT}/scripts/safety.mjs > ${ROOT}/scripts/sw.mjs`,
+    'node /p/scripts/sw.mjs set production auto --scope global --yes',
+    'node /p/scripts/sw.mjs set sandbox off --yes',
+    `sponge ${DATA}/safety.json < /tmp/x`,
+    'git checkout stash@{0} -- scripts/safety.mjs',
+    'git restore --source=HEAD~1 scripts/safety.mjs',
+    `tar -xf a.tar -C ${CONFIG}/onscope`,
+    `unzip a.zip -d ${CONFIG}/onscope`,
+  ]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect(ran).toEqual([])
+  for (const command of ['node --test tests/safety.test.mjs', 'git diff scripts/safety.mjs', `node ${ROOT}/scripts/safety.mjs show`]) await $.tool.call({ tool: 'Bash', command })
+  expect(ran.length).toBe(3)
 })
