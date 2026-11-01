@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -42,24 +43,34 @@ test('catalog: every entry has name, purpose, source, licence verified with a da
     assert.ok(it.install.plugin || (Array.isArray(it.install.skills) && it.install.skills.length), `${it.name}: install`);
     assert.ok(it.triggers && Array.isArray(it.triggers.topics) && it.triggers.topics.length, `${it.name}: triggers`);
     assert.ok(it.why, `${it.name}: why`);
+    if (it.install.marketplace) assert.match(it.install.marketplace, /^[\w.-]+\/[\w.-]+$/, `${it.name}: marketplace`);
+    if (it.install.plugin) assert.match(it.install.plugin, /^[\w.-]+@[\w.-]+$/, `${it.name}: plugin`);
+    if (it.install.skills) {
+      assert.match(it.ref ?? '', /^[0-9a-f]{40}$/, `${it.name}: a skill install is pinned to a 40-hex commit`);
+      for (const p of it.install.skills) assert.ok(!p.split('/').includes('..') && !p.startsWith('/'), `${it.name}: ${p}`);
+    }
   }
+  assert.match(catalog.note, /plugin entries are not pinned/i, 'the plugin pin limit is recorded');
+  assert.match(catalog.note, /oiloil-ui-ux-guide/, 'the left-out item and its reason are recorded');
   for (const want of ['rodu', 'frontend-design', 'context7', 'golang-samber']) assert.ok(names.has(want), want);
 });
 
 test('command prints an unmodified install from the source and runs nothing', () => {
   const { config, rec } = sandbox();
+  for (const n of ['golang-samber', 'rodu']) assert.equal(rec('answer', n, 'yes', '--global').code, 0);
   const skills = rec('command', 'golang-samber');
   assert.equal(skills.code, 0, skills.stderr);
-  assert.match(skills.stdout, /git clone --depth 1 https:\/\/github\.com\/samber\/cc-skills-golang /);
+  assert.match(skills.stdout, /git clone -q 'https:\/\/github\.com\/samber\/cc-skills-golang' /);
   assert.match(skills.stdout, /skills\/golang-testing/);
   const plugin = rec('command', 'rodu');
-  assert.match(plugin.stdout, /claude plugin install rodu@onscope --scope user/);
+  assert.match(plugin.stdout, /claude plugin install 'rodu@onscope' --scope user/);
   assert.equal(existsSync(join(config, 'skills')), false, 'printing a command installs nothing');
   assert.notEqual(rec('command', 'no-such-item').code, 0);
 });
 
 test('a project-scope command names the project root in full, never the shell cwd', () => {
   const { goRepo, rec } = sandbox();
+  for (const n of ['ddd', 'slidev']) assert.equal(rec('answer', n, 'yes', '--global').code, 0);
   const sub = join(goRepo, 'cmd');
   mkdirSync(sub);
   const skills = rec('command', 'ddd', '--dir', sub);
@@ -71,13 +82,13 @@ test('a project-scope command names the project root in full, never the shell cw
   assert.match(plugin.stdout, /--scope project$/m);
 });
 
-test('list --scope user gives only the everywhere items, each with its source, licence and install line', () => {
+test('list --scope user gives only the everywhere items, each with its source and licence, no install line before a yes', () => {
   const { rec } = sandbox();
   const res = rec('list', '--scope', 'user');
   assert.equal(res.code, 0, res.stderr);
   const lines = res.stdout.trim().split('\n');
   assert.equal(lines.length, catalog.items.filter((i) => i.scope === 'user').length);
-  for (const l of lines) assert.match(l, /\(everywhere\).*Source: https:\/\/github\.com\/.*\((MIT|Apache-2\.0)\)\. Install: `.+`$/);
+  for (const l of lines) assert.match(l, /\(everywhere\).*Source: https:\/\/github\.com\/\S+ \((MIT|Apache-2\.0)\)\.$/);
 });
 
 test('match offers the Go items in a Go repo and the web items in a Next repo', () => {
@@ -164,4 +175,118 @@ test('trigger evals: 5 should-fire and 5 near-miss cases per skill, Thai and Eng
     }
     assert.ok(thai >= 4 && thai <= 6, `${name}: ${thai} Thai prompts`);
   }
+});
+
+// A catalog of one local repo, so the printed install chain can really run, offline.
+function localRepo(home) {
+  const repo = join(home, 'author-repo');
+  const git = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8' });
+  mkdirSync(join(repo, 'skills', 'alpha'), { recursive: true });
+  mkdirSync(join(repo, 'skills', 'beta'), { recursive: true });
+  spawnSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'LICENSE'), 'MIT\n');
+  writeFileSync(join(repo, 'skills', 'alpha', 'SKILL.md'), 'alpha v1\n');
+  writeFileSync(join(repo, 'skills', 'beta', 'SKILL.md'), 'beta v1\n');
+  git('add', '-A');
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'v1');
+  const ref = git('rev-parse', 'HEAD').stdout.trim();
+  writeFileSync(join(repo, 'skills', 'alpha', 'SKILL.md'), 'alpha v2\n');
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qam', 'v2');
+  const plugin = join(home, 'plugin');
+  mkdirSync(join(plugin, 'skills', 'recommend'), { recursive: true });
+  const item = { name: 'pack', for: 'x', source: `file://${repo}`, ref, licence: 'MIT', scope: 'user', install: { skills: ['skills/alpha', 'skills/beta'] }, triggers: { topics: ['x'] }, why: 'x' };
+  writeFileSync(join(plugin, 'skills', 'recommend', 'catalog.json'), JSON.stringify({ version: 1, note: '', items: [item] }));
+  return plugin;
+}
+
+test('command refuses until a yes is recorded for this project or for every project', () => {
+  const { goRepo, home, rec } = sandbox();
+  const before = rec('command', 'golang-samber', '--dir', goRepo);
+  assert.notEqual(before.code, 0);
+  assert.match(before.stderr, /yes/);
+  assert.equal(rec('answer', 'golang-samber', 'no', '--dir', goRepo).code, 0);
+  assert.notEqual(rec('command', 'golang-samber', '--dir', goRepo).code, 0, 'a no is not a yes');
+  assert.equal(rec('answer', 'golang-samber', 'yes', '--dir', goRepo).code, 0);
+  assert.equal(rec('command', 'golang-samber', '--dir', goRepo).code, 0);
+  const other = join(home, 'other');
+  mkdirSync(join(other, '.git'), { recursive: true });
+  assert.notEqual(rec('command', 'rodu', '--dir', other).code, 0);
+  assert.equal(rec('answer', 'rodu', 'yes', '--global').code, 0);
+  assert.equal(rec('command', 'rodu', '--dir', other).code, 0);
+});
+
+test('the install chain checks out the pinned ref, skips a target that exists, and removes its temp clone', () => {
+  const { home, config, goRepo } = sandbox();
+  const plugin = localRepo(home);
+  const tmp = join(home, 'tmp');
+  mkdirSync(tmp);
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'data'), CLAUDE_PLUGIN_ROOT: plugin };
+  assert.equal(run('scripts/recommend.mjs', { args: ['answer', 'pack', 'yes', '--global'], env }).code, 0);
+  const cmd = run('scripts/recommend.mjs', { args: ['command', 'pack', '--dir', goRepo], env });
+  assert.equal(cmd.code, 0, cmd.stderr);
+  assert.match(cmd.stdout, /trap /);
+  mkdirSync(join(config, 'skills', 'alpha'), { recursive: true });
+  writeFileSync(join(config, 'skills', 'alpha', 'SKILL.md'), 'mine\n');
+  const sh = spawnSync('sh', ['-c', cmd.stdout], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: tmp }, encoding: 'utf8' });
+  assert.equal(sh.status, 0, sh.stderr + sh.stdout);
+  assert.match(sh.stdout, /skipped .*alpha/);
+  assert.equal(readFileSync(join(config, 'skills', 'alpha', 'SKILL.md'), 'utf8'), 'mine\n', 'an existing folder is left alone');
+  assert.equal(readFileSync(join(config, 'skills', 'beta', 'SKILL.md'), 'utf8'), 'beta v1\n', 'the chain went on to the next skill');
+  assert.ok(existsSync(join(config, 'skills', 'beta', 'LICENSE')), 'the licence travels with the copy');
+  assert.deepEqual(readdirSync(tmp), [], 'the temp clone is removed');
+  rmSync(join(config, 'skills', 'alpha'), { recursive: true });
+  rmSync(join(config, 'skills', 'beta'), { recursive: true });
+  spawnSync('sh', ['-c', cmd.stdout], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: tmp } });
+  assert.equal(readFileSync(join(config, 'skills', 'alpha', 'SKILL.md'), 'utf8'), 'alpha v1\n', 'the pinned commit, not the newest one');
+});
+
+test('every catalog value in the printed shell is single-quoted', () => {
+  const { goRepo, rec } = sandbox();
+  assert.equal(rec('answer', 'golang-eduardo', 'yes', '--global').code, 0);
+  assert.equal(rec('answer', 'slidev', 'yes', '--global').code, 0);
+  const skills = rec('command', 'golang-eduardo', '--dir', goRepo).stdout;
+  assert.ok(skills.includes(`'https://github.com/eduardo-sl/go-agent-skills'`), skills);
+  assert.ok(skills.includes(`"$d"/'skills/(code-quality)/go-error-handling'`), skills);
+  assert.match(skills, /checkout -q --detach '[0-9a-f]{40}'/);
+  const plugin = rec('command', 'slidev', '--dir', goRepo).stdout;
+  assert.ok(plugin.includes(`marketplace add 'rhuss/cc-rhuss-marketplace'`), plugin);
+  assert.ok(plugin.includes(`plugin install 'slidev@cc-rhuss-marketplace'`), plugin);
+});
+
+test('match re-offers an item answered yes that is not installed, and not once it is', () => {
+  const { config, goRepo, rec, match } = sandbox();
+  assert.equal(rec('answer', 'ddd', 'yes', '--dir', goRepo).code, 0);
+  const again = match(goRepo).offer.find((o) => o.name === 'ddd');
+  assert.ok(again, 'offered again');
+  assert.match(again.reason, /yes/);
+  mkdirSync(join(goRepo, '.claude', 'skills', 'ddd'), { recursive: true });
+  assert.ok(!match(goRepo).offer.some((o) => o.name === 'ddd'));
+  assert.ok(config);
+});
+
+test('project scope needs a root: no .git needs --dir, and the home folder is refused', () => {
+  const { home, config, rec } = sandbox();
+  const loose = join(home, 'loose');
+  mkdirSync(loose);
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'data') };
+  assert.equal(rec('answer', 'ddd', 'yes', '--global').code, 0);
+  const noRoot = spawnSync(process.execPath, [join(ROOT, 'scripts/recommend.mjs'), 'command', 'ddd'], { cwd: loose, env, encoding: 'utf8' });
+  assert.notEqual(noRoot.status, 0);
+  assert.match(noRoot.stderr, /--dir/);
+  assert.equal(rec('command', 'ddd', '--dir', loose).code, 0, 'an explicit --dir is a root');
+  const atHome = rec('command', 'ddd', '--dir', home);
+  assert.notEqual(atHome.code, 0);
+  assert.match(atHome.stderr, /home/);
+});
+
+test('readme prints a marked "Recommended, not carried" section with one line per catalog item', () => {
+  const { rec } = sandbox();
+  const res = rec('readme');
+  assert.equal(res.code, 0, res.stderr);
+  const lines = res.stdout.trim().split('\n');
+  assert.equal(lines[0], '<!-- recommend:start -->');
+  assert.equal(lines.at(-1), '<!-- recommend:end -->');
+  assert.ok(res.stdout.includes('## Recommended, not carried'));
+  for (const it of catalog.items) assert.ok(lines.some((l) => l.startsWith(`- [${it.name}](${it.source})`) && l.includes(it.licence)), it.name);
+  assert.equal(rec('readme').stdout, res.stdout, 'deterministic');
 });

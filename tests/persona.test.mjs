@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -86,4 +87,39 @@ test('shipped presets: owner, silent, helper, teacher, each keeping coding instr
     assert.doesNotMatch(text, /force-for-plugin/, f);
     assert.match(text, /truthful/i, `${f} carries the hard rule`);
   }
+});
+
+test('--select project from a subfolder writes to the repo root, the folder holding .git', () => {
+  const { project, compose } = sandbox();
+  mkdirSync(join(project, '.git'));
+  const sub = join(project, 'src', 'deep');
+  mkdirSync(sub, { recursive: true });
+  const res = compose('--use', 'onscope:silent', '--select', 'project', '--dir', sub);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(JSON.parse(readFileSync(join(project, '.claude', 'settings.local.json'), 'utf8')).outputStyle, 'onscope:silent');
+  assert.equal(existsSync(join(sub, '.claude')), false);
+});
+
+test('--select project needs a root: no .git and no --dir refuses, and the home folder is never a project', () => {
+  const { home, project, config } = sandbox();
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const res = spawnSync(process.execPath, [join(ROOT, 'scripts/compose.mjs'), '--use', 'default', '--select', 'project'], { cwd: project, env, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /--dir/);
+  const atHome = spawnSync(process.execPath, [join(ROOT, 'scripts/compose.mjs'), '--use', 'default', '--select', 'project', '--dir', home], { env, encoding: 'utf8' });
+  assert.notEqual(atHome.status, 0);
+  assert.equal(existsSync(join(project, '.claude')), false);
+  assert.equal(existsSync(join(home, '.claude')), false);
+});
+
+test('--use accepts only default, an onscope preset, or a persona file that exists', () => {
+  const { config, compose } = sandbox();
+  for (const bad of ['onscope:bogus', 'persona-missing', '../x', 'Explanatory', 'onscope:owner ']) {
+    assert.notEqual(compose('--use', bad, '--select', 'user').code, 0, bad);
+  }
+  assert.equal(existsSync(join(config, 'settings.json')), false);
+  assert.equal(compose('--use', 'default', '--select', 'user').code, 0);
+  assert.equal(compose('--name', 'work', ...TRAITS).code, 0);
+  assert.equal(compose('--use', 'persona-work', '--select', 'user').code, 0);
+  assert.equal(JSON.parse(readFileSync(join(config, 'settings.json'), 'utf8')).outputStyle, 'persona-work');
 });
