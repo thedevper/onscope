@@ -1,0 +1,17 @@
+{
+  "name": "onscope",
+  "description": "onscope, plus rodu as a recommended companion plugin.",
+  "owner": { "name": "thedevper" },
+  "plugins": [
+    {
+      "name": "onscope",
+      "source": "./",
+      "description": "Working rules, safe settings setup and session memory for Claude Code."
+    },
+    {
+      "name": "rodu",
+      "source": { "source": "github", "repo": "thedevper/rodu" },
+      "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."
+    }
+  ]
+}

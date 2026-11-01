@@ -1,0 +1,80 @@
+// Small I/O helpers: read hook stdin, read JSON, write JSON atomically.
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+// Hook input arrives as JSON on stdin. Never throws: no stdin or bad JSON gives {}.
+export async function readStdin() {
+  if (process.stdin.isTTY) return {};
+  let text = '';
+  for await (const chunk of process.stdin) text += chunk;
+  try {
+    return text.trim() ? JSON.parse(text) : {};
+  } catch {
+    return {};
+  }
+}
+
+// undefined when the file is missing; throws when it exists but is not valid JSON.
+export function readJson(path) {
+  if (!existsSync(path)) return undefined;
+  const text = readFileSync(path, 'utf8');
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${path} is not valid JSON: ${err.message}`);
+  }
+}
+
+// true when path is a symlink whose target does not exist.
+export function isDanglingLink(path) {
+  try {
+    return lstatSync(path).isSymbolicLink() && !existsSync(path);
+  } catch {
+    return false;
+  }
+}
+
+// Write a temp file beside the target, check it parses back to the same JSON, then rename.
+// The target is never replaced by invalid JSON. A symlinked target keeps its link: the real
+// file behind it is replaced. A dangling link is refused. The old file's mode is kept.
+// With unchangedSince (a fs.Stats from when the file was read), a file whose size or mtime
+// changed since then is not replaced; with unchangedSince null, a file that now exists is not.
+export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
+  if (isDanglingLink(path)) throw new Error(`${path} is a dangling symlink; fix or remove the link first`);
+  const text = JSON.stringify(value, null, 2) + '\n';
+  const target = existsSync(path) ? realpathSync(path) : path;
+  const dir = dirname(target);
+  const tmp = join(dir, `.${basename(target)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      writeSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const back = readFileSync(tmp, 'utf8');
+    if (JSON.stringify(JSON.parse(back)) !== JSON.stringify(value)) throw new Error('temp file does not match what was meant to be written');
+    if (unchangedSince === null && existsSync(target)) throw new Error(`${path} changed while setup was running; run it again`);
+    if (existsSync(target)) {
+      const now = statSync(target);
+      if (unchangedSince && (now.size !== unchangedSince.size || now.mtimeMs !== unchangedSince.mtimeMs)) {
+        throw new Error(`${path} changed while setup was running; run it again`);
+      }
+      chmodSync(tmp, now.mode & 0o777);
+    }
+    renameSync(tmp, target);
+  } catch (err) {
+    if (existsSync(tmp)) unlinkSync(tmp);
+    throw err;
+  }
+  // Make the rename itself durable. Some platforms cannot fsync a directory; the rename stands.
+  try {
+    const dfd = openSync(dir, 'r');
+    try {
+      fsyncSync(dfd);
+    } finally {
+      closeSync(dfd);
+    }
+  } catch {}
+}

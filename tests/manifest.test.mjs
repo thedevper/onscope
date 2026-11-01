@@ -1,0 +1,29 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ROOT } from './helpers.mjs';
+
+const json = (p) => JSON.parse(readFileSync(join(ROOT, p), 'utf8'));
+
+test('plugin.json names onscope, MIT, and depends on nothing', () => {
+  const p = json('.claude-plugin/plugin.json');
+  assert.equal(p.name, 'onscope');
+  assert.equal(p.license, 'MIT');
+  assert.equal(p.dependencies, undefined);
+});
+
+test('marketplace lists onscope at ./ and rodu from its own repo', () => {
+  const m = json('.claude-plugin/marketplace.json');
+  const byName = Object.fromEntries(m.plugins.map((p) => [p.name, p]));
+  assert.equal(byName.onscope.source, './');
+  assert.deepEqual(byName.rodu.source, { source: 'github', repo: 'thedevper/rodu' });
+  assert.equal(byName.onscope.dependencies, undefined);
+});
+
+test('package.json has no dependencies and runs node --test', () => {
+  const p = json('package.json');
+  assert.equal(p.dependencies, undefined);
+  assert.equal(p.devDependencies, undefined);
+  assert.equal(p.scripts.test, 'node --test tests/*.test.mjs');
+});

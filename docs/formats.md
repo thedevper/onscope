@@ -1,0 +1,212 @@
+# onscope file formats (v1, frozen at M1)
+
+Every file onscope keeps on disk, so the milestones that write and read them agree. A format changes only through the integrator, with this page updated in the same commit.
+
+**General rules**
+- All data lives under the plugin data dir `D` = `${CLAUDE_PLUGIN_DATA}`. Outside a hook, scripts use `<config dir>/plugins/data/onscope-onscope`, where the config dir is `CLAUDE_CONFIG_DIR` or `~/.claude` (`scripts/lib/paths.mjs`).
+- Text is UTF-8. Times are local ISO 8601 to the minute (`2026-10-31T14:02`) in Markdown, full ISO with zone in JSON.
+- JSON files are written atomically: temp file, parse back, rename (`scripts/lib/io.mjs`).
+- Before anything is written, `<private>` spans are removed and lines with credential shapes are dropped (`scripts/lib/redact.mjs`).
+- Nothing is deleted outright: invalidated facts are struck through; old files move to the Trash.
+
+## Layout
+```
+D/
+  domains/<domain>/
+    domain.md              name, kind, bound folders, aliases
+    nodes/<type>-<name>.md one file per node
+    threads/<name>.md      one file per piece of work
+    journal/YYYY-MM-DD.md  autosave, append-only, one file per day
+    inbox.md               proposals waiting for a yes or no
+    .index/                search cache, rebuilt from the files, never edited
+  domains/_unsorted/journal/YYYY-MM-DD.md   journal while the domain is unknown
+  safety.json              safety switches and their history
+  queue/<id>.json          a pending permission request (broker)
+  queue/<id>.decision      the human decision for it (pane only)
+  broker.json              broker config
+  workers.json             worker registry
+```
+One file lives outside `D`, in the config dir itself:
+```
+<config dir>/onscope/setup-state.json   what /setup added to settings.json
+```
+
+## domain.md
+YAML frontmatter, then a short Markdown description.
+```markdown
+---
+name: shop-demo
+kind: tech            # tech | non-tech
+aliases: [Shop Demo, ร้านเดโม]
+folders:
+  - ~/work/shop-demo-api
+  - ~/work/shop-demo-web
+---
+# Shop Demo
+Online shop: Go API + Postgres + Next.js web.
+```
+
+## Node: nodes/<type>-<name>.md
+```markdown
+---
+id: table:orders
+type: table
+domain: shop-demo
+aliases: [orders, คำสั่งซื้อ]
+links:
+  - {to: service:payment, type: written-by, source: scan@a1b2c3d}
+---
+# orders
+One row per purchase.
+
+## Facts
+- [2026-10-20 → ] `status` moves pending → paid → refunded only.
+  source: owner, thread refund-flow
+- [2026-09-02 → 2026-10-15] ~~Refunds are done by hand.~~
+  superseded-by: 2026-10-15 fact below
+```
+- **Fact line:** `- [valid_from → valid_to] text`. An empty end means still true. The next line is indented and starts `source:`.
+- **Invalidated fact:** text wrapped in `~~ ~~`, end date set, an optional `superseded-by:` line. Never deleted.
+- **Link sources:** `scan@<commit>` (code importer), `chat YYYY-MM-DD`, `owner`, `session YYYY-MM-DD`.
+- **Expiry:** a fact with an end date in the next 7 days is shown at session start.
+
+## Thread: threads/<name>.md
+The single source for the destination band, resume and the master digest.
+```markdown
+---
+id: thread:refund-flow
+domain: shop-demo
+status: in-progress        # in-progress | waiting | done | parked
+session: <session id that last wrote it>
+nodes: [table:orders, service:payment]
+updated: 2026-10-31T14:02
+waiting_on_owner: null     # or one line: the question or approval a worker is waiting for
+---
+# Refund flow
+**Destination:** a customer can request a refund, and admin approves it in one click.
+**Check:** ⏳
+
+## Next
+- Add the approve button in admin.
+
+## Decisions
+- 2026-10-30: refunds only within 7 days of purchase (owner).
+- 2026-10-31 14:10: destination changed (owner). Was: refunds by email only.
+
+## Parked
+- Partial refunds (card: rodu)
+
+## Blockers
+- none
+```
+- **`**Destination:**`** is one line in the user's words. The band cuts it to one line, ~40 characters on a narrow terminal.
+- **`**Check:**`** is `⏳` (not checked yet), `✅` (matches the destination) or `⚠️ <gap>`.
+- **Parked** count = the number of bullet lines under `## Parked`.
+- **A destination change** rewrites the line and adds a dated line to Decisions with the old destination.
+- Claude writes threads through the map script only; hooks never write threads.
+
+## Journal: journal/YYYY-MM-DD.md
+Append-only, one line per event, written by `scripts/journal.mjs`.
+```
+14:02 prompt  Add the approve button to admin
+14:03 edit    web/app/admin/refunds/page.tsx
+14:05 commit  a1b2c3d add approve button
+14:06 stop    Added the button and wired it to the refunds endpoint.
+14:30 compact
+18:00 end
+```
+- **Line:** `HH:MM <kind> <text>`, kind padded to 7 characters. Kinds: `prompt` (first 200 chars, one line), `edit` (file path), `commit` (short hash + subject), `stop` (first ~500 chars of `last_assistant_message`, one line), `compact`, `end`.
+- Newlines inside a text become ` ⏎ `.
+- **The save mark** (`💾 HH:MM`) is the file's modification time.
+- **Hygiene:** a day older than 30 days is folded into its threads, then moved to the Trash.
+
+## Inbox: inbox.md
+Proposals waiting for an answer. One block per item, newest last.
+```markdown
+- id: 2026-10-31-1
+  asked: 1                 # times asked; dropped after 2
+  kind: fact               # fact | link | invalidate
+  node: table:orders
+  text: refunds only within 7 days of purchase
+  source: thread refund-flow
+```
+- At most 5 proposed at the end of a task. An answered item is removed from the inbox and written to its node.
+- The `text` is already in the user's words; ids and file names are not shown to non-tech users.
+
+## safety.json
+One switch per safety line, per scope, plus a log of every change.
+```json
+{
+  "version": 1,
+  "switches": {
+    "global": { "push": "ask", "commit": "auto", "production": "ask", "secret-scan": "ask", "rm-trash": "ask", "sandbox": "ask" },
+    "repo:shop-demo-api": { "push": "auto" },
+    "domain:shop-demo": { "production": "auto" }
+  },
+  "log": [
+    { "at": "2026-11-01T10:15:00+07:00", "scope": "repo:shop-demo-api", "line": "push", "from": "ask", "to": "auto", "by": "owner message" }
+  ]
+}
+```
+- **Values:** `ask` (default), `auto` (don't ask), `off`.
+- **Lines:** `commit`, `push`, `production`, `secret-scan`, `rm-trash`, `sandbox`.
+- **Scopes:** `global`, `repo:<folder name>`, `domain:<domain>`. The most specific scope wins.
+- `FULL CONTROL <project>` = `production: auto` for that domain.
+- **Only the owner's own chat message changes a switch.** `by` is always `owner message`; there is no other writer.
+- `/setup` mirrors switches into native settings (`autoMode` prose, `permissions.ask`, `sandbox.enabled`).
+
+## Broker queue: queue/<id>.json and queue/<id>.decision
+- **`<id>`** = `<epoch ms>-<pid>`.
+- **Request** (written by `scripts/broker.mjs`, read by the master pane):
+```json
+{
+  "id": "1793471160963-31327",
+  "tool": "Bash",
+  "input": { "command": "npm publish", "description": "Publish the package" },
+  "cwd": "/path/to/worktree",
+  "session": "<session id>",
+  "worker": "worker-2",
+  "created": "2026-11-01T10:15:00+07:00",
+  "expires": "2026-11-01T10:25:00+07:00"
+}
+```
+- **Decision** (written only by a button press in the pane): the file holds one word, `allow` or `deny`, and a newline. Any other content counts as `deny`.
+- **Timeout:** no decision before `expires` → the broker answers deny, and the worker records "waiting for approval" in its thread.
+- The broker removes both files after it answers.
+
+## Broker config: broker.json
+Read from the file, never from env (env does not reach hooks in `--bg` sessions).
+```json
+{ "version": 1, "timeoutSeconds": 600, "pollMs": 200 }
+```
+- The hook `timeout` in `hooks/hooks.json` is 610, ten seconds above `timeoutSeconds`.
+
+## Worker registry: workers.json
+The broker acts only for session ids listed here. Every other session gets no output, so its native dialog stays.
+```json
+{
+  "version": 1,
+  "workers": [
+    {
+      "name": "worker-2",
+      "session": "<session id>",
+      "master": "<master session id>",
+      "repo": "shop-demo-api",
+      "worktree": "/path/to/worktree",
+      "thread": "thread:refund-flow",
+      "started": "2026-11-01T10:00:00+07:00"
+    }
+  ]
+}
+```
+- Written by the master skill when it starts a worker (`claude --bg --name <name> --permission-mode default`); an entry is removed when the worker ends.
+
+## Setup record: `<config dir>/onscope/setup-state.json`
+The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
+```json
+{ "version": 1, "original": "backup", "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
+```
+- **Path:** always `<config dir>/onscope/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`), never under `D`. `CLAUDE_PLUGIN_DATA` is set in some runs and not in others, and the record must not split between two places.
+- **`added`:** keys are `<section>.<list>` in settings.json; values are the exact entries.
+- **`original`:** what the first onscope run found. `backup` means settings.json existed and was copied once to `<config dir>/settings.json.onscope-backup`. `none` means there was no settings.json, so no backup is ever made. A backup is only taken while this file does not exist yet.
+- Written atomically after settings.json, only with `--yes`.
