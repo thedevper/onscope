@@ -54,8 +54,12 @@ function add() {
   }
   if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
   if (!rows.length) return;
-  mkdirSync(dataDir(), { recursive: true });
-  appendFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  try {
+    mkdirSync(dataDir(), { recursive: true });
+    appendFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  } catch (err) {
+    fail(`could not write ${file}: ${err.code || err.message}`);
+  }
   console.log(`review log: ${rows.length} finding(s) written to ${file}`);
 }
 

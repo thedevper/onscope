@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -97,4 +97,14 @@ test('summary with no log yet reports zero', () => {
   const res = run(LOG, { args: ['summary'], env });
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(JSON.parse(res.stdout), { reviews: 0, checks: {} });
+});
+
+test('an unwritable data dir gives one plain error line, not a stack trace', () => {
+  const home = tempDir();
+  const blocker = join(home, 'not-a-dir');
+  writeFileSync(blocker, '');
+  const res = add({ HOME: home, CLAUDE_PLUGIN_DATA: join(blocker, 'data') }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /^review log: could not write /);
+  assert.doesNotMatch(res.stderr, /at .*log\.mjs/);
 });
