@@ -765,3 +765,16 @@ test('set still gets its yes while the prompt hook is slow between clearing the 
   assert.equal(res.code, 0, res.err);
   assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
 });
+
+test('the prompt hook swallows only fs errors; any other failure leaves one stderr line and still exits 0', () => {
+  const { repo, env, marksFile } = sandbox();
+  mkdirSync(join(marksFile, '..'), { recursive: true });
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, 'test-session-hookerr');
+  writeFileSync(`${marksFile}.lock`, `${process.pid} held-by-the-test`); // a lock timeout is not an fs error
+  const res = say({ ...env, ONSCOPE_LOCK_WAIT_MS: '300' }, 'test-session-hookerr', 'yes', transcript(pre.stdout));
+  assert.equal(res.code, 0);
+  const lines = res.stderr.trim().split('\n');
+  assert.equal(lines.length, 1, res.stderr);
+  assert.match(lines[0], /^onscope: confirming the safety request failed: .*locked/);
+});

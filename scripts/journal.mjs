@@ -35,7 +35,10 @@ try {
   if (input.hook_event_name === 'UserPromptSubmit') {
     try {
       confirmPrompt(input);
-    } catch {}
+    } catch (err) {
+      // A file the hook cannot reach (an fs error code) is expected in a sandbox; anything else is said once.
+      if (!/^E[A-Z]+$/.test(String(err?.code ?? ''))) console.error(`onscope: confirming the safety request failed: ${err?.message ?? err}`);
+    }
   }
   const e = entry(input);
   if (e) {
