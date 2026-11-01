@@ -337,3 +337,35 @@ test('a failed record write on a first run also removes the backup it made', () 
   assert.equal(setup('--yes').code, 0);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), edited);
 });
+
+test('a dangling setup-state.json link is refused up front and never removed', () => {
+  const { setup, config } = sandbox({ theme: 'dark' });
+  mkdirSync(join(config, 'onscope'));
+  const link = join(config, 'onscope', 'setup-state.json');
+  symlinkSync(join(config, 'missing', 'state.json'), link);
+  const res = setup('--yes');
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr + res.stdout, /dangling symlink/);
+  assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
+});
+
+test('a dangling backup link is refused up front and never replaced', () => {
+  const { file, setup, config } = sandbox({ theme: 'dark' });
+  const link = `${file}.onscope-backup`;
+  symlinkSync(join(config, 'missing', 'backup.json'), link);
+  const res = setup('--yes');
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr + res.stdout, /dangling symlink/);
+  assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
+  assert.deepEqual(load(file), { theme: 'dark' }, 'settings untouched');
+});
+
+test('a later run ignores a dangling backup link, since it never writes the backup', () => {
+  const { file, setup, config } = sandbox({ theme: 'dark' });
+  assert.equal(setup('--yes').code, 0);
+  rmSync(`${file}.onscope-backup`);
+  symlinkSync(join(config, 'missing', 'backup.json'), `${file}.onscope-backup`);
+  const res = setup('--yes', '--preset', 'owner');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(lstatSync(`${file}.onscope-backup`).isSymbolicLink(), true);
+});
