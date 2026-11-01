@@ -274,3 +274,15 @@ test('a managed key that is not an array is refused, not overwritten', () => {
   assert.match(res.stderr, /permissions\.ask.*array/);
   assert.equal(readFileSync(file, 'utf8'), text);
 });
+
+test('a failed record write never leads to a backup of onscope\'s own file', () => {
+  const { file, setup, home, config } = sandbox();
+  const preload = join(import.meta.dirname, 'fixtures', 'fail-state-rename.mjs');
+  const failed = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, NODE_OPTIONS: `--import=${preload}` } });
+  assert.notEqual(failed.code, 0, 'the record write failure is reported');
+  const again = setup('--yes');
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(existsSync(`${file}.onscope-backup`), false, 'no backup made from onscope\'s own output');
+  assert.doesNotMatch(again.stdout, /as it was before onscope is kept/);
+  assert.match(again.stdout, /no settings\.json before onscope/);
+});
