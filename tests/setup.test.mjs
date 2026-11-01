@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -153,7 +153,7 @@ test('a symlinked settings.json keeps its link; the real file is replaced and ke
   assert.equal(statSync(real).mode & 0o777, 0o640);
 });
 
-const STATE = (config) => join(config, 'plugins', 'data', 'onscope-onscope', 'setup-state.json');
+const STATE = (config) => join(config, 'onscope', 'setup-state.json');
 
 test('both presets turn auto mode on', () => {
   for (const preset of ['default', 'owner']) {
@@ -188,19 +188,51 @@ test('a push ask rule the user had before onscope survives a preset switch', () 
   const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
   const first = setup('--yes');
   assert.equal(first.code, 0, first.stderr);
-  assert.match(first.stdout, /kept.*Bash\(git push \*\).*before onscope/i);
+  assert.doesNotMatch(first.stdout, /^Note: kept/m, 'the default preset wants the entry anyway: no note');
   assert.ok(existsSync(STATE(config)), 'onscope records what it added');
-  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  const again = setup('--yes');
+  assert.match(again.stdout, /No changes/);
+  assert.doesNotMatch(again.stdout, /^Note: kept/m, 'no note on a run that would not remove it');
+  const owner = setup('--preset', 'owner', '--yes');
+  assert.equal(owner.code, 0, owner.stderr);
+  assert.match(owner.stdout, /^Note: kept.*Bash\(git push \*\).*before onscope/im, 'note only where it would otherwise be removed');
   assert.deepEqual(load(file).permissions.ask, [PUSH_ASK]);
 });
 
-test('the state file goes to CLAUDE_PLUGIN_DATA when it is set', () => {
+test('the state file stays in the config dir whether or not CLAUDE_PLUGIN_DATA is set', () => {
   const home = tempDir();
+  const config = join(home, 'c');
   const data = join(home, 'plugin-data');
-  const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c'), CLAUDE_PLUGIN_DATA: data } });
+  const res = run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: data } });
   assert.equal(res.code, 0, res.stderr);
-  const state = load(join(data, 'setup-state.json'));
-  assert.ok(state.added['permissions.ask'].includes(PUSH_ASK));
+  assert.ok(load(STATE(config)).added['autoMode.allow'].some((r) => /push/.test(r)));
+  assert.equal(existsSync(join(data, 'setup-state.json')), false);
+  const next = run('scripts/setup.mjs', { args: ['--preset', 'default', '--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
+  assert.equal(next.code, 0, next.stderr);
+  assert.ok(!load(join(config, 'settings.json')).autoMode.allow.some((r) => /push/.test(r)), 'the push allow onscope added is removed');
+  assert.doesNotMatch(next.stdout, /^Note: kept/m);
+});
+
+test('no settings.json before onscope: no backup is ever made or claimed', () => {
+  const { config, file, setup } = sandbox();
+  const first = setup('--yes');
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(load(STATE(config)).original, 'none');
+  const second = setup('--preset', 'owner', '--yes');
+  assert.equal(second.code, 0, second.stderr);
+  assert.equal(existsSync(`${file}.onscope-backup`), false);
+  assert.doesNotMatch(second.stdout, /as it was before onscope/);
+  assert.match(second.stdout, /no settings\.json before onscope/);
+});
+
+test('a backup deleted after the first run is not recreated from onscope\'s own file', () => {
+  const { file, setup } = sandbox({ model: 'opus' });
+  assert.equal(setup('--yes').code, 0);
+  rmSync(`${file}.onscope-backup`);
+  const res = setup('--preset', 'owner', '--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(`${file}.onscope-backup`), false);
+  assert.doesNotMatch(res.stdout, /as it was before onscope/);
 });
 
 test('a dangling settings.json symlink is refused, dry run and --yes', () => {

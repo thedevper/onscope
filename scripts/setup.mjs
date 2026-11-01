@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSy
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
-import { dataDir, settingsPath } from './lib/paths.mjs';
+import { settingsPath, setupStatePath } from './lib/paths.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
@@ -138,7 +138,7 @@ function main() {
   const rawText = seen ? readFileSync(path, 'utf8') : '';
   const before = readJson(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
-  const statePath = join(dataDir(), 'setup-state.json');
+  const statePath = setupStatePath();
   const state = readJson(statePath) ?? { version: 1, added: {} };
   const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';

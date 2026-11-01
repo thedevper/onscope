@@ -18,6 +18,12 @@ export function settingsPath() {
   return join(configDir(), 'settings.json');
 }
 
+// What /setup added to settings.json. One fixed place in the config dir, never the plugin
+// data dir: CLAUDE_PLUGIN_DATA is set in some runs and not others, and the record must not split.
+export function setupStatePath() {
+  return join(configDir(), 'onscope', 'setup-state.json');
+}
+
 // Plugin data: CLAUDE_PLUGIN_DATA inside a hook; outside one (a CLI run) the folder Claude Code
 // gives onscope@onscope (plugins/data/<id>, with @ replaced by -).
 export function dataDir() {
