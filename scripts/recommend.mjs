@@ -46,12 +46,22 @@ const MARK = '.onscope-source';
 
 function installed(it, root) {
   if (it.install.plugin) {
-    // One entry per install: a user install counts everywhere, a project or local one only in its own project.
+    // One entry per install: a user or managed install counts everywhere, a project or local one
+    // only in its own project. A record of any other shape counts as not installed.
     const entries = readJson(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins?.[it.install.plugin];
-    if (!Array.isArray(entries)) return Boolean(entries);
-    return entries.some((e) => e.scope === 'user' || (typeof e.projectPath === 'string' && real(e.projectPath) === real(root)));
+    if (!Array.isArray(entries)) return false;
+    return entries.some((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === real(root)));
   }
   return [join(configDir(), 'skills'), join(root, '.claude', 'skills')].some((d) => skillNames(it).every((s) => existsSync(join(d, s, MARK))));
+}
+
+// A folder where the item would install that onscope did not put there: the install would only
+// skip it, so it is reported once as a conflict instead of offered.
+function conflict(it, root) {
+  if (!it.install.skills) return undefined;
+  const dest = it.scope === 'user' ? join(configDir(), 'skills') : join(root, '.claude', 'skills');
+  const s = skillNames(it).find((n) => existsSync(join(dest, n)) && !existsSync(join(dest, n, MARK)));
+  return s && `a folder named ${s} exists, not from onscope: rename or remove it to install (${join(dest, s)})`;
 }
 
 // Refuse catalog values a shell or git could read as an option or as a path out of the clone.
@@ -95,9 +105,15 @@ if (cmd === 'match') {
   const deps = new Set(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }));
   const offer = [];
   const candidates = [];
+  const conflicts = [];
   for (const it of items) {
     const said = answered[it.name]?.answer;
     if (said === 'no' || installed(it, dir)) continue;
+    const blocked = conflict(it, dir);
+    if (blocked) {
+      conflicts.push({ name: it.name, reason: blocked });
+      continue;
+    }
     const hits = [...(it.triggers.files ?? []).filter((f) => files.has(f.toLowerCase())), ...(it.triggers.packages ?? []).filter((p) => deps.has(p))];
     const { name: n, for: what, source, licence, scope, why } = it;
     // A yes that never got installed is offered again rather than forgotten.
@@ -105,7 +121,7 @@ if (cmd === 'match') {
     else if (hits.length) offer.push({ name: n, for: what, source, licence, scope, why, reason: `found ${hits.join(', ')}` });
     else candidates.push({ name: n, for: what, topics: it.triggers.topics });
   }
-  console.log(JSON.stringify({ project: dir, offer, candidates }, null, 2));
+  console.log(JSON.stringify({ project: dir, offer, candidates, conflicts }, null, 2));
 } else if (cmd === 'answer') {
   // The model types this command, so the record is a reminder of what the user said, not
   // consent. The consent is the user's own reply in chat, and /setup's ask rules put each
@@ -131,7 +147,7 @@ if (cmd === 'match') {
   for (const it of items.filter((i) => !opt.scope || i.scope === opt.scope)) console.log(`- **${it.name}** (${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}. Source: ${it.source} (${it.licence}).`);
 } else if (cmd === 'readme') {
   const lines = items.map((it) => `- [${it.name}](${it.source}) (${it.licence}, ${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}.`);
-  const intro = 'onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed unmodified from its own source, under its own licence, and only after you say yes. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.';
+  const intro = 'onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.';
   console.log(['<!-- recommend:start -->', '## Recommended, not carried', '', intro, '', ...lines, '<!-- recommend:end -->'].join('\n'));
 } else {
   fail('usage: recommend.mjs match | answer <name> yes|no | command <name> | list | readme');

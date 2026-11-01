@@ -75,10 +75,10 @@ rules":
 Insert after step 4:
 
 ```
-5. **Offer the recommended skills, once.** Skip this if the user said no at step 3. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/recommend.mjs" list --scope user`. In one message, show its lines as a numbered list, say these are other authors' skills installed unmodified from their own source under their own licence, and ask one multi-select question: which to install (numbers or names, or "none").
+5. **Offer the recommended skills, once.** Skip this if the user said no at step 3. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/recommend.mjs" list --scope user`. In one message, show its lines as a numbered list, say these are other authors' skills installed from their own source under their own licence (unmodified, except that onscope adds one `.onscope-source` file to each skill folder), and ask one multi-select question: which to install (numbers or names, or "none").
    - Record every answer at once: `recommend.mjs answer <name> yes --global` for each item picked, `recommend.mjs answer <name> no --global` for each item not picked. You type these commands, so the record is a reminder of what the user said, not consent: the consent is the user's own reply.
    - Install only after that yes, in the user's own reply: for each yes item, print the command with `recommend.mjs command <name>` (it refuses an item without a recorded yes), show it, and run it as printed. Claude Code's permission dialog asks once more for each install (the ask rules from step 2).
-   - Report in one line: installed (new skills need a restart), skipped (already installed by onscope, or a folder of that name exists that onscope did not install), or declined.
+   - Report in one line: installed (new skills need a restart), skipped (already installed by onscope, or a folder of that name exists that onscope did not install: rename or remove it to install), or declined.
 ```
 
 Why a numbered list and not the AskUserQuestion tool: there are 12 everywhere items, and that
@@ -93,7 +93,7 @@ Insert between the "rodu" and "Development" sections the exact output of
 <!-- recommend:start -->
 ## Recommended, not carried
 
-onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed unmodified from its own source, under its own licence, and only after you say yes. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.
+onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.
 
 - [context7](https://github.com/upstash/context7) (MIT, everywhere): Current, version-specific library docs looked up before code uses an API.
 - [rodu](https://github.com/thedevper/rodu) (Apache-2.0, everywhere): Backlog cards for the ideas parked outside the current task.

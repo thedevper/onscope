@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Other authors' skills and plugins, recommended and installed unmodified from their own source. Purpose and why lines are onscope's own words. Licences checked with gh api on the date given. Skill entries are pinned: ref is the commit taken with gh api repos/<owner>/<repo>/commits/HEAD on 2026-11-01, and the install checks it out detached. Plugin entries are not pinned: claude plugin marketplace add (2.1.316) has no ref or commit option, so a plugin installs what its marketplace lists on the day. Left out on purpose: oiloil-ui-ux-guide, because its source repository and licence could not be verified.",
+  "note": "Other authors' skills and plugins, recommended and installed from their own source: plugins unmodified, skills unmodified except for one added .onscope-source file recording the source and ref. Purpose and why lines are onscope's own words. Licences checked with gh api on the date given. Skill entries are pinned: ref is the commit taken with gh api repos/<owner>/<repo>/commits/HEAD on 2026-11-01, and the install checks it out detached. Plugin entries are not pinned: claude plugin marketplace add (2.1.316) has no ref or commit option, so a plugin installs what its marketplace lists on the day. Left out on purpose: oiloil-ui-ux-guide, because its source repository and licence could not be verified.",
   "items": [
     {
       "name": "context7",

@@ -1,6 +1,6 @@
 ---
 type: tool_used
 tool: Skill
-input_match: '"skill"\s*:\s*"(?:[\w-]+:)?persona"'
+input_match: '"skill"\s*:\s*"(?:onscope:)?persona"'
 min: 1
 ---

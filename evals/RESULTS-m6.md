@@ -50,3 +50,7 @@ One run per case is a smoke check, not a rate: a description can still misfire o
 ## Left out of the catalog
 
 - oiloil-ui-ux-guide: left out on purpose. Its source repository and licence could not be verified with `gh api`, and every catalog entry needs a verified licence. The same reason is in the catalog `note`.
+
+## Grader anchor (round 3)
+
+All 30 graders now match `"skill": "(?:onscope:)?<name>"` instead of `(?:[\w-]+:)?<name>`, so a same-named skill of another plugin (for example `oh-my-claudecode:research`) can no longer pass a should-fire case or fail a near-miss one. This only narrows what counts as a match. The evals were not re-run after this change. The results above were graded with the old, wider pattern, and the traces were not re-read under the new one.
