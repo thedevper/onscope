@@ -328,3 +328,29 @@ export function openFor(item, session) {
   const by = askedBy(item);
   return by.length < 2 || by.includes(sessionSlug(session));
 }
+
+// Length in budget units: a Latin (ASCII) character is 1, any other is 2. Non-Latin text such as
+// Thai costs about twice the tokens per character, and B1 caps startup context in tokens, so a Thai
+// resume gets about 1,000 characters. Units are never fewer than characters, so B3 (≤2,000 chars) holds.
+export const units = (s) => [...String(s)].reduce((n, c) => n + (c.codePointAt(0) < 0x80 ? 1 : 2), 0);
+const graphemes = new Intl.Segmenter('th', { granularity: 'grapheme' });
+
+// A cut to at most n units that never splits a grapheme (a Thai letter keeps its vowel and tone
+// marks); '…' costs 2 units, so with n < 2 nothing fits and the result is ''.
+export function cut(s, n) {
+  s = String(s);
+  if (units(s) <= n) return s;
+  if (n < 2) return '';
+  let out = '';
+  for (const { segment } of graphemes.segment(s)) {
+    if (units(out) + units(segment) > n - 2) break;
+    out += segment;
+  }
+  return out + '…';
+}
+
+// top + body + end within max units, the body cut to fit; '' when the frame alone reaches max.
+export function memoryBlock(top, body, end, max) {
+  const room = max - units(top) - units(end);
+  return room <= 0 ? '' : top + cut(body, room) + end;
+}

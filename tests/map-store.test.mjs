@@ -33,3 +33,13 @@ test('store expands ~ with home(), so an empty or relative HOME falls back to th
   const want = realpathSync.native(userInfo().homedir);
   for (const HOME of ['', 'relative/home']) assert.equal(store(`S.expand('~')`, { HOME, CLAUDE_CONFIG_DIR: tempDir() }), want, JSON.stringify(HOME));
 });
+
+test('cut() returns "" when there is no room for even the ellipsis, and never exceeds n units (third re-review LOW)', () => {
+  const out = JSON.parse(store(`JSON.stringify([S.cut('abcdef', 1), S.cut('abcdef', 0), S.cut('abcdef', -5), S.cut('abcdef', 2), S.cut('ที่ที่ที่', 5), S.units(S.cut('ที่ที่ที่', 5)), S.cut('abc', 3)])`, { HOME: tempDir() }));
+  assert.deepEqual(out, ['', '', '', '…', '…', 2, 'abc']);
+});
+
+test('the memory block is dropped when its frame alone reaches the cap (third re-review LOW)', () => {
+  const out = JSON.parse(store(`JSON.stringify([S.memoryBlock('t'.repeat(10), 'body text', 'e'.repeat(10), 20), S.memoryBlock('t'.repeat(10), 'body', 'e'.repeat(5), 20), S.units(S.memoryBlock('top\\n', 'x'.repeat(50), '\\nend', 30))])`, { HOME: tempDir() }));
+  assert.deepEqual(out, ['', 'ttttttttttbodyeeeee', 30]);
+});
