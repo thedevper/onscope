@@ -630,3 +630,16 @@ test('set writes safety.json under a lock: a held lock stops it, and parallel se
   assert.deepEqual(done, lines.map(() => 0));
   assert.equal(load(safetyFile).log.length, lines.length, 'every parallel set is in the log');
 });
+
+test('set --yes with an unusable marks file prints the refusal once, not at every poll', () => {
+  const { repo, env, marksFile } = sandbox();
+  mkdirSync(join(marksFile, '..'), { recursive: true });
+  writeFileSync(marksFile, '{"marks": [');
+  const session = 'test-session-once';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, session);
+  say(env, session, 'yes', transcript(pre.stdout));
+  const res = setAs(env, session, args);
+  assert.equal(res.code, 2);
+  assert.equal(res.stderr.split('not valid JSON').length - 1, 1, res.stderr);
+});

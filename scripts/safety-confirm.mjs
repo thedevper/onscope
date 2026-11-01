@@ -173,6 +173,7 @@ export function confirmPrompt(input) {
 // The unused mark for this request from the session the set call runs in (its one-shot token),
 // marked used; waits up to 3 s while that session's matching request is still pending (the
 // UserPromptSubmit hook runs async). Undefined when there is no token or no yes from that session.
+const UNUSABLE = Symbol('unusable marks file');
 export function takeMark(request, args) {
   const p = pending();
   const token = p.sets[args];
@@ -184,15 +185,20 @@ export function takeMark(request, args) {
   for (;;) {
     const taken = withLock(marksPath(), () => {
       const { marks, error } = loadMarks();
-      if (error) return refuse(error, 'no mark was taken');
+      if (error) return refuse(error, 'no mark was taken') ?? UNUSABLE;
       const k = marks.findIndex((m) => same(m, request) && m.session === token.session && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
       if (k < 0) return undefined;
       marks[k] = { ...marks[k], used: true };
       write(marksPath(), { marks });
       return marks[k];
     });
+    if (taken === UNUSABLE) return undefined; // said once, never retried
     if (taken) return taken;
-    if (Date.now() > until || !same(pending().sessions[token.session]?.request, request)) return undefined;
+    let waiting = false;
+    try {
+      waiting = same(pending().sessions[token.session]?.request, request);
+    } catch {} // unreadable now: nothing more to wait for
+    if (Date.now() > until || !waiting) return undefined;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
 }
