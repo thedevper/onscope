@@ -1,7 +1,7 @@
 // Where onscope reads and writes. Every path comes from the environment so tests
 // can point HOME or CLAUDE_CONFIG_DIR at a temp dir.
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The plugin root: CLAUDE_PLUGIN_ROOT inside a hook, else two levels above this file.
@@ -14,8 +14,13 @@ export function pluginRoot() {
 // CLAUDE_PLUGIN_DATA = <config>/plugins/data/<id>, so the config dir is read back from that.
 export function configDir() {
   if (process.env.CLAUDE_CONFIG_DIR) return process.env.CLAUDE_CONFIG_DIR;
-  const data = process.env.CLAUDE_PLUGIN_DATA;
-  if (data && basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins') return dirname(dirname(dirname(data)));
+  // Only an absolute path of that shape is trusted: settings.json is written into the result.
+  const raw = process.env.CLAUDE_PLUGIN_DATA;
+  if (raw && isAbsolute(raw)) {
+    const data = resolve(raw);
+    const config = dirname(dirname(dirname(data)));
+    if (basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins' && config !== dirname(config)) return config;
+  }
   return join(process.env.HOME || homedir(), '.claude');
 }
 
@@ -23,8 +28,7 @@ export function settingsPath() {
   return join(configDir(), 'settings.json');
 }
 
-// What /setup added to settings.json. One fixed place in the config dir, never the plugin
-// data dir: CLAUDE_PLUGIN_DATA is set in some runs and not others, and the record must not split.
+// What /setup added to settings.json, in the data dir like everything else.
 export function setupStatePath() {
   return join(configDir(), 'onscope', 'setup-state.json');
 }
