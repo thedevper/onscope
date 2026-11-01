@@ -35,6 +35,9 @@ const QUOTA_KEY = 'masterPaneQuotaToasts'
 const THEME_KEY = 'masterPaneTheme'
 const SEEN_KEY = 'masterPaneSeenRequests'
 const CONFIRM_MS = 500 // a destructive confirm sooner than this after arming is ignored
+// Cards drawn at once: 20 of the longest subject stay well inside a drawing's 100,000-character
+// bound, past which the engine stops drawing (no Buttons for the tail). The rest are counted.
+const MAX_CARDS = 20
 const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
 
@@ -62,7 +65,8 @@ const AMBER_BACKDROP = '#1A1200'
 let view: View = 't'
 let theme: Theme | undefined // read from $.store on first draw
 const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive requests pressed once -> when
-const inFlight = new Set<string>() // stems whose press is still being handled: a second press is dropped
+const inFlight = new Set<string>() // stems whose press is still being handled
+const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิเสธแล้ว'>()
 const statuses = new Map<string, Status>()
@@ -196,10 +200,11 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
     const tmp = `${queue}/.${stem}.${(await $.clock.now()).toString(36)}${Math.random().toString(36).slice(2, 10)}.tmp`
     await $.fs.write(tmp, text)
     try {
-      // A hard link puts the whole file in place at once and refuses a target already there, so a
-      // decision written meanwhile (another press, another master) is never overwritten.
-      const linked = await $.process.run(['/bin/ln', tmp, target], { timeoutMs: 5_000 })
-      if (linked.exitCode !== 0) throw new Error(linked.stderr.trim() || `ln exited ${linked.exitCode}`)
+      // link(2) puts the whole file in place at once and refuses any target already there, so a
+      // decision written meanwhile (another press, another master) is never overwritten. Not ln:
+      // given a directory as the target, ln exits 0 and leaves the link inside it.
+      const linked = await $.process.run(['/bin/link', tmp, target], { timeoutMs: 5_000 })
+      if (linked.exitCode !== 0) throw new Error(linked.stderr.trim() || `link exited ${linked.exitCode}`)
     } finally {
       await $.process.run(['/bin/rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
     }
@@ -227,11 +232,18 @@ async function pressAllow($: EngineInterface, stem: string, nonce: string, drawn
   const clone = typeof reg === 'string' ? undefined : reg.find(w => w.session === req.session && w.name === req.worker)?.worktree
   if (drawnDanger || destructive(req, clone)) {
     const at = armed.get(`${stem} ${nonce}`)
-    if (!drawnArmed || at === undefined) {
-      if (at === undefined) armed.set(`${stem} ${nonce}`, now)
+    if (at === undefined) {
+      armed.set(`${stem} ${nonce}`, now) // the Button now reads ยืนยันอนุมัติ
       return
     }
-    if (now - at < CONFIRM_MS) return
+    if (!drawnArmed) {
+      $.ui.toast('onscope: ยังไม่ได้อนุมัติ กด ยืนยันอนุมัติ อีกครั้ง')
+      return
+    }
+    if (now - at < CONFIRM_MS) {
+      $.ui.toast('onscope: ยืนยันเร็วเกินไป รอครึ่งวินาทีแล้วกด ยืนยันอนุมัติ อีกครั้ง')
+      return
+    }
   }
   await decide($, stem, `allow ${nonce}`)
 }
@@ -253,16 +265,29 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
   $.ui.toast(copied.isCopied ? `onscope: คัดลอก "${line}" แล้ว วางในเทอร์มินัลเพื่อเปิด session` : `onscope: เปิด session ด้วย "${line}" ในเทอร์มินัล`)
 }
 
-function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string) {
+// One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
+// (its own Button's work, nothing else); any other press meanwhile is refused with a toast.
+function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string, waits = false): () => void {
   return () => {
     if (stem !== undefined) {
-      if (inFlight.has(stem)) return
+      if (inFlight.has(stem)) {
+        if (waits) queued.set(stem, work)
+        $.ui.toast(waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ')
+        return
+      }
       inFlight.add(stem)
     }
     void work()
       .catch(err => $.ui.toast(`onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`))
       .finally(() => {
-        if (stem !== undefined) inFlight.delete(stem)
+        const next = stem === undefined ? undefined : queued.get(stem)
+        if (stem !== undefined) {
+          inFlight.delete(stem)
+          queued.delete(stem)
+        }
+        const done = stem === undefined ? undefined : decided.get(stem)
+        if (next && done) $.ui.toast(`onscope: คำขอนี้${done}ก่อน จึงไม่ได้ปฏิเสธ`)
+        else if (next) return onPress($, next, stem)()
         $.ui.invalidate('ui.render')
       })
   }
@@ -335,13 +360,18 @@ async function tick($: EngineInterface) {
 async function tickNow($: EngineInterface) {
   const D = await masterData($)
   if (!D) return
-  const entries = await $.fs.list(`${D}/queue`).catch(() => [])
+  let listed = true
+  const entries = await $.fs.list(`${D}/queue`).catch(() => ((listed = false), []))
   const files = entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.'))
   const stems = new Set(files.map(e => e.name.slice(0, -5)))
   // A stem whose files are gone is forgotten: decided, armed and toasted hold only the live queue.
-  for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
-  for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
-  for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+  // A listing that failed says nothing about what is gone, so it prunes nothing: a decided card
+  // must not get its buttons back on the next good tick.
+  if (listed) {
+    for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
+    for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
+    for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+  }
   const live = await readAgents($, await $.clock.now())
   // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
   const reg = await readWorkers($, D)
@@ -522,7 +552,7 @@ export const register: Register = on => {
     const card = (c: Card, first: boolean) => {
       const done = decided.get(c.stem)
       const deny = STEM.test(c.stem) && !done && (
-        <Button key={`deny-${c.stem}`} hotkey={first && 'req' in c && !c.danger ? '2' : undefined} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem)}>ปฏิเสธ</Button>
+        <Button key={`deny-${c.stem}`} hotkey={first && 'req' in c && !c.danger ? '2' : undefined} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>ปฏิเสธ</Button>
       )
       if ('error' in c) {
         return (
@@ -634,7 +664,8 @@ export const register: Register = on => {
         {waiting ? (
           <Box flexDirection="column" gap={1}>
             <Text bold color={P.accent}>รอคุณ {waiting}</Text>
-            {snap.cards.map((c, k) => card(c, k === 0))}
+            {snap.cards.slice(0, MAX_CARDS).map((c, k) => card(c, k === 0))}
+            {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
             {snap.questions.map(question)}
           </Box>
         ) : empty}

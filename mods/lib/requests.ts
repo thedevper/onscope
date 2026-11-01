@@ -18,11 +18,12 @@ export type Request = {
 }
 
 export const NONCE = /^[0-9a-f]{32}$/
-// What the card draws of a request: no control or bidi characters (they can hide or reorder text);
+// What the card draws of a request: no control, bidi or zero-width characters (they can hide or
+// reorder text, or split a word so it reads as another);
 // a newline is shown as ⏎. Longer than MAX_SUBJECT, the card shows the head and the request counts
 // as destructive, since the person cannot see all of what they would allow.
-export const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g
-export const MAX_SUBJECT = 8000
+export const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g
+export const MAX_SUBJECT = 2000 // about 25 rows at 80 columns: still a card the person reads through
 export const clean = (s: string) => s.replace(/\r?\n/g, ' ⏎ ').replace(/\t/g, ' ').replace(HIDDEN, '')
 // The broker names a request `<epoch ms>-<pid>`; any other name is never written to.
 export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/

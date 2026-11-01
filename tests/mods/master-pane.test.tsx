@@ -68,7 +68,7 @@ const AGENTS = [
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string } = {}) {
-  const live = { agents: o.agents ?? AGENTS }
+  const live = { agents: o.agents ?? AGENTS, listFails: false }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -143,13 +143,14 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const under = (dir: string) => Object.entries(files).filter(([p]) => p.startsWith(`${dir}/`))
   on('fs.list', (_, e) => {
     listed.push(e.path)
+    if (live.listFails) throw new Error(`EIO ${e.path}`)
     const seen = new Map<string, Entry>()
     for (const [path, f] of under(e.path)) {
       const [name, ...rest] = path.slice(e.path.length + 1).split('/')
       if (!name) continue
       seen.set(name, rest.length ? { name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false } : { name, kind: 'file', size: 'text' in f ? f.text.length : 1, mtimeMs: f.mtimeMs, isLink: false })
     }
-    if (!seen.size) throw new Error(`ENOENT ${e.path}`)
+    if (!seen.size && e.path !== QUEUE) throw new Error(`ENOENT ${e.path}`) // the broker keeps its queue folder
     return { value: [...seen.values()] }
   })
   on('process.run', (_, e): never => {
@@ -162,11 +163,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       delete files[from]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
-    if (e.argv[0] === '/bin/ln') {
-      // A hard link: refuses an existing target, so a decision is never overwritten.
+    if (e.argv[0] === '/bin/link') {
+      // link(2): refuses any existing target, a file or a directory, so a decision is never
+      // overwritten or dropped inside a folder (ln would put the link inside a directory, exit 0).
       const [, from, to] = e.argv
       const f = from === undefined ? undefined : files[from]
-      if (!f || !to || to in files) return { value: { exitCode: 1, stdout: '', stderr: 'ln: File exists' } } as never
+      const taken = to !== undefined && (to in files || Object.keys(files).some(p => p.startsWith(`${to}/`)))
+      if (!f || !to || taken || e.argv.length !== 3) return { value: { exitCode: 1, stdout: '', stderr: 'link: File exists' } } as never
       files[to] = f
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
@@ -246,8 +249,8 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   expect(tmp.startsWith(`${QUEUE}/.`)).toBe(true)
   expect(tmp.endsWith('.tmp')).toBe(true)
   // A hard link never overwrites a decision already there; the temp file is removed after.
-  expect(w.runs.filter(r => r[0] === '/bin/ln' || r[0] === '/bin/mv' || r[0] === '/bin/rm')).toEqual([
-    ['/bin/ln', tmp, `${QUEUE}/1793471160963-31327.decision`],
+  expect(w.runs.filter(r => r[0] === '/bin/link' || r[0] === '/bin/ln' || r[0] === '/bin/mv' || r[0] === '/bin/rm')).toEqual([
+    ['/bin/link', tmp, `${QUEUE}/1793471160963-31327.decision`],
     ['/bin/rm', '-f', tmp],
   ])
   expect(tmp in w.files).toBe(false)
@@ -278,6 +281,10 @@ const DESTRUCTIVE: [string, Record<string, unknown>][] = [
   ['nice -n wrapper: git stash clear', { input: { command: 'nice -n 5 git stash clear' } }],
   ['timeout wrapper: truncate', { input: { command: 'timeout 5 truncate -s0 x' } }],
   ['timeout wrapper: dd', { input: { command: 'timeout 5 dd if=/dev/zero of=disk.img bs=1m count=1' } }],
+  // Caught only after bare() strips the wrapper: no RAW rule names dd or mkfs (truncate above also
+  // matches the SQL TRUNCATE rule, so it does not prove the wrapper is read).
+  ['timeout wrapper: dd of=x (bare only)', { input: { command: 'timeout 5 dd if=/dev/zero of=x' } }],
+  ['nice wrapper: mkfs (bare only)', { input: { command: 'nice -n 5 mkfs.ext4 x' } }],
   ['python3 -c', { input: { command: `python3 -c "import shutil; shutil.copy('a','b')"` } }],
   ['node -e', { input: { command: `node -e "require('fs').writeFileSync('a','b')"` } }],
   ['node --eval', { input: { command: `node --eval "console.log(1)"` } }],
@@ -293,7 +300,15 @@ const DESTRUCTIVE: [string, Record<string, unknown>][] = [
   ['switch --discard-changes', { input: { command: 'git switch --discard-changes main' } }],
   ['cp to a relative path outside the clone', { input: { command: 'cp x ../../y' } }],
   ['a hidden bidi character', { input: { command: 'echo safe \u202e; npm test' } }],
-  ['a command too long to draw whole', { input: { command: `echo ${'a'.repeat(9000)}` } }],
+  ['a zero-width space', { input: { command: 'echo safe\u200b; npm test' } }],
+  ['a zero-width joiner', { input: { command: 'echo safe\u200d; npm test' } }],
+  ['a right-to-left mark', { input: { command: 'echo safe\u200f; npm test' } }],
+  ['a line separator', { input: { command: 'echo safe\u2028; npm test' } }],
+  ['a paragraph separator', { input: { command: 'echo safe\u2029; npm test' } }],
+  ['a byte order mark', { input: { command: 'echo safe\ufeff; npm test' } }],
+  ['an Arabic letter mark', { input: { command: 'echo safe\u061c; npm test' } }],
+  ['a Mongolian vowel separator', { input: { command: 'echo safe\u180e; npm test' } }],
+  ['a command too long to draw whole (over 2000)', { input: { command: `echo ${'a'.repeat(2100)}` } }],
 ]
 
 for (const [name, o] of DESTRUCTIVE) {
@@ -649,12 +664,13 @@ test('the status line shows the waiting count beside the band\'s save mark, thro
 
 test('a long command is drawn whole, wrapped, with control and bidi characters stripped', async ($, on) => {
   const long = `npm run build -- --filter=${'pkg-'.repeat(60)}end && echo TAIL-SEEN`
-  world(on, { ...request({ input: { command: `${long}\u0007` } }), ...workers(), ...threads() })
+  world(on, { ...request({ input: { command: `${long}\u0007\u200b\ufeff` } }), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal', 80))
   const all = await texts(ui)
   expect(all).toContain(long)
   expect(all).not.toContain('\u0007')
+  expect(all).not.toMatch(/[\u200b\ufeff]/)
   expect(all).not.toMatch(/…/)
   await ui.unmount()
 })
@@ -666,8 +682,10 @@ test('two quick presses on a destructive Allow write nothing; a confirm within 5
   await Promise.all([ui.press({ key: 'allow-1793471160963-31327' }), ui.press({ key: 'allow-1793471160963-31327' })])
   expect(w.decisions()).toEqual({})
   expect(await label(ui, 'allow-1793471160963-31327')).toBe('ยืนยันอนุมัติ')
+  const before = w.toasts.length
   await ui.press({ key: 'allow-1793471160963-31327' }) // armed, but less than 500 ms ago
   expect(w.decisions()).toEqual({})
+  expect(w.toasts.slice(before).some(t => /ยืนยันเร็วเกินไป/.test(t))).toBe(true)
   await w.clock.advance(600)
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
@@ -798,4 +816,99 @@ test('the shared status line is written on its first call after a load, even whe
   await w.clock.settle()
   expect(w.statuses.length).toBeGreaterThan(0)
   expect(w.statuses[0]).toBeUndefined()
+})
+
+test('decide links with /bin/link: a directory at the decision path is refused, nothing lands in it', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), [`${QUEUE}/1793471160963-31327.decision/keep`]: { text: '', mtimeMs: NOW } }, { hideDecisions: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(Object.keys(w.files).filter(p => p.startsWith(`${QUEUE}/1793471160963-31327.decision/`))).toEqual([`${QUEUE}/1793471160963-31327.decision/keep`])
+  expect(w.runs.some(r => r[0] === '/bin/ln')).toBe(false)
+  expect(w.runs.filter(r => r[0] === '/bin/link')).toHaveLength(1)
+  expect(Object.keys(w.files).filter(p => p.endsWith('.tmp'))).toEqual([])
+  expect(w.toasts.some(t => /ทำไม่สำเร็จ/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('a queue listing that fails prunes nothing: a decided card stays decided on the next good tick', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'deny-1793471160963-31327' })
+  w.live.listFails = true
+  await w.clock.advance(1_000)
+  w.live.listFails = false
+  await w.clock.advance(1_000)
+  expect(await buttons(ui)).toEqual([])
+  expect(await texts(ui)).toMatch(/ปฏิเสธแล้ว/)
+  await ui.unmount()
+})
+
+test('a Deny pressed while an Allow on the same card is in flight runs after it, never dropped', async ($, on) => {
+  const w = world(on, { ...request({ input: { command: 'rm -rf build' } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await Promise.all([ui.press({ key: 'allow-1793471160963-31327' }), ui.press({ key: 'deny-1793471160963-31327' })])
+  await w.clock.settle()
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': 'deny' })
+  expect(w.toasts.some(t => /จะปฏิเสธต่อ/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('a queued Deny after an Allow that decided writes nothing and says so', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await Promise.all([ui.press({ key: 'allow-1793471160963-31327' }), ui.press({ key: 'deny-1793471160963-31327' })])
+  await w.clock.settle()
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
+  expect(w.toasts.some(t => /อนุมัติแล้ว.*จึงไม่ได้ปฏิเสธ/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('a second Allow while the first is in flight is not dropped silently', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await Promise.all([ui.press({ key: 'allow-1793471160963-31327' }), ui.press({ key: 'allow-1793471160963-31327' })])
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
+  expect(w.toasts.some(t => /ยังทำอยู่/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('a command over 2000 characters is cut on the card and says how much was left out', async ($, on) => {
+  const cmd = `echo ${'b'.repeat(2495)}` // 2500 characters
+  world(on, { ...request({ input: { command: cmd } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 80))
+  const all = await texts(ui)
+  expect(all).toContain('(ตัดไป 500 ตัวอักษร)')
+  expect(all).toContain(cmd.slice(0, 2000))
+  expect(all).not.toContain(cmd)
+  await ui.unmount()
+})
+
+// Probed in the kit: it keeps the whole tree and never scrolls (the surface scrolls a Pane body), but
+// past about 44 cards of the longest subject the drawing stops gaining Buttons (the tree's 100,000
+// character bound): the pane draws the first 20 cards and counts the rest.
+test('a tall card: the kit keeps the whole tree (no scroll, no cut); at most 20 cards are drawn, the rest counted', async ($, on) => {
+  const many = Object.assign({}, ...Array.from({ length: 30 }, (_, i) => request({ input: { command: `echo ${String(i).padStart(2, '0')}${'c'.repeat(2400)}` } }, `17934711609${String(10 + i)}-31327`)))
+  const w = world(on, { ...many, ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane('terminal', 60), props: { ...pane('terminal', 60).props, scroll: { offset: 0, bodyRows: 10 } } })
+  const tree = JSON.stringify(await ui.drawn())
+  expect(tree.length).toBeLessThan(100_000)
+  // The last card's buttons are in the tree although far below a 10-row window: the surface scrolls the
+  // Pane body; the kit does not paint, so it neither scrolls nor cuts.
+  expect((await buttons(ui)).length).toBe(40)
+  expect(await texts(ui)).toMatch(/อีก 10 คำขอ/)
+  expect(await texts(ui)).toMatch(/รอคุณ 30/)
+  await ui.press({ key: 'deny-1793471160929-31327' })
+  expect(w.decisions()).toEqual({ '1793471160929-31327.decision': 'deny' })
+  // A decided card leaves the queue; the next one moves up into the 20.
+  delete w.files[`${QUEUE}/1793471160910-31327.json`]
+  await w.clock.advance(1_000)
+  expect((await buttons(ui)).some(b => b.key === 'deny-1793471160930-31327')).toBe(true)
+  await ui.unmount()
 })
