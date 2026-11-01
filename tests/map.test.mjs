@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +9,15 @@ const MAP = 'skills/map/scripts/map.mjs';
 const pad = (n) => String(n).padStart(2, '0');
 const d = new Date();
 const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+// A restricted PATH still needs git, but not the machine's other tools (a rodu next to it would count): a folder holding only a link to git.
+const GIT_DIR = tempDir();
+symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(GIT_DIR, 'git'));
+// park needs a real repository (git rev-parse), not a folder named .git.
+function gitInit(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir, env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null' } });
+}
 
 function setup() {
   const home = tempDir();
@@ -143,7 +153,7 @@ test('overview, show and search read the domain', () => {
 test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   const { home, ok, map } = setup();
   const repo = join(home, 'repo');
-  mkdirSync(join(repo, '.git', 'x'), { recursive: true });
+  gitInit(repo);
   mkdirSync(join(repo, 'src'));
   ok(['park', 'add a dark mode toggle', '--from', 'checkout shows the total', '--cwd', join(repo, 'src')]);
   ok(['park', 'second idea', '--cwd', repo]);
@@ -162,7 +172,7 @@ test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
 test('park: with a rodu workspace and rodu on PATH, nothing is written and rodu is named', () => {
   const { home, env } = setup();
   const repo = join(home, 'repo');
-  mkdirSync(join(repo, '.git'), { recursive: true });
+  gitInit(repo);
   mkdirSync(join(repo, '.rodu'));
   const bin = join(home, 'bin');
   mkdirSync(bin);
@@ -247,7 +257,7 @@ test('invalidate needs a unique match (review LOW)', () => {
 test('park --thread without --domain is refused before anything is written (review LOW)', () => {
   const { home, map } = setup();
   const repo = join(home, 'repo');
-  mkdirSync(join(repo, '.git'), { recursive: true });
+  gitInit(repo);
   const res = map(['park', 'an idea', '--cwd', repo, '--thread', 'promo']);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /--domain/);
@@ -269,7 +279,7 @@ test('bind moves only this session\'s journal, not one whose slug ends the same 
 
 test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', () => {
   const { home, ok, data, env } = setup();
-  mkdirSync(join(home, '.git'), { recursive: true }); // a dotfiles repo at HOME
+  gitInit(home); // a dotfiles repo at HOME
   mkdirSync(join(home, '.rodu'));
   const notes = join(home, 'notes', 'sub');
   mkdirSync(notes, { recursive: true });
@@ -285,7 +295,7 @@ test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', 
   assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), /an idea/);
   // A real repo below HOME is still used.
   const repo = join(home, 'work', 'app');
-  mkdirSync(join(repo, '.git'), { recursive: true });
+  gitInit(repo);
   ok(['park', 'repo idea', '--cwd', join(repo)]);
   assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /repo idea/);
 });
@@ -293,14 +303,14 @@ test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', 
 test('rodu counts as set up only when the rodu on PATH is executable (M6 sweep)', () => {
   const { home, env } = setup();
   const repo = join(home, 'repo');
-  mkdirSync(join(repo, '.git'), { recursive: true });
+  gitInit(repo);
   mkdirSync(join(repo, '.rodu'));
   const bin = join(home, 'bin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'rodu'), 'not a program\n');
   chmodSync(join(bin, 'rodu'), 0o644);
   // PATH holds only this bin and node's own folder, so a rodu installed on the machine does not count.
-  const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}${delimiter}${dirname(process.execPath)}` } });
+  const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}${delimiter}${dirname(process.execPath)}${delimiter}${GIT_DIR}` } });
   assert.equal(res.code, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /rodu add/);
   assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /dark mode/);
@@ -312,7 +322,7 @@ test('a case-swapped path cannot get past park\'s stop below HOME (re-review MED
   const base = tempDir();
   if (!caseInsensitive(base)) return t.skip('the temp volume is case-sensitive');
   const home = join(base, 'Home');
-  mkdirSync(join(home, '.git'), { recursive: true });
+  gitInit(home);
   mkdirSync(join(home, 'notes', 'sub'), { recursive: true });
   const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
   assert.equal(run(MAP, { args: ['init', 'shop-demo'], env }).code, 0);
@@ -372,12 +382,12 @@ test('a stored folder at or above HOME (hand edit, older domain) is ignored, and
 test('RODU_DIR counts only when it holds cwd and is below HOME (second re-review LOW)', () => {
   const { home, env } = setup();
   const repo = join(home, 'repo');
-  mkdirSync(join(repo, '.git'), { recursive: true });
+  gitInit(repo);
   const bin = join(home, 'bin');
   mkdirSync(bin);
   writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
   chmodSync(join(bin, 'rodu'), 0o755);
-  const PATH = `${bin}${delimiter}${dirname(process.execPath)}`;
+  const PATH = `${bin}${delimiter}${dirname(process.execPath)}${delimiter}${GIT_DIR}`;
   for (const RODU_DIR of [home, join(home, 'elsewhere')]) {
     const res = run(MAP, { args: ['park', 'idea', '--cwd', repo], env: { ...env, PATH, RODU_DIR } });
     assert.equal(res.code, 0, res.stderr);
@@ -390,7 +400,7 @@ test('RODU_DIR counts only when it holds cwd and is below HOME (second re-review
 test('the HOME stop holds through a symlinked HOME, on any volume', () => {
   const base = tempDir();
   const realHome = join(base, 'real-home');
-  mkdirSync(join(realHome, '.git'), { recursive: true });
+  gitInit(realHome);
   mkdirSync(join(realHome, 'notes', 'sub'), { recursive: true });
   symlinkSync(realHome, join(base, 'home'));
   const env = { HOME: join(base, 'home'), CLAUDE_CONFIG_DIR: join(realHome, 'config') };
