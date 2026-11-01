@@ -617,7 +617,7 @@ test('a word built from $ counts for the set rule only when it names onscope, sa
 
 test('known variables expand before the set rule reads a $ word', async ($, on) => {
   const ran = world(on, { env: { ...ENV, CLAUDE_CONFIG_DIR: '/home/test/.claude' }, cwd: '/home/test' })
-  const runs = ['node "$HOME/.claude/scripts/x.mjs" show x', 'ls -la "$HOME/.claude/onscope"', 'cp /tmp/x "$HOME/.claude/notes.md"']
+  const runs = ['node "$HOME/.claude/scripts/x.mjs" show x', 'ls -la "$HOME/.claude/onscope"', 'cp /tmp/x "$HOME/.claude/notes.md"', 'cat "$X/.claude/notes.md"']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
   for (const command of ['cp /tmp/x "$HOME/.claude/onscope/safety.json"', 'cp /tmp/x "$X/.claude/onscope/safety.json"']) {
@@ -637,6 +637,7 @@ test('in the config folder a pattern counts only when its segment can match onsc
   }
   w.cwd = '/home/test'
   expect(text(await $.tool.call({ tool: 'Bash', command: 'cp x d*/o*/s' }))).not.toContain('Nothing was changed')
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cp x c*' }))).not.toContain('Nothing was changed')
   expect(text(await $.tool.call({ tool: 'Bash', command: 'cp x co?fig/o*/s' }))).toContain('Nothing was changed')
-  expect(ran.length).toBe(7)
+  expect(ran.length).toBe(8)
 })
