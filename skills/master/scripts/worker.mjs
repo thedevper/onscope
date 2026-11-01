@@ -48,6 +48,12 @@ const WROOT = join(HOME, 'onscope-workers');
 const settingsFile = join(D, 'master-settings.json');
 const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
 const startLine = `claude ${MCP[0]} ${MCP[1]} '${MCP[2]}' --setting-sources user --settings "${settingsFile}"`;
+// Path classifiers fold case like APFS: /iu, so long s matches s and the Kelvin sign matches k (plain /i
+// does not), tested on the path and on its NFC form (APFS ignores normalization too).
+const folds = (re, p) => re.test(p) || re.test(p.normalize('NFC'));
+const CLAUDE_DIR = /(^|\/)\.claude(\/|$)/iu;
+const HOOKABLE = /(^|\/)\.claude\/(skills|agents|commands)\//iu;
+const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/iu;
 const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 function isoLocal(ms) {
@@ -86,8 +92,10 @@ function which(name) {
 
 // The Bash sandbox block shared by the master and its workers: writes denied to all of D, the plugin, the
 // config dir (user settings, and the jobs folder `claude --bg` needs: spike 2026-11-01) and the extra
-// folders; the queue unreadable; no unsandboxed retry. An excluded script runs outside only as one exact,
-// uncompounded call with the recorded node (spike: an env prefix, other quoting or a chain stays inside).
+// folders; the queue unreadable; no unsandboxed retry. An excluded command ("<script> [subcommand]") runs
+// outside only as one exact, uncompounded call with the recorded node (spike: an env prefix, other quoting
+// or a chain stays inside). A ** glob in a deny path covers nested folders (local sandbox-runtime probe:
+// <dir>/**/.claude denied api/.claude and .CLAUDE, a plain file still written).
 function block(rec, allowWrite, excluded, extraDirs, files = []) {
   const deny = [D, ROOT, CFG, ...extraDirs, ...files];
   return {
@@ -100,26 +108,31 @@ function block(rec, allowWrite, excluded, extraDirs, files = []) {
   };
 }
 
+// The map commands that write only under D/domains (store.mjs: names pass checkName, so no / or ..; files
+// are written to a temp file and renamed over, so a link at the target is replaced, not followed). park
+// writes into the repo (<repo>/.onscope/parked.md, through links) and stays sandboxed; the readers
+// (domains, overview, show, search, inbox) need no exclusion.
+const MAP_WRITES = ['init', 'bind', 'thread', 'propose', 'asked', 'answer'].map((c) => `${MAP} ${c}`);
+
 // The master session's settings, passed with --settings so only that session gets them. Its shell writes
-// only to its cwd and TMPDIR (the sandbox defaults), minus the cwd's .claude and .mcp.json, which a later
-// session there would load. Two scripts run outside, and are allowed: this one and the map script
-// (threads and facts under D/domains; it ships with the map skill, so until that is installed the exclusion
-// names a missing file). The plugin root is write-denied, so the model cannot change either. The env
-// records the git, claude and node this script runs and the cwd the master must run in, read back from
-// this file, which the master cannot write.
+// only to its cwd and TMPDIR (the sandbox defaults), minus any .claude under its cwd and its .mcp.json,
+// which a later session there would load. This script and the map write commands run outside, and are
+// allowed. The plugin root is write-denied, so the model cannot change them. The env records the git,
+// claude and node this script runs and the cwd the master must run in, read back from this file, which
+// the master cannot write.
 function masterSettings(rec) {
-  const { sandbox, deny } = block(rec, [], [SELF, MAP], [WROOT, join(rec.cwd, '.claude')], [join(rec.cwd, '.mcp.json')]);
+  const { sandbox, deny } = block(rec, [], [SELF, ...MAP_WRITES], [WROOT, join(rec.cwd, '.claude'), join(rec.cwd, '**', '.claude')], [join(rec.cwd, '.mcp.json')]);
   return {
     env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
     sandbox,
-    permissions: { allow: [SELF, MAP].map((s) => `Bash(${rec.node} ${s} *)`), deny },
+    permissions: { allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`), deny },
   };
 }
-// A worker gets the same block, writes only its own clone (minus its .claude), and has no allow rule: every
-// permission request goes to the owner. The map script is excluded so its thread writes can work, each one
-// approved by the owner.
+// A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and
+// has no allow rule: every permission request goes to the owner. The map write commands are excluded so
+// thread writes can work, each one approved by the owner.
 function workerSettings(rec, clone, token) {
-  const { sandbox, deny } = block(rec, [clone], [MAP], [join(clone, '.claude')]);
+  const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude')]);
   return { env: { ONSCOPE_CLAIM: token }, sandbox, permissions: { deny } };
 }
 
@@ -140,14 +153,15 @@ try {
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
   } else {
-    const env = readJson(settingsFile)?.env ?? {};
+    const file = readJson(settingsFile);
+    const env = file?.env ?? {};
     rec = { git: env.ONSCOPE_GIT, claude: env.ONSCOPE_CLAUDE, node: env.ONSCOPE_NODE, cwd: env.ONSCOPE_CWD };
     if (master) {
       // ONSCOPE_MASTER and the tool values in the env only show this session loaded the settings; the file
       // must be the exact one onscope generates, and the binaries must still pass the checks.
       if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session (the master-settings sandbox is off). ${redo}`);
       const complete = Object.values(rec).every((v) => typeof v === 'string' && isAbsolute(v));
-      if (!complete || JSON.stringify(readJson(settingsFile) ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
+      if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
       for (const k of ['GIT', 'CLAUDE', 'NODE']) if (process.env[`ONSCOPE_${k}`] !== env[`ONSCOPE_${k}`]) throw new Error(`ONSCOPE_${k} in this session differs from ${settingsFile}. ${redo}`);
       if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo}`);
       for (const k of ['git', 'claude', 'node']) checkTool(k, rec[k]);
@@ -204,11 +218,25 @@ function resolveRepo(path) {
 
 // Project skills, agents and commands may load in a worker even under --setting-sources user, and a hooks:
 // key in their frontmatter would run outside the sandbox. Spike F/G is not run yet, so this is the assumed
-// worst case: a repo that has such a file at HEAD is refused.
-function hookedProjectFiles(repo) {
-  return git(['-C', repo, 'ls-tree', '-r', '-z', '--name-only', 'HEAD']).split('\0')
-    .filter((f) => /(^|\/)\.claude\/(skills|agents|commands)\//i.test(f))
-    .filter((f) => /^hooks\s*:/m.test(/^---\r?\n([\s\S]*?)\r?\n---/.exec(git(['-C', repo, 'cat-file', 'blob', `HEAD:${f}`]))?.[1] ?? ''));
+// worst case, checked on the exact commit the worker will get: a repo whose tree at that commit has such a
+// file, a link or gitlink in any .claude folder, or frontmatter this check cannot be sure about, is refused.
+// Without a YAML parser, "unsure" is any line naming hooks (quoted or not) or any { in the frontmatter.
+function unsafeProjectFiles(repo, base) {
+  const entries = git(['-C', repo, 'ls-tree', '-r', '-z', '--full-tree', base]).split('\0');
+  if (entries.pop() !== '' && entries.length) throw new Error(`could not read the tree of ${base.slice(0, 12)}; refused`);
+  const found = [];
+  for (const e of entries) {
+    const m = /^(\d{6}) (blob|tree|commit) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(e);
+    if (!m) throw new Error(`could not read the tree of ${base.slice(0, 12)}; refused`);
+    const [, mode, type, sha, path] = m;
+    if (folds(CLAUDE_DIR, path) && /^(120000|160000)$/.test(mode)) found.push(`${path} (a link)`);
+    else if (folds(HOOKABLE, path) && type === 'blob') {
+      const text = git(['-C', repo, 'cat-file', 'blob', sha]).replace(/^\uFEFF/, '');
+      const fm = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text);
+      if (fm ? /["']?hooks["']?\s*:/iu.test(fm[1]) || fm[1].includes('{') : /^\s*---/.test(text)) found.push(path);
+    }
+  }
+  return found;
 }
 
 // The clone goes to ~/onscope-workers/<repo>/<name>. Both folders above it must be absent or real folders
@@ -232,10 +260,8 @@ const ownsMatcher = (owns) => {
   const res = owns.split(/[\s,]+/).filter(Boolean).map((g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, (m) => GLOB[m])}$`));
   return (f) => res.some((re) => re.test(f));
 };
-// Case-insensitive: on a case-insensitive volume .Claude/ is .claude/.
-const SPECIAL = /(^|\/)(\.gitattributes|\.gitmodules|\.mcp\.json)$|(^|\/)\.claude(\/|$)/i;
 // Files that change how other tools behave: listed for the owner, not refused.
-const TOOLING = /(^|\/)(\.vscode|\.husky|\.github\/workflows)\/|(^|\/)(\.npmrc|\.envrc|\.lfsconfig|claude\.md|claude\.local\.md)$/i;
+const TOOLING = /(^|\/)(\.vscode|\.husky|\.github\/workflows)\/|(^|\/)(\.npmrc|\.envrc|\.lfsconfig|claude\.md|claude\.local\.md)$/iu;
 const q = (p) => `'${p.replaceAll("'", `'\\''`)}'`;
 
 // --fetch: the worker's branch comes into the repo only if it builds on its base, its objects pass fsck, it
@@ -259,13 +285,20 @@ function fetchWorker(name) {
     // rename or copy. --no-renames reports a rename as a delete plus an add; both paths are checked anyway.
     const raw = git(['-C', repo, 'diff', '--raw', '--no-renames', '--no-abbrev', '-z', w.base, tip]).split('\0');
     const changes = [];
-    for (let i = 0; raw[i]?.startsWith(':'); ) {
-      const [from, to, , , status] = raw[i++].slice(1).split(' ');
-      for (const path of /^[RC]/.test(status) ? [raw[i++], raw[i++]] : [raw[i++]]) changes.push({ from, to, status: status[0], path });
+    let i = 0;
+    for (; raw[i]?.startsWith(':'); ) {
+      const meta = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(raw[i++]);
+      if (!meta) break;
+      const [, from, to, status] = meta;
+      const paths = /^[RC]$/.test(status) ? [raw[i++], raw[i++]] : [raw[i++]];
+      if (paths.some((x) => !x)) break;
+      for (const path of paths) changes.push({ from, to, status, path });
     }
+    // Everything must be read: a record this loop did not take means the output is not what it expects.
+    if (i !== raw.length - 1 || raw[i] !== '') throw new Error(`could not read the diff of onscope/${name} completely; refused`);
     const files = changes.map((c) => c.path);
     const list = (xs) => xs.map((c) => c.path).join(', ');
-    const special = files.filter((f) => SPECIAL.test(f));
+    const special = files.filter((f) => folds(SPECIAL, f));
     if (special.length) throw new Error(`the owner reviews onscope/${name} by hand: it touches ${special.join(', ')}`);
     const links = changes.filter((c) => c.status !== 'D' && /^(120000|160000)$/.test(c.to));
     if (links.length) throw new Error(`the owner reviews onscope/${name} by hand: it adds a link or gitlink: ${list(links)}`);
@@ -276,7 +309,7 @@ function fetchWorker(name) {
     if (outside.length) throw new Error(`onscope/${name} changes files outside --owns (${w.owns}): ${outside.join(', ')}`);
     git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
     const exe = changes.filter((c) => c.status === 'A' && c.to === '100755');
-    const tooling = files.filter((f) => TOOLING.test(f));
+    const tooling = files.filter((f) => folds(TOOLING, f));
     return [
       `fetched onscope/${name} at ${tip.slice(0, 12)} into ${repo}: ${files.length} files, all within --owns, built on ${w.base.slice(0, 12)}.`,
       ...(exe.length ? [`new executable files: ${list(exe)}`] : []),
@@ -317,11 +350,13 @@ try {
   fail(err.message);
 }
 
-let repo, registered, clone;
+let repo, registered, clone, base;
 try {
   ({ repo, registered } = resolveRepo(o.repo));
-  const hooked = hookedProjectFiles(repo);
-  if (hooked.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks (${hooked.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
+  // One base, read once: the hooks check and the clone use this exact commit.
+  base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD^{commit}']);
+  const unsafe = unsafeProjectFiles(repo, base);
+  if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
   clone = join(WROOT, basename(repo), o.name);
   checkDestination(clone);
 } catch (err) {
@@ -334,37 +369,47 @@ const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8').r
 const token = randomBytes(16).toString('hex');
 // The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
 const flags = [...MCP, '--bg', '--name', o.name, '--permission-mode', 'default', '--setting-sources', 'user', '--settings'];
-const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), repoPath: repo, base: null, owns: o.owns?.trim() || null, worktree: clone, thread: o.thread, started: isoLocal(Date.now()) };
+const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), repoPath: repo, base, owns: o.owns?.trim() || null, worktree: clone, thread: o.thread, started: isoLocal(Date.now()) };
 
 if (o['dry-run']) {
-  const { claim, base, ...shown } = entry;
+  const { claim, base: _, ...shown } = entry;
   process.stdout.write(JSON.stringify({ dryRun: true, registered, command: ['claude', ...flags, '<worker settings>'], cwd: clone, branch, brief, entry: shown }, null, 2) + '\n');
   process.exit(0);
 }
 
+// Only this run's entry (its claim hash), never a concurrent start's entry with the same name.
+const dropEntry = () => {
+  let session;
+  try {
+    updateRegistry((ws) => ws.filter((w) => (w.name === o.name && w.claim === entry.claim ? ((session = w.session), false) : true)));
+  } catch {}
+  return session;
+};
 let cloned = false;
+let reserved = false;
 try {
-  // Make the folders here, then check again: they must still be real folders, so git never follows a link.
-  mkdirSync(dirname(clone), { recursive: true, mode: 0o755 });
-  checkDestination(clone);
-  entry.base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD']);
-  // --no-local: objects come through the pack protocol, never copied or hard-linked from the repo's .git.
-  git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
-  cloned = true;
-  git(['-C', clone, 'checkout', '-q', '-b', branch, entry.base]);
-} catch (err) {
-  // Only a clone this run made: a folder that appeared meanwhile belongs to another start.
-  if (cloned) rmSync(clone, { recursive: true, force: true });
-  fail(err.message);
-}
-let shortId;
-try {
-  // The name is reserved inside the lock: the check above runs before it, so a concurrent start may have
-  // taken the name meanwhile.
+  // The name is reserved inside the lock, before anything is made: the check above runs before it, so a
+  // concurrent start may have taken the name meanwhile.
   updateRegistry((ws) => {
     if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
     return [...ws, entry];
   });
+  reserved = true;
+  // Make the folders here, then check again: they must still be real folders, so git never follows a link.
+  mkdirSync(dirname(clone), { recursive: true, mode: 0o755 });
+  checkDestination(clone);
+  // --no-local: objects come through the pack protocol, never copied or hard-linked from the repo's .git.
+  git(['clone', '-q', '--no-local', '--no-checkout', repo, clone]);
+  cloned = true;
+  git(['-C', clone, 'checkout', '-q', '-b', branch, base]);
+} catch (err) {
+  // Only a clone this run made: a folder that appeared meanwhile belongs to another start.
+  if (cloned) rmSync(clone, { recursive: true, force: true });
+  if (reserved) dropEntry();
+  fail(err.message);
+}
+let shortId;
+try {
   const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
   if (!shortId) throw new Error(`claude --bg printed no session id: ${out}`);
@@ -386,11 +431,7 @@ try {
   process.stdout.write(`started ${o.name} in ${clone} (branch ${branch}, session ${session})\n`);
 } catch (err) {
   if (shortId) spawnSync(rec.claude, ['stop', shortId], { encoding: 'utf8', env: CLAUDE_ENV });
-  let session;
-  try {
-    // Only this run's entry (its claim hash), never a concurrent start's entry with the same name.
-    updateRegistry((ws) => ws.filter((w) => (w.name === o.name && w.claim === entry.claim ? ((session = w.session), false) : true)));
-  } catch {}
+  const session = dropEntry();
   // The session is stopped, so its marker goes too.
   const marker = markerPath(session);
   if (marker) rmSync(marker, { force: true });

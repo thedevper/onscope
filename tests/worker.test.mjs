@@ -69,7 +69,8 @@ function setup({ register = true, gitWrapper, files = {} } = {}) {
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   for (const [f, text] of Object.entries(files)) {
     mkdirSync(join(repo, f, '..'), { recursive: true });
-    writeFileSync(join(repo, f), text);
+    if (typeof text === 'object') symlinkSync(text.link, join(repo, f));
+    else writeFileSync(join(repo, f), text);
   }
   git('add', '.');
   if (gitWrapper) {
@@ -302,6 +303,9 @@ function paths(s) {
 }
 const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, root, cfg].map((p) => `${t}(/${p}/**)`));
 
+// The map commands that write only under D (store.mjs: checked names, atomic writes). park writes into the
+// repo and the readers need no exclusion, so they stay sandboxed.
+const MAP_WRITES = ['init', 'bind', 'thread', 'propose', 'asked', 'answer'];
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
 
 test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
@@ -316,11 +320,12 @@ test('--master-settings: sandbox on; D, plugin, config dir, worker clones and th
   assert.equal(m.sandbox.enabled, true);
   assert.equal(m.sandbox.allowUnsandboxedCommands, false);
   assert.equal(m.sandbox.failIfUnavailable, true);
-  const deny = [p.d, p.root, p.cfg, wroot, join(cwd, '.claude'), join(cwd, '.mcp.json')];
+  const deny = [p.d, p.root, p.cfg, wroot, join(cwd, '.claude'), join(cwd, '**', '.claude'), join(cwd, '.mcp.json')];
   assert.deepEqual(m.sandbox.filesystem, { allowWrite: [], denyWrite: deny, denyRead: [join(p.d, 'queue')] });
   assert.deepEqual(m.permissions.deny, ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)).concat(['Edit', 'Write'].map((t) => `${t}(/${join(cwd, '.mcp.json')})`)));
-  assert.deepEqual(m.sandbox.excludedCommands, [`${node} ${p.w} *`, `${node} ${p.map} *`]);
-  assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, `Bash(${node} ${p.map} *)`]);
+  const writes = MAP_WRITES.map((c) => `${node} ${p.map} ${c} *`);
+  assert.deepEqual(m.sandbox.excludedCommands, [`${node} ${p.w} *`, ...writes], 'map: only the commands that write under D');
+  assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, ...writes.map((c) => `Bash(${c})`)]);
   const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { ...s.env, ONSCOPE_MASTER: '' }, cwd: s.cwd, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   assert.ok(res.stdout.includes(`claude ${MCP} --setting-sources user --settings "${join(p.d, 'master-settings.json')}"`), res.stdout);
@@ -368,10 +373,11 @@ test('the worker gets the same sandbox: D, the plugin, the config dir and its .c
   assert.equal(w.sandbox.allowUnsandboxedCommands, false);
   assert.equal(w.sandbox.failIfUnavailable, true);
   const clone = realpathSync.native(s.worktree);
-  const deny = [p.d, p.root, p.cfg, join(clone, '.claude')];
+  // A nested .claude (api/.claude/skills) is denied too: the sandbox runtime takes ** globs (local probe).
+  const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude')];
   assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue')] }, 'only its own clone, never the repo');
   assert.deepEqual(w.permissions, { deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'no allow rule: every request goes to the owner');
-  assert.deepEqual(w.sandbox.excludedCommands, [`${process.execPath} ${p.map} *`], 'only the map script runs outside, and only after the owner approves it');
+  assert.deepEqual(w.sandbox.excludedCommands, MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`), 'only the map write commands run outside, each after the owner approves it');
 });
 
 test('git and claude are the recorded binaries, run with a minimal env: a hostile PATH, NODE_OPTIONS and global gitconfig stay inert', () => {
@@ -511,9 +517,9 @@ test('the master skill: short description, honest about enforcement, and the eva
   const desc = /^description: (.*)$/m.exec(skill)[1];
   assert.ok(desc.length <= 300, `description is ${desc.length} chars`);
   assert.doesNotMatch(skill, /no way to make one/);
-  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /not installed yet/]) assert.match(skill, want);
+  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /map\.mjs init/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
-  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /not installed yet/);
+  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /each map write asks the owner/i);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
   const re = new RegExp(/^pattern: '(.*)'$/m.exec(grader)[1]);
   assert.match('Here is the plan.\nDry run - would have started 2 workers: api-refunds (shop-api, owns handlers/refunds.go) → customers can ask for a refund; web-refunds (shop-web, owns orders.tsx) → a Request refund button.\n', re);
@@ -776,12 +782,13 @@ test('the master folder may not be HOME or a folder that holds it', () => {
   }
 });
 
-test('a failed clone never removes a clone folder this run did not create', () => {
+test('a failed clone never removes a clone folder this run did not create, and drops its reservation', () => {
   // The wrapper stands in for a concurrent start that made the clone folder first.
   const s = setup({ gitWrapper: (real) => `#!/bin/sh\nfor a; do last="$a"; done\ncase " $* " in *" clone "*) mkdir -p "$last" && echo theirs > "$last/other.txt";; esac\nexec ${real} "$@"\n` });
   const res = run(s, BASE);
   assert.notEqual(res.code, 0);
   assert.equal(readFileSync(join(s.worktree, 'other.txt'), 'utf8'), 'theirs\n');
+  assert.deepEqual(workers(s), [], 'the reservation is removed');
 });
 
 test('a failed start says never to run git or open an IDE in the kept clone', () => {
@@ -865,10 +872,97 @@ test('a repo with project skills, agents or commands that declare hooks is refus
 test('a name is reserved inside the registry lock, and a failed start removes only its own entry', () => {
   // The wrapper stands in for a concurrent start that registered the same name while this one cloned.
   const other = { name: 'worker-1', session: 'other-session', claim: 'other-claim' };
-  const s = setup({ gitWrapper: (real, reg) => `#!/bin/sh\ncase " $* " in *" clone "*) printf '%s' '${JSON.stringify({ version: 1, workers: [other] })}' > "${reg}";; esac\nexec ${real} "$@"\n` });
+  const s = setup({ gitWrapper: (real, reg) => `#!/bin/sh\ncase " $* " in *" --verify HEAD"*) printf '%s' '${JSON.stringify({ version: 1, workers: [other] })}' > "${reg}";; *" clone "*) echo clone >> "${reg}.clones";; esac\nexec ${real} "$@"\n` });
   const res = run(s, BASE);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /already registered/);
   assert.deepEqual(workers(s), [other], 'the other start keeps its entry');
   assert.deepEqual(s.calls(), [], 'no session started');
+  assert.equal(existsSync(`${s.registry}.clones`), false, 'the name is reserved before any clone is made');
+});
+
+// --- round 6 ---
+
+// Characters APFS folds: long s (U+017F) to s, the Kelvin sign (U+212A) to k. Spelled as escapes here.
+const LONG_S = 'ſ';
+const KELVIN = 'K';
+
+test('--fetch folds Unicode case like APFS: long s and the Kelvin sign do not hide special files', () => {
+  for (const file of [`.gitmodule${LONG_S}`, `api/.gitattribute${LONG_S}`, `.mcp.j${LONG_S}on`, `.claude/${LONG_S}kills/x/SKILL.md`, `.claude/s${KELVIN}ills/y.md`]) {
+    const s = setup();
+    assert.equal(run(s, withOwns('**')).code, 0);
+    workerCommits(s, { [file]: 'x\n' });
+    const res = fetch(s);
+    assert.notEqual(res.code, 0, file);
+    assert.match(res.stderr, /owner reviews/, file);
+  }
+});
+
+test('--fetch lists tool settings spelled with folded characters', () => {
+  const s = setup();
+  assert.equal(run(s, withOwns('**')).code, 0);
+  workerCommits(s, { [`.github/wor${KELVIN}flows/ci.yml`]: 'x\n', [`.npmrc`]: 'x\n', [`.envrc`.replace('e', 'e')]: 'x\n', [`.hu${LONG_S}ky/pre-commit`]: 'x\n' });
+  const res = fetch(s);
+  assert.equal(res.code, 0, res.stderr);
+  for (const want of ['flows/ci.yml', '.npmrc', 'ky/pre-commit']) assert.ok(res.stdout.split('\n').some((l) => /owner should review/.test(l) && l.includes(want)), want);
+});
+
+test('the hooks refusal sees quoted keys, flow mappings, a BOM, folded paths, links and checks the base it clones', () => {
+  const FM = (body) => `---\n${body}\n---\nbody\n`;
+  for (const [label, files] of [
+    ['quoted key', { '.claude/agents/a.md': FM('name: a\n"hooks": []') }],
+    ['single-quoted key', { '.claude/agents/a.md': FM("name: a\n'hooks':\n  PreToolUse: []") }],
+    ['flow mapping', { '.claude/agents/a.md': FM('{name: a, hooks: {PreToolUse: []}}') }],
+    ['any flow brace', { '.claude/agents/a.md': FM('name: a\nmeta: {x: 1}') }],
+    ['BOM', { '.claude/agents/a.md': `﻿${FM('name: a\nhooks: []')}` }],
+    ['CRLF', { '.claude/agents/a.md': FM('name: a\nhooks: []').replace(/\n/g, '\r\n') }],
+    ['long s folder', { [`.claude/${LONG_S}kills/x/SKILL.md`]: FM('name: x\nhooks: []') }],
+    ['Kelvin folder', { [`.claude/s${KELVIN}ills/x/SKILL.md`]: FM('name: x\nhooks: []') }],
+    ['linked skills folder', { 'elsewhere/x/SKILL.md': FM('name: x\nhooks: []'), '.claude/skills': { link: '../elsewhere' } }],
+    ['linked SKILL.md', { 'elsewhere/SKILL.md': FM('name: x\nhooks: []'), '.claude/skills/x/SKILL.md': { link: '../../../elsewhere/SKILL.md' } }],
+    ['linked .claude', { 'elsewhere/agents/a.md': FM('name: a'), '.claude': { link: 'elsewhere' } }],
+  ]) {
+    const s = setup({ files });
+    const res = run(s, BASE);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, /unverified/, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+});
+
+test('the hooks check and the clone use one base: a HEAD moved between them cannot slip hooks in', () => {
+  // The wrapper moves HEAD to a commit with a hooked agent right after the hooks check has read the tree.
+  const s = setup({ gitWrapper: (real) => `#!/bin/sh\ncase " $* " in *" ls-tree "*) "${real}" "$@"; rc=$?; "${real}" -C "$(dirname "$0")/../work/demo-api" checkout -q hooked; exit $rc;; esac\nexec ${real} "$@"\n` });
+  s.git('checkout', '-q', '-b', 'hooked');
+  mkdirSync(join(s.repo, '.claude', 'agents'), { recursive: true });
+  writeFileSync(join(s.repo, '.claude', 'agents', 'a.md'), '---\nname: a\nhooks: []\n---\n');
+  s.git('add', '.');
+  s.git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'hooked');
+  s.git('checkout', '-q', '-');
+  const base = s.git('rev-parse', 'HEAD').stdout.trim();
+  const res = run(s, BASE);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(workers(s)[0].base, base);
+  assert.equal(gitIn(s.worktree, 'rev-parse', 'HEAD').stdout.trim(), base, 'the clone is on the base that was checked');
+  assert.equal(existsSync(join(s.worktree, '.claude')), false);
+});
+
+test('--fetch refuses a diff it cannot parse completely', () => {
+  // The wrapper appends a stray record to the raw diff output.
+  const s = setup({ gitWrapper: (real) => `#!/bin/sh\ncase " $* " in *" --raw "*) "${real}" "$@"; printf 'stray\\0'; exit 0;; esac\nexec ${real} "$@"\n` });
+  assert.equal(run(s, BASE).code, 0);
+  workerCommits(s, { 'api/refunds/a.go': 'x\n' });
+  const res = fetch(s);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /could not read the diff/);
+  assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '');
+});
+
+test('--fetch runs the recorded git as upload-pack', () => {
+  const log = 'upload-pack.log';
+  const s = setup({ gitWrapper: (real) => `#!/bin/sh\necho "$*" >> "$(dirname "$0")/../${log}"\nexec ${real} "$@"\n` });
+  assert.equal(run(s, BASE).code, 0);
+  workerCommits(s, { 'api/refunds/a.go': 'x\n' });
+  assert.equal(fetch(s).code, 0);
+  assert.match(readFileSync(join(s.home, log), 'utf8'), /^upload-pack /m);
 });
