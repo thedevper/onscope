@@ -542,6 +542,8 @@ test('globs and braces outside the read set, and find -exec or xargs near the da
   for (const command of ['cp x on*/s', 'cp x o*', 'cp x {a,ons}cope/s']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
+  w.cwd = '/home/test'
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cp x c*/o*/s' }))).toContain('Nothing was changed')
   w.cwd = CWD
   for (const command of [`find ${CONFIG} -name s -exec cp /tmp/e {} \\;`, `ls ${CONFIG} | xargs -I{} cp /tmp/e {}`, 'cp x /home/test/c*/o*/s*', 'cp x /work/{a,dl}/s', 'cp x /tmp/*onscope*']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
