@@ -152,6 +152,7 @@ function main() {
   const before = readJson(path) ?? {};
   if (typeof before !== 'object' || Array.isArray(before) || before === null) throw new Error(`${path} must hold a JSON object`);
   const statePath = setupStatePath();
+  if (isDanglingLink(statePath)) throw new Error(`${statePath} is a dangling symlink; fix or remove the link first`);
   const state = readJson(statePath) ?? { version: 1, added: {} };
   const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
@@ -177,20 +178,24 @@ function main() {
   const firstRun = !existsSync(statePath);
   const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
   const backup = `${path}.onscope-backup`;
+  if (firstRun && seen && isDanglingLink(backup)) throw new Error(`${backup} is a dangling symlink; fix or remove the link first`);
   const makeBackup = firstRun && seen && !existsSync(backup);
   if (makeBackup) copyAtomic(realpathSync(path), backup);
   // The record goes first, so a settings.json that was written always has its record. If the
   // settings write then fails, the record is put back as it was (or removed on a first run),
   // and a backup this run made is removed, so the next first run backs up the file as it is then.
   const stateBefore = firstRun ? undefined : readFileSync(statePath, 'utf8');
+  let wroteState = false;
   try {
     mkdirSync(dirname(statePath), { recursive: true });
     writeJsonAtomic(statePath, { version: 1, original, added });
+    wroteState = true;
     if (!seen) mkdirSync(dirname(path), { recursive: true });
     writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
   } catch (err) {
-    if (stateBefore === undefined) rmSync(statePath, { force: true });
-    else if (readFileSync(statePath, 'utf8') !== stateBefore) writeFileSync(statePath, stateBefore);
+    // Only a record this run wrote is undone; anything else at that path is left alone.
+    if (wroteState && stateBefore === undefined) rmSync(statePath, { force: true });
+    else if (wroteState) writeFileSync(statePath, stateBefore);
     if (makeBackup) rmSync(backup, { force: true });
     throw err;
   }

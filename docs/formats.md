@@ -3,7 +3,7 @@
 Every file onscope keeps on disk, so the milestones that write and read them agree. A format changes only through the integrator, with this page updated in the same commit.
 
 **General rules**
-- All data lives under the plugin data dir `D` = `${CLAUDE_PLUGIN_DATA}`. Outside a hook, scripts use `<config dir>/plugins/data/onscope-onscope`, where the config dir is `CLAUDE_CONFIG_DIR` or `~/.claude` (`scripts/lib/paths.mjs`).
+- All data lives under `D` = `<config dir>/onscope` (`dataDir()` in `scripts/lib/paths.mjs`), in hooks, mods and scripts alike. The config dir is `CLAUDE_CONFIG_DIR`; in a hook without it, the folder three levels above `CLAUDE_PLUGIN_DATA` (`<config>/plugins/data/<id>`); else `~/.claude`. `CLAUDE_PLUGIN_DATA` itself is never used for data: mods and the model's Bash do not get it, and its name depends on the marketplace.
 - Text is UTF-8. Times are local ISO 8601 to the minute (`2026-10-31T14:02`) in Markdown, full ISO with zone in JSON.
 - JSON files are written atomically: temp file, parse back, rename (`scripts/lib/io.mjs`).
 - Before anything is written, `<private>` spans are removed and lines with credential shapes are dropped (`scripts/lib/redact.mjs`).
@@ -25,11 +25,9 @@ D/
   queue/<id>.decision      the human decision for it (pane only)
   broker.json              broker config
   workers.json             worker registry
+  setup-state.json         what /setup added to settings.json
 ```
-One file lives outside `D`, in the config dir itself:
-```
-<config dir>/onscope/setup-state.json   what /setup added to settings.json
-```
+`D` is outside `CLAUDE_PLUGIN_DATA`, so Claude Code does not delete it when the plugin is uninstalled, and `--keep-data` does not apply to it. Delete the folder by hand to remove onscope's data.
 
 ## domain.md
 YAML frontmatter, then a short Markdown description.
@@ -206,7 +204,7 @@ The settings entries `/setup` added itself, so switching presets removes only th
 ```json
 { "version": 1, "original": "backup", "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
 ```
-- **Path:** always `<config dir>/onscope/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`), never under `D`. `CLAUDE_PLUGIN_DATA` is set in some runs and not in others, and the record must not split between two places.
+- **Path:** `D/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`).
 - **`added`:** keys are `<section>.<list>` in settings.json; values are the exact entries.
 - **`original`:** what the first onscope run found. `backup` means settings.json existed and was copied once to `<config dir>/settings.json.onscope-backup`. `none` means there was no settings.json, so no backup is ever made. A backup is only taken while this file does not exist yet.
 - Written atomically after settings.json, only with `--yes`.

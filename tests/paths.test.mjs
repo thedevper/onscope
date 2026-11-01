@@ -20,10 +20,50 @@ test('CLAUDE_CONFIG_DIR wins over HOME', () => {
   assert.equal(p.settings, join(config, 'settings.json'));
 });
 
-test('HOME/.claude without CLAUDE_CONFIG_DIR; CLAUDE_PLUGIN_DATA wins for data', () => {
+test('HOME/.claude without CLAUDE_CONFIG_DIR', () => {
   const home = tempDir();
   assert.equal(paths({ HOME: home }).config, join(home, '.claude'));
-  assert.equal(paths({ HOME: home }).data, join(home, '.claude', 'plugins', 'data', 'onscope-onscope'));
-  const data = join(home, 'example-data');
-  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: data }).data, data);
+});
+
+// Hooks get CLAUDE_PLUGIN_DATA; mods and the model's Bash do not. Data must land in one
+// place in every one of those runs, whatever the marketplace is called.
+test('data is <config>/onscope whether or not CLAUDE_PLUGIN_DATA is set', () => {
+  const home = tempDir();
+  const config = join(home, 'example-config');
+  const want = join(config, 'onscope');
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config }).data, want);
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(config, 'plugins', 'data', 'onscope-inline') }).data, want);
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'elsewhere') }).data, want);
+});
+
+test('with no CLAUDE_CONFIG_DIR, a hook finds the config dir from CLAUDE_PLUGIN_DATA', () => {
+  const home = tempDir();
+  const config = join(home, 'example-config');
+  const p = paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(config, 'plugins', 'data', 'onscope-some-market') });
+  assert.equal(p.config, config);
+  assert.equal(p.data, join(config, 'onscope'));
+  // A CLAUDE_PLUGIN_DATA of another shape, or an empty one, is ignored.
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(home, 'elsewhere') }).config, join(home, '.claude'));
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: '' }).config, join(home, '.claude'));
+  assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: '' }).config, join(home, '.claude'));
+});
+
+test('the documented trailing slash works; relative, root-level or id-less values fall back', () => {
+  const home = tempDir();
+  const config = join(home, 'example-config');
+  const fallback = join(home, '.claude');
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(config, 'plugins', 'data', 'onscope-x') + '/' }).config, config);
+  for (const bad of ['plugins/data/x', 'relative/plugins/data/x', '/plugins/data/x', join(config, 'plugins', 'data'), '~/plugins/data/x']) {
+    assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: bad }).config, fallback, bad);
+  }
+  // A path with .. is normalised before it is read.
+  assert.equal(paths({ HOME: home, CLAUDE_PLUGIN_DATA: join(config, 'sub', '..', 'plugins', 'data', 'x') }).config, config);
+});
+
+test('setup-state.json sits in the data dir', () => {
+  const home = tempDir();
+  const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => console.log(JSON.stringify([p.setupStatePath(), p.dataDir()])))`;
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' });
+  const [state, data] = JSON.parse(res.stdout);
+  assert.equal(state, join(data, 'setup-state.json'));
 });
