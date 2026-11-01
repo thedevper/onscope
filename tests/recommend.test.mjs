@@ -505,3 +505,20 @@ test('the install chain skips a dangling symlink where a skill installs and leav
   assert.equal(existsSync(join(home, 'nowhere')), false, 'nothing was written through the link');
   assert.ok(existsSync(join(config, 'skills', 'beta', '.onscope-source')));
 });
+
+test('a project-scope command refuses when .claude or .claude/skills in the project is a link', () => {
+  for (const [label, prep] of [
+    ['.claude link', (repo, away) => symlinkSync(away, join(repo, '.claude'))],
+    ['.claude/skills link', (repo, away) => { mkdirSync(join(repo, '.claude')); symlinkSync(away, join(repo, '.claude', 'skills')); }],
+  ]) {
+    const { goRepo, rec } = sandbox();
+    assert.equal(rec('answer', 'ddd', 'yes', '--global').code, 0);
+    const away = join(goRepo, '..', `away-${label.length}`);
+    mkdirSync(away);
+    prep(goRepo, away);
+    const res = rec('command', 'ddd', '--dir', goRepo);
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, /link/, label);
+    assert.equal(res.stdout, '', `${label}: no command printed`);
+  }
+});

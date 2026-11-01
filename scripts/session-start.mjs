@@ -62,6 +62,14 @@ function resume({ cwd, session_id }) {
 }
 
 const input = await readStdin();
+// A worker started by the master claims its registry entry before its first turn. A claim error never
+// stops the rules injection, so even the module is loaded inside the try.
+try {
+  const { claimWorker } = await import('../skills/master/scripts/registry.mjs');
+  claimWorker(input);
+} catch (err) {
+  process.stderr.write(`onscope claim: ${err.message}\n`);
+}
 const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim();
 let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${rules}`;
 try {

@@ -32,7 +32,7 @@
 //   checked with ls-tree; a pull or merge from a path or URL, another --git-dir or --work-tree,
 //   an alias, -c or git config of a key outside a short allowlist, and a patch naming onscope/
 //   are denied; git that cannot tell is denied). git config --global keeps the same allowlist.
-// - The plugin's own scripts/worker.mjs and skills/map/scripts/map.mjs (by real path) do not run
+// - The plugin's own skills/master/scripts/worker.mjs and skills/map/scripts/map.mjs (by real path) do not run
 //   with a substitution, process substitution, ${…} operator or zsh glob qualifier in their words.
 // - `safety.mjs set` runs only as one plain `node …/safety.mjs …` command of the plugin's own
 //   file; inline code naming the switch files is denied.
@@ -574,7 +574,7 @@ const onlyReads = (command: string) =>
     return /^(cd|pushd|popd)$/.test(base(w[0]?.t ?? '')) || (!w.length && !c.out.length) || reads(c, w)
   })
 // The runners of onscope's master and map, which take ids and paths in their words.
-const RUNNERS = ['scripts/worker.mjs', 'skills/map/scripts/map.mjs']
+const RUNNERS = ['skills/master/scripts/worker.mjs', 'skills/map/scripts/map.mjs']
 const RUNNER_NAME = /(^|\/)(worker|map)\.mjs$/i
 const runnerNamed = (command: string) => /(worker|map)\.mjs/i.test(segments(command).flatMap(c => c.w.map(x => x.t)).join(' '))
 const CODE_IN_LINE = /\$\(|`|<\(|>\(|=\(|\$\{(?!\w+\})|[*?\]]\([^)]*\)|\(#q/

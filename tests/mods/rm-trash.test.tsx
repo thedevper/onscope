@@ -576,11 +576,11 @@ test('git in the config folder: aliases, -c, branch -u then rebase, checkout -, 
 test('the plugin\'s own worker.mjs and map.mjs never run with a substitution in their words', async ($, on) => {
   // The plugin is reached through a link here, so no word names the plugin folder.
   const ran = world(on, { links: { '/work/tools': ROOT } })
-  for (const command of ['node /work/tools/scripts/worker.mjs --id $(cat f)', 'node /work/tools/scripts/worker.mjs `cat f`', `sh -c 'node /work/tools/skills/map/scripts/map.mjs <(cat f)'`, `eval node /work/tools/scripts/worker.mjs '\${X:-y}'`, 'node "$CLAUDE_PLUGIN_ROOT/scripts/worker.mjs" $(cat f)', 'cd /work/tools && node scripts/worker.mjs $(cat f)', "node /work/tools/scripts/wor''ker.mjs $(cat f)"]) {
+  for (const command of ['node /work/tools/skills/master/scripts/worker.mjs --id $(cat f)', 'node /work/tools/skills/master/scripts/worker.mjs `cat f`', `sh -c 'node /work/tools/skills/map/scripts/map.mjs <(cat f)'`, `eval node /work/tools/skills/master/scripts/worker.mjs '\${X:-y}'`, 'node "$CLAUDE_PLUGIN_ROOT/skills/master/scripts/worker.mjs" $(cat f)', 'cd /work/tools && node skills/master/scripts/worker.mjs $(cat f)', "node /work/tools/skills/master/scripts/wor''ker.mjs $(cat f)"]) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
-  const runs = ['node /work/tools/scripts/worker.mjs status', 'node worker.mjs --port $(cat p)', 'node /work/tools/scripts/worker.mjs --id "$ID"']
+  const runs = ['node /work/tools/skills/master/scripts/worker.mjs status', 'node worker.mjs --port $(cat p)', 'node /work/tools/skills/master/scripts/worker.mjs --id "$ID"']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
 })
@@ -596,7 +596,7 @@ test('if the check fails, a command naming the data folder or running the plugin
     ran.push(e.command)
     return { result: {} }
   })
-  for (const command of [`cp x ${DATA}/safety.json`, 'node /work/tools/scripts/worker.mjs --id $(cat f)', "node /work/tools/scripts/wor''ker.mjs --id $(cat f)"]) {
+  for (const command of [`cp x ${DATA}/safety.json`, 'node /work/tools/skills/master/scripts/worker.mjs --id $(cat f)', "node /work/tools/skills/master/scripts/wor''ker.mjs --id $(cat f)"]) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('check failed')
   }
   expect(ran).toEqual([])
@@ -606,7 +606,7 @@ test('if the check fails, a command naming the data folder or running the plugin
 
 test('a word built from $ counts for the set rule only when it names onscope, safety.*, workers.json or .claude itself', async ($, on) => {
   const ran = world(on)
-  const runs = [`node ${ROOT}/scripts/worker.mjs --id "$ID"`, 'cd /tmp/onscope-dev && npm test -- "$X"']
+  const runs = [`node ${ROOT}/skills/master/scripts/worker.mjs --id "$ID"`, 'cd /tmp/onscope-dev && npm test -- "$X"']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
   for (const command of ['cp x "$D/onscope/safety.json"', 'cat "$D/.claude/workers.json"']) {

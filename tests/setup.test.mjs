@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -398,4 +399,37 @@ test('both presets make a safety switch change ask the owner first', () => {
     assert.equal(setup('--preset', preset, '--yes').code, 0);
     assert.ok(load(file).permissions.ask.includes(SAFETY_ASK), preset);
   }
+});
+
+// The master start line of skills/master/SKILL.md, with the settings path shell-quoted: the owner types
+// exactly this one line, so /setup prints it as it is, on every run.
+const startLine = (file) => `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '${file.replaceAll("'", `'\\''`)}'`;
+
+test('setup prints the master start line, quoted, and the folder the master settings were made for', () => {
+  const { home, config, setup } = sandbox();
+  for (const args of [[], ['--yes'], ['--yes']]) {
+    const res = setup(...args);
+    assert.equal(res.code, 0, res.stderr);
+    const data = join(config, 'onscope');
+    const real = existsSync(data) ? realpathSync.native(data) : data;
+    assert.ok(res.stdout.includes(`\n  ${startLine(join(real, 'master-settings.json'))}\n`), res.stdout);
+    assert.match(res.stdout, /master skill/);
+  }
+  const data = realpathSync.native(join(config, 'onscope'));
+  const cwd = join(home, 'work', 'desk');
+  writeFileSync(join(data, 'master-settings.json'), JSON.stringify({ env: { ONSCOPE_MASTER: data, ONSCOPE_CWD: cwd } }));
+  const res = setup();
+  assert.ok(res.stdout.includes(`Master session: start it in ${cwd} with this one line:\n  ${startLine(join(data, 'master-settings.json'))}\n`), res.stdout);
+});
+
+test('the master start line survives a config folder name with quotes, $ and spaces', () => {
+  const home = tempDir();
+  const config = join(home, `it's $HOME "cfg"`);
+  mkdirSync(join(config, 'onscope'), { recursive: true });
+  const res = run('scripts/setup.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
+  assert.equal(res.code, 0, res.stderr);
+  const line = res.stdout.split('\n').find((l) => l.trim().startsWith('claude --strict-mcp-config')).trim();
+  // The shell splits the line into exactly the planned words; the settings path comes back unchanged.
+  const words = spawnSync('sh', ['-c', `set -- ${line.slice('claude '.length)}; printf '%s\\n' "$@"`], { encoding: 'utf8' }).stdout.trimEnd().split('\n');
+  assert.deepEqual(words, ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', join(realpathSync.native(join(config, 'onscope')), 'master-settings.json')]);
 });

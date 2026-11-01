@@ -18,6 +18,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
+import { isoLocal } from './lib/time.mjs';
 import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -187,14 +188,6 @@ export function mirror(settings, state, line) {
   return out;
 }
 
-function isoNow() {
-  const d = new Date();
-  const off = -d.getTimezoneOffset();
-  const pad = (n) => String(Math.trunc(Math.abs(n))).padStart(2, '0');
-  const local = new Date(d.getTime() + off * 60000).toISOString().slice(0, 19);
-  return `${local}${off >= 0 ? '+' : '-'}${pad(off / 60)}:${pad(off % 60)}`;
-}
-
 function parseArgs(argv) {
   const args = { _: [], scope: 'global', yes: false };
   for (let k = 0; k < argv.length; k++) {
@@ -287,7 +280,7 @@ function set(args, write, key) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
-  const at = isoNow();
+  const at = isoLocal(Date.now());
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   const loosens = value !== 'ask';
   if (write && loosens) {

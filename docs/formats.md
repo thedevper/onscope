@@ -24,10 +24,12 @@ D/
   safety.json              safety switches and their history
   safety.pending.json      previews waiting for the owner's yes, per session, and one-shot set tokens
   safety.confirmed.json    owner-yes marks (scripts/safety-confirm.mjs)
-  queue/<id>.json          a pending permission request (broker)
-  queue/<id>.decision      the human decision for it (pane only)
-  broker.json              broker config
-  workers.json             worker registry
+  queue/<id>.json          a worker's pending permission request (scripts/broker.mjs); folder 0700, file 0600
+  queue/<id>.decision      the owner's decision for it (master pane only)
+  broker.json              broker config and the repos workers may start in (owner only)
+  workers.json             worker registry (skills/master/scripts/registry.mjs)
+  sessions/<session id>    marker of a session a worker claimed; a tombstone after --end
+  master-settings.json     the master session's settings (worker.mjs --master-settings)
   review-log.jsonl         one line per review finding (skills/review/scripts/log.mjs)
   setup-state.json         what /setup added to settings.json
   scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...]}}
@@ -201,7 +203,7 @@ One switch per safety line, per scope, plus a log of every change.
 - **The yes, step by step:**
   1. `safety.mjs preview` prints `confirm <line> <value> <scope> (request <id>)`; the id carries a random nonce. The secret-scan PreToolUse hook records the preview in `safety.pending.json` under the session that ran it.
   2. On the next prompt in that session, `journal.mjs` (UserPromptSubmit) calls `confirmPrompt`. It writes a mark `{request, scope, line, to, session, at}` only when the prompt is a short yes and Claude's last reply in the transcript holds that confirm line and id. Any prompt clears a previewed entry; an entry armed but never previewed expires after 60 s.
-  3. No mark is written for a session listed in `workers.json` (as a worker or as its master), when `workers.json` exists but cannot be read or is malformed, or when `ONSCOPE_MASTER`/`ONSCOPE_CLAIM` is set.
+  3. No mark is written for a session listed in `workers.json` (an entry's `session` or `master`) or marked in `D/sessions/` (a claimed worker, also its id before a `/clear` and after `--end`), when `workers.json` or the marker cannot be read or `workers.json` is not `{workers: [objects]}`, or when `ONSCOPE_MASTER`/`ONSCOPE_CLAIM` is set (non-empty).
   4. The PreToolUse hook leaves a one-shot token for the exact `set` arguments and session. `set --yes` takes an unused mark from that session for exactly that request, waiting up to 3 s, or exits 2.
 - **`safety.mjs show --json --cwd <dir>`** prints `{cwd, scopes, top, lines: {<line>: {value, scope}}}`; `top` is the repo top folder, or null for no repo or a repo at HOME. The rm-trash mod reads switches only through it; a failure or a non-zero exit keeps the rewrite on.
 - **Shared readers:** `scripts/shell-words.mjs` (no imports) splits a Bash line into commands and words for the secret scan and the mod: redirects (`>`, `>>`, `>|`, `&>`, `n>`), pipes (`|`, `|&`), here-documents and here-strings (kept in `body`), ANSI-C `$'…'` decoded, and word flags `dyn`, `sub`, `glob`, `br`. Every git call the scan, `safety.mjs` and the mod make starts with `GIT_SAFE` (`-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks`, in `safety-lines.mjs`).
@@ -209,11 +211,13 @@ One switch per safety line, per scope, plus a log of every change.
 - `/setup` mirrors switches into native settings (`autoMode` prose, `permissions.ask`, `sandbox.enabled`).
 
 ## Broker queue: queue/<id>.json and queue/<id>.decision
-- **`<id>`** = `<epoch ms>-<pid>`.
-- **Request** (written by `scripts/broker.mjs`, read by the master pane):
+`scripts/broker.mjs` is the PermissionRequest hook. It handles only a session listed in `workers.json` or marked in `D/sessions/`; every other session gets no output, so its native dialog stays. It never answers allow by itself: every request of a worker waits for the owner's decision, and no config, tool input or permission suggestion changes that.
+- **`<id>`** = `<epoch ms>-<pid>`. The `queue` folder is 0700, the request file 0600 (it keeps the full tool input, not redacted).
+- **Request** (written by the broker, read by the master pane):
 ```json
 {
   "id": "1793471160963-31327",
+  "nonce": "<32 hex: 16 random bytes>",
   "tool": "Bash",
   "input": { "command": "npm publish", "description": "Publish the package" },
   "cwd": "/path/to/worktree",
@@ -223,19 +227,70 @@ One switch per safety line, per scope, plus a log of every change.
   "expires": "2026-11-01T10:25:00+07:00"
 }
 ```
-- **Decision** (written only by a button press in the pane): the file holds one word, `allow` or `deny`, and a newline. Any other content counts as `deny`.
-- **Timeout:** no decision before `expires` → the broker answers deny, and the worker records "waiting for approval" in its thread.
-- The broker removes both files after it answers.
+- **Decision** (written only by a button press in the pane): exactly `allow <nonce>`, with or without one newline, allows. Any other content (`deny`, a bare `allow`, another nonce) denies. An empty file is a write in progress: the broker waits for the next poll. The nonce is a layer against stale or guessed decisions, not a boundary; the boundary is the master sandbox.
+- **Answer:** `{behavior: "allow"}` or `{behavior: "deny", message}`, never `updatedPermissions`, so an allow never adds a rule and the next request waits for the owner again.
+- **Timeout:** no decision before `expires` → deny, and the worker records "waiting for approval" in its thread (`waiting_on_owner`).
+- **Failures:** for a listed or marked session any error (bad `broker.json`, a registry that cannot be read, a marked session with no entry) is answered deny, never allow and never exit 2: a bg worker has no one at its native dialog.
+- The broker removes both files after it answers, or when it is killed. At each request it sweeps old requests: both the recorded `expires` must be past and the file must be older than it, so a clock jump never sweeps a live one.
 
 ## Broker config: broker.json
-Read from the file, never from env (env does not reach hooks in `--bg` sessions).
+Read from the file, never from env (env does not reach hooks in `--bg` sessions). Written only by the owner from a normal session; the master cannot write `D`.
 ```json
-{ "version": 1, "timeoutSeconds": 600, "pollMs": 200 }
+{ "version": 1, "timeoutSeconds": 600, "pollMs": 200, "repos": ["/Users/me/work/shop-api"] }
 ```
-- The hook `timeout` in `hooks/hooks.json` is 610, ten seconds above `timeoutSeconds`.
+- **timeoutSeconds:** above 0, at most 600 (default 600). **pollMs:** 10 to 5000 (default 200). A value out of range denies the request.
+- The hook `timeout` in `hooks/hooks.json` is 610, ten seconds above the largest `timeoutSeconds`.
+- **repos:** the repos workers may start in, compared by real path. After registering a repo, run `worker.mjs --master-settings` again: it checks each repo's workers folder, creates it (mode 755) when missing and adds it to the master's write-deny list. A master started from older settings can still write the new folder.
+
+## Master settings: master-settings.json
+`node skills/master/scripts/worker.mjs --master-settings`, run from the master's folder in a normal session, writes `D/master-settings.json` and prints the one line that starts a master session there:
+```
+claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '<D>/master-settings.json'
+```
+`/setup` prints the same line. The settings hold the sandbox (`enabled`, `allowUnsandboxedCommands: false`, `failIfUnavailable: true`; writes denied to `D`, the plugin, the config folder, every registered repo's workers folder, the master folder's `.claude` folders and `.mcp.json`; `D/queue` unreadable), Edit and Write deny rules for the same paths, `worker.mjs` and the map writes (`thread`, `propose`, `asked`) as excluded commands and allow rules (`<node> <script> *`), and the recorded tools below.
+
+### Recorded tools: master-settings env
+`--master-settings` writes these into `D/master-settings.json` `env`. Every later run reads them back from that file, which the master cannot write.
+- **ONSCOPE_GIT**, **ONSCOPE_CLAUDE**, **ONSCOPE_NODE**: absolute paths to the git, claude and node found when `--master-settings` ran. Each must be an executable file, and neither it nor its real path may be writable by group or others or sit inside the cwd or TMPDIR. They are checked again on every start from a master.
+- **ONSCOPE_CWD**: the master's folder. It may not be HOME or a folder above it, and a start from any other cwd is refused.
+- **ONSCOPE_MASTER**: the data folder `D`. This is only a hint that the settings loaded: a start needs it to equal `D`, the settings file to hold exactly the JSON onscope generates now, and the session's `ONSCOPE_GIT`/`CLAUDE`/`NODE` to match the file. `--master-settings` refuses to run when `ONSCOPE_MASTER` is set. The safety switches treat any non-empty `ONSCOPE_MASTER` or `ONSCOPE_CLAIM` as a master or worker session (safety.json, the yes step 3).
+- No path among cwd, HOME, `D`, the plugin, the config folder, node, the clone, the workers folders or the signing paths may hold `* ? [ ] { }`, because they become sandbox and permission patterns.
+- git runs with `-c core.hooksPath=/dev/null -c core.fsmonitor=false` and the env `PATH` (the three tools' folders plus `/usr/bin:/bin:/usr/sbin:/sbin`), `LANG`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`. Only the reads of the owner's own git and gpg config (signing, the clone config) run with `PATH`, `HOME` and `LANG`, so the system and global files count. claude runs with that `PATH` plus `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, `CLAUDE_CONFIG_DIR`.
+
+## Worker clones: `<repo>-workers/<name>`
+- Each worker is a separate clone beside its repo, at `<parent>/<repo>-workers/<name>`, on branch `onscope/<name>`.
+- The repo's parent may not be HOME or a folder above it (so the workers folder never sits directly in HOME), and the workers folder may not sit inside `D`, the plugin or the Claude config folder, or inside another registered repo, and no registered repo may sit inside it. Paths are compared with case and Unicode folded (APFS). Any of these stops `--master-settings` and every start from a master.
+- The workers folder and the clone's parent must be real folders, not links. The clone must not exist yet.
+- **Clone config at start:** the worker's git reads no global config, so the clone's `.git/config` gets the owner's `user.name`, `user.email` and `core.autocrlf` (read in the repo, every scope), and, when a `.gitattributes` at `base` holds `filter=lfs`, `filter.lfs.clean`, `smudge`, `process` and `required` from the system or global scope only (set in a file outside the repo and the master folder). With signing it also gets `commit.gpgsign=true`, `gpg.format`, `user.signingkey` and the signing program.
+- The master is write-denied every workers folder. A worker can write only its own clone, minus any `.claude` in it, and never `~/.gnupg` or `~/.ssh`.
+- `--fetch` accepts only the clone at exactly `<repo>-workers/<name>`. `--end` leaves the clone in place for the owner to delete.
+
+## Worker settings (passed with `--settings`)
+- **Sandbox:** the master's block (writes denied to `D`, the plugin and the config folder; `D/queue` unreadable; no unsandboxed retry), `allowWrite` = the clone only, and the map writes (`thread`, `propose`, `asked`) as excluded commands for the recorded node.
+- **Network:** `allowedDomains` = `registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`, `codeload.github.com`, `objects.githubusercontent.com`, with `strictAllowlist: true` (unlisted hosts are denied without a prompt). The Go proxy and sum database are not listed, because both fetch from an origin the request names; Go modules are downloaded in a normal session before a Go worker starts. With signing, `allowUnixSockets` holds the agent socket.
+- **denyRead:** `D/queue`, HOME (real path), and with openpgp `<gpg home>/private-keys-v1.d`.
+- **allowRead** (only paths under HOME, never HOME itself): the clone; the plugin; each entry of `D` except `queue`, as it stands at start; `~/.config/git/ignore` and `attributes`; the package caches per tool (`~/.npm/_cacache`, `~/.cache/uv`, `~/.cache/pip`, `~/.cache/node-gyp`, `~/Library/Caches/{pip,go-build,Yarn,pnpm,node-gyp}`, `~/go/pkg/mod`, `~/.cargo/registry`); the toolchain folders (`~/.nvm`, `~/.volta`, `~/.bun`, `~/.local/bin`, `~/.local/share/mise`, `~/.asdf`, `~/.pyenv`, `~/.rustup`, `~/.cargo/bin`); a cache or toolchain entry only when it exists, also by its real path; the install folders of the recorded node, git and claude; and the signing files.
+  - **Install folder:** `<prefix>` for a real binary at `<prefix>/bin/<tool>`. When `<prefix>` is HOME, a folder right inside it, or a shared root (`~/.local/share`, `~/.local`, `~/Library`, `~/.config`, `~/.cache`), and for a binary anywhere else (claude's `versions/<v>`), only the binary's own folder.
+  - **Signing files:** openpgp, only `pubring.kbx`, `pubring.gpg`, `trustdb.gpg`, `gpg.conf`, `gpg-agent.conf`, `tofu.db` of the gpg home and the agent socket; ssh, the `SSH_AUTH_SOCK` socket and the `user.signingkey` file when its real path ends in `.pub` and it starts with `ssh-`, `ecdsa-sha2-` or `sk-`.
+  - No git config file in HOME is readable.
+- **denyWrite** also holds the clone's `.claude` folders (nested ones too), and `~/.gnupg`, `~/.ssh` and the gpg home by their real paths.
+- **env:** `ONSCOPE_CLAIM`, `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=credential.helper`, `GIT_CONFIG_VALUE_0=` (empty: no credential helper), `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=/usr/bin/false`, `GIT_CONFIG_GLOBAL=/dev/null`, `NPM_CONFIG_USERCONFIG=/dev/null`, plus `GNUPGHOME` (openpgp) or `SSH_AUTH_SOCK` (ssh).
+- **allow:** only the pinned map writes, and only when the repo binds to exactly one domain and it is `--domain`: `Bash(<node> <map.mjs> thread <domain> <thread name> *)` (when `--thread` is `thread:<name>` with a plain name), `Bash(<node> <map.mjs> propose <domain> *)`, `Bash(<node> <map.mjs> asked <domain> *)`. Otherwise `permissions` has no `allow`, and every map write asks the owner.
+- **ask:** `Bash(<c>)` and `Bash(<c> *)` for each publish or registry-login command (`npm publish`, `yarn publish`, `yarn npm publish`, `pnpm publish`, `bun publish`, `npm adduser`, `npm login`, `npm token`, `twine upload`, `poetry publish`, `uv publish`, `cargo publish`, `gem push`). These are warnings, not walls.
+- **deny:** Edit and Write rules for the write-denied paths.
+- **Hooks:** not sandboxed; a hook from the owner's user settings runs in a worker with the owner's rights.
+- **Known limits:** a token planted in the clone (an `.npmrc`) still reaches the npm registry for `npm publish`; within its own domain a worker can mark inbox items asked by invented session ids, which hides them from the resume.
+
+### Signing config
+- `commit.gpgsign`, `gpg.format` and `user.signingkey` are read with `git -C <repoPath> config` (every scope, `includeIf` too). `gpg.program`, `gpg.openpgp.program`, `gpg.ssh.program`, `gpg.ssh.allowedSignersFile` and `gpg.ssh.revocationFile` count only from the `system` or `global` scope (`--show-scope`), and only when set in an absolute `file:` origin outside the repo and the master folder; the last such value wins.
+- Signing is on when `commit.gpgsign` is true in the repo's view, or true in the system or global scope from a file outside the repo and the master folder. A repo-local `false` does not turn it off; the start error then says that it does not turn signing off for workers, so `--fetch` can still check signatures.
+- The start stops (never falls back to unsigned commits) on: a `gpg.format` other than `openpgp` or `ssh`; a signing program that cannot run; a `user.signingkey` that is unset, an email or a short id (openpgp needs 16 to 40 hex, ssh a `key::` literal or a key file); openpgp, a gpg home `gpgconf --list-dirs` does not name, `use-keyboxd` in its `common.conf`, a missing agent socket, or the owner's key not at ultimate trust (`gpg --list-keys --with-colons`, field 2 = `u`); ssh, no `SSH_AUTH_SOCK` socket or no system or global `gpg.ssh.allowedSignersFile`.
+
+### `--fetch` signature check
+When the owner signs, `git log --format=%h%x1f%G?%x1f%GT%x1f%GF%x1f%GK%x1f%GP base..tip` runs with the owner's program and verify files, `-c gpg.x509.program=/usr/bin/false` and `-c gpg.minTrustLevel=ultimate`. Every commit needs `%G?` = `G`; for openpgp `%GT` = `ultimate`; and one of `%GF`, `%GK`, `%GP` matching the owner's key (openpgp: `user.signingkey` as hex of 16 to 40 digits, the field ends with it; ssh: the key's SHA256 fingerprint, the field equals it). Otherwise the branch is refused with the reason and left to the owner. A passing check proves the commit was signed through the owner's agent, not that the owner wrote it.
 
 ## Worker registry: workers.json
-The broker acts only for session ids listed here. Every other session gets no output, so its native dialog stays.
+`D/workers.json`, written only by `skills/master/scripts/registry.mjs` (`updateRegistry`). Every read-modify-write holds the map store's lock (`withLock`, waits up to `ONSCOPE_LOCK_WAIT_MS`, default 5 s, then fails without writing). The broker acts only for session ids listed here (or marked, below). Every other session gets no output, so its native dialog stays.
 ```json
 {
   "version": 1,
@@ -243,16 +298,67 @@ The broker acts only for session ids listed here. Every other session gets no ou
     {
       "name": "worker-2",
       "session": "<session id>",
+      "claim": "<sha256 hex of the claim token>",
       "master": "<master session id>",
       "repo": "shop-demo-api",
-      "worktree": "/path/to/worktree",
+      "repoPath": "/Users/me/work/shop-demo-api",
+      "base": "<40 or 64 hex commit>",
+      "owns": "handlers/refunds/**",
+      "worktree": "/Users/me/work/shop-demo-api-workers/worker-2",
       "thread": "thread:refund-flow",
       "started": "2026-11-01T10:00:00+07:00"
     }
   ]
 }
 ```
-- Written by the master skill when it starts a worker (`claude --bg --name <name> --permission-mode default`); an entry is removed when the worker ends.
+- **name** (string): `^[a-z0-9][a-z0-9-]{0,39}$`, lowercase only, because on a case-insensitive volume `Worker-1` and `worker-1` would share a ref and a clone. Unique in the registry. The branch is `onscope/<name>`.
+- **session** (string or null): null until the worker's SessionStart claims the entry, then the session id. After `/clear` the same token claims it again with the new id (`source=clear` only).
+- **claim** (string): `sha256(token)` in hex, where the token is 16 random bytes in hex. The token itself reaches only the worker, as `ONSCOPE_CLAIM` in its `--settings` env, and the registry (readable by the master) holds only the hash.
+- **master** (string or null): `--master`, else null.
+- **repo** (string): the repo folder's basename. **repoPath** (string): its real path. This is the main working tree, also when `--repo` names a linked worktree, and a real start needs it registered in `broker.json`.
+- **base** (string): `HEAD^{commit}` of the repo, read once at start. The hooks check, the clone's checkout and `--fetch` all use this exact commit.
+- **owns** (string or null): `--owns` trimmed, or null. With null, `--fetch` refuses and the owner reviews the branch by hand.
+- **worktree** (string): the clone's real path, exactly `<parent>/<repo>-workers/<name>`.
+- **thread** (string): `--thread`. **started** (string): full ISO with the local zone offset, to the second (`isoLocal`, `scripts/lib/time.mjs`).
+- The `--dry-run` output shows the entry without `claim` and `base`.
+- The safety switches never take a yes from a session that is an entry's `session` or `master`, or that has a marker, or from any session while `workers.json` exists but cannot be read or is malformed (safety.json, the yes step 3).
+
+### Claim
+- `claude --bg` picks its own session id, so the entry is written with `session: null`. The worker's SessionStart hook (`scripts/session-start.mjs` → `registry.mjs` `claimWorker`) fills it in only when `ONSCOPE_CLAIM` hashes to `claim`, the hook's real cwd equals `worktree`, and the entry has no session yet (or `source` is `clear`). An owner session opened in the clone carries no token and never claims it.
+- `worker.mjs` then waits until the registry's session and the `claude agents --json` listing agree. That is up to `ONSCOPE_LOOKUP_TRIES` tries (default 40), 250 ms apart, and the listed id must start with the short id `claude --bg` printed. A mismatch or a timeout stops the session, removes this run's entry (matched by name and claim hash), deletes the session marker, and removes the clone only if `claude --bg` printed no session. A started session's clone is kept: it is worker-controlled.
+
+### Session markers and tombstones: `D/sessions/<session id>`
+- Folder 0700, files 0600, written atomically. The file name must match `^[A-Za-z0-9-]{1,100}$`; any other id gets no marker.
+- A claim writes `{ "worker": "<name>" }`. The broker checks the marker before it parses the registry, so a worker whose registry cannot be read still gets deny, never a hang.
+- `--end <name>` removes the entry and rewrites the marker as a tombstone, `{ "worker": "<name>", "ended": "<iso local>" }`. A marked session with no registry entry is answered deny ("no longer in the registry"). The tombstone is never removed by onscope.
+
+### Name reservation
+- The name is checked once before any work, then reserved for real: the entry goes into the registry inside the lock, before any folder or clone is made. If another start took the name meanwhile, this one stops with "already registered".
+- After the reservation, the workers folder is made (0755) and the destination is checked again: it must be real folders, not links, and the clone must not exist. Then `git clone --no-local --no-checkout` runs, followed by a checkout of `onscope/<name>` at `base` and the clone config. A failure removes only a clone this run made and only this run's entry.
+
+### Project files refused at start (hooks refusal)
+Checked on the tree of `base`, before the clone. A repo with any of the following is refused:
+- a link (120000) or gitlink (160000) at or under a `.claude` folder;
+- under `.claude/skills/`, `.claude/agents/` or `.claude/commands/` (case and Unicode folded), a file whose frontmatter (after a BOM) is:
+  - a `---` start without a closing `---`;
+  - an unindented line that is not `key:` with a plain `[A-Za-z0-9_-]` key, or a key outside its kind's set (`hooks`, `mcpServers` and `permissionMode` are in none);
+  - a non-key line that is not space-indented under a key. Blank and whole-line `#` lines are skipped, and every YAML line break (CR, LF, NEL, U+2028, U+2029) splits lines;
+  - an `allowed-tools` or `tools` value that names `worker.mjs` or `map.mjs`, uses `\`, `!` (a tag), an anchor (`&`) or an alias (`*`), has a `Bash(` rule whose first word is empty, holds `*`, is `node` or ends in `/node`, or is the recorded node (by path, name or real path, or any absolute path resolving to it), or, for `allowed-tools`, is bare `Bash`.
+- Allowed keys:
+  - **skills**: `name`, `description`, `allowed-tools`, `argument-hint`, `model`, `effort`, `disable-model-invocation`, `user-invocable`, `context`, `agent`, `paths`, `when_to_use`, `license`, `version`, `metadata`
+  - **commands**: `description`, `argument-hint`, `allowed-tools`, `model`, `disable-model-invocation`
+  - **agents**: `name`, `description`, `tools`, `disallowedTools`, `model`, `color`, `skills`, `memory`, `maxTurns`, `background`, `isolation`, `effort`, `initialPrompt`
+
+### `--fetch <name>`: refs/onscope-incoming
+- The entry must have `repoPath`, `base` and `worktree`. The repo must still be registered, and `worktree` must be the real folder `<repo>-workers/<name>` with a plain `.git` of its own (no link, gitdir file or commondir).
+- The repo fetches `+refs/heads/onscope/<name>:refs/onscope-incoming/<name>` from the clone's `.git` with `transfer.fsckObjects=true`, `--no-tags`, and the recorded git's `upload-pack`. Nothing else runs in the clone. The incoming ref is deleted afterwards, on success or failure.
+- The branch is refused, and left to the owner, when:
+  - the tip does not have `base` as an ancestor;
+  - the diff `base..tip` (`--raw --no-renames -z`, read to the end) touches `.gitattributes`, `.gitmodules`, `.mcp.json` or anything under `.claude`, in any letter case;
+  - it adds a link or gitlink, or changes a file mode;
+  - the entry has no `owns`, or any changed path falls outside `owns`. Owns globs are `**/` (any folders or none), `**`, `*` and `?`, separated by commas or spaces and matched case-sensitively; both sides of a rename are checked;
+  - the owner signs and a commit fails the signature check above.
+- On success the repo's `refs/heads/onscope/<name>` is set to the tip. The output lists new executables (added as 100755), lists changed tool settings for the owner (`.vscode/`, `.husky/`, `.github/workflows/`, `.npmrc`, `.envrc`, `.lfsconfig`, `CLAUDE.md`, `CLAUDE.local.md`), adds `the owner should check these files for registry credentials before merging: <paths>` for each added or changed `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pypirc`, `pip.conf` or `bunfig.toml` holding `_authToken`, `npmAuthToken`, `_auth`, `AuthIdent`, `password`, `token` or a `//user:secret@` URL (any letter case; read before `update-ref`, so a failed read never leaves the branch taken without the warning; never a refusal), and ends with `git merge --ff-only onscope/<name>`.
 
 ## Review log: review-log.jsonl
 Append-only, one JSON object per line, written only by `skills/review/scripts/log.mjs` (`add`), read by its `summary`.

@@ -6,7 +6,7 @@
 //
 // Writes <config dir>/output-styles/persona-<name>.md with keep-coding-instructions: true.
 // It never sets force-for-plugin: the user's own outputStyle choice always wins.
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
@@ -97,7 +97,10 @@ if (!a.use) {
   style = `persona-${a.name}`;
   const dir = join(configDir(), 'output-styles');
   const out = join(dir, `${style}.md`);
-  if (existsSync(out) && !a.replace) fail(`${out} exists; pass --replace to overwrite it`);
+  // lstat, not exists: a dangling link reads as absent, and writeFileSync would follow it.
+  const st = lstatSync(out, { throwIfNoEntry: false });
+  if (st?.isSymbolicLink()) fail(`${out} is a link; onscope does not write through it`);
+  if (st && !a.replace) fail(`${out} exists; pass --replace to overwrite it`);
   const summary = Object.keys(TRAITS).map((t) => a[t]).join(', ');
   const text = `---\nname: ${style}\ndescription: onscope persona (${summary})\nkeep-coding-instructions: true\n---\n\n# Persona: ${a.name}\n\n${lines.join('\n')}\n\n## Never changed by the persona\n${HARD_RULE}\n`;
   mkdirSync(dir, { recursive: true });

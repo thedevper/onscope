@@ -13,7 +13,7 @@
 // session of onscope's own master (where the master may type) never marks. Other prompt drivers
 // (tmux send-keys, another orchestrator, the SDK) are not told apart. Same-user code can still
 // write these files.
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
@@ -100,15 +100,20 @@ export function lastReply(path) {
 }
 
 // A master or worker session: a prompt there may be typed by the master, never the owner's own
-// message. Known by the worker registry (workers.json, its session and master ids; unreadable
-// counts as listed) and by the env the master settings set (ONSCOPE_MASTER, ONSCOPE_CLAIM).
+// message. Known by the env the master and worker settings set (ONSCOPE_MASTER, ONSCOPE_CLAIM),
+// by the session marker a worker's claim writes (D/sessions/<id>, kept as a tombstone after
+// --end, so it covers the id before a /clear too), and by the worker registry (workers.json, an
+// entry's session or master). A marker or registry that cannot be read, or a registry that is not
+// {workers: [objects]}, counts as listed.
 function orchestrated(sid) {
   if (process.env.ONSCOPE_MASTER || process.env.ONSCOPE_CLAIM) return true;
-  const file = join(dataDir(), 'workers.json');
-  if (!existsSync(file)) return false;
   try {
+    // The marker name rule of skills/master/scripts/registry.mjs (markerPath).
+    if (/^[A-Za-z0-9-]{1,100}$/.test(sid ?? '') && lstatSync(join(dataDir(), 'sessions', sid), { throwIfNoEntry: false })) return true;
+    const file = join(dataDir(), 'workers.json');
+    if (!existsSync(file)) return false;
     const workers = readJson(file)?.workers;
-    return !Array.isArray(workers) || workers.some((w) => w?.session === sid || w?.master === sid);
+    return !Array.isArray(workers) || workers.some((w) => !w || typeof w !== 'object' || w.session === sid || w.master === sid);
   } catch {
     return true;
   }

@@ -8,7 +8,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rename
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
-import { settingsPath, setupStatePath } from './lib/paths.mjs';
+import { dataDir, settingsPath, setupStatePath } from './lib/paths.mjs';
+import { masterStartLine } from '../skills/master/scripts/registry.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
@@ -150,6 +151,22 @@ function copyAtomic(from, to) {
   }
 }
 
+// The one line that starts a master session (skills/master), as worker.mjs --master-settings prints it.
+// The owner types only this line, so it is printed as it is, with the folder it was set up for if known.
+function masterLine() {
+  let d = dataDir();
+  try {
+    d = realpathSync.native(d);
+  } catch {}
+  const file = join(d, 'master-settings.json');
+  let cwd;
+  try {
+    cwd = readJson(file)?.env?.ONSCOPE_CWD;
+  } catch {}
+  const where = typeof cwd === 'string' ? `Master session: start it in ${cwd} with this one line:` : 'Master session, to run workers: the master skill writes its settings from the folder it will work in; then start it there with this one line:';
+  return `\n${where}\n  ${masterStartLine(file)}`;
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const path = settingsPath();
@@ -215,6 +232,7 @@ function main() {
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     main();
+    console.log(masterLine());
   } catch (err) {
     console.error(`onscope setup: ${err.message}. Nothing was written.`);
     process.exit(1);

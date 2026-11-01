@@ -143,3 +143,16 @@ test('--select project refuses a case-swapped HOME on a case-insensitive volume'
   assert.notEqual(compose('--use', 'onscope:owner', '--select', 'project', '--dir', up).code, 0);
   assert.equal(existsSync(join(home, '.claude')), false);
 });
+
+test('compose refuses a dangling link at the persona path instead of writing through it', () => {
+  const { home, config, compose } = sandbox();
+  mkdirSync(join(config, 'output-styles'), { recursive: true });
+  const target = join(home, 'elsewhere', 'written.md');
+  symlinkSync(target, join(config, 'output-styles', 'persona-work.md'));
+  for (const extra of [[], ['--replace']]) {
+    const res = compose('--name', 'work', ...TRAITS, ...extra);
+    assert.notEqual(res.code, 0, extra.join());
+    assert.match(res.stderr, /link/);
+  }
+  assert.equal(existsSync(target), false);
+});

@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ROOT, tempDir } from './helpers.mjs';
+
+const BROKER = join(ROOT, 'scripts', 'broker.mjs');
+const SESSION = 'session-worker-1';
+
+// A temp config dir whose onscope data dir holds a registry with one worker, plus an optional broker.json.
+function setup({ config, workers } = {}) {
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const data = join(cfg, 'onscope');
+  mkdirSync(data, { recursive: true });
+  const reg = workers ?? { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' }] };
+  writeFileSync(join(data, 'workers.json'), typeof reg === 'string' ? reg : JSON.stringify(reg));
+  if (config !== undefined) writeFileSync(join(data, 'broker.json'), typeof config === 'string' ? config : JSON.stringify(config));
+  return { home, data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg } };
+}
+
+const FAST = { version: 1, timeoutSeconds: 30, pollMs: 50 };
+const request = (session = SESSION) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: session, cwd: '/w', tool_name: 'Bash', tool_input: { command: 'npm publish' } });
+
+// Start the broker as the real hook would, resolving with its exit code and output.
+function start(env, input = request()) {
+  const child = spawn(process.execPath, [BROKER], { env });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d) => (stdout += d));
+  child.stderr.on('data', (d) => (stderr += d));
+  const done = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr })));
+  child.stdin.end(input);
+  return { child, done };
+}
+
+async function waitFor(fn, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error('timed out waiting');
+}
+
+const pending = async (queue) => {
+  const file = await waitFor(() => existsSync(queue) && readdirSync(queue).find((f) => f.endsWith('.json')));
+  return JSON.parse(readFileSync(join(queue, file), 'utf8'));
+};
+const decisionOf = (out) => JSON.parse(out.stdout).hookSpecificOutput.decision;
+
+test('a worker request is queued with a nonce; `allow <nonce>` allows it; both files are removed', async () => {
+  const s = setup({ config: FAST });
+  const { done } = start(s.env);
+  const req = await pending(s.queue);
+  assert.match(req.id, /^\d+-\d+$/);
+  assert.match(req.nonce, /^[0-9a-f]{32}$/);
+  assert.deepEqual([req.tool, req.input, req.cwd, req.session, req.worker], ['Bash', { command: 'npm publish' }, '/w', SESSION, 'worker-1']);
+  assert.match(req.created, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
+  assert.equal(Date.parse(req.expires) - Date.parse(req.created), 30000);
+  // The request keeps the full tool input for the approver (not redacted), so it is private to the user.
+  assert.equal(statSync(join(s.queue, `${req.id}.json`)).mode & 0o777, 0o600);
+  assert.equal(statSync(s.queue).mode & 0o777, 0o700);
+  writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}\n`);
+  const out = await done;
+  assert.equal(out.code, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
+  assert.deepEqual(readdirSync(s.queue), []);
+});
+
+test('deny, a bare allow, a partial or wrong nonce, or any other content denies', async () => {
+  for (const make of [() => 'deny\n', () => 'allow\n', (n) => `allow ${n.slice(0, 16)}\n`, (n) => `allow ${n}x\n`, (n) => `ALLOW ${n}\n`, (n) => `allow  ${n}\n`, () => 'yes\n']) {
+    const s = setup({ config: FAST });
+    const { done } = start(s.env);
+    const req = await pending(s.queue);
+    const text = make(req.nonce);
+    writeFileSync(join(s.queue, `${req.id}.decision`), text);
+    const out = await done;
+    assert.equal(out.code, 0, out.stderr);
+    const d = decisionOf(out);
+    assert.equal(d.behavior, 'deny', JSON.stringify(text));
+    assert.match(d.message, /denied/i);
+    assert.deepEqual(readdirSync(s.queue), []);
+  }
+});
+
+test('an empty decision file is a write in progress: the broker keeps waiting for the real one', async () => {
+  const s = setup({ config: FAST });
+  const { done } = start(s.env);
+  const req = await pending(s.queue);
+  writeFileSync(join(s.queue, `${req.id}.decision`), '');
+  await new Promise((r) => setTimeout(r, 300));
+  writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}`);
+  assert.equal(decisionOf(await done).behavior, 'allow');
+});
+
+test('no decision before the timeout denies with a waiting-for-approval message', async () => {
+  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
+  const t0 = Date.now();
+  const out = await start(s.env).done;
+  assert.ok(Date.now() - t0 >= 1000);
+  assert.equal(out.code, 0, out.stderr);
+  const d = decisionOf(out);
+  assert.equal(d.behavior, 'deny');
+  assert.match(d.message, /waiting for approval/);
+  assert.deepEqual(readdirSync(s.queue), []);
+});
+
+test('a session not in the registry, or no session id, gets no output and nothing is queued', () => {
+  const s = setup({ config: FAST });
+  for (const input of [request('someone-else'), JSON.stringify({ hook_event_name: 'PermissionRequest', tool_name: 'Bash' }), '']) {
+    const res = spawnSync(process.execPath, [BROKER], { env: s.env, input, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout, '');
+    assert.equal(existsSync(s.queue), false);
+  }
+});
+
+test('config comes from broker.json, and env never changes it', async () => {
+  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
+  const env = { ...s.env, ONSCOPE_BROKER_TIMEOUT: '600', ONSCOPE_TIMEOUT_SECONDS: '600', BROKER_TIMEOUT_SECONDS: '600', ONSCOPE_POLL_MS: '99999' };
+  const t0 = Date.now();
+  const out = await start(env).done;
+  assert.ok(Date.now() - t0 < 10000, 'env must not lengthen the timeout');
+  assert.equal(decisionOf(out).behavior, 'deny');
+});
+
+test('with no broker.json the timeout is 600 s', async () => {
+  const s = setup();
+  const { child, done } = start({ ...s.env, ONSCOPE_BROKER_TIMEOUT: '1' });
+  const req = await pending(s.queue);
+  assert.equal(Date.parse(req.expires) - Date.parse(req.created), 600000);
+  child.kill('SIGTERM');
+  await done;
+});
+
+test('the queue folder is private (0700); requests expired by both their time and their mtime are swept', async () => {
+  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
+  mkdirSync(s.queue, { mode: 0o755 });
+  const put = (id, expires, mtime) => {
+    writeFileSync(join(s.queue, `${id}.json`), JSON.stringify({ id, expires }));
+    if (mtime) utimesSync(join(s.queue, `${id}.json`), mtime, mtime);
+  };
+  const old = '1700000000000-1';
+  put(old, '2023-11-14T22:23:20+00:00', new Date('2023-11-14T22:13:20Z'));
+  writeFileSync(join(s.queue, `${old}.decision`), 'deny\n');
+  const live = '9999999999999-1';
+  put(live, '2286-11-20T17:46:39+00:00');
+  // A clock jump: the expiry says past, but the file was written just now. Not swept.
+  const jumped = '1700000000001-2';
+  put(jumped, '2023-11-14T22:23:20+00:00');
+  const { done } = start(s.env);
+  await waitFor(() => !existsSync(join(s.queue, `${old}.json`)));
+  assert.equal(statSync(s.queue).mode & 0o777, 0o700);
+  await done;
+  assert.deepEqual(readdirSync(s.queue).sort(), [`${jumped}.json`, `${live}.json`]);
+});
+
+// Failure handling. S-b2 (2026-11-01): in a bg worker a hook that prints nothing or exits 1 leaves the
+// request on a native dialog nobody can answer, and the worker hangs. So:
+// - a session onscope started (registry entry, or its D/sessions/<id> marker) gets an explicit deny on
+//   any error, never an allow;
+// - any other session keeps getting no output (its own native dialog), never exit 2 (a block).
+function assertNoOutput(res, label) {
+  assert.equal(res.stdout, '', `${label}: must print nothing`);
+  assert.notEqual(res.code ?? res.status, 2, `${label}: exit 2 would block`);
+}
+
+test('registered worker: broken config or queue answers an explicit deny', () => {
+  const cases = {
+    'broker.json is not JSON': setup({ config: '{' }),
+    'broker.json timeout above 600 s': setup({ config: { version: 1, timeoutSeconds: 700, pollMs: 50 } }),
+    'broker.json timeout not a number': setup({ config: { version: 1, timeoutSeconds: 'soon', pollMs: 50 } }),
+  };
+  const blocked = setup({ config: FAST });
+  writeFileSync(blocked.queue, 'a file where the queue folder should be');
+  cases['queue folder cannot be created'] = blocked;
+  for (const [label, s] of Object.entries(cases)) {
+    const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request(), encoding: 'utf8', timeout: 10000 });
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+    const d = decisionOf(res);
+    assert.equal(d.behavior, 'deny', label);
+    assert.match(d.message, /onscope broker/, label);
+  }
+});
+
+test('session without a marker: broken config gives no output; a corrupt registry exits 1 with no output (native dialog)', () => {
+  const bad = setup({ config: '{' });
+  const res = spawnSync(process.execPath, [BROKER], { env: bad.env, input: request('someone-else'), encoding: 'utf8' });
+  assertNoOutput(res, 'unknown session, bad config');
+  assert.equal(res.status, 0);
+  const corrupt = setup({ workers: '{"workers": [' });
+  const res2 = spawnSync(process.execPath, [BROKER], { env: corrupt.env, input: request(), encoding: 'utf8' });
+  assertNoOutput(res2, 'corrupt registry');
+  assert.equal(res2.status, 1);
+  assert.match(res2.stderr, /onscope broker/);
+});
+
+test('session with a marker: a corrupt registry or a missing entry answers deny, never a hang', () => {
+  for (const workers of ['{"workers": [', { version: 1, workers: [] }]) {
+    const s = setup({ workers, config: FAST });
+    mkdirSync(join(s.data, 'sessions'), { recursive: true });
+    writeFileSync(join(s.data, 'sessions', SESSION), '{}');
+    const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request(), encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const d = decisionOf(res);
+    assert.equal(d.behavior, 'deny', JSON.stringify(workers));
+    assert.match(d.message, /onscope broker/);
+  }
+  const s = setup({ config: FAST });
+  const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request('../../etc/passwd'), encoding: 'utf8' });
+  assert.equal(res.stdout, '', 'an id that is not a plain session id is never used as a path');
+});
+
+test('a broker killed while waiting (hook timeout) prints nothing and leaves no request', async () => {
+  const s = setup({ config: FAST });
+  const { child, done } = start(s.env);
+  await pending(s.queue);
+  child.kill('SIGTERM');
+  const out = await done;
+  assertNoOutput(out, 'SIGTERM');
+  assert.deepEqual(readdirSync(s.queue), []);
+});
+
+test('node missing: the hook command is not found and the hook does not block', () => {
+  const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
+  const [group] = hooks.PermissionRequest;
+  const [h] = group.hooks;
+  assert.ok(h.onFailure === undefined || h.onFailure === 'continue', 'a failing broker must not block');
+  assert.ok(h.timeout > 600, 'the hook timeout must sit above the broker timeout, so the broker answers first');
+  const res = spawnSync(h.command, h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT)), { env: { PATH: tempDir(), HOME: tempDir() }, input: request(), encoding: 'utf8' });
+  assert.equal(res.error?.code, 'ENOENT');
+});
+
+test('the broker imports only node built-ins and scripts/lib, so nothing can throw at load before its deny catch', () => {
+  const src = readFileSync(BROKER, 'utf8');
+  const specs = [...src.matchAll(/\bimport\s*(?:[^'"()]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1] ?? m[2]);
+  assert.ok(specs.length > 0);
+  for (const s of specs) assert.match(s, /^(node:|\.\/lib\/[a-z-]+\.mjs$)/, s);
+  assert.doesNotMatch(src, /\bimport\s*\(\s*[^'"\s]/, 'no computed dynamic import');
+  for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
+    const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
+    for (const m of inner.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) assert.match(m[1], /^(node:|\.\/[a-z-]+\.mjs$)/, `${lib} -> ${m[1]}`);
+  }
+});
+
+// Integrator item: a worker's request for the secret-scan ask (a commit or push the PreToolUse scan asks
+// about) or for `safety.mjs set` / `preview` always waits for the owner. The broker has no auto-approve
+// path: stray broker.json keys and the request's permission suggestions change nothing, no decision means
+// deny, and the owner's allow adds no rule (no updatedPermissions), so the next request waits again.
+test('safety.mjs set/preview and secret-scan asks from a worker always go to the owner', async () => {
+  const safety = join(ROOT, 'scripts', 'safety.mjs');
+  const commands = [`node ${safety} set push auto --yes`, `node ${safety} preview push auto`, 'git commit -m "add the api key"', 'git push origin main'];
+  const config = { ...FAST, timeoutSeconds: 1, autoApprove: ['Bash(*)'], allow: ['Bash(*)'], permissions: { allow: ['Bash(*)'] } };
+  const input = (command) => JSON.stringify({
+    hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: '/w', tool_name: 'Bash', tool_input: { command },
+    permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: command }], behavior: 'allow', destination: 'session' }],
+  });
+  for (const command of commands) {
+    const s = setup({ config });
+    const { done } = start(s.env, input(command));
+    const req = await pending(s.queue);
+    assert.equal(req.input.command, command, 'queued for the owner as it is');
+    const d = decisionOf(await done);
+    assert.equal(d.behavior, 'deny', `${command}: no owner decision is never an allow`);
+    assert.match(d.message, /waiting for approval/);
+  }
+  for (const command of commands) {
+    const s = setup({ config: { ...config, timeoutSeconds: 30 } });
+    const first = start(s.env, input(command));
+    const req = await pending(s.queue);
+    writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}\n`);
+    assert.deepEqual(decisionOf(await first.done), { behavior: 'allow' }, 'the allow carries no updatedPermissions');
+    const again = start(s.env, input(command));
+    const next = await pending(s.queue);
+    assert.notEqual(next.nonce, req.nonce);
+    writeFileSync(join(s.queue, `${next.id}.decision`), 'deny\n');
+    assert.equal(decisionOf(await again.done).behavior, 'deny', `${command}: the next request waits for the owner again`);
+  }
+});

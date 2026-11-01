@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -402,6 +403,59 @@ test('a yes typed into a master or worker session never confirms a switch', () =
 test('an unreadable or malformed workers.json counts as listing every session', () => {
   const args = ['rm-trash', 'off'];
   for (const text of ['{ not json', JSON.stringify({ version: 1, workers: 'worker-1' })]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), text);
+    const pre = arm(env, args, 'owner');
+    say(env, 'owner', 'yes', transcript(pre.stdout));
+    assert.equal(setAs(env, 'owner', args).code, 2, text);
+  }
+});
+
+test("M7's registry: a worker (by registry entry or session marker) and its master never confirm, also after --end or /clear", () => {
+  const args = ['rm-trash', 'off'];
+  const token = 'a'.repeat(32);
+  const prep = () => {
+    const s = sandbox();
+    const data = join(s.env.CLAUDE_CONFIG_DIR, 'onscope');
+    const worktree = join(s.home, 'work', 'shop-demo-api-workers', 'worker-1');
+    mkdirSync(worktree, { recursive: true });
+    const entry = { name: 'worker-1', session: null, claim: createHash('sha256').update(token).digest('hex'), master: 'master-sess-1', repo: 'shop-demo-api', repoPath: realpathSync(s.repo), base: 'f'.repeat(40), owns: null, worktree: realpathSync.native(worktree), thread: 'thread:refund-flow', started: '2026-11-01T10:00:00+07:00' };
+    writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [entry] }));
+    // The real claim: registry.mjs as the worker's SessionStart hook runs it, with the token in its env.
+    const claim = (session, source) => {
+      const res = spawnSync(process.execPath, [join(ROOT, 'skills', 'master', 'scripts', 'registry.mjs')], { env: { PATH: process.env.PATH, ...s.env, ONSCOPE_CLAIM: token }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: session, cwd: worktree }), encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    claim('w-sess-1', 'startup');
+    assert.equal(load(join(data, 'workers.json')).workers[0].session, 'w-sess-1');
+    assert.ok(existsSync(join(data, 'sessions', 'w-sess-1')));
+    const refused = (session, label) => {
+      const pre = arm(s.env, args, session);
+      say(s.env, session, 'yes', transcript(pre.stdout));
+      assert.equal(setAs(s.env, session, args).code, 2, label);
+    };
+    return { ...s, data, claim, refused };
+  };
+  let s = prep();
+  s.refused('w-sess-1', 'the claimed worker session');
+  s.refused('master-sess-1', 'its master');
+  s.claim('w-sess-2', 'clear');
+  s.refused('w-sess-2', 'the worker after /clear');
+  s.refused('w-sess-1', 'the worker before /clear (marker only)');
+  // --end removes the entry and leaves the marker as a tombstone.
+  s = prep();
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  s.refused('w-sess-1', 'an ended worker (tombstone, empty registry)');
+  rmSync(join(s.data, 'workers.json'));
+  s.refused('w-sess-1', 'a marked session with no workers.json at all');
+  const pre = arm(s.env, args, 'owner-sess');
+  say(s.env, 'owner-sess', 'yes', transcript(pre.stdout));
+  assert.equal(setAs(s.env, 'owner-sess', args).code, 0, 'a session that is neither still confirms');
+});
+
+test('a workers.json whose entries are not objects counts as malformed', () => {
+  const args = ['rm-trash', 'off'];
+  for (const text of [JSON.stringify({ version: 1, workers: [null] }), JSON.stringify({ version: 1, workers: ['owner'] }), 'null', '[]']) {
     const { env } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), text);
     const pre = arm(env, args, 'owner');
