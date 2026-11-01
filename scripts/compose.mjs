@@ -110,7 +110,11 @@ if (a.select) {
   const settings = readJson(file) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings)) fail(`${file} is not a JSON object`);
   mkdirSync(join(file, '..'), { recursive: true });
-  writeJsonAtomic(file, { ...settings, outputStyle: style }, { unchangedSince: seen ?? null });
+  try {
+    writeJsonAtomic(file, { ...settings, outputStyle: style }, { unchangedSince: seen ?? null });
+  } catch (err) {
+    fail(err.message); // a file edited meanwhile is a rule for the user to rerun, not a bug with a stack
+  }
   console.log(`Selected "${style}" in ${file}.`);
 } else if (a.use) {
   fail('--use needs --select project or user');

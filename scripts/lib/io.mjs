@@ -73,11 +73,11 @@ export function writeJsonAtomic(path, value, { unchangedSince } = {}) {
     }
     const back = readFileSync(tmp, 'utf8');
     if (JSON.stringify(JSON.parse(back)) !== JSON.stringify(value)) throw new Error('temp file does not match what was meant to be written');
-    if (unchangedSince === null && existsSync(target)) throw new Error(`${path} changed while setup was running; run it again`);
+    if (unchangedSince === null && existsSync(target)) throw new Error(`${path} changed while it was being written; run it again`);
     if (existsSync(target)) {
       const now = statSync(target);
       if (unchangedSince && (now.size !== unchangedSince.size || now.mtimeMs !== unchangedSince.mtimeMs)) {
-        throw new Error(`${path} changed while setup was running; run it again`);
+        throw new Error(`${path} changed while it was being written; run it again`);
       }
       chmodSync(tmp, now.mode & 0o777);
     }

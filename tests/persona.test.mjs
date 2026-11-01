@@ -151,7 +151,8 @@ test('--select does not replace a settings.json that changed while compose was r
   writeFileSync(settings, '{"model": "opus"}');
   const res = spawnSync(process.execPath, ['--import', join(import.meta.dirname, 'fixtures', 'change-settings-after-read.mjs'), join(ROOT, 'scripts', 'compose.mjs'), '--use', 'persona-work', '--select', 'user'], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
   assert.notEqual(res.status, 0, res.stdout);
-  assert.match(res.stderr, /changed while/);
+  assert.match(res.stderr, /settings\.json changed while it was being written; run it again/);
+  assert.doesNotMatch(res.stderr, /setup|\n\s+at /, 'one line, no stack, no mention of setup');
   assert.match(readFileSync(settings, 'utf8'), /edited/, 'the other process\'s edit survives');
   assert.doesNotMatch(readFileSync(settings, 'utf8'), /outputStyle/);
 });
