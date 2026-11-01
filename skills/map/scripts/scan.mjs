@@ -162,11 +162,12 @@ function write(d, commit, g, prev, others) {
   }));
   // What reads as a fact in prose is a proposal, never a write. It goes first and is idempotent, so a scan
   // that stops later proposes the same text again without duplicating it.
+  const asked = new Set(prev.proposed ?? []); // proposed once while gone, whatever the owner answered
   if (gone.size) {
     S.withLock(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
       let n = Math.max(0, ...inbox.filter((i) => i.id.startsWith(`${date}-`)).map((i) => Number(i.id.slice(11)) || 0));
-      const items = [...gone].map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
+      const items = [...gone].filter((id) => !asked.has(id)).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
       S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: `${date}-${++n}`, asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
     });
   }
@@ -196,7 +197,8 @@ function write(d, commit, g, prev, others) {
   // A node whose marks did not land stays in the saved state with its old links, so the next scan
   // sees it as gone again and retries; otherwise it would never be marked.
   const kept = before.filter((id) => unwritten.has(id) && !g.nodes.has(id));
-  return { refused, kept, keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
+  const proposed = [...asked, ...gone].filter((id) => !g.nodes.has(id)); // seen again: proposable again
+  return { refused, kept, proposed: [...new Set(proposed)], keptLinks: [...owned].filter((k) => unwritten.has(k.slice(0, k.indexOf('|')))) };
 }
 
 function main() {
@@ -223,11 +225,11 @@ function main() {
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
       const g = build(top);
-      const { refused, kept, keptLinks } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
+      const { refused, kept, keptLinks, proposed } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
       const links = [...new Set([...[...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`)), ...keptLinks])];
       // Anything kept or refused is owed a retry: save the previous commit so the next scan at this HEAD runs again.
       const owed = kept.length > 0 || keptLinks.length > 0 || refused > 0;
-      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? state[top]?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links } }));
+      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? state[top]?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });
   } catch (err) {

@@ -466,3 +466,27 @@ test('a scan that kept a node unwritten retries at the same commit once the owne
   assert.equal(scan(s).code, 0);
   assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
 });
+
+test('a gone node that stays unwritable is proposed once, not again at every new commit', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^links:.*$/m, 'links: [x]')); // stays unwritable
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  const inboxFile = join(s.home, '.claude', 'onscope', 'domains', 'shop', 'inbox.md');
+  const proposals = () => (existsSync(inboxFile) ? readFileSync(inboxFile, 'utf8') : '').split('\n').filter((l) => l.includes('module:migrations is gone')).length;
+  assert.equal(proposals(), 1);
+  writeFileSync(inboxFile, ''); // the owner answered no
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scan(s).code, 0);
+  assert.equal(proposals(), 0, 'not proposed again while it stays gone');
+  const state = JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'));
+  assert.ok(state[s.repo].proposed.includes('module:migrations'));
+  // Seen again: cleared from the list, so a later disappearance is proposed afresh.
+  write(s.repo, 'migrations/001.sql', 'CREATE TABLE orders (id int);\n');
+  commitAll(s.repo, 'back');
+  assert.equal(scan(s).code, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'))[s.repo].proposed.filter((id) => id === 'module:migrations'), []);
+});
