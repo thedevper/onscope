@@ -21,7 +21,7 @@ import type { EngineInterface, Next, Register, RenderSurface, SessionRateLimit, 
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { editsOf, scopeOf } from './lib/scope'
+import { editsOf, journalMtime, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { checkMark, listThreads } from './lib/threads'
@@ -40,6 +40,7 @@ const CONFIRM_MS = 500 // a destructive confirm sooner than this after arming is
 const MAX_CARDS = 20
 const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
+const STALL_MINUTES = 15 // a worker unchanged this long is stalled; broker.json stallMinutes (1 to 1440) overrides
 
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
@@ -48,7 +49,7 @@ type Question = { worker: string; repo: string; text: string; options: string[] 
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; state: string; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
+type Row = { name: string; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
 type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
@@ -72,6 +73,8 @@ const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิ
 const statuses = new Map<string, Status>()
 const seenStatus = new Set<string>()
 const toastedRequests = new Set<string>()
+const stalls = new Map<string, number>() // stalled worker -> minutes since its last change
+const stallToasted = new Set<string>() // workers already toasted in their current stall episode
 let seenLoaded = false
 const quotaThisLoad = new Set<string>() // windows with no reset time: toasted once per load, never stored
 let quotaChain: Promise<unknown> = Promise.resolve()
@@ -168,6 +171,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     return {
       name: w.name,
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
+      stalled: stalls.get(w.name),
       pending: pending && 'req' in pending ? pending.req.tool : '',
       asking: Boolean(thread?.waitingOnOwner),
       destination: clean(thread?.destination ?? ''),
@@ -349,6 +353,36 @@ function ring(pct: number, colors: readonly string[]): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[3]}" stroke-opacity="0.35" stroke-width="4"/><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[level(pct)]}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${used.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 20 20)"/><text x="20" y="24" text-anchor="middle" font-size="11" font-family="sans-serif" fill="${colors[level(pct)]}">${Math.round(pct)}</text></svg>`
 }
 
+async function stallLimitMs($: EngineInterface, D: string): Promise<number> {
+  const text = await $.fs.read(`${D}/broker.json`).catch(() => undefined)
+  let n: unknown
+  try {
+    n = typeof text === 'string' ? (JSON.parse(text) as { stallMinutes?: unknown }).stallMinutes : undefined
+  } catch {}
+  return (typeof n === 'number' && n >= 1 && n <= 1440 ? n : STALL_MINUTES) * 60_000
+}
+
+// Minutes since an idle or working worker last changed its thread, journal or branch head, once that
+// passes the limit and nothing of it waits for the owner (an approval card, a question); else
+// undefined. Cheapest reads first: each later one runs only while the worker still looks stale.
+async function stalledFor($: EngineInterface, D: string, w: Worker, state: string, thread: Thread | undefined, stems: string[], now: number, limit: () => Promise<number>) {
+  if (!w.session || !WORKER_NAME.test(w.name) || !(state === 'idle' || isBusy(state)) || thread?.waitingOnOwner) return undefined
+  let last = Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0)
+  const clone = absDir(w.worktree)
+  const reads = [
+    async () => (clone ? await $.fs.stat(`${clone}/.git/refs/heads/onscope/${w.name}`).then(st => st.mtimeMs, () => 0) : 0),
+    () => journalMtime($, D, w.session as string),
+  ]
+  if (now - last < (await limit())) return undefined
+  for (const read of reads) if (now - (last = Math.max(last, await read())) < (await limit())) return undefined
+  for (const stem of stems) {
+    const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
+    const req = typeof text === 'string' ? parseRequest(stem, text) : undefined
+    if (req && typeof req !== 'string' && req.session === w.session && req.worker === w.name) return undefined
+  }
+  return Math.floor((now - last) / 60_000)
+}
+
 // Background work: a queue listing each second and the agents listing on its own TTL; a change
 // redraws the pane, a new request raises one toast, and the status line part counts what waits.
 async function tick($: EngineInterface) {
@@ -387,6 +421,26 @@ async function tickNow($: EngineInterface) {
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
   }
   const threads = await listThreads($).catch(() => [] as Thread[])
+  // Stalled workers: one toast per stall episode; a change (or leaving the registry) ends it.
+  const now = await $.clock.now()
+  let limitMs: number | undefined
+  const limit = async () => (limitMs ??= await stallLimitMs($, D))
+  const listedWorkers = typeof reg === 'string' ? undefined : reg
+  for (const w of listedWorkers ?? []) {
+    const agent = live.list.find(a => w.session && a.sessionId === w.session)
+    const m = await stalledFor($, D, w, agent?.state ?? agent?.status ?? '', threads.find(t => w.thread && t.id === w.thread), [...stems], now, limit)
+    if (m === undefined) {
+      stalls.delete(w.name)
+      stallToasted.delete(w.name)
+      continue
+    }
+    stalls.set(w.name, m)
+    if (!stallToasted.has(w.name)) {
+      stallToasted.add(w.name)
+      $.ui.toast(`⚠ onscope: ${w.name} ค้าง ${m} นาที ไม่มีอะไรเปลี่ยน (/master)`)
+    }
+  }
+  if (listedWorkers) for (const k of [...stalls.keys(), ...stallToasted]) if (!listedWorkers.some(w => w.name === k)) (stalls.delete(k), stallToasted.delete(k))
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
@@ -401,7 +455,8 @@ async function tickNow($: EngineInterface) {
     $.ui.toast(`🔔 onscope: มีคำขออนุมัติใหม่ ${fresh.length} (/master)`)
     await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
   }
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}`
+  // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${[...stalls.keys()].join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -631,6 +686,7 @@ export const register: Register = on => {
         <Box key={`row-${r.name}`}>
           <Text wrap="truncate-end">
             <Text color={glyph[1]}>{glyph[0]}</Text> {r.name} <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
+            {r.stalled !== undefined ? <Text color={P.warn}> · ⚠ ค้าง {r.stalled} นาที</Text> : ''}
             {r.pending ? <Text color={P.accent}> · รออนุมัติ: {r.pending}</Text> : ''}
             {r.asking ? <Text color={P.accent}> · ? คำถาม</Text> : ''}
             {r.destination ? ` 🎯 ${r.destination} ${r.check}` : ''}

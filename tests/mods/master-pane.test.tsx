@@ -134,6 +134,11 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (!f || 'unreadable' in f) throw new Error(`EACCES ${e.path}`)
     return { value: f.text }
   })
+  on('fs.stat', (_, e) => {
+    const f = files[e.path]
+    if (!f) throw new Error(`ENOENT ${e.path}`)
+    return { value: { kind: 'file', size: 'text' in f ? f.text.length : 1, mtimeMs: f.mtimeMs, isLink: false } } as never
+  })
   on('fs.exists', (_, e) => ({ value: !(o.hideDecisions && e.path.endsWith('.decision')) && (e.path in files || Object.keys(files).some(p => p.startsWith(`${e.path}/`))) }))
   on('fs.write', (_, e) => {
     writes.push({ path: e.path, text: e.text })
@@ -1004,5 +1009,64 @@ test('a hidden character in a worker\'s thread id is not drawn in its row', asyn
   const row = (await ui.findAll({ key: 'row-worker-9' }))[0]?.text ?? ''
   expect(row).toContain('thread:oddid')
   expect(row).not.toMatch(/[\u202e]/)
+  await ui.unmount()
+})
+
+// Stalled workers (owner rule 2026-11-01): idle or working, but thread, journal and branch head
+// unchanged for the limit (broker.json stallMinutes, default 15), with nothing waiting for the owner.
+const OLD = NOW - 20 * 60_000
+const stale = (o: Files = {}) => ({
+  ...workers(),
+  [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'admin approves a refund in one click'), mtimeMs: OLD },
+  [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page'), mtimeMs: OLD },
+  ...o,
+})
+const rowOf = async (ui: Ui, name: string) => (await ui.findAll({ key: `row-${name}` }))[0]?.text ?? ''
+const stallToasts = (w: { toasts: string[] }) => w.toasts.filter(t => t.includes('ค้าง'))
+
+test('a working worker with no change for 15 minutes is marked stalled, with one toast per stall episode', async ($, on) => {
+  const w = world(on, stale())
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('⚠ ค้าง 20 นาที')
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // waiting: its state is not idle or working
+  await w.clock.advance(5_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  expect(stallToasts(w)[0]).toContain('worker-3')
+  // A change ends the episode; going stale again later raises a new toast.
+  const t = w.files[`${DATA}/domains/shop-demo/threads/checkout.md`]!
+  w.files[`${DATA}/domains/shop-demo/threads/checkout.md`] = { ...t, mtimeMs: NOW + 6_000 }
+  await w.clock.advance(1_000)
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  await ui.unmount()
+  w.files[`${DATA}/broker.json`] = { text: JSON.stringify({ version: 1, stallMinutes: 1 }), mtimeMs: OLD }
+  await w.clock.advance(61_000)
+  expect(stallToasts(w)).toHaveLength(2)
+})
+
+test('an idle worker is stalled too; not while it has a pending approval or question, or its journal or branch head moved', async ($, on) => {
+  const idle = AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' }))
+  const quiet = world(on, stale({ [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD } }), { agents: idle })
+  await $.session.start(START)
+  await quiet.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).toContain('ค้าง')
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+  Object.assign(quiet.files, request(), asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]'))
+  for (const k of ['refund-flow', 'checkout']) quiet.files[`${DATA}/domains/shop-demo/threads/${k}.md`]!.mtimeMs = OLD
+  await quiet.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // a pending approval card
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // a question
+  await ui.unmount()
+  for (const p of Object.keys(quiet.files).filter(p => p.startsWith(`${QUEUE}/`))) delete quiet.files[p]
+  Object.assign(quiet.files, threads(), journal('sess-w2', ['10:14 prompt  carry on']), { [`/work/shop-demo-web-workers/worker-3/.git/refs/heads/onscope/worker-3`]: { text: 'abc\n', mtimeMs: NOW - 60_000 } })
+  for (const k of ['refund-flow', 'checkout']) quiet.files[`${DATA}/domains/shop-demo/threads/${k}.md`]!.mtimeMs = OLD
+  await quiet.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // its journal moved
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // its branch head moved
   await ui.unmount()
 })

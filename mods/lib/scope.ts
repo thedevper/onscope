@@ -44,6 +44,17 @@ export async function editsOf($: Fs, root: string, session: string): Promise<str
   return [...out]
 }
 
+// The newest modification time among the session's journal files, any date, any domain (0 if none).
+export async function journalMtime($: Fs, root: string, session: string): Promise<number> {
+  const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`)
+  let latest = 0
+  for (const domain of await $.fs.list(`${root}/domains`).catch(() => [])) {
+    if (domain.kind !== 'dir') continue
+    for (const f of await $.fs.list(`${root}/domains/${domain.name}/journal`).catch(() => [])) if (f.kind === 'file' && mine.test(f.name)) latest = Math.max(latest, f.mtimeMs)
+  }
+  return latest
+}
+
 export type Scope = { name: string; owns: boolean; edited: number; inside: number; outside: string[] }
 
 // One worker's standing: how many edited files fall inside its owns. A path outside the clone is
