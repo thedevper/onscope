@@ -262,6 +262,21 @@ test('a stale proposal is written once even when the scan runs again before the 
   assert.equal(proposals(), 1, 'deduped on the node and the scan@ source, not on the commit');
 });
 
+test('every node a scan marks stale is proposed, not only the first few', () => {
+  const s = scaffold();
+  for (let i = 1; i <= 7; i++) write(s.repo, `src/m${i}/x.ts`, `export const m${i} = ${i};\n`);
+  commitAll(s.repo, 'seven');
+  assert.equal(scan(s).code, 0);
+  for (let i = 1; i <= 7; i++) rmSync(join(s.repo, 'src', `m${i}`), { recursive: true });
+  commitAll(s.repo, 'drop seven');
+  assert.equal(scan(s).code, 0);
+  const inbox = map(s, 'inbox', 'shop').stdout;
+  for (let i = 1; i <= 7; i++) {
+    assert.match(read1(s, `module-m${i}.md`), /^stale: /m);
+    assert.match(inbox, new RegExp(`module:m${i} is gone`), `module:m${i} is proposed`);
+  }
+});
+
 test('a hand-edited state file cannot make the scan act on a bad node id', () => {
   const s = scaffold();
   assert.equal(scan(s).code, 0);
