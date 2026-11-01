@@ -706,3 +706,12 @@ test('an unreadable safety.json (EACCES) is reported by show and refused by set,
   }
   assert.equal(readFileSync(safetyFile, 'utf8'), text);
 });
+
+test('preview says a settings.json that is not JSON is not valid JSON, not an error code', () => {
+  const { settingsFile, safetyCli } = sandbox({ settings: { model: 'opus' } });
+  writeFileSync(settingsFile, '{"model": ');
+  const res = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /settings diff could not be shown: .*settings\.json is not valid JSON/);
+  assert.doesNotMatch(res.stdout, /EPARSE/);
+});

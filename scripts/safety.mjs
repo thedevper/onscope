@@ -334,7 +334,7 @@ function setUnlocked(args, write, key) {
   const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
   console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
   if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
-  if (unread) console.log(`The settings diff could not be shown: ${path} could not be read (${unread.code ?? unread.message}).`);
+  if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
   else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
   if (!write) {
     if (loosens) {
