@@ -60,6 +60,9 @@ test('a worker request is queued with a nonce; `allow <nonce>` allows it; both f
   assert.deepEqual([req.tool, req.input, req.cwd, req.session, req.worker], ['Bash', { command: 'npm publish' }, '/w', SESSION, 'worker-1']);
   assert.match(req.created, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
   assert.equal(Date.parse(req.expires) - Date.parse(req.created), 30000);
+  // The request keeps the full tool input for the approver (not redacted), so it is private to the user.
+  assert.equal(statSync(join(s.queue, `${req.id}.json`)).mode & 0o777, 0o600);
+  assert.equal(statSync(s.queue).mode & 0o777, 0o700);
   writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}\n`);
   const out = await done;
   assert.equal(out.code, 0, out.stderr);
