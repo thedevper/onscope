@@ -68,12 +68,22 @@ test('setup-state.json sits in the data dir', () => {
   assert.equal(state, join(data, 'setup-state.json'));
 });
 
-test('a relative or root CLAUDE_CONFIG_DIR is ignored, and a set one is normalised', () => {
+// A set CLAUDE_CONFIG_DIR names the profile Claude Code uses; falling back to another one
+// would write the safety rules into a profile the user did not point at.
+test('a relative or root CLAUDE_CONFIG_DIR is refused, never replaced; a set one is normalised', () => {
   const home = tempDir();
-  const fallback = join(home, '.claude');
-  for (const bad of ['relcfg', './relcfg', '/', '//']) assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: bad }).config, fallback, bad);
+  for (const bad of ['relcfg', './relcfg', '/', '//']) {
+    const code = `import(${JSON.stringify(join(ROOT, 'scripts/lib/paths.mjs'))}).then((p) => p.configDir())`;
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: bad }, encoding: 'utf8' });
+    assert.notEqual(res.status, 0, bad);
+    assert.match(res.stderr, /CLAUDE_CONFIG_DIR must be an absolute path/, bad);
+  }
   const config = join(home, 'example-config');
   assert.equal(paths({ HOME: home, CLAUDE_CONFIG_DIR: config + '/sub/../' }).config, config);
+});
+
+test('HOME=/ is a real home (root in a container): /.claude', () => {
+  assert.equal(paths({ HOME: '/' }).config, '/.claude');
 });
 
 test('an empty or relative HOME never gives a relative config dir', () => {
