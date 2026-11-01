@@ -1,12 +1,23 @@
 // Test helpers: run a script as a subprocess with a clean environment that points only at temp dirs.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+// A killed run never reaches its after() hooks, so its folders stay. Any onscope- folder in the temp
+// dir older than 6 hours is such a leftover (no run lasts that long) and goes when the helpers load.
+for (const name of (() => { try { return readdirSync(tmpdir()); } catch { return []; } })()) {
+  if (!name.startsWith('onscope-')) continue;
+  const dir = join(tmpdir(), name);
+  try {
+    const st = statSync(dir);
+    if (st.isDirectory() && Date.now() - st.mtimeMs > 6 * 3600e3) rmSync(dir, { recursive: true, force: true });
+  } catch {}
+}
 
 // Each temp dir is removed when the test that made it ends (or the file ends, when made outside a test),
 // so a full run leaves nothing behind; some tests copy the node binary into theirs.
