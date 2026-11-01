@@ -1,9 +1,18 @@
 // Shared by the secret-scan tests: a temp home with a git repo, and the scanner run as a hook.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
+
+// The secret-scan entry of hooks/hooks.json, run the way Claude Code runs it.
+const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
+export const ENTRY = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args.some((a) => a.endsWith('secret-scan.mjs')));
+export function runEntry({ env, input, PATH = process.env.PATH }) {
+  const args = ENTRY.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
+  const res = spawnSync(ENTRY.command, args, { env: { PATH, ...env }, input, encoding: 'utf8', timeout: ENTRY.timeout * 1000 });
+  return { code: res.status, stdout: res.stdout, stderr: res.stderr, error: res.error };
+}
 
 export const git = (cwd, ...args) => {
   const res = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
@@ -11,7 +20,10 @@ export const git = (cwd, ...args) => {
   return res.stdout;
 };
 
-export function sandbox({ safety, settings, name = 'shop-demo-api' } = {}) {
+// A written safety.json counts only with the log lines `set` writes; handWritten leaves them out.
+const confirmedLog = (switches) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })));
+
+export function sandbox({ safety, settings, name = 'shop-demo-api', handWritten = false } = {}) {
   const home = tempDir();
   const repo = join(home, name);
   const config = join(home, 'config');
@@ -24,11 +36,14 @@ export function sandbox({ safety, settings, name = 'shop-demo-api' } = {}) {
   writeFileSync(join(repo, 'README.md'), '# demo\n');
   git(repo, 'add', 'README.md');
   git(repo, 'commit', '-q', '-m', 'init');
-  if (safety) writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: safety(realpathSync(repo)), log: [] }));
+  if (safety) {
+    const switches = safety(realpathSync(repo));
+    writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches, log: handWritten ? [] : confirmedLog(switches) }));
+  }
   if (settings) writeFileSync(join(config, 'settings.json'), JSON.stringify(settings));
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
-  const scan = (command, cwd = repo) => {
-    const res = run('scripts/secret-scan.mjs', { env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', tool_input: { command } }) });
+  const scan = (command, cwd = repo, extraEnv = {}) => {
+    const res = runEntry({ env: { ...env, ...extraEnv }, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', tool_input: { command } }) });
     const out = res.code === 0 && res.stdout.trim() ? JSON.parse(res.stdout) : {};
     return { ...res, out, decision: out.hookSpecificOutput?.permissionDecision, reason: out.hookSpecificOutput?.permissionDecisionReason ?? '' };
   };

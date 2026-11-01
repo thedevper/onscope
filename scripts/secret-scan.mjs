@@ -2,10 +2,13 @@
 // for credential shapes, and apply the commit/push safety switches per scope. A finding asks the
 // owner (the reason names file and line, never the secret). Other commands get no output.
 //
-// It scans what will be committed or pushed, not a guess: wrappers, GIT_DIR/--git-dir, aliases,
-// `git add`/`stage` earlier in the line, pathspec commits and pushed refspecs are all followed.
-// A git segment it cannot read with certainty scans everything in that repo. Any error exits 2,
-// which blocks the call even if the hook entry lost its onFailure: block.
+// Only forms it fully understands get the narrow scan: plain git (after quotes, backslashes and
+// known wrappers are removed) with built-in subcommands or plain aliases, `git add`/`stage`
+// earlier in the line, pathspec commits and pushed refspecs. Anything else that may run git (an
+// unknown program in front of it, a shell string, an unknown subcommand, a git config or GIT_*
+// export earlier in the line, -c alias./remote./push./branch.) scans everything in that repo.
+// Any error exits 2, which blocks the call even if the hook entry lost its onFailure: block; a
+// scan that runs out of time asks.
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
@@ -14,21 +17,32 @@ import { settingsPath } from './lib/paths.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
 // The scanner owns its patterns: vendor-prefixed shapes, then key = value, Bearer and a YAML key
-// whose value sits on the next, indented line. Env references and placeholders pass.
+// whose value sits on the next, indented line. Env references and placeholders pass. A quoted
+// password or secret needs 8+ characters and is not an ordinary word (lowercase or Capitalised,
+// up to 12 letters); an unquoted value needs 16+ characters with a digit.
 const KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key)[A-Za-z0-9_]*["']?\s*`;
+const PW_KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:secret|passw(?:or)?d)[A-Za-z0-9_]*["']?\s*`;
 const VALUE = String.raw`["']?(?!process\.env|\$\{|<)(?=[A-Za-z0-9+/=_.~!@%^*-]*?\d)[A-Za-z0-9+/=_.~!@%^*-]{16,}`;
+const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?![<$%{])[^"'\n]{8,}?\1`;
 const SHAPES = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/,
-  /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
   /\bsk-[A-Za-z0-9_-]{20,}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bglpat-[A-Za-z0-9_-]{20,}/,
+  /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/,
+  /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}/,
+  /\bya29\.[0-9A-Za-z_-]{20,}/,
+  /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{20,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]{3,}@[^\s]+/i,
   new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i'),
+  new RegExp(`${PW_KEY}[:=]\\s*${QUOTED}`, 'i'),
   /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/i,
 ];
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
@@ -37,11 +51,20 @@ const hit = (line, prev) => SHAPES.some((re) => re.test(line)) || (prev !== unde
 
 const MAX = 32 * 1024 * 1024;
 const FILE_MAX = 1024 * 1024;
-const BUILTIN = new Set('add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files cherry-pick revert worktree submodule grep blame mv rm clean apply am format-patch describe bisect gc reflog notes archive help version update-index read-tree'.split(' '));
+// The whole scan stays well inside the hook's 30 s timeout; each git call gets what is left.
+const BUDGET = Number(process.env.ONSCOPE_SCAN_BUDGET_MS) || 20000;
+const deadline = Date.now() + BUDGET;
+class OutOfTime extends Error {}
+
+const BUILTIN = new Set(
+  'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' '),
+);
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
-const WRAPPERS = new Set(['command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'noglob']);
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'xargs', 'source', '.', 'find', 'watch', 'parallel']);
+// Wrappers that run their argument as the command, with the flags that take a value.
+const WRAPPERS = { command: /^-p$/, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain|log)$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/ };
+const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'which', 'type', 'whereis', 'help']);
 const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'install', 'dd', 'unzip', 'tar', 'scp']);
+const gitWord = (t) => basename(t) === 'git' || /(^|[\s;&|(`/])git(\s|$)/.test(t);
 
 // Split a shell line into simple commands, each a list of words { t: text without quotes,
 // dyn: holds an unquoted or double-quoted $ or backtick }. Quotes and $( ) nesting are honoured.
@@ -110,36 +133,38 @@ export function segments(command) {
   return segs;
 }
 
-// Strip ( { and wrappers (command, env, sudo, timeout, ...), collecting GIT_DIR/GIT_WORK_TREE.
+// Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
+// flag on a wrapper, env -S and similar make the segment uncertain.
 function unwrap(words, env) {
   const w = words.map((x) => ({ ...x }));
   while (w.length && /^[({]+$/.test(w[0].t)) w.shift();
   if (w[0]) w[0].t = w[0].t.replace(/^[({]+/, '');
   while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop();
   if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '');
+  let assigned = false;
   for (;;) {
     const a = w[0]?.t ?? '';
     const assign = /^([A-Za-z_]\w*)=(.*)$/s.exec(a);
     if (assign) {
-      if (/^GIT_/.test(assign[1])) {
+      if (/^GIT_/.test(assign[1]) || gitWord(assign[2])) {
         if (w[0].dyn) return { uncertain: true };
         env[assign[1]] = assign[2];
       }
+      assigned = true;
       w.shift();
-    } else if (WRAPPERS.has(a)) {
+    } else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return { w: [] };
       w.shift();
-    } else if (a === 'timeout') {
-      w.shift();
-      while (w[0]?.t.startsWith('-')) w.shift();
-      w.shift();
-    } else if (a === 'sudo' || a === 'env') {
-      w.shift();
-      while (w[0]?.t.startsWith('-')) {
-        if (a === 'env' || /^-[ugCDhprtU]$/.test(w[0].t)) return { uncertain: true };
-        w.shift();
+      const val = WRAPPERS[a];
+      while (w[0]?.t.startsWith('-') || (a === 'env' && /^[A-Za-z_]\w*=/.test(w[0]?.t ?? ''))) {
+        const f = w.shift();
+        if (a === 'env' && /^[A-Za-z_]\w*=/.test(f.t)) {
+          if (/^GIT_/.test(f.t)) env[f.t.slice(0, f.t.indexOf('='))] = f.t.slice(f.t.indexOf('=') + 1);
+        } else if (val?.test(f.t)) w.shift();
+        else if (!/^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || (a === 'env' && f.t !== '-i' && f.t !== '--')) return { uncertain: true };
       }
-    } else return { w };
+      if (a === 'timeout') w.shift();
+    } else return { w, assigned: assigned && !w.length };
   }
 }
 
@@ -148,10 +173,13 @@ function cleanEnv(extra = {}) {
   return { ...env, ...extra, GIT_TERMINAL_PROMPT: '0' };
 }
 
-// Runs git in a repo context; throws on any exit code not in `ok`.
+// Runs git in a repo context; throws on any exit code not in `ok`, and OutOfTime past the budget.
 function git(ctx, args, ok = [0]) {
+  const left = deadline - Date.now();
+  if (left <= 0) throw new OutOfTime();
   const fixed = ['-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.relative=false', '-c', 'core.attributesFile=/dev/null'];
-  const res = spawnSync('git', [...fixed, ...args], { cwd: ctx.dir, env: cleanEnv(ctx.env), encoding: 'utf8', maxBuffer: MAX });
+  const res = spawnSync('git', [...fixed, ...args], { cwd: ctx.dir, env: cleanEnv(ctx.env), encoding: 'utf8', maxBuffer: MAX, timeout: Math.min(left, 15000) });
+  if (res.error?.code === 'ETIMEDOUT' || (res.signal && Date.now() >= deadline - 5)) throw new OutOfTime();
   if (res.error?.code === 'ENOBUFS') return { tooLarge: true, text: '', status: 0 };
   if (res.error) throw res.error;
   if (!ok.includes(res.status)) throw new Error(`git ${args.slice(0, 2).join(' ')} failed in ${ctx.dir}: ${res.stderr.trim().split('\n')[0]}`);
@@ -159,76 +187,98 @@ function git(ctx, args, ok = [0]) {
 }
 
 const repoKey = (ctx) => realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
+const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
 
-// The git steps in a shell line: commit, push, or "any" (a segment it cannot read with
-// certainty), with the repo context each runs in.
+// The git steps in a shell line: commit, push, or "any" (scan everything), with the repo
+// context each runs in.
 export function gitActions(command, cwd) {
   const actions = [];
   const added = new Map();
   let dir = cwd;
+  const stack = [];
   let blind = '';
+  let unsure = false;
   for (const seg of segments(command)) {
     const env = {};
     const u = unwrap(seg.words, env);
     const ctx = { dir, env };
+    const anyGit = seg.words.some((x) => gitWord(x.t));
     const uncertain = () => actions.push({ kind: 'any', ctx: { dir, env: {} } });
     if (u.uncertain) {
-      if (/\bgit\b/.test(seg.raw)) uncertain();
+      if (anyGit || unsure) uncertain();
+      continue;
+    }
+    if (u.assigned && Object.keys(env).length) {
+      unsure = true;
       continue;
     }
     const w = u.w;
     const prog = w[0];
     if (!prog) continue;
-    if (prog.t === 'cd') {
-      if (w[1]?.dyn) {
-        blind ||= 'the line changes folder through an expansion';
-        continue;
+    const name = basename(prog.t);
+    if (name === 'cd' || name === 'pushd' || name === 'popd') {
+      if (w[1]?.dyn) blind ||= 'the line changes folder through an expansion';
+      else if (name === 'popd') dir = stack.pop() ?? dir;
+      else {
+        if (name === 'pushd') stack.push(dir);
+        dir = resolve(dir, w[1]?.t ?? process.env.HOME ?? dir);
       }
-      dir = resolve(dir, w[1]?.t ?? process.env.HOME ?? dir);
       continue;
     }
-    if (prog.dyn || basename(prog.t) !== 'git') {
-      if (/\bgit\b/.test(seg.raw) && (prog.dyn || SHELLS.has(basename(prog.t)) || seg.words.some((x) => x.dyn))) uncertain();
-      else if (/(^|[^<&0-9])>(?![>&]?\s*\/dev\/null)/.test(seg.raw.replace(/'[^']*'|"[^"]*"/g, '')) || WRITERS.has(basename(prog.t))) blind ||= `an earlier step in this line (${basename(prog.t)}) writes files the scan cannot see yet`;
+    if (/^(export|declare|typeset|local|readonly)$/.test(name)) {
+      if (w.slice(1).some((x) => x.dyn || /^GIT_/.test(x.t) || gitWord(x.t.slice(x.t.indexOf('=') + 1)))) unsure = true;
+      continue;
+    }
+    if (prog.dyn || name !== 'git') {
+      if ((prog.dyn && unsure) || (anyGit && !KNOWN_SAFE.has(name))) uncertain();
+      else if (/(^|[^<&0-9])>(?![>&]?\s*\/dev\/null)/.test(seg.raw.replace(/'[^']*'|"[^"]*"/g, '')) || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
       continue;
     }
     let args = w.slice(1);
     let sub;
+    let bad = false;
     for (let depth = 0; ; depth++) {
       let k = 0;
-      let bad = false;
       for (; k < args.length && args[k].t.startsWith('-'); k++) {
         const a = args[k];
-        const val = () => (args[++k] ? args[k] : ((bad = true), { t: '' }));
+        const val = () => (args[++k] ? args[k] : ((bad = true), { t: '', dyn: false }));
         if (a.dyn) bad = true;
-        else if (a.t === '-C') ctx.dir = resolve(ctx.dir, val().t);
-        else if (a.t === '-c') bad ||= /^alias\./i.test(val().t);
+        else if (a.t === '-C') {
+          const v = val();
+          bad ||= v.dyn;
+          ctx.dir = resolve(ctx.dir, v.t);
+        } else if (a.t === '-c' || a.t === '--config-env') {
+          const v = val();
+          bad ||= v.dyn || RISKY_CONFIG.test(v.t);
+        } else if (/^--config-env=/.test(a.t)) bad ||= RISKY_CONFIG.test(a.t.slice(13));
         else if (/^--(git-dir|work-tree)(=|$)/.test(a.t)) {
-          const v = a.t.includes('=') ? a.t.slice(a.t.indexOf('=') + 1) : val().t;
-          ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = v;
-        } else if (/^--(namespace|exec-path|config-env)$/.test(a.t)) val();
-        else if (!/^(--no-pager|-p|-P|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--(namespace|exec-path|config-env)=.*)$/.test(a.t)) bad = true;
+          const v = a.t.includes('=') ? { t: a.t.slice(a.t.indexOf('=') + 1), dyn: false } : val();
+          bad ||= v.dyn;
+          ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = v.t;
+        } else if (/^--(namespace|exec-path)$/.test(a.t)) val();
+        else if (!/^(--no-pager|-p|-P|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--(namespace|exec-path)=.*)$/.test(a.t)) bad = true;
       }
-      if (bad || args[k]?.dyn) {
-        uncertain();
-        sub = undefined;
-        break;
-      }
+      if (args[k]?.dyn) bad = true;
+      if (bad) break;
       sub = args[k]?.t;
       args = args.slice(k + 1);
       for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (ctx.env[key]) ctx.env[key] = resolve(ctx.dir, ctx.env[key]);
-      if (!sub || BUILTIN.has(sub) || depth > 4) break;
-      const alias = git(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim();
-      if (!alias) break;
-      if (alias.startsWith('!')) {
-        uncertain();
-        sub = undefined;
+      if (!sub || BUILTIN.has(sub)) break;
+      const alias = depth < 5 ? git(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim() : '';
+      if (!alias || alias.startsWith('!')) {
+        bad = true;
         break;
       }
       args = [...segments(alias)[0].words, ...args];
     }
+    if (bad || (unsure && (sub === 'commit' || sub === 'push'))) {
+      uncertain();
+      continue;
+    }
     if (sub === 'stage') sub = 'add';
-    if (sub === 'add') {
+    if (sub === 'config') {
+      if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
+    } else if (sub === 'add') {
       let force = false;
       const specs = [];
       let all = false;
@@ -243,34 +293,39 @@ export function gitActions(command, cwd) {
         const key = repoKey(ctx);
         const prev = added.get(key) ?? { force: false, specs: [] };
         added.set(key, { force: prev.force || force, specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
-      } catch {}
+      } catch (err) {
+        if (err instanceof OutOfTime) throw err;
+      }
     } else if (BLIND.has(sub)) blind ||= `git ${sub} earlier in this line changes what gets committed`;
     else if (sub === 'commit') {
       let all = false;
       const paths = [];
+      const files = [];
       let ddash = false;
+      let dyn = false;
       for (let k = 0; k < args.length; k++) {
         const a = args[k].t;
-        if (args[k].dyn && (ddash || !a.startsWith('-'))) {
-          uncertain();
-          break;
-        }
+        if (args[k].dyn && (ddash || !a.startsWith('-'))) dyn = true;
         if (ddash || !a.startsWith('-')) paths.push(resolve(ctx.dir, a));
         else if (a === '--') ddash = true;
         else if (a === '--all') all = true;
         else if (a.startsWith('--pathspec-from-file')) all = true;
-        else if (/^--(message|file|reuse-message|reedit-message|author|date|template|fixup|squash|cleanup|trailer)$/.test(a)) k++;
+        else if (a.startsWith('--file=')) files.push(a.slice(7));
+        else if (a === '--file') files.push(args[++k]?.t ?? '-');
+        else if (/^--(message|reuse-message|reedit-message|author|date|template|fixup|squash|cleanup|trailer)$/.test(a)) k++;
         else if (/^-[^-]/.test(a)) {
           for (let j = 1; j < a.length; j++) {
             if (a[j] === 'a') all = true;
             if ('mFCct'.includes(a[j])) {
-              if (j === a.length - 1) k++;
+              const v = j === a.length - 1 ? args[++k]?.t ?? '' : a.slice(j + 1);
+              if (a[j] === 'F') files.push(v);
               break;
             }
           }
         }
       }
-      actions.push({ kind: 'commit', ctx, all, paths, added, raw: seg.raw, blind });
+      if (dyn) uncertain();
+      else actions.push({ kind: 'commit', ctx, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.dir, f)), added, raw: seg.raw, blind });
     } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind });
   }
   return actions;
@@ -280,17 +335,25 @@ const DIFF = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0'];
 
 // Added lines of a unified diff (or git log -p) holding a credential shape: file, line, commit.
 // `+++` names a file only in a diff header, so an added line starting "++" is still content.
+// In a log, the message lines between "commit <sha>" and its first diff are scanned too.
 export function findInDiff(text) {
   const found = [];
   let file = '';
   let n = 0;
   let commit = '';
   let header = false;
+  let message = false;
   let prev;
   for (const line of text.split('\n')) {
-    if (line.startsWith('commit ')) commit = line.slice(7, 14);
-    else if (line.startsWith('diff --git ')) header = true;
-    else if (header && line.startsWith('+++ ')) file = line.slice(4).replace(/^"?b\//, '').replace(/"$/, '');
+    if (line.startsWith('commit ') && /^commit [0-9a-f]{7,}$/.test(line)) {
+      commit = line.slice(7, 14);
+      message = true;
+    } else if (line.startsWith('diff --git ')) {
+      header = true;
+      message = false;
+    } else if (message) {
+      if (hit(line)) found.push(`the message of commit ${commit}`);
+    } else if (header && line.startsWith('+++ ')) file = line.slice(4).replace(/^"?b\//, '').replace(/"$/, '');
     else if (line.startsWith('@@')) {
       header = false;
       n = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
@@ -304,8 +367,8 @@ export function findInDiff(text) {
   return found;
 }
 
-// The commits a push sends: refspec sources, --all/--tags/--mirror, else the current branch.
-// Anything it cannot resolve falls back to every branch and tag.
+// The commits a push sends: refspec sources, --all/--tags/--mirror, a mirror remote, else the
+// current branch. Anything it cannot resolve falls back to every branch and tag.
 function pushRevs(ctx, args) {
   const revs = new Set();
   const positional = [];
@@ -318,11 +381,13 @@ function pushRevs(ctx, args) {
     else if (a.t === '--mirror') revs.add('--all');
     else if (/^--(tags|follow-tags)$/.test(a.t)) revs.add('--tags');
     else if (/^(-d|--delete)$/.test(a.t)) del = true;
-    else if (/^(--repo|-o|--push-option|--receive-pack|--exec)$/.test(a.t)) k++;
+    else if (/^(--repo|-o|--push-option|--receive-pack|--exec)$/.test(a.t)) wide = true;
     else if (!a.t.startsWith('-')) positional.push(a.t);
   }
   const specs = positional.slice(1);
-  if (git(ctx, ['config', '--bool', '--get', 'push.followTags'], [0, 1]).text.trim() === 'true') revs.add('--tags');
+  const config = (k) => git(ctx, ['config', '--get', k], [0, 1]).text.trim();
+  if (git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.mirror$`], [0, 1]).text.split('\n').some((l) => /\strue$/i.test(l))) revs.add('--all');
+  if (config('push.followTags') === 'true') revs.add('--tags');
   for (const spec of del ? [] : specs) {
     const src = spec.replace(/^\+/, '').split(':')[0];
     if (!src) continue;
@@ -331,9 +396,8 @@ function pushRevs(ctx, args) {
     else wide = true;
   }
   if (!specs.length && !del && !revs.has('--branches') && !revs.has('--all')) {
-    const matching = git(ctx, ['config', '--get', 'push.default'], [0, 1]).text.trim() === 'matching';
     const configured = git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.push$`], [0, 1]).text.trim();
-    if (matching || configured) wide = true;
+    if (config('push.default') === 'matching' || configured) wide = true;
     else if (git(ctx, ['rev-parse', '--verify', '-q', 'HEAD'], [0, 1]).status === 0) revs.add('HEAD');
   }
   if (wide) revs.add('--branches').add('--tags');
@@ -347,6 +411,7 @@ function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
   if (list.tooLarge) return true;
   let total = 0;
   for (const name of list.text.split('\0').filter(Boolean)) {
+    if (Date.now() > deadline) throw new OutOfTime();
     const path = join(top, name);
     const st = lstatSync(path);
     if (!st.isFile()) continue;
@@ -375,8 +440,8 @@ function scan(action) {
   const everything = action.kind === 'any';
   if (everything && git(ctx, ['rev-parse', '--git-dir'], [0, 128]).status) return { found, unscannable: ['(no repository in this folder to scan)'], tooLarge };
   if (action.kind === 'push' || everything) {
-    const revs = everything ? ['--branches', '--tags'] : pushRevs(ctx, action.args);
-    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H', ...revs, '--not', '--remotes']));
+    const revs = everything ? ['--all'] : pushRevs(ctx, action.args);
+    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', '--remotes']));
   }
   if (action.kind === 'commit' || everything) {
     const add = everything ? { force: true, specs: null } : action.added.get(repoKey(ctx));
@@ -384,6 +449,12 @@ function scan(action) {
     if (everything || action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
     else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
     if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs }, found, unscannable);
+    for (const file of action.files ?? []) {
+      try {
+        const lines = readFileSync(file, 'utf8').split('\n');
+        if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
+      } catch {}
+    }
   }
   for (const d of diffs) found.push(...findInDiff(d.text));
   return { found, unscannable, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
@@ -391,7 +462,7 @@ function scan(action) {
 
 function main(input) {
   const command = input.tool_input?.command;
-  if (typeof command !== 'string' || !/git/.test(command)) return;
+  if (typeof command !== 'string') return;
   const cwd = input.cwd || process.cwd();
   const actions = gitActions(command, cwd);
   if (!actions.length) return;
@@ -436,7 +507,13 @@ function main(input) {
 try {
   main(await readStdin());
 } catch (err) {
-  // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
-  console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);
-  process.exit(2);
+  if (err instanceof OutOfTime) {
+    // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
+    const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+  } else {
+    // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
+    console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);
+    process.exit(2);
+  }
 }

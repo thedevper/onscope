@@ -41,7 +41,7 @@ test('no node: a commit or push asks, naming why; any other command goes ahead s
   }
 });
 
-test('a command without "git" exits before node starts', () => {
+test('without node, a command naming neither commit nor push passes silently (no raw-text git pre-filter)', () => {
   const PATH = noNode();
   const res = runEntry({ PATH, input: { tool_input: { command: 'npm test' } } });
   assert.equal(res.status, 0);

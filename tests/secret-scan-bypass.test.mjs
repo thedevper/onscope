@@ -1,0 +1,127 @@
+// Every bypass probe from the security reviews, run through the real hooks.json entry. The rule
+// under test: a form the scanner does not fully understand scans everything.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { git, sandbox } from './secret-scan-helpers.mjs';
+
+const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
+
+const asks = (res, what) => {
+  assert.equal(res.code, 0, `${what}: ${res.stderr}`);
+  assert.equal(res.decision, 'ask', what);
+  assert.match(res.reason, /secret scan/, what);
+};
+
+test('quoted or escaped spellings of git are scanned', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ["g''it commit -m x", 'g\\it commit -m x', '"git" commit -m x', "'git' commit -m x", 'gi""t commit -m x']) asks(scan(cmd), cmd);
+});
+
+test('wrapper flags and unknown programs in front of git scan everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['nice -n 5 git commit -m x', 'time -p git commit -m x', 'command -p git commit -m x', 'caffeinate -i git commit -m x', 'stdbuf -o0 git commit -m x', 'xcrun git commit -m x', 'mytool git commit -m x', 'G=git; $G commit -m x']) {
+    asks(scan(cmd), cmd);
+  }
+});
+
+test('a subcommand that is neither built in nor an alias scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['git commit-tree HEAD^{tree} -m x', 'git send-pack ../r main', 'git http-push x main', 'git subtree push --prefix=a origin main', 'git lfs push origin main']) asks(scan(cmd), cmd);
+});
+
+test('git config, export GIT_* or -c alias/remote/push/branch earlier in the line scan everything', () => {
+  const { home, repo, stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ['git config alias.ci commit && git ci -m x', 'git -c alias.ci=commit ci -m x', 'git --config-env=alias.ci=CI ci -m x', 'git -c branch.main.remote=x commit -m x']) asks(scan(cmd), cmd);
+  for (const cmd of [`export GIT_DIR=${repo}/.git; git commit -m x`, `declare -x GIT_DIR=${repo}/.git; git commit -m x`, `pushd ${repo} && git commit -m x`]) asks(scan(cmd, home), cmd);
+});
+
+function remoteRepo() {
+  const s = sandbox();
+  const remote = join(s.home, 'remote.git');
+  git(s.home, 'init', '-q', '--bare', remote);
+  git(s.repo, 'remote', 'add', 'origin', remote);
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  git(s.repo, 'fetch', '-q', 'origin');
+  git(s.repo, 'checkout', '-q', '-b', 'feat');
+  s.stage('k.txt', `${AWS}\n`);
+  git(s.repo, 'commit', '-q', '-m', 'k');
+  git(s.repo, 'checkout', '-q', 'main');
+  return s;
+}
+
+test('push range: -c remote.*.push, push.default, an earlier git config and a mirror remote all go wide', () => {
+  const { repo, scan } = remoteRepo();
+  for (const cmd of ['git -c remote.origin.push=refs/heads/feat:refs/heads/main push origin', 'git -c push.default=matching push origin', 'git config remote.origin.push refs/heads/feat:refs/heads/main && git push origin']) asks(scan(cmd), cmd);
+  const m = remoteRepo();
+  const sha = git(m.repo, 'rev-parse', 'feat').trim();
+  git(m.repo, 'update-ref', 'refs/custom/x', sha);
+  git(m.repo, 'branch', '-q', '-D', 'feat');
+  git(m.repo, 'config', 'remote.origin.mirror', 'true');
+  asks(m.scan('git push origin'), 'mirror remote pushes every ref');
+  void repo;
+});
+
+test('commit messages: -F <file> and messages of pushed commits are scanned', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  writeFileSync(join(repo, 'msg.txt'), `deploy key ${AWS}\n`);
+  asks(scan('git commit -F msg.txt'), '-F file');
+  const p = remoteRepo();
+  p.stage('ok2.txt', 'fine\n');
+  git(p.repo, 'commit', '-q', '-m', `key ${AWS}`);
+  asks(p.scan('git push origin main'), 'pushed message');
+});
+
+test('password and secret keys: quoted values of 8+ characters; ordinary words and placeholders pass', () => {
+  for (const line of ['password = "Tr0ub4dor"', "db_secret: 'S3cr3t!x'", 'PASSWORD="CorrectHorseBattery"', 'client_secret = "abcdefghijklmnopqrstu"']) {
+    const { stage, scan } = sandbox();
+    stage('c.cfg', `${line}\n`);
+    asks(scan('git commit -m x'), line);
+  }
+  const clean = sandbox();
+  clean.stage('c.cfg', 'password: "required"\nsecret = "Optional"\npassword = "changeme"\nPASSWORD=${DB_PASSWORD}\nlabel = "Password"\npassword: "<your password>"\n');
+  assert.equal(clean.scan('git commit -m x').stdout, '');
+});
+
+test('more vendor token shapes are caught', () => {
+  const tokens = [
+    'https://hooks.slack.com/services/' + 'T0ABCDEFG/B0ABCDEFG/' + 'a1b2c3d4e5f6g7h8i9j0k1l2',
+    'glpat-' + 'a1B2c3D4e5F6g7H8i9J0',
+    'npm_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8',
+    'SG.' + 'a1B2c3D4e5F6g7H8i9J0k1' + '.' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V',
+    'pypi-' + 'AgEIcHlwaS5vcmc' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5Z6',
+    'ya29.' + 'a0AfH6SMBa1B2c3D4e5F6g7H8i9J0',
+    'sk_test_' + 'a1B2c3D4e5F6g7H8i9J0k1L2',
+  ];
+  for (const tok of tokens) {
+    const { stage, scan } = sandbox();
+    stage('c.txt', `x ${tok}\n`);
+    asks(scan('git commit -m x'), tok.slice(0, 8));
+  }
+});
+
+test('a scan that runs out of time asks instead of passing', () => {
+  const { stage, scan } = sandbox();
+  stage('c.txt', 'fine\n');
+  const res = scan('git commit -m x', undefined, { ONSCOPE_SCAN_BUDGET_MS: '1' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.decision, 'ask');
+  assert.match(res.reason, /ran out of time/);
+});
+
+test('a git add through a case-swapped path still counts for the commit (native real path)', () => {
+  const { repo, scan } = sandbox();
+  const swapped = repo.replace(/[a-z]/g, (c) => c.toUpperCase());
+  const insensitive = spawnSync('test', ['-d', swapped]).status === 0;
+  writeFileSync(join(repo, 'new.txt'), `${AWS}\n`);
+  if (!insensitive) return assert.ok(realpathSync(repo));
+  mkdirSync(join(repo, 'sub'), { recursive: true });
+  asks(scan(`git -C ${swapped} add . && git commit -m x`), 'case-swapped add');
+});

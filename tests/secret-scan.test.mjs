@@ -217,6 +217,12 @@ test('the secret-scan switch: off skips the scan, auto lets it through with a wa
   assert.match(res.out.systemMessage, /c\.js:1/);
 });
 
+test('a hand-written secret-scan off with no confirmed log line is ignored', () => {
+  const s = sandbox({ handWritten: true, safety: (repo) => ({ global: { 'secret-scan': 'off' }, [`repo:${repo}/.git`]: { 'secret-scan': 'off' } }) });
+  s.stage('c.js', `${AWS}\n`);
+  asks(s.scan('git commit -m x'), 'hand-written off');
+});
+
 test('a repo switch keyed by another folder of the same name does not apply', () => {
   const s = sandbox({ safety: () => ({ 'repo:shop-demo-api': { 'secret-scan': 'off' } }) });
   s.stage('c.js', `${AWS}\n`);
