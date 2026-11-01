@@ -5,7 +5,7 @@
 // Ported from dotclaude scripts/sysmap.mjs (the owner's own code): TS/JS and Go imports, SQL tables, compose services.
 // shortcut: regex rules for common stacks (no drizzle/prisma, no tsconfig paths); add a rule when a stack shows gaps.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, posix, sep } from 'node:path';
 import { readJsonStrict } from '../../../scripts/lib/io.mjs';
 import { dataDir } from '../../../scripts/lib/paths.mjs';
@@ -15,6 +15,17 @@ import * as S from './store.mjs';
 // One repo's saved scan: an object whose nodes, links and proposed, when present, are arrays of strings
 // (and commit a string). Anything else is skipped, as if that repo had never been scanned.
 const sane = (e) => (e && typeof e === 'object' && !Array.isArray(e) && ['nodes', 'links', 'proposed'].every((k) => e[k] === undefined || (Array.isArray(e[k]) && e[k].every((x) => typeof x === 'string'))) && (e.commit === undefined || typeof e.commit === 'string') ? e : null);
+
+// A saved repo still counts only while its folder exists and lies under a folder bound to the domain: a repo
+// that was moved, deleted or unbound must not keep claiming nodes (gone detection) or keep its state.
+const tracked = (d, key) => {
+  try {
+    const r = S.real(key);
+    return existsSync(r) && S.domainFolders(d).some((f) => r === f || r.startsWith(f + sep));
+  } catch {
+    return false;
+  }
+};
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 20000;
@@ -232,6 +243,7 @@ function main() {
       } catch (err) {
         return log(`skip: ${err.message}`);
       }
+      state = Object.fromEntries(Object.entries(state).filter(([k]) => k === top || tracked(d, k))); // prune what is no longer here
       if (sane(state[top])?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);

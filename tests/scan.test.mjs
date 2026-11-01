@@ -576,3 +576,20 @@ test('a state entry of the wrong shape is skipped: another repo\'s, or this repo
   assert.equal(scan(s).code, 0);
   assert.doesNotMatch(logOf(s).split('\n').filter(Boolean).at(-1), /error:/);
 });
+
+test('a repo that was moved or unbound stops blocking gone detection and leaves the state', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  const ghost = join(s.home, 'work', 'moved-away'); // no such folder any more
+  const outside = join(s.home, 'elsewhere'); // exists, but is not under a folder of the domain
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(stateFile, JSON.stringify({ ...state, [ghost]: { commit: 'x', nodes: ['module:db'], links: [] }, [outside]: { commit: 'y', nodes: ['module:db'], links: [] } }));
+  rmSync(join(s.repo, 'src', 'db'), { recursive: true });
+  write(s.repo, 'src/api/handler.ts', "export const q = 'SELECT * FROM orders';\n");
+  commitAll(s.repo, 'drop db');
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-db.md'), /^stale: /m, 'the moved and unbound entries no longer claim module:db');
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(stateFile, 'utf8'))), [s.repo]);
+});
