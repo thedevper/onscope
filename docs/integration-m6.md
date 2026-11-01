@@ -3,29 +3,21 @@
 M6 cannot edit these files, so the integrator applies each change below as written. Each one
 says which file it touches and why.
 
-## 1. Move projectRoot into scripts/lib/paths.mjs
+## 1. projectRoot in scripts/lib/paths.mjs (done in M6 round 4)
 
-`scripts/project-root.mjs` holds the one root rule used by `scripts/recommend.mjs` and
-`scripts/compose.mjs`:
+At the coordinator's request, M6 already merged main and moved `projectRoot` and `real` into
+`scripts/lib/paths.mjs`. Main's rules there are kept as they are; `projectRoot` uses main's
+`home()`. `scripts/project-root.mjs` is deleted. `scripts/recommend.mjs` and
+`scripts/compose.mjs` import both from `./lib/paths.mjs`. The rule:
 - the nearest folder holding `.git`;
 - the walk stops below HOME, so a dotfiles repo at HOME is never the project;
 - an explicit `--dir` wins when no `.git` is found;
-- HOME itself, or a symlink to it, is refused (compared by realpath).
+- HOME, a link to it, `/` and any folder holding HOME are refused.
 
-Steps:
-1. Append the body of `scripts/project-root.mjs` (the `real` helper and `projectRoot`, both
-   exported) to `scripts/lib/paths.mjs`. Merge its imports into the ones already there:
-   `existsSync, realpathSync` from `node:fs`; `homedir` from `node:os` (already imported);
-   `dirname, join, resolve` from `node:path` (already imported).
-2. In `scripts/recommend.mjs`, replace
-   `import { projectRoot, real } from './project-root.mjs';` with nothing, and change
-   `import { configDir, dataDir, pluginRoot } from './lib/paths.mjs';` to
-   `import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';`.
-3. In `scripts/compose.mjs`, replace `import { projectRoot } from './project-root.mjs';` with
-   nothing, and change `import { configDir } from './lib/paths.mjs';` to
-   `import { configDir, projectRoot } from './lib/paths.mjs';`.
-4. Delete `scripts/project-root.mjs`. Then run `npm test`: the tests in `tests/recommend.test.mjs`
-   and `tests/persona.test.mjs` cover the rule through both entrypoints.
+Paths are compared with `fs.realpathSync.native`, so on a case-insensitive volume a
+case-swapped HOME is caught too. The integrator only needs to review the diff to
+`scripts/lib/paths.mjs`. The tests in `tests/recommend.test.mjs` and `tests/persona.test.mjs`
+cover the rule through both entrypoints.
 
 ## 2. scripts/setup.mjs: installs always go through the permission dialog
 

@@ -10,8 +10,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
-import { configDir } from './lib/paths.mjs';
-import { projectRoot } from './project-root.mjs';
+import { configDir, projectRoot } from './lib/paths.mjs';
 
 const TRAITS = {
   length: {

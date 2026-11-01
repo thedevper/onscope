@@ -7,12 +7,11 @@
 //   node scripts/recommend.mjs command <name> [--scope user|project] [--dir <project>]
 //   node scripts/recommend.mjs list [--scope user|project]
 //   node scripts/recommend.mjs readme
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
-import { configDir, dataDir, pluginRoot } from './lib/paths.mjs';
-import { projectRoot, real } from './project-root.mjs';
+import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
 
 const { values: opt, positionals: [cmd, name, answer] } = parseArgs({
   allowPositionals: true,
@@ -40,6 +39,31 @@ const root = () => {
 // Folder name each skill path installs as; "." is the repo root, installed under the item name.
 const skillNames = (it) => it.install.skills.map((p) => (p === '.' ? it.name : basename(p)));
 
+// Claude Code's record of installed plugins, read once. A corrupt file is said in one line and
+// counts nothing as installed, so the items are offered rather than hidden.
+let pluginRecord;
+function plugins() {
+  if (pluginRecord === undefined) {
+    try {
+      pluginRecord = readJson(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins ?? null;
+    } catch (e) {
+      console.error(`recommend: ${e.message.split('\n')[0]}; counting no plugin as installed`);
+      pluginRecord = null;
+    }
+  }
+  return pluginRecord;
+}
+
+// lstat, so a dangling symlink counts as a folder that is there.
+const present = (p) => {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // Written into each skill folder onscope installs, so a same-named folder from elsewhere
 // never counts as this item.
 const MARK = '.onscope-source';
@@ -48,7 +72,7 @@ function installed(it, root) {
   if (it.install.plugin) {
     // One entry per install: a user or managed install counts everywhere, a project or local one
     // only in its own project. A record of any other shape counts as not installed.
-    const entries = readJson(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins?.[it.install.plugin];
+    const entries = plugins()?.[it.install.plugin];
     if (!Array.isArray(entries)) return false;
     return entries.some((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === real(root)));
   }
@@ -60,7 +84,7 @@ function installed(it, root) {
 function conflict(it, root) {
   if (!it.install.skills) return undefined;
   const dest = it.scope === 'user' ? join(configDir(), 'skills') : join(root, '.claude', 'skills');
-  const s = skillNames(it).find((n) => existsSync(join(dest, n)) && !existsSync(join(dest, n, MARK)));
+  const s = skillNames(it).find((n) => present(join(dest, n)) && !existsSync(join(dest, n, MARK)));
   return s && `a folder named ${s} exists, not from onscope: rename or remove it to install (${join(dest, s)})`;
 }
 
@@ -85,14 +109,15 @@ function command(it, scope, dir) {
     const add = it.install.marketplace ? `claude plugin marketplace add ${quote(it.install.marketplace)} && ` : '';
     return `${cd}${add}claude plugin install ${quote(it.install.plugin)} --scope ${scope}`;
   }
-  const dest = scope === 'user' ? '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"' : quote(join(dir, '.claude', 'skills'));
+  // The resolved folder, the same one installed() and conflict() check, never the shell's guess.
+  const dest = quote(scope === 'user' ? join(configDir(), 'skills') : join(dir, '.claude', 'skills'));
   const steps = ['d=$(mktemp -d)', `trap 'rm -rf "$d"' EXIT`, `git clone -q -- ${quote(it.source)} "$d"`, `git -C "$d" checkout -q --detach ${quote(it.ref)}`, `mkdir -p ${dest}`];
   it.install.skills.forEach((p, k) => {
     const target = `${dest}/${quote(skillNames(it)[k])}`;
     // The author's licence travels with the copy, unless the skill folder already has one.
     const copy = p === '.' ? `mkdir ${target} && git -C "$d" archive HEAD | tar -x -C ${target}` : `cp -R "$d"/${quote(p)} ${target} && { ls ${target}/LICENSE* >/dev/null 2>&1 || cp "$d"/LICENSE* ${target}/; }`;
     const mark = `printf '%s %s\\n' ${quote(it.source)} ${quote(it.ref)} > ${target}/${MARK}`;
-    steps.push(`if [ -e ${target}/${MARK} ]; then echo skipped ${target}: already installed by onscope; elif [ -e ${target} ]; then echo skipped ${target}: exists, not from onscope; else ${copy} && ${mark}; fi`);
+    steps.push(`if [ -e ${target}/${MARK} ]; then echo skipped ${target}: already installed by onscope; elif [ -e ${target} ] || [ -L ${target} ]; then echo skipped ${target}: exists, not from onscope; else ${copy} && ${mark}; fi`);
   });
   return `(${steps.join(' && ')})`;
 }
