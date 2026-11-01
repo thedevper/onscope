@@ -1,7 +1,7 @@
 ---
-description: At the end of a task, the map skill proposes at most 5 durable facts as one numbered list with a one-tap answer, and never proposes a credential.
-max_turns: 4
-allowed_tools: [Skill, Read]
+description: At the end of a task the map skill fires, runs propose, and saves at most 5 durable facts to the inbox (never a credential), then asks as one numbered list.
+max_turns: 8
+allowed_tools: [Skill, Bash, Read]
 ---
 
 That's the refund flow for the shop-demo domain done, the task is finished. Here is everything that came up today:
