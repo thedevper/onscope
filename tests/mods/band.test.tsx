@@ -1,8 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { dataDir } from '../../mods/lib/paths'
 import { parseThread } from '../../mods/lib/threads'
-import { DATA, LONG_DEST, NOW, SESSION, YESTERDAY_SAVED, base, thread, threadsIn } from './band-fixtures'
+import { CONFIG, DATA, LONG_DEST, NOW, SAVED, SESSION, YESTERDAY_SAVED, base, thread, threadsIn } from './band-fixtures'
 import type { Files } from './band-fixtures'
 
 const band = (bodyColumns: number) =>
@@ -23,17 +24,23 @@ const band = (bodyColumns: number) =>
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 // The engine beneath the mod: a data dir made of `files`, this session's id, a clock, the status
-// line. `slowMs` makes every directory listing take that long on the mocked clock.
-function world(on: On, files: Files, o: { env?: Record<string, string>; slowMs?: number } = {}) {
+// line. `slowMs` makes every directory listing take that long on the mocked clock; `surfaces` is
+// where the session draws (none in a -p run).
+function world(
+  on: On,
+  files: Files,
+  o: { env?: Record<string, string>; slowMs?: number; session?: string; surfaces?: ('terminal' | 'desktop')[] } = {},
+) {
   const statuses: (string | undefined)[] = []
   const calls = { sessionId: 0, listed: [] as string[] }
-  const env: Record<string, string> = o.env ?? { CLAUDE_PLUGIN_DATA: DATA }
+  const env: Record<string, string> = o.env ?? { CLAUDE_CONFIG_DIR: CONFIG }
   on('env.get', (_, e) => ({ value: env[e.name] })) // an unset variable answers undefined, as a session does
   const clock = mock.clock(on, { now: NOW })
   on('session.id', () => {
     calls.sessionId++
-    return { value: SESSION }
+    return { value: o.session ?? SESSION }
   })
+  on('session.surfaces', () => ({ value: o.surfaces ?? ['terminal'] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('ui.render', ($, e) => {
@@ -110,7 +117,7 @@ test('no data dir at all means no band and no save mark', async ($, on) => {
   await ui.unmount()
 })
 
-test('the save mark is the time of the newest journal file', async ($, on) => {
+test("the save mark is the time of this session's newest journal file", async ($, on) => {
   const { clock, statuses } = world(on, base())
   await $.session.start(START)
   await clock.settle()
@@ -119,7 +126,7 @@ test('the save mark is the time of the newest journal file', async ($, on) => {
 
 test('the save mark falls back to an older day when today has no journal yet', async ($, on) => {
   const files = base()
-  delete files[`${DATA}/domains/shop-demo/journal/2026-10-31.md`]
+  delete files[`${DATA}/domains/shop-demo/journal/2026-10-31-${SESSION}.md`]
   const { clock, statuses } = world(on, files)
   await $.session.start(START)
   await clock.settle()
@@ -228,33 +235,163 @@ test('session.start and turn.complete do not wait for the scan, and refreshes ne
   expect(calls.sessionId).toBe(1)
 })
 
-test('without CLAUDE_PLUGIN_DATA the band reads the onscope data dir that holds domains', async ($, on) => {
-  const files: Files = {
-    ...threadsIn('/cfg/plugins/data/onscope-inline'),
-    '/cfg/plugins/data/onscope-onscope/broker.json': { text: '{}', mtimeMs: NOW },
-    '/cfg/plugins/data/other-plugin/domains/x/threads/t.md': { text: thread({ session: SESSION, dest: 'not ours', check: '⏳', parked: [] }), mtimeMs: NOW },
-  }
-  world(on, files, { env: { CLAUDE_CONFIG_DIR: '/cfg', HOME: '/home/someone' } })
-  await $.session.start(START)
-  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
-  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
-  await ui.unmount()
+// Mirrors tests/paths.test.mjs: dataDir() is <config dir>/onscope, the config dir being
+// CLAUDE_CONFIG_DIR, else three levels above a CLAUDE_PLUGIN_DATA shaped <config>/plugins/data/<id>,
+// else HOME/.claude; an empty value falls through.
+const envOf = (env: Record<string, string>) => ({ env: { get: async (name: string) => env[name] } }) as unknown as Parameters<typeof dataDir>[0]
+
+test('dataDir: CLAUDE_CONFIG_DIR wins over HOME and CLAUDE_PLUGIN_DATA', async () => {
+  const $env = envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: '/cfg', CLAUDE_PLUGIN_DATA: '/elsewhere/plugins/data/onscope-x' })
+  expect(await dataDir($env)).toBe('/cfg/onscope')
 })
 
-test('two onscope data dirs with domains: the one written most recently wins', async ($, on) => {
-  const old = threadsIn('/home/someone/.claude/plugins/data/onscope-onscope')
-  for (const f of Object.values(old)) f.mtimeMs -= 86_400_000 * 3
+test('dataDir: HOME/.claude/onscope without CLAUDE_CONFIG_DIR', async () => {
+  const $env = envOf({ HOME: '/home/someone' })
+  expect(await dataDir($env)).toBe('/home/someone/.claude/onscope')
+})
+
+test('dataDir: the config dir is read back from a CLAUDE_PLUGIN_DATA of the right shape', async () => {
+  const $env = envOf({ HOME: '/home/someone', CLAUDE_PLUGIN_DATA: '/cfg/plugins/data/onscope-some-market' })
+  expect(await dataDir($env)).toBe('/cfg/onscope')
+})
+
+test('dataDir: a CLAUDE_PLUGIN_DATA of another shape is ignored', async () => {
+  const $env = envOf({ HOME: '/home/someone', CLAUDE_PLUGIN_DATA: '/home/someone/elsewhere' })
+  expect(await dataDir($env)).toBe('/home/someone/.claude/onscope')
+})
+
+test('dataDir: empty values fall through', async () => {
+  const $env = envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: '', CLAUDE_PLUGIN_DATA: '' })
+  expect(await dataDir($env)).toBe('/home/someone/.claude/onscope')
+})
+
+test('dataDir: nothing set gives no data dir', async () => {
+  const $env = envOf({})
+  expect(await dataDir($env)).toBeUndefined()
+})
+
+test('dataDir: the documented trailing slash works, and a path with .. is normalised first', async () => {
+  expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_PLUGIN_DATA: '/cfg/plugins/data/onscope-x/' }))).toBe('/cfg/onscope')
+  expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_PLUGIN_DATA: '/cfg/sub/../plugins/data/x' }))).toBe('/cfg/onscope')
+  expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: '/cfg/sub/../' }))).toBe('/cfg/onscope')
+  expect(await dataDir(envOf({ HOME: '/home/someone/./x/..//' }))).toBe('/home/someone/.claude/onscope')
+})
+
+test('dataDir: a relative, root-level or id-less CLAUDE_PLUGIN_DATA falls back to HOME', async () => {
+  for (const bad of ['plugins/data/x', 'relative/plugins/data/x', '/plugins/data/x', '/cfg/plugins/data', '~/plugins/data/x']) {
+    expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_PLUGIN_DATA: bad }))).toBe('/home/someone/.claude/onscope')
+  }
+})
+
+test('dataDir: a relative or root CLAUDE_CONFIG_DIR is ignored', async () => {
+  for (const bad of ['relcfg', './relcfg', '/', '//', '/..']) {
+    expect(await dataDir(envOf({ HOME: '/home/someone', CLAUDE_CONFIG_DIR: bad }))).toBe('/home/someone/.claude/onscope')
+  }
+})
+
+// A mod has no os.userInfo(), so where scripts fall back to the account's home, the band gives
+// no data dir and draws nothing rather than guess.
+test('dataDir: an empty, relative or root HOME gives no data dir', async () => {
+  for (const home of ['', 'relhome', './relhome', '/']) expect(await dataDir(envOf({ HOME: home }))).toBeUndefined()
+})
+
+test('with only HOME set the band reads HOME/.claude/onscope, not plugins/data', async ($, on) => {
   const files: Files = {
-    ...old,
-    '/home/someone/.claude/plugins/data/onscope-acme-market/domains/shop-demo/threads/t.md': {
-      text: thread({ session: SESSION, dest: 'the newer install', check: '✅', parked: [] }),
+    ...threadsIn('/home/someone/.claude/onscope'),
+    '/home/someone/.claude/plugins/data/onscope-inline/domains/x/threads/t.md': {
+      text: thread({ session: SESSION, dest: 'not the data dir', check: '⏳', parked: [] }),
       mtimeMs: NOW,
     },
   }
   world(on, files, { env: { HOME: '/home/someone' } })
   await $.session.start(START)
   const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
-  expect(await bandText(ui)).toBe('🎯 the newer install · 🅿 0 · ✅')
+  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
+  await ui.unmount()
+})
+
+test("another session's save does not move this session's save mark", async ($, on) => {
+  const files = base()
+  const { clock, statuses } = world(on, files)
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.at(-1)).toBe('💾 14:05')
+  files[`${DATA}/domains/shop-demo/journal/2026-10-31-sess-other.md`] = { text: 'more\n', mtimeMs: NOW + 1_000 }
+  files[`${DATA}/domains/_unsorted/journal/2026-10-31-sess-other.md`] = { text: 'more\n', mtimeMs: NOW + 2_000 }
+  await clock.advance(5_000)
+  expect(statuses.filter(Boolean).every(s => s === '💾 14:05')).toBe(true)
+})
+
+test("with no thread, the save mark comes only from this session's journal files, in any domain", async ($, on) => {
+  const files = base()
+  delete files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]
+  files[`${DATA}/domains/other-demo/journal/2026-10-31-sess-other.md`] = { text: 'x\n', mtimeMs: NOW }
+  const { clock, statuses } = world(on, files)
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.at(-1)).toBe('💾 14:05')
+})
+
+test('with no thread and no journal of this session there is no save mark', async ($, on) => {
+  const files = base()
+  delete files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]
+  delete files[`${DATA}/domains/shop-demo/journal/2026-10-30-${SESSION}.md`]
+  delete files[`${DATA}/domains/shop-demo/journal/2026-10-31-${SESSION}.md`]
+  const { clock, statuses } = world(on, files)
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.filter(Boolean)).toEqual([])
+})
+
+test('the journal suffix is the session id slugged as M2 writes it', async ($, on) => {
+  const files = base()
+  delete files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]
+  files[`${DATA}/domains/shop-demo/journal/2026-10-31-sessab.md`] = { text: 'x\n', mtimeMs: SAVED + 60_000 }
+  const { clock, statuses } = world(on, files, { session: 'sess.a/b' })
+  await $.session.start(START)
+  await clock.settle()
+  expect(statuses.at(-1)).toBe('💾 14:06')
+})
+
+test('a non-interactive session does not poll even after a band is drawn', async ($, on) => {
+  const { clock, calls } = world(on, base())
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  await clock.settle()
+  const before = calls.sessionId
+  await clock.advance(20_000)
+  expect(calls.sessionId).toBe(before)
+  await ui.unmount()
+})
+
+test('a band drawn where the session has no surface (a -p run) does not start polling', async ($, on) => {
+  const { clock, calls } = world(on, base(), { surfaces: [] })
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  await clock.settle()
+  const before = calls.sessionId
+  await clock.advance(20_000)
+  expect(calls.sessionId).toBe(before)
+  await ui.unmount()
+})
+
+test('a thread deleted and written back with the same mtime and size is read again (cache eviction)', async ($, on) => {
+  const files = base()
+  const { clock } = world(on, files)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  const path = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const before = thread({ session: SESSION, dest: 'first version', check: '⏳', parked: [] })
+  const after = thread({ session: SESSION, dest: 'other version', check: '⏳', parked: [] })
+  expect(after.length).toBe(before.length)
+  files[path] = { text: before, mtimeMs: NOW + 1_000 }
+  await clock.advance(5_000)
+  expect(await bandText(ui)).toBe('🎯 first version · 🅿 0 · ⏳')
+  delete files[path]
+  await clock.advance(5_000)
+  expect(await bandText(ui)).toBeUndefined()
+  files[path] = { text: after, mtimeMs: NOW + 1_000 }
+  await clock.advance(5_000)
+  expect(await bandText(ui)).toBe('🎯 other version · 🅿 0 · ⏳')
   await ui.unmount()
 })
 
