@@ -227,3 +227,18 @@ test('--since with an out-of-range month or day is refused, not rolled over', ()
   }
   assert.equal(run(LOG, { args: ['summary', '--since', '2028-02-29'], env }).code, 0, 'a real leap day is fine');
 });
+
+test('the repo name never comes from a dotfiles repo at HOME: below HOME it is the folder\'s own name (M2 sweep)', () => {
+  const { env, file } = setup();
+  const home = env.HOME;
+  const git = (cwd, ...args) => spawnSync('git', args, { cwd, env: { PATH: process.env.PATH, HOME: home } });
+  git(home, 'init', '-q');
+  const notes = join(home, 'notes', 'sub');
+  mkdirSync(notes, { recursive: true });
+  const proj = join(home, 'work', 'shop-demo-api');
+  mkdirSync(join(proj, 'src'), { recursive: true });
+  git(proj, 'init', '-q');
+  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
+  for (const cwd of [notes, join(proj, 'src')]) assert.equal(addIn(cwd).status, 0);
+  assert.deepEqual(lines(file).map((r) => r.repo), ['sub', 'shop-demo-api']);
+});
