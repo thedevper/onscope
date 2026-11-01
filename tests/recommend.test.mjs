@@ -135,11 +135,14 @@ test('persona, research and recommend descriptions are at most 300 chars and nam
 
 test('trigger evals: 5 should-fire and 5 near-miss cases per skill, Thai and English, free graders only', () => {
   for (const name of ['persona', 'research', 'recommend']) {
-    const dir = join(ROOT, 'evals', `${name}-trigger`);
-    const cases = readdirSync(dir).sort();
-    assert.deepEqual(cases, ['fire-1', 'fire-2', 'fire-3', 'fire-4', 'fire-5', 'near-1', 'near-2', 'near-3', 'near-4', 'near-5'], name);
+    // Flat case folders: claude plugin eval names a case by its folder, so names must be unique.
+    const dir = join(ROOT, 'evals');
+    const prefix = `${name}-trigger-`;
+    const cases = readdirSync(dir).filter((c) => c.startsWith(prefix)).sort();
+    assert.deepEqual(cases.map((c) => c.slice(prefix.length)), ['fire-1', 'fire-2', 'fire-3', 'fire-4', 'fire-5', 'near-1', 'near-2', 'near-3', 'near-4', 'near-5'], name);
     let thai = 0;
     for (const c of cases) {
+      assert.doesNotMatch(readFileSync(join(dir, c, 'prompt.md'), 'utf8').split('---')[1], /: .*: /, `${c}: frontmatter value holds ": "`);
       const prompt = readFileSync(join(dir, c, 'prompt.md'), 'utf8');
       if (/[฀-๿]/.test(prompt)) thai++;
       const graders = readdirSync(join(dir, c, 'graders'));
@@ -148,7 +151,7 @@ test('trigger evals: 5 should-fire and 5 near-miss cases per skill, Thai and Eng
       assert.match(g, /^type: tool_used$/m);
       assert.match(g, /^tool: Skill$/m);
       assert.ok(g.includes(`${name}"`), `${name}/${c}: grader matches the skill`);
-      assert.match(g, c.startsWith('fire') ? /^min: 1$/m : /^max: 0$/m, `${name}/${c}`);
+      assert.match(g, c.includes('-fire-') ? /^min: 1$/m : /^max: 0$/m, `${name}/${c}`);
     }
     assert.ok(thai >= 4 && thai <= 6, `${name}: ${thai} Thai prompts`);
   }
