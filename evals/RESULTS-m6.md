@@ -51,6 +51,44 @@ One run per case is a smoke check, not a rate: a description can still misfire o
 
 - oiloil-ui-ux-guide: left out on purpose. Its source repository and licence could not be verified with `gh api`, and every catalog entry needs a verified licence. The same reason is in the catalog `note`.
 
-## Grader anchor (round 3)
+## Grader anchor (round 3) and re-run (round 4)
 
-All 30 graders now match `"skill": "(?:onscope:)?<name>"` instead of `(?:[\w-]+:)?<name>`, so a same-named skill of another plugin (for example `oh-my-claudecode:research`) can no longer pass a should-fire case or fail a near-miss one. This only narrows what counts as a match. The evals were not re-run after this change. The results above were graded with the old, wider pattern, and the traces were not re-read under the new one.
+All 30 graders now match `"skill": "(?:onscope:)?<name>"` instead of `(?:[\w-]+:)?<name>`, so a same-named skill of another plugin (for example `oh-my-claudecode:research`) can no longer pass a should-fire case or fail a near-miss one. The tables above were graded with the old, wider pattern.
+
+Round 4 re-ran all 30 cases under the anchored pattern: one run each, one suite per skill, `--max-cost-usd 1` per suite ($3 cap in total), Claude Code 2.1.316, 2026-11-01. Each aggregate-result.json shows the anchored `input_match`, and no suite was partial.
+
+- Result: 30 of 30 passed, for $2.1135 (persona $0.8477, research $0.6317, recommend $0.6341).
+- No description changed between the two runs. Only the graders and the scripts changed.
+
+| Case | Result | Cost (USD) | Grader |
+|---|---|---|---|
+| persona-trigger-fire-1 | pass | 0.0760 | Skill called 1x |
+| persona-trigger-fire-2 | pass | 0.1389 | Skill called 1x |
+| persona-trigger-fire-3 | pass | 0.1138 | Skill called 1x |
+| persona-trigger-fire-4 | pass | 0.0716 | Skill called 1x |
+| persona-trigger-fire-5 | pass | 0.0742 | Skill called 1x |
+| persona-trigger-near-1 | pass | 0.1084 | Skill called 0x |
+| persona-trigger-near-2 | pass | 0.0771 | Skill called 0x |
+| persona-trigger-near-3 | pass | 0.0587 | Skill called 0x |
+| persona-trigger-near-4 | pass | 0.0594 | Skill called 0x |
+| persona-trigger-near-5 | pass | 0.0695 | Skill called 0x |
+| research-trigger-fire-1 | pass | 0.0602 | Skill called 1x |
+| research-trigger-fire-2 | pass | 0.0590 | Skill called 1x |
+| research-trigger-fire-3 | pass | 0.0619 | Skill called 1x |
+| research-trigger-fire-4 | pass | 0.0628 | Skill called 1x |
+| research-trigger-fire-5 | pass | 0.0618 | Skill called 1x |
+| research-trigger-near-1 | pass | 0.0757 | Skill called 0x |
+| research-trigger-near-2 | pass | 0.0586 | Skill called 0x |
+| research-trigger-near-3 | pass | 0.0568 | Skill called 0x |
+| research-trigger-near-4 | pass | 0.0704 | Skill called 0x |
+| research-trigger-near-5 | pass | 0.0645 | Skill called 0x |
+| recommend-trigger-fire-1 | pass | 0.0575 | Skill called 1x |
+| recommend-trigger-fire-2 | pass | 0.0582 | Skill called 1x |
+| recommend-trigger-fire-3 | pass | 0.0579 | Skill called 1x |
+| recommend-trigger-fire-4 | pass | 0.0598 | Skill called 1x |
+| recommend-trigger-fire-5 | pass | 0.0591 | Skill called 1x |
+| recommend-trigger-near-1 | pass | 0.0580 | Skill called 0x |
+| recommend-trigger-near-2 | pass | 0.0831 | Skill called 0x |
+| recommend-trigger-near-3 | pass | 0.0712 | Skill called 0x |
+| recommend-trigger-near-4 | pass | 0.0572 | Skill called 0x |
+| recommend-trigger-near-5 | pass | 0.0722 | Skill called 0x |
