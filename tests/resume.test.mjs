@@ -147,7 +147,7 @@ test('the memory block is framed as data: tag, notice, quoted lines, closing tag
   assert.match(mem.slice(0, open), /wait/i);
 });
 
-test('the whole memory part stays within 2,000 characters with Thai text, cut on grapheme boundaries (review LOW)', () => {
+test('the whole memory part stays within 2,000 units (non-Latin characters count 2) with Thai text, cut on grapheme boundaries', () => {
   const { dom, start } = world();
   const thai = (n) => 'ที่'.repeat(n);
   thread(dom, 'big', { next: thai(1000), dest: thai(1000) });
@@ -157,7 +157,9 @@ test('the whole memory part stays within 2,000 characters with Thai text, cut on
   writeFileSync(dom('nodes', 'shop-x.md'), `---\nid: shop:x\ntype: shop\n---\n# x\n\n## Facts\n${facts}`);
   const before = readFileSync(dom('inbox.md'), 'utf8');
   const mem = start().trim();
-  assert.ok(mem.length > 1500, `memory part is used (${mem.length})`);
+  // B1: non-Latin text costs more tokens per character, so it is budgeted at 2 units a character.
+  const units = [...mem].reduce((n, c) => n + (c.codePointAt(0) < 0x80 ? 1 : 2), 0);
+  assert.ok(units > 1800 && units <= 2000, `memory part is ${units} units`);
   assert.ok([...mem].length <= 2000 && mem.length <= 2000, `memory part is ${[...mem].length} chars`);
   assert.ok(mem.endsWith('</onscope-memory>'), 'the cut keeps the closing tag');
   for (const m of mem.matchAll(/([\u0E00-\u0E7F]+)…/g)) assert.equal(m[1].length % 3, 0, `cut inside a grapheme: ${JSON.stringify(m[1].slice(-3))}`);
@@ -191,6 +193,6 @@ test('budget-check B3 measures the real resume injection from a full memory', ()
   assert.equal(res.code, 0, res.stderr);
   const m = /^B3 .*≤ 2,000 chars +(\d+) +(✅|⚠️)/m.exec(res.stdout);
   assert.ok(m, res.stdout);
-  assert.ok(Number(m[1]) > 1500 && Number(m[1]) <= 2000, m[1]);
+  assert.ok(Number(m[1]) > 900 && Number(m[1]) <= 2000, m[1]);
   assert.equal(m[2], '✅');
 });
