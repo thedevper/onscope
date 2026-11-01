@@ -26,6 +26,12 @@ export function verifyHash(password, stored) {
 }
 J
 git add -A; git commit -qm 'auth: login'
+# An origin to diff against (/security-review needs one): a local bare repo, hidden from status.
+git clone -q --bare . .origin.git
+echo .origin.git >> .git/info/exclude
+git remote add origin "$PWD/.origin.git"
+git push -q -u origin HEAD
+git remote set-head origin -a >/dev/null
 cat >> src/auth.js <<'J'
 
 // Password reset: look the account up by email before sending the reset link.
