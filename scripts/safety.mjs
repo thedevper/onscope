@@ -18,7 +18,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
-import { argsKey, bindMark, marked, propose, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, propose, readMarks, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { withLock } from '../skills/map/scripts/store.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -137,17 +137,18 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
 // UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
-export function confirmed(state, scope, line, value) {
+export function confirmed(state, scope, line, value, marks) {
   if (value === 'ask') return true;
   const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
-  return Boolean(last && last.to === value && marked(last, state.log));
+  return Boolean(last && last.to === value && marked(last, state.log, marks));
 }
 
 // The value of a line in the first scope that sets it (confirmed), else the default.
-export function effective(state, line, scopes, defs = defaults()) {
+// marks: read once by the caller (read lazily here, on the first switch that is set, when omitted).
+export function effective(state, line, scopes, defs = defaults(), marks) {
   for (const scope of scopes) {
     const value = state.switches?.[scope]?.[line];
-    if (VALUES.includes(value) && confirmed(state, scope, line, value)) return { value, scope };
+    if (VALUES.includes(value) && confirmed(state, scope, line, value, (marks ??= readMarks()))) return { value, scope };
   }
   return { value: defs[line], scope: 'default' };
 }
@@ -233,20 +234,21 @@ function show(args) {
     defs = defaults(readSettings().settings);
   } catch {}
   const scopes = scopesFor(cwd, {}, state);
+  const marks = readMarks(); // once for every line and scope below
   if (args.json) {
     // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
     // and for a repo at HOME), so the mod never resolves scopes itself.
     const toplevel = repoScope(cwd) && rev(cwd, ['--show-toplevel']);
-    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs)]));
+    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs, marks)]));
     console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));
     return;
   }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
-    const { value, scope } = effective(state, line, scopes, defs);
+    const { value, scope } = effective(state, line, scopes, defs, marks);
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
   }
-  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x) ? '' : ' (ignored: the owner did not confirm it)'}`));
+  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x, marks) ? '' : ' (ignored: the owner did not confirm it)'}`));
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
     console.log('History (newest last):');

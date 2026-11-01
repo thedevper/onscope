@@ -778,3 +778,13 @@ test('the prompt hook swallows only fs errors; any other failure leaves one stde
   assert.equal(lines.length, 1, res.stderr);
   assert.match(lines[0], /^onscope: confirming the safety request failed: .*locked/);
 });
+
+test('show reads the marks file once, however many lines and scopes it checks', () => {
+  const { repo, key, env, safetyFile, marksFile } = sandbox();
+  const switches = { global: { push: 'auto', commit: 'auto' }, [key]: { production: 'auto', 'secret-scan': 'off' } };
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: confirmedLog(switches) }));
+  writeFileSync(marksFile, marksFor(confirmedLog(switches)));
+  const res = node('safety.mjs', { ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'count-marks-reads.mjs')}` }, ['show', '--json', '--cwd', repo]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stderr, /marks-reads=1\n/);
+});
