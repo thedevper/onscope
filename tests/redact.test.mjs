@@ -169,3 +169,24 @@ test('the reviewer\'s round-4 secrets are dropped', () => {
   ];
   for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
 });
+
+test('a Thai password value holding = is still dropped; only a key=word field is exempt (verifier regression)', () => {
+  const J = (...p) => p.join('');
+  const secrets = [
+    J('รหัส', 'ผ่าน: dGVzdA=='), J('รหัส', 'ผ่าน คือ abc=def12'), J('รหัส', 'ผ่าน: P@ss=word1'), J('รหัส', 'ผ่าน db: c2VjcmV0MTIz='),
+    // field-name and URL exemptions do not cover a value that looks like a secret
+    J('secret', 'Name: S3cr3tVal!'), J('apiToken', 'Ref: S3cr3tVal!99'), J('token_', 'url: abc123def456'), J('db_pass', 'word_type: hunter22xx'),
+    J('pass', 'word: https://user:pw@host'),
+    J('pass', 'word: S3cret! # prod'), // a trailing comment still ends the value's line
+  ];
+  for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+  assert.equal(clean('ช่องรหัสผ่าน: type=password'), 'ช่องรหัสผ่าน: type=password');
+});
+
+test('"password is X" keeps describing words: -ed words and common adjectives (verifier)', () => {
+  const lines = [
+    'password is updated', 'the password is rotated', 'the password is visible', 'the password is secure', 'fix login so password is validated',
+    'a password is something', 'password was strongish', 'the password is long', 'password is valid', 'the password is invalid',
+  ];
+  for (const line of lines) assert.equal(clean(line), line, line);
+});
