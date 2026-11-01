@@ -1,16 +1,21 @@
 // The owner's yes for loosening a safety switch, carried by hooks Claude Code already runs:
-//   1. arm: the PreToolUse Bash hook (secret-scan.mjs) sees `safety.mjs preview` run and records
-//      the session it runs in (safety.pending.json).
-//   2. propose: preview names the request (scope, line, value, id) on that pending entry.
-//   3. confirmPrompt: the UserPromptSubmit hook (journal.mjs) reads the owner's next prompt in that
-//      session. A short yes adds a mark to safety.confirmed.json; any prompt clears the pending entry.
-//   4. takeMark: `set --yes` for auto or off needs an unused, recent mark for exactly that request.
-// Only Claude Code writes UserPromptSubmit input, from what a person typed; a tool result, a file or
-// a subagent never reaches it. Same-user code can still write these files (the known limit).
-import { mkdirSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+//   1. note: the PreToolUse Bash hook (secret-scan.mjs) sees the plain `node …/safety.mjs preview …`
+//      or `set …` call and records its session: preview arms that session, set leaves a one-shot
+//      token naming the session the set call runs in (safety.pending.json).
+//   2. propose: preview names the request (scope, line, value, id) on the session that armed it.
+//   3. confirmPrompt: the UserPromptSubmit hook (journal.mjs) reads that session's next prompt. It
+//      is a yes only when it is a short yes AND Claude's reply just before it showed that exact
+//      request (`<line> <value> <scope>` and its id). Any prompt clears the pending request.
+//   4. takeMark: `set --yes` for auto or off uses its token's session and needs an unused, recent
+//      mark from that same session for exactly that request.
+// UserPromptSubmit carries what was typed into the session: by the owner, or by a program typing
+// into it (an orchestrator driving a worker), which therefore counts as the owner. A tool result, a
+// file or a subagent's text never arrives there. Same-user code can still write these files.
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { shellWords } from './shell-words.mjs';
 
 export const pendingPath = () => join(dataDir(), 'safety.pending.json');
 export const marksPath = () => join(dataDir(), 'safety.confirmed.json');
@@ -23,51 +28,108 @@ const read = (path) => {
     return {};
   }
 };
-export const readMarks = () => (Array.isArray(read(marksPath()).marks) ? read(marksPath()).marks : []);
+const pending = () => {
+  const p = read(pendingPath());
+  return { sessions: p.sessions && typeof p.sessions === 'object' ? p.sessions : {}, sets: p.sets && typeof p.sets === 'object' ? p.sets : {} };
+};
 const write = (path, value) => {
   mkdirSync(dirname(path), { recursive: true });
   writeJsonAtomic(path, value);
 };
+const save = (p) => (Object.keys(p.sessions).length || Object.keys(p.sets).length ? write(pendingPath(), p) : rmSync(pendingPath(), { force: true }));
+export const readMarks = () => (Array.isArray(read(marksPath()).marks) ? read(marksPath()).marks : []);
 const same = (a, b) => a?.scope === b.scope && a?.line === b.line && a?.to === b.to;
+// The words after preview/set, as one key: the hook sees them in the command, the script in argv.
+export const argsKey = (words) => JSON.stringify(words);
 
-export function arm(input) {
+export function note(input) {
+  const sid = input?.session_id;
   const command = input?.tool_input?.command;
-  if (!input?.session_id || typeof command !== 'string' || !/safety\.mjs['"]?\s+preview\s/.test(command)) return;
-  write(pendingPath(), { session: input.session_id, armed: Date.now() });
+  if (!sid || typeof command !== 'string') return;
+  const cmds = shellWords(command);
+  const w = cmds[0]?.w.map((x) => x.t) ?? [];
+  if (cmds.length !== 1 || w[0] !== 'node' || basename(w[1] ?? '') !== 'safety.mjs' || !/^(preview|set)$/.test(w[2] ?? '')) return;
+  const p = pending();
+  if (w[2] === 'preview') p.sessions[sid] = { armed: Date.now(), args: argsKey(w.slice(3)) };
+  else p.sets[argsKey(w.slice(3))] = { session: sid, at: Date.now() };
+  save(p);
 }
 
-// True when a session armed this preview in the last minute, so the owner's next yes can confirm it.
-export function propose(request) {
-  const p = read(pendingPath());
-  if (!p.session || !(Date.now() - p.armed < 60_000)) return false;
-  write(pendingPath(), { ...p, request, at: Date.now() });
+// True when a session armed this preview (same words) in the last minute, so that session's next
+// prompt can confirm it.
+export function propose(request, args) {
+  const p = pending();
+  const [sid] = Object.entries(p.sessions).filter(([, e]) => e.args === args && Date.now() - e.armed < 60_000).sort(([, a], [, b]) => b.armed - a.armed)[0] ?? [];
+  if (!sid) return false;
+  p.sessions[sid] = { ...p.sessions[sid], request, at: Date.now() };
+  save(p);
   return true;
 }
 
 const YES = new Set(['yes', 'y', 'yep', 'yeah', 'ok', 'okay', 'sure', 'confirm', 'confirmed', 'apply', 'apply it', 'do it', 'go ahead', 'yes please', 'ใช่', 'ยืนยัน', 'ตกลง', 'โอเค', 'ได้', 'ได้เลย', 'เอา', 'เอาเลย']);
 export const isYes = (prompt) => YES.has(String(prompt ?? '').toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim());
 
-export function confirmPrompt(input) {
-  const p = read(pendingPath());
-  if (!p.request || p.session !== input?.session_id) return;
-  rmSync(pendingPath(), { force: true });
-  if (!(Date.now() - p.at < WINDOW) || !isYes(input.prompt)) return;
-  write(marksPath(), { marks: [...readMarks(), { ...p.request, at: new Date().toISOString() }].slice(-200) });
+// Claude's last reply in a transcript (JSONL): the text of the assistant entries in the last turn
+// that has any, a turn starting at each prompt typed into the session (not a tool result).
+export function lastReply(path) {
+  let text = '';
+  try {
+    text = readFileSync(path, 'utf8').slice(-4 * 1024 * 1024);
+  } catch {
+    return '';
+  }
+  let turn = [];
+  let last = [];
+  for (const line of text.split('\n')) {
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const content = e?.message?.content;
+    if (e?.type === 'user' && (typeof content === 'string' || (Array.isArray(content) && !content.some((b) => b?.type === 'tool_result')))) turn = [];
+    else if (e?.type === 'assistant' && Array.isArray(content)) {
+      turn.push(...content.filter((b) => b?.type === 'text').map((b) => String(b.text)));
+      if (turn.length) last = turn;
+    }
+  }
+  return last.join('\n');
 }
 
-// The unused mark for this request, marked used; waits up to 3 s while a matching request is
-// still pending (the UserPromptSubmit hook runs async). Undefined when the owner did not say yes.
-export function takeMark(request) {
+export function confirmPrompt(input) {
+  const sid = input?.session_id;
+  const p = pending();
+  const entry = p.sessions[sid];
+  if (!entry?.request) return;
+  delete p.sessions[sid];
+  save(p);
+  const r = entry.request;
+  const reply = lastReply(input.transcript_path);
+  if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
+  write(marksPath(), { marks: [...readMarks(), { ...r, session: sid, at: new Date().toISOString() }].slice(-200) });
+}
+
+// The unused mark for this request from the session the set call runs in (its one-shot token),
+// marked used; waits up to 3 s while that session's matching request is still pending (the
+// UserPromptSubmit hook runs async). Undefined when there is no token or no yes from that session.
+export function takeMark(request, args) {
+  const p = pending();
+  const token = p.sets[args];
+  if (!token) return undefined;
+  delete p.sets[args];
+  save(p);
+  if (!(Date.now() - token.at < 60_000)) return undefined;
   const until = Date.now() + 3000;
   for (;;) {
     const marks = readMarks();
-    const k = marks.findIndex((m) => same(m, request) && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
+    const k = marks.findIndex((m) => same(m, request) && m.session === token.session && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
     if (k >= 0) {
       marks[k] = { ...marks[k], used: true };
       write(marksPath(), { marks });
       return marks[k];
     }
-    if (Date.now() > until || !same(read(pendingPath()).request, request)) return undefined;
+    if (Date.now() > until || !same(pending().sessions[token.session]?.request, request)) return undefined;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }
 }

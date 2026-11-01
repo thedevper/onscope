@@ -172,3 +172,30 @@ test('brew, apt, man, which, npm and pip naming git never scan; npm exec git doe
   for (const cmd of ['brew info git', 'brew install git', 'apt-get install git', 'man git', 'which git', 'npm i git', 'pip install git']) assert.equal(scan(cmd).stdout, '', cmd);
   asks(scan('npm exec -- git commit -m x'), 'npm exec runs git');
 });
+
+test('interpreter code that names git (python -c, node -e, perl, ruby, bun, deno) scans everything', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of [
+    `python3 -c "import subprocess; subprocess.run(['git', 'commit', '-m', 'x'])"`,
+    `node -e "require('child_process').execSync('git push')"`,
+    `perl -e 'system("git", "commit", "-m", "x")'`,
+    `ruby -e 'system("git commit -m x")'`,
+    `bun -e "Bun.spawnSync(['git', 'push'])"`,
+    `deno eval "new Deno.Command('git', { args: ['push'] }).outputSync()"`,
+  ]) asks(scan(cmd), cmd);
+  assert.equal(scan('python3 -c "print(1)"').stdout, '');
+});
+
+test('every output redirect earlier in the line is a write the scan cannot see (> >> >| &> &>>)', () => {
+  for (const op of ['>', '>>', '>|', '&>', '&>>']) {
+    const { stage, scan } = sandbox();
+    stage('ok.txt', 'fine\n');
+    const res = scan(`echo key ${op} new.txt; git commit -m x`);
+    assert.equal(res.decision, 'ask', op);
+    assert.match(res.reason, /writes files the scan cannot see/, op);
+  }
+  const { stage, scan } = sandbox();
+  stage('ok.txt', 'fine\n');
+  for (const cmd of ['git status 2>&1 | head; git commit -m x', 'git log >/dev/null; git commit -m x', 'git commit -m x |& tee /dev/null']) assert.equal(scan(cmd).stdout, '', cmd);
+});

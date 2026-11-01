@@ -14,7 +14,8 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { readStdin } from './lib/io.mjs';
 import { settingsPath } from './lib/paths.mjs';
-import { arm } from './safety-confirm.mjs';
+import { note } from './safety-confirm.mjs';
+import { shellWords } from './shell-words.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
 // The scanner owns its patterns: vendor-prefixed shapes, then key = value, Bearer and a YAML key
@@ -66,75 +67,11 @@ const WRAPPERS = { command: null, rtk: null, builtin: null, exec: /^-a$/, nohup:
 // Programs that only name git as an argument (search it, document it, install it); they never run it.
 const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'info', 'whatis', 'which', 'type', 'whereis', 'help', 'brew', 'port', 'apt', 'apt-get', 'dnf', 'yum', 'apk', 'npm', 'yarn', 'pnpm', 'pip', 'pip3']);
 const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'install', 'dd', 'unzip', 'tar', 'scp']);
-// git itself, or a git-core binary (git-commit, git-push) that runs the same step.
-const gitWord = (t) => /^git(-[a-z-]+)?$/.test(basename(t)) || /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
-
-// Split a shell line into simple commands, each a list of words { t: text without quotes,
-// dyn: holds an unquoted or double-quoted $ or backtick }. Quotes and $( ) nesting are honoured.
-export function segments(command) {
-  const segs = [];
-  let words = [];
-  let word = null;
-  let raw = '';
-  let q = '';
-  let depth = 0;
-  const end = () => {
-    if (word) words.push(word);
-    word = null;
-  };
-  const cut = () => {
-    end();
-    if (words.length) segs.push({ words, raw: raw.trim() });
-    words = [];
-    raw = '';
-  };
-  for (let k = 0; k < command.length; k++) {
-    const c = command[k];
-    const two = command.slice(k, k + 2);
-    if (!q && depth === 0 && ['&&', '||', ';;', '|&'].includes(two)) {
-      cut();
-      k++;
-      continue;
-    }
-    if (!q && depth === 0 && /[;&|\n]/.test(c)) {
-      cut();
-      continue;
-    }
-    raw += c;
-    if (q === "'") {
-      if (c === "'") q = '';
-      else word.t += c;
-      continue;
-    }
-    if (c === '\\' && k + 1 < command.length) {
-      word ??= { t: '', dyn: false };
-      word.t += command[++k];
-      raw += command[k];
-      continue;
-    }
-    if (c === '$' || c === '`') {
-      word ??= { t: '', dyn: false };
-      word.dyn = true;
-      if (two === '$(') depth++;
-    }
-    if (c === ')' && depth > 0) depth--;
-    if (q === '"') {
-      if (c === '"') q = '';
-      else word.t += c;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      word ??= { t: '', dyn: false };
-      q = c;
-    } else if (/\s/.test(c) && depth === 0) end();
-    else {
-      word ??= { t: '', dyn: false };
-      word.t += c;
-    }
-  }
-  cut();
-  return segs;
-}
+// git itself, or a git-core binary (git-commit, git-push) that runs the same step, as a word or
+// inside one (a path, a shell string).
+const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
+// Interpreters whose code string (-c, -e, eval) can run git without naming it as a shell word.
+const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
 
 // Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
 // flag on a wrapper, env -S and similar make the segment uncertain.
@@ -204,11 +141,16 @@ export function gitActions(command, cwd) {
   let unsure = false;
   // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
   const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
-  for (const seg of segments(command)) {
+  let carry = '';
+  for (const seg of shellWords(command)) {
+    // A redirect on a git command writes after it, so it blinds only the steps after that one.
+    blind ||= carry;
+    carry = '';
+    const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
     const env = {};
-    const u = unwrap(seg.words, env);
+    const u = unwrap(seg.w, env);
     const ctx = { dir, env };
-    const anyGit = seg.words.some((x) => gitWord(x.t));
+    const anyGit = seg.w.some((x) => gitWord(x.t)) || /\bgit\b/.test(seg.body);
     const uncertain = () => actions.push({ kind: 'any', ctx: { dir, env: {} }, force });
     if (u.uncertain) {
       if (anyGit || unsure) uncertain();
@@ -237,10 +179,12 @@ export function gitActions(command, cwd) {
     }
     if (prog.dyn || name !== 'git') {
       const safe = KNOWN_SAFE.has(name) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
-      if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || (anyGit && !safe)) uncertain();
-      else if (/(^|[^<&0-9])>(?![>&]?\s*\/dev\/null)/.test(seg.raw.replace(/'[^']*'|"[^"]*"/g, '')) || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
+      const code = INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t));
+      if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
+      else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
       continue;
     }
+    if (writes) carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
     let args = w.slice(1);
     let sub;
     let bad = false;
@@ -276,7 +220,7 @@ export function gitActions(command, cwd) {
         bad = true;
         break;
       }
-      args = [...segments(alias)[0].words, ...args];
+      args = [...(shellWords(alias)[0]?.w ?? []), ...args];
     }
     if (bad || (unsure && (sub === 'commit' || sub === 'push'))) {
       uncertain();
@@ -513,9 +457,9 @@ function main(input) {
 
 try {
   const input = await readStdin();
-  // A safety.mjs preview run in this session: the owner's next prompt may confirm it.
+  // A safety.mjs preview or set run in this session: preview arms it, set leaves its token.
   try {
-    arm(input);
+    note(input);
   } catch {}
   main(input);
 } catch (err) {

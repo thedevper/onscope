@@ -1,7 +1,7 @@
 // Safety switches: one value per safety line per scope, kept in <data dir>/safety.json with a
 // log of every change, and mirrored into the user's settings.json (diff first, --yes to write).
 //
-//   node scripts/safety.mjs show [--cwd <dir>]
+//   node scripts/safety.mjs show [--json] [--cwd <dir>]
 //   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
 //   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
 //
@@ -11,14 +11,14 @@
 // other ways of writing safety.json, and this script runs only as the plugin's own file. A
 // --source other than "owner" (tool output, a peer, a worker) is refused here as well.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
-import { marked, propose, takeMark } from './safety-confirm.mjs';
+import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
 import { LINES, VALUES } from './safety-lines.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
@@ -200,6 +200,7 @@ function parseArgs(argv) {
   for (let k = 0; k < argv.length; k++) {
     const a = argv[k];
     if (a === '--yes') args.yes = true;
+    else if (a === '--json') args.json = true;
     else if (['--scope', '--source', '--cwd'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
@@ -215,6 +216,14 @@ function show(args) {
     defs = defaults(readSettings().settings);
   } catch {}
   const scopes = scopesFor(cwd, {}, state);
+  if (args.json) {
+    // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
+    // and for a repo at HOME), so the mod never resolves scopes itself.
+    const toplevel = repoScope(cwd) && rev(cwd, ['--show-toplevel']);
+    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs)]));
+    console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));
+    return;
+  }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
     const { value, scope } = effective(state, line, scopes, defs);
@@ -249,7 +258,7 @@ function scopeKey(args) {
   throw new Error(`unknown scope "${scope}" (use global, repo, repo:<folder> or domain:<domain>)`);
 }
 
-function set(args, write) {
+function set(args, write, key) {
   if (args.source !== undefined && args.source !== 'owner') {
     console.error(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
     process.exit(2);
@@ -279,10 +288,10 @@ function set(args, write) {
     return;
   }
   const at = isoNow();
-  let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd() })).digest('hex').slice(0, 16);
+  let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   const loosens = value !== 'ask';
   if (write && loosens) {
-    const mark = takeMark({ scope, line, to: value });
+    const mark = takeMark({ scope, line, to: value }, key);
     if (!mark) {
       console.error(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
       process.exit(2);
@@ -300,7 +309,10 @@ function set(args, write) {
   if (unread) console.log(`The settings diff could not be shown: ${path} could not be read (${unread.code ?? unread.message}).`);
   else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
   if (!write) {
-    if (loosens) console.log(propose({ request, scope, line, to: value }) ? '\nThe owner confirms when they answer yes as their next message; only then run set.' : '\nThis preview did not run inside a Claude Code session, so no answer yes can confirm it.');
+    if (loosens) {
+      const asked = propose({ request, scope, line, to: value }, key);
+      console.log(asked ? `\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})` : '\nThis preview did not run inside a Claude Code session, so no answer yes can confirm it.');
+    }
     console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
     return;
   }
@@ -332,7 +344,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const args = parseArgs(process.argv.slice(2));
     const cmd = args._.shift();
     if (cmd === 'show') show(args);
-    else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes);
+    else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes, argsKey(process.argv.slice(3)));
     else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
   } catch (err) {
     console.error(`onscope safety: ${err.message}. Nothing was written.`);

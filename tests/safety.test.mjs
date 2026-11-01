@@ -15,17 +15,31 @@ const node = (script, env, args = [], input = '') => {
   const res = spawnSync(process.execPath, [join(ROOT, 'scripts', script), ...args], { env: { PATH: process.env.PATH, ...env }, input, encoding: 'utf8' });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };
 };
+// The Bash call as Claude Code runs it: the PreToolUse entry of hooks.json sees it first.
+const sh = (words) => words.map((w) => `'${w.replace(/'/g, `'\\''`)}'`).join(' ');
+const hookSees = (env, session, command) => runEntry({ env, input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: env.HOME || '/', tool_name: 'Bash', tool_input: { command } }) });
 function arm(env, args, session) {
-  const command = `node '${join(ROOT, 'scripts', 'safety.mjs')}' preview ${args.join(' ')}`;
-  runEntry({ env, input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: env.HOME || '/', tool_name: 'Bash', tool_input: { command } }) });
+  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
   return node('safety.mjs', env, ['preview', ...args]);
 }
-const say = (env, session, prompt) => node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME || '/', prompt }));
+function setAs(env, session, args) {
+  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+  return node('safety.mjs', env, ['set', ...args, '--yes']);
+}
+// A transcript as Claude Code keeps it (JSONL): the owner's request, then Claude's reply `text`.
+function transcript(text) {
+  const file = join(tempDir(), 'transcript.jsonl');
+  const lines = [{ type: 'user', message: { role: 'user', content: 'stop asking about this' } }, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } }];
+  writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  return file;
+}
+const say = (env, session, prompt, transcriptPath) => node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME || '/', prompt, transcript_path: transcriptPath }));
+// Claude shows the owner the preview, the owner answers yes, Claude runs set.
 function ownerSet(env, ...args) {
   const session = `test-session-${++sessions}`;
-  arm(env, args, session);
-  say(env, session, 'yes');
-  return node('safety.mjs', env, ['set', ...args, '--yes']);
+  const pre = arm(env, args, session);
+  say(env, session, 'yes', transcript(pre.stdout));
+  return setAs(env, session, args);
 }
 
 const PUSH_ASK = 'Bash(git push *)';
@@ -314,28 +328,76 @@ test('set refuses to loosen a line until the owner answers yes in the session th
   const args = ['push', 'auto', '--scope', 'global'];
   const pre = arm(env, args, 'session-a');
   assert.match(pre.stdout, /answer yes/);
-  say(env, 'session-b', 'yes');
-  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'a yes typed in another session confirms nothing');
-  arm(env, args, 'session-a');
-  say(env, 'session-a', 'what does this change?');
-  say(env, 'session-a', 'yes');
-  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'only the very next prompt counts');
-  arm(env, args, 'session-a');
-  say(env, 'session-a', 'yes');
-  assert.equal(safetyCli('set', 'push', 'off', '--scope', 'global', '--yes').code, 2, 'the yes is for the previewed value only');
-  const ok = safetyCli('set', ...args, '--yes');
+  say(env, 'session-b', 'yes', transcript(pre.stdout));
+  assert.equal(setAs(env, 'session-b', args).code, 2, 'a yes typed in another session confirms nothing');
+  const again = arm(env, args, 'session-a');
+  say(env, 'session-a', 'what does this change?', transcript(again.stdout));
+  say(env, 'session-a', 'yes', transcript(again.stdout));
+  assert.equal(setAs(env, 'session-a', args).code, 2, 'only the very next prompt counts');
+  const last = arm(env, args, 'session-a');
+  say(env, 'session-a', 'yes', transcript(last.stdout));
+  assert.equal(setAs(env, 'session-a', ['push', 'off', '--scope', 'global']).code, 2, 'the yes is for the previewed value only');
+  const ok = setAs(env, 'session-a', args);
   assert.equal(ok.code, 0, ok.stderr);
   assert.match(safetyCli('show').stdout, /push +auto +\(global\)/);
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes').code, 0, 'tightening needs no yes');
-  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'a yes is used once');
+  assert.equal(setAs(env, 'session-a', args).code, 2, 'a yes is used once');
+});
+
+test('a yes counts only when the reply just before it showed that exact request', () => {
+  const { env, safetyCli } = sandbox();
+  const args = ['push', 'auto', '--scope', 'global'];
+  arm(env, args, 's');
+  say(env, 's', 'yes', transcript('Shall I run the tests now?'));
+  assert.equal(setAs(env, 's', args).code, 2, 'a yes to an unrelated question');
+  const older = arm(env, args, 's');
+  const pre = arm(env, args, 's');
+  assert.notEqual(older.stdout, pre.stdout, 'each preview names its own request');
+  say(env, 's', 'yes', transcript(older.stdout));
+  assert.equal(setAs(env, 's', args).code, 2, 'a yes to an older preview');
+  const shown = arm(env, args, 's');
+  say(env, 's', 'yes', transcript(shown.stdout));
+  assert.equal(setAs(env, 's', args).code, 0);
+  assert.match(safetyCli('show').stdout, /push +auto +\(global\)/);
+});
+
+test("a yes in another session (a worker, a nested claude) is never used by this session's set", () => {
+  const { env, safetyCli } = sandbox();
+  const args = ['rm-trash', 'off'];
+  const pre = arm(env, args, 'worker');
+  say(env, 'worker', 'yes', transcript(pre.stdout));
+  assert.equal(setAs(env, 'parent', args).code, 2, 'the parent cannot use the worker yes');
+  assert.equal(safetyCli('set', ...args, '--yes').code, 2, 'set run outside a hooked Bash call has no session');
+  assert.equal(setAs(env, 'worker', args).code, 0, 'the worker can');
+});
+
+test('parallel previews in two sessions keep their own pending requests', () => {
+  const { env, safetyCli } = sandbox();
+  const a = arm(env, ['rm-trash', 'off'], 'A');
+  arm(env, ['push', 'auto', '--scope', 'global'], 'B');
+  say(env, 'A', 'yes', transcript(a.stdout));
+  assert.equal(setAs(env, 'A', ['rm-trash', 'off']).code, 0);
+  assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/);
+});
+
+test('show --json gives the values in force and the repo top folder (none for a repo at HOME)', () => {
+  const { home, repo, safetyCli } = sandbox();
+  const inRepo = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.equal(inRepo.top, realpathSync.native(repo));
+  assert.deepEqual(inRepo.lines['rm-trash'], { value: 'ask', scope: 'default' });
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).top, null);
+  gitq('init', '-q', home);
+  const notes = join(home, 'notes');
+  mkdirSync(notes);
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', notes).stdout).top, null);
 });
 
 test('Thai and short English yes answers confirm; anything longer does not', () => {
   for (const [prompt, ok] of [['ใช่', true], ['ยืนยันครับ', true], ['OK.', true], ['yes please', true], ['yes, and also delete the logs', false], ['no', false]]) {
-    const { env, safetyCli } = sandbox();
-    arm(env, ['rm-trash', 'off'], 's');
-    say(env, 's', prompt);
-    assert.equal(safetyCli('set', 'rm-trash', 'off', '--yes').code, ok ? 0 : 2, prompt);
+    const { env } = sandbox();
+    const pre = arm(env, ['rm-trash', 'off'], 's');
+    say(env, 's', prompt, transcript(pre.stdout));
+    assert.equal(setAs(env, 's', ['rm-trash', 'off']).code, ok ? 0 : 2, prompt);
   }
 });
 
