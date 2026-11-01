@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { withLock } from '../skills/map/scripts/store.mjs';
 import { shellWords } from './shell-words.mjs';
 
 export const pendingPath = () => join(dataDir(), 'safety.pending.json');
@@ -47,6 +48,17 @@ function loadMarks() {
     return { marks: Array.isArray(v?.marks) ? v.marks : [] };
   } catch (err) {
     return { error: err };
+  }
+}
+// The requests the safety log names: the log (safety.json, read as safety.mjs reads it, which this file
+// cannot import) is the authority for a live switch, so its marks outlive a lost `used` flag. Null when
+// the log cannot be read: then no mark is trimmed.
+function loggedRequests() {
+  try {
+    const log = readJsonStrict(join(dataDir(), 'safety.json'))?.log;
+    return new Set((Array.isArray(log) ? log : []).map((e) => e?.request));
+  } catch {
+    return null;
   }
 }
 const refuse = (error, what) => console.error(`onscope safety: ${error.message}; ${what}. Fix or remove the file; the owner confirms again.`);
@@ -136,12 +148,16 @@ export function confirmPrompt(input) {
   const reply = lastReply(input.transcript_path);
   if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
   if (orchestrated(sid)) return;
-  // A used mark is the lasting proof of a switch (safety.mjs confirmed), so it is never trimmed; an
-  // unused mark past the window can no longer be taken and goes.
-  const { marks, error } = loadMarks();
-  if (error) return refuse(error, 'no yes was recorded');
-  const live = marks.filter((m) => m.used || Date.now() - Date.parse(m.at) < WINDOW);
-  write(marksPath(), { marks: [...live, { ...r, session: sid, at: new Date().toISOString() }] });
+  // A mark is the lasting proof of a switch (safety.mjs confirmed), so it is never trimmed while it is used
+  // or a safety.json log entry carries its request; an unused, unlogged mark past the window can no
+  // longer be taken and goes. The read-modify-write runs under a lock so no update is lost.
+  withLock(marksPath(), () => {
+    const { marks, error } = loadMarks();
+    if (error) return refuse(error, 'no yes was recorded');
+    const logged = loggedRequests();
+    const live = marks.filter((m) => !logged || m.used || logged.has(m.request) || Date.now() - Date.parse(m.at) < WINDOW);
+    write(marksPath(), { marks: [...live, { ...r, session: sid, at: new Date().toISOString() }] });
+  });
 }
 
 // The unused mark for this request from the session the set call runs in (its one-shot token),
@@ -156,14 +172,16 @@ export function takeMark(request, args) {
   if (!(Date.now() - token.at < 60_000)) return undefined;
   const until = Date.now() + 3000;
   for (;;) {
-    const { marks, error } = loadMarks();
-    if (error) return void refuse(error, 'no mark was taken');
-    const k = marks.findIndex((m) => same(m, request) && m.session === token.session && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
-    if (k >= 0) {
+    const taken = withLock(marksPath(), () => {
+      const { marks, error } = loadMarks();
+      if (error) return refuse(error, 'no mark was taken');
+      const k = marks.findIndex((m) => same(m, request) && m.session === token.session && !m.used && Date.now() - Date.parse(m.at) < WINDOW);
+      if (k < 0) return undefined;
       marks[k] = { ...marks[k], used: true };
       write(marksPath(), { marks });
       return marks[k];
-    }
+    });
+    if (taken) return taken;
     if (Date.now() > until || !same(pending().sessions[token.session]?.request, request)) return undefined;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
   }

@@ -493,3 +493,30 @@ test('a marks file that exists but does not parse is never overwritten: the yes 
   assert.equal(readFileSync(marksFile, 'utf8'), junk);
   assert.equal(existsSync(safetyFile), false, 'nothing was switched');
 });
+
+test('a mark whose used flag was lost is still kept while the safety log names its request', () => {
+  const { repo, key, marksFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  const marks = load(marksFile).marks;
+  assert.equal(marks.length, 1);
+  // A lost update reset `used`, and the mark is older than the 15 minute window.
+  const [{ used, ...lost }] = marks;
+  assert.equal(used, true);
+  writeFileSync(marksFile, JSON.stringify({ marks: [{ ...lost, at: '2026-01-01T00:00:00.000Z' }] }));
+  assert.equal(owner('push', 'auto', '--scope', 'global').code, 0);
+  assert.ok(load(marksFile).marks.some((m) => m.request === lost.request), 'the logged request keeps its mark');
+  const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: key });
+});
+
+test('the marks file is written under a lock: a held lock stops a yes from being recorded', () => {
+  const { repo, env, marksFile } = sandbox();
+  mkdirSync(join(marksFile, '..'), { recursive: true });
+  writeFileSync(`${marksFile}.lock`, `${process.pid} held-by-the-test`);
+  const lockedEnv = { ...env, ONSCOPE_LOCK_WAIT_MS: '300' };
+  const session = 'test-session-locked';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(lockedEnv, args, session);
+  say(lockedEnv, session, 'yes', transcript(pre.stdout));
+  assert.equal(existsSync(marksFile), false, 'no mark was written while the lock was held');
+});
