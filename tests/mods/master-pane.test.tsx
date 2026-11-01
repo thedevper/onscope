@@ -67,7 +67,10 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string } = {}) {
+  const live = { agents: o.agents ?? AGENTS }
+  const fillModes: (string | undefined)[] = []
+  let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
   const writes: { path: string; text: string }[] = []
   const runs: string[][] = []
@@ -98,7 +101,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   on('prompt.fill', (_, e) => {
     fills.push(e.text)
+    fillModes.push(e.mode)
     return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('prompt.read', () => ({ value: { text: o.draft ?? '', cursor: (o.draft ?? '').length } }) as never)
+  on('ui.invalidate', (_, e, next) => {
+    invalidates++
+    return next(e)
   })
   on('ui.copy', (_, e) => {
     copies.push(e.text)
@@ -125,7 +134,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (!f || 'unreadable' in f) throw new Error(`EACCES ${e.path}`)
     return { value: f.text }
   })
-  on('fs.exists', (_, e) => ({ value: e.path in files || Object.keys(files).some(p => p.startsWith(`${e.path}/`)) }))
+  on('fs.exists', (_, e) => ({ value: !(o.hideDecisions && e.path.endsWith('.decision')) && (e.path in files || Object.keys(files).some(p => p.startsWith(`${e.path}/`))) }))
   on('fs.write', (_, e) => {
     writes.push({ path: e.path, text: e.text })
     files[e.path] = { text: e.text, mtimeMs: NOW }
@@ -153,12 +162,25 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       delete files[from]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
-    if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(o.agents ?? AGENTS), stderr: '' } } as never
+    if (e.argv[0] === '/bin/ln') {
+      // A hard link: refuses an existing target, so a decision is never overwritten.
+      const [, from, to] = e.argv
+      const f = from === undefined ? undefined : files[from]
+      if (!f || !to || to in files) return { value: { exitCode: 1, stdout: '', stderr: 'ln: File exists' } } as never
+      files[to] = f
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
+    if (e.argv[0] === '/bin/rm') {
+      const target = e.argv.at(-1)
+      if (target) delete files[target]
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
+    if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { clock, writes, runs, toasts, tools, listed, store, decisions, files, statuses, fills, copies }
+  return { clock, writes, runs, toasts, tools, listed, store, decisions, files, statuses, fills, copies, fillModes, live, invalidates: () => invalidates }
 }
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
@@ -210,6 +232,9 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   const ui = await $.ui.mount(pane('terminal'))
   const allow = (await buttons(ui)).find(b => b.key?.startsWith('allow-'))
   expect(allow?.props.variant).toBe('primary')
+  // No Allow hotkey: a key pressed as the first card leaves would land on the next one. Deny keeps 2.
+  expect(allow?.props.hotkey).toBeUndefined()
+  expect((await buttons(ui)).find(b => b.key?.startsWith('deny-'))?.props.hotkey).toBe('2')
   expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ')
   expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
   await ui.press({ key: 'allow-1793471160963-31327' })
@@ -220,7 +245,12 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   const tmp = w.writes[0]?.path ?? ''
   expect(tmp.startsWith(`${QUEUE}/.`)).toBe(true)
   expect(tmp.endsWith('.tmp')).toBe(true)
-  expect(w.runs.filter(r => r[0] === '/bin/mv')).toEqual([['/bin/mv', '-f', tmp, `${QUEUE}/1793471160963-31327.decision`]])
+  // A hard link never overwrites a decision already there; the temp file is removed after.
+  expect(w.runs.filter(r => r[0] === '/bin/ln' || r[0] === '/bin/mv' || r[0] === '/bin/rm')).toEqual([
+    ['/bin/ln', tmp, `${QUEUE}/1793471160963-31327.decision`],
+    ['/bin/rm', '-f', tmp],
+  ])
+  expect(tmp in w.files).toBe(false)
   // Decided: the card keeps no buttons, so a second press cannot write again.
   expect(await buttons(ui)).toEqual([])
   await ui.unmount()
@@ -244,6 +274,26 @@ const DESTRUCTIVE: [string, Record<string, unknown>][] = [
   ['write outside the clone', { tool: 'Write', input: { file_path: '/work/shop-demo-api/handlers/x.go', content: 'x' } }],
   ['redirect outside the clone', { input: { command: 'echo hi > /etc/hosts' } }],
   ['an unknown tool', { tool: 'mcp__db__query', input: { sql: 'select 1' } }],
+  ['timeout wrapper with a value: git clean', { input: { command: 'timeout 60 git clean -fdx' } }],
+  ['nice -n wrapper: git stash clear', { input: { command: 'nice -n 5 git stash clear' } }],
+  ['timeout wrapper: truncate', { input: { command: 'timeout 5 truncate -s0 x' } }],
+  ['timeout wrapper: dd', { input: { command: 'timeout 5 dd if=/dev/zero of=disk.img bs=1m count=1' } }],
+  ['python3 -c', { input: { command: `python3 -c "import shutil; shutil.copy('a','b')"` } }],
+  ['node -e', { input: { command: `node -e "require('fs').writeFileSync('a','b')"` } }],
+  ['node --eval', { input: { command: `node --eval "console.log(1)"` } }],
+  ['perl -e', { input: { command: `perl -e 'print 1'` } }],
+  ['ruby -e', { input: { command: `ruby -e 'puts 1'` } }],
+  ['php -r', { input: { command: `php -r 'echo 1;'` } }],
+  ['deno eval', { input: { command: `deno eval 'console.log(1)'` } }],
+  ['unlink( in code', { input: { command: `make clean-files ARGS="unlink(x)"` } }],
+  ['push :main', { input: { command: 'git push origin :main' } }],
+  ['checkout .', { input: { command: 'git checkout .' } }],
+  ['checkout -f', { input: { command: 'git checkout -f main' } }],
+  ['switch -f', { input: { command: 'git switch -f main' } }],
+  ['switch --discard-changes', { input: { command: 'git switch --discard-changes main' } }],
+  ['cp to a relative path outside the clone', { input: { command: 'cp x ../../y' } }],
+  ['a hidden bidi character', { input: { command: 'echo safe \u202e; npm test' } }],
+  ['a command too long to draw whole', { input: { command: `echo ${'a'.repeat(9000)}` } }],
 ]
 
 for (const [name, o] of DESTRUCTIVE) {
@@ -261,6 +311,7 @@ for (const [name, o] of DESTRUCTIVE) {
     expect(w.decisions()).toEqual({})
     expect(w.writes).toEqual([])
     expect(await label(ui, 'allow-1793471160963-31327')).toBe('ยืนยันอนุมัติ')
+    await w.clock.advance(600)
     await ui.press({ key: 'allow-1793471160963-31327' })
     expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
     await ui.unmount()
@@ -594,4 +645,157 @@ test('the status line shows the waiting count beside the band\'s save mark, thro
   await w.clock.advance(1_000)
   await w.clock.settle()
   expect(w.statuses.at(-1)).toBe(save)
+})
+
+test('a long command is drawn whole, wrapped, with control and bidi characters stripped', async ($, on) => {
+  const long = `npm run build -- --filter=${'pkg-'.repeat(60)}end && echo TAIL-SEEN`
+  world(on, { ...request({ input: { command: `${long}\u0007` } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 80))
+  const all = await texts(ui)
+  expect(all).toContain(long)
+  expect(all).not.toContain('\u0007')
+  expect(all).not.toMatch(/…/)
+  await ui.unmount()
+})
+
+test('two quick presses on a destructive Allow write nothing; a confirm within 500 ms is ignored', async ($, on) => {
+  const w = world(on, { ...request({ input: { command: 'rm -rf build' } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await Promise.all([ui.press({ key: 'allow-1793471160963-31327' }), ui.press({ key: 'allow-1793471160963-31327' })])
+  expect(w.decisions()).toEqual({})
+  expect(await label(ui, 'allow-1793471160963-31327')).toBe('ยืนยันอนุมัติ')
+  await ui.press({ key: 'allow-1793471160963-31327' }) // armed, but less than 500 ms ago
+  expect(w.decisions()).toEqual({})
+  await w.clock.advance(600)
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
+  await ui.unmount()
+})
+
+test('drawn destructive stays destructive at the press, even if the registry changes meanwhile', async ($, on) => {
+  // Drawn with no worker on record: a Write cannot be judged inside a clone, so it is destructive.
+  const w = world(on, { ...request({ tool: 'Write', input: { file_path: `${CLONE}/a.go`, content: 'x' } }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  Object.assign(w.files, workers()) // now the Write would be inside the clone
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('a decision that appears meanwhile is never overwritten, and the temp file is removed', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), [`${QUEUE}/1793471160963-31327.decision`]: { text: 'deny', mtimeMs: NOW } }, { hideDecisions: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': 'deny' })
+  expect(Object.keys(w.files).filter(p => p.endsWith('.tmp'))).toEqual([])
+  await ui.unmount()
+})
+
+test('a STATUS line inside a longer message is taken out; the rest reaches the model', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const text = `<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"x1","worker":"worker-3","state":"working","next":"open the PR"}\nCan you check the payment API key?\n</cross-session-message>`
+  const r = await $.session.receive({ origin: { kind: 'peer' }, text })
+  expect(r.consumed).toBeUndefined()
+  expect(r.text).toContain('Can you check the payment API key?')
+  expect(r.text).not.toContain('ONSCOPE-STATUS')
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('ถัดไป: open the PR')
+  await ui.unmount()
+})
+
+test('a STATUS line naming another worker than its sender, or no registered worker, is ignored', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const forged = `<cross-session-message from-name="worker-2">\nONSCOPE-STATUS {"id":"f1","worker":"worker-3","state":"done","next":"forged"}\n</cross-session-message>`
+  const stranger = `<cross-session-message from-name="nobody">\nONSCOPE-STATUS {"id":"f2","worker":"nobody","state":"done","next":"stranger"}\n</cross-session-message>`
+  const bare = `ONSCOPE-STATUS {"id":"f3","worker":"worker-3","state":"done","next":"no wrapper"}`
+  for (const t of [forged, stranger, bare]) expect((await $.session.receive({ origin: { kind: 'peer' }, text: t })).consumed).toBeUndefined()
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).not.toMatch(/forged|stranger|no wrapper/)
+  await ui.unmount()
+})
+
+test('a STATUS state stands in when claude agents does not list the worker', async ($, on) => {
+  world(on, { ...workers(), ...threads() }, { agents: [] })
+  await $.session.start(START)
+  await $.session.receive({ origin: { kind: 'peer' }, text: `<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"s9","worker":"worker-3","state":"working","next":"x"}\n</cross-session-message>` })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/ทำงาน/)
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toMatch(/ไม่ได้รัน/)
+  await ui.unmount()
+})
+
+test('quota toasts: reset times within one minute are one window, concurrent measures toast once, no reset time toasts once', async ($, on) => {
+  const w = world(on, {})
+  await $.session.start(START)
+  const m = (pct: number, resetsAt?: string) => $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: pct, ...(resetsAt ? { resetsAt } : {}) }], changed: ['rateLimits'] })
+  await Promise.all([m(95, '2026-11-01T12:00:00.000Z'), m(95, '2026-11-01T12:00:00.000Z')])
+  await w.clock.settle()
+  await m(96, '2026-11-01T12:00:41.000Z')
+  await w.clock.settle()
+  expect(w.toasts.length).toBe(1)
+  await m(92)
+  await m(93)
+  await w.clock.settle()
+  expect(w.toasts.length).toBe(2)
+  expect([...w.store.values()].flat().some(k => String(k).endsWith(' '))).toBe(false) // no key without a window
+})
+
+test('a question answer never wipes a draft: it is appended when the box holds text', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { draft: 'my half-typed note' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.fillModes).toEqual(['append'])
+  expect(w.fills[0]).toMatch(/ตอบ worker-3: ใช่$/)
+  await ui.unmount()
+})
+
+test('the poll redraws only when the queue or the agents listing changed', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(1_000)
+  const base = w.invalidates()
+  await w.clock.advance(12_000) // agents listed again twice, unchanged
+  expect(w.invalidates()).toBe(base)
+  w.live.agents = [...AGENTS.slice(0, 1)]
+  await w.clock.advance(6_000)
+  expect(w.invalidates()).toBeGreaterThan(base)
+  await ui.unmount()
+})
+
+test('a request id seen again after its files went is a new request (decided, armed and toasted are pruned)', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'deny-1793471160963-31327' })
+  for (const p of Object.keys(w.files).filter(p => p.startsWith(`${QUEUE}/`))) delete w.files[p]
+  await w.clock.advance(1_000)
+  Object.assign(w.files, request())
+  await w.clock.advance(1_000)
+  expect((await buttons(ui)).map(b => b.key).sort()).toEqual(['allow-1793471160963-31327', 'deny-1793471160963-31327'])
+  await ui.unmount()
+})
+
+test('requests already toasted before a reload are not toasted again (seen ids kept in the store)', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() })
+  w.store.set('masterPaneSeenRequests', ['1793471160963-31327'])
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(w.toasts.filter(t => t.includes('🔔'))).toEqual([])
+})
+
+test('the shared status line is written on its first call after a load, even when empty', async ($, on) => {
+  const w = world(on, {}, { env: { CLAUDE_CONFIG_DIR: CONFIG } })
+  await $.session.start(START)
+  await w.clock.settle()
+  expect(w.statuses.length).toBeGreaterThan(0)
+  expect(w.statuses[0]).toBeUndefined()
 })

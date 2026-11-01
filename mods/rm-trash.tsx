@@ -56,7 +56,7 @@ const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
-const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
+export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS: Record<string, RegExp | null> = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
 // The files of the safety switches: safety.json, its side files, the script that writes them, and
@@ -78,7 +78,7 @@ type Cmd = { w: Word[]; out: Word[]; piped: boolean; here: boolean; raw: string;
 export const commands = (command: string): Cmd[] => shellWords(command) as Cmd[]
 
 // Assignments, keywords and wrappers (with their flags) removed from the front of a command.
-function bare(words: Word[]): { w: Word[]; wrapped: boolean; inner?: string } {
+export function bare(words: Word[]): { w: Word[]; wrapped: boolean; inner?: string } {
   const w = words.filter(x => !KEYWORDS.test(x.t))
   let wrapped = false
   for (;;) {

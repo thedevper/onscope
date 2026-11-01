@@ -7,7 +7,7 @@ const ORDER = ['save', 'master'] as const
 type Part = (typeof ORDER)[number]
 
 const parts = new Map<Part, string>()
-let shown = ''
+let shown: string | null = null // nothing written since this load: the first call always writes
 
 export function setStatus($: Pick<EngineInterface, 'ui'>, part: Part, text: string | undefined) {
   if (text) parts.set(part, text)

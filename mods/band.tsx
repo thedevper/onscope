@@ -37,7 +37,6 @@ async function current($: EngineInterface, session: string): Promise<Band | null
 }
 
 let shownBand = 'null'
-let shownMark: string | undefined
 let poll: Timer | undefined // one per module load; a reload drops it and the next draw starts it again
 let interactive: boolean | undefined // from session.start; unknown after a reload
 let busy = false
@@ -62,10 +61,9 @@ async function refreshNow($: EngineInterface) {
   }
   const saved = await savedAt($, session, shown?.domainDir)
   const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
-  if (mark !== shownMark) {
-    shownMark = mark
-    setStatus($, 'save', mark) // one line shared with the master pane (mods/lib/status.ts)
-  }
+  // Every refresh: the shared line writes only on a change, and always on its first call after a
+  // load, so a reload clears a stale mark (mods/lib/status.ts).
+  setStatus($, 'save', mark)
 }
 
 // Started from session.start in an interactive session, or from the first band drawn (after a

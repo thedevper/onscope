@@ -25,14 +25,18 @@ function body(src, name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-const calls = (src, name) => src.split('\n').filter((l) => l.includes(`${name}(`) && !l.includes(`function ${name}(`) && !l.trimStart().startsWith('//'));
+// Lines that call `name`, with // comments cut off first (a comment may name the function).
+const calls = (src, name) => src.split('\n').map((l) => l.replace(/\s\/\/ .*$/, '')).filter((l) => l.includes(`${name}(`) && !l.includes(`function ${name}(`) && !l.trimStart().startsWith('//'));
 
-test('master pane lint: one file write and one rename, both inside decide()', () => {
+test('master pane lint: one file write, one no-clobber link and one temp removal, all inside decide()', () => {
   assert.equal((SRC.match(/\$\.fs\.write\(/g) ?? []).length, 1);
-  assert.equal((SRC.match(/'\/bin\/mv'/g) ?? []).length, 1);
+  assert.equal((SRC.match(/'\/bin\/ln'/g) ?? []).length, 1);
+  assert.equal((SRC.match(/'\/bin\/rm'/g) ?? []).length, 1);
+  assert.doesNotMatch(SRC, /'\/bin\/mv'|'-f', tmp, target/);
   const decide = body(SRC, 'decide');
   assert.match(decide, /\$\.fs\.write\(tmp, text\)/);
-  assert.match(decide, /\['\/bin\/mv', '-f', tmp, target\]/);
+  assert.match(decide, /\['\/bin\/ln', tmp, target\]/);
+  assert.match(decide, /\['\/bin\/rm', '-f', tmp\]/);
   for (const lib of [LIB, SCOPE]) assert.doesNotMatch(lib, /\$\.fs\.write|\$\.process|\.decision/);
 });
 
@@ -48,9 +52,9 @@ test('master pane lint: decide() and pressAllow() are reached only from a Button
 });
 
 test('master pane lint: the timer, the hooks and the command never reach the writer', () => {
-  for (const name of ['tick', 'quotaToasts', 'snapshot', 'readCards', 'readWorkers', 'readAgents', 'masterData']) {
+  for (const name of ['tick', 'tickNow', 'quotaToastsNow', 'snapshot', 'readCards', 'readWorkers', 'readAgents', 'masterData']) {
     const b = body(SRC, name);
-    assert.doesNotMatch(b, /decide\(|pressAllow\(|\$\.fs\.write|\$\.process\.run\(\['\/bin\/mv'/, name);
+    assert.doesNotMatch(b, /decide\(|pressAllow\(|\$\.fs\.write|'\/bin\/ln'/, name);
   }
   const hooks = SRC.slice(SRC.indexOf('export const register'));
   const outsideRender = hooks.slice(0, hooks.indexOf("on('ui.render'"));
@@ -58,13 +62,14 @@ test('master pane lint: the timer, the hooks and the command never reach the wri
 });
 
 test('master pane lint: the mod gives the model no tool, agent or model call, and never submits a prompt', () => {
-  for (const src of [SRC, LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model|session\.send)\b|\$\.prompt\.(?!fill\()|\$\.command\.run\(/);
+  for (const src of [SRC, LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model|session\.send)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.prompt\./);
 });
 
 test('master pane lint: a question answer only fills the prompt box, and only from a press', () => {
   assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 1);
-  assert.match(body(SRC, 'answer'), /\$\.prompt\.fill\(/);
+  assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 1);
+  assert.match(body(SRC, 'answer'), /\$\.prompt\.read\(\)[\s\S]*\$\.prompt\.fill\(/);
   for (const name of ['answer', 'openSession']) {
     const lines = calls(SRC, name);
     assert.ok(lines.length >= 1, name);
