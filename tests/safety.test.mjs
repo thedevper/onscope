@@ -637,8 +637,7 @@ test('set --yes with an unusable marks file prints the refusal once, not at ever
   writeFileSync(marksFile, '{"marks": [');
   const session = 'test-session-once';
   const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
-  const pre = arm(env, args, session);
-  say(env, session, 'yes', transcript(pre.stdout));
+  arm(env, args, session); // the yes has not arrived: set waits for it while the request is pending
   const res = setAs(env, session, args);
   assert.equal(res.code, 2);
   assert.equal(res.stderr.split('not valid JSON').length - 1, 1, res.stderr);
