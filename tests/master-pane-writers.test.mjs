@@ -80,3 +80,13 @@ test('master pane lint: a question answer only fills the prompt box, and only fr
     assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
   }
 });
+
+// A gating hook needs its own failure path (claude plugin validate flags one without .catch). The
+// test kit's mocks cannot make the mod's code throw (a throwing or malformed mock answer is skipped
+// for the engine's default), so this is checked in the source.
+test('master pane lint: the session.receive hook falls back to next(e) when it throws', () => {
+  const at = SRC.indexOf("on('session.receive'");
+  assert.ok(at >= 0);
+  const reg = SRC.slice(at, SRC.indexOf('\n', at));
+  assert.match(reg, /on\('session\.receive', \(\$, e, next\) => takeStatus\(\$, e, next\)\)\.catch\(\(\$, e, next\) => next\(e\)\)$/);
+});
