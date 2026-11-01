@@ -359,3 +359,13 @@ test('a dangling backup link is refused up front and never replaced', () => {
   assert.equal(lstatSync(link).isSymbolicLink(), true, 'the user\'s link is kept');
   assert.deepEqual(load(file), { theme: 'dark' }, 'settings untouched');
 });
+
+test('a later run ignores a dangling backup link, since it never writes the backup', () => {
+  const { file, setup, config } = sandbox({ theme: 'dark' });
+  assert.equal(setup('--yes').code, 0);
+  rmSync(`${file}.onscope-backup`);
+  symlinkSync(join(config, 'missing', 'backup.json'), `${file}.onscope-backup`);
+  const res = setup('--yes', '--preset', 'owner');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(lstatSync(`${file}.onscope-backup`).isSymbolicLink(), true);
+});
