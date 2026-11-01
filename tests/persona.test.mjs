@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -122,4 +122,16 @@ test('--use accepts only default, an onscope preset, or a persona file that exis
   assert.equal(compose('--name', 'work', ...TRAITS).code, 0);
   assert.equal(compose('--use', 'persona-work', '--select', 'user').code, 0);
   assert.equal(JSON.parse(readFileSync(join(config, 'settings.json'), 'utf8')).outputStyle, 'persona-work');
+});
+
+test('--select project with a dotfiles repo at HOME: an explicit --dir wins, HOME and a link to it are refused', () => {
+  const { home, project, compose } = sandbox();
+  mkdirSync(join(home, '.git'));
+  const res = compose('--use', 'onscope:owner', '--select', 'project', '--dir', project);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(JSON.parse(readFileSync(join(project, '.claude', 'settings.local.json'), 'utf8')).outputStyle, 'onscope:owner');
+  const link = join(tempDir(), 'home-link');
+  symlinkSync(home, link);
+  assert.notEqual(compose('--use', 'onscope:owner', '--select', 'project', '--dir', link).code, 0);
+  assert.equal(existsSync(join(home, '.claude')), false);
 });
