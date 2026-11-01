@@ -16,10 +16,10 @@ D/
     domain.md              name, kind, bound folders, aliases
     nodes/<type>-<name>.md one file per node
     threads/<name>.md      one file per piece of work
-    journal/YYYY-MM-DD.md  autosave, append-only, one file per day
+    journal/<date>-<session>.md  autosave, append-only, one file per session per day
     inbox.md               proposals waiting for a yes or no
     .index/                search cache, rebuilt from the files, never edited
-  domains/_unsorted/journal/YYYY-MM-DD.md   journal while the domain is unknown
+  domains/_unsorted/journal/<date>-<session>.md   journal while the domain is unknown
   safety.json              safety switches and their history
   queue/<id>.json          a pending permission request (broker)
   queue/<id>.decision      the human decision for it (pane only)
@@ -44,6 +44,7 @@ folders:
 # Shop Demo
 Online shop: Go API + Postgres + Next.js web.
 ```
+- **folders** are stored as canonical real paths (`~` expanded). HOME, any folder above it and `/` are refused by `init`, ignored when read and dropped when `init` rewrites the list. When several bound folders hold the cwd, the closest one wins; two domains bound to the same folder are ambiguous (`_unsorted`).
 
 ## Node: nodes/<type>-<name>.md
 ```markdown
@@ -77,6 +78,7 @@ id: thread:refund-flow
 domain: shop-demo
 status: in-progress        # in-progress | waiting | done | parked
 session: <session id that last wrote it>
+owner: <session id that owns it>   # one owner at a time; others append to ## Notes unless they take it
 nodes: [table:orders, service:payment]
 updated: 2026-10-31T14:02
 waiting_on_owner: null     # or one line: the question or approval a worker is waiting for
@@ -97,14 +99,18 @@ waiting_on_owner: null     # or one line: the question or approval a worker is w
 
 ## Blockers
 - none
+
+## Notes
+- 2026-10-31 14:20 (session b): the refunds endpoint returns 404 for old orders.
 ```
 - **`**Destination:**`** is one line in the user's words. The band cuts it to one line, ~40 characters on a narrow terminal.
 - **`**Check:**`** is `⏳` (not checked yet), `✅` (matches the destination) or `⚠️ <gap>`.
 - **Parked** count = the number of bullet lines under `## Parked`.
 - **A destination change** rewrites the line and adds a dated line to Decisions with the old destination.
+- **Owner:** the session in `owner:` writes the thread; another session appends a dated line to `## Notes`, or takes the thread over with `--take`.
 - Claude writes threads through the map script only; hooks never write threads.
 
-## Journal: journal/YYYY-MM-DD.md
+## Journal: journal/<date>-<session>.md
 Append-only, one line per event, written by `scripts/journal.mjs`.
 ```
 14:02 prompt  Add the approve button to admin
@@ -117,20 +123,36 @@ Append-only, one line per event, written by `scripts/journal.mjs`.
 - **Line:** `HH:MM <kind> <text>`, kind padded to 7 characters. Kinds: `prompt` (first 200 chars, one line), `edit` (file path), `commit` (short hash + subject), `stop` (first ~500 chars of `last_assistant_message`, one line), `compact`, `end`.
 - Newlines inside a text become ` ⏎ `.
 - **The save mark** (`💾 HH:MM`) is the file's modification time.
-- **Hygiene:** a day older than 30 days is folded into its threads, then moved to the Trash.
+- **One file per session per day:** concurrent sessions never write the same file. A session's files match `<date>-<session slug>.md` exactly.
+- Lines pass through the credential filter (`scripts/lib/redact.mjs`); a line holding a credential shape is dropped, not masked.
+- **Hygiene (not built yet):** a day older than 30 days is to be folded into its threads, then moved to the Trash. Known limit: until then, journal files accumulate.
 
 ## Inbox: inbox.md
 Proposals waiting for an answer. One block per item, newest last.
 ```markdown
 - id: 2026-10-31-1
-  asked: 1                 # times asked; dropped after 2
+  asked: 1                 # number of sessions that asked it
+  asked_by: [s1]           # session slugs that asked it ("nosession" when proposed without one)
+  asked_at: 2026-10-31T14:06   # last ask
   kind: fact               # fact | link | invalidate
   node: table:orders
   text: refunds only within 7 days of purchase
   source: thread refund-flow
 ```
 - At most 5 proposed at the end of a task. An answered item is removed from the inbox and written to its node.
+- **Asked twice:** an item in `asked_by` of 2 or more sessions is no longer shown to a new session. It stays until a session answers it, or 24 h after `asked_at`.
 - The `text` is already in the user's words; ids and file names are not shown to non-tech users.
+
+## Parked ideas
+`map.mjs park` picks the place itself:
+- **rodu**, when the folder has a rodu workspace below HOME (`.rodu`, or `RODU_DIR` holding the cwd and below HOME) and an executable `rodu` is on PATH: it prints the `rodu add` to run;
+- else **`<repo>/.onscope/parked.md`** in the nearest git repo below HOME (committed with the work);
+- else the domain's **`parked.md`**.
+
+A repo or rodu workspace at HOME or above it (a dotfiles repo) never counts.
+
+## Resume
+The SessionStart hook injects the resume as quoted data, at most **2,000 units**: an ASCII character counts 1, any other character 2, and the cut never splits a grapheme. When the frame alone reaches the cap, no memory part is injected.
 
 ## safety.json
 One switch per safety line, per scope, plus a log of every change.
