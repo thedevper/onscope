@@ -24,8 +24,10 @@ import { randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { createHash } from 'node:crypto';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
+import { boundDomains } from '../../map/scripts/store.mjs';
 import { claimHash, isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 
 const fail = (msg) => {
@@ -111,9 +113,12 @@ function block(rec, allowWrite, excluded, extraDirs, files = []) {
 // D, but their text lands in the owner's own unsandboxed sessions (domain folders, owner answers), so a
 // sandboxed session never gets them past the normal prompt.
 const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
-// Owner decision: a worker's shell reaches package registries and GitHub only; any other host is denied
-// without a prompt (strictAllowlist, honoured from --settings).
-const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'api.github.com'];
+// A worker's shell reaches package download hosts only; any other host, github.com and api.github.com
+// included, is denied without a prompt (strictAllowlist, honoured from --settings). It cannot read the
+// credential stores (SECRETS, by real path), and its git gets no credential helper and no prompt (NO_CREDS).
+const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'codeload.github.com', 'objects.githubusercontent.com'];
+const SECRETS = ['.ssh', '.aws', '.npmrc', '.yarnrc', '.pypirc', '.netrc', '.config/gh', '.docker', '.kube', '.git-credentials', '.config/git/credentials', 'Library/Keychains', '.password-store'];
+const NO_CREDS = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/usr/bin/false' };
 
 // Owner decision: worker clones sit beside their repo, in <parent>/<repo>-workers/<name>. That folder may
 // not be in HOME or above it, inside onscope's data, the plugin or the config folder, or inside another
@@ -156,15 +161,20 @@ function masterSettings(rec) {
   };
 }
 // A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and
-// gets the same allow rule as the master for the three map writes (thread, propose, asked: owner decision,
-// no prompt); every other permission request goes to the owner. Its network is DOMAINS only. ~/.gnupg and
-// ~/.ssh are never writable; with signing (signingSetup) the sandbox may also reach the signing agent's
-// socket, and nothing else.
-function workerSettings(rec, clone, token, sign) {
-  const keys = [...new Set([join(HOME, '.gnupg'), join(HOME, '.ssh'), ...(sign?.deny ?? [])])];
+// runs without a prompt only the map writes pinned to it (pin: its thread, propose and asked in its
+// domain); every other permission request goes to the owner. Its network is DOMAINS only. ~/.gnupg, ~/.ssh
+// and the gpg home are never writable, by real path; with signing (signingSetup) the sandbox may also reach
+// the signing agent's socket, and read back only the socket or public key inside a read-denied folder.
+function workerSettings(rec, clone, token, sign, pin) {
+  const keys = [...new Set([join(HOME, '.gnupg'), join(HOME, '.ssh'), ...(sign?.deny ?? [])].map(realOr))];
   const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude'), ...keys]);
+  const fs = sandbox.filesystem;
+  fs.denyRead.push(...new Set([...SECRETS.map((f) => realOr(join(HOME, f))), ...(sign?.denyRead ?? [])]));
+  const readable = (sign?.read ?? []).map(realOr).filter((p) => fs.denyRead.some((d) => under(p, d)));
+  if (readable.length) fs.allowRead = readable;
   sandbox.network = { allowedDomains: DOMAINS, strictAllowlist: true, ...(sign ? { allowUnixSockets: [sign.socket] } : {}) };
-  return { env: { ONSCOPE_CLAIM: token, ...sign?.env }, sandbox, permissions: { allow: MAP_WRITES.map((c) => `Bash(${rec.node} ${c} *)`), deny } };
+  const allow = pin.map((c) => `Bash(${rec.node} ${MAP} ${c} *)`);
+  return { env: { ONSCOPE_CLAIM: token, ...NO_CREDS, ...sign?.env }, sandbox, permissions: { ...(allow.length ? { allow } : {}), deny } };
 }
 
 const { values: o } = parseArgs({
@@ -223,27 +233,29 @@ const claude = (args, opts = {}) => sh(rec.claude, args, { env: CLAUDE_ENV, ...o
 
 // Signing: a worker signs its commits the way the user does. The user's own git config is read the way the
 // worker's git will read it (system, ~/.config/git/config and ~/.gitconfig, last value wins; --global would
-// skip the XDG file once ~/.gitconfig exists), outside any repo, with only PATH, HOME and LANG. With
+// skip the XDG file once ~/.gitconfig exists), in the repo (includeIf and its local config count), with only
+// PATH, HOME and LANG. With
 // commit.gpgsign on, the clone gets the resolved settings, and the worker sandbox gets only the agent
 // socket (openpgp: gpgconf's agent-socket; ssh: SSH_AUTH_SOCK) plus that env. ~/.gnupg, ~/.ssh and the gpg
 // home stay write-denied either way. Signing that cannot work stops the start; it never falls back to
 // unsigned commits.
-function userConfig(key, type) {
-  const args = ['config', '--show-origin', '-z', ...(type ? [`--type=${type}`] : []), '--get-all', key];
-  const res = spawnSync(rec.git, [...SAFE_GIT, ...args], { cwd: '/', encoding: 'utf8', env: { PATH, HOME, ...pick(['LANG']) } });
+function userConfig(repo, key, type) {
+  const args = ['-C', repo, 'config', '--show-origin', '-z', ...(type ? [`--type=${type}`] : []), '--get-all', key];
+  const res = spawnSync(rec.git, [...SAFE_GIT, ...args], { encoding: 'utf8', env: { PATH, HOME, ...pick(['LANG']) } });
   if (res.status === 1 && !res.stderr) return null;
   if (res.status !== 0) throw new Error(`could not read ${key} from your git config: ${(res.stderr || res.error?.message || '').trim()}`);
   const parts = res.stdout.split('\0');
   return parts.length >= 3 ? parts[parts.length - 2] : null;
 }
 const isSocket = (p) => isAbsolute(p || '') && Boolean(lstatSync(p, { throwIfNoEntry: false })?.isSocket());
-function signingSetup() {
-  if (userConfig('commit.gpgsign', 'bool') !== 'true') return null;
+function signingSetup(repo) {
+  const cfg = (k, t) => userConfig(repo, k, t);
+  if (cfg('commit.gpgsign', 'bool') !== 'true') return null;
   const no = (why) => {
     throw new Error(`your git config signs commits (commit.gpgsign), but ${why}. A worker never commits unsigned instead: fix signing, or turn commit.gpgsign off, then start again`);
   };
-  const format = userConfig('gpg.format') ?? 'openpgp';
-  const key = userConfig('user.signingkey');
+  const format = cfg('gpg.format') ?? 'openpgp';
+  const key = cfg('user.signingkey');
   const binary = (name, configured) => {
     try {
       return checkTool(name, configured ? (isAbsolute(configured) ? configured : which(configured)) : which(name));
@@ -252,7 +264,7 @@ function signingSetup() {
     }
   };
   if (format === 'openpgp') {
-    const program = binary('gpg', userConfig('gpg.openpgp.program') ?? userConfig('gpg.program'));
+    const program = binary('gpg', cfg('gpg.openpgp.program') ?? cfg('gpg.program'));
     const sibling = join(dirname(program), 'gpgconf');
     const conf = binary('gpgconf', lstatSync(sibling, { throwIfNoEntry: false }) ? sibling : null);
     const out = spawnSync(conf, ['--list-dirs'], { encoding: 'utf8', env: { PATH, HOME, ...pick(['LANG', 'GNUPGHOME']) } });
@@ -261,15 +273,32 @@ function signingSetup() {
     const [home, socket] = [dir('homedir'), dir('agent-socket')];
     if (!isAbsolute(home || '')) no('gpgconf names no gpg home');
     if (!isSocket(socket)) no(`the gpg agent socket ${socket || '(none)'} is not there; start gpg-agent (gpgconf --launch gpg-agent)`);
-    return { format, key, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home] };
+    return { format, key, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home], denyRead: [join(realOr(home), 'private-keys-v1.d')] };
   }
   if (format === 'ssh') {
-    const program = binary('ssh-keygen', userConfig('gpg.ssh.program'));
+    const program = binary('ssh-keygen', cfg('gpg.ssh.program'));
     const socket = process.env.SSH_AUTH_SOCK;
     if (!isSocket(socket)) no('SSH_AUTH_SOCK names no ssh agent socket, and ssh signing in the sandbox needs the agent');
-    return { format, key, config: { 'gpg.ssh.program': program }, env: { SSH_AUTH_SOCK: socket }, socket, deny: [] };
+    // The socket and a public signing key file stay readable inside ~/.ssh; --fetch verifies with the
+    // owner's allowed signers file.
+    const pub = key?.replace(/^~(?=\/)/, HOME);
+    const signers = cfg('gpg.ssh.allowedSignersFile');
+    return { format, key, config: { 'gpg.ssh.program': program }, verify: signers ? { 'gpg.ssh.allowedSignersFile': signers } : {}, env: { SSH_AUTH_SOCK: socket }, socket, deny: [], read: [socket, ...(isAbsolute(pub || '') && pub.endsWith('.pub') ? [pub] : [])] };
   }
   return no(`gpg.format ${format} is not supported for workers (openpgp and ssh are)`);
+}
+
+// The owner's signing key as --fetch compares it: openpgp, a key id or fingerprint in upper-case hex (a
+// signature's %GF or %GK must end with it); ssh, the SHA256 fingerprint of the key:: literal or .pub file.
+function ownerKey(sign) {
+  const k = (sign.key ?? '').replace(/\s|!$/g, '');
+  if (sign.format === 'openpgp') return /^(0x)?[0-9a-f]{8,40}$/i.test(k) ? k.replace(/^0x/i, '').toUpperCase() : null;
+  let pub = sign.key?.startsWith('key::') ? sign.key.slice(5) : '';
+  try {
+    pub ||= readFileSync(sign.key.replace(/^~(?=\/)/, HOME), 'utf8');
+  } catch {}
+  const blob = pub.trim().split(/\s+/)[1];
+  return blob ? `SHA256:${createHash('sha256').update(Buffer.from(blob, 'base64')).digest('base64').replace(/=+$/, '')}` : null;
 }
 
 // <dir>/.git must be a plain folder of its own: not a link, not a `gitdir:` file, and with no commondir,
@@ -443,6 +472,16 @@ function fetchWorker(name) {
     if (!w.owns) throw new Error(`${name} was started without --owns; the owner reviews this branch by hand`);
     const outside = files.filter((f) => !ownsMatcher(w.owns)(f));
     if (outside.length) throw new Error(`onscope/${name} changes files outside --owns (${w.owns}): ${outside.join(', ')}`);
+    // When the owner signs, every new commit must carry a good signature (%G? G) by the owner's key.
+    const sign = signingSetup(repo);
+    if (sign) {
+      const want = ownerKey(sign);
+      const cfg = Object.entries({ ...sign.config, ...sign.verify }).flatMap(([k, v]) => ['-c', `${k}=${v}`]);
+      const log = spawnSync(rec.git, [...SAFE_GIT, ...cfg, '-C', repo, 'log', '--format=%h %G? %GF %GK', `${w.base}..${tip}`], { encoding: 'utf8', env: { ...GIT_ENV, ...sign.env } });
+      if (log.status !== 0) throw new Error(`could not check the signatures of onscope/${name}: ${log.stderr.trim()}`);
+      const bad = log.stdout.split('\n').filter(Boolean).map((l) => l.split(' ')).filter(([, g, ...ks]) => g !== 'G' || !want || !ks.some((x) => (sign.format === 'ssh' ? x === want : x && x.toUpperCase().endsWith(want))));
+      if (bad.length) throw new Error(`the owner reviews onscope/${name} by hand: commits not signed by your key ${sign.key ?? '(no user.signingkey)'}: ${bad.map(([h, g]) => `${h} ${g}`).join(', ')}`);
+    }
     git(['-C', repo, 'update-ref', `refs/heads/onscope/${name}`, tip]);
     const exe = changes.filter((c) => c.status === 'A' && c.to === '100755');
     const tooling = files.filter((f) => folds(TOOLING, f));
@@ -495,7 +534,7 @@ try {
   if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks or tool grants onscope refuses, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
   clone = join(checkWorkersDir(repo), o.name);
   checkDestination(clone);
-  sign = signingSetup();
+  sign = signingSetup(repo);
   if (sign) noGlob([sign.socket, ...sign.deny]);
 } catch (err) {
   fail(err.message);
@@ -505,6 +544,10 @@ const branch = `onscope/${o.name}`;
 const fill = { name: o.name, destination: o.destination.trim(), domain: o.domain, thread: o.thread, worktree: clone, branch, owns: o.owns || 'whatever the destination needs in this repo' };
 const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8').replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k]);
 const token = randomBytes(16).toString('hex');
+// The map writes this worker runs without a prompt: its own thread, and propose and asked, in --domain, only
+// when that is the one domain the repo binds to; otherwise none, and each write asks the owner.
+const thread = /^thread:([a-z0-9][a-z0-9._-]{0,63})$/i.exec(o.thread)?.[1];
+const pin = boundDomains(repo).join('\n') === o.domain ? [...(thread ? [`thread ${o.domain} ${thread}`] : []), `propose ${o.domain}`, `asked ${o.domain}`] : [];
 // The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
 const flags = [...MCP, '--bg', '--name', o.name, '--permission-mode', 'default', '--setting-sources', 'user', '--settings'];
 const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), repoPath: repo, base, owns: o.owns?.trim() || null, worktree: clone, thread: o.thread, started: isoLocal(Date.now()) };
@@ -552,7 +595,7 @@ try {
 }
 let shortId;
 try {
-  const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token, sign)), brief], { cwd: clone });
+  const out = claude([...flags, JSON.stringify(workerSettings(rec, clone, token, sign, pin)), brief], { cwd: clone });
   shortId = /backgrounded\W+([0-9a-f]{6,})/.exec(out)?.[1];
   if (!shortId) throw new Error(`claude --bg printed no session id: ${out}`);
   let session;

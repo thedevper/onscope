@@ -112,7 +112,7 @@ test('starts the worker with the planned command line in its own worktree, witho
   const [bg, ...rest] = s.calls();
   // The MCP flags come first: --mcp-config takes several values and would swallow the brief (spike).
   assert.deepEqual(bg.argv.slice(0, FLAGS.length), FLAGS);
-  assert.deepEqual(Object.keys(settingsOf(bg).env), ['ONSCOPE_CLAIM']);
+  assert.deepEqual(Object.keys(settingsOf(bg).env), ['ONSCOPE_CLAIM', ...Object.keys(NO_CREDS)]);
   assert.match(settingsOf(bg).env.ONSCOPE_CLAIM, /^[0-9a-f]{32}$/);
   assert.equal(bg.argv.length, FLAGS.length + 2, 'the only other argument is the brief');
   assert.equal(bg.cwd, realpathSync(s.worktree));
@@ -308,8 +308,12 @@ const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, roo
 // repo and the readers need no exclusion, so they stay sandboxed.
 // init, bind and answer write text the owner's own sessions read, so they go through the normal prompt.
 const MAP_WRITES = ['thread', 'propose', 'asked'];
-// Owner decision: a worker reaches package registries and GitHub only.
-const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'api.github.com'];
+// A worker reaches package download hosts only: no github.com or api.github.com (review round 11, HIGH 1).
+const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'codeload.github.com', 'objects.githubusercontent.com'];
+// Credential stores a worker may not read, under HOME.
+const SECRETS = ['.ssh', '.aws', '.npmrc', '.yarnrc', '.pypirc', '.netrc', '.config/gh', '.docker', '.kube', '.git-credentials', '.config/git/credentials', 'Library/Keychains', '.password-store'];
+// The worker's git never asks for or stores a credential.
+const NO_CREDS = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/usr/bin/false' };
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
 
 test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
@@ -381,12 +385,11 @@ test('the worker gets the same sandbox: D, the plugin, the config dir and its .c
   // ~/.gnupg and ~/.ssh are always write-denied; with no signing set up there is no socket and no extra env.
   const home = realpathSync.native(s.home);
   const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude'), join(home, '.gnupg'), join(home, '.ssh')];
-  assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue')] }, 'only its own clone, never the repo');
-  assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true }, 'registries and GitHub only, no prompt for others; no signing: no unix socket');
-  assert.deepEqual(Object.keys(w.env), ['ONSCOPE_CLAIM'], 'no signing: no extra env');
+  assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue'), ...SECRETS.map((f) => join(home, f))] }, 'only its own clone, never the repo; no credential store readable');
+  assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true }, 'download hosts only, no prompt for others; no signing: no unix socket');
+  assert.deepEqual(w.env, { ONSCOPE_CLAIM: w.env.ONSCOPE_CLAIM, ...NO_CREDS }, 'no signing: no signing env; git never asks for or stores a credential');
   assert.equal(gitIn(s.worktree, 'config', '--local', '--get', 'commit.gpgsign').stdout, '', 'no signing: the clone gets no signing config');
-  const writes = MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`);
-  assert.deepEqual(w.permissions, { allow: writes.map((c) => `Bash(${c})`), deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'only the three map writes run without a prompt, as in the master');
+  assert.deepEqual(w.permissions, { deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'no domain bound to the repo: no allow rule, every request goes to the owner');
   assert.deepEqual(w.sandbox.excludedCommands, MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`), 'only the map write commands run outside, each after the owner approves it');
 });
 
@@ -1241,3 +1244,144 @@ test('the workers folder may not sit in HOME or above, inside the config, data o
   }
 });
 
+
+// --- review round 11: credentials, fetch signatures, signing config in the repo, pinned map rule ---
+
+test('git in the worker env asks no credential helper and no terminal: a stored helper never runs', () => {
+  const s = setup();
+  assert.equal(run(s, BASE).code, 0);
+  const w = settingsOf(bgCall(s));
+  const proof = join(s.home, 'helper-ran');
+  writeFileSync(join(s.home, '.gitconfig'), `[credential]\n\thelper = "!f() { touch '${proof}'; echo password=x; }; f"\n`);
+  const env = { PATH: process.env.PATH, HOME: s.home, ...w.env };
+  const res = spawnSync('git', ['credential', 'fill'], { env, input: 'protocol=https\nhost=github.com\n\n', encoding: 'utf8' });
+  assert.notEqual(res.status, 0, res.stdout);
+  assert.equal(existsSync(proof), false, 'the helper did not run');
+});
+
+test('credential stores and key folders are denied by their real paths, so a linked dotfiles folder is covered', async () => {
+  const s = setup();
+  const home = realpathSync.native(s.home);
+  const dots = join(home, 'd');
+  for (const d of ['ssh', 'gnupg', 'aws']) mkdirSync(join(dots, d), { recursive: true });
+  for (const d of ['ssh', 'gnupg', 'aws']) symlinkSync(join(dots, d), join(home, `.${d}`));
+  writeFileSync(join(home, '.gitconfig'), '[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = key::ssh-ed25519 AAAATEST test\n');
+  tool(s, 'ssh-keygen', 'exit 0');
+  const sock = join(dots, 'ssh', 'a.sock');
+  const srv = await listen(sock);
+  try {
+    const res = run(s, BASE, { SSH_AUTH_SOCK: join(home, '.ssh', 'a.sock') });
+    assert.equal(res.code, 0, res.stderr);
+  } finally {
+    srv.close();
+  }
+  const { filesystem } = settingsOf(bgCall(s)).sandbox;
+  for (const d of ['ssh', 'gnupg']) assert.ok(filesystem.denyWrite.includes(join(dots, d)), `${d} write-denied by its real path`);
+  for (const d of ['ssh', 'aws']) assert.ok(filesystem.denyRead.includes(join(dots, d)), `${d} read-denied by its real path`);
+  assert.deepEqual(filesystem.allowRead, [sock], 'only the agent socket inside ~/.ssh is readable');
+});
+
+test('openpgp: the gpg home private keys are unreadable; signing goes through the agent', async () => {
+  const s = setup();
+  const home = realpathSync.native(s.home);
+  const gnupg = join(home, 'gh');
+  mkdirSync(gnupg, { mode: 0o700 });
+  writeFileSync(join(home, '.gitconfig'), '[commit]\n\tgpgsign = true\n');
+  tool(s, 'gpg', 'exit 0');
+  tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
+  const srv = await listen(join(gnupg, 'S.gpg-agent'));
+  try {
+    const res = run(s, BASE);
+    assert.equal(res.code, 0, res.stderr);
+  } finally {
+    srv.close();
+  }
+  const { filesystem } = settingsOf(bgCall(s)).sandbox;
+  assert.ok(filesystem.denyRead.includes(join(gnupg, 'private-keys-v1.d')));
+  assert.equal(filesystem.allowRead, undefined);
+});
+
+test('signing config is read in the repo: an includeIf gitdir or a repo-local commit.gpgsign turns signing on', async () => {
+  for (const [label, prep] of [
+    ['includeIf gitdir', (s, home) => {
+      writeFileSync(join(home, 'signing.inc'), '[commit]\n\tgpgsign = true\n');
+      writeFileSync(join(home, '.gitconfig'), `[includeIf "gitdir:${realpathSync.native(s.repo)}/"]\n\tpath = ${join(home, 'signing.inc')}\n`);
+    }],
+    ['repo-local', (s) => s.git('config', '--local', 'commit.gpgsign', 'true')],
+  ]) {
+    const s = setup();
+    const home = realpathSync.native(s.home);
+    const gnupg = join(home, '.gnupg');
+    mkdirSync(gnupg, { mode: 0o700 });
+    prep(s, home);
+    tool(s, 'gpg', 'exit 0');
+    tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
+    const srv = await listen(join(gnupg, 'S.gpg-agent'));
+    try {
+      const res = run(s, BASE);
+      assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    } finally {
+      srv.close();
+    }
+    assert.equal(localConfig(s, 'commit.gpgsign'), 'true', label);
+  }
+});
+
+test('when the owner signs, --fetch takes only commits the owner\'s key signed', async () => {
+  const FPR = 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333';
+  for (const [label, key, commit, verifyAs, want] of [
+    ['all signed by the owner key', FPR, ['commit', '-qm', 'work'], FPR, null],
+    ['owner key given as a long key id', '0x0000111122223333', ['commit', '-qm', 'work'], FPR, null],
+    ['an unsigned commit', FPR, ['commit', '--no-gpg-sign', '-qm', 'work'], FPR, /not signed by your key[\s\S]*N/],
+    ['signed by another key', FPR, ['commit', '-qm', 'work'], '9999888877776666555544443333222211110000', /not signed by your key/],
+  ]) {
+    const s = setup();
+    const home = realpathSync.native(s.home);
+    const gnupg = join(home, '.gnupg');
+    mkdirSync(gnupg, { mode: 0o700 });
+    writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = ${key}\n`);
+    writeFileSync(join(home, 'fpr'), verifyAs);
+    // A stand-in gpg: signs anything; a verify reports a good, fully trusted signature by the key in ~/fpr.
+    tool(s, 'gpg', `cat >/dev/null\ncase "$*" in *--verify*) f=$(cat '${join(home, 'fpr')}'); printf '[GNUPG:] GOODSIG %s Owner\\n[GNUPG:] VALIDSIG %s 2026-11-01 0 4 0 1 10 00 %s\\n[GNUPG:] TRUST_ULTIMATE\\n' "\${f#????????????????????????}" "$f" "$f";; *) echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n';; esac`);
+    tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
+    const srv = await listen(join(gnupg, 'S.gpg-agent'));
+    try {
+      assert.equal(run(s, BASE).code, 0, label);
+      mkdirSync(join(s.worktree, 'api', 'refunds'), { recursive: true });
+      writeFileSync(join(s.worktree, 'api', 'refunds', 'a.go'), 'package api\n');
+      gitIn(s.worktree, 'add', '-A');
+      assert.equal(gitIn(s.worktree, ...commit).status, 0, label);
+      const res = fetch(s);
+      if (want) {
+        assert.notEqual(res.code, 0, label);
+        assert.match(res.stderr, want, label);
+        assert.equal(ref(s, 'refs/heads/onscope/worker-1'), '', `${label}: the branch is not taken`);
+      } else assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    } finally {
+      srv.close();
+    }
+  }
+});
+
+test('the map allow rule is pinned to the worker\'s own thread and the one domain its repo binds to', () => {
+  const bind = (s, d) => {
+    mkdirSync(join(s.data, 'domains', d), { recursive: true });
+    writeFileSync(join(s.data, 'domains', d, 'domain.md'), `---\nname: ${d}\nkind: tech\nfolders:\n  - ${realpathSync.native(s.repo)}\n---\n`);
+  };
+  const s = setup();
+  bind(s, 'shop-demo');
+  assert.equal(run(s, BASE).code, 0);
+  const w = settingsOf(bgCall(s));
+  const pre = `${process.execPath} ${paths(s).map}`;
+  assert.deepEqual(w.permissions.allow, [`Bash(${pre} thread shop-demo refund-flow *)`, `Bash(${pre} propose shop-demo *)`, `Bash(${pre} asked shop-demo *)`]);
+  // A rule "<prefix> *" covers a command that starts with "<prefix> ".
+  const covered = (cmd) => w.permissions.allow.some((r) => cmd.startsWith(`${r.slice(5, -3)} `));
+  assert.ok(covered(`${pre} thread shop-demo refund-flow --next x`));
+  for (const cmd of [`${pre} thread shop-demo other --next x`, `${pre} thread shop-demo refund-flow-2 --next x`, `${pre} thread other refund-flow --next x`, `${pre} propose other --items []`, `${pre} asked other x`, `${pre} init other`]) assert.ok(!covered(cmd), cmd);
+  for (const [label, prep] of [['two domains bound', (t) => { bind(t, 'shop-demo'); bind(t, 'other'); }], ['--domain is not the bound one', (t) => bind(t, 'other')]]) {
+    const t = setup();
+    prep(t);
+    assert.equal(run(t, BASE).code, 0, label);
+    assert.equal(settingsOf(bgCall(t)).permissions.allow, undefined, label);
+  }
+});
