@@ -60,7 +60,7 @@ test('command prints an unmodified install from the source and runs nothing', ()
   for (const n of ['golang-samber', 'rodu']) assert.equal(rec('answer', n, 'yes', '--global').code, 0);
   const skills = rec('command', 'golang-samber');
   assert.equal(skills.code, 0, skills.stderr);
-  assert.match(skills.stdout, /git clone -q 'https:\/\/github\.com\/samber\/cc-skills-golang' /);
+  assert.match(skills.stdout, /git clone -q -- 'https:\/\/github\.com\/samber\/cc-skills-golang' /);
   assert.match(skills.stdout, /skills\/golang-testing/);
   const plugin = rec('command', 'rodu');
   assert.match(plugin.stdout, /claude plugin install 'rodu@onscope' --scope user/);
@@ -290,6 +290,7 @@ test('match re-offers an item answered yes that is not installed, and not once i
   assert.ok(again, 'offered again');
   assert.match(again.reason, /yes/);
   mkdirSync(join(goRepo, '.claude', 'skills', 'ddd'), { recursive: true });
+  writeFileSync(join(goRepo, '.claude', 'skills', 'ddd', '.onscope-source'), 'https://github.com/svngoku/coding-agents-skills x\n');
   assert.ok(!match(goRepo).offer.some((o) => o.name === 'ddd'));
   assert.ok(config);
 });

@@ -12,7 +12,7 @@ import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot } from './lib/paths.mjs';
-import { projectRoot } from './project-root.mjs';
+import { projectRoot, real } from './project-root.mjs';
 
 const { values: opt, positionals: [cmd, name, answer] } = parseArgs({
   allowPositionals: true,
@@ -40,9 +40,27 @@ const root = () => {
 // Folder name each skill path installs as; "." is the repo root, installed under the item name.
 const skillNames = (it) => it.install.skills.map((p) => (p === '.' ? it.name : basename(p)));
 
+// Written into each skill folder onscope installs, so a same-named folder from elsewhere
+// never counts as this item.
+const MARK = '.onscope-source';
+
 function installed(it, root) {
-  if (it.install.plugin) return Object.hasOwn(readJson(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins ?? {}, it.install.plugin);
-  return [join(configDir(), 'skills'), join(root, '.claude', 'skills')].some((d) => skillNames(it).every((s) => existsSync(join(d, s))));
+  if (it.install.plugin) {
+    // One entry per install: a user install counts everywhere, a project or local one only in its own project.
+    const entries = readJson(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins?.[it.install.plugin];
+    if (!Array.isArray(entries)) return Boolean(entries);
+    return entries.some((e) => e.scope === 'user' || (typeof e.projectPath === 'string' && real(e.projectPath) === real(root)));
+  }
+  return [join(configDir(), 'skills'), join(root, '.claude', 'skills')].some((d) => skillNames(it).every((s) => existsSync(join(d, s, MARK))));
+}
+
+// Refuse catalog values a shell or git could read as an option or as a path out of the clone.
+function check(it) {
+  const { plugin, marketplace, skills } = it.install;
+  const ok = plugin
+    ? /^[\w.][\w.-]*@[\w.-]+$/.test(plugin) && (!marketplace || /^[\w.][\w.-]*\/[\w.-]+$/.test(marketplace))
+    : /^[a-z]+:\/\/[^\s]+$/.test(it.source) && /^[0-9a-f]{40}$/.test(it.ref ?? '') && skills.every((p) => !p.startsWith('/') && !p.startsWith('-') && !p.split('/').includes('..'));
+  if (!ok) fail(`catalog entry ${it.name} has an install value that is not safe to print`);
 }
 
 // A project install names the project root in full, so it never depends on the shell's cwd.
@@ -51,18 +69,20 @@ const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 // One subshell: the temp clone goes on any exit, a target that exists is skipped and reported,
 // and every catalog value is quoted. Skills are pinned to the catalog's commit (it.ref).
 function command(it, scope, dir) {
+  check(it);
   if (it.install.plugin) {
     const cd = scope === 'project' ? `cd ${quote(dir)} && ` : '';
     const add = it.install.marketplace ? `claude plugin marketplace add ${quote(it.install.marketplace)} && ` : '';
     return `${cd}${add}claude plugin install ${quote(it.install.plugin)} --scope ${scope}`;
   }
   const dest = scope === 'user' ? '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"' : quote(join(dir, '.claude', 'skills'));
-  const steps = ['d=$(mktemp -d)', `trap 'rm -rf "$d"' EXIT`, `git clone -q ${quote(it.source)} "$d"`, `git -C "$d" checkout -q --detach ${quote(it.ref)}`, `mkdir -p ${dest}`];
+  const steps = ['d=$(mktemp -d)', `trap 'rm -rf "$d"' EXIT`, `git clone -q -- ${quote(it.source)} "$d"`, `git -C "$d" checkout -q --detach ${quote(it.ref)}`, `mkdir -p ${dest}`];
   it.install.skills.forEach((p, k) => {
     const target = `${dest}/${quote(skillNames(it)[k])}`;
     // The author's licence travels with the copy, unless the skill folder already has one.
     const copy = p === '.' ? `mkdir ${target} && git -C "$d" archive HEAD | tar -x -C ${target}` : `cp -R "$d"/${quote(p)} ${target} && { ls ${target}/LICENSE* >/dev/null 2>&1 || cp "$d"/LICENSE* ${target}/; }`;
-    steps.push(`if [ -e ${target} ]; then echo skipped ${target}: already exists; else ${copy}; fi`);
+    const mark = `printf '%s %s\\n' ${quote(it.source)} ${quote(it.ref)} > ${target}/${MARK}`;
+    steps.push(`if [ -e ${target}/${MARK} ]; then echo skipped ${target}: already installed by onscope; elif [ -e ${target} ]; then echo skipped ${target}: exists, not from onscope; else ${copy} && ${mark}; fi`);
   });
   return `(${steps.join(' && ')})`;
 }
@@ -87,6 +107,9 @@ if (cmd === 'match') {
   }
   console.log(JSON.stringify({ project: dir, offer, candidates }, null, 2));
 } else if (cmd === 'answer') {
+  // The model types this command, so the record is a reminder of what the user said, not
+  // consent. The consent is the user's own reply in chat, and /setup's ask rules put each
+  // install through Claude Code's own permission dialog.
   item(name);
   if (!['yes', 'no'].includes(answer)) fail('the answer must be yes or no');
   const key = opt.global ? '*' : root();
@@ -95,7 +118,8 @@ if (cmd === 'match') {
   writeJsonAtomic(statePath, state);
   console.log(`Recorded ${answer} for ${name} in ${key === '*' ? 'every project' : key}.`);
 } else if (cmd === 'command') {
-  // The install line exists only after the user's yes, for this project or for every project.
+  // The install line is printed only once a yes is recorded, for this project or for every
+  // project. That record is a reminder, not consent: see answer above.
   const it = item(name);
   const scope = opt.scope ?? it.scope;
   if (!['user', 'project'].includes(scope)) fail('--scope must be user or project');
