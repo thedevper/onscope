@@ -71,8 +71,9 @@ export function applyPreset(settings, presetName, added = {}) {
     // is kept as the user wrote it, "$defaults" or not.
     let next = current ? [...current] : isAutoMode && wanted.length ? ['$defaults'] : [];
     const ours = added[key] ?? [];
+    // Note only an entry this preset does not want, which onscope would remove had it added it.
     for (const entry of next) {
-      if (managed.includes(entry) && !ours.includes(entry)) notes.push(`kept ${key} entry "${entry}": it was there before onscope, so onscope leaves it alone`);
+      if (managed.includes(entry) && !wanted.includes(entry) && !ours.includes(entry)) notes.push(`kept ${key} entry "${entry}": it was there before onscope, so onscope leaves it alone`);
     }
     next = next.filter((entry) => !(ours.includes(entry) && !wanted.includes(entry)));
     const nowOurs = ours.filter((entry) => wanted.includes(entry) && next.includes(entry));
