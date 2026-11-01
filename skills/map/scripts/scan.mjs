@@ -12,6 +12,10 @@ import { dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential } from '../../../scripts/lib/redact.mjs';
 import * as S from './store.mjs';
 
+// One repo's saved scan: an object whose nodes, links and proposed, when present, are arrays of strings
+// (and commit a string). Anything else is skipped, as if that repo had never been scanned.
+const sane = (e) => (e && typeof e === 'object' && !Array.isArray(e) && ['nodes', 'links', 'proposed'].every((k) => e[k] === undefined || (Array.isArray(e[k]) && e[k].every((x) => typeof x === 'string'))) && (e.commit === undefined || typeof e.commit === 'string') ? e : null);
+
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_FILES = 20000;
 const SKIP = new Set(['node_modules', 'vendor', 'dist', 'build', '.git', '.next']);
@@ -228,17 +232,17 @@ function main() {
       } catch (err) {
         return log(`skip: ${err.message}`);
       }
-      if (state[top]?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
+      if (sane(state[top])?.commit === commit) return log(`skip: ${d} @${commit} already scanned`);
       const delay = Number(process.env.ONSCOPE_SCAN_DELAY_MS) || 0; // test-only hook: a slow scan
       if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
       const g = build(top);
-      const { refused, kept, keptLinks, proposed } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
+      const { refused, kept, keptLinks, proposed } = write(d, commit, g, sane(state[top]) ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => sane(v)).filter(Boolean));
       const links = [...new Set([...[...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`)), ...keptLinks])];
       // A gone node whose marks did not land is owed a retry: save the previous commit so the next scan at this
       // HEAD runs again. A node the scan still sees (an inline links list, a refused write) is a standing
       // problem, not a retry, so it never holds the cursor.
       const owed = kept.length > 0;
-      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? state[top]?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
+      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? sane(state[top])?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });
   } catch (err) {

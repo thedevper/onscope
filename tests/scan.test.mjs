@@ -557,3 +557,22 @@ test('an unreadable or unparseable scan state skips the scan and is never overwr
   }
   assert.equal(readFileSync(stateFile, 'utf8'), good);
 });
+
+test('a state entry of the wrong shape is skipped: another repo\'s, or this repo\'s own', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const stateFile = join(s.home, '.claude', 'onscope', 'scan', 'shop.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  const other = join(s.home, 'work', 'web');
+  second(s); // a real second repo bound to the domain
+  for (const bad of [null, 'text', { nodes: 'module:db', links: 5 }, { nodes: [1, {}], proposed: {} }]) {
+    writeFileSync(stateFile, JSON.stringify({ ...state, [other]: bad }));
+    git(s.repo, 'commit', '-q', '--allow-empty', '-m', `bad ${JSON.stringify(bad)}`);
+    assert.equal(scan(s).code, 0);
+    assert.doesNotMatch(logOf(s).split('\n').filter(Boolean).at(-1), /error:/, JSON.stringify(bad));
+  }
+  writeFileSync(stateFile, JSON.stringify({ ...state, [s.repo]: { commit: 'old', nodes: 'x', links: null, proposed: 3 } }));
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'own bad');
+  assert.equal(scan(s).code, 0);
+  assert.doesNotMatch(logOf(s).split('\n').filter(Boolean).at(-1), /error:/);
+});

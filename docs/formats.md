@@ -33,6 +33,7 @@ D/
   scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...], proposed: [id...]}}
                            `commit` is the last HEAD scanned. A scan that kept a gone node unwritten saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again or the node is retired (marked stale).
   scan/<domain>.json also: a state file that cannot be read or is not a JSON object skips the scan (one `skip:` line in the log) and is never rewritten.
+  scan/<domain>.json entry shape: `commit` a string; `nodes`, `links`, `proposed` arrays of strings. An entry of another shape is skipped (another repo's) or read as a first scan (this repo's own); the next save replaces it.
   scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
   scan/scan.log            one line per scan, skip, refused write or error
 
