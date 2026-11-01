@@ -3,7 +3,9 @@
 import type { Register } from 'claude-code'
 
 import { register as band } from './band'
+import { register as rmTrash } from './rm-trash'
 
 export const register: Register = (on, options) => {
   band(on, options)
+  rmTrash(on, options)
 }

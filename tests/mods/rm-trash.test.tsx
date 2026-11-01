@@ -1,78 +1,146 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 
 const CWD = '/work/shop-demo-api'
-const DATA = '/home/test/data'
-const ENV = { HOME: '/home/test', CLAUDE_PLUGIN_DATA: DATA, ONSCOPE_TRASH_DIR: '/home/test/TestTrash' }
+const CONFIG = '/home/test/config'
+const DATA = `${CONFIG}/onscope`
+const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_TRASH_DIR: '/home/test/TestTrash' }
+const REPO = 'repo:/work/shop-demo-api/.git'
 
-// Stands for the engine beneath the mod: a file system of `files`, the session folder, and a
-// Bash tool that records the command it was finally given.
-function world(on: any, files: Record<string, string>, ran: string[]) {
-  mock.env(on, ENV)
+type World = { files?: Record<string, string>; env?: Record<string, string>; git?: { common: string; top: string } | null }
+
+// Stands for the engine beneath the mod: a file system of `files` (every path is its own real
+// path), the session folder, `git rev-parse` answering `git`, and a Bash tool that records the
+// command it was finally given.
+function world(on: any, w: World = {}) {
+  const ran: string[] = []
+  const files = w.files ?? {}
+  const env = w.env ?? ENV
+  const git = w.git === undefined ? { common: `${CWD}/.git`, top: CWD } : w.git
+  const exists = (p: string) => p in files || Object.keys(files).some(f => f.startsWith(`${p}/`))
+  on('env.get', (_: any, e: any) => ({ value: env[e.name] }))
   on('session.cwd', () => ({ value: CWD }))
-  on('fs.exists', (_: any, e: any) => ({ value: e.path in files || Object.keys(files).some(f => f.startsWith(`${e.path}/`)) }))
+  on('fs.exists', (_: any, e: any) => ({ value: exists(e.path) }))
   on('fs.read', (_: any, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
-  on('fs.list', (_: any, e: any) => ({
-    value: [...new Set(Object.keys(files).filter(f => f.startsWith(`${e.path}/`)).map(f => f.slice(e.path.length + 1).split('/')[0]))].map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0, isLink: false })),
-  }))
+  on('fs.stat', (_: any, e: any) => {
+    if (!exists(e.path) && !e.path.startsWith('/work') && !e.path.startsWith('/home')) throw new Error(`ENOENT ${e.path}`)
+    return { value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
+  })
+  on('process.run', (_: any, e: any) => {
+    const arg = e.argv.at(-1)
+    if (!git) return { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } }
+    return { value: { exitCode: 0, stdout: `${arg === '--git-common-dir' ? git.common : git.top}\n`, stderr: '' } }
+  })
   on('tool.call', (_: any, e: any) => {
-    ran.push(e.command)
+    ran.push(e.command ?? e.file_path)
     return { result: {} }
   })
+  return ran
 }
 
-const safety = (switches: object) => JSON.stringify({ version: 1, switches, log: [] })
+const safety = (switches: object, domains: object = {}) => JSON.stringify({ version: 1, switches, domains, log: [] })
+const text = (r: unknown) => JSON.stringify(r)
 
-test('rm of a user file becomes a move into the Trash', async ($, on) => {
-  const ran: string[] = []
-  world(on, { [`${CWD}/.git/HEAD`]: 'ref' }, ran)
+test('rm of a user file becomes a move into its own Trash folder', async ($, on) => {
+  const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran.length).toBe(1)
   expect(ran[0]).toContain(`T='/home/test/TestTrash'`)
-  expect(ran[0]).toContain('mv -- "$f"')
-  expect(ran[0].startsWith('rm ')).toBe(false)
+  expect(ran[0]).toContain('mktemp -d "$T/onscope-')
+  expect(ran[0]).toContain('mv -n -- "$1"')
 })
 
-test('rm in build, temp and cache folders and other commands are untouched', async ($, on) => {
-  const ran: string[] = []
-  world(on, {}, ran)
-  for (const command of ['rm -rf build', 'rm -rf node_modules dist', 'ls -la', 'git status']) await $.tool.call({ tool: 'Bash', command })
-  expect(ran).toEqual(['rm -rf build', 'rm -rf node_modules dist', 'ls -la', 'git status'])
+test('commands that delete nothing pass unchanged', async ($, on) => {
+  const ran = world(on)
+  for (const command of ['ls -la', 'git status', 'npm rm left-pad']) await $.tool.call({ tool: 'Bash', command })
+  expect(ran).toEqual(['ls -la', 'git status', 'npm rm left-pad'])
+})
+
+test('a delete that cannot be rewritten is denied and never runs', async ($, on) => {
+  const ran = world(on)
+  for (const command of ['sudo rm -rf src', 'find . -delete', 'rm -rf "$HOME/proj"', 'git clean -fdx']) {
+    const r = await $.tool.call({ tool: 'Bash', command })
+    expect(text(r)).toContain('cannot be moved to the Trash')
+  }
+  expect(ran).toEqual([])
 })
 
 test('the global off switch is honoured', async ($, on) => {
-  const ran: string[] = []
-  world(on, { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }) }, ran)
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
-test('a repo switch wins over global', async ($, on) => {
-  const ran: string[] = []
-  world(on, { [`${CWD}/.git/HEAD`]: 'ref', [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'ask' }, 'repo:shop-demo-api': { 'rm-trash': 'off' } }) }, ran)
+test('a repo switch is keyed by the real git common dir, and wins over global', async ($, on) => {
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'ask' }, [REPO]: { 'rm-trash': 'off' } }) } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
-test('a domain switch applies to its bound folders', async ($, on) => {
-  const ran: string[] = []
-  world(on, {
-    [`${DATA}/safety.json`]: safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }),
-    [`${DATA}/domains/shop-demo/domain.md`]: '---\nname: shop-demo\nfolders:\n  - ~/elsewhere\n  - /work/shop-demo-api\n---\n',
-  }, ran)
+test('a switch for another repo of the same folder name does not apply', async ($, on) => {
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ 'repo:/elsewhere/shop-demo-api/.git': { 'rm-trash': 'off' }, 'repo:shop-demo-api': { 'rm-trash': 'off' } }) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran[0]).toContain('mv -n')
+})
+
+test('a repo whose top folder is HOME gives no repo scope', async ($, on) => {
+  const ran = world(on, { git: { common: '/home/test/.git', top: '/home/test' }, files: { [`${DATA}/safety.json`]: safety({ 'repo:/home/test/.git': { 'rm-trash': 'off' } }) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran[0]).toContain('mv -n')
+})
+
+test('a domain switch applies to the folders in its snapshot, not to domain.md', async ($, on) => {
+  const ran = world(on, {
+    git: null,
+    files: {
+      [`${DATA}/safety.json`]: safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/elsewhere', '/work/shop-demo-api'] }),
+      [`${DATA}/domains/other/domain.md`]: '---\nname: other\nfolders:\n  - /work\n---\n',
+    },
+  })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual(['rm a.txt'])
 })
 
-test('in a linked worktree the main repo name is a scope too', async ($, on) => {
-  const ran: string[] = []
-  world(on, { [`${CWD}/.git`]: 'gitdir: /src/shop-demo/.git/worktrees/shop-demo-api\n', [`${DATA}/safety.json`]: safety({ 'repo:shop-demo': { 'rm-trash': 'off' } }) }, ran)
+test('with no data dir (a bad CLAUDE_CONFIG_DIR) rm still goes to the Trash', async ($, on) => {
+  const ran = world(on, { env: { ...ENV, CLAUDE_CONFIG_DIR: 'relative/config' } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-  expect(ran).toEqual(['rm a.txt'])
+  expect(ran[0]).toContain('mv -n')
+})
+
+test('a relative Trash folder or no usable HOME denies the rm; the real rm never runs', async ($, on) => {
+  const env: Record<string, string> = {}
+  const ran = world(on, { env })
+  for (const next of [{ ...ENV, ONSCOPE_TRASH_DIR: 'trash' }, { CLAUDE_CONFIG_DIR: CONFIG, HOME: '' }, { CLAUDE_CONFIG_DIR: CONFIG }, { ...ENV, ONSCOPE_TRASH_DIR: '/' }]) {
+    for (const k of Object.keys(env)) delete env[k]
+    Object.assign(env, next)
+    const r = await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+    expect(text(r)).toContain('no usable Trash folder')
+    expect(ran).toEqual([])
+  }
+})
+
+test('safety.json can be changed only through safety.mjs set, even with rm-trash off', async ($, on) => {
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }) } })
+  for (const call of [
+    { tool: 'Write', file_path: `${DATA}/safety.json`, content: '{}' },
+    { tool: 'Edit', file_path: `${DATA}/safety.json`, old_string: 'a', new_string: 'b' },
+    { tool: 'Bash', command: `echo '{}' > ${DATA}/safety.json` },
+    { tool: 'Bash', command: `cat x | tee ${DATA}/safety.json` },
+    { tool: 'Bash', command: `node -e "require('fs').writeFileSync('${DATA}/safety.json','{}')"` },
+    { tool: 'Bash', command: 'node /p/scripts/safety.mjs set rm-trash off --yes && echo ok' },
+    { tool: 'Bash', command: 'sh -c "node /p/scripts/safety.mjs set rm-trash off --yes"' },
+  ] as any[]) {
+    const r = await $.tool.call(call)
+    expect(text(r)).toContain('Nothing was changed')
+  }
+  expect(ran).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'node "/p/scripts/safety.mjs" set push auto --scope global --yes' })
+  await $.tool.call({ tool: 'Edit', file_path: '/work/shop-demo-api/a.txt', old_string: 'a', new_string: 'b' } as any)
+  expect(ran).toEqual(['node "/p/scripts/safety.mjs" set push auto --scope global --yes', '/work/shop-demo-api/a.txt'])
 })
 
 test('if the check fails, rm is denied and nothing runs; other commands still run', async ($, on) => {
   const ran: string[] = []
-  mock.env(on, ENV)
+  on('env.get', (_: any, e: any) => ({ value: ENV[e.name] }))
   on('session.cwd', () => {
     throw new Error('broken')
   })
@@ -81,9 +149,9 @@ test('if the check fails, rm is denied and nothing runs; other commands still ru
     ran.push(e.command)
     return { result: {} }
   })
-  const denied: any = await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  const denied = await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
   expect(ran).toEqual([])
-  expect(JSON.stringify(denied)).toContain('nothing was deleted')
+  expect(text(denied)).toContain('nothing was deleted')
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(ran).toEqual(['ls'])
 })

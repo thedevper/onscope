@@ -1,55 +1,93 @@
 // The rm → Trash rewrite run in a real shell against temp folders. The mod's pure rewrite is
-// imported from a .mts copy (Node strips the type annotations); the hook wiring, the switch and
-// the failure path are tested with `claude plugin test` in tests/mods/rm-trash.test.tsx.
+// imported from a .mts copy (Node strips the type annotations); the hook wiring, the switch, the
+// Trash target, the safety.json guard and the failure path are tested with `claude plugin test`
+// in tests/mods/rm-trash.test.tsx.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { ROOT, tempDir } from './helpers.mjs';
 
-const copy = join(tempDir('onscope-mod-'), 'rm-trash.mts');
-copyFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), copy);
-const { trashCommand } = await import(pathToFileURL(copy).href);
+// The data-dir import is only used by the hooks, which these tests do not run.
+const dir = tempDir('onscope-mod-');
+const source = readFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), 'utf8').replace("import { dataDir } from './lib/paths'", 'const dataDir = async () => undefined');
+writeFileSync(join(dir, 'rm-trash.mts'), source);
+const { trashCommand } = await import(pathToFileURL(join(dir, 'rm-trash.mts')).href);
 
 function place(files) {
-  const dir = tempDir('onscope-rm-');
-  const trash = join(dir, 'Trash');
-  const work = join(dir, 'work');
+  const root = tempDir('onscope-rm-');
+  const trash = join(root, 'Trash');
+  const work = join(root, 'work');
+  mkdirSync(work, { recursive: true });
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(join(work, name, '..'), { recursive: true });
     if (text === null) mkdirSync(join(work, name), { recursive: true });
     else writeFileSync(join(work, name), text);
   }
-  mkdirSync(work, { recursive: true });
-  const rm = (command) => {
-    const rewritten = trashCommand(command, trash, 'STAMP');
-    const res = spawnSync('sh', ['-c', rewritten ?? command], { cwd: work, encoding: 'utf8' });
-    return { rewritten, code: res.status, stderr: res.stderr };
+  const rm = (command, stamp = 'STAMP') => {
+    const out = trashCommand(command, trash, stamp);
+    assert.equal(out.deny, undefined, `${command}: ${out.deny}`);
+    const res = spawnSync('sh', ['-c', out.command ?? command], { cwd: work, encoding: 'utf8' });
+    return { rewritten: out.command, code: res.status, stderr: res.stderr, stdout: res.stdout };
   };
-  const trashed = () => (existsSync(trash) ? readdirSync(trash).sort() : []);
-  return { work, trash, rm, trashed };
+  // Every Trash entry as "<call folder #>/<entry>", call folders in creation order by name.
+  const trashed = () => {
+    if (!existsSync(trash)) return [];
+    return readdirSync(trash).sort().flatMap((d) => readdirSync(join(trash, d)).sort().map((f) => `${d.replace(/-[A-Za-z0-9]{6}$/, '')}/${f}`));
+  };
+  const inTrash = (name) => {
+    for (const d of existsSync(trash) ? readdirSync(trash) : []) for (const f of readdirSync(join(trash, d))) if (f.endsWith(`-${name}`)) return join(trash, d, f);
+    return undefined;
+  };
+  return { root, work, trash, rm, trashed, inTrash };
 }
 
-test('rm a.txt moves it into the Trash with its content', () => {
-  const { work, trash, rm, trashed } = place({ 'a.txt': 'keep me' });
+test('rm a.txt moves it into its own folder in the Trash, with its content', () => {
+  const { work, rm, trashed, inTrash } = place({ 'a.txt': 'keep me' });
   const res = rm('rm a.txt');
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(join(work, 'a.txt')), false);
-  assert.deepEqual(trashed(), ['a.txt STAMP-1']);
-  assert.equal(readFileSync(join(trash, 'a.txt STAMP-1'), 'utf8'), 'keep me');
+  assert.deepEqual(trashed(), ['onscope-STAMP/1-a.txt']);
+  assert.equal(readFileSync(inTrash('a.txt'), 'utf8'), 'keep me');
   assert.match(res.stderr, /moved 1 item/);
 });
 
-test('build, temp and cache folders are left to rm', () => {
-  for (const cmd of ['rm -rf build', 'rm -rf dist/', 'rm -rf node_modules .next', 'rm tmp/x.log', 'rm -r .cache/a coverage', 'rm /tmp/onscope-x', 'rm -rf target out __pycache__']) {
-    assert.equal(trashCommand(cmd, '/T', 'S'), undefined, cmd);
-  }
-  const { work, rm, trashed } = place({ 'build/out.js': 'x', 'notes.md': 'mine' });
-  assert.equal(rm('rm -rf build notes.md').code, 0);
-  assert.equal(existsSync(join(work, 'build')), false, 'build is really removed');
-  assert.deepEqual(trashed(), ['notes.md STAMP-1']);
+test('two calls with the same stamp and the same names never overwrite each other', () => {
+  const { work, rm, trash } = place({ 'a/x.txt': 'FIRST', 'b/x.txt': 'SECOND' });
+  assert.equal(rm('rm a/x.txt').code, 0);
+  assert.equal(rm('rm b/x.txt').code, 0);
+  const contents = readdirSync(trash).map((d) => readFileSync(join(trash, d, '1-x.txt'), 'utf8')).sort();
+  assert.deepEqual(contents, ['FIRST', 'SECOND']);
+  assert.equal(existsSync(join(work, 'a/x.txt')) || existsSync(join(work, 'b/x.txt')), false);
+});
+
+test('build, temp and cache folders are really removed; user files beside them go to the Trash', () => {
+  const { work, rm, trashed } = place({ 'build/out.js': 'x', 'node_modules/p/i.js': 'x', 'src/dist/b.js': 'x', 'notes.md': 'mine' });
+  assert.equal(rm('rm -rf build node_modules/p src/dist notes.md').code, 0);
+  for (const gone of ['build', 'node_modules/p', 'src/dist']) assert.equal(existsSync(join(work, gone)), false, gone);
+  assert.deepEqual(trashed(), ['onscope-STAMP/1-notes.md']);
+});
+
+test('a ".." segment or a symlink never turns a user folder into a permanent delete', () => {
+  const { root, work, rm, inTrash } = place({ 'node_modules/x': 'x', 'important/keep.txt': 'keep', 'other/keep.txt': 'keep2' });
+  assert.equal(rm('rm -rf node_modules/../important').code, 0);
+  assert.equal(readFileSync(join(inTrash('important'), 'keep.txt'), 'utf8'), 'keep');
+  symlinkSync(join(work, 'other'), join(work, 'build'));
+  assert.equal(rm('rm -rf build').code, 0);
+  assert.equal(readFileSync(join(work, 'other', 'keep.txt'), 'utf8'), 'keep2', 'the link target is untouched');
+  mkdirSync(join(work, 'cache'));
+  symlinkSync(join(work, 'other'), join(work, 'cache', 'inside'));
+  assert.equal(rm('rm -rf cache/inside').code, 0);
+  assert.equal(existsSync(join(work, 'other', 'keep.txt')), true);
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'f.txt'), 'f');
+  symlinkSync(outside, join(work, 'tmp'));
+  assert.equal(rm('rm -rf tmp/f.txt').code, 0);
+  assert.ok(inTrash('f.txt'), 'a file reached through a linked tmp folder goes to the Trash');
+  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) assert.ok(trashCommand(cmd, '/T', 'S').command.includes('trash '), cmd);
 });
 
 test('rm keeps its own errors: a missing file fails unless -f, a folder needs -r', () => {
@@ -61,28 +99,50 @@ test('rm keeps its own errors: a missing file fails unless -f, a folder needs -r
   assert.match(noR.stderr, /is a directory/);
   assert.equal(existsSync(join(work, 'docs/x.md')), true);
   assert.equal(rm('rm -r docs').code, 0);
-  assert.deepEqual(trashed(), ['docs STAMP-1']);
+  assert.ok(trashed().some((e) => e.endsWith('-docs')));
 });
 
-test('same names, spaces and globs each get their own Trash entry', () => {
-  const { rm, trashed } = place({ 'a/x.txt': '1', 'b/x.txt': '2', 'my file.txt': '3', 'one.log': '4', 'two.log': '5' });
-  assert.equal(rm('rm a/x.txt b/x.txt').code, 0);
-  assert.equal(rm('rm "my file.txt"').code, 0);
-  assert.equal(rm('rm *.log').code, 0);
-  assert.deepEqual(trashed(), ['my file.txt STAMP-1', 'one.log STAMP-1', 'two.log STAMP-2', 'x.txt STAMP-1', 'x.txt STAMP-2']);
+test('spaces and globs each get their own Trash entry', () => {
+  const { rm, trashed } = place({ 'my file.txt': '3', 'one.log': '4', 'two.log': '5' });
+  assert.equal(rm('rm "my file.txt" *.log').code, 0);
+  assert.deepEqual(trashed(), ['onscope-STAMP/1-my file.txt', 'onscope-STAMP/2-one.log', 'onscope-STAMP/3-two.log']);
 });
 
-test('anything but one plain rm runs as written', () => {
-  for (const cmd of ['rm a && echo done', 'rm $(cat list)', 'rm a; ls', 'rm -P secret.txt', 'sudo rm a', 'echo rm a', 'rm `x`', 'rm a | tee log', 'rm']) {
-    assert.equal(trashCommand(cmd, '/T', 'S'), undefined, cmd);
+test('&&, || and ; chains: each plain rm is rewritten, the rest runs as written', () => {
+  const { work, rm, inTrash } = place({ 'sub/a.txt': 'a', 'b.txt': 'b' });
+  const res = rm('cd sub && rm a.txt; cd .. && rm b.txt || echo failed; echo done');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'done');
+  assert.ok(inTrash('a.txt') && inTrash('b.txt'));
+  assert.equal(existsSync(join(work, 'b.txt')), false);
+  assert.equal(rm('rm missing || echo kept-going').stdout.trim(), 'kept-going');
+});
+
+test('a delete that cannot be rewritten is denied with the way out', () => {
+  const forms = [
+    'sudo rm -rf src', '/bin/rm a.txt', '\\rm a.txt', 'command rm a.txt', 'ls | xargs rm', 'find . -name "*.o" -delete', 'find . -exec rm {} +',
+    'unlink a.txt', 'git clean -fdx', 'rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'rm --one-file-system -r src', 'rm -x a',
+    'rm -P secret.txt', 'for f in a b; do rm $f; done', 'rm a | tee log', 'echo "$(rm -rf x)"', "sh -c 'rm -rf x'", 'bash -c "rm a"', 'eval rm a',
+    'cd src && sudo rm -rf lib', 'rm a > log', 'shred -u a', 'if true; then rm a; fi', '(rm a)',
+  ];
+  for (const cmd of forms) {
+    const out = trashCommand(cmd, '/T', 'S');
+    assert.equal(out.command, undefined, cmd);
+    assert.match(out.deny ?? '', /cannot be moved to the Trash.*plain `rm <paths>`.*turn rm-trash off/s, cmd);
+  }
+});
+
+test('commands that only mention rm are left alone', () => {
+  for (const cmd of ['ls -la', 'npm rm left-pad', 'git rm --cached a.txt', 'git commit -m "rm old file"', 'echo rm a', 'grep -rn "rm -rf" .', 'git clean -n', 'git clean --dry-run -d', 'rmdir empty', 'make clean']) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
   }
 });
 
 test('a Trash path with a quote in it is quoted safely', () => {
-  const dir = tempDir('onscope-rm-');
-  writeFileSync(join(dir, 'f.txt'), 'x');
-  const trash = join(dir, "it's trash");
-  const res = spawnSync('sh', ['-c', trashCommand('rm f.txt', trash, 'S')], { cwd: dir, encoding: 'utf8' });
+  const root = tempDir('onscope-rm-');
+  writeFileSync(join(root, 'f.txt'), 'x');
+  const trash = join(root, "it's $(trash)");
+  const res = spawnSync('sh', ['-c', trashCommand('rm f.txt', trash, 'S').command], { cwd: root, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(readdirSync(trash), ['f.txt S-1']);
+  assert.equal(readdirSync(trash).length, 1);
 });
