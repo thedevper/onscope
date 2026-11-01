@@ -42,7 +42,8 @@ function section(text, name, lines, append) {
   const re = new RegExp(`(^## ${name}\\n)([\\s\\S]*?)(?=\\n## |$(?![\\s\\S]))`, 'm');
   if (!re.test(text)) text = `${text.trimEnd()}\n\n## ${name}\n`;
   return text.replace(re, (_, head, body) => {
-    const kept = append ? body.split('\n').filter((l) => l.trim()) : [];
+    // Appending keeps the body as written, blank lines included (paragraph breaks); only trailing blanks go.
+    const kept = append && body.trim() ? body.replace(/\s+$/, '').split('\n') : [];
     return head + [...kept, ...lines].join('\n') + '\n';
   });
 }

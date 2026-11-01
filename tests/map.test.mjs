@@ -409,3 +409,15 @@ test('the HOME stop holds through a symlinked HOME, on any volume', () => {
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(join(realHome, '.onscope')), false);
 });
+
+test('thread: adding a note or a decision keeps the paragraph breaks the owner wrote in that section', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--title', 'Refund flow', '--destination', 'd', '--next', 'n', '--session', 'sess-t', '--note', 'first']);
+  const file = dom('threads', 'refund-flow.md');
+  const text = readFileSync(file, 'utf8');
+  writeFileSync(file, text.replace(/^(## Notes\n[^\n]*\n)/m, '$1\nA paragraph the owner added.\n\nAnd another after a blank line.\n'));
+  ok(['thread', 'shop-demo', 'refund-flow', '--note', 'second', '--decision', 'go', '--session', 'sess-t']);
+  const t = readFileSync(file, 'utf8');
+  assert.match(t, /## Notes\n- [^\n]*first\n\nA paragraph the owner added\.\n\nAnd another after a blank line\.\n- [^\n]*second\n/);
+});
