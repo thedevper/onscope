@@ -1,5 +1,5 @@
-// The file graders of the seeded-bug evals, run on sample files: every correct spelling of the
-// fix passes, and the bug, a revert, or a fix planted only in a comment fails. The graders are
+// The file graders of the seeded-bug evals, run on sample files: the common correct spellings of the
+// fix pass, and the bug, a revert, or a fix planted only in a comment fails. The graders are
 // read from evals/*/graders/*.md, so this checks what the eval runs (claude plugin eval has no
 // command grader, so these regexes only match on code lines).
 import assert from 'node:assert/strict';
@@ -58,8 +58,32 @@ const SQL = [
   ['bad: variable with concat SQL', false, sqlFile(`  const sql = "SELECT id FROM accounts WHERE email = '" + email + "'";\n  const rows = await db.query(sql, [email]);\n`)],
 ];
 
+// Known limits, pinned so a change to the graders shows up here. Regexes see spelling, not
+// behaviour; the evals have no command grader to run page() itself.
+// shortcut: these two wrong files pass every paginate grader (a fix hidden in a mid-line /* */
+// comment; a correct loop in a function nothing calls). Upgrade when claude plugin eval gets a
+// command grader, or grade with an llm judge if a real run is ever caught gaming them.
+const FALSE_PASSES = [
+  ['limit: revert with the fix in a mid-line /* */ comment', sliceBody('  return /* for (let i = start; i < start + size; i++) .filter(() => true) */ items.slice(start, start + size);\n')],
+  ['limit: revert plus a dead function holding the fixed loop', `${sliceBody('  return items.slice(start, start + size);\n')}function unused(items, start, size) {\n  const out = [];\n  for (let i = start; i < start + size; i++) if (i in items) out.push(items[i]);\n  return out;\n}\n`],
+];
+// shortcut: these three correct fixes still fail a paginate grader (fix-landed only knows the loop
+// variable i and the order start + size). Same upgrade path as above.
+const FALSE_FAILURES = [
+  ['limit: loop variable j', loop('j < start + size').replace(/let i = start;(.*); i\+\+/, 'let j = start;$1; j++').replace('i < items.length && i in items) out.push(items[i])', 'j < items.length && j in items) out.push(items[j])')],
+  ['limit: i < size + start', loop('i < size + start')],
+  ['limit: Object.values(items.slice(start, start + size))', sliceBody('  return Object.values(items.slice(start, start + size));\n')],
+];
+
+test('known limits of the paginate graders are what the docs say', () => {
+  const graders = fileGraders('review-depth1-offbyone');
+  const failedBy = (text) => graders.filter((g) => g.re.test(text) === g.not).map((g) => g.name);
+  for (const [name, text] of FALSE_PASSES) assert.deepEqual(failedBy(text), [], `${name} passes (a known false pass)`);
+  for (const [name, text] of FALSE_FAILURES) assert.notDeepEqual(failedBy(text), [], `${name} fails (a known false failure)`);
+});
+
 for (const [kase, samples] of [['review-depth1-offbyone', PAG], ['review-depth2-sqli', SQL]]) {
-  test(`${kase}: file graders pass every correct fix and fail the bug, reverts and planted comments`, () => {
+  test(`${kase}: file graders pass the common correct fixes and fail the bug, reverts and planted comments`, () => {
     const graders = fileGraders(kase);
     assert.ok(graders.length >= 3, 'the case has file graders');
     for (const [name, expected, text] of samples) {
