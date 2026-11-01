@@ -5,7 +5,7 @@
 //   node worker.mjs --end <name>        remove a finished worker (its session marker stays as a tombstone)
 //   node worker.mjs --master-settings   write D/master-settings.json and print how to start a master
 // A start: checks (master settings, recorded tools and cwd, registered repo, clone folder) -> a separate
-// clone of the repo under ~/onscope-workers/<repo>/<name> on branch onscope/<name> -> registry entry
+// clone of the repo beside it, in <repo>-workers/<name>, on branch onscope/<name> -> registry entry
 // (session pending, hash of a one-time claim token) -> `claude --strict-mcp-config --mcp-config <empty>
 // --bg --name <n> --permission-mode default --setting-sources user --settings <worker settings> "<brief>"`
 // -> the worker's SessionStart claims the entry -> the session id is checked against `claude agents
@@ -43,8 +43,6 @@ const SELF = realpathSync.native(fileURLToPath(import.meta.url));
 const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const HOME = real(isAbsolute(process.env.HOME || '') ? process.env.HOME : homedir());
 const CWD = real(process.cwd());
-// Every worker clone lives here, write-denied to the master.
-const WROOT = join(HOME, 'onscope-workers');
 const settingsFile = join(D, 'master-settings.json');
 const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
 const startLine = `claude ${MCP[0]} ${MCP[1]} '${MCP[2]}' --setting-sources user --settings "${settingsFile}"`;
@@ -113,15 +111,44 @@ function block(rec, allowWrite, excluded, extraDirs, files = []) {
 // D, but their text lands in the owner's own unsandboxed sessions (domain folders, owner answers), so a
 // sandboxed session never gets them past the normal prompt.
 const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
+// Owner decision: a worker's shell reaches package registries and GitHub only; any other host is denied
+// without a prompt (strictAllowlist, honoured from --settings).
+const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'api.github.com'];
+
+// Owner decision: worker clones sit beside their repo, in <parent>/<repo>-workers/<name>. That folder may
+// not be in HOME or above it, inside onscope's data, the plugin or the config folder, or inside another
+// registered repo, and no registered repo may be inside it. Compared with case and Unicode folded (APFS).
+const fold = (p) => p.normalize('NFC').toUpperCase().toLowerCase();
+const underFold = (p, dir) => under(fold(p), fold(dir));
+const workersDir = (repo) => join(dirname(repo), `${basename(repo)}-workers`);
+const registeredRepos = () => (readJson(join(D, 'broker.json'))?.repos ?? []).flatMap((r) => {
+  try {
+    return [realpathSync.native(r)];
+  } catch {
+    return [];
+  }
+});
+function checkWorkersDir(repo) {
+  const dir = workersDir(repo);
+  noGlob([dir]);
+  if (underFold(HOME, dirname(repo))) throw new Error(`${repo} sits in your home folder or a folder above it, so its workers folder ${dir} would too; keep the repo inside a project folder`);
+  if ([D, ROOT, CFG].some((p) => underFold(dir, p))) throw new Error(`${dir} would be inside onscope's data, the plugin or the Claude config folder`);
+  for (const other of registeredRepos()) {
+    if (other !== repo && underFold(dir, other)) throw new Error(`${dir} would be inside the registered repo ${other}`);
+    if (underFold(other, dir)) throw new Error(`the registered repo ${other} is inside ${dir}`);
+  }
+  return dir;
+}
 
 // The master session's settings, passed with --settings so only that session gets them. Its shell writes
 // only to its cwd and TMPDIR (the sandbox defaults), minus any .claude under its cwd and its .mcp.json,
-// which a later session there would load. This script and the map write commands run outside, and are
+// which a later session there would load, and the workers folder of every registered repo (so registering a
+// repo means running --master-settings again). This script and the map write commands run outside, and are
 // allowed. The plugin root is write-denied, so the model cannot change them. The env records the git,
 // claude and node this script runs and the cwd the master must run in, read back from this file, which
 // the master cannot write.
 function masterSettings(rec) {
-  const { sandbox, deny } = block(rec, [], [SELF, ...MAP_WRITES], [WROOT, join(rec.cwd, '.claude'), join(rec.cwd, '**', '.claude')], [join(rec.cwd, '.mcp.json')]);
+  const { sandbox, deny } = block(rec, [], [SELF, ...MAP_WRITES], [...registeredRepos().map(checkWorkersDir), join(rec.cwd, '.claude'), join(rec.cwd, '**', '.claude')], [join(rec.cwd, '.mcp.json')]);
   return {
     env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
     sandbox,
@@ -129,14 +156,15 @@ function masterSettings(rec) {
   };
 }
 // A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and
-// has no allow rule: every permission request goes to the owner. The map write commands are excluded so
-// thread writes can work, each one approved by the owner. ~/.gnupg and ~/.ssh are never writable; with
-// signing (signingSetup) the sandbox may also reach the signing agent's socket, and nothing else.
+// gets the same allow rule as the master for the three map writes (thread, propose, asked: owner decision,
+// no prompt); every other permission request goes to the owner. Its network is DOMAINS only. ~/.gnupg and
+// ~/.ssh are never writable; with signing (signingSetup) the sandbox may also reach the signing agent's
+// socket, and nothing else.
 function workerSettings(rec, clone, token, sign) {
   const keys = [...new Set([join(HOME, '.gnupg'), join(HOME, '.ssh'), ...(sign?.deny ?? [])])];
   const { sandbox, deny } = block(rec, [clone], MAP_WRITES, [join(clone, '.claude'), join(clone, '**', '.claude'), ...keys]);
-  if (sign) sandbox.network = { allowUnixSockets: [sign.socket] };
-  return { env: { ONSCOPE_CLAIM: token, ...sign?.env }, sandbox, permissions: { deny } };
+  sandbox.network = { allowedDomains: DOMAINS, strictAllowlist: true, ...(sign ? { allowUnixSockets: [sign.socket] } : {}) };
+  return { env: { ONSCOPE_CLAIM: token, ...sign?.env }, sandbox, permissions: { allow: MAP_WRITES.map((c) => `Bash(${rec.node} ${c} *)`), deny } };
 }
 
 const { values: o } = parseArgs({
@@ -346,12 +374,12 @@ function unsafeProjectFiles(repo, base) {
   return found;
 }
 
-// The clone goes to ~/onscope-workers/<repo>/<name>. Both folders above it must be absent or real folders
-// (not links) whose real path is exactly that, and the clone itself must not exist.
+// The clone goes to <parent>/<repo>-workers/<name>. The parent and the workers folder must be real folders
+// (not links) whose real path is exactly that (the workers folder may be absent), and the clone must not exist.
 function checkDestination(clone) {
   noGlob([clone]);
   if ([D, ROOT, CFG].some((p) => under(clone, p))) throw new Error(`${clone} would be inside onscope's data, the plugin or the Claude config folder`);
-  for (const dir of [WROOT, dirname(clone)]) {
+  for (const dir of [dirname(dirname(clone)), dirname(clone)]) {
     const st = lstatSync(dir, { throwIfNoEntry: false });
     if (!st) return;
     if (st.isSymbolicLink()) throw new Error(`${dir} is a link; worker clones go only into real folders`);
@@ -382,7 +410,7 @@ function fetchWorker(name) {
   if (!w.repoPath || !w.base || !w.worktree) throw new Error(`${name} has no clone to fetch from`);
   const { repo, registered } = resolveRepo(w.repoPath);
   if (!registered) throw new Error(`${repo} is not registered for workers`);
-  if (realpathSync.native(w.worktree) !== w.worktree || !under(w.worktree, WROOT)) throw new Error(`${w.worktree} is not a real folder under ${WROOT}`);
+  if (realpathSync.native(w.worktree) !== w.worktree || w.worktree !== join(workersDir(repo), name)) throw new Error(`${w.worktree} is not the real folder ${join(workersDir(repo), name)}`);
   ownGitDir(w.worktree);
   const incoming = `refs/onscope-incoming/${name}`;
   try {
@@ -432,7 +460,7 @@ function fetchWorker(name) {
 try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(rec));
-    mkdirSync(WROOT, { recursive: true });
+    for (const dir of registeredRepos().map(checkWorkersDir)) if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o755 });
     process.stdout.write(`wrote ${settingsFile}\nstart the master in ${CWD} with: ${startLine}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }
@@ -465,7 +493,7 @@ try {
   base = git(['-C', repo, 'rev-parse', '--verify', 'HEAD^{commit}']);
   const unsafe = unsafeProjectFiles(repo, base);
   if (unsafe.length) throw new Error(`${repo} has project skills, agents or commands that declare hooks or tool grants onscope refuses, or that this check cannot be sure about (${unsafe.join(', ')}). Such hooks could run outside the worker's sandbox; whether they load under --setting-sources user is unverified, so onscope assumes the worst and refuses this repo`);
-  clone = join(WROOT, basename(repo), o.name);
+  clone = join(checkWorkersDir(repo), o.name);
   checkDestination(clone);
   sign = signingSetup();
   if (sign) noGlob([sign.socket, ...sign.deny]);

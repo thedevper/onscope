@@ -81,8 +81,8 @@ function setup({ register = true, gitWrapper, files = {} } = {}) {
   git('commit', '-qm', 'init');
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp };
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
-  // Each worker is a separate clone under one fixed root in HOME, write-denied to the master.
-  const worktree = join(home, 'onscope-workers', 'demo-api', 'worker-1');
+  // Each worker is a separate clone beside its repo, in <repo>-workers, write-denied to the master.
+  const worktree = join(home, 'work', 'demo-api-workers', 'worker-1');
   // The owner registers repos in broker.json (from a normal session; the master cannot write D).
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 600, pollMs: 200, repos: [realpathSync(repo)] }));
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd, encoding: 'utf8' });
@@ -238,7 +238,7 @@ test('refuses when the repo top level is HOME (an untracked folder in a dotfiles
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /home folder/);
   assert.deepEqual(s.calls(), []);
-  assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), []);
+  assert.deepEqual(readdirSync(join(s.home, 'work', 'demo-api-workers')), []);
 });
 
 // macOS file systems are case-insensitive, and fs.realpathSync keeps the input's case.
@@ -308,6 +308,8 @@ const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, roo
 // repo and the readers need no exclusion, so they stay sandboxed.
 // init, bind and answer write text the owner's own sessions read, so they go through the normal prompt.
 const MAP_WRITES = ['thread', 'propose', 'asked'];
+// Owner decision: a worker reaches package registries and GitHub only.
+const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'github.com', 'codeload.github.com', 'objects.githubusercontent.com', 'api.github.com'];
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
 
 test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
@@ -317,7 +319,7 @@ test('--master-settings: sandbox on; D, plugin, config dir, worker clones and th
   const p = paths(s);
   const node = process.execPath;
   const cwd = realpathSync.native(s.cwd);
-  const wroot = join(realpathSync.native(s.home), 'onscope-workers');
+  const wroot = join(realpathSync.native(s.home), 'work', 'demo-api-workers');
   assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude'), ONSCOPE_NODE: node, ONSCOPE_CWD: cwd });
   assert.equal(m.sandbox.enabled, true);
   assert.equal(m.sandbox.allowUnsandboxedCommands, false);
@@ -380,10 +382,11 @@ test('the worker gets the same sandbox: D, the plugin, the config dir and its .c
   const home = realpathSync.native(s.home);
   const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude'), join(home, '.gnupg'), join(home, '.ssh')];
   assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue')] }, 'only its own clone, never the repo');
-  assert.equal(w.sandbox.network, undefined, 'no signing: no unix socket allowance');
+  assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true }, 'registries and GitHub only, no prompt for others; no signing: no unix socket');
   assert.deepEqual(Object.keys(w.env), ['ONSCOPE_CLAIM'], 'no signing: no extra env');
   assert.equal(gitIn(s.worktree, 'config', '--local', '--get', 'commit.gpgsign').stdout, '', 'no signing: the clone gets no signing config');
-  assert.deepEqual(w.permissions, { deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'no allow rule: every request goes to the owner');
+  const writes = MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`);
+  assert.deepEqual(w.permissions, { allow: writes.map((c) => `Bash(${c})`), deny: ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)) }, 'only the three map writes run without a prompt, as in the master');
   assert.deepEqual(w.sandbox.excludedCommands, MAP_WRITES.map((c) => `${process.execPath} ${p.map} ${c} *`), 'only the map write commands run outside, each after the owner approves it');
 });
 
@@ -418,12 +421,12 @@ test('git and claude are the recorded binaries, run with a minimal env: a hostil
   assert.ok(!env.PATH.includes(evil), env.PATH);
 });
 
-test('the clone folder must be real folders under the workers root: a link, a file or an existing clone is refused', () => {
-  const W = (s) => join(s.home, 'onscope-workers');
+test('the clone folder must be real folders beside the repo: a link, a file or an existing clone is refused', () => {
+  const W = (s) => join(s.home, 'work', 'demo-api-workers');
   for (const [label, prep, want] of [
-    ['root link', (s) => rmSync(W(s), { recursive: true }) ?? symlinkSync(join(s.home, 'elsewhere'), W(s)), /link/],
-    ['repo folder link', (s) => { symlinkSync(join(s.home, 'elsewhere'), join(W(s), 'demo-api')); }, /link/],
-    ['file', (s) => { writeFileSync(join(W(s), 'demo-api'), 'x'); }, /real folder/],
+    ['workers folder link', (s) => rmSync(W(s), { recursive: true }) ?? symlinkSync(join(s.home, 'elsewhere'), W(s)), /link/],
+    ['clone link', (s) => { symlinkSync(join(s.home, 'elsewhere'), join(W(s), 'worker-1')); }, /already exists/],
+    ['file', (s) => { rmSync(W(s), { recursive: true }); writeFileSync(W(s), 'x'); }, /real folder/],
     ['exists', (s) => mkdirSync(s.worktree, { recursive: true }), /already exists/],
   ]) {
     const s = setup();
@@ -484,7 +487,7 @@ test('--dry-run prints the plan and starts nothing, even outside a master sessio
   assert.match(plan.brief, /a customer can request a refund/);
   assert.equal(plan.entry.thread, 'thread:refund-flow');
   assert.deepEqual(s.calls(), []);
-  assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), []);
+  assert.equal(existsSync(join(s.home, 'work', 'demo-api-workers')), false, 'no repo registered: no workers folder');
   assert.equal(existsSync(s.registry), false);
 });
 
@@ -501,7 +504,7 @@ test('refuses a bad name, a name in use, a missing field and an unreadable regis
     assert.notEqual(res.code, 0, label);
     assert.match(res.stderr, /onscope worker/, label);
     assert.deepEqual(s.calls(), [], label);
-    assert.deepEqual(readdirSync(join(s.home, 'onscope-workers')), [], label);
+    assert.deepEqual(readdirSync(join(s.home, 'work', 'demo-api-workers')), [], label);
   }
 });
 
@@ -526,7 +529,7 @@ test('the master skill: short description, honest about enforcement, and the eva
   assert.doesNotMatch(skill, /no way to make one/);
   for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /`init`, `bind` and `answer` are not excluded/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
-  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /each map write asks the owner/i);
+  assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /`map\.mjs thread`, `propose` and `asked` run without a prompt/);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
   const re = new RegExp(/^pattern: '(.*)'$/m.exec(grader)[1]);
   assert.match('Here is the plan.\nDry run - would have started 2 workers: api-refunds (shop-api, owns handlers/refunds.go) → customers can ask for a refund; web-refunds (shop-web, owns orders.tsx) → a Request refund button.\n', re);
@@ -1025,7 +1028,7 @@ test('glob characters in a path that becomes a settings pattern are refused, at 
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /api\?[\s\S]*glob/);
   assert.deepEqual(s.calls(), []);
-  assert.equal(existsSync(join(s.home, 'onscope-workers', 'api?')), false, 'nothing cloned');
+  assert.equal(existsSync(join(s.home, 'work', 'api?-workers')), false, 'nothing cloned');
 });
 
 test('a node binary whose path has a glob character is refused: it becomes the allow and exclusion pattern', () => {
@@ -1148,7 +1151,7 @@ test('openpgp signing: read from the XDG config behind ~/.gitconfig, the clone i
     srv.close();
   }
   const w = settingsOf(bgCall(s));
-  assert.deepEqual(w.sandbox.network, { allowUnixSockets: [join(gnupg, 'S.gpg-agent')] });
+  assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true, allowUnixSockets: [join(gnupg, 'S.gpg-agent')] });
   assert.equal(w.env.GNUPGHOME, gnupg);
   assert.ok(w.sandbox.filesystem.denyWrite.includes(gnupg) && w.sandbox.filesystem.denyWrite.includes(join(home, '.ssh')), 'never writable');
   assert.deepEqual(w.sandbox.filesystem.allowWrite, [realpathSync.native(s.worktree)], 'the sandbox gets no write access to ~/.gnupg');
@@ -1173,7 +1176,7 @@ test('ssh signing: ssh-keygen and SSH_AUTH_SOCK, nothing else', async () => {
     srv.close();
   }
   const w = settingsOf(bgCall(s));
-  assert.deepEqual(w.sandbox.network, { allowUnixSockets: [sock] });
+  assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true, allowUnixSockets: [sock] });
   assert.equal(w.env.SSH_AUTH_SOCK, sock);
   assert.equal(w.env.GNUPGHOME, undefined);
   assert.ok(w.sandbox.filesystem.denyWrite.includes(join(home, '.ssh')));
@@ -1200,3 +1203,41 @@ test('signing that cannot work in the sandbox stops the start with a clear messa
     assert.equal(existsSync(s.worktree), false, `${label}: nothing cloned`);
   }
 });
+
+// --- clones beside the repo ---
+
+test('clones go beside the repo in <repo>-workers, and the master is write-denied that folder', () => {
+  const s = setup();
+  const res = run(s, BASE);
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(existsSync(join(s.worktree, '.git')));
+  assert.equal(workers(s)[0].worktree, join(realpathSync.native(s.home), 'work', 'demo-api-workers', 'worker-1'));
+  const m = JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8'));
+  assert.ok(m.sandbox.filesystem.denyWrite.includes(join(realpathSync.native(s.home), 'work', 'demo-api-workers')));
+  assert.equal(existsSync(join(s.home, 'onscope-workers')), false, 'no folder in HOME any more');
+});
+
+test('the workers folder may not sit in HOME or above, inside the config, data or plugin folder, or touch another registered repo', () => {
+  const cases = [
+    ['repo directly in HOME', (s) => join(s.home, 'solo'), [], /home folder/],
+    ['inside the config folder', (s) => join(s.cfg, 'proj'), [], /config|data/],
+    ['inside another registered repo', (s) => join(s.repo, 'inner'), (s) => [s.repo], /inside .*demo-api/],
+    ['another registered repo inside it', (s) => join(s.home, 'work', 'shop'), (s) => [join(s.home, 'work', 'shop-workers', 'nested')], /shop-workers/],
+  ];
+  for (const [label, where, others, want] of cases) {
+    const s = setup();
+    const repo = where(s);
+    mkdirSync(repo, { recursive: true });
+    for (const a of [['init', '-q'], ['commit', '-q', '--allow-empty', '-m', 'x']]) gitIn(repo, ...a);
+    const extra = typeof others === 'function' ? others(s) : others;
+    for (const r of extra) if (!existsSync(r)) { mkdirSync(r, { recursive: true }); gitIn(r, 'init', '-q'); }
+    writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 600, pollMs: 200, repos: [repo, ...extra].map((r) => realpathSync(r)) }));
+    const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') }, cwd: s.cwd, encoding: 'utf8' });
+    // Registered repos are checked when the master settings are written, before any start.
+    const res = { code: ms.status, stderr: ms.stderr };
+    assert.notEqual(res.code, 0, label);
+    assert.match(res.stderr, want, label);
+    assert.deepEqual(s.calls(), [], label);
+  }
+});
+
