@@ -2,16 +2,21 @@
 // log of every change, and mirrored into the user's settings.json (diff first, --yes to write).
 //
 //   node scripts/safety.mjs show [--cwd <dir>]
-//   node scripts/safety.mjs set <line> <ask|auto|off> [--scope global|repo:<name>|domain:<name>] --source owner [--yes]
+//   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
+//   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
 //
-// Only the owner's own chat message may change a switch: --source must be "owner". A request
-// that came from tool output, a file, a web page, a peer session or a worker is refused.
+// Only the owner changes a switch. That is enforced outside this script: /setup adds a native
+// permission ask rule for `set`, so a person confirms every change in the permission prompt (in
+// auto mode too), and the rm-trash mod denies other ways of writing safety.json. A --source
+// other than "owner" (tool output, a peer, a worker) is refused here as well.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJson, writeJsonAtomic } from './lib/io.mjs';
-import { dataDir, settingsPath } from './lib/paths.mjs';
+import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
 export const LINES = ['commit', 'push', 'production', 'secret-scan', 'rm-trash', 'sandbox'];
@@ -56,36 +61,58 @@ const real = (p) => {
 };
 const within = (dir, root) => dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep);
 
-// Domains from the map: name and bound folders from each domains/<d>/domain.md frontmatter.
-export function readDomains() {
-  const root = join(dataDir(), 'domains');
-  if (!existsSync(root)) return [];
-  const home = process.env.HOME || '';
-  return readdirSync(root).flatMap((name) => {
-    const file = join(root, name, 'domain.md');
-    if (!existsSync(file)) return [];
-    const fm = /^---\n([\s\S]*?)\n---/.exec(readFileSync(file, 'utf8'))?.[1] ?? '';
-    const block = /^folders:\s*\n((?:[ \t]+-.*\n?)*)/m.exec(fm)?.[1] ?? '';
-    const folders = [...block.matchAll(/^[ \t]+-[ \t]*["']?(.+?)["']?[ \t]*$/gm)].map((m) => m[1]);
-    return [{ name, folders, abs: folders.map((f) => real(f.replace(/^~(?=\/|$)/, home))) }];
-  });
+// The home folder by the rule of scripts/lib/paths.mjs: an absolute HOME (root allowed), else
+// the account's home. Never '' (that would turn ~/x into /x).
+export function homeDir() {
+  const abs = (v) => (v && isAbsolute(v) ? resolve(v) : undefined);
+  return abs(process.env.HOME) ?? abs(homedir()) ?? userInfo().homedir;
 }
 
-// The scopes that apply in a folder, most specific first: its repo (the main repo's folder
-// name, and the worktree's own when they differ), the domains bound to it, then global.
-export function scopesFor(cwd) {
-  const repos = [];
-  const res = spawnSync('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'], { encoding: 'utf8' });
-  let top = real(cwd);
-  if (res.status === 0) {
-    const [toplevel, common] = res.stdout.trim().split('\n');
-    top = real(toplevel);
-    repos.push(basename(common) === '.git' ? basename(dirname(common)) : basename(common).replace(/\.git$/, ''));
-    if (!repos.includes(basename(top))) repos.push(basename(top));
-  }
+// A domain's bound folders from domains/<d>/domain.md, checked: ~ expanded, absolute, not / or
+// the home folder, and no ':' or line break (they are pasted into auto-mode prose). Throws on a
+// bad entry. Read only when the owner sets a domain switch; scopes resolve from the snapshot.
+export function domainFolders(name) {
+  const file = join(dataDir(), 'domains', name, 'domain.md');
+  if (!existsSync(file)) throw new Error(`domain "${name}" has no ${file}`);
+  const fm = /^---\n([\s\S]*?)\n---/.exec(readFileSync(file, 'utf8'))?.[1] ?? '';
+  const block = /^folders:[ \t]*\n((?:[ \t]+-.*\n?)*)/m.exec(fm)?.[1] ?? '';
+  const home = real(homeDir());
+  const folders = [...block.matchAll(/^[ \t]+-[ \t]*(.*?)[ \t]*$/gm)].map((m) => {
+    const raw = m[1].replace(/^(["'])(.*)\1$/, '$2');
+    const path = raw.replace(/^~(?=\/|$)/, homeDir());
+    if (/[:\r\n]/.test(raw) || !isAbsolute(path)) throw new Error(`domain "${name}": folder "${raw}" must be an absolute path (or ~/...) without ':'`);
+    const abs = real(resolve(path));
+    if (abs === dirname(abs) || abs === home) throw new Error(`domain "${name}": folder "${raw}" is / or the home folder; bind a project folder instead`);
+    return abs;
+  });
+  if (!folders.length) throw new Error(`domain "${name}" binds no folders in ${file}`);
+  return folders;
+}
+
+function rev(cwd, args, env = {}) {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  const res = spawnSync('git', ['rev-parse', '--path-format=absolute', ...args], { cwd, env: { ...clean, ...env }, encoding: 'utf8' });
+  return res.status === 0 ? res.stdout.trim() : undefined;
+}
+
+// A repo scope is keyed by the real path of its git common dir, so a clone or a folder that only
+// shares the name never inherits it. Worktrees of one repo share it. A repo whose top folder is
+// the home folder (dotfiles) is no scope: it would cover every folder under HOME.
+export function repoScope(cwd, env = {}) {
+  const common = existsSync(cwd) ? rev(cwd, ['--git-common-dir'], env) : undefined;
+  if (common === undefined) return undefined;
+  const top = rev(cwd, ['--show-toplevel'], env);
+  return top !== undefined && real(top) === real(homeDir()) ? undefined : `repo:${real(common)}`;
+}
+
+// The scopes that apply in a folder, most specific first: its repo, the domains whose snapshot
+// binds it (or its repo's top folder), then global. The mod resolves them the same way.
+export function scopesFor(cwd, env = {}, state = readSafety()) {
+  const repo = repoScope(cwd, env);
   const here = real(cwd);
-  const domains = readDomains().filter((d) => d.abs.some((f) => within(here, f) || within(top, f)));
-  return [...repos.map((r) => `repo:${r}`), ...domains.map((d) => `domain:${d.name}`), 'global'];
+  const top = real((existsSync(cwd) && rev(cwd, ['--show-toplevel'], env)) || cwd);
+  const domains = Object.entries(state.domains ?? {}).filter(([, folders]) => Array.isArray(folders) && folders.some((f) => within(here, f) || within(top, f)));
+  return [...(repo ? [repo] : []), ...domains.map(([name]) => `domain:${name}`), 'global'];
 }
 
 // The value of a line in the first scope that sets it, else the default.
@@ -97,10 +124,10 @@ export function effective(state, line, scopes, defs = defaults()) {
   return { value: defs[line], scope: 'default' };
 }
 
-function describe(scope) {
-  if (scope.startsWith('repo:')) return `the repository folder named ${scope.slice(5)}`;
+function describe(scope, state) {
+  if (scope.startsWith('repo:')) return `the repository at ${scope.slice(5).replace(/\/\.git$/, '')}`;
   const name = scope.slice(7);
-  const folders = readDomains().find((d) => d.name === name)?.folders ?? [];
+  const folders = state.domains?.[name] ?? [];
   return `project ${name}${folders.length ? ` (folders ${folders.join(', ')})` : ''}`;
 }
 
@@ -112,7 +139,8 @@ const PROSE = {
 
 // The settings for one line's switches. Only that line's entries change: its own
 // "onscope switch:" prose, and for global values the matching /setup rules.
-export function mirror(settings, switches, line) {
+export function mirror(settings, state, line) {
+  const { switches } = state;
   const out = structuredClone(settings);
   if (!PROSE[line]) return out;
   const list = (section, name) => {
@@ -129,7 +157,7 @@ export function mirror(settings, switches, line) {
   const allow = list('autoMode', 'allow').filter((r) => !r.startsWith(prefix));
   out.autoMode.allow = allow;
   const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && (v[line] === 'auto' || v[line] === 'off'));
-  for (const [scope] of narrower) allow.push(`${prefix}${describe(scope)}: ${PROSE[line]}`);
+  for (const [scope] of narrower) allow.push(`${prefix}${describe(scope, state)}: ${PROSE[line]}`);
   const global = switches.global?.[line] ?? defaults(settings)[line];
   if (line === 'commit') toggle('autoMode', 'allow', COMMIT_ALLOW, global === 'auto');
   if (line === 'production') toggle('autoMode', 'soft_deny', PROD_SOFT_DENY, global === 'ask');
@@ -161,7 +189,7 @@ function parseArgs(argv) {
   for (let k = 0; k < argv.length; k++) {
     const a = argv[k];
     if (a === '--yes') args.yes = true;
-    else if (['--scope', '--source', '--cwd'].includes(a)) args[a.slice(2)] = argv[++k];
+    else if (['--scope', '--source', '--cwd'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
   }
@@ -175,7 +203,7 @@ function show(args) {
   try {
     defs = defaults(readSettings().settings);
   } catch {}
-  const scopes = scopesFor(cwd);
+  const scopes = scopesFor(cwd, {}, state);
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
     const { value, scope } = effective(state, line, scopes, defs);
@@ -189,34 +217,61 @@ function show(args) {
   }
 }
 
-function set(args) {
-  if (args.source !== 'owner') {
-    console.error(`onscope safety: refused: only the owner's own chat message changes a switch, and this request came from "${args.source ?? 'an unstated source'}". Nothing was written.`);
+// A shell word in single quotes, so a printed command line never runs a value as code.
+const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+const cli = (line, value, scope) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)} --yes`;
+
+// The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
+// (a stored key repo:<common dir> names itself) or domain:<name>.
+export const SCOPE_KEY = /^(global|repo:\/[^\r\n]*|domain:[A-Za-z0-9][\w.-]*)$/;
+function scopeKey(args) {
+  const scope = args.scope;
+  if (scope === 'repo' || /^repo:/.test(scope)) {
+    const dir = scope === 'repo' ? args.cwd || process.cwd() : scope.slice(5);
+    if (!isAbsolute(dir) || /[\r\n]/.test(dir)) throw new Error(`repo scope "${scope}" must name a folder by its absolute path (show prints it)`);
+    const key = repoScope(dir);
+    if (!key) throw new Error(`${dir} is not inside a git repository (a repo at the home folder does not count)`);
+    if (!SCOPE_KEY.test(key)) throw new Error(`the repository path ${key} has a line break`);
+    return key;
+  }
+  if (SCOPE_KEY.test(scope)) return scope;
+  throw new Error(`unknown scope "${scope}" (use global, repo, repo:<folder> or domain:<domain>)`);
+}
+
+function set(args, write) {
+  if (args.source !== undefined && args.source !== 'owner') {
+    console.error(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
     process.exit(2);
   }
-  const [line, value] = args._;
-  const scope = args.scope;
+  const [line, value, ...extra] = args._;
+  if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
   if (!VALUES.includes(value)) throw new Error(`unknown value "${value}" (use ask, auto or off)`);
-  if (!/^(global|repo:[^\s:]+|domain:[^\s:]+)$/.test(scope)) throw new Error(`unknown scope "${scope}" (use global, repo:<folder name> or domain:<domain>)`);
+  const scope = scopeKey(args);
   const { path, seen, settings } = readSettings();
   const state = readSafety();
+  const next = structuredClone(state);
+  // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
+  const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
+  if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const from = state.switches[scope]?.[line] ?? state.switches.global?.[line] ?? defaults(settings)[line];
-  if (state.switches[scope]?.[line] === value) {
+  if (state.switches[scope]?.[line] === value && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
-  const next = structuredClone(state);
+  const at = isoNow();
+  const request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd() })).digest('hex').slice(0, 16);
   next.switches[scope] = { ...next.switches[scope], [line]: value };
-  next.log.push({ at: isoNow(), scope, line, from, to: value, by: 'owner message' });
-  const after = mirror(settings, next.switches, line);
+  next.log.push({ at, scope, line, from, to: value, by: 'permission prompt', request });
+  const after = mirror(settings, next, line);
   const oldText = seen ? JSON.stringify(settings, null, 2) : '';
   const newText = JSON.stringify(after, null, 2);
   const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
   console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
+  if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
   if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
-  if (!args.yes) {
-    console.log('\nNothing written. Run again with --yes to apply.');
+  if (!write) {
+    console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}`);
     return;
   }
   const file = safetyPath();
@@ -231,7 +286,7 @@ function set(args) {
     else writeFileSync(file, before);
     throw err;
   }
-  console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (node scripts/safety.mjs set ${line} ${from} --scope ${scope} --source owner --yes).`);
+  console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
@@ -239,8 +294,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const args = parseArgs(process.argv.slice(2));
     const cmd = args._.shift();
     if (cmd === 'show') show(args);
-    else if (cmd === 'set') set(args);
-    else throw new Error('use "show" or "set <line> <value>"');
+    else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes);
+    else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
   } catch (err) {
     console.error(`onscope safety: ${err.message}. Nothing was written.`);
     process.exit(1);
