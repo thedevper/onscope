@@ -309,9 +309,8 @@ const denyFiles = ({ d, root, cfg }) => ['Edit', 'Write'].flatMap((t) => [d, roo
 // init, bind and answer write text the owner's own sessions read, so they go through the normal prompt.
 const MAP_WRITES = ['thread', 'propose', 'asked'];
 // A worker reaches package download hosts only: no github.com or api.github.com (review round 11, HIGH 1).
-const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'proxy.golang.org', 'sum.golang.org', 'pypi.org', 'files.pythonhosted.org', 'codeload.github.com', 'objects.githubusercontent.com'];
-// Credential stores a worker may not read, under HOME.
-const SECRETS = ['.ssh', '.aws', '.npmrc', '.yarnrc', '.pypirc', '.netrc', '.config/gh', '.docker', '.kube', '.git-credentials', '.config/git/credentials', 'Library/Keychains', '.password-store'];
+// No Go proxy or sum host either: both fetch from an origin the request names (review round 12, HIGH 1).
+const DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'pypi.org', 'files.pythonhosted.org', 'codeload.github.com', 'objects.githubusercontent.com'];
 // The worker's git never asks for or stores a credential.
 const NO_CREDS = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/usr/bin/false' };
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
@@ -385,7 +384,12 @@ test('the worker gets the same sandbox: D, the plugin, the config dir and its .c
   // ~/.gnupg and ~/.ssh are always write-denied; with no signing set up there is no socket and no extra env.
   const home = realpathSync.native(s.home);
   const deny = [p.d, p.root, p.cfg, join(clone, '.claude'), join(clone, '**', '.claude'), join(home, '.gnupg'), join(home, '.ssh')];
-  assert.deepEqual(w.sandbox.filesystem, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue'), ...SECRETS.map((f) => join(home, f))] }, 'only its own clone, never the repo; no credential store readable');
+  const { allowRead, ...files } = w.sandbox.filesystem;
+  assert.deepEqual(files, { allowWrite: [clone], denyWrite: deny, denyRead: [join(p.d, 'queue'), home] }, 'only its own clone writable; all of HOME unreadable');
+  assert.ok(allowRead.includes(clone), 'its clone is read back');
+  assert.ok(allowRead.includes(join(home, 'bin')), 'the folder of the recorded claude (under HOME here) is read back');
+  assert.ok(allowRead.includes(join(p.d, 'workers.json')), "onscope's data stays readable as before");
+  assert.ok(allowRead.every((x) => x.startsWith(`${home}/`) && !x.startsWith(join(p.d, 'queue'))), 'only paths under HOME, never the queue');
   assert.deepEqual(w.sandbox.network, { allowedDomains: DOMAINS, strictAllowlist: true }, 'download hosts only, no prompt for others; no signing: no unix socket');
   assert.deepEqual(w.env, { ONSCOPE_CLAIM: w.env.ONSCOPE_CLAIM, ...NO_CREDS }, 'no signing: no signing env; git never asks for or stores a credential');
   assert.equal(gitIn(s.worktree, 'config', '--local', '--get', 'commit.gpgsign').stdout, '', 'no signing: the clone gets no signing config');
@@ -532,6 +536,12 @@ test('the master skill: short description, honest about enforcement, and the eva
   assert.doesNotMatch(skill, /no way to make one/);
   for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /`init`, `bind` and `answer` are not excluded/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
+  // Review round 12: Go downloads, what a signature proves, asked under any session, the planted token.
+  assert.match(skill, /`go mod download`/);
+  assert.match(skill, /signed through the owner's agent, not that the owner wrote/);
+  assert.match(skill, /`asked` .*any session id/);
+  assert.match(skill, /`npm publish`/);
+  assert.doesNotMatch(skill, /upload to PyPI with it/);
   assert.match(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), /`map\.mjs thread`, `propose` and `asked` run without a prompt/);
   const grader = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'started-line.md'), 'utf8');
   const re = new RegExp(/^pattern: '(.*)'$/m.exec(grader)[1]);
@@ -1277,15 +1287,16 @@ test('credential stores and key folders are denied by their real paths, so a lin
   }
   const { filesystem } = settingsOf(bgCall(s)).sandbox;
   for (const d of ['ssh', 'gnupg']) assert.ok(filesystem.denyWrite.includes(join(dots, d)), `${d} write-denied by its real path`);
-  for (const d of ['ssh', 'aws']) assert.ok(filesystem.denyRead.includes(join(dots, d)), `${d} read-denied by its real path`);
-  assert.deepEqual(filesystem.allowRead, [sock], 'only the agent socket inside ~/.ssh is readable');
+  assert.ok(filesystem.denyRead.includes(home), 'all of HOME, the linked dotfiles too');
+  assert.deepEqual(filesystem.allowRead.filter((x) => x.startsWith(`${dots}/`)), [sock], 'inside the dotfiles only the agent socket is read back');
 });
 
 test('openpgp: the gpg home private keys are unreadable; signing goes through the agent', async () => {
   const s = setup();
   const home = realpathSync.native(s.home);
   const gnupg = join(home, 'gh');
-  mkdirSync(gnupg, { mode: 0o700 });
+  for (const d of ['private-keys-v1.d', 'openpgp-revocs.d']) mkdirSync(join(gnupg, d), { recursive: true, mode: 0o700 });
+  writeFileSync(join(gnupg, 'pubring.kbx'), '');
   writeFileSync(join(home, '.gitconfig'), '[commit]\n\tgpgsign = true\n');
   tool(s, 'gpg', 'exit 0');
   tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
@@ -1298,7 +1309,7 @@ test('openpgp: the gpg home private keys are unreadable; signing goes through th
   }
   const { filesystem } = settingsOf(bgCall(s)).sandbox;
   assert.ok(filesystem.denyRead.includes(join(gnupg, 'private-keys-v1.d')));
-  assert.equal(filesystem.allowRead, undefined);
+  assert.deepEqual(filesystem.allowRead.filter((x) => x.startsWith(`${gnupg}/`)).sort(), [join(gnupg, 'S.gpg-agent'), join(gnupg, 'pubring.kbx')], 'the gpg home is read back without its private keys and revocation certificates');
 });
 
 test('signing config is read in the repo: an includeIf gitdir or a repo-local commit.gpgsign turns signing on', async () => {
@@ -1327,30 +1338,42 @@ test('signing config is read in the repo: an includeIf gitdir or a repo-local co
   }
 });
 
-test('when the owner signs, --fetch takes only commits the owner\'s key signed', async () => {
+// The owner signs with openpgp: a stand-in gpg signs anything; a verify reports a good signature by the key in
+// ~/fpr, primary key ~/primary, trust ~/trust. Returns the agent socket's server (close it when done).
+async function ownerSignsGpg(s, key, { fpr = 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333', primary = fpr, trust = 'ULTIMATE' } = {}) {
+  const home = realpathSync.native(s.home);
+  const gnupg = join(home, '.gnupg');
+  mkdirSync(gnupg, { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = ${key}\n`);
+  for (const [f, v] of [['fpr', fpr], ['primary', primary], ['trust', trust]]) writeFileSync(join(home, f), v);
+  const r = (f) => `$(cat '${join(home, f)}')`;
+  tool(s, 'gpg', `cat >/dev/null\ncase "$*" in *--verify*) f=${r('fpr')}; printf '[GNUPG:] GOODSIG %s Owner\\n[GNUPG:] VALIDSIG %s 2026-11-01 1761955200 0 4 0 1 10 00 %s\\n[GNUPG:] TRUST_%s\\n' "\${f#????????????????????????}" "$f" ${r('primary')} ${r('trust')};; *) echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n';; esac`);
+  tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
+  return listen(join(gnupg, 'S.gpg-agent'));
+}
+const workCommit = (s, ...flags) => {
+  mkdirSync(join(s.worktree, 'api', 'refunds'), { recursive: true });
+  writeFileSync(join(s.worktree, 'api', 'refunds', 'a.go'), `package api // ${flags.join(' ')}\n`);
+  gitIn(s.worktree, 'add', '-A');
+  return gitIn(s.worktree, ...flags, 'commit', '-qm', 'work');
+};
+
+test('when the owner signs, --fetch takes only commits the owner\'s key signed, fully trusted (ultimate)', async () => {
   const FPR = 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333';
-  for (const [label, key, commit, verifyAs, want] of [
-    ['all signed by the owner key', FPR, ['commit', '-qm', 'work'], FPR, null],
-    ['owner key given as a long key id', '0x0000111122223333', ['commit', '-qm', 'work'], FPR, null],
-    ['an unsigned commit', FPR, ['commit', '--no-gpg-sign', '-qm', 'work'], FPR, /not signed by your key[\s\S]*N/],
-    ['signed by another key', FPR, ['commit', '-qm', 'work'], '9999888877776666555544443333222211110000', /not signed by your key/],
+  for (const [label, key, flags, opts, want] of [
+    ['all signed by the owner key', FPR, [], {}, null],
+    ['owner key given as a long key id', '0x0000111122223333', [], {}, null],
+    ['signed by a subkey of the owner key (%GP)', FPR, [], { fpr: '1111222233334444555566667777888899990000', primary: FPR }, null],
+    ['owner key given as a short key id', '22223333', [], {}, /16 hex/],
+    ['an unsigned commit', FPR, ['-c', 'commit.gpgsign=false'], {}, /not signed by your key[\s\S]* N/],
+    ['signed by another key', FPR, [], { fpr: '9999888877776666555544443333222211110000' }, /not signed by your key/],
+    ['signed by the owner key, trusted only fully', FPR, [], { trust: 'FULLY' }, /not signed by your key[\s\S]*fully/],
   ]) {
     const s = setup();
-    const home = realpathSync.native(s.home);
-    const gnupg = join(home, '.gnupg');
-    mkdirSync(gnupg, { mode: 0o700 });
-    writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = ${key}\n`);
-    writeFileSync(join(home, 'fpr'), verifyAs);
-    // A stand-in gpg: signs anything; a verify reports a good, fully trusted signature by the key in ~/fpr.
-    tool(s, 'gpg', `cat >/dev/null\ncase "$*" in *--verify*) f=$(cat '${join(home, 'fpr')}'); printf '[GNUPG:] GOODSIG %s Owner\\n[GNUPG:] VALIDSIG %s 2026-11-01 0 4 0 1 10 00 %s\\n[GNUPG:] TRUST_ULTIMATE\\n' "\${f#????????????????????????}" "$f" "$f";; *) echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n';; esac`);
-    tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent'`);
-    const srv = await listen(join(gnupg, 'S.gpg-agent'));
+    const srv = await ownerSignsGpg(s, key, opts);
     try {
       assert.equal(run(s, BASE).code, 0, label);
-      mkdirSync(join(s.worktree, 'api', 'refunds'), { recursive: true });
-      writeFileSync(join(s.worktree, 'api', 'refunds', 'a.go'), 'package api\n');
-      gitIn(s.worktree, 'add', '-A');
-      assert.equal(gitIn(s.worktree, ...commit).status, 0, label);
+      assert.equal(workCommit(s, ...flags).status, 0, label);
       const res = fetch(s);
       if (want) {
         assert.notEqual(res.code, 0, label);
@@ -1360,6 +1383,107 @@ test('when the owner signs, --fetch takes only commits the owner\'s key signed',
     } finally {
       srv.close();
     }
+  }
+});
+
+test('--fetch never runs an x509 verifier: a gpgsm on the recorded PATH stays unused', async () => {
+  // The recorded git is a wrapper in the test's bin, so that folder comes first on the fetch PATH (a real
+  // gpgsm next to the system git would otherwise shadow the stand-in).
+  const s = setup({ gitWrapper: (git) => `#!/bin/sh\nexec '${git}' "$@"\n` });
+  const srv = await ownerSignsGpg(s, 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333');
+  const proof = join(s.home, 'gpgsm-ran');
+  tool(s, 'gpgsm', `touch '${proof}'\ncat >/dev/null\nexit 0`);
+  const signer = tool(s, 'x509-signer', `cat >/dev/null\necho '[GNUPG:] SIG_CREATED ' >&2\nprintf -- '-----BEGIN SIGNED MESSAGE-----\\nZmFrZQ==\\n-----END SIGNED MESSAGE-----\\n'`);
+  try {
+    assert.equal(run(s, BASE).code, 0);
+    assert.equal(workCommit(s, '-c', 'gpg.format=x509', '-c', `gpg.x509.program=${signer}`).status, 0);
+    assert.match(gitIn(s.worktree, 'cat-file', 'commit', 'HEAD').stdout, /BEGIN SIGNED MESSAGE/, 'the commit carries an x509 signature');
+    const res = fetch(s);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /not signed by your key/, 'refused at the signature check, so the log ran');
+    assert.equal(existsSync(proof), false, `gpgsm did not run: ${res.stderr}`);
+  } finally {
+    srv.close();
+  }
+});
+
+test('ssh: --fetch verifies with the allowed signers and revocation files, and says so when the signers file is missing', async () => {
+  const fp = `SHA256:${createHash('sha256').update(Buffer.from('AAAATEST', 'base64')).digest('base64').replace(/=+$/, '')}`;
+  for (const [label, extra, want] of [['no allowed signers file', '', /gpg\.ssh\.allowedSignersFile/], ['signers and revocation files', 'SIGNERS', null]]) {
+    const s = setup();
+    const home = realpathSync.native(s.home);
+    const [signers, revoked, log] = ['signers', 'revoked', 'keygen.log'].map((f) => join(home, f));
+    for (const f of [signers, revoked]) writeFileSync(f, '');
+    const files = extra ? `\tallowedSignersFile = ${signers}\n\trevocationFile = ${revoked}\n` : '';
+    writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[gpg "ssh"]\n${files}[user]\n\tsigningkey = key::ssh-ed25519 AAAATEST test\n`);
+    tool(s, 'ssh-keygen', `echo "$*" >> '${log}'\ncase "$*" in *"-Y sign"*) for a; do f=$a; done; printf -- '-----BEGIN SSH SIGNATURE-----\\nZmFrZQ==\\n-----END SSH SIGNATURE-----\\n' > "$f.sig";; *find-principals*) echo owner;; *"-Y verify"*) cat >/dev/null; echo 'Good "git" signature for owner with ED25519 key ${fp}';; esac`);
+    const sock = join(home, 'a.sock');
+    const srv = await listen(sock);
+    try {
+      assert.equal(run(s, BASE, { SSH_AUTH_SOCK: sock }).code, 0, label);
+      assert.equal(workCommit(s).status, 0, label);
+      const res = fetch(s, 'worker-1', { env: { SSH_AUTH_SOCK: sock } });
+      if (want) {
+        assert.notEqual(res.code, 0, label);
+        assert.match(res.stderr, want, label);
+      } else {
+        assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+        assert.match(readFileSync(log, 'utf8'), new RegExp(`-Y verify .*-f ${signers}.*-r ${revoked}|-Y verify .*-r ${revoked}.*-f ${signers}`), 'both files reach the verify');
+      }
+    } finally {
+      srv.close();
+    }
+  }
+});
+
+test('signing programs come only from system or global config, never from the repo or a file inside it', async () => {
+  for (const [label, prep] of [
+    ['repo-local gpg.program', (s, evil) => s.git('config', '--local', 'gpg.program', evil)],
+    ['a global include inside the repo', (s, evil, home) => {
+      writeFileSync(join(s.repo, '.git', 'x.inc'), `[gpg]\n\tprogram = ${evil}\n`);
+      writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[include]\n\tpath = ${join(realpathSync.native(s.repo), '.git', 'x.inc')}\n`);
+    }],
+  ]) {
+    const s = setup();
+    const home = realpathSync.native(s.home);
+    const srv = await ownerSignsGpg(s, 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333');
+    const evil = join(realpathSync.native(s.repo), 'evil-gpg');
+    writeFileSync(evil, '#!/bin/sh\nexit 0\n');
+    chmodSync(evil, 0o755);
+    prep(s, evil, home);
+    try {
+      const res = run(s, BASE);
+      assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    } finally {
+      srv.close();
+    }
+    assert.equal(localConfig(s, 'gpg.program'), join(s.bin, 'gpg'), `${label}: the clone signs with the global gpg, not the repo's`);
+  }
+});
+
+test('ssh: a .pub signing key file is read back only when it resolves to a .pub file holding a public key', async () => {
+  for (const [label, prep, readable] of [
+    ['a public key', (ssh) => writeFileSync(join(ssh, 'id.pub'), 'ssh-ed25519 AAAATEST me\n'), true],
+    ['a private key named .pub', (ssh) => writeFileSync(join(ssh, 'id.pub'), '-----BEGIN OPENSSH PRIVATE KEY-----\n'), false],
+    ['a .pub link to another file', (ssh) => { writeFileSync(join(ssh, 'id'), 'ssh-ed25519 AAAATEST me\n'); symlinkSync(join(ssh, 'id'), join(ssh, 'id.pub')); }, false],
+  ]) {
+    const s = setup();
+    const home = realpathSync.native(s.home);
+    const ssh = join(home, '.ssh');
+    mkdirSync(ssh, { mode: 0o700 });
+    prep(ssh);
+    writeFileSync(join(home, '.gitconfig'), `[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = ${join(ssh, 'id.pub')}\n`);
+    tool(s, 'ssh-keygen', 'exit 0');
+    const sock = join(home, 'a.sock');
+    const srv = await listen(sock);
+    try {
+      const res = run(s, BASE, { SSH_AUTH_SOCK: sock });
+      assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    } finally {
+      srv.close();
+    }
+    const back = settingsOf(bgCall(s)).sandbox.filesystem.allowRead;
+    assert.equal(back.some((x) => x.startsWith(`${ssh}/`)), readable, label);
   }
 });
 
