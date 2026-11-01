@@ -682,12 +682,13 @@ try {
   // was, the marker is the one this run's claim wrote: its name starts with the short id claude --bg
   // printed (no short id, no search), it names this worker and is newer than the start. A tombstone
   // (`ended`, written by --end) is never removed: it keeps an ended session fail-closed.
-  const ours = (p) => {
+  // Why a marker must stay ('' when it is this run's to remove).
+  const keep = (p) => {
     try {
       const m = readJson(p);
-      return m?.worker === o.name && !m.ended;
-    } catch {
-      return false;
+      return m?.worker !== o.name ? 'it does not name this worker' : m.ended ? 'it is a tombstone of an ended worker' : '';
+    } catch (err) {
+      return `unreadable: ${err.message}`;
     }
   };
   let marker = markerPath(session);
@@ -696,13 +697,15 @@ try {
     for (const n of existsSync(dir) ? readdirSync(dir) : []) {
       const p = n.startsWith(shortId) ? markerPath(n) : null;
       try {
-        if (p && statSync(p).mtimeMs >= runStart - 2000 && ours(p)) marker = p;
+        if (p && statSync(p).mtimeMs >= runStart - 2000 && !keep(p)) marker = p;
       } catch {}
     }
   }
   let markerKept = '';
   try {
-    if (marker && existsSync(marker) && ours(marker)) rmSync(marker, { force: true });
+    const why = marker && existsSync(marker) ? keep(marker) : '';
+    if (why) markerKept = `; session marker kept: ${marker} (${why})`;
+    else if (marker) rmSync(marker, { force: true });
   } catch (err) {
     markerKept = `; session marker kept: ${marker} (${err.code ?? err.message})`;
   }

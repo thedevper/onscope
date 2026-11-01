@@ -40,6 +40,8 @@ if (argv.includes('--bg')) {
   };
   if (!mode.includes('noclaim')) runHook('startup', '${SESSION}');
   if (mode.includes('corrupt')) fs.writeFileSync(cfg.corrupt, 'null');
+  if (mode.includes('badmarker')) fs.writeFileSync(require('node:path').join(require('node:path').dirname(cfg.corrupt), 'sessions', '${SESSION}'), 'not json');
+  if (mode.includes('endmarker')) fs.writeFileSync(require('node:path').join(require('node:path').dirname(cfg.corrupt), 'sessions', '${SESSION}'), JSON.stringify({ worker: 'worker-1', ended: 'x' }));
   if (mode.includes('lockmarker')) fs.chmodSync(require('node:path').join(require('node:path').dirname(cfg.corrupt), 'sessions'), 0o500);
   if (mode.includes('noid')) { console.log('Starting background service…'); process.exit(0); }
   console.log('Starting background service…\\nbackgrounded · ab12cd34 · ' + argv[argv.indexOf('--name') + 1] + '\\n  claude stop ab12cd34    stop this session');
@@ -215,6 +217,19 @@ test('a failed rollback never removes a tombstone of an ended worker with the sa
     for (const t of tombs) assert.ok(existsSync(join(s.data, 'sessions', t)), `${mode}: tombstone ${t} kept`);
     // With a short id, this run's own marker goes; without one, nothing is searched for.
     assert.equal(existsSync(join(s.data, 'sessions', SESSION)), mode.includes('noid'), mode);
+  }
+});
+
+test('a rollback that leaves a malformed or ended session marker in place says so', () => {
+  for (const [mode, why] of [['nolookup badmarker', /unreadable/], ['nolookup endmarker', /tombstone/]]) {
+    const s = setup();
+    writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), corrupt: s.registry }));
+    const res = run(s, BASE, { FAKE_MODE: mode, ONSCOPE_LOOKUP_TRIES: '1' });
+    assert.notEqual(res.code, 0, mode);
+    assert.ok(existsSync(join(s.data, 'sessions', SESSION)), `${mode}: kept`);
+    const kept = new RegExp(`session marker kept: [^ ]*/sessions/${SESSION} \\(`);
+    assert.match(res.stderr, kept, mode);
+    assert.match(res.stderr.slice(res.stderr.indexOf('session marker kept')), why, mode);
   }
 });
 

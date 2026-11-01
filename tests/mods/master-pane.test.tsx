@@ -1201,3 +1201,34 @@ test('during a stall a known waiting state, or leaving a listing that worked, en
   await w.clock.advance(6_000)
   expect(await row3()).not.toContain('ค้าง')
 })
+
+test('a queue folder named like a request is not a request; an unreadable request blocks only new stalls, never their end', async ($, on) => {
+  const dir = { [`${QUEUE}/1793471160964-1.json/inner`]: { text: 'x', mtimeMs: NOW } }
+  const w = world(on, stale({ ...dir, ...FIVE }), { agents: AGENTS.map(a => ({ ...a, status: 'busy', state: 'working' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(stallToasts(w)).toHaveLength(2) // the folder did not stop the check
+  w.files[`${QUEUE}/1793471160965-2.json`] = { unreadable: true, mtimeMs: NOW }
+  const t = w.files[`${DATA}/domains/shop-demo/threads/refund-flow.md`]!
+  w.files[`${DATA}/domains/shop-demo/threads/refund-flow.md`] = { ...t, mtimeMs: NOW + 1_500 }
+  const full = w.files[`${DATA}/workers.json`]!
+  Object.assign(w.files, workers(JSON.parse('text' in full ? full.text : '{}').workers.slice(0, 1)))
+  await w.clock.advance(1_000)
+  w.files[`${DATA}/workers.json`] = full
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // its thread changed: the episode ended
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // it left and came back: no new stall while a read fails
+  await ui.unmount()
+  expect(stallToasts(w)).toHaveLength(2)
+})
+
+test('the stall start and end read one state: state, else status', async ($, on) => {
+  const w = world(on, stale(), { agents: AGENTS.map(a => (a.name === 'worker-3' ? { ...a, state: 'idle', status: 'waiting' } : a)) })
+  await $.session.start(START)
+  for (let i = 0; i < 4; i++) await w.clock.advance(6_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+})

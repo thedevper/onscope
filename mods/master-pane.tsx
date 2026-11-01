@@ -368,20 +368,25 @@ async function stallLimitMs($: EngineInterface, D: string): Promise<number> {
   return (typeof n === 'number' && n >= 1 && n <= 1440 ? n : STALL_MINUTES) * 60_000
 }
 
-// The requests in the queue as `${session} ${worker}`, parsed again only when the listing changes.
-// undefined, and nothing kept, when a request could not be read: whose it is stays unknown.
+// The requests in the queue (file entries only) as `${session} ${worker}`, parsed again only when the
+// listing changes. `complete` is false, and nothing is kept, while a request cannot be read: whose it
+// is stays unknown, so no new stall starts.
 async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
   const sig = [...stems].sort().join()
-  if (pendingMemo?.sig === sig) return pendingMemo.keys
+  if (pendingMemo?.sig === sig) return { keys: pendingMemo.keys, complete: true }
   const keys = new Set<string>()
+  let complete = true
   for (const stem of stems) {
     const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
-    if (typeof text !== 'string') return undefined
+    if (typeof text !== 'string') {
+      complete = false
+      continue
+    }
     const req = parseRequest(stem, text)
     if (req && typeof req !== 'string') keys.add(`${req.session} ${req.worker}`)
   }
-  pendingMemo = { sig, keys }
-  return keys
+  if (complete) pendingMemo = { sig, keys }
+  return { keys, complete }
 }
 
 // Stalled workers (docs/formats.md, Master pane). An episode begins when an idle, working, busy or
@@ -394,8 +399,7 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
-  const pending = await pendingOf($, D, stems)
-  if (!pending) return // a request that cannot be read may be any worker's: the stalls stand
+  const { keys: pending, complete } = await pendingOf($, D, stems)
   const config = D.slice(0, -'/onscope'.length)
   const slowRead = async (w: Worker, session: string) => {
     const clone = absDir(w.worktree)
@@ -419,7 +423,8 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     const agent = live.list.find(a => a.sessionId === session)
     // A known waiting or finished state, or a worker missing from a listing that worked, ends an
     // episode; an unknown or empty state, or a failed listing, keeps it (no flapping).
-    const over = live.error === undefined && (!agent || [agent.state, agent.status].some(v => v !== undefined && (isWaiting(v) || v === 'done')))
+    const state = agent?.state ?? agent?.status ?? ''
+    const over = live.error === undefined && (!agent || isWaiting(state) || state === 'done')
     if (began !== undefined && over) {
       stalls.delete(w.name)
       continue
@@ -430,8 +435,8 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
       if (last > began) stalls.delete(w.name)
       continue
     }
-    const state = agent?.state ?? agent?.status ?? ''
-    if (!(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    // A request that cannot be read may be any worker's: no new stall starts while one fails.
+    if (!complete || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
     const s = slow.get(w.name)
     if (s && now - s.checked < RECHECK_MS && now - Math.max(last, s.at) < (await limit())) continue
     last = Math.max(last, (await slowRead(w, session)).at)
@@ -481,7 +486,7 @@ async function tickNow($: EngineInterface) {
   }
   const threads = await listThreads($).catch(() => [] as Thread[])
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live, stems, await $.clock.now())
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
