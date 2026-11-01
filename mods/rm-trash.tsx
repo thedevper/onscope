@@ -266,7 +266,9 @@ export function safetyBypass(command: string): string | undefined {
   const text = cs.map(c => c.w.map(x => x.t).join(' ')).join(' ; ')
   const lineWord = new RegExp(`(^|\\s)(${LINES.join('|')})(\\s|$)`)
   if (/safety\.mjs/i.test(text) && /(^|\s)set(\s|$)/.test(text)) return SET
-  if (cs.some(c => c.w.some(x => x.dyn)) && /safety|onscope/i.test(command.replace(/["'\\]/g, ''))) return SET
+  // A word built from $ counts only when it names a switch file or folder itself, not when the
+  // line does elsewhere (the plugin's own path holds "onscope").
+  if (cs.some(c => c.w.some(x => x.dyn && /onscope|safety\.|workers\.json|\.claude/i.test(x.t)))) return SET
   for (const c of cs) {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')

@@ -603,3 +603,14 @@ test('if the check fails, a command naming the data folder or running the plugin
   await $.tool.call({ tool: 'Bash', command: 'cp a b' })
   expect(ran).toEqual(['cp a b'])
 })
+
+test('a word built from $ counts for the set rule only when it names onscope, safety.*, workers.json or .claude itself', async ($, on) => {
+  const ran = world(on)
+  const runs = [`node ${ROOT}/scripts/worker.mjs --id "$ID"`, 'cd /tmp/onscope-dev && npm test -- "$X"']
+  for (const command of runs) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(runs)
+  for (const command of ['cp x "$D/onscope/safety.json"', 'cat "$D/.claude/workers.json"']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('as its own plain')
+  }
+  expect([...ran]).toEqual(runs)
+})
