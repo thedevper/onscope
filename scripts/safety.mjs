@@ -18,7 +18,7 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
-import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, propose, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { withLock } from '../skills/map/scripts/store.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -316,7 +316,8 @@ function setUnlocked(args, write, key) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
-  const at = isoNow();
+  let at = isoNow();
+  let taken;
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   const loosens = value !== 'ask';
   if (write && loosens) {
@@ -325,6 +326,9 @@ function setUnlocked(args, write, key) {
       throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
     }
     request = mark.request;
+    taken = mark;
+    at = isoNow(); // after the wait for the yes: the entry's time is the one the mark is bound to
+    bindMark(mark, at);
   }
   next.switches[scope] = { ...next.switches[scope], [line]: value };
   next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });

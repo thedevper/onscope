@@ -214,11 +214,25 @@ export function takeMark(request, args) {
   }
 }
 
-// Whether a log entry's request carries the owner's yes. Only a mark that was taken (`used`) counts, only
-// for the first entry of the log that carries its request, and only when that entry is not earlier than
-// the mark (whole seconds: the log keeps no milliseconds). A copy of an entry, a backdated entry or an
-// unused mark proves nothing.
+// Whether a log entry's request carries the owner's yes. Only a mark that was taken counts, and only for
+// the log entry it was taken for: the first entry of the log that carries its request, whose `at` is the
+// mark's `usedAt` (written by bindMark just before the entry is saved). A copy of an entry, a backdated or
+// hand-appended entry, an unused mark or a mark never bound proves nothing.
 export const marked = (entry, log = [], marks = readMarks()) => {
   if (log.find((e) => e?.request === entry.request) !== entry) return false;
-  return marks.some((m) => m?.used === true && m.request === entry.request && same(m, entry) && Math.floor(Date.parse(entry.at) / 1000) >= Math.floor(Date.parse(m.at) / 1000));
+  return marks.some((m) => m?.used === true && m.request === entry.request && same(m, entry) && typeof m.usedAt === 'string' && m.usedAt === entry.at);
 };
+
+// Under the marks lock: bind a taken mark to the log entry time that `set` is about to save (`usedAt`), or,
+// with at undefined, release it (used and usedAt removed) because the set failed, so the yes is not lost.
+export function bindMark(mark, at) {
+  withLock(marksPath(), () => {
+    const { marks, error } = loadMarks();
+    if (error) throw error;
+    const k = marks.findIndex((m) => m.request === mark.request && m.used === true);
+    if (k < 0) return;
+    const { used, usedAt, ...rest } = marks[k];
+    marks[k] = at === undefined ? rest : { ...rest, used: true, usedAt: at };
+    write(marksPath(), { marks });
+  });
+}

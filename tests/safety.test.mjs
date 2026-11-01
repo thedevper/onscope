@@ -72,7 +72,7 @@ const load = (file) => JSON.parse(readFileSync(file, 'utf8'));
 // The log lines `set` writes for each switch, so a written fixture counts as confirmed.
 // One request per log entry: a request counts for the first entry that carries it.
 const confirmedLog = (switches, n = 0) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to], i) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n++).padStart(3, '0')}` })));
-const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true })) });
+const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) });
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
@@ -668,8 +668,8 @@ test('every read-modify-write of safety.pending.json runs under its lock', () =>
   assert.equal(readFileSync(pendingFile, 'utf8'), before, 'takeMark changed it while the lock was held');
 });
 
-test('takeMark waiting for a yes gets the mark the prompt hook writes while it waits', async () => {
-  const { repo, env, safetyFile } = sandbox();
+for (const delay of [400, 1500]) test(`takeMark waiting for a yes gets the mark the prompt hook writes while it waits (${delay} ms)`, async () => {
+  const { repo, key, env, safetyFile, safetyCli } = sandbox();
   const session = 'test-session-race';
   const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
   const pre = arm(env, args, session);
@@ -680,11 +680,13 @@ test('takeMark waiting for a yes gets the mark the prompt hook writes while it w
     p.stderr.on('data', (c) => (err += c));
     p.on('close', (code) => resolve({ code, err }));
   });
-  await new Promise((r) => setTimeout(r, 400)); // set is polling now
+  await new Promise((r) => setTimeout(r, delay)); // set is polling now
   assert.equal(say(env, session, 'yes', transcript(pre.stdout)).code, 0);
   const res = await setting;
   assert.equal(res.code, 0, res.err);
-  assert.equal(load(safetyFile).switches[`repo:${realpathSync(repo)}/.git`].push, 'auto');
+  assert.equal(load(safetyFile).switches[key].push, 'auto');
+  // The yes is used up and the switch counts, even when the mark landed in a later second than set started.
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
 });
 
 test('an unreadable safety.json (EACCES) is reported by show and refused by set, never read as empty', (t) => {

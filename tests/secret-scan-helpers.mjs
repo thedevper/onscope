@@ -42,7 +42,7 @@ export function sandbox({ safety, settings, name = 'shop-demo-api', handWritten 
     const log = handWritten ? [] : confirmedLog(switches);
     writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches, log }));
     // The owner's yes for each logged request, as the UserPromptSubmit hook writes it.
-    writeFileSync(join(data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true })) }));
+    writeFileSync(join(data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) }));
   }
   if (settings) writeFileSync(join(config, 'settings.json'), JSON.stringify(settings));
   const env = { HOME: home, CLAUDE_CONFIG_DIR: config };
