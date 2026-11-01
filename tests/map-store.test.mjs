@@ -127,3 +127,13 @@ test('rewriting the inbox keeps text the owner wrote outside the item blocks', (
   assert.equal(readFileSync(join(dir, 'inbox.md'), 'utf8'), text);
   assert.equal(store(`JSON.stringify(S.readInbox('d').map((i) => i.id))`, env), '["2026-11-01-1","2026-11-01-2"]');
 });
+
+test('setFrontmatter leaves a text without a closing --- unchanged and replaces a whole block list', () => {
+  const env = { HOME: tempDir() };
+  const run = (text, key, value) => JSON.parse(store(`JSON.stringify(S.setFrontmatter(${JSON.stringify(text)}, ${JSON.stringify(key)}, ${JSON.stringify(value)}))`, env));
+  const open = '---\nid: module:x\nsource: scan@abc\n# no closing marker\n';
+  assert.equal(run(open, 'stale', '2026-11-01'), open);
+  const block = '---\nid: module:x\nnodes:\n  - a\n  - b\nupdated: 1\n---\n# x\n';
+  assert.equal(run(block, 'nodes', '[c]'), '---\nid: module:x\nnodes: [c]\nupdated: 1\n---\n# x\n');
+  assert.equal(run('---\nid: module:x\n---\n# x\n', 'stale', '2026-11-01'), '---\nid: module:x\nstale: 2026-11-01\n---\n# x\n');
+});

@@ -64,12 +64,21 @@ export function frontmatter(text) {
   return out;
 }
 
+// Set one frontmatter key. A text without a closing `---` is returned unchanged (there is no frontmatter to
+// write into); a key held as a block list (`key:` then `  - item` lines) is replaced as a whole.
 export function setFrontmatter(text, key, value) {
   const end = text.indexOf('\n---', 4);
-  const head = text.slice(0, end);
-  const re = new RegExp(`^${key}:.*$`, 'm');
+  if (end < 0) return text;
+  const lines = text.slice(0, end).split('\n');
+  const i = lines.findIndex((l) => l.startsWith(`${key}:`));
   const line = `${key}: ${value}`;
-  return (re.test(head) ? head.replace(re, line) : `${head}\n${line}`) + text.slice(end);
+  if (i < 0) lines.push(line);
+  else {
+    let j = i + 1;
+    while (j < lines.length && /^\s+- /.test(lines[j])) j++;
+    lines.splice(i, j - i, line);
+  }
+  return lines.join('\n') + text.slice(end);
 }
 
 export { atOrAboveHome, real };
