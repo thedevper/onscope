@@ -143,3 +143,15 @@ test('--select project refuses a case-swapped HOME on a case-insensitive volume'
   assert.notEqual(compose('--use', 'onscope:owner', '--select', 'project', '--dir', up).code, 0);
   assert.equal(existsSync(join(home, '.claude')), false);
 });
+
+test('--select does not replace a settings.json that changed while compose was running', () => {
+  const { home, config, compose } = sandbox();
+  assert.equal(compose('--name', 'work', ...TRAITS).code, 0);
+  const settings = join(config, 'settings.json');
+  writeFileSync(settings, '{"model": "opus"}');
+  const res = spawnSync(process.execPath, ['--import', join(import.meta.dirname, 'fixtures', 'change-settings-after-read.mjs'), join(ROOT, 'scripts', 'compose.mjs'), '--use', 'persona-work', '--select', 'user'], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+  assert.notEqual(res.status, 0, res.stdout);
+  assert.match(res.stderr, /changed while/);
+  assert.match(readFileSync(settings, 'utf8'), /edited/, 'the other process\'s edit survives');
+  assert.doesNotMatch(readFileSync(settings, 'utf8'), /outputStyle/);
+});

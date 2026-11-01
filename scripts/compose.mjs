@@ -6,7 +6,7 @@
 //
 // Writes <config dir>/output-styles/persona-<name>.md with keep-coding-instructions: true.
 // It never sets force-for-plugin: the user's own outputStyle choice always wins.
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from './lib/io.mjs';
@@ -106,10 +106,11 @@ if (!a.use) {
 }
 
 if (a.select) {
+  const seen = existsSync(file) ? statSync(file) : undefined; // as setup.mjs: a file edited since is not replaced
   const settings = readJson(file) ?? {};
   if (typeof settings !== 'object' || Array.isArray(settings)) fail(`${file} is not a JSON object`);
   mkdirSync(join(file, '..'), { recursive: true });
-  writeJsonAtomic(file, { ...settings, outputStyle: style });
+  writeJsonAtomic(file, { ...settings, outputStyle: style }, { unchangedSince: seen ?? null });
   console.log(`Selected "${style}" in ${file}.`);
 } else if (a.use) {
   fail('--use needs --select project or user');
