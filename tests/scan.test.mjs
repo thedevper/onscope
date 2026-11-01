@@ -452,3 +452,17 @@ test('answering a link proposal refuses a type or source that could split or imp
     map(s, 'answer', 'shop', id, '--no');
   }
 });
+
+test('a scan that kept a node unwritten retries at the same commit once the owner fixes the file', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-migrations.md');
+  const good = readFileSync(file, 'utf8');
+  writeFileSync(file, good.replace(/^links:.*$/m, 'links: [x]'));
+  rmSync(join(s.repo, 'migrations'), { recursive: true });
+  commitAll(s.repo, 'drop');
+  assert.equal(scan(s).code, 0);
+  writeFileSync(file, good); // the owner fixes the file; no new commit
+  assert.equal(scan(s).code, 0);
+  assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
+});
