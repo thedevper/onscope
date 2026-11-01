@@ -112,13 +112,24 @@ test('an item is asked in at most 2 distinct sessions: map asked records them, a
   assert.match(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /refunds only within 7 days/, 'the second asking session can still answer');
 });
 
-test('an item asked by 2 other sessions is dropped when a third session writes the inbox', () => {
+test('an item asked by 2 sessions stays while the second may still answer; it leaves 24 h after its last ask (re-review MEDIUM)', () => {
   const { dom, map } = world();
-  writeFileSync(dom('inbox.md'), inboxItem('2026-10-31-1', 'old question', 's1, s2') + inboxItem('2026-10-31-2', 'newer question', 's1'));
+  const items = () => readFileSync(dom('inbox.md'), 'utf8');
+  map('propose', 'shop-demo', '--session', 's1', '--items', JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days' }]));
+  const id = /^- id: (\S+)/m.exec(items())[1];
+  map('asked', 'shop-demo', id, '--session', 's2');
+  map('propose', 'shop-demo', '--session', 's3', '--items', JSON.stringify([{ kind: 'fact', node: 'shop:x', text: 'another fact' }]));
+  assert.match(items(), /refunds only within 7 days/, 'a third session writing the inbox does not drop it');
+  map('answer', 'shop-demo', '--yes', id);
+  assert.match(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /refunds only within 7 days/);
+
+  const old = new Date(Date.now() - 25 * 3600_000);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const at = `${old.getFullYear()}-${pad2(old.getMonth() + 1)}-${pad2(old.getDate())}T${pad2(old.getHours())}:${pad2(old.getMinutes())}`;
+  writeFileSync(dom('inbox.md'), inboxItem('2026-10-31-1', 'old question', 's1, s2') + `  asked_at: ${at}\n` + inboxItem('2026-10-31-2', 'newer question', 's1'));
   map('asked', 'shop-demo', '2026-10-31-2', '--session', 's3');
-  const inbox = readFileSync(dom('inbox.md'), 'utf8');
-  assert.doesNotMatch(inbox, /old question/);
-  assert.match(inbox, /newer question\n  source: x\n  asked_by: \[s1, s3\]\n/);
+  assert.doesNotMatch(items(), /old question/);
+  assert.match(items(), /newer question\n  source: x\n  asked_by: \[s1, s3\]\n  asked_at: \d{4}-\d\d-\d\dT\d\d:\d\d\n/);
 });
 
 test('the memory block is framed as data: tag, notice, quoted lines, closing tag escaped (review MEDIUM)', () => {

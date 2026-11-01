@@ -187,16 +187,17 @@ const cmds = {
         for (const k of ['until', 'to', 'type', 'by']) if (it[k]) item[k] = S.oneLine(it[k], 200);
         if (o.session) item.session = S.sessionSlug(o.session);
         item.asked_by = `[${S.sessionSlug(o.session)}]`;
+        item.asked_at = now();
         added.push(item);
       }
-      S.writeInbox(d, [...inbox.filter((i) => S.openFor(i, o.session)), ...added]);
+      S.writeInbox(d, [...inbox.filter((i) => !S.askExpired(i)), ...added]);
       console.log(`${added.length} item(s) in the inbox${dropped ? `; ${dropped} dropped (credential, <private> or bad kind)` : ''}`);
       for (const i of added) console.log(`${i.id}: ${i.kind} ${i.node}: ${i.text}`);
     });
   },
 
   // The model asked these items (from the resume): record this session. An item asked in 2 distinct
-  // sessions is no longer shown to a new session, and leaves the inbox when a third session writes it.
+  // sessions is no longer shown to a new session, and leaves the inbox 24 h after its last ask.
   asked() {
     const d = domain();
     const sid = S.sessionSlug(o.session || fail('--session is required'));
@@ -208,9 +209,9 @@ const cmds = {
       const kept = inbox.map((i) => {
         if (!ids.has(i.id)) return i;
         const by = [...new Set([...S.askedBy(i), sid])];
-        return { ...i, asked: by.length, asked_by: `[${by.join(', ')}]` };
+        return { ...i, asked: by.length, asked_by: `[${by.join(', ')}]`, asked_at: now() };
       });
-      S.writeInbox(d, kept.filter((i) => S.openFor(i, sid)));
+      S.writeInbox(d, kept.filter((i) => !S.askExpired(i)));
     });
     console.log(`${ids.size} item(s) marked asked in session ${sid}`);
   },

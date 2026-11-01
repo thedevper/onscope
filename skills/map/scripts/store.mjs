@@ -316,6 +316,12 @@ export const inboxFile = (d) => join(domainDir(d), 'inbox.md');
 // Sessions that asked an item (`asked_by: [s1, s2]`); a proposal made without a session counts as "nosession".
 export const askedBy = (item) => [...new Set(String(item.asked_by ?? '').replace(/^\[|\]$/g, '').split(',').map((x) => x.trim()).filter(Boolean))];
 
+// An item asked in 2 sessions leaves the inbox 24 h after its last ask (`asked_at:`), so the session
+// that asked it last can still answer. An item without asked_at counts as old.
+export function askExpired(item, now = Date.now()) {
+  return askedBy(item).length >= 2 && !(now - Date.parse(item.asked_at || '') <= 24 * 3600_000);
+}
+
 // An item is open for a session until 2 distinct sessions have asked it; a session that asked it keeps it.
 export function openFor(item, session) {
   const by = askedBy(item);
