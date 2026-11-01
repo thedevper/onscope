@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { dataDir } from '../../../scripts/lib/paths.mjs';
+import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'dismissed', 'missed'];
@@ -43,8 +43,11 @@ function repoName() {
     return r.status === 0 ? r.stdout.trim() : '';
   };
   const common = rev('--git-common-dir');
-  if (basename(common) === '.git') return basename(dirname(common));
-  return basename(rev('--show-toplevel') || process.cwd());
+  const root = basename(common) === '.git' ? dirname(common) : rev('--show-toplevel');
+  // A repo at HOME or above it (dotfiles) is not this work's repo: use the folder's own name, and
+  // 'unknown' when the folder itself is HOME or above it.
+  if (root && !atOrAboveHome(root)) return basename(root);
+  return atOrAboveHome(process.cwd()) ? 'unknown' : basename(process.cwd());
 }
 
 const oneLine = (s) => stripPrivate(String(s)).trim().replace(/\r?\n/g, ' ⏎ ').slice(0, 300);

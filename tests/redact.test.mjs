@@ -38,3 +38,134 @@ test('clean drops credential lines and private text, keeps the rest', () => {
   const text = ['edited src/app.ts', `export TOKEN=${FAKES.github}`, 'ran tests <private>my note</private>', 'committed abc123'].join('\n');
   assert.equal(clean(text), ['edited src/app.ts', 'ran tests ', 'committed abc123'].join('\n'));
 });
+
+test('env-style names, Bearer headers and short passwords are caught (review HIGH)', () => {
+  const v = fill(20, 'Q');
+  const shapes = {
+    aws: 'AWS_SECRET_ACCESS_KEY=' + v,
+    github: 'GITHUB_' + 'TOKEN=' + v,
+    db: 'DB_PASS' + 'WORD=hunter2hunter',
+    pg: 'PGPASS' + 'WORD=Sup3rS3cretPw',
+    dbUrl: 'DATABASE_PASS' + 'WORD=hunter2hunter',
+    json: '"client_secret": "' + v + '"',
+    bearer: 'Authorization: Bear' + 'er ' + v,
+    curl: 'curl -H "authorization: bear' + 'er ' + v + '" https://api.example.test',
+    prefixed: 'KEY_' + FAKES.secretKey,
+  };
+  for (const [name, text] of Object.entries(shapes)) {
+    assert.ok(hasCredential(text), name);
+    assert.equal(clean(`before\n${text}\nafter`), 'before\nafter', name);
+  }
+});
+
+test('a PEM private key is removed as a whole span, BEGIN to END (review HIGH)', () => {
+  const body = ['MIIEowIBAAKCAQEA' + fill(48, 'k'), fill(64, 'm'), fill(30, 'n') + '=='];
+  const key = [FAKES.pem, ...body, '-----END ' + 'RSA PRIVATE KEY-----'].join('\n');
+  assert.equal(clean(`here is the key:\n${key}\nthanks`), 'here is the key:\n\nthanks');
+  const out = clean(`unclosed\n${FAKES.pem}\n${body.join('\n')}`);
+  assert.equal(out, 'unclosed\n');
+  for (const b of body) assert.ok(!out.includes(b));
+});
+
+test('<private> tags with spaces or line breaks inside are still stripped (review LOW)', () => {
+  assert.equal(stripPrivate('a <private >x</private > b'), 'a  b');
+  assert.equal(stripPrivate('a < private\n>x< / private> b'), 'a  b');
+  assert.equal(stripPrivate('a <Private\n>rest'), 'a ');
+});
+
+test('a key and its value split across lines are both dropped (M5 sweep)', () => {
+  const v = fill(16, 'a') + '1234';
+  assert.equal(clean(`config:\ntoken:\n  ${v}\nend`), 'config:\nend');
+  assert.equal(clean(`password =\n"${v}"\nok`), 'ok');
+  assert.equal(clean('the token:\nwas rotated yesterday by ops'), 'the token:\nwas rotated yesterday by ops', 'prose after a key is kept');
+});
+
+test('removing a <private> span cannot join a credential back together (M5 sweep)', () => {
+  const out = clean('id ' + 'AKIA' + '<private>x</private>' + fill(16, 'B') + ' end\nnext line');
+  assert.equal(out, 'next line');
+});
+
+test('more shapes: Basic/Digest, GitLab, npm, Hugging Face, Stripe test, CLI password flags, "password is" (re-review MEDIUM)', () => {
+  const J = (...p) => p.join('');
+  const shapes = {
+    basic: J('Authorization: Ba', 'sic dXNlcjpwYXNzd29yZDEyMw=='),
+    digest: J('Dig', 'est dXNlcjpwYXNzd29yZDEyMw'),
+    gitlab: J('use glp', 'at-AbCdEfGhIjKlMnOpQrSt here'),
+    npm: J('np', 'm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'),
+    hf: J('h', 'f_AbCdEfGhIjKlMnOpQrStUvWxYz01234567'),
+    stripeTest: J('s', 'k_test_AbCdEfGhIjKlMnOpQrSt'),
+    stripePub: J('p', 'k_live_AbCdEfGhIjKlMnOpQrSt'),
+    restricted: J('r', 'k_test_AbCdEfGhIjKlMnOpQrSt'),
+    passFlag: J('client --pass', 'word S3cretPw123'),
+    passEq: J('client --pass', '=S3cretPw123'),
+    mysqlP: J('my', 'sql -u root -', 'pS3cretPw123'),
+    psqlP: J('ps', 'ql -h db -U app -', 'pS3cretPw123'),
+    anyP: J('client -u root -', 'pS3cretPw123'),
+    pwIs: 'my password is S3cretPw123',
+    pwWas: 'the passphrase was: S3cretPw123',
+    thai: 'รหัสผ่านคือ S3cretPw123',
+    thaiSpace: 'รหัสผ่าน คือ S3cretPw123',
+    authKey: J('AUTHORIZ', 'ATION=abcdefgh12345678'),
+  };
+  for (const [name, text] of Object.entries(shapes)) assert.equal(clean(`a\n${text}\nb`), 'a\nb', name);
+});
+
+test('the new shapes leave ordinary text alone', () => {
+  const J = (...p) => p.join('');
+  for (const text of ['Basic setup is done', 'Digest of the week', 'npm install', 'the password is wrong', 'resetting the password is the first step', 'ls -p src', 'grep -pattern x', 'รหัสผ่านคือสิ่งที่ต้องเก็บ', 'use --password-file', J('my', 'sql -u root -p'), J('ps', 'ql -p 5432 app'), 'docker run -p8080:80 app', 'mkdir -p src/app2']) {
+    assert.equal(hasCredential(text), false, text);
+  }
+});
+
+// Accepted false positives (third re-review: at risk 6 a missed secret is worse than a lost journal
+// line): 'secret_santa: assigned' and 'password was reset2fa today' are dropped.
+test('ordinary lines from the second re-review are kept (false positives)', () => {
+  const lines = [
+    'Basic configuration/setup for the API', 'Basic auth/session handling', 'Basic Auth+OAuth2 support', 'Digest 2026/11/01 summary',
+    'go build -pgo=default.pgo', 'gcc -pthread -pg2', 'xcodebuild -project App2.xcodeproj', 'clang -pedantic -std=c11', 'ffmpeg -pix_fmt yuv420p',
+    'docker run -p127.0.0.1:8080:80 app', 'rsync -pavz src2/ dst/', 'tar -pczf out2.tgz dir', 'ssh -p2222 host', 'cp -pR a1 b', 'lsof -p12345abc',
+    'set max_tokens: 200000', 'the token: expired yesterday', 'authorization: required for admin2', 'Authorization: missing header returns 401',
+    'the pwd is /tmp/build2', 'the password is 8 chars minimum', 'password is required!',
+    'รหัสผ่าน: ต้องมี 8 ตัวขึ้นไป', 'ตั้งรหัสผ่านคือ ขั้นแรก1',
+    'git log --pretty=oneline', '--passes 1234567', 'pytest -p no:cacheprovider2', 'npm i -P react18',
+  ];
+  for (const line of lines) assert.equal(clean(line), line, line);
+});
+
+test('secrets the second narrowing let through are dropped again (third re-review HIGH)', () => {
+  const J = (...p) => p.join('');
+  const cases = [
+    J('POSTGRES_PASS', 'WORD: example'), J('  pass', 'word: changeme'), J('  pass', 'word: s3cr3t'), J('db_pass', 'word: hunter22'),
+    J('api_', 'key: abcdefabcdefabcdef'), J('client_sec', 'ret: abcdefghijklmnopqrstuv'),
+    J('my pass', 'word is S3cretPw123 for the db'), J('my pass', 'word is hunter2'), J('the pass', 'word is Summer2024 and the user is admin'),
+    J('pass', 'word is: correcthorsebatterystaple'),
+    J('my', 'sql -u root -', 'pMyPassword'), J('my', 'sql -u root -', 'pS3cret'), J('mysql', 'dump -u app -', 'p"S3cret Pw"'),
+    J('Authorization: To', 'ken abc123def456ghi'), J('authorization: Ba', 'sic dXNlcjpwYXNz'),
+    J('Basic ', 'dXNlcjpwYXNzd29yZA=='), J('Basic ', 'YWRtaW46c2VjcmV0'),
+    'รหัสผ่านคือ hunter2', 'รหัสผ่านคือ abcdefgh', 'รหัสผ่าน wifi คือ Home2024x',
+    J('token: ', 'abcdefghijklmnopqrstuvwxyzABCDEF'), J('secret: ', 'wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY'),
+    J('export AWS_SECRET_ACCESS_', 'KEY=wJalrXUtnFEMI/K7MDENG'), J('ssh', 'pass -p S3cretPw123 ssh host'),
+  ];
+  for (const c of cases) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+});
+
+test('schema and config lines with type words, placeholders, URLs or Name/Url/Type keys are kept (fix-residuals LOW)', () => {
+  const lines = [
+    'access_token: string', 'refresh_token: string', 'token_type: bearer', 'password: string', '  secretName: app-secrets',
+    '  tokenUrl: https://auth.example.com/token', 'useSecret: enabled', 'password: required', 'token: refreshed', 'Password: ********',
+    'password: <redacted>', 'api_token: ${API_TOKEN}', 'secret: {{ .Values.secret }}', 'password: xxxxxx', 'tokenTtl: 3600s',
+    'secretRef: app-secret', 'redirectUri: https://app.example.test/cb', 'secret: true', 'token: null', 'password: optional',
+    'password is incorrect', 'password is required!', 'ช่องรหัสผ่าน: type=password',
+  ];
+  for (const line of lines) assert.equal(clean(line), line, line);
+});
+
+test('the reviewer\'s round-4 secrets are dropped', () => {
+  const J = (...p) => p.join('');
+  const secrets = [
+    J('pass', 'word: Correct-Horse'), J('DB_PASS', 'WORD=hunter2'), J('"pass', 'word": "s3cr3t!"'), J('my', 'sql -uroot -', 'pchangeme'), J('the wifi pass', 'word is Home2024!'),
+    J('PGPASS', 'WORD=example ps', 'ql -h db'), J('secret_', 'key: dj4ngoInsecureKey'), J('token = "', 'abc123def456"'), J('รหัสผ่าน wifi คือ ', 'homewifi99'), J('my pass', 'word is letmein1'),
+    J('my pass', 'word is sunshine'), J('pass', 'word: sunshine'),
+  ];
+  for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+});
