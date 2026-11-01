@@ -2,10 +2,9 @@
 // Shared by map.mjs, the journal hook and the session-start hook. Stdlib only.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
-import { dataDir } from '../../../scripts/lib/paths.mjs';
+import { dataDir, home } from '../../../scripts/lib/paths.mjs';
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -73,14 +72,25 @@ export function setFrontmatter(text, key, value) {
   return (re.test(head) ? head.replace(re, line) : `${head}\n${line}`) + text.slice(end);
 }
 
-const real = (p) => {
+// The canonical path: links resolved and, on a case-insensitive volume, the case on disk
+// (realpath.native). A path that does not exist yet keeps its missing tail on the real parent.
+export function real(p) {
+  const abs = resolve(p);
   try {
-    return realpathSync(p);
+    return realpathSync.native(abs);
   } catch {
-    return resolve(p);
+    const up = dirname(abs);
+    return up === abs ? abs : join(real(up), basename(abs));
   }
-};
-const expand = (p) => real(String(p).replace(/^~(?=\/|$)/, process.env.HOME || homedir()));
+}
+export const expand = (p) => real(String(p).replace(/^~(?=\/|$)/, home()));
+
+// HOME itself, a folder above it, or the root: never a project folder.
+export function atOrAboveHome(p) {
+  const h = real(home());
+  const d = real(p);
+  return d === h || d === dirname(d) || h.startsWith(d + sep);
+}
 
 export function domainFolders(d) {
   const file = join(domainDir(d), 'domain.md');
@@ -89,12 +99,16 @@ export function domainFolders(d) {
   return Array.isArray(f) ? f.map(expand) : [];
 }
 
-// Domains whose bound folders hold cwd. One folder may belong to several domains.
-export function boundDomains(cwd) {
+// Domains whose bound folders hold cwd, the one with the longest (closest) matching folder first.
+function bound(cwd) {
   if (!cwd) return [];
   const here = real(cwd);
-  return listDomains().filter((d) => domainFolders(d).some((f) => here === f || here.startsWith(f + sep)));
+  return listDomains()
+    .map((d) => ({ d, len: Math.max(-1, ...domainFolders(d).filter((f) => here === f || here.startsWith(f + sep)).map((f) => f.length)) }))
+    .filter((x) => x.len >= 0)
+    .sort((a, b) => b.len - a.len);
 }
+export const boundDomains = (cwd) => bound(cwd).map((x) => x.d);
 
 export const journalDir = (d) => join(domainDir(d), 'journal');
 
@@ -108,13 +122,14 @@ export function mtime(file) {
   }
 }
 
-// The session's domain: where its journal already lives, else the one domain bound to cwd, else _unsorted.
+// The session's domain: where its journal already lives, else the domain whose bound folder is closest
+// to cwd, else _unsorted.
 export function domainForSession(session, cwd) {
   const slug = sessionSlug(session);
   const found = session && listDomains().find((d) => journalFiles(d).some((n) => isJournalOf(n, slug)));
   if (found) return found;
-  const hits = boundDomains(cwd);
-  return hits.length === 1 ? hits[0] : '_unsorted';
+  const [first, second] = bound(cwd);
+  return first && first.len !== second?.len ? first.d : '_unsorted'; // two domains on one folder: ambiguous
 }
 
 // Atomic text write: temp file beside the target, fsynced, then rename and fsync the folder.

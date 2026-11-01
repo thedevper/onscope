@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -24,8 +24,9 @@ function setup() {
 
 test('init writes domain.md and bind moves the session journal out of _unsorted', () => {
   const { home, data, ok, dom } = setup();
+  mkdirSync(join(home, 'api'));
   ok(['init', 'shop-demo', '--kind', 'tech', '--folder', join(home, 'api')]);
-  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^---\\nname: shop-demo\\nkind: tech\\n[\\s\\S]*folders:\\n  - ${join(home, 'api')}\\n`));
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^---\\nname: shop-demo\\nkind: tech\\n[\\s\\S]*folders:\\n  - ${realpathSync.native(join(home, 'api'))}\\n`));
   const unsorted = join(data, 'domains', '_unsorted', 'journal');
   mkdirSync(unsorted, { recursive: true });
   writeFileSync(join(unsorted, `${today}-s1.md`), '10:00 prompt  hello\n');
@@ -303,4 +304,48 @@ test('rodu counts as set up only when the rodu on PATH is executable (M6 sweep)'
   assert.equal(res.code, 0, res.stderr);
   assert.doesNotMatch(res.stdout, /rodu add/);
   assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /dark mode/);
+});
+
+const caseInsensitive = (dir) => existsSync(dir.replace(/[a-z]/g, (c) => c.toUpperCase()));
+
+test('a case-swapped path cannot get past park\'s stop below HOME (re-review MEDIUM)', (t) => {
+  const base = tempDir();
+  if (!caseInsensitive(base)) return t.skip('the temp volume is case-sensitive');
+  const home = join(base, 'Home');
+  mkdirSync(join(home, '.git'), { recursive: true });
+  mkdirSync(join(home, 'notes', 'sub'), { recursive: true });
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
+  assert.equal(run(MAP, { args: ['init', 'shop-demo'], env }).code, 0);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', join(base, 'HOME', 'notes', 'sub'), '--domain', 'shop-demo'], env });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(join(home, '.onscope')), false, 'nothing written into the HOME repo');
+  assert.match(readFileSync(join(home, 'config', 'onscope', 'domains', 'shop-demo', 'parked.md'), 'utf8'), /an idea/);
+});
+
+test('init --folder refuses HOME, a folder above it, / and a missing folder; stores the real path (re-review MEDIUM)', () => {
+  const { home, map, ok, dom } = setup();
+  for (const f of [home, dirname(home), '/', join(home, 'nope')]) {
+    const res = map(['init', 'shop-demo', '--folder', f]);
+    assert.notEqual(res.code, 0, f);
+    assert.match(res.stderr, /folder/);
+  }
+  assert.equal(existsSync(dom('domain.md')), false);
+  mkdirSync(join(home, 'work', 'shop'), { recursive: true });
+  symlinkSync(join(home, 'work'), join(home, 'link'));
+  ok(['init', 'shop-demo', '--folder', '~/link/shop']);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^  - ${realpathSync.native(join(home, 'work', 'shop'))}$`, 'm'));
+});
+
+test('the longest bound folder wins: a project inside a broader domain resolves to the project (re-review MEDIUM)', () => {
+  const { home, ok, data, env } = setup();
+  mkdirSync(join(home, 'work', 'shop', 'src'), { recursive: true });
+  mkdirSync(join(home, 'work', 'other'), { recursive: true });
+  ok(['init', 'house', '--folder', join(home, 'work')]);
+  ok(['init', 'shop-demo', '--folder', join(home, 'work', 'shop')]);
+  const hook = (cwd, session_id) => run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id, cwd, prompt: 'hi' }) });
+  hook(join(home, 'work', 'shop', 'src'), 's1');
+  hook(join(home, 'work', 'other'), 's2');
+  assert.ok(existsSync(join(data, 'domains', 'shop-demo', 'journal', `${today}-s1.md`)));
+  assert.ok(existsSync(join(data, 'domains', 'house', 'journal', `${today}-s2.md`)));
+  assert.equal(existsSync(join(data, 'domains', '_unsorted')), false);
 });

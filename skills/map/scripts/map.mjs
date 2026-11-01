@@ -1,7 +1,6 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
 import * as S from './store.mjs';
@@ -57,7 +56,13 @@ const cmds = {
   init() {
     const d = S.checkName(pos[0], 'domain');
     const file = join(S.domainDir(d), 'domain.md');
-    const folders = (o.folder || []).map((f) => resolve(f));
+    // Folders are stored canonical. HOME, a folder above it or / would bind every project below it.
+    const folders = (o.folder || []).map((f) => {
+      const p = S.expand(f);
+      if (!existsSync(p) || !statSync(p).isDirectory()) fail(`no such folder: ${f}`);
+      if (S.atOrAboveHome(p)) fail(`refusing to bind folder ${p}: it is HOME, above it, or /; bind the project folder instead`);
+      return p;
+    });
     const kind = o.kind ?? 'tech';
     if (!['tech', 'non-tech'].includes(kind)) fail('bad --kind (tech | non-tech)');
     S.withLock(file, () => {
@@ -303,16 +308,8 @@ function nodeText(d, it, text) {
 // The nearest folder at or above dir holding name; returns its path. The walk stops below HOME
 // (real paths): a dotfiles repo or workspace at HOME or above it never counts as this project's.
 function up(dir, name) {
-  const real = (p) => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return resolve(p);
-    }
-  };
-  const home = real(process.env.HOME || homedir());
-  for (let d = real(dir); ; d = dirname(d)) {
-    if (d === home || home.startsWith(d.endsWith(sep) ? d : d + sep)) return null;
+  for (let d = S.real(dir); ; d = dirname(d)) {
+    if (S.atOrAboveHome(d)) return null;
     if (existsSync(join(d, name))) return join(d, name);
     if (dirname(d) === d) return null;
   }

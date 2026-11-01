@@ -19,7 +19,7 @@ function absDir(value, { root = false } = {}) {
 
 // The account's home when HOME is empty or relative. os.homedir() returns $HOME even when it is
 // empty; userInfo() throws when the uid has no passwd entry.
-function home() {
+export function home() {
   const dir = absDir(process.env.HOME, { root: true }) ?? absDir(homedir(), { root: true });
   if (dir) return dir;
   try {
