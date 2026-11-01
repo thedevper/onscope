@@ -330,8 +330,22 @@ export function readInbox(d) {
   return items;
 }
 
+// Text outside the item blocks (a heading, a note the owner typed): a line that is neither `- id:` nor an
+// indented `key: value` of an item. Kept, in order, above the items on every rewrite.
+const strayInbox = (d) => {
+  let inItem = false;
+  const out = [];
+  for (const line of readText(join(domainDir(d), 'inbox.md')).split('\n')) {
+    if (/^- id:/.test(line)) inItem = true;
+    else if (inItem && /^\s+[\w-]+:/.test(line)) continue;
+    else if (line.trim()) out.push(line);
+  }
+  return out;
+};
+
 export function writeInbox(d, items) {
-  const text = items.map(({ id, ...rest }) => `- id: ${id}\n` + Object.entries(rest).map(([k, v]) => `  ${k}: ${v}\n`).join('')).join('');
+  const stray = strayInbox(d).map((l) => `${l}\n`).join('');
+  const text = stray + items.map(({ id, ...rest }) => `- id: ${id}\n` + Object.entries(rest).map(([k, v]) => `  ${k}: ${v}\n`).join('')).join('');
   writeText(join(domainDir(d), 'inbox.md'), text);
 }
 

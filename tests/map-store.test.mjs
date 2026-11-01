@@ -109,3 +109,21 @@ test('an old-format .moving leftover (no pid in its name) is recovered as a gone
   assert.equal(readFileSync(to, 'utf8'), 'legacy\n');
   assert.deepEqual(readdirSync(dir), []);
 });
+
+test('rewriting the inbox keeps text the owner wrote outside the item blocks', () => {
+  const base = tempDir();
+  const env = { HOME: base, CLAUDE_CONFIG_DIR: join(base, 'config') };
+  const dir = join(base, 'config', 'onscope', 'domains', 'd');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'inbox.md'), '# My own heading\nremember to ask Anna\n- id: 2026-11-01-1\n  asked: 0\n  kind: fact\n  node: module:x\n  text: keep me\n');
+  store(`S.withLock(S.inboxFile('d'), () => S.writeInbox('d', S.readInbox('d').concat([{ id: '2026-11-01-2', asked: 0, kind: 'fact', node: 'module:y', text: 'second' }])))`, env);
+  const text = readFileSync(join(dir, 'inbox.md'), 'utf8');
+  assert.match(text, /# My own heading\n/);
+  assert.match(text, /remember to ask Anna\n/);
+  assert.match(text, /- id: 2026-11-01-2\n/);
+  assert.equal(text.split('# My own heading').length, 2);
+  // A second rewrite changes nothing more.
+  store(`S.writeInbox('d', S.readInbox('d'))`, env);
+  assert.equal(readFileSync(join(dir, 'inbox.md'), 'utf8'), text);
+  assert.equal(store(`JSON.stringify(S.readInbox('d').map((i) => i.id))`, env), '["2026-11-01-1","2026-11-01-2"]');
+});

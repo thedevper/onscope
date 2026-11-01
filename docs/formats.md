@@ -165,6 +165,7 @@ Proposals waiting for an answer. One block per item, newest last.
 - At most 5 proposed at the end of a task. An answered item is removed from the inbox and written to its node.
 - **Asked twice:** an item in `asked_by` of 2 or more sessions is no longer shown to a new session. It stays until a session answers it, or until 24 h after `asked_at`. The removal is lazy: an expired item is dropped on the next `propose` or `asked` write to that inbox, not on a timer, and an item without `asked_at` counts as expired once asked twice.
 - The `text` is already in the user's words; ids and file names are not shown to non-tech users.
+- **Stray text in `inbox.md`:** a line that is neither an item's `- id:` line nor an indented `key: value` of an item (a heading or a note typed by hand) is kept when the inbox is rewritten: in order, above the items, without its blank lines. A hand-written indented `key: value` line outside an item block is read as part of the previous item.
 
 ## Parked ideas
 `map.mjs park` picks the place itself:
