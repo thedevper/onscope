@@ -280,3 +280,25 @@ test('safety.mjs set/preview and secret-scan asks from a worker always go to the
     assert.equal(decisionOf(await again.done).behavior, 'deny', `${command}: the next request waits for the owner again`);
   }
 });
+
+// Same rule as orchestrated() in safety-confirm.mjs: a registry that is not {workers: [objects]} is malformed,
+// and a malformed registry is handled like one that cannot be read, never as an exception from a lookup.
+test('a registry with non-object entries: deny for a marked session, no output for an unmarked one', () => {
+  const entry = { name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' };
+  for (const workers of [{ version: 1, workers: [null] }, { version: 1, workers: [entry, null] }, { version: 1, workers: ['worker-1'] }, { version: 1, workers: 'worker-1' }, { version: 1, workers: {} }]) {
+    const label = JSON.stringify(workers.workers);
+    const s = setup({ workers, config: FAST });
+    const free = spawnSync(process.execPath, [BROKER], { env: s.env, input: request(), encoding: 'utf8' });
+    assert.equal(free.stdout, '', `unmarked, ${label}: native dialog`);
+    assert.match(free.stderr, /onscope broker: .*workers\.json is malformed/, label);
+    assert.doesNotMatch(free.stderr, /TypeError|is not a function|Cannot read/, label);
+    mkdirSync(join(s.data, 'sessions'), { recursive: true });
+    writeFileSync(join(s.data, 'sessions', SESSION), '{}');
+    const res = spawnSync(process.execPath, [BROKER], { env: s.env, input: request(), encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    const d = decisionOf(res);
+    assert.equal(d.behavior, 'deny', label);
+    assert.match(d.message, /workers\.json is malformed/, label);
+    assert.equal(existsSync(s.queue), false, `${label}: nothing queued`);
+  }
+});

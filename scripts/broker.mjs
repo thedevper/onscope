@@ -102,7 +102,17 @@ try {
   // The marker is checked before the registry is parsed, so a corrupt registry still answers deny.
   const plain = /^[A-Za-z0-9-]{1,100}$/.test(input.session_id ?? '');
   marked = plain && existsSync(join(D, 'sessions', input.session_id));
-  const worker = plain && (readJson(join(D, 'workers.json'))?.workers ?? []).find((w) => w.session === input.session_id);
+  const file = join(D, 'workers.json');
+  const reg = plain ? readJson(file) : undefined;
+  // The rule of orchestrated() in safety-confirm.mjs: a registry that is not {workers: [objects]} is malformed,
+  // handled like one that cannot be read (deny for a marked session, the native dialog otherwise).
+  if (reg !== undefined && !(reg && Array.isArray(reg.workers) && reg.workers.every((w) => w && typeof w === 'object'))) {
+    const why = `${file} is malformed (it must be {"workers": [objects]})`;
+    if (marked) answer('deny', failed(why));
+    process.stderr.write(`onscope broker: ${why}\n`);
+    process.exit(1);
+  }
+  const worker = plain && (reg?.workers ?? []).find((w) => w.session === input.session_id);
   if (worker) {
     try {
       await serve(input, worker, D);

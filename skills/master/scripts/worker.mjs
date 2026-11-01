@@ -28,7 +28,8 @@ import { createHash } from 'node:crypto';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
-import { claimHash, isoLocal, markerPath, masterStartLine, MCP, readRegistry, updateRegistry } from './registry.mjs';
+import { masterStartLine, MCP, noBackslash } from '../../../scripts/lib/master.mjs';
+import { claimHash, isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -46,7 +47,8 @@ const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const HOME = real(home());
 const CWD = real(process.cwd());
 const settingsFile = join(D, 'master-settings.json');
-const startLine = masterStartLine(settingsFile);
+// Built when printed: a config path with a backslash throws there, inside the error handling.
+const startLine = () => masterStartLine(settingsFile);
 // Path classifiers fold case like APFS: /iu, so long s matches s and the Kelvin sign matches k (plain /i
 // does not), tested on the path and on its NFC form (APFS ignores normalization too).
 const folds = (re, p) => re.test(p) || re.test(p.normalize('NFC'));
@@ -199,7 +201,7 @@ const { values: o } = parseArgs({
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }]]),
   ),
 });
-const redo = `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine}`;
+const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 const master = !o['master-settings'] && !o.end && !o['dry-run'];
 
 // git, claude and node: the recorded ones; a dry run or --end outside a master falls back to PATH.
@@ -207,6 +209,7 @@ let rec;
 try {
   if (o['master-settings']) {
     if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
+    noBackslash([CFG, D, settingsFile]);
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
     rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
     noGlob([CWD, HOME, D, ROOT, CFG, rec.node]);
@@ -217,11 +220,11 @@ try {
     if (master) {
       // ONSCOPE_MASTER and the tool values in the env only show this session loaded the settings; the file
       // must be the exact one onscope generates, and the binaries must still pass the checks.
-      if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session (the master-settings sandbox is off). ${redo}`);
+      if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session (the master-settings sandbox is off). ${redo()}`);
       const complete = Object.values(rec).every((v) => typeof v === 'string' && isAbsolute(v));
-      if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo}`);
-      for (const k of ['GIT', 'CLAUDE', 'NODE']) if (process.env[`ONSCOPE_${k}`] !== env[`ONSCOPE_${k}`]) throw new Error(`ONSCOPE_${k} in this session differs from ${settingsFile}. ${redo}`);
-      if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo}`);
+      if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
+      for (const k of ['GIT', 'CLAUDE', 'NODE']) if (process.env[`ONSCOPE_${k}`] !== env[`ONSCOPE_${k}`]) throw new Error(`ONSCOPE_${k} in this session differs from ${settingsFile}. ${redo()}`);
+      if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo()}`);
       noGlob([CWD, HOME, D, ROOT, CFG, rec.node]);
       for (const k of ['git', 'claude', 'node']) checkTool(k, rec[k]);
     } else {
@@ -547,7 +550,7 @@ try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(rec));
     for (const dir of registeredRepos().map(checkWorkersDir)) if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o755 });
-    process.stdout.write(`wrote ${settingsFile}\nstart the master in ${CWD} with: ${startLine}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
+    process.stdout.write(`wrote ${settingsFile}\nstart the master in ${CWD} with: ${startLine()}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }
   if (o.end) {
@@ -595,7 +598,7 @@ const token = randomBytes(16).toString('hex');
 // when that is the one domain the repo binds to; otherwise none, and each write asks the owner.
 const thread = /^thread:([a-z0-9][a-z0-9._-]{0,63})$/i.exec(o.thread)?.[1];
 const pin = boundDomains(repo).join('\n') === o.domain ? [...(thread ? [`thread ${o.domain} ${thread}`] : []), `propose ${o.domain}`, `asked ${o.domain}`] : [];
-// The MCP flags come first (registry.mjs MCP).
+// The MCP flags come first (scripts/lib/master.mjs MCP).
 const flags = [...MCP, '--bg', '--name', o.name, '--permission-mode', 'default', '--setting-sources', 'user', '--settings'];
 const entry = { name: o.name, session: null, claim: claimHash(token), master: o.master || null, repo: basename(repo), repoPath: repo, base, owns: o.owns?.trim() || null, worktree: clone, thread: o.thread, started: isoLocal(Date.now()) };
 

@@ -422,14 +422,37 @@ test('setup prints the master start line, quoted, and the folder the master sett
   assert.ok(res.stdout.includes(`Master session: start it in ${cwd} with this one line:\n  ${startLine(join(data, 'master-settings.json'))}\n`), res.stdout);
 });
 
-test('the master start line survives a config folder name with quotes, $ and spaces', () => {
+// The owner's login shell may be fish, which reads \\ and \' as escapes even inside single quotes: the line
+// must split into the same words under sh and under fish.
+const FISH = spawnSync('sh', ['-c', 'command -v fish'], { env: { PATH: `${process.env.PATH}:/opt/homebrew/bin:/usr/local/bin` }, encoding: 'utf8' }).stdout.trim();
+const wordsIn = (shell, line) => {
+  const res = spawnSync(shell, ['-c', `printf '%s\\n' ${line.slice('claude '.length)}`], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `${shell}: ${res.stderr}`);
+  return res.stdout.trimEnd().split('\n');
+};
+
+test('the master start line survives a config folder name with quotes, $ and spaces, in sh and fish', (t) => {
   const home = tempDir();
   const config = join(home, `it's $HOME "cfg"`);
   mkdirSync(join(config, 'onscope'), { recursive: true });
   const res = run('scripts/setup.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
   assert.equal(res.code, 0, res.stderr);
   const line = res.stdout.split('\n').find((l) => l.trim().startsWith('claude --strict-mcp-config')).trim();
-  // The shell splits the line into exactly the planned words; the settings path comes back unchanged.
-  const words = spawnSync('sh', ['-c', `set -- ${line.slice('claude '.length)}; printf '%s\\n' "$@"`], { encoding: 'utf8' }).stdout.trimEnd().split('\n');
-  assert.deepEqual(words, ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', join(realpathSync.native(join(config, 'onscope')), 'master-settings.json')]);
+  const want = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', join(realpathSync.native(join(config, 'onscope')), 'master-settings.json')];
+  assert.deepEqual(wordsIn('sh', line), want, 'sh');
+  if (!FISH) return t.skip('fish is not installed, so the fish half of this test did not run');
+  assert.deepEqual(wordsIn(FISH, line), want, 'fish');
+});
+
+test('a config folder with a backslash: no master start line, a clear refusal, and a completed write is not mislabelled', () => {
+  const home = tempDir();
+  const config = join(home, 'cfg\\x');
+  mkdirSync(config, { recursive: true });
+  const res = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Written\./);
+  assert.doesNotMatch(res.stdout + res.stderr, /Nothing was written/);
+  assert.doesNotMatch(res.stdout, /claude --strict-mcp-config/);
+  assert.match(res.stdout, /Master session: no start line: .*backslash/);
+  assert.ok(existsSync(join(config, 'settings.json')));
 });

@@ -1,0 +1,19 @@
+// The line that starts a master session (skills/master), shared by worker.mjs --master-settings and /setup.
+// No imports: the secret-scan hook loads setup.mjs (through safety.mjs), and its load chain stays out of skills/.
+
+// The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
+export const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+
+// The owner types the start line as printed, possibly into fish, which reads \\ and \' as escapes even inside
+// single quotes. A path with a backslash would reach claude changed, so it is refused.
+export function noBackslash(paths) {
+  const bad = paths.find((p) => p.includes('\\'));
+  if (bad) throw new Error(`${bad} has a backslash (\\); fish, a shell the owner may type the master start line into, reads it as an escape even inside single quotes, so onscope refuses it. Use a Claude config folder whose path has no backslash`);
+}
+
+// Shell-quoted, so a $, quote or space in the path stays literal (sh, bash, zsh and fish alike).
+const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+export function masterStartLine(file) {
+  noBackslash([file]);
+  return `claude ${MCP[0]} ${MCP[1]} ${quote(MCP[2])} --setting-sources user --settings ${quote(file)}`;
+}

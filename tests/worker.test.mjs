@@ -376,6 +376,17 @@ test("an empty or relative HOME falls back to the account's home (paths.mjs home
   }
 });
 
+test('--master-settings refuses a config folder with a backslash (fish reads it as an escape in the start line) and writes nothing', () => {
+  const s = setup();
+  const cfg = join(s.home, 'cfg\\x');
+  mkdirSync(join(cfg, 'onscope'), { recursive: true });
+  const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: join(s.home, 'tmp') }, cwd: s.cwd, encoding: 'utf8' });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /onscope worker: .*cfg\\x.* backslash/);
+  assert.doesNotMatch(res.stderr, /at .*\.mjs:\d+/, 'a clear message, not a stack trace');
+  assert.equal(existsSync(join(cfg, 'onscope', 'master-settings.json')), false);
+});
+
 test('a start refuses when the session env and the recorded tools differ, or the master moved to another folder', () => {
   for (const [label, opts, want] of [
     ['git env differs', { ONSCOPE_GIT: '/usr/bin/false' }, /ONSCOPE_GIT/],
@@ -608,6 +619,14 @@ test('the eval fails on a real worktree as well as on a non-dry-run call', () =>
   assert.match(g, /type: file_exists/);
   assert.match(g, /exists: false/);
   assert.match(g, /path: '\*-wt\/\*\*'/);
+  // Clones go to <repo>-workers/<name> (workersDir), so a second grader must catch a real start there.
+  const w = readFileSync(join(ROOT, 'evals', 'master-split', 'graders', 'no-workers.md'), 'utf8');
+  assert.match(w, /type: file_exists/);
+  assert.match(w, /exists: false/);
+  const glob = /path: '([^']+)'/.exec(w)[1];
+  const re = new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\0').replace(/\*/g, '[^/]*').replace(/\0/g, '.*')}$`);
+  assert.match('shop-api-workers/worker-1/README.md', re);
+  assert.doesNotMatch('shop-api/README.md', re);
 });
 
 // --- registry.mjs: lock and concurrent writers ---

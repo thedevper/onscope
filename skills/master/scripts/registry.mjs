@@ -21,12 +21,6 @@ export const readRegistry = () => readJson(registryPath()) ?? { version: 1, work
 // Only a plain session id is ever used as a file name.
 export const markerPath = (session) => (/^[A-Za-z0-9-]{1,100}$/.test(session ?? '') ? join(dataDir(), 'sessions', session) : null);
 export const claimHash = (token) => createHash('sha256').update(token).digest('hex');
-// The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
-export const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
-// The one line that starts a master session with its settings file. The owner types it as printed (by
-// worker.mjs --master-settings and /setup), so the path is shell-quoted: a $, quote or space stays literal.
-const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
-export const masterStartLine = (file) => `claude ${MCP[0]} ${MCP[1]} ${quote(MCP[2])} --setting-sources user --settings ${quote(file)}`;
 
 // isoLocal lives in scripts/lib/time.mjs (the broker imports only scripts/lib); re-exported for worker.mjs.
 export { isoLocal } from '../../../scripts/lib/time.mjs';
