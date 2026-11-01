@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 const PUSH_ASK = 'Bash(git push *)';
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
@@ -418,4 +419,23 @@ test('setup and recommend refuse when their state folder cannot be searched, ins
   }
   assert.equal(readFileSync(file, 'utf8'), settings);
   assert.equal(readFileSync(join(data, 'setup-state.json'), 'utf8'), state);
+});
+
+test('two first runs at once: the failing one never removes the record or the only backup of the other', async () => {
+  const original = '{\n  "model": "opus"\n}\n';
+  const { home, config, file } = sandbox(original);
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config };
+  const go = (extra) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'setup.mjs'), '--yes'], { env: { ...env, ...extra } });
+    p.on('close', resolve);
+  });
+  const failing = go({ NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'slow-fail-settings-rename.mjs')}` });
+  await new Promise((r) => setTimeout(r, 400));
+  const second = go({}); // starts while the first is still in its slow settings write
+  const [a, b] = [await failing, await second];
+  assert.equal(a, 1, 'the run whose settings write fails exits 1');
+  assert.equal(b, 0);
+  assert.ok(existsSync(join(config, 'onscope', 'setup-state.json')), 'the record of the run that wrote survives');
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), original, 'the only pristine backup survives');
+  assert.ok(load(file).autoMode);
 });

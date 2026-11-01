@@ -7,6 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { withLock } from '../skills/map/scripts/store.mjs';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { settingsPath, setupStatePath } from './lib/paths.mjs';
 
@@ -214,7 +215,10 @@ function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
-    main();
+    // A run that writes holds the settings lock (beside settings.json, so no folder is created for it) from its read to its last write, so a run that fails and rolls
+    // back never removes the record or the backup of another run. A dry run writes nothing and takes none.
+    if (process.argv.includes('--yes')) withLock(settingsPath(), main);
+    else main();
   } catch (err) {
     console.error(`onscope setup: ${err.message}. Nothing was written.`);
     process.exit(1);
