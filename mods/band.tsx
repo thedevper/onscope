@@ -10,6 +10,7 @@
 // mods/lib/paths.ts holds the dataDir rule; M4's rm-trash is to share it (one file).
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
+import { setStatus } from './lib/status'
 import { checkMark, clockTime, latestThreadForSession, savedAt } from './lib/threads'
 
 type Band = { destination: string; parked: number; check: '⏳' | '✅' | '⚠️'; domainDir: string }
@@ -63,7 +64,7 @@ async function refreshNow($: EngineInterface) {
   const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
   if (mark !== shownMark) {
     shownMark = mark
-    $.ui.status(mark)
+    setStatus($, 'save', mark) // one line shared with the master pane (mods/lib/status.ts)
   }
 }
 

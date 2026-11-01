@@ -35,17 +35,17 @@ const request = (o: Partial<Record<string, unknown>> = {}, stem = '1793471160963
 })
 
 const workers = (list = [
-  { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
-  { name: 'worker-3', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+  { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+  { name: 'worker-3', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
 ]) => ({ [`${DATA}/workers.json`]: { text: JSON.stringify({ version: 1, workers: list }), mtimeMs: NOW - 600_000 } })
 
-const thread = (id: string, dest: string) => `---
+const thread = (id: string, dest: string, waiting = 'null') => `---
 id: ${id}
 domain: shop-demo
 status: in-progress
 session: sess-x
 updated: 2026-11-01T10:00
-waiting_on_owner: null
+waiting_on_owner: ${waiting}
 ---
 # ${id}
 **Destination:** ${dest}
@@ -74,6 +74,9 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const toasts: string[] = []
   const tools: string[] = []
   const listed: string[] = []
+  const statuses: (string | undefined)[] = []
+  const fills: string[] = []
+  const copies: string[] = []
   const store = new Map<string, unknown>()
   const clock = mock.clock(on, { now: NOW })
   on('env.get', (_, e) => ({ value: env[e.name] }))
@@ -89,7 +92,18 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     return { value: undefined } as never
   })
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.status', () => ({ value: undefined }))
+  on('ui.status', (_, e) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
+  on('prompt.fill', (_, e) => {
+    fills.push(e.text)
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('ui.copy', (_, e) => {
+    copies.push(e.text)
+    return { value: { isCopied: true } } as never
+  })
   on('ui.toast', (_, e) => {
     toasts.push(e.text)
     return { value: undefined }
@@ -144,7 +158,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { clock, writes, runs, toasts, tools, listed, store, decisions, files }
+  return { clock, writes, runs, toasts, tools, listed, store, decisions, files, statuses, fills, copies }
 }
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
@@ -162,6 +176,7 @@ const MASTER_CMD = { command: 'master', args: '', origin: { kind: 'composer' }, 
 type Ui = { findAll: (q: { type?: string; key?: string; text?: string | RegExp }) => Promise<{ key?: string; text: string; props: Record<string, unknown> }[]> }
 const texts = async (ui: Ui) => (await ui.findAll({ type: 'Text' })).map(t => t.text).join('\n')
 const buttons = async (ui: Ui) => (await ui.findAll({ type: 'Button' })).filter(b => /^(allow|deny)-/.test(b.key ?? ''))
+const label = async (ui: Ui, key: string) => (await ui.findAll({ key }))[0]?.text
 
 test('a pending request is drawn as a card: worker, tool, command, cwd, age', async ($, on) => {
   world(on, { ...request(), ...workers(), ...threads() })
@@ -173,8 +188,10 @@ test('a pending request is drawn as a card: worker, tool, command, cwd, age', as
     expect(all).toContain('Bash')
     expect(all).toContain('npm test -- --watch=false')
     expect(all).toContain(CLONE)
-    expect(all).toMatch(/2m ago/)
-    expect(all).not.toMatch(/destructive/)
+    expect(all).toMatch(/2m ที่แล้ว · เหลือ 8:00/)
+    expect(all).toContain('เหตุผล: Run the tests')
+    expect(all).toContain('⚠ อนุมัติ')
+    expect(all).not.toMatch(/อันตราย/)
     await ui.unmount()
   }
 })
@@ -183,7 +200,7 @@ test('a destructive request carries the destructive marker and its reason', asyn
   world(on, { ...request({ input: { command: 'rm -rf build/cache' } }), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toMatch(/⚠ destructive: deletes files/)
+  expect(await texts(ui)).toMatch(/⚠ อันตราย: ลบไฟล์/)
   await ui.unmount()
 })
 
@@ -193,6 +210,8 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   const ui = await $.ui.mount(pane('terminal'))
   const allow = (await buttons(ui)).find(b => b.key?.startsWith('allow-'))
   expect(allow?.props.variant).toBe('primary')
+  expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ')
+  expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
   // Never a write to the decision file itself: the text goes to a temp file beside it, then mv.
@@ -236,10 +255,12 @@ for (const [name, o] of DESTRUCTIVE) {
     expect(before.map(b => b.key).sort()).toEqual(['allow-1793471160963-31327', 'deny-1793471160963-31327'])
     expect(before.filter(b => b.props.variant === 'primary')).toEqual([])
     expect(before.filter(b => b.props.hotkey !== undefined)).toEqual([])
+    expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ…')
+    expect(await texts(ui)).toMatch(/อันตราย: กดอนุมัติสองครั้ง/)
     await ui.press({ key: 'allow-1793471160963-31327' })
     expect(w.decisions()).toEqual({})
     expect(w.writes).toEqual([])
-    expect((await ui.findAll({ key: 'allow-1793471160963-31327' }))[0]?.text).toMatch(/Confirm allow/)
+    expect(await label(ui, 'allow-1793471160963-31327')).toBe('ยืนยันอนุมัติ')
     await ui.press({ key: 'allow-1793471160963-31327' })
     expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
     await ui.unmount()
@@ -256,19 +277,19 @@ test('the classifier leaves plain work inside the clone alone', () => {
   expect(destructive(req({ input: { command: 'go test ./... > out.txt' } }), CLONE)).toBeUndefined()
   expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/handlers/refunds.go` } }), CLONE)).toBeUndefined()
   expect(destructive(req({ tool: 'Edit', input: { file_path: 'handlers/refunds.go' } }), CLONE)).toBeUndefined()
-  expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/../x.go` } }), CLONE)).toBe('writes outside the worker clone')
+  expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/../x.go` } }), CLONE)).toBe('เขียนนอก clone ของ worker')
   // With no clone on record, a write cannot be judged inside: destructive.
-  expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/a.go` } }), undefined)).toBe('writes outside the worker clone')
-  expect(destructive(req({ input: { command: `bash -c "rm -rf ~"` } }), CLONE)).toBe('deletes files')
+  expect(destructive(req({ tool: 'Edit', input: { file_path: `${CLONE}/a.go` } }), undefined)).toBe('เขียนนอก clone ของ worker')
+  expect(destructive(req({ input: { command: `bash -c "rm -rf ~"` } }), CLONE)).toBe('ลบไฟล์')
   expect(destructive(req({ input: { command: 'git clean -fdx' } }), CLONE)).toBe('git clean')
-  expect(destructive(req({ input: { command: 'cp a.txt ~/a.txt' } }), CLONE)).toBe('writes outside the worker clone')
+  expect(destructive(req({ input: { command: 'cp a.txt ~/a.txt' } }), CLONE)).toBe('เขียนนอก clone ของ worker')
 })
 
 test('a malformed request shows an error card with Deny only, and Deny writes deny', async ($, on) => {
   const w = world(on, { [`${QUEUE}/1793471160963-31327.json`]: { text: '{"id": "1793471160963-31327", "nonce": ', mtimeMs: NOW }, ...workers() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toMatch(/cannot be shown: the request file is not JSON/)
+  expect(await texts(ui)).toMatch(/แสดงคำขอไม่ได้: ไฟล์คำขอไม่ใช่ JSON/)
   expect((await buttons(ui)).map(b => b.key)).toEqual(['deny-1793471160963-31327'])
   await ui.press({ key: 'deny-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': 'deny' })
@@ -280,7 +301,7 @@ test('a request with no nonce, or an odd one, cannot be allowed', async ($, on) 
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect((await buttons(ui)).map(b => b.key).sort()).toEqual(['deny-1793471160963-31327', 'deny-1793471160964-2'])
-  expect(await texts(ui)).toMatch(/no valid nonce/)
+  expect(await texts(ui)).toMatch(/คำขอไม่มี nonce ที่ถูกต้อง/)
   await ui.unmount()
 })
 
@@ -288,7 +309,7 @@ test('an unreadable request shows an error card with Deny only', async ($, on) =
   world(on, { [`${QUEUE}/1793471160963-31327.json`]: { unreadable: true, mtimeMs: NOW }, ...workers() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toMatch(/cannot be read/)
+  expect(await texts(ui)).toMatch(/อ่านไฟล์คำขอไม่ได้/)
   expect((await buttons(ui)).map(b => b.key)).toEqual(['deny-1793471160963-31327'])
   await ui.unmount()
 })
@@ -300,7 +321,7 @@ test('Allow writes nothing when the request on disk changed its nonce since it w
   Object.assign(w.files, request({ nonce: 'ffffffffffffffffffffffffffffffff' }))
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({})
-  expect(w.toasts.some(t => /not allowed/.test(t))).toBe(true)
+  expect(w.toasts.some(t => /ไม่ได้อนุมัติ/.test(t))).toBe(true)
   await ui.unmount()
 })
 
@@ -333,16 +354,16 @@ test('quota toasts at 90% and 100% of each window, once each per window, never b
   await measure('five_hour', 90, '2026-11-01T12:00:00Z')
   await measure('five_hour', 93, '2026-11-01T12:00:00Z')
   expect(w.toasts.length).toBe(1)
-  expect(w.toasts[0]).toMatch(/5-hour limit at 90%/)
+  expect(w.toasts[0]).toMatch(/โควตา 5 ชั่วโมงใช้ไป 90%/)
   await measure('five_hour', 100, '2026-11-01T12:00:00Z')
   await measure('five_hour', 100, '2026-11-01T12:00:00Z')
   expect(w.toasts.length).toBe(2)
-  expect(w.toasts[1]).toMatch(/5-hour limit at 100%/)
+  expect(w.toasts[1]).toMatch(/โควตา 5 ชั่วโมงใช้ไป 100%/)
   await measure('five_hour', 91, '2026-11-01T17:00:00Z') // a new window
   expect(w.toasts.length).toBe(3)
   await measure('seven_day', 100, '2026-11-06T00:00:00Z') // straight to 100: one toast, not two
   expect(w.toasts.length).toBe(4)
-  expect(w.toasts[3]).toMatch(/weekly limit at 100%/)
+  expect(w.toasts[3]).toMatch(/โควตารายสัปดาห์ใช้ไป 100%/)
 })
 
 test('a quota toast never holds up the measurement', async ($, on) => {
@@ -360,12 +381,11 @@ test('rows: one per worker with state, waiting-for, destination and thread', asy
     const rows = (await ui.findAll({ type: 'Box' })).filter(t => /^row-/.test(t.key ?? ''))
     expect(rows.map(r => r.key).sort()).toEqual(['row-worker-2', 'row-worker-3'])
     const w2 = rows.find(r => r.key === 'row-worker-2')?.text ?? ''
-    expect(w2).toContain('waiting')
-    expect(w2).toContain('approval: Bash')
+    expect(w2).toContain('รออนุมัติ: Bash')
     expect(w2).toContain('admin approves a refund in one click')
     expect(w2).toContain('thread:refund-flow')
     const w3 = rows.find(r => r.key === 'row-worker-3')?.text ?? ''
-    expect(w3).toContain('working')
+    expect(w3).toContain('ทำงาน · 30m')
     expect(w3).toContain('new checkout page')
     await ui.unmount()
   }
@@ -381,7 +401,7 @@ test('STATUS messages from peers are taken by the mod and deduped by id', async 
   expect(await $.session.receive({ origin: { kind: 'peer' }, text: status('m1', 'write tests') })).toMatchObject({ consumed: expect.any(String) })
   const ui = await $.ui.mount(pane('terminal'))
   const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
-  expect(row).toContain('open the PR')
+  expect(row).toContain('ถัดไป: open the PR')
   expect(row).not.toContain('write tests')
   await ui.unmount()
   // Anything else, and a STATUS line from the person's own bridge, reaches the model.
@@ -397,7 +417,7 @@ test('views: t tree (default), b board, l timeline', async ($, on) => {
     expect(await ui.findAll({ key: 'view-t' })).toHaveLength(1)
     expect(await texts(ui)).toMatch(/🎯 admin approves a refund in one click/)
     await ui.press({ key: 'view-b' })
-    expect(await texts(ui)).toMatch(/Working 1[\s\S]*Waiting 1/)
+    expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*รอ 1/)
     await ui.press({ key: 'view-l' })
     expect(await texts(ui)).toMatch(/▰/)
     await ui.press({ key: 'view-t' })
@@ -411,7 +431,7 @@ test('empty state: nothing waiting and no workers draws one dim line and nothing
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
-    expect(await texts(ui)).toMatch(/Nothing waiting for you ✨ 0 sessions working/)
+    expect(await texts(ui)).toMatch(/ไม่มีอะไรรอคุณ ✨ 0 sessions กำลังทำงาน/)
     expect(await ui.findAll({ type: 'Button' })).toEqual([])
     await ui.unmount()
   }
@@ -421,7 +441,7 @@ test('nothing waiting with workers running: the empty line, then the rows', asyn
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toMatch(/Nothing waiting for you ✨ 1 sessions working/)
+  expect(await texts(ui)).toMatch(/ไม่มีอะไรรอคุณ ✨ 1 sessions กำลังทำงาน/)
   expect(await buttons(ui)).toEqual([])
   await ui.unmount()
 })
@@ -430,9 +450,9 @@ test('outside a master session the pane reads no queue and offers no button', as
   const w = world(on, { ...request(), ...workers() }, { env: { CLAUDE_CONFIG_DIR: CONFIG } })
   await $.session.start(START)
   const r = await $.command.run(MASTER_CMD)
-  expect(r.text).toMatch(/not a master session/)
+  expect(r.text).toMatch(/ไม่ใช่ master/)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toMatch(/not a master session/)
+  expect(await texts(ui)).toMatch(/ไม่ใช่ master/)
   expect(await ui.findAll({ type: 'Button' })).toEqual([])
   expect(w.listed.filter(p => p.startsWith(QUEUE))).toEqual([])
   await ui.unmount()
@@ -445,4 +465,133 @@ test('a worker session (ONSCOPE_CLAIM set) is never a master, even with ONSCOPE_
   expect(await ui.findAll({ type: 'Button' })).toEqual([])
   expect(w.listed.filter(p => p.startsWith(QUEUE))).toEqual([])
   await ui.unmount()
+})
+
+test('the waiting block and the rows carry the Thai labels of master-pane.md', async ($, on) => {
+  world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = await texts(ui)
+  expect(all).toMatch(/รอคุณ 1/)
+  expect(all).toMatch(/Sessions 2/)
+  expect(await label(ui, 'view-t')).toBe('ต้นไม้')
+  expect(await label(ui, 'view-b')).toBe('บอร์ด')
+  expect(await label(ui, 'view-l')).toBe('ไทม์ไลน์')
+  await ui.unmount()
+})
+
+const asking = (waiting: string) => ({
+  ...threads(),
+  [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page', waiting), mtimeMs: NOW - 60_000 },
+})
+
+test('a worker question is a card; its options become buttons that fill the prompt, never send', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const all = await texts(ui)
+    expect(all).toMatch(/\? คำถาม/)
+    expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
+    expect(all).not.toContain('[คลิปเดิม')
+    const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ'])
+    expect(opts.map(b => b.props.variant ?? null)).toEqual(['primary', null, null])
+    // The row carries the badge too.
+    expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'ans-worker-3-other' })
+  expect(w.fills).toEqual(['ตอบ worker-3: ถ่ายใหม่', 'ตอบ worker-3: '])
+  expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('a question with no options gets only อื่นๆ and เปิด session', async ($, on) => {
+  world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
+  expect(keys).toEqual(['ans-worker-3-other', 'open-worker-3'])
+  await ui.unmount()
+})
+
+test('เปิด session copies the attach line for the worker and says so', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
+  await ui.press({ key: 'open-worker-2' })
+  expect(w.copies).toEqual(['claude attach worker-2'])
+  expect(w.toasts.at(-1)).toMatch(/claude attach worker-2/)
+  expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+const journal = (slug: string, lines: string[]) => ({ [`${DATA}/domains/shop-demo/journal/2026-11-01-${slug}.md`]: { text: `${lines.join('\n')}\n`, mtimeMs: NOW - 30_000 } })
+
+test('ON SCOPE strip: files each worker edited against its owns, with what is left said', async ($, on) => {
+  world(on, {
+    ...workers(),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/README.md`, '10:03 commit  abc1234 x']),
+    ...journal('sess-w3', ['10:04 edit    /work/shop-demo-web-workers/worker-3/app/page.tsx']),
+  })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
+    expect(strip).toMatch(/ON SCOPE/)
+    expect(strip).toMatch(/⚠ worker-2 1\/2 นอก owns: README\.md/)
+    expect(strip).toMatch(/worker-3 ไม่มี owns/)
+    await ui.unmount()
+  }
+})
+
+test('desktop draws two Svg quota rings; the terminal keeps text meters', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  await $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 62, resetsAt: '2026-11-01T09:40:00Z' }, { kind: 'seven_day', percentUsed: 31 }], changed: ['rateLimits'] })
+  const desk = await $.ui.mount(pane('desktop'))
+  const rings = await desk.findAll({ type: 'Svg' })
+  expect(rings.map(r => r.props.alt)).toEqual(['5h 62%', '7d 31%'])
+  expect(String(rings[0]?.props.source)).toMatch(/^<svg[\s\S]*<circle[\s\S]*<\/svg>$/)
+  await desk.unmount()
+  const term = await $.ui.mount(pane('terminal'))
+  expect(await term.findAll({ type: 'Svg' })).toEqual([])
+  expect(await texts(term)).toMatch(/5h ▰▰▰▰▰▰▱▱▱▱ 62%/)
+  await term.unmount()
+})
+
+test('the amber theme is the owner\'s pick through /master theme, kept in the store', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('desktop'))
+  const head = async () => (await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('รอคุณ'))?.props.color
+  expect(await head()).toBe('permission')
+  expect((await $.command.run({ ...MASTER_CMD, args: 'theme amber' })).text).toMatch(/amber/)
+  expect(w.store.get('masterPaneTheme')).toBe('amber')
+  expect(await head()).toBe('#FFB000')
+  expect((await $.command.run({ ...MASTER_CMD, args: 'theme default' })).text).toMatch(/default/)
+  expect(await head()).toBe('permission')
+  expect((await $.command.run({ ...MASTER_CMD, args: 'theme pink' })).text).toMatch(/amber|default/)
+  expect(w.store.get('masterPaneTheme')).toBe('default')
+  expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('the status line shows the waiting count beside the band\'s save mark, through one shared line', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads(), ...journal('sess-master', ['10:00 prompt  hi']) })
+  await $.session.start(START)
+  await w.clock.advance(5_000)
+  await w.clock.settle()
+  const d = new Date(NOW - 30_000)
+  const save = `💾 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  expect(w.statuses.at(-1)).toBe(`${save} · 🔔 1 รอคุณ`)
+  delete w.files[`${QUEUE}/1793471160963-31327.json`]
+  await w.clock.advance(1_000)
+  await w.clock.settle()
+  expect(w.statuses.at(-1)).toBe(save)
 })

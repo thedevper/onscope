@@ -10,6 +10,7 @@ import { ROOT } from './helpers.mjs';
 // sandbox and that the model has no way to press a Button (no `$.ui.press` exists for plugins).
 const SRC = readFileSync(join(ROOT, 'mods', 'master-pane.tsx'), 'utf8');
 const LIB = readFileSync(join(ROOT, 'mods', 'lib', 'requests.ts'), 'utf8');
+const SCOPE = readFileSync(join(ROOT, 'mods', 'lib', 'scope.ts'), 'utf8');
 
 // The body of `async function <name>(`, by brace matching from its first `{` after the signature.
 function body(src, name) {
@@ -32,7 +33,7 @@ test('master pane lint: one file write and one rename, both inside decide()', ()
   const decide = body(SRC, 'decide');
   assert.match(decide, /\$\.fs\.write\(tmp, text\)/);
   assert.match(decide, /\['\/bin\/mv', '-f', tmp, target\]/);
-  assert.doesNotMatch(LIB, /\$\.fs\.write|\$\.process|\.decision/);
+  for (const lib of [LIB, SCOPE]) assert.doesNotMatch(lib, /\$\.fs\.write|\$\.process|\.decision/);
 });
 
 test('master pane lint: decide() and pressAllow() are reached only from a Button onPress', () => {
@@ -56,6 +57,18 @@ test('master pane lint: the timer, the hooks and the command never reach the wri
   assert.doesNotMatch(outsideRender, /decide\(|pressAllow\(|\$\.fs\.write/);
 });
 
-test('master pane lint: the mod gives the model no tool, agent or prompt', () => {
-  for (const src of [SRC, LIB]) assert.doesNotMatch(src, /\$\.(tool|agent|prompt|model)\.|\$\.command\.run\(/);
+test('master pane lint: the mod gives the model no tool, agent or model call, and never submits a prompt', () => {
+  for (const src of [SRC, LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model|session\.send)\b|\$\.prompt\.(?!fill\()|\$\.command\.run\(/);
+  for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.prompt\./);
+});
+
+test('master pane lint: a question answer only fills the prompt box, and only from a press', () => {
+  assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 1);
+  assert.match(body(SRC, 'answer'), /\$\.prompt\.fill\(/);
+  for (const name of ['answer', 'openSession']) {
+    const lines = calls(SRC, name);
+    assert.ok(lines.length >= 1, name);
+    for (const l of lines) assert.match(l, new RegExp(`onPress=\\{onPress\\(\\$, \\(\\) => ${name}\\(`), l);
+    assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
+  }
 });

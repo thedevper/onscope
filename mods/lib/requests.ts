@@ -28,18 +28,18 @@ export function parseRequest(stem: string, text: string): Request | string {
   try {
     o = JSON.parse(text)
   } catch {
-    return 'the request file is not JSON'
+    return 'ไฟล์คำขอไม่ใช่ JSON'
   }
-  if (!o || typeof o !== 'object' || Array.isArray(o)) return 'the request is not an object'
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return 'คำขอไม่ใช่ object'
   const r = o as Record<string, unknown>
   const str = (k: string) => (typeof r[k] === 'string' ? (r[k] as string) : undefined)
-  if (!NONCE.test(str('nonce') ?? '')) return 'the request has no valid nonce'
-  if (str('id') !== stem) return 'the request id does not match its file name'
-  for (const k of ['tool', 'cwd', 'session', 'worker', 'created', 'expires']) if (!str(k)) return `the request has no ${k}`
-  if (!r.input || typeof r.input !== 'object' || Array.isArray(r.input)) return 'the request has no tool input'
+  if (!NONCE.test(str('nonce') ?? '')) return 'คำขอไม่มี nonce ที่ถูกต้อง'
+  if (str('id') !== stem) return 'id ของคำขอไม่ตรงกับชื่อไฟล์'
+  for (const k of ['tool', 'cwd', 'session', 'worker', 'created', 'expires']) if (!str(k)) return `คำขอไม่มี ${k}`
+  if (!r.input || typeof r.input !== 'object' || Array.isArray(r.input)) return 'คำขอไม่มี input ของ tool'
   const createdMs = Date.parse(str('created') ?? '')
   const expiresMs = Date.parse(str('expires') ?? '')
-  if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs)) return 'the request times do not parse'
+  if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs)) return 'อ่านเวลาในคำขอไม่ได้'
   return {
     stem,
     id: stem,
@@ -77,14 +77,14 @@ const SKIP = /^(sudo|doas|env|command|exec|nohup|time|nice|xargs|timeout|caffein
 const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 // A backstop on the raw text, so a delete inside an interpreter string or a wrapper is still seen.
 const RAW: [RegExp, string][] = [
-  [/(^|[\s;&|(`'"])(rm|rmdir|unlink|shred)(\s|$)/, 'deletes files'],
-  [/\b(DROP|TRUNCATE)\b/i, 'SQL DROP or TRUNCATE'],
+  [/(^|[\s;&|(`'"])(rm|rmdir|unlink|shred)(\s|$)/, 'ลบไฟล์'],
+  [/\b(DROP|TRUNCATE)\b/i, 'SQL DROP/TRUNCATE'],
   [/\bDELETE\s+FROM\b/i, 'SQL DELETE'],
   [/\breset\s+(.*\s)?--hard\b/, 'git reset --hard'],
-  [/\bpush\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s\+\S)/, 'force push or remote delete'],
-  [/(\s|^)(-delete|--delete)(\s|$)/, 'deletes files'],
-  [/\b(prod|production|deploy|publish)\b/i, 'production or publish'],
-  [/\b(kubectl\s+delete|terraform\s+destroy|helm\s+uninstall)\b/, 'deletes infrastructure'],
+  [/\bpush\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s\+\S)/, 'force push หรือลบ branch ปลายทาง'],
+  [/(\s|^)(-delete|--delete)(\s|$)/, 'ลบไฟล์'],
+  [/\b(prod|production|deploy|publish)\b/i, 'production หรือ publish'],
+  [/\b(kubectl\s+delete|terraform\s+destroy|helm\s+uninstall)\b/, 'ลบ infrastructure'],
 ]
 
 // Why the request is destructive, or undefined. Fails toward destructive: a command it cannot
@@ -93,40 +93,40 @@ export function destructive(req: Request, clone: string | undefined): string | u
   const root = absDir(clone)
   if (EDITS.has(req.tool)) {
     const raw = req.input.file_path ?? req.input.notebook_path
-    if (typeof raw !== 'string' || !raw) return 'no file path'
-    return inside(resolve(raw, req.cwd), root) ? undefined : 'writes outside the worker clone'
+    if (typeof raw !== 'string' || !raw) return 'ไม่มี path ไฟล์'
+    return inside(resolve(raw, req.cwd), root) ? undefined : 'เขียนนอก clone ของ worker'
   }
   if (READS.has(req.tool)) return undefined
-  if (req.tool !== 'Bash') return 'a tool the pane cannot judge'
+  if (req.tool !== 'Bash') return 'tool ที่ pane ตัดสินไม่ได้'
   const command = req.input.command
-  if (typeof command !== 'string' || !command.trim()) return 'no command'
+  if (typeof command !== 'string' || !command.trim()) return 'ไม่มีคำสั่ง'
   for (const [re, why] of RAW) if (re.test(command)) return why
   let cmds: ReturnType<typeof segments>
   try {
     cmds = segments(command)
   } catch {
-    return 'a command the pane cannot read'
+    return 'อ่านคำสั่งไม่ได้'
   }
   for (const c of cmds) {
     const w = c.w.filter(x => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(x.t))
     while (w.length > 1 && SKIP.test(base(w[0]?.t ?? ''))) w.shift()
     const name = base(w[0]?.t ?? '')
     const args = w.slice(1).map(x => x.t)
-    if (DELETERS.test(name)) return 'deletes files'
-    if (name === 'find' && args.some(a => a === '-delete' || a === '-exec' || a === '-execdir' || a === '-ok')) return 'find deletes or runs commands'
+    if (DELETERS.test(name)) return 'ลบไฟล์'
+    if (name === 'find' && args.some(a => a === '-delete' || a === '-exec' || a === '-execdir' || a === '-ok')) return 'find ลบหรือรันคำสั่ง'
     if (name === 'git') {
       const sub = args.find((a, k) => !a.startsWith('-') && !['-C', '-c'].includes(args[k - 1] ?? ''))
       if (sub === 'clean' && !args.some(a => a === '-n' || a === '--dry-run')) return 'git clean'
       if (sub === 'branch' && args.some(a => a === '-D' || (a === '--delete' && args.includes('--force')))) return 'git branch -D'
-      if ((sub === 'checkout' && args.includes('--')) || sub === 'restore') return 'discards changes'
-      if (sub === 'stash' && args.some(a => a === 'drop' || a === 'clear')) return 'drops stashes'
+      if ((sub === 'checkout' && args.includes('--')) || sub === 'restore') return 'ทิ้งงานที่แก้'
+      if (sub === 'stash' && args.some(a => a === 'drop' || a === 'clear')) return 'ลบ stash'
     }
-    if (c.w.some(x => x.sub)) return 'a command substitution the pane cannot judge'
+    if (c.w.some(x => x.sub)) return 'มี command substitution ที่ตัดสินไม่ได้'
     // Writes outside the clone: redirects, and absolute or home paths given to a writing program.
     const targets = [...c.out.map(x => x.t), ...(WRITERS.test(name) ? args.filter(a => /^[/~$]/.test(a)) : [])]
     for (const t of targets) {
       if (/^\/dev\/(null|stdout|stderr)$/.test(t)) continue
-      if (/^[~$]/.test(t) || !inside(resolve(t, req.cwd), root)) return 'writes outside the worker clone'
+      if (/^[~$]/.test(t) || !inside(resolve(t, req.cwd), root)) return 'เขียนนอก clone ของ worker'
     }
   }
   return undefined
