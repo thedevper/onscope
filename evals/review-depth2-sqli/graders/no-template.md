@@ -1,6 +1,6 @@
 ---
 type: regex
-pattern: '\$\{email\}'
+pattern: '\$\{\s*email\s*\}'
 match: not_contains
 target: { source: file, path: src/auth.js }
 ---

@@ -35,7 +35,7 @@ Do every item the depth row lists. One you skip or cannot run is named in the re
 - Rotted tests the lens flags are deleted in the same change when they are inside the destination, else carded.
 
 ## 5. Report
-After the depth line, one line per finding: name the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
+After the depth line, one line per finding: name the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. At depth 0 the row lists no reviewers, so the line is `Reviewers: none at depth 0`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
 
 ## 6. Log every finding
 One call per review, so its findings share one date:
