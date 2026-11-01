@@ -349,3 +349,53 @@ test('the longest bound folder wins: a project inside a broader domain resolves 
   assert.ok(existsSync(join(data, 'domains', 'house', 'journal', `${today}-s2.md`)));
   assert.equal(existsSync(join(data, 'domains', '_unsorted')), false);
 });
+
+test('a stored folder at or above HOME (hand edit, older domain) is ignored, and init drops it (second re-review MEDIUM)', () => {
+  const { home, data, env, map, ok } = setup();
+  mkdirSync(join(home, 'work', 'other'), { recursive: true });
+  mkdirSync(join(home, 'work', 'x'), { recursive: true });
+  mkdirSync(join(data, 'domains', 'household'), { recursive: true });
+  writeFileSync(join(data, 'domains', 'household', 'domain.md'), '---\nname: household\nkind: non-tech\nfolders:\n  - ~\n  - /\n---\n# household\n');
+  writeFileSync(join(data, 'domains', 'household', 'inbox.md'), '- id: 2026-10-31-1\n  kind: fact\n  node: a:b\n  text: household question\n  asked_by: [x]\n');
+  const hook = run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 's1', cwd: join(home, 'work', 'other'), prompt: 'hello' }) });
+  assert.equal(hook.code, 0);
+  assert.ok(existsSync(join(data, 'domains', '_unsorted', 'journal', `${today}-s1.md`)), 'the journal goes to _unsorted');
+  const ss = run('scripts/session-start.mjs', { env: { ...env, CLAUDE_PLUGIN_ROOT: join(import.meta.dirname, '..') }, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's9', cwd: join(home, 'work', 'x') }) });
+  assert.doesNotMatch(JSON.parse(ss.stdout).hookSpecificOutput.additionalContext, /household|onscope-memory/);
+  assert.match(map(['domains']).stdout, /^household \(non-tech\)$/m, 'no folder listed');
+  ok(['init', 'household', '--folder', join(home, 'work', 'x')]);
+  const text = readFileSync(join(data, 'domains', 'household', 'domain.md'), 'utf8');
+  assert.doesNotMatch(text, /^ {2}- (~|\/)$/m);
+  assert.match(text, new RegExp(`^  - ${realpathSync.native(join(home, 'work', 'x'))}$`, 'm'));
+});
+
+test('RODU_DIR counts only when it holds cwd and is below HOME (second re-review LOW)', () => {
+  const { home, env } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  const PATH = `${bin}${delimiter}${dirname(process.execPath)}`;
+  for (const RODU_DIR of [home, join(home, 'elsewhere')]) {
+    const res = run(MAP, { args: ['park', 'idea', '--cwd', repo], env: { ...env, PATH, RODU_DIR } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /rodu add/, RODU_DIR);
+  }
+  const ok = run(MAP, { args: ['park', 'idea', '--cwd', join(repo)], env: { ...env, PATH, RODU_DIR: repo } });
+  assert.match(ok.stdout, /rodu add/);
+});
+
+test('the HOME stop holds through a symlinked HOME, on any volume', () => {
+  const base = tempDir();
+  const realHome = join(base, 'real-home');
+  mkdirSync(join(realHome, '.git'), { recursive: true });
+  mkdirSync(join(realHome, 'notes', 'sub'), { recursive: true });
+  symlinkSync(realHome, join(base, 'home'));
+  const env = { HOME: join(base, 'home'), CLAUDE_CONFIG_DIR: join(realHome, 'config') };
+  assert.equal(run(MAP, { args: ['init', 'shop-demo'], env }).code, 0);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', join(realHome, 'notes', 'sub'), '--domain', 'shop-demo'], env });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(join(realHome, '.onscope')), false);
+});

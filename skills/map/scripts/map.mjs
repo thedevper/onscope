@@ -1,6 +1,6 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, statSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
 import * as S from './store.mjs';
@@ -68,7 +68,10 @@ const cmds = {
     S.withLock(file, () => {
       let text = S.readText(file);
       if (!text) text = `---\nname: ${d}\nkind: ${kind}\naliases: [${(o.alias || []).map((a) => val(a, 'alias')).join(', ')}]\nfolders:\n---\n# ${d}\n`;
-      for (const f of folders) if (!S.frontmatter(text).folders?.includes?.(f)) text = text.replace(/^folders:.*$/m, (l) => `folders:${l.slice(8).trim() === '[]' ? '' : l.slice(8)}\n  - ${f}`);
+      // Rewrite the folder list: kept entries that are still allowed, then the new ones, once each.
+      const kept = [S.frontmatter(text).folders].flat().filter((f) => typeof f === 'string' && f && !S.atOrAboveHome(S.expand(f)));
+      const all = [...new Map([...kept, ...folders].map((f) => [S.expand(f), f])).values()];
+      text = text.replace(/^folders:.*(?:\n[ \t]+- .*)*/m, `folders:${all.map((f) => `\n  - ${f}`).join('')}`);
       S.writeText(file, text);
     });
     console.log(`domain ${d}: ${file}`);
@@ -252,7 +255,10 @@ const cmds = {
     const idea = val(pos[0], 'idea');
     if (o.thread && !o.domain) fail('--thread needs --domain');
     const cwd = resolve(o.cwd || process.cwd());
-    const rodu = (process.env.RODU_DIR || up(cwd, '.rodu')) && roduOnPath();
+    // RODU_DIR counts only when it holds cwd and sits below HOME.
+    const rd = process.env.RODU_DIR && S.real(process.env.RODU_DIR);
+    const inRodu = rd && !S.atOrAboveHome(rd) && (S.real(cwd) === rd || S.real(cwd).startsWith(rd + sep));
+    const rodu = (inRodu || up(cwd, '.rodu')) && roduOnPath();
     const repo = up(cwd, '.git');
     const file = rodu ? null : repo ? join(dirname(repo), '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
     const line = `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`;

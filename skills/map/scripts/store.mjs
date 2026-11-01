@@ -96,7 +96,8 @@ export function domainFolders(d) {
   const file = join(domainDir(d), 'domain.md');
   if (!existsSync(file)) return [];
   const f = frontmatter(readFileSync(file, 'utf8')).folders;
-  return Array.isArray(f) ? f.map(expand) : [];
+  // A folder at or above HOME (a hand edit, an older domain) would claim every project below it: ignored.
+  return Array.isArray(f) ? f.map(expand).filter((p) => !atOrAboveHome(p)) : [];
 }
 
 // Domains whose bound folders hold cwd, the one with the longest (closest) matching folder first.
