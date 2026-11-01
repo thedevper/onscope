@@ -9,10 +9,16 @@ import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'dismissed', 'missed'];
 const file = join(dataDir(), 'review-log.jsonl');
-const { positionals, values } = parseArgs({
-  allowPositionals: true,
-  options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' } },
-});
+let parsed;
+try {
+  parsed = parseArgs({
+    allowPositionals: true,
+    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' } },
+  });
+} catch (err) {
+  fail(err.message);
+}
+const { positionals, values } = parsed;
 
 function fail(msg) {
   console.error(`review log: ${msg}`);
@@ -48,9 +54,9 @@ function add() {
     if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
     if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
-    const row = { date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome };
-    if (hasCredential(JSON.stringify(row))) dropped++;
-    else rows.push(row);
+    // Checked on the raw text: a cut could leave half a key that no longer matches its shape.
+    if ([repo, f.check, f.finding].some(hasCredential)) dropped++;
+    else rows.push({ date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome });
   }
   if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
   if (!rows.length) return;
@@ -64,7 +70,8 @@ function add() {
 }
 
 function summary() {
-  const since = values.since ? new Date(values.since) : null;
+  // A date alone means local midnight (new Date('2026-11-01') would be UTC midnight).
+  const since = values.since ? new Date(/^\d{4}-\d\d-\d\d$/.test(values.since) ? `${values.since}T00:00` : values.since) : null;
   if (since && Number.isNaN(since.getTime())) fail('--since must be a date');
   const reviews = new Set();
   const checks = {};
@@ -76,7 +83,9 @@ function summary() {
     } catch {
       continue;
     }
-    if (!r || !OUTCOMES.includes(r.outcome) || (since && new Date(r.date) < since)) continue;
+    const at = new Date(r?.date);
+    if (!r || !OUTCOMES.includes(r.outcome) || typeof r.check !== 'string' || Number.isNaN(at.getTime())) continue;
+    if (since && at < since) continue;
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);

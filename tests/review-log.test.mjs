@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -107,4 +107,39 @@ test('an unwritable data dir gives one plain error line, not a stack trace', () 
   assert.equal(res.code, 1);
   assert.match(res.stderr, /^review log: could not write /);
   assert.doesNotMatch(res.stderr, /at .*log\.mjs/);
+});
+
+test('a credential past the 300-char cut, or in the repo name, still drops the finding', () => {
+  const { env, file } = setup();
+  const long = `${'x'.repeat(290)} AKIAABCDEFGHIJKLMNOP`;
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: long, outcome: 'fixed' }]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(file), false, 'a cut-off key prefix is never written');
+  add(env, ['--repo', 'token=abcdefgh12345678', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  assert.equal(existsSync(file), false);
+});
+
+test('an unknown option is one plain error line', () => {
+  const { env } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1', '--bogus'], []);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /^review log: /);
+  assert.doesNotMatch(res.stderr, /at .*node:/);
+});
+
+test('a date-only --since means local midnight; rows with a bad date or check are skipped', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  const row = (date, check) => JSON.stringify({ date, repo: 'r', depth: 1, check, finding: 'f', outcome: 'fixed' });
+  writeFileSync(file, [
+    row('2026-10-31T23:00:00.000+07:00', 'before'),
+    row('2026-11-01T03:00:00.000+07:00', 'after'),
+    row('not a date', 'bad-date'),
+    row('2026-11-02T03:00:00.000+07:00', { not: 'a string' }),
+  ].join('\n') + '\n');
+  const res = run(LOG, { args: ['summary', '--since', '2026-11-01'], env: { ...env, TZ: 'Asia/Bangkok' } });
+  assert.equal(res.code, 0, res.stderr);
+  const s = JSON.parse(res.stdout);
+  assert.deepEqual(Object.keys(s.checks), ['after']);
+  assert.equal(s.reviews, 1);
 });
