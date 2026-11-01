@@ -31,7 +31,7 @@ D/
   review-log.jsonl         one line per review finding (skills/review/scripts/log.mjs)
   setup-state.json         what /setup added to settings.json
   scan/<domain>.json       code importer state per repo: {<repo top>: {commit, nodes: [id...], links: ["from|type|to"...], proposed: [id...]}}
-                           `commit` is the last HEAD scanned. A scan that kept a node unwritten, kept links or refused a write saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again.
+                           `commit` is the last HEAD scanned. A scan that kept a gone node unwritten saves the previous commit instead, so the next scan at the same HEAD retries. `nodes` also holds a gone node whose file could not be written. `proposed` holds the ids already proposed to the inbox as gone: a node is proposed once while it stays gone, whatever the owner answered, and leaves the list when a scan sees it again or the node is retired (marked stale).
   scan/<domain>.lock       the importer's lock for the domain (a scan already running is skipped)
   scan/scan.log            one line per scan, skip, refused write or error
 

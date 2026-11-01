@@ -228,8 +228,10 @@ function main() {
       const g = build(top);
       const { refused, kept, keptLinks, proposed } = write(d, commit, g, state[top] ?? {}, Object.entries(state).filter(([k]) => k !== top).map(([, v]) => v));
       const links = [...new Set([...[...g.links].flatMap(([from, ls]) => ls.map((l) => `${from}|${l.type}|${l.to}`)), ...keptLinks])];
-      // Anything kept or refused is owed a retry: save the previous commit so the next scan at this HEAD runs again.
-      const owed = kept.length > 0 || keptLinks.length > 0 || refused > 0;
+      // A gone node whose marks did not land is owed a retry: save the previous commit so the next scan at this
+      // HEAD runs again. A node the scan still sees (an inline links list, a refused write) is a standing
+      // problem, not a retry, so it never holds the cursor.
+      const owed = kept.length > 0;
       S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? state[top]?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });

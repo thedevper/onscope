@@ -521,3 +521,15 @@ test('proposed keeps only ids still tracked: it clears once the node is retired'
   assert.match(read1(s, 'module-migrations.md'), /^stale: /m);
   assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8'))[s.repo].proposed, []);
 });
+
+test('a permanent problem on a node the scan still sees does not stop the commit cursor', () => {
+  const s = scaffold();
+  assert.equal(scan(s).code, 0);
+  const file = join(s.nodes, 'module-api.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^links:.*$/m, 'links: [x]')); // a hand-edited inline list, never rewritten
+  git(s.repo, 'commit', '-q', '--allow-empty', '-m', 'next');
+  assert.equal(scan(s).code, 0);
+  const head = git(s.repo, 'rev-parse', '--short', 'HEAD');
+  const state = JSON.parse(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'shop.json'), 'utf8'));
+  assert.equal(state[s.repo].commit, head, 'the node is seen, not gone: nothing is owed a retry');
+});
