@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
 
@@ -264,4 +264,43 @@ test('bind moves only this session\'s journal, not one whose slug ends the same 
   assert.equal(readFileSync(dom('journal', `${today}-a.md`), 'utf8'), '10:00 prompt  a\n');
   assert.equal(existsSync(join(unsorted, `${today}-b-a.md`)), true);
   assert.equal(existsSync(dom('journal', `${today}-b-a.md`)), false);
+});
+
+test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', () => {
+  const { home, ok, data, env } = setup();
+  mkdirSync(join(home, '.git'), { recursive: true }); // a dotfiles repo at HOME
+  mkdirSync(join(home, '.rodu'));
+  const notes = join(home, 'notes', 'sub');
+  mkdirSync(notes, { recursive: true });
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  ok(['init', 'shop-demo']);
+  const res = run(MAP, { args: ['park', 'an idea', '--cwd', notes, '--domain', 'shop-demo'], env: { ...env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /rodu add/);
+  assert.equal(existsSync(join(home, '.onscope')), false, 'nothing written into the HOME repo');
+  assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), /an idea/);
+  // A real repo below HOME is still used.
+  const repo = join(home, 'work', 'app');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  ok(['park', 'repo idea', '--cwd', join(repo)]);
+  assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /repo idea/);
+});
+
+test('rodu counts as set up only when the rodu on PATH is executable (M6 sweep)', () => {
+  const { home, env } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(join(repo, '.rodu'));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), 'not a program\n');
+  chmodSync(join(bin, 'rodu'), 0o644);
+  // PATH holds only this bin and node's own folder, so a rodu installed on the machine does not count.
+  const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}${delimiter}${dirname(process.execPath)}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /rodu add/);
+  assert.match(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), /dark mode/);
 });

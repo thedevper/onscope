@@ -1,6 +1,7 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readStdin } from '../../../scripts/lib/io.mjs';
 import * as S from './store.mjs';
@@ -245,7 +246,7 @@ const cmds = {
     const idea = val(pos[0], 'idea');
     if (o.thread && !o.domain) fail('--thread needs --domain');
     const cwd = resolve(o.cwd || process.cwd());
-    const rodu = (process.env.RODU_DIR || up(cwd, '.rodu')) && (process.env.PATH || '').split(delimiter).some((p) => p && existsSync(join(p, 'rodu')));
+    const rodu = (process.env.RODU_DIR || up(cwd, '.rodu')) && roduOnPath();
     const repo = up(cwd, '.git');
     const file = rodu ? null : repo ? join(dirname(repo), '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
     const line = `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`;
@@ -299,12 +300,34 @@ function nodeText(d, it, text) {
   return text;
 }
 
-// The nearest folder at or above dir holding name; returns its path.
+// The nearest folder at or above dir holding name; returns its path. The walk stops below HOME
+// (real paths): a dotfiles repo or workspace at HOME or above it never counts as this project's.
 function up(dir, name) {
-  for (let d = dir; ; d = dirname(d)) {
+  const real = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const home = real(process.env.HOME || homedir());
+  for (let d = real(dir); ; d = dirname(d)) {
+    if (d === home || home.startsWith(d.endsWith(sep) ? d : d + sep)) return null;
     if (existsSync(join(d, name))) return join(d, name);
     if (dirname(d) === d) return null;
   }
+}
+
+// rodu is set up only when an executable `rodu` file is on PATH.
+function roduOnPath() {
+  return (process.env.PATH || '').split(delimiter).some((p) => {
+    try {
+      accessSync(join(p, 'rodu'), constants.X_OK);
+      return p && statSync(join(p, 'rodu')).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function stdinText() {
