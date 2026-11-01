@@ -84,3 +84,35 @@ test('removing a <private> span cannot join a credential back together (M5 sweep
   const out = clean('id ' + 'AKIA' + '<private>x</private>' + fill(16, 'B') + ' end\nnext line');
   assert.equal(out, 'next line');
 });
+
+test('more shapes: Basic/Digest, GitLab, npm, Hugging Face, Stripe test, CLI password flags, "password is" (re-review MEDIUM)', () => {
+  const J = (...p) => p.join('');
+  const shapes = {
+    basic: J('Authorization: Ba', 'sic dXNlcjpwYXNzd29yZDEyMw=='),
+    digest: J('Dig', 'est dXNlcjpwYXNzd29yZDEyMw'),
+    gitlab: J('use glp', 'at-AbCdEfGhIjKlMnOpQrSt here'),
+    npm: J('np', 'm_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'),
+    hf: J('h', 'f_AbCdEfGhIjKlMnOpQrStUvWxYz01234567'),
+    stripeTest: J('s', 'k_test_AbCdEfGhIjKlMnOpQrSt'),
+    stripePub: J('p', 'k_live_AbCdEfGhIjKlMnOpQrSt'),
+    restricted: J('r', 'k_test_AbCdEfGhIjKlMnOpQrSt'),
+    passFlag: J('client --pass', 'word S3cretPw123'),
+    passEq: J('client --pass', '=S3cretPw123'),
+    mysqlP: J('my', 'sql -u root -', 'pS3cretPw123'),
+    psqlP: J('ps', 'ql -h db -U app -', 'pS3cretPw123'),
+    anyP: J('client -u root -', 'pS3cretPw123'),
+    pwIs: 'my password is S3cretPw123',
+    pwWas: 'the passphrase was: S3cretPw123',
+    thai: 'รหัสผ่านคือ S3cretPw123',
+    thaiSpace: 'รหัสผ่าน คือ S3cretPw123',
+    authKey: J('AUTHORIZ', 'ATION=abcdefgh12345678'),
+  };
+  for (const [name, text] of Object.entries(shapes)) assert.equal(clean(`a\n${text}\nb`), 'a\nb', name);
+});
+
+test('the new shapes leave ordinary text alone', () => {
+  const J = (...p) => p.join('');
+  for (const text of ['Basic setup is done', 'Digest of the week', 'npm install', 'the password is wrong', 'resetting the password is the first step', 'ls -p src', 'grep -pattern x', 'รหัสผ่านคือสิ่งที่ต้องเก็บ', 'use --password-file', J('my', 'sql -u root -p'), J('ps', 'ql -p 5432 app'), 'docker run -p8080:80 app', 'mkdir -p src/app2']) {
+    assert.equal(hasCredential(text), false, text);
+  }
+});
