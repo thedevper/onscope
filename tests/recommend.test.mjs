@@ -424,3 +424,17 @@ test('wording: the added .onscope-source file is disclosed, and step 4 names the
     for (const line of text.split('\n').filter((l) => /unmodified/.test(l))) assert.match(line, /\.onscope-source/, line);
   }
 });
+
+test('every trigger grader matches only the onscope skill, never a same-named skill of another plugin', () => {
+  const dir = join(ROOT, 'evals');
+  const cases = readdirSync(dir).filter((c) => /^(persona|research|recommend)-trigger-/.test(c));
+  assert.equal(cases.length, 30);
+  for (const c of cases) {
+    const name = c.split('-trigger-')[0];
+    const g = readFileSync(join(dir, c, 'graders', 'skill.md'), 'utf8');
+    assert.ok(g.includes(`input_match: '"skill"\\s*:\\s*"(?:onscope:)?${name}"'`), `${c}: ${g}`);
+    const re = new RegExp(/^input_match: '(.*)'$/m.exec(g)[1]);
+    assert.ok(re.test(`"skill": "onscope:${name}"`) && re.test(`"skill": "${name}"`), c);
+    assert.ok(!re.test(`"skill": "oh-my-claudecode:${name}"`), `${c}: another plugin's ${name} must not pass`);
+  }
+});
