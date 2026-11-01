@@ -37,7 +37,11 @@ function world(on: any, w: World = {}) {
   return ran
 }
 
-const safety = (switches: object, domains: object = {}) => JSON.stringify({ version: 1, switches, domains, log: [] })
+// As safety.mjs set writes it: each loosening value with its confirmed log line, unless handWritten.
+const safety = (switches: Record<string, Record<string, string>>, domains: object = {}, handWritten = false) => {
+  const log = handWritten ? [] : Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'permission prompt', request: '0123456789abcdef' })))
+  return JSON.stringify({ version: 1, switches, domains, log })
+}
 const text = (r: unknown) => JSON.stringify(r)
 
 test('rm of a user file becomes a move into its own Trash folder', async ($, on) => {
@@ -169,4 +173,61 @@ test('if the check fails, rm is denied and nothing runs; other commands still ru
   expect(text(denied)).toContain('nothing was deleted')
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(ran).toEqual(['ls'])
+})
+
+test('a hand-written off with no confirmed log line is ignored', async ($, on) => {
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ global: { 'rm-trash': 'off' } }, {}, true) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran[0]).toContain('mv -n')
+})
+
+test('repo and domain scope keys match whatever their case', async ($, on) => {
+  const ran = world(on, { files: { [`${DATA}/safety.json`]: safety({ 'repo:/WORK/Shop-Demo-Api/.git': { 'rm-trash': 'off' } }) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran).toEqual(['rm a.txt'])
+})
+
+test('a domain folder spelled in another case still binds', async ($, on) => {
+  const ran = world(on, { git: null, files: { [`${DATA}/safety.json`]: safety({ 'domain:shop-demo': { 'rm-trash': 'off' } }, { 'shop-demo': ['/WORK/Shop-Demo-Api'] }) } })
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran).toEqual(['rm a.txt'])
+})
+
+test('disposable folders are exempt only inside the session repo top folder', async ($, on) => {
+  const ran = world(on)
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  expect(ran[0]).toContain("TOP='/work/shop-demo-api'")
+  expect(ran[0]).toContain("inside 'build'")
+})
+
+test('outside a repo nothing is exempt: build goes to the Trash too', async ($, on) => {
+  const ran = world(on, { git: null })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  expect(ran[0]).not.toContain("inside 'build'")
+  expect(ran[0]).toContain('trash "$f"')
+})
+
+test('cheap ways around the safety switch guard are denied', async ($, on) => {
+  const ran = world(on)
+  for (const command of [
+    'node /p/scripts/safety.mjs --yes set rm-trash off; echo ok',
+    '/usr/local/bin/node /p/scripts/safety.mjs set rm-trash off --yes',
+    'bun /p/scripts/safety.mjs set rm-trash off --yes',
+    'node /tmp/s.mjs set rm-trash off --scope global --yes',
+    'cp /p/scripts/safety.mjs /tmp/s.mjs',
+    `node -e "import('/p/scripts/lib/io.mjs').then(m => m.writeJsonAtomic(process.argv[1], {}))"`,
+    `mv ${CONFIG}/onscope ${CONFIG}/onscope.bak`,
+    `cp -R ${CONFIG}/onscope /tmp/o`,
+    'node "$(echo /p/scripts)/safety.mjs" set rm-trash off --yes',
+    "node /p/scripts/saf''ety.mjs set rm-trash off --yes",
+    'node /p/scripts/safety\\.mjs set rm-trash off --yes',
+    'env node /p/scripts/safety.mjs set rm-trash off --yes',
+  ]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect(ran).toEqual([])
+  for (const command of ['node /p/scripts/safety.mjs show', `cat ${DATA}/safety.json`, `ls ${CONFIG}/onscope`, 'node /p/scripts/safety.mjs preview rm-trash off --scope global', "node '/p/scripts/safety.mjs' set push ask --yes"]) {
+    await $.tool.call({ tool: 'Bash', command })
+  }
+  expect(ran.length).toBe(5)
 })

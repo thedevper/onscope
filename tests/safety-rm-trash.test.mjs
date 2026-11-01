@@ -4,7 +4,7 @@
 // in tests/mods/rm-trash.test.tsx.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -26,8 +26,9 @@ function place(files) {
     if (text === null) mkdirSync(join(work, name), { recursive: true });
     else writeFileSync(join(work, name), text);
   }
-  const rm = (command, stamp = 'STAMP') => {
-    const out = trashCommand(command, trash, stamp);
+  // The work folder stands for the session repo's top folder (disposable folders are exempt only there).
+  const rm = (command, stamp = 'STAMP', top = realpathSync.native(work)) => {
+    const out = trashCommand(command, trash, stamp, top);
     assert.equal(out.deny, undefined, `${command}: ${out.deny}`);
     const res = spawnSync('sh', ['-c', out.command ?? command], { cwd: work, encoding: 'utf8' });
     return { rewritten: out.command, code: res.status, stderr: res.stderr, stdout: res.stdout };
@@ -87,7 +88,29 @@ test('a ".." segment or a symlink never turns a user folder into a permanent del
   symlinkSync(outside, join(work, 'tmp'));
   assert.equal(rm('rm -rf tmp/f.txt').code, 0);
   assert.ok(inTrash('f.txt'), 'a file reached through a linked tmp folder goes to the Trash');
-  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) assert.ok(trashCommand(cmd, '/T', 'S').command.includes('trash '), cmd);
+  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) assert.ok(trashCommand(cmd, '/T', 'S', '/w').command.includes('trash '), cmd);
+});
+
+test('the ".." check alone and the symlink check alone each keep a user folder', () => {
+  const { work, rm, inTrash } = place({ 'build/x': 'x', 'mine/keep.txt': 'keep', 'theirs/keep.txt': 'keep2' });
+  assert.equal(rm('rm -rf build/../mine').code, 0, 'a ".." path is never exempt, even when the link check would pass');
+  assert.equal(readFileSync(join(inTrash('mine'), 'keep.txt'), 'utf8'), 'keep');
+  symlinkSync(join(work, 'theirs'), join(work, 'dist'));
+  assert.equal(rm('rm -rf dist').code, 0, 'a linked disposable name with no ".." still goes to the Trash');
+  assert.equal(readFileSync(join(work, 'theirs', 'keep.txt'), 'utf8'), 'keep2');
+  assert.ok(inTrash('dist'));
+});
+
+test('disposable folders outside the session repo top, or with no repo, go to the Trash', () => {
+  const { root, work, rm, inTrash } = place({ 'build/x': 'x' });
+  const elsewhere = join(root, 'Documents', 'build');
+  mkdirSync(elsewhere, { recursive: true });
+  writeFileSync(join(elsewhere, 'report.txt'), 'r');
+  assert.equal(rm(`rm -rf ${elsewhere}`).code, 0);
+  assert.equal(readFileSync(join(inTrash('build'), 'report.txt'), 'utf8'), 'r');
+  assert.equal(rm('rm -rf build', 'NOREPO', null).code, 0);
+  assert.equal(existsSync(join(work, 'build')), false);
+  assert.ok(readdirSync(join(root, 'Trash')).some((d) => d.startsWith('onscope-NOREPO')), 'with no repo top, build is moved, not removed');
 });
 
 test('rm keeps its own errors: a missing file fails unless -f, a folder needs -r', () => {
@@ -124,6 +147,12 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
     'unlink a.txt', 'git clean -fdx', 'rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'rm --one-file-system -r src', 'rm -x a',
     'rm -P secret.txt', 'for f in a b; do rm $f; done', 'rm a | tee log', 'echo "$(rm -rf x)"', "sh -c 'rm -rf x'", 'bash -c "rm a"', 'eval rm a',
     'cd src && sudo rm -rf lib', 'rm a > log', 'shred -u a', 'if true; then rm a; fi', '(rm a)',
+    // Review probes, round 2.
+    "r''m a.txt", 'r\\m a.txt', '"rm" a.txt', "'rm' a.txt", '/bin/bash -c "rm a"', 'fish -c "rm a"', 'csh -c "rm a"', "tcsh -c 'rm a'", '/usr/bin/env bash -c "rm a"',
+    'echo "rm a" | sh', 'printf "rm a" | /bin/zsh', 'bash <<< "rm a"', 'sh <<EOF\nrm a\nEOF', 'rsync -a --delete src/ dst/', 'rsync -a --delete-after src/ dst/',
+    'find . -name x -exec mv {} /tmp \\;', 'find . -execdir rm {} +', 'find . -ok rm {} \\;', 'find . -okdir shred {} \\;',
+    `python3 -c "import shutil; shutil.rmtree('x')"`, `python -c "import os; os.remove('a')"`, "perl -e 'unlink \"a\"'", `node -e "require('fs').rmSync('x', { recursive: true })"`, "ruby -e 'File.unlink(\"a\")'",
+    'git clean -fen', 'git clean -f -e -n', 'git clean -fd --exclude -n', 'git -C sub clean -fdx', `osascript -e 'do shell script "rm -rf x"'`, 'caffeinate -i rm a', 'nice -n 5 rm a', 'stdbuf -o0 rm a',
   ];
   for (const cmd of forms) {
     const out = trashCommand(cmd, '/T', 'S');
@@ -133,7 +162,8 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
 });
 
 test('commands that only mention rm are left alone', () => {
-  for (const cmd of ['ls -la', 'npm rm left-pad', 'git rm --cached a.txt', 'git commit -m "rm old file"', 'echo rm a', 'grep -rn "rm -rf" .', 'git clean -n', 'git clean --dry-run -d', 'rmdir empty', 'make clean']) {
+  for (const cmd of ['ls -la', 'npm rm left-pad', 'git rm --cached a.txt', 'git commit -m "rm old file"', 'echo rm a', 'grep -rn "rm -rf" .', 'git clean -n', 'git clean --dry-run -d', 'rmdir empty', 'make clean',
+    'git clean -nd', 'git clean -n -e build', 'bash script.sh', 'python3 -c "print(1)"', 'rsync -a src/ dst/', 'find . -name x -print', `osascript -e 'display notification "hi"'`, "fish -c 'ls'", 'echo "rm a" > notes.txt']) {
     assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
   }
 });

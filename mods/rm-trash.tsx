@@ -1,13 +1,20 @@
 // rm → Trash: each plain `rm` in a command (alone or in an &&, || or ; chain) becomes a move into
 // its own new folder in the Trash, so a delete can always be undone. Build, temp and cache folders
-// are really removed, but only when the path names one plainly and its real path stays inside it.
-// A delete that cannot be rewritten (sudo rm, /bin/rm, xargs rm, find -delete, unlink, git clean,
-// paths built from $ or `...`, unknown flags) is denied with the way out. The `rm-trash` switch at
-// `off` (global, repo or domain scope in safety.json) turns the rewrite off.
+// are really removed, but only inside the session repo's top folder, when the path names one
+// plainly and its real path stays inside it. Anything else that deletes and cannot be rewritten is
+// denied with the way out: rm spelled with quotes, backslashes, a path or a wrapper; a shell fed
+// a -c string, a pipe or a here-document that deletes; find -delete/-exec/-ok; rsync --delete;
+// git clean other than a dry run; unlink, shred; python/perl/node/ruby one-liners naming rmtree,
+// unlink, rmSync or remove; osascript `do shell script` with rm; paths built from $ or `...`.
+// The `rm-trash` switch at `off` (global, repo or domain scope in safety.json, with its confirmed
+// log line) turns the rewrite off. Not covered: git checkout -- ., git reset --hard, git rm -r,
+// truncate and scripts in files (the auto-mode rules are the line there).
 //
-// Also, whatever the switch: safety.json changes only through `safety.mjs set`, which the native
-// ask rule from /setup puts in front of the owner. Edit, Write and NotebookEdit of safety.json, a
-// shell write to it, and a `safety.mjs set` hidden inside a longer command are denied.
+// Also, whatever the switch: safety.json changes only through `safety.mjs set` run as one plain
+// `node …/safety.mjs …` command, which the native ask rule from /setup puts in front of the owner.
+// Edit, Write and NotebookEdit of safety.json, a shell write to it, moving or copying the onscope
+// folder or safety.*, inline code naming it, and `safety.mjs set` in any other spelling are denied.
+// Known limit: code run another way by the same user can still write the file.
 //
 // Fails closed for rm and for those guards: if a hook throws before passing the call on, the call
 // is denied (nothing is lost; the model can retry or the owner can switch the line off), while
@@ -19,9 +26,15 @@ import { dataDir } from './lib/paths'
 const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
+const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
+const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
+// Wrappers that run their argument as the command, with the flags that take a value.
+const WRAPPERS: Record<string, RegExp | null> = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null }
+const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
 const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 const unquote = (s: string) => s.replace(/^(["'])(.*)\1$/, '$2')
+const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
 const denied = (why: string) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
 
@@ -52,29 +65,136 @@ function chain(command: string): [number, number][] {
   return spans
 }
 
-// What makes a segment a delete, if anything: an rm-like word where a command starts, find
-// -delete, git clean (not a dry run). Quoted text is ignored unless a shell or eval runs it.
-function deleteForm(seg: string): string | undefined {
-  const s = /\b(sh|bash|zsh|dash|ksh|eval)\b/.test(seg) ? seg.replace(/["']/g, ' ') : seg.replace(/'[^']*'|"(?:[^"\\$`]|\\.)*"/g, ' ')
-  for (const part of s.split(/[;&|({}`]|\$\(/)) {
-    const w = part.trim().split(/\s+/).filter(Boolean)
-    while (w.length && /^[A-Za-z_]\w*=/.test(w[0] as string)) w.shift()
-    let wrapped = false
-    for (;;) {
-      const a = w[0] ?? ''
-      if (/^(sudo|doas|xargs|command|exec|builtin|nohup|time|nice|env|then|do|else|!|timeout|sh|bash|zsh|dash|ksh|eval)$/.test(a)) {
-        wrapped = true
-        w.shift()
-        while (w.length && (/^-/.test(w[0] as string) || /^[A-Za-z_]\w*=/.test(w[0] as string) || /^\d+[smhd]?$/.test(w[0] as string))) w.shift()
-      } else break
+type Word = { t: string; dyn: boolean }
+type Cmd = { w: Word[]; piped: boolean; here: boolean }
+
+// The simple commands of a shell line with quotes and backslashes removed: each word's text, and
+// whether it holds an expansion. $( ), ` ` and <( ) bodies come out as commands of their own.
+export function commands(command: string): Cmd[] {
+  const out: Cmd[] = []
+  const subs: string[] = []
+  let cur: Cmd = { w: [], piped: false, here: false }
+  let word: Word | null = null
+  let q = ''
+  const at = () => (word ??= { t: '', dyn: false })
+  const end = () => {
+    if (word) cur.w.push(word)
+    word = null
+  }
+  const cut = (piped: boolean) => {
+    end()
+    if (cur.w.length || cur.here) out.push(cur)
+    cur = { w: [], piped, here: false }
+  }
+  for (let k = 0; k < command.length; k++) {
+    const c = command[k] as string
+    if (q === "'") {
+      if (c === "'") q = ''
+      else at().t += c
+      continue
     }
-    const first = w[0] ?? ''
-    if (/^(\\?rm|unlink|shred)$|\/(rm|unlink|shred)$/.test(first)) return wrapped || first !== 'rm' ? `${first} run another way` : 'rm with shell syntax around it'
-    if (/^find$|\/find$/.test(first) && w.some(x => x === '-delete' || ((x === '-exec' || x === '-execdir' || x === '-ok') && /(^|\/)rm$/.test(w[w.indexOf(x) + 1] ?? '')))) return 'find deletes the files itself'
-    if (/(^|\/)git$/.test(first) && w.includes('clean') && !w.some(x => x === '-n' || x === '--dry-run' || /^-[a-zA-Z]*n/.test(x))) return 'git clean'
+    if (c === '\\' && k + 1 < command.length) {
+      if (q === '"' && !'"\\$`'.includes(command[k + 1] as string)) at().t += c
+      at().t += command[++k]
+      continue
+    }
+    if (c === '`' || ((c === '$' || c === '<' || c === '>') && command[k + 1] === '(')) {
+      let depth = 0
+      let j = k + (c === '`' ? 1 : 2)
+      for (; j < command.length; j++) {
+        if (c === '`' ? command[j] === '`' : command[j] === ')' && depth-- === 0) break
+        if (command[j] === '(') depth++
+      }
+      subs.push(command.slice(k + (c === '`' ? 1 : 2), j))
+      at().dyn = true
+      k = j
+      continue
+    }
+    if (q === '"') {
+      if (c === '"') q = ''
+      else {
+        if (c === '$') at().dyn = true
+        at().t += c
+      }
+      continue
+    }
+    if (c === "'" || c === '"') {
+      at()
+      q = c
+    } else if (c === '|' && command[k + 1] !== '|') cut(true)
+    else if (/[;&|\n()]/.test(c)) {
+      cut(false)
+      if (command[k + 1] === c) k++
+    } else if (c === '<' && command[k + 1] === '<') {
+      end()
+      cur.here = true
+      while (command[k + 1] === '<' || command[k + 1] === '-') k++
+    } else if (/\s/.test(c)) end()
+    else {
+      if (c === '$') at().dyn = true
+      at().t += c
+    }
+  }
+  cut(false)
+  return [...out, ...subs.flatMap(commands)]
+}
+
+// Assignments, keywords and wrappers (with their flags) removed from the front of a command.
+function bare(words: Word[]): { w: Word[]; wrapped: boolean; inner?: string } {
+  const w = words.filter(x => !KEYWORDS.test(x.t))
+  let wrapped = false
+  for (;;) {
+    const a = w[0]?.t ?? ''
+    if (/^[A-Za-z_]\w*=/.test(a)) w.shift()
+    else if (Object.hasOwn(WRAPPERS, base(a))) {
+      const val = WRAPPERS[base(a)]
+      wrapped = true
+      w.shift()
+      while (w.length && (/^-/.test(w[0]?.t ?? '') || /^[A-Za-z_]\w*=/.test(w[0]?.t ?? '') || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
+        const f = w.shift() as Word
+        if (f.t === '-S' && base(a) === 'env') return { w, wrapped, inner: w.map(x => x.t).join(' ') }
+        if (val?.test(f.t)) w.shift()
+      }
+    } else return { w, wrapped }
+  }
+}
+
+// What makes one simple command a delete, if anything.
+function form(c: Cmd): string | undefined {
+  const { w, wrapped, inner } = bare(c.w)
+  if (inner !== undefined) return deleteForm(inner)
+  const name = base(w[0]?.t ?? '')
+  const args = w.slice(1).map(x => x.t)
+  const code = () => {
+    const k = args.findIndex(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a))
+    return k < 0 ? '' : args.slice(k + 1).join(' ')
+  }
+  if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
+  if (SHELLS.test(name) || name === 'eval') {
+    if (c.piped || c.here) return 'a shell reading commands from a pipe or here-document'
+    const k = name === 'eval' ? 0 : args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
+    return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' ')) && `${name} runs a string that deletes`
+  }
+  if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
+  if (INTERP.test(name)) return /rmtree|unlink|rmSync|rmdirSync|rm_r|remove/i.test(code()) ? `a ${name} one-liner that deletes` : undefined
+  if (name === 'find' && args.some(a => /^-(delete|exec|execdir|ok|okdir)$/.test(a))) return 'find deletes the files or runs a command itself'
+  if (name === 'rsync' && args.some(a => /^--(delete|remove-source-files)/.test(a))) return 'rsync --delete'
+  if (name === 'git') {
+    let k = 0
+    while (k < args.length && args[k]?.startsWith('-')) k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(args[k] as string) ? 2 : 1
+    if (args[k] !== 'clean') return undefined
+    let dry = false
+    for (let j = k + 1; j < args.length; j++) {
+      const a = args[j] as string
+      if (a === '-e' || a === '--exclude') j++
+      else if (a === '-n' || a === '--dry-run' || (/^-[a-zA-Z]+$/.test(a) && a.includes('n') && !a.includes('e'))) dry = true
+    }
+    return dry ? undefined : 'git clean'
   }
   return undefined
 }
+
+const deleteForm = (seg: string): string | undefined => commands(seg).map(form).find(Boolean)
 
 // A path rm may really remove: no `..`, glob or ~, and its first or last segment a disposable
 // name. Answers the disposable folder and its name, for the real-path check at run time.
@@ -91,8 +211,8 @@ function exempt(word: string): { dir: string; name: string } | undefined {
 
 // One simple `rm [flags] paths` as a shell script: a new folder in the Trash for this call, every
 // user path moved there (mv -n, never over another entry), disposable ones removed after their
-// real path is checked to stay inside the disposable folder.
-function rewrite(seg: string, trash: string, stamp: string): { command?: string; deny?: string } {
+// real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
+function rewrite(seg: string, trash: string, stamp: string, top: string | null | undefined): { command?: string; deny?: string } {
   const words = seg.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
   const flags: string[] = []
   let k = 1
@@ -118,12 +238,13 @@ function rewrite(seg: string, trash: string, stamp: string): { command?: string;
     `mkdir -p "$T" && D=$(mktemp -d "$T/onscope-${stamp}-XXXXXX") || exit 1`,
     'rc=0; i=0',
     'real() { if [ -d "$1" ] && [ ! -L "$1" ]; then (cd -P -- "$1" && pwd -P); else d=$(cd -P -- "$(dirname -- "$1")" && pwd -P) && printf "%s/%s" "${d%/}" "$(basename -- "$1")"; fi; }',
-    'inside() { [ ! -L "$1" ] && [ ! -L "$2" ] && rd=$(real "$2") && pd=$(cd -P -- "$(dirname -- "$2")" && pwd -P) && [ "$rd" = "${pd%/}/$3" ] && rp=$(real "$1") && case "$rp" in "$rd"|"$rd"/*) true;; *) false;; esac; }',
+    'inside() { [ ! -L "$1" ] && [ ! -L "$2" ] && rd=$(real "$2") && pd=$(cd -P -- "$(dirname -- "$2")" && pwd -P) && [ "$rd" = "${pd%/}/$3" ] && rp=$(real "$1") && case "$rp" in "$rd"|"$rd"/*) case "$rd" in "$TOP"/*) true;; *) false;; esac;; *) false;; esac; }',
     `trash() { ${checks.join('; ')}; i=$((i+1)); mv -n -- "$1" "$D/$i-$(basename -- "$1")" && [ ! -e "$1" ] && [ ! -L "$1" ] || { echo "rm: $1: could not be moved to the Trash" >&2; rc=1; }; }`,
   ]
+  if (top) parts.push(`TOP=${quote(top)}`)
   const userPaths: string[] = []
   for (const p of paths) {
-    const ex = exempt(p)
+    const ex = top ? exempt(p) : undefined
     if (!ex) userPaths.push(p)
     else parts.push(`if inside ${quote(unquote(p))} ${quote(ex.dir)} ${quote(ex.name)}; then rm ${flags.join(' ')} -- ${quote(unquote(p))} || rc=1; else trash ${quote(unquote(p))}; fi`)
   }
@@ -133,17 +254,18 @@ function rewrite(seg: string, trash: string, stamp: string): { command?: string;
 }
 
 // The command with every plain rm rewritten, a deny for a delete that cannot be, or {} when
-// nothing in it deletes.
-export function trashCommand(command: string, trash: string, stamp: string): { command?: string; deny?: string } {
+// nothing in it deletes. `top` is the session repo's real top folder: disposable folders are
+// exempt only inside it, and with none nothing is exempt.
+export function trashCommand(command: string, trash: string, stamp: string, top?: string | null): { command?: string; deny?: string } {
   let out = ''
   let last = 0
   let changed = false
   for (const [start, end] of chain(command)) {
     const seg = command.slice(start, end)
-    const form = deleteForm(seg)
-    if (!form) continue
-    if (!/^\s*rm\s/.test(seg) || SHELL_CHARS.test(seg)) return denied(/\$|`/.test(seg) ? 'paths built from $ or `...`' : form)
-    const r = rewrite(seg, trash, stamp)
+    const found = deleteForm(seg)
+    if (!found) continue
+    if (!/^\s*rm\s/.test(seg) || SHELL_CHARS.test(seg)) return denied(/\$|`/.test(seg) ? 'paths built from $ or `...`' : found)
+    const r = rewrite(seg, trash, stamp, top)
     if (r.deny) return r
     if (!r.command) continue
     out += command.slice(last, start) + r.command
@@ -168,47 +290,81 @@ async function isSafetyFile($: EngineInterface, data: string | undefined, path: 
   return placed.toLowerCase() === target.toLowerCase()
 }
 
-// A Bash command that writes safety.json, or runs `safety.mjs set` other than as one plain command.
+// A Bash command that could change safety.json other than through the one plain form
+// `node <path>/safety.mjs …` (which the native ask rule `Bash(node *safety.mjs* set *)` matches).
+// Words are read with quotes, backslashes and $( ) taken apart first.
 export function safetyBypass(command: string): string | undefined {
-  if (/safety\.json/i.test(command) && /[>]|\b(tee|cp|mv|ln|sed|dd|node|python3?|perl|ruby|deno|bun|truncate|rm|chmod|touch|install|rsync|ed|ex|vi|vim|jq)\b/.test(command))
-    return 'safety.json changes only through `safety.mjs set`, which asks the owner'
-  if (/safety\.mjs\S*\s+set\b/i.test(command) && (!/^\s*node\s+("[^"]*"|'[^']*'|\S+)safety\.mjs["']?\s+set\s/.test(command) || /[;&|<>`\n#]|\$\(/.test(command)))
-    return 'run `safety.mjs set` as its own plain `node …/safety.mjs set …` command, so the permission prompt asks the owner'
+  const FILE = 'safety.json changes only through `safety.mjs set`, which asks the owner'
+  const SET = 'run `safety.mjs set` as its own plain `node …/safety.mjs set …` command, so the permission prompt asks the owner'
+  const cs = commands(command)
+  if (cs.length === 1 && !cs[0]?.w.some(x => x.dyn) && !/[;&|<>`\n#\\]|\$\(/.test(command) && /^\s*node\s+("[^"]*safety\.mjs"|'[^']*safety\.mjs'|[^\s"']*safety\.mjs)(\s|$)/.test(command)) return undefined
+  const text = cs.map(c => c.w.map(x => x.t).join(' ')).join(' ; ')
+  if (/safety\.mjs/i.test(text) && /(^|\s)set(\s|$)/.test(text)) return SET
+  if (cs.some(c => c.w.some(x => x.dyn)) && /safety|onscope/i.test(command.replace(/["'\\]/g, ''))) return SET
+  for (const c of cs) {
+    const { w } = bare(c.w)
+    const name = base(w[0]?.t ?? '')
+    const line = w.map(x => x.t).join(' ')
+    if (/(^|\s)set\s/.test(line) && /(^|\s)(secret-scan|rm-trash|commit|push)(\s|$)/.test(line) && /(^|\s)(off|auto)(\s|$)/.test(line)) return SET
+    if (INTERP.test(name) && /safety|writeJsonAtomic|onscope/i.test(line)) return FILE
+    if (/^(mv|cp|ln|rsync|install|ditto|tar|zip|unzip|rename|scp)$/.test(name) && w.slice(1).some(x => /^onscope\/?$|^safety\./i.test(base(x.t.replace(/\/+$/, ''))))) return FILE
+    if (/safety\.json/i.test(line) && (/>/.test(command) || /^(tee|cp|mv|ln|sed|dd|truncate|rm|chmod|touch|install|rsync|ed|ex|vi|vim|nano|jq|perl|python[\d.]*|ruby|node|bun|deno)$/.test(name))) return FILE
+  }
   return undefined
 }
 
-const within = (dir: string, root: string) => dir === root || dir.startsWith(root.endsWith('/') ? root : `${root}/`)
+const within = (dir: string, root: string) => {
+  const [d, r] = [dir.toLowerCase(), root.toLowerCase()]
+  return d === r || d.startsWith(r.endsWith('/') ? r : `${r}/`)
+}
 
-// The rm-trash switch for the session's folder, resolved as scripts/safety.mjs scopesFor does:
-// the repo keyed by its real git common dir (none when the repo's top folder is HOME), the domains
-// whose snapshot binds the folder or its top folder, then global.
-async function switchValue($: EngineInterface, data: string | undefined, cwd: string, home: string | undefined): Promise<string> {
+type Repo = { common?: string; top?: string; here: string }
+
+// The session folder's repo, as scripts/safety.mjs scopesFor resolves it: the real git common dir
+// and top folder; neither when the repo's top folder is HOME (a dotfiles repo).
+async function repoOf($: EngineInterface, cwd: string, home: string | undefined): Promise<Repo> {
+  const git = async (arg: string) => {
+    const r = await $.process.run(['git', 'rev-parse', '--path-format=absolute', arg], { cwd })
+    return r.exitCode === 0 ? r.stdout.trim() : undefined
+  }
+  const here = (await real($, cwd)) ?? cwd
+  const common = await git('--git-common-dir')
+  const toplevel = common ? await git('--show-toplevel') : undefined
+  if (!common || !toplevel) return { here }
+  const top = (await real($, toplevel)) ?? toplevel
+  const homeReal = home ? ((await real($, home)) ?? home) : undefined
+  if (top.toLowerCase() === homeReal?.toLowerCase()) return { here }
+  return { common: (await real($, common)) ?? common, top, here }
+}
+
+// The rm-trash switch for the session's folder: the repo scope, the domains whose snapshot binds
+// the folder or its top folder, then global. Keys match whatever their case, and a loosening value
+// counts only with its confirmed log line (by "permission prompt", with a request hash).
+async function switchValue($: EngineInterface, data: string | undefined, repo: Repo): Promise<string> {
   if (!data) return 'ask'
-  let state: { switches?: Record<string, Record<string, string>>; domains?: Record<string, string[]> } = {}
+  type Entry = { scope?: string; line?: string; to?: string; by?: string; request?: string }
+  let state: { switches?: Record<string, Record<string, string>>; domains?: Record<string, string[]>; log?: Entry[] } = {}
   try {
     if (!(await $.fs.exists(`${data}/safety.json`))) return 'ask'
     state = JSON.parse(String(await $.fs.read(`${data}/safety.json`)))
   } catch {
     return 'ask'
   }
-  const git = async (arg: string) => {
-    const r = await $.process.run(['git', 'rev-parse', '--path-format=absolute', arg], { cwd })
-    return r.exitCode === 0 ? r.stdout.trim() : undefined
-  }
+  const keys = new Map(Object.keys(state.switches ?? {}).map(k => [k.toLowerCase(), k]))
   const scopes: string[] = []
-  const common = await git('--git-common-dir')
-  const toplevel = common ? await git('--show-toplevel') : undefined
-  const here = (await real($, cwd)) ?? cwd
-  const top = toplevel ? ((await real($, toplevel)) ?? toplevel) : here
-  const homeReal = home ? ((await real($, home)) ?? home) : undefined
-  if (common && !(toplevel && top.toLowerCase() === homeReal?.toLowerCase())) scopes.push(`repo:${(await real($, common)) ?? common}`)
+  if (repo.common) scopes.push(`repo:${repo.common}`)
   for (const [name, folders] of Object.entries(state.domains ?? {})) {
-    if (Array.isArray(folders) && folders.some(f => within(here, f) || within(top, f))) scopes.push(`domain:${name}`)
+    if (Array.isArray(folders) && folders.some(f => within(repo.here, f) || (repo.top && within(repo.top, f)))) scopes.push(`domain:${name}`)
   }
   scopes.push('global')
   for (const s of scopes) {
-    const v = state.switches?.[s]?.['rm-trash']
-    if (v === 'ask' || v === 'auto' || v === 'off') return v
+    const key = keys.get(s.toLowerCase())
+    const v = key ? state.switches?.[key]?.['rm-trash'] : undefined
+    if (v === 'ask') return v
+    if (v === 'auto' || v === 'off') {
+      const last = [...(Array.isArray(state.log) ? state.log : [])].reverse().find(e => e?.scope === key && e?.line === 'rm-trash')
+      if (last?.to === v && last.by === 'permission prompt' && /^[0-9a-f]{16}$/.test(last.request ?? '')) return v
+    }
   }
   return 'ask'
 }
@@ -255,11 +411,12 @@ export const register: Register = on => {
     const probe = trashCommand(e.command, '/T', stamp)
     if (!probe.command && !probe.deny) return next(e)
     const home = absPath(await $.env.get('HOME')) ?? ((await $.env.get('HOME')) === '/' ? '/' : undefined)
-    if ((await switchValue($, await dataDir($), await $.session.cwd(), home)) === 'off') return next(e)
+    const repo = await repoOf($, await $.session.cwd(), home)
+    if ((await switchValue($, await dataDir($), repo)) === 'off') return next(e)
     if (probe.deny) return { deny: probe.deny }
     const trash = await trashDir($)
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
-    return next({ ...e, command: trashCommand(e.command, trash, stamp).command as string })
+    return next({ ...e, command: trashCommand(e.command, trash, stamp, repo.top).command as string })
   }).catch(($, e, next) =>
     next.called || (!safetyBypass(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)
