@@ -5,7 +5,7 @@
 //   node scripts/recommend.mjs match [--dir <project>]
 //   node scripts/recommend.mjs answer <name> yes|no [--dir <project> | --global]
 //   node scripts/recommend.mjs command <name> [--scope user|project] [--dir <project>]
-//   node scripts/recommend.mjs list
+//   node scripts/recommend.mjs list [--scope user|project]
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -92,7 +92,7 @@ if (cmd === 'match') {
 } else if (cmd === 'command') {
   console.log(command(item(name), opt.scope));
 } else if (cmd === 'list') {
-  for (const it of items) console.log(`- **${it.name}** (${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}. Source: ${it.source} (${it.licence}). Install: \`${command(it)}\``);
+  for (const it of items.filter((i) => !opt.scope || i.scope === opt.scope)) console.log(`- **${it.name}** (${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}. Source: ${it.source} (${it.licence}). Install: \`${command(it)}\``);
 } else {
   fail('usage: recommend.mjs match | answer <name> yes|no | command <name> | list');
 }

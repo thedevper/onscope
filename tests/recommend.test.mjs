@@ -71,6 +71,15 @@ test('a project-scope command names the project root in full, never the shell cw
   assert.match(plugin.stdout, /--scope project$/m);
 });
 
+test('list --scope user gives only the everywhere items, each with its source, licence and install line', () => {
+  const { rec } = sandbox();
+  const res = rec('list', '--scope', 'user');
+  assert.equal(res.code, 0, res.stderr);
+  const lines = res.stdout.trim().split('\n');
+  assert.equal(lines.length, catalog.items.filter((i) => i.scope === 'user').length);
+  for (const l of lines) assert.match(l, /\(everywhere\).*Source: https:\/\/github\.com\/.*\((MIT|Apache-2\.0)\)\. Install: `.+`$/);
+});
+
 test('match offers the Go items in a Go repo and the web items in a Next repo', () => {
   const { goRepo, webRepo, match } = sandbox();
   const go = match(goRepo).offer.map((o) => o.name);
