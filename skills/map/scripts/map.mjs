@@ -8,8 +8,8 @@ import * as S from './store.mjs';
 const { values: o, positionals: [cmd, ...pos] } = parseArgs({
   allowPositionals: true,
   options: Object.fromEntries(
-    ['kind', 'session', 'title', 'destination', 'next', 'decision', 'blocker', 'park', 'check', 'status', 'nodes', 'waiting', 'from', 'domain', 'thread', 'cwd', 'items'].map((k) => [k, { type: 'string' }])
-      .concat([['folder', { type: 'string', multiple: true }], ['alias', { type: 'string', multiple: true }], ['yes', { type: 'boolean' }], ['no', { type: 'boolean' }]]),
+    ['kind', 'session', 'title', 'destination', 'next', 'decision', 'blocker', 'park', 'check', 'status', 'nodes', 'waiting', 'from', 'domain', 'thread', 'cwd', 'items', 'note'].map((k) => [k, { type: 'string' }])
+      .concat([['folder', { type: 'string', multiple: true }], ['alias', { type: 'string', multiple: true }], ...['yes', 'no', 'take'].map((k) => [k, { type: 'boolean' }])]),
   ),
 });
 
@@ -26,6 +26,13 @@ const domain = (d = pos[0]) => {
   S.checkName(d, 'domain');
   if (!existsSync(join(S.domainDir(d), 'domain.md'))) fail(`no domain "${d}"; create it with: map.mjs init ${d}`);
   return d;
+};
+
+// A node id that may be stored: the type:name shape, one token, unchanged by the credential filter.
+const nodeId = (d, id) => {
+  S.nodeFile(d, id);
+  if (/[\s,[\]{}]/.test(id) || S.oneLine(id) !== id) fail('bad node id (spaces, brackets, credential or <private> text)');
+  return id;
 };
 
 // Markdown sections (## Name): replace the body or append a line.
@@ -50,9 +57,11 @@ const cmds = {
     const d = S.checkName(pos[0], 'domain');
     const file = join(S.domainDir(d), 'domain.md');
     const folders = (o.folder || []).map((f) => resolve(f));
+    const kind = o.kind ?? 'tech';
+    if (!['tech', 'non-tech'].includes(kind)) fail('bad --kind (tech | non-tech)');
     S.withLock(file, () => {
       let text = S.readText(file);
-      if (!text) text = `---\nname: ${d}\nkind: ${o.kind || 'tech'}\naliases: [${(o.alias || []).map((a) => val(a, 'alias')).join(', ')}]\nfolders:\n---\n# ${d}\n`;
+      if (!text) text = `---\nname: ${d}\nkind: ${kind}\naliases: [${(o.alias || []).map((a) => val(a, 'alias')).join(', ')}]\nfolders:\n---\n# ${d}\n`;
       for (const f of folders) if (!S.frontmatter(text).folders?.includes?.(f)) text = text.replace(/^folders:.*$/m, (l) => `folders:${l.slice(8).trim() === '[]' ? '' : l.slice(8)}\n  - ${f}`);
       S.writeText(file, text);
     });
@@ -109,9 +118,22 @@ const cmds = {
     const d = domain();
     const name = S.checkName(pos[1], 'thread');
     const file = join(S.domainDir(d), 'threads', `${name}.md`);
+    const me = o.session ? S.sessionSlug(o.session) : '';
+    const nodes = o.nodes?.split(',').map((n) => n.trim()).filter(Boolean).map((n) => nodeId(d, n));
     S.withLock(file, () => {
-      let t = S.readText(file) || `---\nid: thread:${name}\ndomain: ${d}\nstatus: in-progress\nsession: \nnodes: []\nupdated: \nwaiting_on_owner: null\n---\n# ${o.title ? val(o.title, 'title') : name}\n**Destination:** \n**Check:** ⏳\n\n## Next\n\n## Decisions\n\n## Parked\n\n## Blockers\n- none\n`;
+      let t = S.readText(file) || `---\nid: thread:${name}\ndomain: ${d}\nstatus: in-progress\nsession: \nowner: ${me}\nnodes: []\nupdated: \nwaiting_on_owner: null\n---\n# ${o.title ? val(o.title, 'title') : name}\n**Destination:** \n**Check:** ⏳\n\n## Next\n\n## Decisions\n\n## Parked\n\n## Blockers\n- none\n\n## Notes\n`;
       const { date, time } = S.stamp();
+      // One owner session at a time (formats: owner:). Others append notes only, unless they --take it.
+      const owner = typeof S.frontmatter(t).owner === 'string' ? S.frontmatter(t).owner : ''; // an empty `owner:` parses as a list
+      const edits = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes'].filter((k) => o[k] !== undefined);
+      if (owner && owner !== me && !o.take) {
+        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}; add a --note, or pass --take to take it over`);
+      } else if (o.take || !owner) {
+        if (o.take && !me) fail('--take needs --session');
+        if (owner && owner !== me) t = section(t, 'Decisions', [`- ${date} ${time}: ${me} took the thread over from ${owner}`], true);
+        if (me) t = S.setFrontmatter(t, 'owner', me);
+      }
+      if (o.note !== undefined) t = section(t, 'Notes', [`- ${date} ${time} ${me || 'nosession'}: ${val(o.note, 'note')}`], true);
       if (o.destination !== undefined) {
         const dest = val(o.destination, 'destination');
         const old = /^\*\*Destination:\*\* ?(.*)$/m.exec(t)?.[1].trim();
@@ -125,8 +147,8 @@ const cmds = {
       if (o.park !== undefined) t = section(t, 'Parked', [`- ${val(o.park, 'parked idea')}`], true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
       if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', S.oneLine(o.waiting, 300) || 'null');
-      if (o.nodes) t = S.setFrontmatter(t, 'nodes', `[${o.nodes.split(',').map((n) => n.trim()).filter(Boolean).join(', ')}]`);
-      if (o.session) t = S.setFrontmatter(t, 'session', S.sessionSlug(o.session));
+      if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
+      if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));
     });
     console.log(`thread ${name} saved: ${file}`);
@@ -153,8 +175,8 @@ const cmds = {
           dropped++;
           continue;
         }
-        S.nodeFile(d, it.node);
-        if (it.kind === 'link') S.nodeFile(d, it.to);
+        nodeId(d, it.node);
+        if (it.kind === 'link') nodeId(d, it.to);
         const item = { id: `${date}-${++n}`, asked: 1, kind: it.kind, node: it.node, text, source: S.oneLine(it.source || `session ${date}`, 200) || `session ${date}` };
         for (const k of ['until', 'to', 'type', 'by']) if (it[k]) item[k] = S.oneLine(it[k], 200);
         if (o.session) item.session = S.sessionSlug(o.session);
@@ -200,7 +222,18 @@ const cmds = {
       const inbox = S.readInbox(d);
       const picked = inbox.filter((i) => ids.has(i.id));
       if (picked.length !== ids.size) fail(`not in the inbox: ${[...ids].filter((id) => !picked.some((i) => i.id === id)).join(', ')}`);
-      for (const it of o.yes ? picked : []) S.withLock(S.nodeFile(d, it.node), () => writeNode(d, it));
+      // Every item is applied in memory first; nothing is written unless all of them apply.
+      const yes = o.yes ? picked : [];
+      const files = [...new Set(yes.map((it) => S.nodeFile(d, it.node)))].sort();
+      const lockAll = (fs, fn) => (fs.length ? S.withLock(fs[0], () => lockAll(fs.slice(1), fn)) : fn());
+      lockAll(files, () => {
+        const plan = new Map();
+        for (const it of yes) {
+          const file = S.nodeFile(d, it.node);
+          plan.set(file, nodeText(d, it, plan.get(file) ?? S.readText(file)));
+        }
+        for (const [file, text] of plan) S.writeText(file, text);
+      });
       S.writeInbox(d, inbox.filter((i) => !ids.has(i.id)));
     });
     console.log(`${ids.size} item(s) ${o.yes ? 'saved' : 'dropped'}`);
@@ -210,22 +243,24 @@ const cmds = {
   // else the domain's parked.md.
   park() {
     const idea = val(pos[0], 'idea');
+    if (o.thread && !o.domain) fail('--thread needs --domain');
     const cwd = resolve(o.cwd || process.cwd());
     const rodu = (process.env.RODU_DIR || up(cwd, '.rodu')) && (process.env.PATH || '').split(delimiter).some((p) => p && existsSync(join(p, 'rodu')));
     const repo = up(cwd, '.git');
-    let where = 'rodu';
+    const file = rodu ? null : repo ? join(dirname(repo), '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
+    const line = `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`;
+    // The thread card first: it checks the domain and thread ownership before anything is written.
+    if (o.thread) {
+      const where = rodu ? 'rodu' : repo ? '.onscope/parked.md' : 'parked.md';
+      pos.splice(0, 2, o.domain, o.thread);
+      Object.assign(o, { park: `${idea} (card: ${where})`, destination: undefined, next: undefined, decision: undefined, check: undefined, blocker: undefined, note: undefined });
+      cmds.thread();
+    }
     if (rodu) console.log(`rodu is set up here: add the card with: rodu add ${JSON.stringify(idea)}`);
     else {
-      const file = repo ? join(dirname(repo), '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
       mkdirSync(dirname(file), { recursive: true });
-      appendFileSync(file, `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`);
-      where = repo ? '.onscope/parked.md' : 'parked.md';
+      appendFileSync(file, line);
       console.log(`parked in ${file}`);
-    }
-    if (o.thread) {
-      pos.splice(0, 2, o.domain, o.thread);
-      Object.assign(o, { park: `${idea} (card: ${where})`, destination: undefined, next: undefined, decision: undefined, check: undefined, blocker: undefined });
-      cmds.thread();
     }
   },
 };
@@ -239,10 +274,9 @@ function threads(d) {
   });
 }
 
-function writeNode(d, it) {
-  const file = S.nodeFile(d, it.node);
+function nodeText(d, it, text) {
   const [type, name] = [it.node.split(':')[0], it.node.slice(it.node.indexOf(':') + 1)];
-  let text = S.readText(file) || `---\nid: ${it.node}\ntype: ${type}\ndomain: ${d}\naliases: []\nlinks: []\n---\n# ${name}\n\n## Facts\n`;
+  text ||= `---\nid: ${it.node}\ntype: ${type}\ndomain: ${d}\naliases: []\nlinks: []\n---\n# ${name}\n\n## Facts\n`;
   const { date } = S.stamp();
   if (it.kind === 'fact') {
     text = section(text, 'Facts', [`- [${date} → ${/^\d{4}-\d{2}-\d{2}$/.test(it.until || '') ? it.until : ''}] ${it.text}`, `  source: ${it.source}`], true);
@@ -251,8 +285,10 @@ function writeNode(d, it) {
     text = text.replace(/^links:.*$/m, (l) => `links:${l.slice(6).trim() === '[]' ? '' : l.slice(6)}\n${line}`);
   } else {
     const lines = text.split('\n');
-    const k = lines.findIndex((l) => S.FACT.exec(l) && !S.FACT.exec(l)[3].startsWith('~~') && S.FACT.exec(l)[3].includes(it.text));
-    if (k < 0) fail(`no current fact on ${it.node} contains "${it.text}"`);
+    const hits = lines.flatMap((l, i) => (S.FACT.exec(l) && !S.FACT.exec(l)[3].startsWith('~~') && S.FACT.exec(l)[3].includes(it.text) ? [i] : []));
+    if (!hits.length) fail(`no current fact on ${it.node} contains "${it.text}"`);
+    if (hits.length > 1) fail(`${hits.length} current facts on ${it.node} contain "${it.text}"; propose a longer part of the one to retire`);
+    const k = hits[0];
     const m = S.FACT.exec(lines[k]);
     lines[k] = `- [${m[1]} → ${date}] ~~${m[3]}~~`;
     let j = k + 1;
@@ -260,7 +296,7 @@ function writeNode(d, it) {
     if (it.by) lines.splice(j, 0, `  superseded-by: ${it.by}`);
     text = lines.join('\n');
   }
-  S.writeText(file, text);
+  return text;
 }
 
 // The nearest folder at or above dir holding name; returns its path.

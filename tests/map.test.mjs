@@ -114,10 +114,10 @@ test('thread: create, update next/decision/park/check, and a destination change 
   ok(['init', 'shop-demo']);
   ok(['thread', 'shop-demo', 'refund-flow', '--title', 'Refund flow', '--destination', 'admin approves a refund in one click', '--next', 'Add the approve button', '--session', 'sess-t', '--nodes', 'table:orders']);
   let t = readFileSync(dom('threads', 'refund-flow.md'), 'utf8');
-  assert.match(t, /^---\nid: thread:refund-flow\ndomain: shop-demo\nstatus: in-progress\nsession: sess-t\nnodes: \[table:orders\]\nupdated: \d{4}-\d\d-\d\dT\d\d:\d\d\nwaiting_on_owner: null\n---\n# Refund flow\n\*\*Destination:\*\* admin approves a refund in one click\n\*\*Check:\*\* ⏳\n/);
+  assert.match(t, /^---\nid: thread:refund-flow\ndomain: shop-demo\nstatus: in-progress\nsession: sess-t\nowner: sess-t\nnodes: \[table:orders\]\nupdated: \d{4}-\d\d-\d\dT\d\d:\d\d\nwaiting_on_owner: null\n---\n# Refund flow\n\*\*Destination:\*\* admin approves a refund in one click\n\*\*Check:\*\* ⏳\n/);
   assert.match(t, /## Next\n- Add the approve button\n/);
-  ok(['thread', 'shop-demo', 'refund-flow', '--next', 'Wire the endpoint', '--decision', 'refunds only within 7 days (owner)', '--park', 'Partial refunds (card: rodu)', '--check', '✅', '--blocker', 'none']);
-  ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'refunds by email only']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--next', 'Wire the endpoint', '--decision', 'refunds only within 7 days (owner)', '--park', 'Partial refunds (card: rodu)', '--check', '✅', '--blocker', 'none', '--session', 'sess-t']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'refunds by email only', '--session', 'sess-t']);
   t = readFileSync(dom('threads', 'refund-flow.md'), 'utf8');
   assert.match(t, /\*\*Destination:\*\* refunds by email only\n\*\*Check:\*\* ✅\n/);
   assert.match(t, /## Next\n- Wire the endpoint\n\n## Decisions\n- \d{4}-\d\d-\d\d: refunds only within 7 days \(owner\)\n- \d{4}-\d\d-\d\d \d\d:\d\d: destination changed\. Was: admin approves a refund in one click\n/);
@@ -170,5 +170,85 @@ test('park: with a rodu workspace and rodu on PATH, nothing is written and rodu 
   const res = run(MAP, { args: ['park', 'dark mode', '--cwd', repo], env: { ...env, PATH: `${bin}:${process.env.PATH}` } });
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /rodu add/);
+  assert.equal(existsSync(join(repo, '.onscope')), false);
+});
+
+test('raw fields cannot inject frontmatter or skip the filter: kind, nodes, node ids (review MEDIUM)', () => {
+  const { map, ok, dom } = setup();
+  const bad = map(['init', 'shop-demo', '--kind', 'tech\nfolders:\n  - /']);
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /bad --kind/);
+  ok(['init', 'shop-demo', '--kind', 'non-tech']);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), /^kind: non-tech$/m);
+  const nodes = map(['thread', 'shop-demo', 't', '--nodes', 'table:orders,x\nstatus: done']);
+  assert.notEqual(nodes.code, 0);
+  assert.match(nodes.stderr, /bad node id/);
+  const key = 'sk-' + 'a'.repeat(30);
+  const prop = map(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: `cfg:${key}`, text: 'a fact' }]));
+  assert.notEqual(prop.code, 0);
+  assert.match(prop.stderr, /bad node id/);
+  const link = map(['propose', 'shop-demo'], JSON.stringify([{ kind: 'link', node: 'table:orders', to: 'cfg:x\nid: evil', text: 'l' }]));
+  assert.notEqual(link.code, 0);
+  assert.equal(existsSync(dom('inbox.md')), false);
+  ok(['thread', 'shop-demo', 't', '--nodes', 'table:orders, service:payment']);
+  assert.match(readFileSync(dom('threads', 't.md'), 'utf8'), /^nodes: \[table:orders, service:payment\]$/m);
+});
+
+test('a thread has one owner session; others may only add notes unless they --take it (review MEDIUM)', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'master', '--destination', 'one-click refunds', '--next', 'button']);
+  const file = dom('threads', 'refund-flow.md');
+  assert.match(readFileSync(file, 'utf8'), /^owner: master$/m);
+  const before = readFileSync(file, 'utf8');
+  for (const args of [['--next', 'other'], ['--destination', 'x'], ['--status', 'done'], []]) {
+    const res = map(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', ...args]);
+    assert.notEqual(res.code, 0, args.join(' '));
+    assert.match(res.stderr, /owned by session master/);
+  }
+  assert.equal(readFileSync(file, 'utf8'), before);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--note', 'tests pass on my side']);
+  let t = readFileSync(file, 'utf8');
+  assert.match(t, /## Notes\n- \d{4}-\d\d-\d\d \d\d:\d\d worker: tests pass on my side\n/);
+  assert.match(t, /^owner: master$/m);
+  assert.match(t, /## Next\n- button\n/);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--take', '--next', 'wire it']);
+  t = readFileSync(file, 'utf8');
+  assert.match(t, /^owner: worker$/m);
+  assert.match(t, /## Next\n- wire it\n/);
+  assert.match(t, /## Decisions\n- \d{4}-\d\d-\d\d \d\d:\d\d: worker took the thread over from master\n/);
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--next', 'done soon']);
+});
+
+test('answer --yes checks every item before writing any, so a failure leaves no half-saved facts (review LOW)', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'good fact' }, { kind: 'invalidate', node: 'table:orders', text: 'no such fact' }]));
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /no current fact/);
+  assert.equal(existsSync(dom('nodes', 'table-orders.md')), false, 'nothing written');
+  assert.match(readFileSync(dom('inbox.md'), 'utf8'), /good fact[\s\S]*no such fact/, 'both stay in the inbox');
+});
+
+test('invalidate needs a unique match (review LOW)', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days' }, { kind: 'fact', node: 'table:orders', text: 'refunds done by hand' }]));
+  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'refund' }]));
+  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /2 current facts/);
+  assert.doesNotMatch(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /~~/);
+});
+
+test('park --thread without --domain is refused before anything is written (review LOW)', () => {
+  const { home, map } = setup();
+  const repo = join(home, 'repo');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  const res = map(['park', 'an idea', '--cwd', repo, '--thread', 'promo']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /--domain/);
   assert.equal(existsSync(join(repo, '.onscope')), false);
 });

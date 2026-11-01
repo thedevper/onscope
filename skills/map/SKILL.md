@@ -24,6 +24,7 @@ Run every step with `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <co
 - `--destination "<in the user's words>"` at the start (rule 6). Set it yourself; a change keeps the old one in Decisions.
 - `--next`, `--decision`, `--blocker`, `--status in-progress|waiting|done|parked`, `--waiting "<question for the owner>"`, `--nodes a,b`.
 - `--check ⏳|✅|"⚠️ <gap>"` at the end, after checking the result against the destination.
+- One session owns a thread (the first to write it). Another session only adds `--note "<text>"`; it passes `--take` to become the owner, when the user hands the work over.
 
 ## Remember facts (only these ask)
 1. At the end of a task, pick **at most 5** durable facts, links or retirements. Never credentials or `<private>` text.
@@ -44,4 +45,4 @@ The session start shows, inside `<onscope-memory>`, where work stopped, open que
 - When you put its open questions to the user, record it right away: `asked <domain> <id>… --session ${CLAUDE_SESSION_ID}`. An item asked in 2 sessions is not shown again.
 
 ## Park an idea (🅿)
-`park "<idea>" --from "<destination>" [--domain <d> --thread <name>]`. It picks the place itself: rodu when the folder has a rodu workspace (then run the `rodu add` it prints), else `.onscope/parked.md` in the repo (commit it with the work), else the domain's parked list. GitHub issues only when the user asks.
+`park "<idea>" --from "<destination>" [--domain <d> --thread <name> --session ${CLAUDE_SESSION_ID}]`. It picks the place itself: rodu when the folder has a rodu workspace (then run the `rodu add` it prints), else `.onscope/parked.md` in the repo (commit it with the work), else the domain's parked list. GitHub issues only when the user asks.
