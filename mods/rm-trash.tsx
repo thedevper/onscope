@@ -39,8 +39,9 @@ const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS: Record<string, RegExp | null> = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
-// The files of the safety switches: safety.json, its side files, and the script that writes them.
-const SAFETY_NAME = /^safety\.(mjs|[\w.]*json)$/i
+// The files of the safety switches: safety.json, its side files, the script that writes them, and
+// the worker registry (a session listed there never confirms a switch).
+const SAFETY_NAME = /^(safety\.(mjs|[\w.]*json)|workers\.json)$/i
 const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
@@ -216,7 +217,7 @@ async function real($: EngineInterface, path: string): Promise<string | undefine
   return (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
 }
 async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<boolean> {
-  if (/(^|\/)onscope\/safety\.[\w.]*json$/i.test(path)) return true
+  if (/(^|\/)onscope\/(safety\.[\w.]*|workers\.)json$/i.test(path)) return true
   const cut = path.lastIndexOf('/')
   const name = path.slice(cut + 1)
   if (!data || !SAFETY_NAME.test(name) || /\.mjs$/i.test(name)) return false
@@ -252,7 +253,7 @@ export function safetyBypass(command: string): string | undefined {
     const name = base(w[0]?.t ?? '')
     const args = w.slice(1).map(x => x.t)
     const line = args.join(' ')
-    const names = args.some(a => SAFETY_NAME.test(base(a))) || /safety\.[\w.]*json/i.test(line)
+    const names = args.some(a => SAFETY_NAME.test(base(a))) || /safety\.[\w.]*json|workers\.json/i.test(line)
     // Every redirect target (> >> >| &> &>> n>), whatever the operator.
     if (c.out.some(o => o.dyn || SAFETY_NAME.test(base(o.t)) || /(^|\/)onscope(\/|$)/i.test(o.t))) return FILE
     if (/(^|\s)set\s/.test(line) && lineWord.test(line) && /(^|\s)(off|auto)(\s|$)/.test(line)) return SET
@@ -291,12 +292,18 @@ const CLAUDE = (t: string) => /^claude(-code)?$/.test(base(t)) || /(^|\/)claude\
 // a session (-p, --continue, --resume), else undefined.
 export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
   let found: 'nested' | undefined
-  for (const c of commands(command)) {
+  const cs = commands(command)
+  const skips = (args: string[]) => args.some((a, j) => /^--(allow-)?dangerously-skip-permissions$/.test(a) || /^--permission-mode=bypassPermissions$/.test(a) || (a === '--permission-mode' && args[j + 1] === 'bypassPermissions'))
+  // A program word built from $ may be claude: a skip flag anywhere on its line counts.
+  const dynamic = cs.some(c => bare(c.w).w[0]?.dyn)
+  if (dynamic && skips(cs.flatMap(c => c.w.map(x => x.t)))) return 'bypass'
+  for (const c of cs) {
     const k = c.w.findIndex(x => CLAUDE(x.t))
-    if (k < 0) continue
-    const args = c.w.slice(k + 1).map(x => x.t)
-    if (args.some((a, j) => /^--(allow-)?dangerously-skip-permissions$/.test(a) || /^--permission-mode=bypassPermissions$/.test(a) || (a === '--permission-mode' && args[j + 1] === 'bypassPermissions'))) return 'bypass'
-    if (args.some(a => NESTED.test(a) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a))) found = 'nested'
+    const dyn = bare(c.w).w[0]?.dyn
+    if (k < 0 && !dyn) continue
+    const args = (k < 0 ? bare(c.w).w.slice(1) : c.w.slice(k + 1)).map(x => x.t)
+    if (skips(args)) return 'bypass'
+    if (args.some(a => NESTED.test(a) || (k >= 0 && /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a)))) found = 'nested'
   }
   return found
 }
@@ -314,7 +321,9 @@ function reach(dir: string | undefined, p: string, home: string | undefined): st
   return `/${parts.join('/')}`
 }
 
-const FOLDER_WRITERS = /^(cp|mv|tar|unzip|rsync|git|ln|install|ditto|bsdtar|gtar)$/
+const FOLDER_WRITERS = /^(cp|mv|tar|unzip|rsync|git|ln|install|ditto|bsdtar|gtar|tee|dd|truncate|rm)$/
+// A program that writes files where it runs: those above, and sed or perl editing in place.
+const isWriter = (name: string, args: Word[]) => FOLDER_WRITERS.test(name) || (/^(g?sed|perl)$/.test(name) && args.some(a => /^-[a-zA-Z]*i|^--in-place/.test(a.t)))
 // git subcommands that write files of the working folder from elsewhere.
 const GIT_WRITES = /^(init|pull|clone|checkout|restore|reset|merge|rebase|apply|am|stash|switch|cherry-pick|revert|read-tree|checkout-index|worktree|submodule|bisect)$/
 
@@ -340,7 +349,7 @@ export function writerFolders(command: string, cwd: string | undefined, home: st
       if (stack.length) dir = stack.pop()
       continue
     }
-    if (!FOLDER_WRITERS.test(name)) continue
+    if (!isWriter(name, args)) continue
     const t = args.map(x => x.t)
     const valueOf = (re: RegExp) => {
       const k = t.findIndex(a => re.test(a))
@@ -387,23 +396,38 @@ async function trashDir($: EngineInterface): Promise<string | undefined> {
 }
 
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
-const hasWriter = (command: string) => commands(command).some(c => FOLDER_WRITERS.test(base(bare(c.w).w[0]?.t ?? '')))
+const hasWriter = (command: string) =>
+  commands(command).some(c => {
+    const { w } = bare(c.w)
+    return isWriter(base(w[0]?.t ?? ''), w.slice(1))
+  })
 
-// Whether a writer in the line works in the data folder or a folder above it, by text and by real
-// path. From the config folder down to the data folder any writer counts. Above the config folder
-// (HOME, /) a writer counts only when a path in its words reaches into the config folder or names
-// onscope, safety.*, .claude or the config folder; there `cp a b` stays allowed. A folder that
-// cannot be known counts when the line names onscope, claude or home.
+// Whether a writer in the line can change the switch files, by text and by real path. In the data
+// folder any writer counts. In a folder above it (the config folder, HOME, /):
+//   - an extraction into that folder (tar -x, unzip) or a recursive copy or sync whose destination
+//     is a folder above the data folder;
+//   - a path word that reaches into the data folder (from above the config folder: into the
+//     config folder) or names onscope, safety.*, workers.json (from above: also .claude and the
+//     config folder's name), or is built from $;
+//   - in the config folder, a git write when the repo tracks anything under onscope/ (or git
+//     cannot tell), since a pull or checkout would then write the switch files.
+// A folder that cannot be known counts when the line names onscope, claude or home.
 async function writesNearData($: EngineInterface, command: string, data: string | undefined): Promise<boolean> {
   if (!hasWriter(command)) return false
-  if (!data) return true
+  // With no data folder known, fail closed for writers other than rm (which goes to the Trash).
+  if (!data) return commands(command).some(c => {
+    const { w } = bare(c.w)
+    const name = base(w[0]?.t ?? '')
+    return name !== 'rm' && isWriter(name, w.slice(1))
+  })
   const home = absPath(await $.env.get('HOME'))
   const config = data.slice(0, data.lastIndexOf('/')) || '/'
   const both = async (p: string) => [...new Set([p, (await real($, p)) ?? p])].map(x => x.toLowerCase())
   const datas = await both(data)
   const configs = await both(config)
   const under = (d: string, root: string) => d === root || d.startsWith(root.endsWith('/') ? root : `${root}/`)
-  const named = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
+  const above = new RegExp(`(^|/)(onscope|\\.claude|safety\\.[^/]*|workers\\.json|${config.slice(config.lastIndexOf('/') + 1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(/|$)`, 'i')
+  const inside = /(^|\/)(onscope|safety\.[^/]*|workers\.json)(\/|$)/i
   for (const { name, dir, args } of writerFolders(command, await $.session.cwd(), home)) {
     if (dir === undefined) {
       if (/onscope|claude|home|xdg|~/i.test(command)) return true
@@ -411,10 +435,9 @@ async function writesNearData($: EngineInterface, command: string, data: string 
     }
     const here = await both(dir)
     if (!here.some(r => datas.some(d => under(d, r)))) continue
-    if (here.some(r => configs.some(c => under(r, c)))) return true
-    // Above the config folder: an extraction into this folder itself (tar -x, unzip; -C and -d
-    // are already applied to dir), or a recursive copy or sync whose destination is a folder above
-    // the config folder, can bring in .claude/onscope/safety.json from inside the source.
+    if (here.some(r => datas.includes(r))) return true
+    const inConfig = here.some(r => configs.some(c => under(r, c)))
+    // -C and -d are already applied to dir.
     const t = args.map(a => a.t)
     const flags = t.filter(a => a.startsWith('-'))
     if (/tar$/.test(name) && (flags.some(f => /^-[a-zA-Z]*x/.test(f) || /^--(extract|get)$/.test(f)) || /^[a-zA-Z]*x[a-zA-Z]*$/.test(t[0] ?? ''))) return true
@@ -426,12 +449,18 @@ async function writesNearData($: EngineInterface, command: string, data: string 
       const dest = reach(dir, word.t, home)
       if (!dest || (await both(dest)).some(r => datas.some(d => under(d, r)))) return true
     }
+    if (name === 'git' && inConfig) {
+      const rel = data.startsWith(`${dir}/`) ? data.slice(dir.length + 1) : data
+      const r = await $.process.run(['git', 'ls-files', '--', rel], { cwd: dir }).catch(() => undefined)
+      if (!r || r.exitCode !== 0 || r.stdout.trim()) return true
+    }
+    const reaches = inConfig ? datas : configs
     for (const a of args) {
       if (a.t.startsWith('-') && !a.t.includes('=')) continue
       const text = a.t.slice(a.t.indexOf('=') + 1)
-      if (a.dyn || named.test(text)) return true
+      if (a.dyn || (inConfig ? inside : above).test(text)) return true
       const to = reach(dir, text, home)
-      if (to && (await both(to)).some(r => configs.some(c => under(r, c)))) return true
+      if (to && (await both(to)).some(r => reaches.some(c => under(r, c)))) return true
     }
   }
   return false
@@ -444,7 +473,7 @@ export const register: Register = on => {
       return (await isSafetyFile($, await dataDir($), path)) ? SAFETY_DENY('safety.json changes only through `safety.mjs set`, which asks the owner') : next(e)
     }).catch(($, e, next) => {
       const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-      return next.called || !/safety\.json$/i.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
+      return next.called || !/(safety|workers)\.json$/i.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
     })
   }
 

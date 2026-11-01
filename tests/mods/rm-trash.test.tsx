@@ -12,12 +12,13 @@ const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CON
 // and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
 // 'off-but-failed' prints off but exits 1.
 type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string> }
+type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string>; tracked?: string | 'fail' }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
 // path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
 // the command it was finally given. `runs` records every process the mod started. `w.show` is
-// read at each run, so one test can change it between calls.
+// read at each run, so one test can change it between calls. `git ls-files` answers `tracked`
+// ('fail' exits 128).
 function world(on: any, w: World = {}) {
   const ran: string[] = []
   const runs: string[][] = []
@@ -34,6 +35,7 @@ function world(on: any, w: World = {}) {
   })
   on('process.run', (_: any, e: any) => {
     runs.push(e.argv)
+    if (e.argv[0] === 'git') return { value: w.tracked === 'fail' ? { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } : { exitCode: 0, stdout: w.tracked ?? '', stderr: '' } }
     const show = w.show ?? { rmTrash: 'ask', top: CWD }
     if (show === 'off-but-failed') return { value: { exitCode: 1, stdout: JSON.stringify({ cwd: CWD, top: CWD, lines: { 'rm-trash': { value: 'off', scope: 'global' } } }), stderr: '' } }
     if (show === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'onscope safety: broken' } }
@@ -293,7 +295,7 @@ test('writers run in the data folder or a folder above it are denied, whatever t
     `pushd ${DATA} && mv /tmp/x .`,
     `cd ${CONFIG}; cd onscope; ln -s /tmp/x s`,
     'cd ~/config && rsync -a /tmp/x/ .',
-    `cd /tmp && cd ${CONFIG} && install /tmp/x .`,
+    `cd /tmp && cd ${DATA} && install /tmp/x .`,
     `tar -xf /tmp/x.tar -C ${CONFIG}`,
     `git -C ${DATA} pull /tmp/r`,
   ]) {
@@ -333,7 +335,7 @@ test('at HOME or / a writer is denied only when a path names or reaches the conf
     expect([...ran]).toEqual(allowed)
     ran.length = 0
   }
-  w.cwd = CONFIG
+  w.cwd = DATA
   expect(text(await $.tool.call({ tool: 'Bash', command: 'cp /tmp/a /tmp/b' }))).toContain('Nothing was changed')
   expect([...ran]).toEqual([])
 })
@@ -351,4 +353,79 @@ test('at HOME or / an extraction or recursive copy into that folder itself is de
     expect([...ran]).toEqual(allowed)
     ran.length = 0
   }
+})
+
+test('in the config folder (a dotclaude repo) ordinary writers and git run; onscope paths do not', async ($, on) => {
+  const w: World = { cwd: CONFIG }
+  const ran = world(on, w)
+  const allowed = ['git pull', 'git checkout -b feat', 'git stash', 'git merge main', 'cp a.md b.md', 'mv a.md b.md', 'ln -s a.md b.md', 'rm notes.md']
+  for (const command of allowed) await $.tool.call({ tool: 'Bash', command })
+  expect(ran.slice(0, 7)).toEqual(allowed.slice(0, 7))
+  expect(ran.runs).toContainEqual(['git', 'ls-files', '--', 'onscope'])
+  ran.length = 0
+  for (const command of ['cp x onscope/', 'cp x onscope/safety.json', 'mv /tmp/w.json workers.json', 'tar -xf /tmp/x.tar', 'rsync -a /tmp/x/ .', 'cp -r /tmp/x/. .', 'sed -i s/a/b/ onscope/workers.json']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  for (const tracked of ['onscope/safety.json\n', 'fail'] as const) {
+    w.tracked = tracked
+    expect(`${tracked}: ${text(await $.tool.call({ tool: 'Bash', command: 'git pull' }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+})
+
+test('workers.json is guarded like the switch files', async ($, on) => {
+  const ran = world(on)
+  for (const call of [
+    { tool: 'Write', file_path: `${DATA}/workers.json`, content: '{}' },
+    { tool: 'Edit', file_path: `${DATA}/workers.json`, old_string: 'a', new_string: 'b' },
+    { tool: 'Bash', command: `echo '{}' >| ${DATA}/workers.json` },
+    { tool: 'Bash', command: `rm ${DATA}/workers.json` },
+    { tool: 'Bash', command: `cp /tmp/w.json ${DATA}/workers.json` },
+  ] as any[]) {
+    expect(`${JSON.stringify(call)} -> ${text(await $.tool.call(call))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+})
+
+test('in the data folder tee, dd, sed -i, perl -i, truncate and rm are writers too', async ($, on) => {
+  const w: World = { cwd: DATA }
+  const ran = world(on, w)
+  for (const command of ['echo x | tee notes', 'dd if=/tmp/x of=s', 'sed -i s/a/b/ notes', 'perl -pi -e s/a/b/ notes', 'truncate -s 0 notes', 'rm -f *']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  for (const command of ['sed s/a/b/ notes', 'cat notes', 'perl -e 1']) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(['sed s/a/b/ notes', 'cat notes', 'perl -e 1'])
+})
+
+test('a program word built from $ counts as claude with -p, --continue, --resume or a permission skip', async ($, on) => {
+  const w: World = { files: { [`${DATA}/safety.pending.json`]: '{}' } }
+  const ran = world(on, w)
+  for (const command of ['"$(which claude)" -p yes', 'cc=claude; $cc -p yes', '$CLAUDE --resume abc yes', '`which claude` --continue yes']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  delete w.files?.[`${DATA}/safety.pending.json`]
+  for (const command of ['"$(which claude)" --dangerously-skip-permissions', '$X --permission-mode bypassPermissions', 'run=$(which claude); echo ok; $run --dangerously-skip-permissions']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  for (const command of ['"$(which claude)" -p yes', '$EDITOR notes.md']) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(['"$(which claude)" -p yes', '$EDITOR notes.md'])
+})
+
+test('a writer after cd to a folder that cannot be known is denied when the line names onscope, claude or home', async ($, on) => {
+  const ran = world(on)
+  for (const command of ['D=~/config/onscope; cd $D && cp /tmp/x/* .', 'cd "$CLAUDE_CONFIG_DIR" && tar -xf /tmp/x.tar', 'cd - && cp /tmp/x/* . # onscope']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: 'cd $BUILD_DIR && cp a b' })
+  expect([...ran]).toEqual(['cd $BUILD_DIR && cp a b'])
+})
+
+test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {
+  const ran = world(on, { show: 'off-but-failed' })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
+  expect(ran[0]).not.toContain("inside 'build'")
+  expect(ran[0]).toContain('trash "$f"')
 })
