@@ -325,3 +325,15 @@ test('a failed first run removes the backup it made, so the next first run backs
   assert.equal(setup('--yes').code, 0);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), edited);
 });
+
+test('a failed record write on a first run also removes the backup it made', () => {
+  const { file, setup, home, config } = sandbox({ theme: 'dark' });
+  const preload = join(import.meta.dirname, 'fixtures', 'fail-state-rename.mjs');
+  const failed = run('scripts/setup.mjs', { args: ['--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config, NODE_OPTIONS: `--import=${preload}` } });
+  assert.notEqual(failed.code, 0);
+  assert.equal(existsSync(`${file}.onscope-backup`), false);
+  const edited = '{\n  "theme": "light"\n}\n';
+  writeFileSync(file, edited);
+  assert.equal(setup('--yes').code, 0);
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), edited);
+});

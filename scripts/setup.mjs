@@ -183,14 +183,14 @@ function main() {
   // settings write then fails, the record is put back as it was (or removed on a first run),
   // and a backup this run made is removed, so the next first run backs up the file as it is then.
   const stateBefore = firstRun ? undefined : readFileSync(statePath, 'utf8');
-  mkdirSync(dirname(statePath), { recursive: true });
-  writeJsonAtomic(statePath, { version: 1, original, added });
   try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeJsonAtomic(statePath, { version: 1, original, added });
     if (!seen) mkdirSync(dirname(path), { recursive: true });
     writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
   } catch (err) {
     if (stateBefore === undefined) rmSync(statePath, { force: true });
-    else writeFileSync(statePath, stateBefore);
+    else if (readFileSync(statePath, 'utf8') !== stateBefore) writeFileSync(statePath, stateBefore);
     if (makeBackup) rmSync(backup, { force: true });
     throw err;
   }
