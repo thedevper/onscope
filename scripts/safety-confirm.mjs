@@ -150,16 +150,22 @@ function orchestrated(sid) {
 
 export function confirmPrompt(input) {
   const sid = input?.session_id;
-  // Any prompt clears the session's pending request; the read-modify-write holds the pending lock.
-  const entry = withLock(pendingPath(), () => {
-    const p = pending();
-    const e = p.sessions[sid];
-    if (!e?.request) return undefined;
-    delete p.sessions[sid];
-    save(p);
-    return e;
-  });
-  if (!entry) return;
+  const entry = withLock(pendingPath(), () => pending().sessions[sid]);
+  if (!entry?.request) return;
+  // Any prompt clears the session's pending request, but only after the mark is written: set waits while
+  // the request is pending, so clearing first would let it give up in the window before the mark lands.
+  try {
+    record(entry, sid, input);
+  } finally {
+    withLock(pendingPath(), () => {
+      const p = pending();
+      delete p.sessions[sid];
+      save(p);
+    });
+  }
+}
+
+function record(entry, sid, input) {
   const r = entry.request;
   const reply = lastReply(input.transcript_path);
   if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;

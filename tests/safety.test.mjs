@@ -745,3 +745,23 @@ test('a switch that is set but unconfirmed can be confirmed again: no "already" 
   // Set and confirmed: still the short-circuit.
   assert.match(safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', repo).stdout, /already auto/);
 });
+
+test('set still gets its yes while the prompt hook is slow between clearing the request and writing the mark', async () => {
+  const { repo, key, env, safetyCli } = sandbox();
+  const session = 'test-session-slowmark';
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const pre = arm(env, args, session);
+  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+  const setting = new Promise((resolve) => {
+    let err = '';
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'], { env: { PATH: process.env.PATH, ...env } });
+    p.stderr.on('data', (c) => (err += c));
+    p.on('close', (code) => resolve({ code, err }));
+  });
+  await new Promise((r) => setTimeout(r, 300)); // set is polling
+  const slow = { ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'slow-transcript-read.mjs')}` };
+  assert.equal(say(slow, session, 'yes', transcript(pre.stdout)).code, 0);
+  const res = await setting;
+  assert.equal(res.code, 0, res.err);
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
+});
