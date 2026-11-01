@@ -30,16 +30,29 @@ const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /produc
 
 export const safetyPath = () => join(dataDir(), 'safety.json');
 
-// A missing or unparseable safety.json counts as empty: every line at its default. One that cannot be
-// read (EACCES, EPERM) throws "could not be read (<code>)": it never reads as empty.
+const EMPTY = () => ({ version: 1, switches: {}, log: [] });
+// For set: a missing safety.json is empty, but one that cannot be read, does not parse or has the wrong
+// shape throws (codes EACCES, EPERM, EPARSE, ESHAPE), because the write that follows would replace it
+// and wipe every switch and the log.
+export function readSafetyStrict() {
+  const s = readJsonStrict(safetyPath());
+  if (s === undefined) return EMPTY();
+  if (!s || typeof s !== 'object' || !s.switches || typeof s.switches !== 'object' || Array.isArray(s.switches) || !Array.isArray(s.log)) {
+    throw Object.assign(new Error(`${safetyPath()} has the wrong shape (it must hold "switches" and "log")`), { code: 'ESHAPE' });
+  }
+  return s;
+}
+
+// For readers (show, effective): a missing, unparseable or wrong-shape safety.json counts as empty, every
+// line at its default, which is the safe value. One that cannot be read (EACCES, EPERM) throws
+// "could not be read (<code>)": it never reads as empty.
 export function readSafety() {
   try {
-    const s = readJsonStrict(safetyPath());
-    if (s && typeof s.switches === 'object' && Array.isArray(s.log)) return s;
+    return readSafetyStrict();
   } catch (err) {
-    if (err.code !== 'EPARSE') throw err;
+    if (err.code !== 'EPARSE' && err.code !== 'ESHAPE') throw err;
   }
-  return { version: 1, switches: {}, log: [] };
+  return EMPTY();
 }
 
 function readSettings() {
@@ -282,7 +295,7 @@ function set(args, write, key) {
   }
   let state;
   try {
-    state = readSafety();
+    state = readSafetyStrict();
   } catch (err) {
     console.error(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
     process.exit(2);

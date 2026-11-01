@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -594,4 +594,21 @@ test('a used mark cannot be replayed: not by a later copy of its log entry, and 
   show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
   assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' }, 'an entry earlier than the mark does not count');
   assert.ok(load(marksFile).marks.some((m) => m.used));
+});
+
+test('set refuses to overwrite a safety.json that does not parse or has the wrong shape; show still reads it as empty', () => {
+  const { repo, safetyFile, settingsFile, safetyCli } = sandbox({ settings: { model: 'opus' } });
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
+  const settingsBefore = readFileSync(settingsFile, 'utf8');
+  for (const [broken, why] of [['{"version": 1, "switches": {"global": {"push": "auto"}', /not valid JSON/], ['{"switches": 1, "log": []}', /wrong shape|does not hold/]]) {
+    writeFileSync(safetyFile, broken);
+    for (const argv of [['set', 'push', 'ask', '--scope', 'global', '--yes'], ['preview', 'push', 'auto', '--scope', 'global']]) {
+      const res = safetyCli(...argv);
+      assert.equal(res.code, 2, `${argv[0]}: ${res.stdout}${res.stderr}`);
+      assert.match(res.stderr, why);
+    }
+    assert.equal(readFileSync(safetyFile, 'utf8'), broken, 'the file is left as it was');
+    assert.equal(safetyCli('show', '--cwd', repo).code, 0, 'show reads it as empty');
+  }
+  assert.equal(readFileSync(settingsFile, 'utf8'), settingsBefore);
 });
