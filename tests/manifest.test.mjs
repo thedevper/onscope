@@ -21,9 +21,10 @@ test('marketplace lists onscope at ./ and rodu from its own repo', () => {
   assert.equal(byName.onscope.dependencies, undefined);
 });
 
-test('package.json has no dependencies and runs node --test', () => {
+test('package.json has no dependencies; npm test runs the node tests and the mod tests', () => {
   const p = json('package.json');
   assert.equal(p.dependencies, undefined);
   assert.equal(p.devDependencies, undefined);
-  assert.equal(p.scripts.test, 'node --test tests/*.test.mjs');
+  assert.equal(p.scripts['test:node'], 'node --test tests/*.test.mjs');
+  assert.equal(p.scripts.test, 'node --test tests/*.test.mjs && claude plugin test .');
 });

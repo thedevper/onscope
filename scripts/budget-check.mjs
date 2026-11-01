@@ -1,7 +1,7 @@
 // Budgets B2-B7 from budgets.md, counted from the repo. Prints one table and always exits 0:
 // every budget only warns. B1 (startup tokens) comes from the benchmark smoke run, not from here.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { pluginRoot } from './lib/paths.mjs';
 
 const root = process.argv[2] || pluginRoot();
@@ -61,7 +61,7 @@ for (const [event, groups] of Object.entries(hooks)) {
 }
 row('B4', 'hooks (entries / blocking)', '≤ 8 / ≤ 2', `${handlers} / ${blocking}`, handlers <= 8 && blocking <= 2);
 
-const mods = files('mods', (n) => n.endsWith('.tsx')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
+const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);
 
 const skills = files('skills', (n) => n === 'SKILL.md');
