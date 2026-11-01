@@ -642,3 +642,28 @@ test('set --yes with an unusable marks file prints the refusal once, not at ever
   assert.equal(res.code, 2);
   assert.equal(res.stderr.split('not valid JSON').length - 1, 1, res.stderr);
 });
+
+test('every read-modify-write of safety.pending.json runs under its lock', () => {
+  const { repo, env, home } = sandbox();
+  const pendingFile = join(home, 'config', 'onscope', 'safety.pending.json');
+  const lock = `${pendingFile}.lock`;
+  const held = { ...env, ONSCOPE_LOCK_WAIT_MS: '300' };
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  // note and propose: with the lock held, the hook records nothing and preview proposes nothing.
+  mkdirSync(join(pendingFile, '..'), { recursive: true });
+  writeFileSync(lock, `${process.pid} held-by-the-test`);
+  hookSees(held, 'test-session-lock', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
+  assert.equal(existsSync(pendingFile), false, 'note wrote while the lock was held');
+  assert.equal(node('safety.mjs', held, ['preview', ...args]).code, 2);
+  rmSync(lock);
+  // confirmPrompt and takeMark: with the lock held, the entry and the token stay where they are.
+  const pre = arm(env, args, 'test-session-lock');
+  assert.equal(pre.code, 0, pre.stderr);
+  hookSees(env, 'test-session-lock', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+  const before = readFileSync(pendingFile, 'utf8');
+  writeFileSync(lock, `${process.pid} held-by-the-test`);
+  say(held, 'test-session-lock', 'yes', transcript(pre.stdout));
+  assert.equal(readFileSync(pendingFile, 'utf8'), before, 'confirmPrompt changed it while the lock was held');
+  assert.notEqual(node('safety.mjs', held, ['set', ...args, '--yes']).code, 0);
+  assert.equal(readFileSync(pendingFile, 'utf8'), before, 'takeMark changed it while the lock was held');
+});

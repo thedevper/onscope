@@ -79,26 +79,27 @@ export function note(input) {
   const cmds = shellWords(command);
   const w = cmds[0]?.w.map((x) => x.t) ?? [];
   if (cmds.length !== 1 || w[0] !== 'node' || basename(w[1] ?? '') !== 'safety.mjs' || !/^(preview|set)$/.test(w[2] ?? '')) return;
-  let p;
   try {
-    p = pending();
-  } catch {
-    return; // unreadable from here: the hook records nothing, and preview says why
-  }
-  if (w[2] === 'preview') p.sessions[sid] = { armed: Date.now(), args: argsKey(w.slice(3)) };
-  else p.sets[argsKey(w.slice(3))] = { session: sid, at: Date.now() };
-  save(p);
+    withLock(pendingPath(), () => {
+      const p = pending();
+      if (w[2] === 'preview') p.sessions[sid] = { armed: Date.now(), args: argsKey(w.slice(3)) };
+      else p.sets[argsKey(w.slice(3))] = { session: sid, at: Date.now() };
+      save(p);
+    });
+  } catch {} // unreadable or locked from here: the hook records nothing, and preview says why
 }
 
 // True when a session armed this preview (same words) in the last minute, so that session's next
 // prompt can confirm it.
 export function propose(request, args) {
-  const p = pending();
-  const [sid] = Object.entries(p.sessions).filter(([, e]) => e.args === args && Date.now() - e.armed < 60_000).sort(([, a], [, b]) => b.armed - a.armed)[0] ?? [];
-  if (!sid) return false;
-  p.sessions[sid] = { ...p.sessions[sid], request, at: Date.now() };
-  save(p);
-  return true;
+  return withLock(pendingPath(), () => {
+    const p = pending();
+    const [sid] = Object.entries(p.sessions).filter(([, e]) => e.args === args && Date.now() - e.armed < 60_000).sort(([, a], [, b]) => b.armed - a.armed)[0] ?? [];
+    if (!sid) return false;
+    p.sessions[sid] = { ...p.sessions[sid], request, at: Date.now() };
+    save(p);
+    return true;
+  });
 }
 
 const YES = new Set(['yes', 'y', 'yep', 'yeah', 'ok', 'okay', 'sure', 'confirm', 'confirmed', 'apply', 'apply it', 'do it', 'go ahead', 'yes please', 'ใช่', 'ยืนยัน', 'ตกลง', 'โอเค', 'ได้', 'ได้เลย', 'เอา', 'เอาเลย']);
@@ -149,11 +150,16 @@ function orchestrated(sid) {
 
 export function confirmPrompt(input) {
   const sid = input?.session_id;
-  const p = pending();
-  const entry = p.sessions[sid];
-  if (!entry?.request) return;
-  delete p.sessions[sid];
-  save(p);
+  // Any prompt clears the session's pending request; the read-modify-write holds the pending lock.
+  const entry = withLock(pendingPath(), () => {
+    const p = pending();
+    const e = p.sessions[sid];
+    if (!e?.request) return undefined;
+    delete p.sessions[sid];
+    save(p);
+    return e;
+  });
+  if (!entry) return;
   const r = entry.request;
   const reply = lastReply(input.transcript_path);
   if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
@@ -175,11 +181,16 @@ export function confirmPrompt(input) {
 // UserPromptSubmit hook runs async). Undefined when there is no token or no yes from that session.
 const UNUSABLE = Symbol('unusable marks file');
 export function takeMark(request, args) {
-  const p = pending();
-  const token = p.sets[args];
+  const token = withLock(pendingPath(), () => {
+    const p = pending();
+    const t = p.sets[args];
+    if (t) {
+      delete p.sets[args];
+      save(p);
+    }
+    return t;
+  });
   if (!token) return undefined;
-  delete p.sets[args];
-  save(p);
   if (!(Date.now() - token.at < 60_000)) return undefined;
   const until = Date.now() + 3000;
   for (;;) {
