@@ -44,15 +44,18 @@ export async function editsOf($: Fs, root: string, session: string): Promise<str
   return [...out]
 }
 
-// The newest modification time among the session's journal files, any date, any domain (0 if none).
-export async function journalMtime($: Fs, root: string, session: string): Promise<number> {
-  const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`)
-  let latest = 0
+// The newest modification time of each session's journal files, any date, any domain, keyed by the
+// session slug of the file name (lib/threads.ts sessionSlug).
+export async function journalTimes($: Fs, root: string): Promise<Map<string, number>> {
+  const out = new Map<string, number>()
   for (const domain of await $.fs.list(`${root}/domains`).catch(() => [])) {
     if (domain.kind !== 'dir') continue
-    for (const f of await $.fs.list(`${root}/domains/${domain.name}/journal`).catch(() => [])) if (f.kind === 'file' && mine.test(f.name)) latest = Math.max(latest, f.mtimeMs)
+    for (const f of await $.fs.list(`${root}/domains/${domain.name}/journal`).catch(() => [])) {
+      const slug = f.kind === 'file' ? /^\d{4}-\d{2}-\d{2}-(.+)\.md$/.exec(f.name)?.[1] : undefined
+      if (slug) out.set(slug, Math.max(out.get(slug) ?? 0, f.mtimeMs))
+    }
   }
-  return latest
+  return out
 }
 
 export type Scope = { name: string; owns: boolean; edited: number; inside: number; outside: string[] }

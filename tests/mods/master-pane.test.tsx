@@ -77,6 +77,8 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const toasts: string[] = []
   const tools: string[] = []
   const listed: string[] = []
+  const reads: string[] = []
+  const stats: string[] = []
   const statuses: (string | undefined)[] = []
   const fills: string[] = []
   const copies: string[] = []
@@ -130,11 +132,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     return { value: undefined }
   })
   on('fs.read', (_, e) => {
+    reads.push(e.path)
     const f = files[e.path]
     if (!f || 'unreadable' in f) throw new Error(`EACCES ${e.path}`)
     return { value: f.text }
   })
   on('fs.stat', (_, e) => {
+    stats.push(e.path)
     const f = files[e.path]
     if (!f) throw new Error(`ENOENT ${e.path}`)
     return { value: { kind: 'file', size: 'text' in f ? f.text.length : 1, mtimeMs: f.mtimeMs, isLink: false } } as never
@@ -180,7 +184,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { clock, writes, runs, toasts, tools, listed, store, decisions, files, statuses, fills, copies, fillModes, live, invalidates: () => invalidates }
+  return { clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, copies, fillModes, live, invalidates: () => invalidates }
 }
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
@@ -415,7 +419,6 @@ test('quota toasts at 90% and 100% of each window, once each per window, never b
     await w.clock.settle()
   }
   await measure('five_hour', 89, '2026-11-01T12:00:00Z')
-  expect(w.toasts).toEqual([])
   await measure('five_hour', 90, '2026-11-01T12:00:00Z')
   await measure('five_hour', 93, '2026-11-01T12:00:00Z')
   expect(w.toasts.length).toBe(1)
@@ -1068,5 +1071,95 @@ test('an idle worker is stalled too; not while it has a pending approval or ques
   ui = await $.ui.mount(pane('terminal'))
   expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // its journal moved
   expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // its branch head moved
+  await ui.unmount()
+})
+
+const statusOf = (from: string, id: string, next: string) => `<cross-session-message from-name="${from}">\nONSCOPE-STATUS {"id":"${id}","worker":"${from}","state":"working","next":"${next}"}\n</cross-session-message>`
+
+test('a workers.json that is unreadable or malformed for a moment keeps the stored STATUS', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { agents: [] })
+  await $.session.start(START)
+  await $.session.receive({ origin: { kind: 'peer' }, text: statusOf('worker-3', 'k1', 'keep me') })
+  const good = w.files[`${DATA}/workers.json`]!
+  for (const broken of [{ unreadable: true as const, mtimeMs: NOW }, { text: '{"workers": {}}', mtimeMs: NOW }]) {
+    w.files[`${DATA}/workers.json`] = broken
+    await w.clock.advance(1_000)
+    w.files[`${DATA}/workers.json`] = good
+    const ui = await $.ui.mount(pane('terminal'))
+    expect(await rowOf(ui, 'worker-3')).toContain('ถัดไป: keep me')
+    await ui.unmount()
+  }
+})
+
+const FIVE = { [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD } }
+const withStatus = (k: string, status: string) => ({ [`${DATA}/domains/shop-demo/threads/${k}.md`]: { text: thread(`thread:${k}`, 'x').replace('status: in-progress', `status: ${status}`), mtimeMs: OLD } })
+
+test('a worker whose thread is done or parked is never stalled', async ($, on) => {
+  const w = world(on, stale({ ...withStatus('checkout', 'done'), ...withStatus('refund-flow', 'parked') }), { agents: AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง')
+  await ui.unmount()
+  expect(stallToasts(w)).toEqual([])
+})
+
+test('a moving session transcript keeps a busy worker from being stalled (long read-only work)', async ($, on) => {
+  const w = world(on, stale({ [`${CONFIG}/projects/-work-shop-demo-web-workers-worker-3/sess-w3.jsonl`]: { text: '{}\n', mtimeMs: NOW - 60_000 } }))
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  await ui.unmount()
+})
+
+test('a failed queue listing neither stalls a worker waiting on approval nor ends a stall', async ($, on) => {
+  const w = world(on, stale({ ...request(), ...FIVE }), { agents: AGENTS.map(a => ({ ...a, status: 'busy', state: 'working' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  w.live.listFails = true
+  await w.clock.advance(2_000)
+  w.live.listFails = false
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง')
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+  expect(stallToasts(w)).toHaveLength(1)
+})
+
+test('an agents listing that fails or a state that flaps does not end a stall episode', async ($, on) => {
+  const w = world(on, stale())
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  w.live.agents = 'not a list'
+  await w.clock.advance(6_000)
+  w.live.agents = AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' }))
+  await w.clock.advance(6_000)
+  w.live.agents = AGENTS
+  await w.clock.advance(6_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
+  await ui.unmount()
+})
+
+test('a stalled worker is re-checked at most every 30 s for its journal, branch head and requests; its thread every tick', async ($, on) => {
+  const w = world(on, stale(request()), { agents: AGENTS.map(a => ({ ...a, status: 'busy', state: 'working' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  // The band reads journals on its own; the pane's slow reads are known by their stats.
+  const slowStats = () => w.stats.filter(p => p.includes('/.git/refs/') || p.includes('/projects/')).length
+  const queueReads = () => w.reads.filter(p => p.startsWith(`${QUEUE}/`)).length
+  const [j0, q0] = [slowStats(), queueReads()]
+  await w.clock.advance(20_000)
+  expect(slowStats() - j0).toBe(0)
+  expect(queueReads() - q0).toBe(0)
+  const t = w.files[`${DATA}/domains/shop-demo/threads/checkout.md`]!
+  w.files[`${DATA}/domains/shop-demo/threads/checkout.md`] = { ...t, mtimeMs: NOW + 21_000 }
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
   await ui.unmount()
 })

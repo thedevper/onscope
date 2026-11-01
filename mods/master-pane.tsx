@@ -21,10 +21,10 @@ import type { EngineInterface, Next, Register, RenderSurface, SessionRateLimit, 
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { editsOf, journalMtime, scopeOf } from './lib/scope'
+import { editsOf, journalTimes, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { checkMark, listThreads } from './lib/threads'
+import { checkMark, listThreads, sessionSlug } from './lib/threads'
 import type { Thread } from './lib/threads'
 
 const PANE = 'onscope-master'
@@ -41,6 +41,7 @@ const MAX_CARDS = 20
 const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
 const STALL_MINUTES = 15 // a worker unchanged this long is stalled; broker.json stallMinutes (1 to 1440) overrides
+const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, transcript) are read at most this often per worker
 
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
@@ -73,8 +74,9 @@ const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิ
 const statuses = new Map<string, Status>()
 const seenStatus = new Set<string>()
 const toastedRequests = new Set<string>()
-const stalls = new Map<string, number>() // stalled worker -> minutes since its last change
-const stallToasted = new Set<string>() // workers already toasted in their current stall episode
+const stalls = new Map<string, number>() // stalled worker -> its last change when the episode began (toasted once)
+const slow = new Map<string, { at: number; checked: number }>() // newest slow-signal change per worker, and when it was read
+let pendingMemo: { sig: string; keys: Set<string> } | undefined // `${session} ${worker}` with a request, per queue listing
 let seenLoaded = false
 const quotaThisLoad = new Set<string>() // windows with no reset time: toasted once per load, never stored
 let quotaChain: Promise<unknown> = Promise.resolve()
@@ -116,8 +118,12 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
 }
 
 async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | string> {
-  const text = await $.fs.read(`${D}/workers.json`).catch(() => undefined)
+  const path = `${D}/workers.json`
+  // Only a file that is not there is an empty registry: one that cannot be read is a problem, so
+  // nothing is pruned on its account.
+  const text = await $.fs.read(path).catch(async () => ((await $.fs.exists(path).catch(() => true)) ? null : undefined))
   if (text === undefined) return []
+  if (text === null) return 'อ่าน workers.json ไม่ได้'
   try {
     const reg = JSON.parse(text) as { workers?: unknown }
     if (!Array.isArray(reg.workers)) return 'workers.json เสียรูป'
@@ -171,7 +177,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     return {
       name: w.name,
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
-      stalled: stalls.get(w.name),
+      stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
       asking: Boolean(thread?.waitingOnOwner),
       destination: clean(thread?.destination ?? ''),
@@ -362,25 +368,68 @@ async function stallLimitMs($: EngineInterface, D: string): Promise<number> {
   return (typeof n === 'number' && n >= 1 && n <= 1440 ? n : STALL_MINUTES) * 60_000
 }
 
-// Minutes since an idle or working worker last changed its thread, journal or branch head, once that
-// passes the limit and nothing of it waits for the owner (an approval card, a question); else
-// undefined. Cheapest reads first: each later one runs only while the worker still looks stale.
-async function stalledFor($: EngineInterface, D: string, w: Worker, state: string, thread: Thread | undefined, stems: string[], now: number, limit: () => Promise<number>) {
-  if (!w.session || !WORKER_NAME.test(w.name) || !(state === 'idle' || isBusy(state)) || thread?.waitingOnOwner) return undefined
-  let last = Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0)
-  const clone = absDir(w.worktree)
-  const reads = [
-    async () => (clone ? await $.fs.stat(`${clone}/.git/refs/heads/onscope/${w.name}`).then(st => st.mtimeMs, () => 0) : 0),
-    () => journalMtime($, D, w.session as string),
-  ]
-  if (now - last < (await limit())) return undefined
-  for (const read of reads) if (now - (last = Math.max(last, await read())) < (await limit())) return undefined
+// The requests in the queue as `${session} ${worker}`, parsed again only when the listing changes.
+async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
+  const sig = [...stems].sort().join()
+  if (pendingMemo?.sig === sig) return pendingMemo.keys
+  const keys = new Set<string>()
   for (const stem of stems) {
     const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
     const req = typeof text === 'string' ? parseRequest(stem, text) : undefined
-    if (req && typeof req !== 'string' && req.session === w.session && req.worker === w.name) return undefined
+    if (req && typeof req !== 'string') keys.add(`${req.session} ${req.worker}`)
   }
-  return Math.floor((now - last) / 60_000)
+  pendingMemo = { sig, keys }
+  return keys
+}
+
+// Stalled workers (docs/formats.md, Master pane). An episode begins when an idle, working, busy or
+// running worker has not changed for the limit and nothing of it waits for the owner; it raises one
+// toast. It ends only when a change signal moves past the episode's start, a request or question
+// appears, the thread is done or parked, or the worker leaves the registry, never because the agents
+// state is unknown. The cheap signals (start, thread) are read every tick; the slow ones at most every
+// RECHECK_MS, and always afresh before an episode begins.
+async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], live: Agent[], stems: Set<string>, now: number) {
+  let limitMs: number | undefined
+  const limit = async () => (limitMs ??= await stallLimitMs($, D))
+  let journals: Map<string, number> | undefined
+  const pending = await pendingOf($, D, stems)
+  const config = D.slice(0, -'/onscope'.length)
+  const slowRead = async (w: Worker, session: string) => {
+    const clone = absDir(w.worktree)
+    const mtime = (path: string) => $.fs.stat(path).then(st => st.mtimeMs, () => 0)
+    const head = clone ? await mtime(`${clone}/.git/refs/heads/onscope/${w.name}`) : 0
+    const transcript = clone && /^[A-Za-z0-9-]{1,100}$/.test(session) ? await mtime(`${config}/projects/${clone.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`) : 0
+    journals ??= await journalTimes($, D)
+    const s = { at: Math.max(head, transcript, journals.get(sessionSlug(session)) ?? 0), checked: now }
+    slow.set(w.name, s)
+    return s
+  }
+  for (const w of list) {
+    const thread = threads.find(t => w.thread && t.id === w.thread)
+    const session = w.session
+    if (!session || !WORKER_NAME.test(w.name) || thread?.waitingOnOwner || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
+      stalls.delete(w.name)
+      continue
+    }
+    let last = Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0)
+    const began = stalls.get(w.name)
+    if (began !== undefined) {
+      const s = slow.get(w.name)
+      if (last <= began) last = Math.max(last, (!s || now - s.checked >= RECHECK_MS ? await slowRead(w, session) : s).at)
+      if (last > began) stalls.delete(w.name)
+      continue
+    }
+    const agent = live.find(a => a.sessionId === session)
+    const state = agent?.state ?? agent?.status ?? ''
+    if (!(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    const s = slow.get(w.name)
+    if (s && now - s.checked < RECHECK_MS && now - Math.max(last, s.at) < (await limit())) continue
+    last = Math.max(last, (await slowRead(w, session)).at)
+    if (now - last < (await limit())) continue
+    stalls.set(w.name, last)
+    $.ui.toast(`⚠ onscope: ${w.name} ค้าง ${Math.floor((now - last) / 60_000)} นาที ไม่มีอะไรเปลี่ยน (/master)`)
+  }
+  for (const k of [...stalls.keys(), ...slow.keys()]) if (!list.some(w => w.name === k)) (stalls.delete(k), slow.delete(k))
 }
 
 // Background work: a queue listing each second and the agents listing on its own TTL; a change
@@ -421,26 +470,8 @@ async function tickNow($: EngineInterface) {
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
   }
   const threads = await listThreads($).catch(() => [] as Thread[])
-  // Stalled workers: one toast per stall episode; a change (or leaving the registry) ends it.
-  const now = await $.clock.now()
-  let limitMs: number | undefined
-  const limit = async () => (limitMs ??= await stallLimitMs($, D))
-  const listedWorkers = typeof reg === 'string' ? undefined : reg
-  for (const w of listedWorkers ?? []) {
-    const agent = live.list.find(a => w.session && a.sessionId === w.session)
-    const m = await stalledFor($, D, w, agent?.state ?? agent?.status ?? '', threads.find(t => w.thread && t.id === w.thread), [...stems], now, limit)
-    if (m === undefined) {
-      stalls.delete(w.name)
-      stallToasted.delete(w.name)
-      continue
-    }
-    stalls.set(w.name, m)
-    if (!stallToasted.has(w.name)) {
-      stallToasted.add(w.name)
-      $.ui.toast(`⚠ onscope: ${w.name} ค้าง ${m} นาที ไม่มีอะไรเปลี่ยน (/master)`)
-    }
-  }
-  if (listedWorkers) for (const k of [...stalls.keys(), ...stallToasted]) if (!listedWorkers.some(w => w.name === k)) (stalls.delete(k), stallToasted.delete(k))
+  // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live.list, stems, await $.clock.now())
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
