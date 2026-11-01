@@ -127,6 +127,16 @@ test('starts the worker with the planned command line in its own worktree, witho
   assert.match(res.stdout, /started worker-1/);
 });
 
+test('the session name given to claude --bg is the workers.json name (the master pane checks STATUS senders by it)', () => {
+  const s = setup();
+  const res = run(s, [...withOwns('api/refunds/**').map((a, i, all) => (all[i - 1] === '--name' ? 'refund-2' : a))]);
+  assert.equal(res.code, 0, res.stderr);
+  const bg = bgCall(s);
+  const name = bg.argv[bg.argv.indexOf('--name') + 1];
+  assert.equal(name, 'refund-2');
+  assert.deepEqual(workers(s).map((w) => w.name), [name]);
+});
+
 test('the brief carries the destination, domain, thread id and owned files', () => {
   const s = setup();
   assert.equal(run(s, BASE).code, 0);

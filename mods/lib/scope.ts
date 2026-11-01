@@ -1,0 +1,60 @@
+// The ON SCOPE strip's data: the files a worker session edited (its journal `edit` lines, any
+// date, any domain) against the worker's `owns` globs from workers.json. Reads only.
+// shortcut: owns stands in for the destination's own file list; when V4-24 adds a "destination
+// files" line to threads, compare against that line instead.
+import type { EngineInterface } from 'claude-code'
+
+import { sessionSlug } from './threads'
+
+type Fs = Pick<EngineInterface, 'fs'>
+
+// The --owns glob rule of skills/master/scripts/worker.mjs (ownsMatcher), kept identical:
+// **/ any folders or none, ** anything, * a name part, ? one character; comma or space separated.
+const GLOB: Record<string, string> = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' }
+export function ownsMatcher(owns: string): (path: string) => boolean {
+  const res = owns
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map(g => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, m => GLOB[m] ?? m)}$`))
+  return f => res.some(re => re.test(f))
+}
+
+const cache = new Map<string, { mtimeMs: number; size: number; edits: string[] }>()
+
+// Every distinct path the session's journal files record as edited.
+export async function editsOf($: Fs, root: string, session: string): Promise<string[]> {
+  const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`)
+  const out = new Set<string>()
+  for (const domain of await $.fs.list(`${root}/domains`).catch(() => [])) {
+    if (domain.kind !== 'dir') continue
+    const dir = `${root}/domains/${domain.name}/journal`
+    for (const f of await $.fs.list(dir).catch(() => [])) {
+      if (f.kind !== 'file' || !mine.test(f.name)) continue
+      const path = `${dir}/${f.name}`
+      let hit = cache.get(path)
+      if (hit?.mtimeMs !== f.mtimeMs || hit.size !== f.size) {
+        const text = await $.fs.read(path).catch(() => undefined)
+        if (typeof text !== 'string') continue
+        hit = { mtimeMs: f.mtimeMs, size: f.size, edits: [...text.matchAll(/^\d\d:\d\d edit\s+(.+)$/gm)].map(m => (m[1] ?? '').trim()) }
+        cache.set(path, hit)
+      }
+      for (const e of hit.edits) out.add(e)
+    }
+  }
+  return [...out]
+}
+
+export type Scope = { name: string; owns: boolean; edited: number; inside: number; outside: string[] }
+
+// One worker's standing: how many edited files fall inside its owns. A path outside the clone is
+// outside by definition and is shown whole; one inside is shown relative to the clone.
+export function scopeOf(name: string, owns: string | null | undefined, clone: string | undefined, edits: string[]): Scope {
+  if (!owns) return { name, owns: false, edited: edits.length, inside: 0, outside: [] }
+  const match = ownsMatcher(owns)
+  const outside: string[] = []
+  for (const e of edits) {
+    const rel = clone && e.startsWith(`${clone}/`) ? e.slice(clone.length + 1) : undefined
+    if (!rel || !match(rel)) outside.push(rel ?? e)
+  }
+  return { name, owns: true, edited: edits.length, inside: edits.length - outside.length, outside }
+}

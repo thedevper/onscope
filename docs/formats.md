@@ -101,7 +101,7 @@ session: <session slug that last wrote it>
 owner: <session slug that owns it>   # one owner at a time; others append to ## Notes unless they take it
 nodes: [table:orders, service:payment]
 updated: 2026-10-31T14:02
-waiting_on_owner: null     # or one line: the question or approval a worker is waiting for
+waiting_on_owner: null     # or one line: the question or approval a worker is waiting for; may end with [option | option]
 ---
 # Refund flow
 **Destination:** a customer can request a refund, and admin approves it in one click.
@@ -227,11 +227,20 @@ One switch per safety line, per scope, plus a log of every change.
   "expires": "2026-11-01T10:25:00+07:00"
 }
 ```
+- **Decision write** (mods/master-pane.tsx `decide()`, the only writer): a temp file `queue/.<id>.<random>.tmp`, then `/bin/link <tmp> <id>.decision` (link(2): refuses any existing file or directory, so a decision is never replaced), then the temp file is removed. The request is re-read at the press: its `id`, `nonce` and `expires` must match the card that was drawn.
 - **Decision** (written only by a button press in the pane): exactly `allow <nonce>`, with or without one newline, allows. Any other content (`deny`, a bare `allow`, another nonce) denies. An empty file is a write in progress: the broker waits for the next poll. The nonce is a layer against stale or guessed decisions, not a boundary; the boundary is the master sandbox.
 - **Answer:** `{behavior: "allow"}` or `{behavior: "deny", message}`, never `updatedPermissions`, so an allow never adds a rule and the next request waits for the owner again.
 - **Timeout:** no decision before `expires` → deny, and the worker records "waiting for approval" in its thread (`waiting_on_owner`).
 - **Failures:** for a listed or marked session any error (bad `broker.json`, a registry that cannot be read, a marked session with no entry) is answered deny, never allow and never exit 2: a bg worker has no one at its native dialog.
 - The broker removes both files after it answers, or when it is killed. At each request it sweeps old requests: both the recorded `expires` must be past and the file must be older than it, so a clock jump never sweeps a live one.
+
+## Master pane (mods/master-pane.tsx)
+Shown only in the master session: `ONSCOPE_MASTER` equals `D` and `ONSCOPE_CLAIM` is empty. It runs in the engine, not the master sandbox, so it reads `D/queue`, which the sandbox read-denies.
+- **Cards:** one per request in `queue/`, at most 20 drawn, the rest counted. The whole command is drawn wrapped, with control and bidi characters removed; a command over 2000 characters, or one that held hidden characters, counts as destructive. A destructive request has no primary button: Allow needs a second press on the drawn confirm, at least 500 ms later. Allow has no hotkey; Deny keeps `2`.
+- **Questions:** a thread's `waiting_on_owner` ending in `[a | b]` gives one button per option. A press only puts `ตอบ <worker>: <option>` in the prompt box (appended when it holds text); it never sends.
+- **Worker status message:** a peer message whose body has a line `ONSCOPE-STATUS {"id","worker","state","next"}` is taken by the pane when the outer `<cross-session-message from-name>` equals `worker` and that name is in `workers.json`. A message that is only that line is consumed; otherwise the line is removed and the rest reaches the master model. Deduped by `id`. Known limit: workers do not send it yet (brief.md does not ask them to); rows come from `claude agents --json` and the threads.
+- **Status line:** `mods/lib/status.ts` composes the plugin's one status line from named parts (band `save`, pane `master`).
+- **`$.store` keys:** `masterPaneQuotaToasts` (quota toasts done, per window, last 40), `masterPaneTheme` (`amber` | `default`, set with `/master theme`), `masterPaneSeenRequests` (request ids already toasted, last 200).
 
 ## Broker config: broker.json
 Read from the file, never from env (env does not reach hooks in `--bg` sessions). Written only by the owner from a normal session; the master cannot write `D`.

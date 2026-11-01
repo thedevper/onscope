@@ -1,0 +1,685 @@
+// Master pane (drafts/master-pane.md, drafts/master-design.md "Approval safety"): the workers'
+// pending permission requests as cards with อนุมัติ / ปฏิเสธ, their questions, one row per worker,
+// the ON SCOPE strip and the quota header (Svg rings on desktop, text on the terminal).
+//
+// Only a person's press decides. The one function that writes a decision, decide(), is called only
+// from a Button's onPress. No tool is registered, the /master command only opens the pane or sets
+// the theme, and no hook or timer writes anything to the queue: tests/mods/master-pane.test.tsx
+// and tests/master-pane-writers.test.mjs hold that. Fails closed: a request that cannot be read
+// or parsed, or has no valid nonce, gets ปฏิเสธ only; a destructive one gets no primary button and
+// its อนุมัติ takes a second press. A question's option only fills the prompt box: the person
+// still sends it, and the master model forwards it.
+//
+// The mod runs in the engine, not in the master's Bash sandbox, so $.fs reads D/queue although
+// the master's shell cannot (docs/formats.md, Master settings). Checked live 2026-11-01: a probe
+// mod read a file in a --settings sandbox denyRead folder where Bash `cat` got "Operation not
+// permitted", and $.env.get read an env value set by --settings.
+//
+// Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
+import type { EngineInterface, Register, RenderSurface, SessionRateLimit, Timer } from 'claude-code'
+
+import { absDir, dataDir } from './lib/paths'
+import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
+import type { Request } from './lib/requests'
+import { editsOf, scopeOf } from './lib/scope'
+import type { Scope } from './lib/scope'
+import { setStatus } from './lib/status'
+import { checkMark, listThreads } from './lib/threads'
+import type { Thread } from './lib/threads'
+
+const PANE = 'onscope-master'
+const TITLE = 'onscope master'
+const POLL_MS = 1_000
+const AGENTS_TTL_MS = 5_000
+const QUOTA_KEY = 'masterPaneQuotaToasts'
+const THEME_KEY = 'masterPaneTheme'
+const SEEN_KEY = 'masterPaneSeenRequests'
+const CONFIRM_MS = 500 // a destructive confirm sooner than this after arming is ignored
+// Cards drawn at once: 20 of the longest subject stay well inside a drawing's 100,000-character
+// bound, past which the engine stops drawing (no Buttons for the tail). The rest are counted.
+const MAX_CARDS = 20
+const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
+const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
+
+type Card =
+  | { stem: string; req: Request; danger?: string; expired: boolean }
+  | { stem: string; error: string }
+type Question = { worker: string; repo: string; text: string; options: string[] }
+type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
+type Agent = { sessionId?: string; name?: string; status?: string; state?: string; waitingFor?: string }
+type Status = { state?: string; next?: string }
+type Row = { name: string; state: string; pending: string; waitingFor: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
+type View = 't' | 'b' | 'l'
+type Theme = 'default' | 'amber'
+
+// The colours of each theme. Default: theme keys, so the user's light or dark theme applies.
+// Amber (V5 in master-pane.md): one warm hue on every surface, picked with /master theme amber.
+const PALETTES = {
+  default: { accent: 'permission', ok: 'success', warn: 'warning', bad: 'error', dim: 'subtle', done: 'merged', idle: 'inactive', svg: ['#3fb950', '#d29922', '#f85149', '#8b949e'] },
+  amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
+} as const
+const AMBER_BACKDROP = '#1A1200'
+
+// Module state: a reload starts it over, which only forgets a view choice, an armed confirm (so a
+// destructive อนุมัติ needs two presses again) and decisions already written (their files remain).
+let view: View = 't'
+let theme: Theme | undefined // read from $.store on first draw
+const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive requests pressed once -> when
+const inFlight = new Set<string>() // stems whose press is still being handled
+const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
+const deciding = new Set<string>() // stems decide() is writing, marked before its first await
+const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิเสธแล้ว'>()
+const statuses = new Map<string, Status>()
+const seenStatus = new Set<string>()
+const toastedRequests = new Set<string>()
+let seenLoaded = false
+const quotaThisLoad = new Set<string>() // windows with no reset time: toasted once per load, never stored
+let quotaChain: Promise<unknown> = Promise.resolve()
+let ticking = false
+let quota: SessionRateLimit[] = []
+let agents: { at: number; list: Agent[]; error?: string } | undefined
+let poll: Timer | undefined
+let shownQueue = ''
+let shownAgents = ''
+
+// The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
+// no worker claim is set. Any other session draws no card and reads no queue.
+async function masterData($: EngineInterface): Promise<string | undefined> {
+  const D = await dataDir($)
+  const master = absDir(await $.env.get('ONSCOPE_MASTER'))
+  const claim = await $.env.get('ONSCOPE_CLAIM')
+  return D && master === D && !claim ? D : undefined
+}
+
+async function readCards($: EngineInterface, D: string, clones: Map<string, string | undefined>, now: number): Promise<Card[]> {
+  const entries = await $.fs.list(`${D}/queue`).catch(() => [])
+  const cards: Card[] = []
+  for (const e of entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.')).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const stem = e.name.slice(0, -5)
+    if (e.kind !== 'file') {
+      cards.push({ stem, error: 'คำขอไม่ใช่ไฟล์ธรรมดา' })
+      continue
+    }
+    const text = await $.fs.read(`${D}/queue/${e.name}`).catch(() => undefined)
+    if (typeof text !== 'string') {
+      cards.push({ stem, error: 'อ่านไฟล์คำขอไม่ได้' })
+      continue
+    }
+    const req = parseRequest(stem, text)
+    if (typeof req === 'string') cards.push({ stem, error: `แสดงคำขอไม่ได้: ${req}` })
+    else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`)), expired: req.expiresMs <= now })
+  }
+  return cards
+}
+
+async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | string> {
+  const text = await $.fs.read(`${D}/workers.json`).catch(() => undefined)
+  if (text === undefined) return []
+  try {
+    const reg = JSON.parse(text) as { workers?: unknown }
+    if (!Array.isArray(reg.workers)) return 'workers.json เสียรูป'
+    return reg.workers.filter((w): w is Worker => Boolean(w) && typeof (w as Worker).name === 'string')
+  } catch {
+    return 'workers.json ไม่ใช่ JSON'
+  }
+}
+
+async function readAgents($: EngineInterface, now: number) {
+  if (agents && now - agents.at < AGENTS_TTL_MS) return agents
+  const configured = absDir(await $.env.get('ONSCOPE_CLAUDE'))
+  try {
+    const r = await $.process.run([configured ?? 'claude', 'agents', '--json'], { timeoutMs: 5_000 })
+    const list = r.exitCode === 0 ? (JSON.parse(r.stdout) as unknown) : undefined
+    agents = Array.isArray(list) ? { at: now, list: list as Agent[] } : { at: now, list: [], error: 'claude agents --json ล้มเหลว' }
+  } catch {
+    agents = { at: now, list: [], error: 'claude agents --json ล้มเหลว' }
+  }
+  return agents
+}
+
+// A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`.
+export function parseQuestion(line: string): { text: string; options: string[] } {
+  const m = /^(.*?)\s*\[([^\]]*)\]\s*$/.exec(line)
+  if (!m) return { text: line, options: [] }
+  return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6) }
+}
+
+type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
+
+async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
+  const now = await $.clock.now()
+  const reg = await readWorkers($, D)
+  const list = typeof reg === 'string' ? [] : reg
+  const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
+  const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
+  const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
+  const questions = list.flatMap((w): Question[] => {
+    const line = threadOf(w)?.waitingOnOwner
+    return line ? [{ worker: w.name, repo: w.repo ?? '', ...parseQuestion(line) }] : []
+  })
+  const rows = list.map((w): Row => {
+    const agent = live.list.find(a => w.session && a.sessionId === w.session)
+    const thread = threadOf(w)
+    const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
+    return {
+      name: w.name,
+      state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
+      pending: pending && 'req' in pending ? pending.req.tool : '',
+      waitingFor: agent?.waitingFor ?? '',
+      asking: Boolean(thread?.waitingOnOwner),
+      destination: thread?.destination ?? '',
+      thread: w.thread ?? '',
+      check: thread ? checkMark(thread.check) : '⏳',
+      next: statuses.get(w.name)?.next ?? thread?.next ?? '',
+      parked: thread?.parked ?? 0,
+      startedMs: Date.parse(w.started ?? '') || now,
+    }
+  })
+  const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
+  const problems = [typeof reg === 'string' ? reg : '', live.error ?? ''].filter(Boolean)
+  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length }
+}
+
+const isBusy = (s: string) => s === 'working' || s === 'busy' || s === 'running'
+const isWaiting = (s: string) => s === 'waiting' || s === 'blocked'
+const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? 'รอ' : s === 'done' ? 'เสร็จ' : 'ว่าง')
+const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : column(s))
+
+// The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
+// the queue folder, then a rename (mv in one folder is rename(2)), so the broker never reads half
+// a decision. Nothing is written for a request that is gone or already decided.
+async function decide($: EngineInterface, stem: string, text: string): Promise<boolean> {
+  if (!STEM.test(stem) || decided.has(stem) || deciding.has(stem)) return false
+  deciding.add(stem) // before the first await: a second call for this stem stops above
+  try {
+    const D = await masterData($)
+    if (!D) return false
+    const queue = `${D}/queue`
+    const target = `${queue}/${stem}.decision`
+    if (!(await $.fs.exists(`${queue}/${stem}.json`)) || (await $.fs.exists(target))) return false
+    const tmp = `${queue}/.${stem}.${(await $.clock.now()).toString(36)}${Math.random().toString(36).slice(2, 10)}.tmp`
+    await $.fs.write(tmp, text)
+    try {
+      // link(2) puts the whole file in place at once and refuses any target already there, so a
+      // decision written meanwhile (another press, another master) is never overwritten. Not ln:
+      // given a directory as the target, ln exits 0 and leaves the link inside it.
+      const linked = await $.process.run(['/bin/link', tmp, target], { timeoutMs: 5_000 })
+      if (linked.exitCode !== 0) throw new Error(linked.stderr.trim() || `link exited ${linked.exitCode}`)
+    } finally {
+      await $.process.run(['/bin/rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
+    }
+    decided.set(stem, text === 'deny' ? 'ปฏิเสธแล้ว' : 'อนุมัติแล้ว')
+    return true
+  } finally {
+    deciding.delete(stem)
+  }
+}
+
+// `drawnArmed` and `drawnDanger` are what the pressed Button showed: only a Button drawn as the
+// confirm can allow a destructive request, and a request drawn destructive stays so at the press.
+async function pressAllow($: EngineInterface, stem: string, nonce: string, drawnArmed: boolean, drawnDanger: boolean) {
+  const D = await masterData($)
+  if (!D) return
+  // Read the request again: what is allowed is what is on disk now, with the nonce that was drawn.
+  const text = await $.fs.read(`${D}/queue/${stem}.json`).catch(() => undefined)
+  const req = typeof text === 'string' ? parseRequest(stem, text) : 'gone'
+  const now = await $.clock.now()
+  if (typeof req === 'string' || req.nonce !== nonce || req.expiresMs <= now) {
+    $.ui.toast('onscope: คำขอเปลี่ยน หมดเวลา หรือหายไปแล้ว จึงไม่ได้อนุมัติ')
+    return
+  }
+  const reg = await readWorkers($, D)
+  const clone = typeof reg === 'string' ? undefined : reg.find(w => w.session === req.session && w.name === req.worker)?.worktree
+  if (drawnDanger || destructive(req, clone)) {
+    const at = armed.get(`${stem} ${nonce}`)
+    if (at === undefined) {
+      armed.set(`${stem} ${nonce}`, now) // the Button now reads ยืนยันอนุมัติ
+      return
+    }
+    if (!drawnArmed) {
+      $.ui.toast('onscope: ยังไม่ได้อนุมัติ กด ยืนยันอนุมัติ อีกครั้ง')
+      return
+    }
+    if (now - at < CONFIRM_MS) {
+      $.ui.toast('onscope: ยืนยันเร็วเกินไป รอครึ่งวินาทีแล้วกด ยืนยันอนุมัติ อีกครั้ง')
+      return
+    }
+  }
+  await decide($, stem, `allow ${nonce}`)
+}
+
+// A question's answer goes into the prompt box as a draft; the person sends it (or edits it) and
+// the master model forwards it to the worker. Nothing is sent from here.
+async function answer($: EngineInterface, worker: string, text: string) {
+  const box = await $.prompt.read()
+  const draft = box.text.trim() !== ''
+  const filled = await $.prompt.fill({ text: `${draft ? '\n' : ''}ตอบ ${worker}: ${text}`, mode: draft ? 'append' : 'replace' })
+  if (!filled.isFilled) $.ui.toast(`onscope: ใส่คำตอบในช่องพิมพ์ไม่ได้ พิมพ์เอง: ตอบ ${worker}: ${text}`)
+}
+
+// A background session opens in a terminal with `claude attach <name>`, which a mod cannot run in
+// the person's terminal: the line goes to the clipboard.
+async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
+  const line = `claude attach ${worker}`
+  const copied = await $.ui.copy({ text: line, surface })
+  $.ui.toast(copied.isCopied ? `onscope: คัดลอก "${line}" แล้ว วางในเทอร์มินัลเพื่อเปิด session` : `onscope: เปิด session ด้วย "${line}" ในเทอร์มินัล`)
+}
+
+// One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
+// (its own Button's work, nothing else); any other press meanwhile is refused with a toast.
+function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string, waits = false): () => void {
+  return () => {
+    if (stem !== undefined) {
+      if (inFlight.has(stem)) {
+        if (waits) queued.set(stem, work)
+        $.ui.toast(waits ? 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ จะปฏิเสธต่อทันทีที่เสร็จ' : 'onscope: คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่ กดอีกครั้งเมื่อเสร็จ')
+        return
+      }
+      inFlight.add(stem)
+    }
+    void work()
+      .catch(err => $.ui.toast(`onscope: ทำไม่สำเร็จ (${err instanceof Error ? err.message : String(err)})`))
+      .finally(() => {
+        const next = stem === undefined ? undefined : queued.get(stem)
+        if (stem !== undefined) {
+          inFlight.delete(stem)
+          queued.delete(stem)
+        }
+        const done = stem === undefined ? undefined : decided.get(stem)
+        if (next && done) $.ui.toast(`onscope: คำขอนี้${done}ก่อน จึงไม่ได้ปฏิเสธ`)
+        else if (next) return onPress($, next, stem)()
+        $.ui.invalidate('ui.render')
+      })
+  }
+}
+
+// Quota toasts: once at 90% and once at 100% per window (the window known by its reset time),
+// remembered in $.store so a reload or another master session does not repeat them.
+// A window is known by its reset time to the minute (responses differ by seconds). A window with no
+// reset time is toasted once per load and never stored, so it cannot block a later window forever.
+// Calls run one after another, so two measurements at once toast once.
+function quotaToasts($: EngineInterface, limits: SessionRateLimit[]) {
+  quotaChain = quotaChain.then(() => quotaToastsNow($, limits)).catch(() => undefined)
+  return quotaChain
+}
+
+async function quotaToastsNow($: EngineInterface, limits: SessionRateLimit[]) {
+  if (!(await masterData($))) return
+  const raw = await $.store.get(QUOTA_KEY)
+  const done = Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : []
+  const add: string[] = []
+  for (const r of limits) {
+    const label = WINDOWS[r.kind]
+    if (!label) continue
+    const reset = r.resetsAt ? Date.parse(r.resetsAt) : NaN
+    const window = Number.isFinite(reset) ? new Date(Math.floor(reset / 60_000) * 60_000).toISOString().slice(0, 16) : undefined
+    const hit = [100, 90].filter(t => r.percentUsed >= t)
+    const keys = hit.map(t => `${r.kind} ${t}${window ? ` ${window}` : ''}`)
+    const seen = (k: string) => (window ? done.includes(k) || add.includes(k) : quotaThisLoad.has(k))
+    if (!keys.length || keys.every(seen)) continue
+    if (!seen(keys[0] as string)) $.ui.toast(`onscope: โควตา${label}ใช้ไป ${hit[0]}%${window ? ` (รีเซ็ต ${clock(reset)})` : ''}`)
+    for (const k of keys.filter(k => !seen(k))) (window ? add.push(k) : quotaThisLoad.add(k))
+  }
+  if (add.length) await $.store.set(QUOTA_KEY, [...done, ...add].slice(-40))
+}
+
+async function currentTheme($: EngineInterface): Promise<Theme> {
+  theme ??= (await $.store.get(THEME_KEY).catch(() => undefined)) === 'amber' ? 'amber' : 'default'
+  return theme
+}
+
+const pad = (n: number) => String(n).padStart(2, '0')
+const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
+const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
+const left = (ms: number) => `${Math.floor(Math.max(0, ms) / 60_000)}:${pad(Math.floor((Math.max(0, ms) % 60_000) / 1000))}`
+const bar = (pct: number) => {
+  const n = Math.max(0, Math.min(10, Math.round(pct / 10)))
+  return `${'▰'.repeat(n)}${'▱'.repeat(10 - n)}`
+}
+const level = (pct: number) => (pct >= 90 ? 2 : pct >= 70 ? 1 : 0)
+
+// One quota ring for the desktop surface: a track, an arc for the share used, the number inside.
+function ring(pct: number, colors: readonly string[]): string {
+  const c = 2 * Math.PI * 15
+  const used = (Math.max(0, Math.min(100, pct)) / 100) * c
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[3]}" stroke-opacity="0.35" stroke-width="4"/><circle cx="20" cy="20" r="15" fill="none" stroke="${colors[level(pct)]}" stroke-width="4" stroke-linecap="round" stroke-dasharray="${used.toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 20 20)"/><text x="20" y="24" text-anchor="middle" font-size="11" font-family="sans-serif" fill="${colors[level(pct)]}">${Math.round(pct)}</text></svg>`
+}
+
+// Background work: a queue listing each second and the agents listing on its own TTL; a change
+// redraws the pane, a new request raises one toast, and the status line part counts what waits.
+async function tick($: EngineInterface) {
+  if (ticking) return // one at a time: a slow listing never stacks up ticks
+  ticking = true
+  try {
+    await tickNow($)
+  } finally {
+    ticking = false
+  }
+}
+
+async function tickNow($: EngineInterface) {
+  const D = await masterData($)
+  if (!D) return
+  let listed = true
+  const entries = await $.fs.list(`${D}/queue`).catch(() => ((listed = false), []))
+  const files = entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.'))
+  const stems = new Set(files.map(e => e.name.slice(0, -5)))
+  // A stem whose files are gone is forgotten: decided, armed and toasted hold only the live queue.
+  // A listing that failed says nothing about what is gone, so it prunes nothing: a decided card
+  // must not get its buttons back on the next good tick.
+  if (listed) {
+    for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
+    for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
+    for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+  }
+  const live = await readAgents($, await $.clock.now())
+  // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
+  const reg = await readWorkers($, D)
+  const threads = await listThreads($).catch(() => [] as Thread[])
+  const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
+  const open = [...stems].filter(k => !decided.has(k)).length
+  setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
+  if (!seenLoaded) {
+    const raw = await $.store.get(SEEN_KEY).catch(() => undefined)
+    for (const k of Array.isArray(raw) ? raw : []) if (typeof k === 'string' && stems.has(k)) toastedRequests.add(k)
+    seenLoaded = true
+  }
+  const fresh = [...stems].filter(k => !toastedRequests.has(k) && !decided.has(k))
+  if (fresh.length) {
+    for (const k of fresh) toastedRequests.add(k)
+    $.ui.toast(`🔔 onscope: มีคำขออนุมัติใหม่ ${fresh.length} (/master)`)
+    await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
+  }
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}`
+  const agentSig = JSON.stringify(live.list) + (live.error ?? '')
+  if (sig !== shownQueue || agentSig !== shownAgents) {
+    shownQueue = sig
+    shownAgents = agentSig
+    $.ui.invalidate('ui.render')
+  }
+}
+
+function startPolling($: EngineInterface) {
+  poll ??= $.clock.every(POLL_MS, () => void tick($).catch(() => undefined))
+}
+
+const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
+  $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), ...(t === 'amber' ? { backgroundColor: AMBER_BACKDROP } : {}) })
+
+export const register: Register = on => {
+  // Matched on isInteractive: the band holds the module's one unmatched session.start hook.
+  on('session.start', { isInteractive: true }, async ($, e, next) => {
+    const started = await next(e)
+    await $.command.register({ name: 'master', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master theme amber|default)', argumentHint: '[theme amber|default]' })
+    if (await masterData($)) {
+      startPolling($)
+      void currentTheme($).then(t => openPane($, t, false)).catch(() => undefined)
+    }
+    return started
+  })
+
+  // Opens the pane, or sets the theme. Nothing else: no argument decides a request.
+  on('command.run', { command: 'master' }, async ($, e) => {
+    if (!(await masterData($))) return { text: 'onscope: session นี้ไม่ใช่ master (เริ่มด้วยบรรทัดที่ /setup พิมพ์ให้)' }
+    startPolling($)
+    const words = e.args.trim().split(/\s+/)
+    if (words[0] === 'theme') {
+      if (words[1] !== 'amber' && words[1] !== 'default') return { text: 'onscope: ใช้ /master theme amber หรือ /master theme default' }
+      theme = words[1]
+      await $.store.set(THEME_KEY, theme)
+      await openPane($, theme, true)
+      $.ui.invalidate('ui.render')
+      return { text: `onscope: master pane ใช้ธีม ${theme}` }
+    }
+    await openPane($, await currentTheme($), true)
+    return { text: 'onscope: เปิด master pane แล้ว' }
+  })
+
+  on('session.measure', ($, e, next) => {
+    quota = e.rateLimits
+    void quotaToasts($, e.rateLimits).catch(() => undefined) // never awaited: a toast never holds the turn
+    $.ui.invalidate('ui.render')
+    return next(e)
+  })
+
+  // A worker's `ONSCOPE-STATUS {json}` line from a peer is taken here, so the master model never
+  // spends tokens on it. Deduped by its id (spike S6: one message can arrive twice).
+  // The sender is the outer <cross-session-message from-name="..."> the harness wraps a peer's
+  // message in; a STATUS line counts only when its worker is that sender and is in workers.json.
+  // A message that is only the STATUS line is consumed; any other text is passed on without it.
+  on('session.receive', async ($, e, next) => {
+    if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
+    const wrap = /^<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>\s*$/.exec(e.text)
+    const sender = wrap?.[1]
+    const body = wrap?.[2] ?? ''
+    const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
+    const line = found?.[1]
+    if (!sender || !found || !line) return next(e)
+    const D = await masterData($)
+    if (!D) return next(e)
+    let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown }
+    try {
+      s = JSON.parse(line)
+    } catch {
+      return next(e)
+    }
+    const reg = await readWorkers($, D)
+    if (!s || s.worker !== sender || typeof reg === 'string' || !reg.some(w => w.name === sender)) return next(e)
+    const id = typeof s.id === 'string' && s.id ? `id ${s.id}` : `text ${line}`
+    if (!seenStatus.has(id)) {
+      seenStatus.add(id)
+      if (seenStatus.size > 500) seenStatus.delete(seenStatus.values().next().value as string)
+      statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
+      $.ui.invalidate('ui.render')
+    }
+    const rest = body.replace(found[0], '').trim()
+    if (!rest) return { consumed: 'onscope master pane: worker status' }
+    return next({ ...e, text: e.text.replace(`${found[0]}\n`, '').replace(found[0], '') })
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button } = elements
+    const Svg = 'Svg' in elements ? elements.Svg : undefined // desktop, vscode and mobile draw Svg; the terminal keeps text
+    const D = await masterData($).catch(() => undefined)
+    if (!D) return <Text dimColor>onscope: session นี้ไม่ใช่ master จึงไม่แสดงการอนุมัติ</Text>
+    startPolling($)
+    const now = await $.clock.now()
+    const snap = await snapshot($, D)
+    const P = PALETTES[await currentTheme($)]
+    const desktop = e.surface === 'desktop' && Svg !== undefined
+    const width = e.props.bodyColumns
+    const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
+    const waiting = snap.cards.length + snap.questions.length
+    const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
+    if (!waiting && !snap.rows.length && !snap.problems.length) return <Box flexDirection="column">{empty}</Box>
+
+    // Header: the counters and the two quota windows.
+    const meters = ['five_hour', 'seven_day'].map(kind => {
+      const r = quota.find(q => q.kind === kind)
+      const name = kind === 'five_hour' ? '5h' : '7d'
+      if (!r) return <Text key={`meter-${name}`} color={P.dim}>{name} –</Text>
+      const color = [P.ok, P.warn, P.bad][level(r.percentUsed)]
+      const reset = r.resetsAt ? <Text color={P.dim}> ↻{clock(Date.parse(r.resetsAt))}</Text> : ''
+      if (desktop && Svg) {
+        return (
+          <Box key={`meter-${name}`} flexDirection="row" gap={1}>
+            <Svg source={ring(r.percentUsed, P.svg)} alt={`${name} ${Math.round(r.percentUsed)}%`} width={40} height={40} />
+            <Text>{name}{reset}</Text>
+          </Box>
+        )
+      }
+      return (
+        <Text key={`meter-${name}`}>
+          {name} <Text color={color}>{width >= 110 ? `${bar(r.percentUsed)} ` : ''}{Math.round(r.percentUsed)}%</Text>
+          {reset}
+        </Text>
+      )
+    })
+    const count = (s: string) => snap.rows.filter(r => column(r.state) === s).length
+    const parked = snap.rows.reduce((n, r) => n + r.parked, 0)
+    const header = (
+      <Box flexDirection="row" justifyContent="space-between">
+        <Text bold>onscope · master <Text color={P.dim}>● {count('ทำงาน')} ◐ {count('รอ')} ✓ {count('เสร็จ')} 🅿 {parked}{snap.questions.length ? ` ? ${snap.questions.length}` : ''}</Text></Text>
+        <Box flexDirection="row" gap={2}>{meters}</Box>
+      </Box>
+    )
+
+    // The ON SCOPE strip: edited files against each worker's owns (lib/scope.ts says what is left).
+    const strip = snap.scopes.length ? (
+      <Box key="onscope-strip" flexDirection="column">
+        <Text>
+          <Text bold>ON SCOPE </Text>
+          {snap.scopes.map((s, k) => {
+            const sep = k ? '  ' : ''
+            if (!s.owns) return <Text key={`scope-${s.name}`} color={P.dim}>{sep}{s.name} ไม่มี owns</Text>
+            if (!s.edited) return <Text key={`scope-${s.name}`} color={P.dim}>{sep}{s.name} ยังไม่แก้ไฟล์</Text>
+            if (!s.outside.length) return <Text key={`scope-${s.name}`} color={P.ok}>{sep}✓ {s.name} {s.inside}/{s.edited}</Text>
+            return <Text key={`scope-${s.name}`} color={P.warn}>{sep}⚠ {s.name} {s.inside}/{s.edited} นอก owns: {s.outside.slice(0, 2).join(', ')}{s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}</Text>
+          })}
+        </Text>
+        <Text color={P.dim}>เทียบไฟล์ที่แก้กับ owns ของ worker; รายการไฟล์ของเป้าหมาย (V4-24) ยังไม่มีในเธรด</Text>
+      </Box>
+    ) : null
+
+    const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
+    const openButton = (worker: string) => {
+      if (!WORKER_NAME.test(worker) || opened.has(worker)) return null
+      opened.add(worker)
+      return <Button key={`open-${worker}`} plain onPress={onPress($, () => openSession($, worker, e.surface))}>เปิด session</Button>
+    }
+
+    const card = (c: Card, first: boolean) => {
+      const done = decided.get(c.stem)
+      const deny = STEM.test(c.stem) && !done && (
+        <Button key={`deny-${c.stem}`} hotkey={first && 'req' in c && !c.danger ? '2' : undefined} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>ปฏิเสธ</Button>
+      )
+      if ('error' in c) {
+        return (
+          <Box key={`card-${c.stem}`} flexDirection="column">
+            <Text color={P.bad}>┃ ✕ {c.stem}: {c.error}</Text>
+            {done ? <Text color={P.dim}>┃   {done}</Text> : <Box flexDirection="row">{deny}</Box>}
+          </Box>
+        )
+      }
+      const { req } = c
+      const isArmed = armed.has(`${c.stem} ${req.nonce}`)
+      const full = clean(subject(req))
+      const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
+      const danger = Boolean(c.danger)
+      const reason = typeof req.input.description === 'string' ? req.input.description : ''
+      return (
+        <Box key={`card-${c.stem}`} flexDirection="column">
+          <Text color={P.accent}>┃ ⚠ อนุมัติ  {req.worker} · {req.tool} <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text></Text>
+          <Text wrap="wrap">┃   {shown}</Text>
+          {reason && <Text color={P.dim}>┃   เหตุผล: {cut(clean(reason))}</Text>}
+          <Text color={P.dim} wrap="wrap">┃   cwd {clean(req.cwd)}</Text>
+          {c.danger && <Text color={P.bad}>┃   ⚠ อันตราย: {c.danger}</Text>}
+          {done ? (
+            <Text color={P.dim}>┃   {done} รอ worker</Text>
+          ) : (
+            <Box flexDirection="row" gap={2}>
+              {!c.expired && (c.danger ? (
+                <Button key={`allow-${c.stem}`} variant="secondary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, isArmed, danger), c.stem)}>{isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
+              ) : (
+                // No Allow hotkey: as the first card leaves, a key pressed for it would land on the next.
+                <Button key={`allow-${c.stem}`} variant="primary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, isArmed, danger), c.stem)}>อนุมัติ</Button>
+              ))}
+              {deny}
+              {openButton(req.worker)}
+            </Box>
+          )}
+          {c.danger && !done && !c.expired && <Text color={P.dim}>┃   อันตราย: กดอนุมัติสองครั้ง</Text>}
+        </Box>
+      )
+    }
+
+    const question = (q: Question) => (
+      <Box key={`q-${q.worker}`} flexDirection="column">
+        <Text color={P.accent}>┃ ? คำถาม  {q.worker}{q.repo ? ` · ${q.repo}` : ''}</Text>
+        <Text>┃   {cut(q.text)}</Text>
+        <Box flexDirection="row" gap={2}>
+          {q.options.map((o, k) => (
+            <Button key={`ans-${q.worker}-${k}`} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => answer($, q.worker, o))}>{o}</Button>
+          ))}
+          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, q.worker, ''))}>อื่นๆ</Button>
+          {openButton(q.worker)}
+        </Box>
+      </Box>
+    )
+
+    const rowText = (r: Row) => {
+      const glyph = isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
+      return (
+        <Box key={`row-${r.name}`}>
+          <Text wrap="truncate-end">
+            <Text color={glyph[1]}>{glyph[0]}</Text> {r.name} <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
+            {r.pending ? <Text color={P.accent}> · รออนุมัติ: {r.pending}</Text> : ''}
+            {r.waitingFor && !r.pending ? <Text color={P.accent}> · รอ: {r.waitingFor}</Text> : ''}
+            {r.asking ? <Text color={P.accent}> · ? คำถาม</Text> : ''}
+            {r.destination ? ` 🎯 ${r.destination} ${r.check}` : ''}
+            {r.parked ? <Text color={P.dim}> 🅿 {r.parked}</Text> : ''}
+            <Text color={P.dim}> {r.thread}{r.next ? ` · ถัดไป: ${r.next}` : ''}</Text>
+          </Text>
+        </Box>
+      )
+    }
+    let body
+    if (view === 'b') {
+      body = ['ทำงาน', 'รอ', 'ว่าง', 'เสร็จ'].map(col => {
+        const in_ = snap.rows.filter(r => column(r.state) === col)
+        return (
+          <Box key={`col-${col}`} flexDirection="column">
+            <Text bold>{col} {in_.length}</Text>
+            {in_.map(rowText)}
+          </Box>
+        )
+      })
+    } else if (view === 'l') {
+      const span = Math.max(1, ...snap.rows.map(r => now - r.startedMs))
+      body = snap.rows.map(r => (
+        <Box key={`line-${r.name}`} flexDirection="column">
+          {rowText(r)}
+          <Text color={P.dim}>  {bar(((now - r.startedMs) / span) * 100)} เริ่ม {clock(r.startedMs)} · {age(now - r.startedMs)}</Text>
+        </Box>
+      ))
+    } else {
+      const groups = new Map<string, Row[]>()
+      for (const r of snap.rows) groups.set(r.destination || '(ไม่มีเป้าหมาย)', [...(groups.get(r.destination || '(ไม่มีเป้าหมาย)') ?? []), r])
+      body = [...groups].map(([dest, rows]) => (
+        <Box key={`dest-${dest}`} flexDirection="column">
+          <Text bold>🎯 {dest}</Text>
+          {rows.map(r => <Box key={`in-${r.name}`} paddingLeft={2}>{rowText(r)}</Box>)}
+        </Box>
+      ))
+    }
+    const viewButton = (v: View, label: string) => (
+      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{label}</Button>
+    )
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        {header}
+        {strip}
+        {waiting ? (
+          <Box flexDirection="column" gap={1}>
+            <Text bold color={P.accent}>รอคุณ {waiting}</Text>
+            {snap.cards.slice(0, MAX_CARDS).map((c, k) => card(c, k === 0))}
+            {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
+            {snap.questions.map(question)}
+          </Box>
+        ) : empty}
+        {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
+        <Box flexDirection="column">
+          <Box flexDirection="row" gap={2}>
+            <Text bold>Sessions {snap.rows.length}</Text>
+            {viewButton('t', 'ต้นไม้')}
+            {viewButton('b', 'บอร์ด')}
+            {viewButton('l', 'ไทม์ไลน์')}
+          </Box>
+          {body}
+        </Box>
+      </Box>
+    )
+  })
+}
