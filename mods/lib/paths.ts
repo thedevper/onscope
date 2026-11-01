@@ -9,7 +9,7 @@ type Env = Pick<EngineInterface, 'env'>
 // absDir() in scripts/lib/paths.mjs. The root is refused unless `root` (a home may be `/`, a
 // config dir may not). A mod has no node:path, so this normalises POSIX paths by hand.
 // shortcut: POSIX paths only, upgrade if onscope mods must run on Windows.
-function absDir(value: string | undefined, root = false): string | undefined {
+export function absDir(value: string | undefined, root = false): string | undefined {
   if (!value?.startsWith('/')) return undefined
   const parts: string[] = []
   for (const part of value.split('/')) {
