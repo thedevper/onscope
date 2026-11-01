@@ -367,6 +367,7 @@ function setUnlocked(args, write, key) {
   } catch (err) {
     if (before === undefined) rmSync(file, { force: true });
     else writeFileSync(file, before);
+    if (taken) bindMark(taken); // nothing was logged: the yes is not used up
     throw err;
   }
   console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);

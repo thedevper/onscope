@@ -717,3 +717,18 @@ test('preview says a settings.json that is not JSON is not valid JSON, not an er
   assert.match(res.stdout, /settings diff could not be shown: .*settings\.json is not valid JSON/);
   assert.doesNotMatch(res.stdout, /EPARSE/);
 });
+
+test('a failed set gives its yes back: the mark is unused again and no log entry exists', () => {
+  const { repo, env, marksFile, safetyFile } = sandbox();
+  const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
+  const session = 'test-session-failset';
+  const pre = arm(env, args, session);
+  say(env, session, 'yes', transcript(pre.stdout));
+  const failing = { ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'fail-safety-rename.mjs')}` }; // the safety.json write fails
+  const res = setAs(failing, session, args);
+  assert.notEqual(res.code, 0);
+  assert.equal(existsSync(safetyFile), false, 'nothing was logged');
+  const [mark] = load(marksFile).marks;
+  assert.equal(mark.used, undefined, 'the yes is not used up');
+  assert.equal(mark.usedAt, undefined);
+});
