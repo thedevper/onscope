@@ -153,25 +153,26 @@ export function trashCommand(command: string, trash: string, stamp: string): { c
   return changed ? { command: out + command.slice(last) } : {}
 }
 
-// Path checks for the safety.json guard.
+// Path checks for the safety.json guard. Compares fold case: on a case-insensitive volume a
+// stat may keep the spelling's case, and over-guarding a same-named file elsewhere costs nothing.
 async function real($: EngineInterface, path: string): Promise<string | undefined> {
   return (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
 }
 async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<boolean> {
-  if (/(^|\/)onscope\/safety\.json$/.test(path)) return true
-  if (!data || !/safety\.json$/.test(path)) return false
+  if (/(^|\/)onscope\/safety\.json$/i.test(path)) return true
+  if (!data || !/safety\.json$/i.test(path)) return false
   const target = (await real($, `${data}/safety.json`)) ?? `${(await real($, data)) ?? data}/safety.json`
   const own = await real($, path)
   const cut = path.lastIndexOf('/')
   const placed = own ?? ((await real($, cut < 0 ? '.' : path.slice(0, cut + 1))) ?? '') + path.slice(cut)
-  return placed === target
+  return placed.toLowerCase() === target.toLowerCase()
 }
 
 // A Bash command that writes safety.json, or runs `safety.mjs set` other than as one plain command.
 export function safetyBypass(command: string): string | undefined {
-  if (/safety\.json/.test(command) && /[>]|\b(tee|cp|mv|ln|sed|dd|node|python3?|perl|ruby|deno|bun|truncate|rm|chmod|touch|install|rsync|ed|ex|vi|vim|jq)\b/.test(command))
+  if (/safety\.json/i.test(command) && /[>]|\b(tee|cp|mv|ln|sed|dd|node|python3?|perl|ruby|deno|bun|truncate|rm|chmod|touch|install|rsync|ed|ex|vi|vim|jq)\b/.test(command))
     return 'safety.json changes only through `safety.mjs set`, which asks the owner'
-  if (/safety\.mjs\S*\s+set\b/.test(command) && (!/^\s*node\s+("[^"]*"|'[^']*'|\S+)safety\.mjs["']?\s+set\s/.test(command) || /[;&|<>`\n#]|\$\(/.test(command)))
+  if (/safety\.mjs\S*\s+set\b/i.test(command) && (!/^\s*node\s+("[^"]*"|'[^']*'|\S+)safety\.mjs["']?\s+set\s/.test(command) || /[;&|<>`\n#]|\$\(/.test(command)))
     return 'run `safety.mjs set` as its own plain `node …/safety.mjs set …` command, so the permission prompt asks the owner'
   return undefined
 }
@@ -200,7 +201,7 @@ async function switchValue($: EngineInterface, data: string | undefined, cwd: st
   const here = (await real($, cwd)) ?? cwd
   const top = toplevel ? ((await real($, toplevel)) ?? toplevel) : here
   const homeReal = home ? ((await real($, home)) ?? home) : undefined
-  if (common && !(toplevel && top === homeReal)) scopes.push(`repo:${(await real($, common)) ?? common}`)
+  if (common && !(toplevel && top.toLowerCase() === homeReal?.toLowerCase())) scopes.push(`repo:${(await real($, common)) ?? common}`)
   for (const [name, folders] of Object.entries(state.domains ?? {})) {
     if (Array.isArray(folders) && folders.some(f => within(here, f) || within(top, f))) scopes.push(`domain:${name}`)
   }
@@ -243,7 +244,7 @@ export const register: Register = on => {
       return (await isSafetyFile($, await dataDir($), path)) ? SAFETY_DENY('safety.json changes only through `safety.mjs set`, which asks the owner') : next(e)
     }).catch(($, e, next) => {
       const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-      return next.called || !/safety\.json$/.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
+      return next.called || !/safety\.json$/i.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
     })
   }
 

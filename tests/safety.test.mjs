@@ -112,6 +112,24 @@ test('a dotfiles repo at HOME gives no repo scope to the folders under it', () =
   assert.match(res.stderr, /home folder/);
 });
 
+// On a case-insensitive volume (macOS default) a case-swapped spelling names the same folder,
+// and must give the same scope keys and the same HOME check.
+const swap = (p) => p.replace(/[a-z]/g, (c) => c.toUpperCase());
+test('a case-swapped path gives the same repo key and the same HOME check', () => {
+  const { home, repo, key, safetyFile, safetyCli } = sandbox();
+  const insensitive = existsSync(swap(repo));
+  const res = safetyCli('set', 'push', 'auto', '--scope', `repo:${swap(repo)}`, '--yes');
+  if (!insensitive) return assert.equal(res.code, 1, 'a case-sensitive volume has no such folder');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(Object.keys(load(safetyFile).switches), [key]);
+  gitq('init', '-q', home);
+  const notes = join(home, 'notes');
+  mkdirSync(notes);
+  const swapped = spawnSync(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', 'push', 'off', '--scope', 'repo', '--cwd', notes, '--yes'], { env: { PATH: process.env.PATH, HOME: swap(home), CLAUDE_CONFIG_DIR: join(home, 'config') }, encoding: 'utf8' });
+  assert.equal(swapped.status, 1, swapped.stdout);
+  assert.match(swapped.stderr, /home folder/);
+});
+
 test('bad line, value or scope is refused and nothing is written', () => {
   const { safetyFile, safetyCli, home } = sandbox();
   const bad = [

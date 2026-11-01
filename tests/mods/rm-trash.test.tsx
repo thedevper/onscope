@@ -138,6 +138,21 @@ test('safety.json can be changed only through safety.mjs set, even with rm-trash
   expect(ran).toEqual(['node "/p/scripts/safety.mjs" set push auto --scope global --yes', '/work/shop-demo-api/a.txt'])
 })
 
+// Real paths here keep the spelling's case, as on a case-insensitive volume a stat may.
+test('case-swapped spellings: safety.json stays guarded and a HOME repo still gives no repo scope', async ($, on) => {
+  const ran = world(on, { git: { common: '/HOME/TEST/.git', top: '/HOME/TEST' }, files: { [`${DATA}/safety.json`]: safety({ 'repo:/HOME/TEST/.git': { 'rm-trash': 'off' } }) } })
+  for (const call of [
+    { tool: 'Write', file_path: `${DATA.toUpperCase()}/SAFETY.JSON`, content: '{}' },
+    { tool: 'Bash', command: `echo x > ${DATA}/Safety.Json` },
+    { tool: 'Bash', command: 'node /p/scripts/SAFETY.MJS set rm-trash off --yes' },
+  ] as any[]) {
+    expect(text(await $.tool.call(call))).toContain('Nothing was changed')
+  }
+  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  expect(ran.length).toBe(1)
+  expect(ran[0]).toContain('mv -n')
+})
+
 test('if the check fails, rm is denied and nothing runs; other commands still run', async ($, on) => {
   const ran: string[] = []
   on('env.get', (_: any, e: any) => ({ value: ENV[e.name] }))

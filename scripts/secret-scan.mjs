@@ -158,7 +158,7 @@ function git(ctx, args, ok = [0]) {
   return { text: res.stdout, status: res.status };
 }
 
-const repoKey = (ctx) => realpathSync(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
+const repoKey = (ctx) => realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
 
 // The git steps in a shell line: commit, push, or "any" (a segment it cannot read with
 // certainty), with the repo context each runs in.

@@ -54,7 +54,7 @@ export function defaults(settings = {}) {
 
 const real = (p) => {
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch {
     return p;
   }
