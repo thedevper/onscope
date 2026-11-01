@@ -36,6 +36,53 @@ const readText = (path) => {
   }
 };
 
+const TMP_AGE_MS = 60_000; // a temp file younger than this may be a write in progress (a broker's request, a pane's decision)
+const swept = (queue, f, why) => {
+  rmSync(join(queue, f), { force: true });
+  process.stderr.write(`onscope broker: swept ${f} (${why})\n`);
+};
+
+// Run at each request. Removes: a request whose expiry is past by both its recorded time and the file's
+// own age (so a clock jump cannot sweep a live one), or that cannot be parsed, or whose expires is not a
+// valid time, each with its decision; a decision whose request is gone; a temp file whose request is gone,
+// once it is older than TMP_AGE_MS. A valid pending request and its decision are never removed.
+function sweep(queue, now) {
+  const names = readdirSync(queue);
+  const requests = new Set(names.filter((n) => n.endsWith('.json') && !n.startsWith('.')).map((n) => n.slice(0, -5)));
+  const age = (f) => {
+    try {
+      return now - statSync(join(queue, f)).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
+  for (const stem of [...requests]) {
+    let text;
+    try {
+      text = readText(join(queue, `${stem}.json`));
+    } catch {
+      continue; // not a readable file (a folder): left alone, the pane shows it as an error card
+    }
+    if (!text && !existsSync(join(queue, `${stem}.json`))) continue; // answered and removed meanwhile
+    let expires;
+    try {
+      expires = Date.parse(JSON.parse(text).expires);
+    } catch {}
+    let why;
+    if (!Number.isFinite(expires)) why = expires === undefined ? 'cannot be parsed' : 'expires is not a valid time';
+    else if (expires < now && now - age(`${stem}.json`) < expires) why = 'expired';
+    if (!why) continue;
+    requests.delete(stem);
+    for (const f of [`${stem}.json`, `${stem}.decision`]) if (names.includes(f)) swept(queue, f, why);
+  }
+  for (const f of names) {
+    const stem = f.endsWith('.decision') ? f.slice(0, -9) : /^\.(\d+-\d+)\..*\.tmp$/.exec(f)?.[1];
+    if (stem === undefined || requests.has(stem) || !existsSync(join(queue, f))) continue;
+    if (f.endsWith('.decision')) swept(queue, f, 'its request is gone');
+    else if (age(f) > TMP_AGE_MS) swept(queue, f, 'its request is gone');
+  }
+}
+
 async function serve(input, worker, D) {
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
@@ -47,22 +94,7 @@ async function serve(input, worker, D) {
   mkdirSync(queue, { recursive: true, mode: 0o700 });
   chmodSync(queue, 0o700);
   const now = Date.now();
-  for (const f of readdirSync(queue).filter((n) => n.endsWith('.json'))) {
-    let expires;
-    try {
-      expires = Date.parse(JSON.parse(readText(join(queue, f))).expires);
-    } catch {
-      continue;
-    }
-    // Both the recorded expiry and the file's own age must agree, so a clock jump cannot sweep a live request.
-    let mtime;
-    try {
-      mtime = statSync(join(queue, f)).mtimeMs;
-    } catch {
-      continue;
-    }
-    if (expires < now && mtime < expires) for (const p of [f, f.replace(/\.json$/, '.decision')]) rmSync(join(queue, p), { force: true });
-  }
+  sweep(queue, now);
 
   const id = `${now}-${process.pid}`;
   const nonce = randomBytes(16).toString('hex');

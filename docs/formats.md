@@ -254,7 +254,12 @@ One switch per safety line, per scope, plus a log of every change.
 - **Answer:** `{behavior: "allow"}` or `{behavior: "deny", message}`, never `updatedPermissions`, so an allow never adds a rule and the next request waits for the owner again.
 - **Timeout:** no decision before `expires` → deny, and the worker records "waiting for approval" in its thread (`waiting_on_owner`).
 - **Failures:** for a listed or marked session any error (bad `broker.json`, a registry that cannot be read, a marked session with no entry) is answered deny, never allow and never exit 2: a bg worker has no one at its native dialog.
-- The broker removes both files after it answers, or when it is killed. At each request it sweeps old requests: both the recorded `expires` must be past and the file must be older than it, so a clock jump never sweeps a live one.
+- The broker removes both files after it answers, or when it is killed. At each request it sweeps the queue, logging each removal to stderr as `onscope broker: swept <file> (<why>)`:
+  - an expired request and its decision: both the recorded `expires` must be past and the file must be older than it, so a clock jump never sweeps a live one;
+  - a request that cannot be parsed, or whose `expires` is missing or not a valid time, and its decision (a folder named `<id>.json` is left alone);
+  - a `<id>.decision` whose request is gone;
+  - a `.<id>.….tmp` temp file whose request is gone, once it is older than 60 s (a younger one may be a write in progress).
+  A valid pending request and its decision are never removed.
 
 ## Master pane (mods/master-pane.tsx)
 Shown only in the master session: `ONSCOPE_MASTER` equals `D` and `ONSCOPE_CLAIM` is empty. It runs in the engine, not the master sandbox, so it reads `D/queue`, which the sandbox read-denies.

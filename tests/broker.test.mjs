@@ -158,6 +158,33 @@ test('the queue folder is private (0700); requests expired by both their time an
   assert.deepEqual(readdirSync(s.queue).sort(), [`${jumped}.json`, `${live}.json`]);
 });
 
+test('the sweep removes orphan decisions, old orphan temp files and requests that cannot be parsed or have no valid expiry; live ones stay', async () => {
+  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
+  mkdirSync(s.queue, { mode: 0o700 });
+  const at = (f, text, mtime) => {
+    writeFileSync(join(s.queue, f), text);
+    if (mtime) utimesSync(join(s.queue, f), mtime, mtime);
+  };
+  const longAgo = new Date(Date.now() - 3_600_000);
+  const live = '9999999999999-1';
+  at(`${live}.json`, JSON.stringify({ id: live, expires: '2286-11-20T17:46:39+00:00' }));
+  at(`${live}.decision`, 'deny\n');
+  at(`.${live}.abc123.tmp`, 'allow x', longAgo); // the pane's temp file for a live request
+  at('1700000000000-7.decision', 'deny\n'); // its request is gone
+  at('.1700000000000-8.k3j2.tmp', 'deny', longAgo); // an old temp file with no request
+  at('.1700000000000-9.json.123.456.tmp', '{}'); // a fresh temp file: a write may be in progress
+  at('1700000000000-10.json', '{"id": "1700000000000-10", "expires":'); // cannot be parsed
+  at('1700000000000-10.decision', 'deny\n');
+  at('1700000000000-11.json', JSON.stringify({ id: '1700000000000-11', expires: 'soon' })); // expiry is NaN
+  at('1700000000000-12.json', JSON.stringify({ id: '1700000000000-12' })); // no expiry
+  const res = await start(s.env).done;
+  assert.equal(decisionOf(res).behavior, 'deny', 'the request itself times out as usual');
+  assert.deepEqual(readdirSync(s.queue).sort(), [`.1700000000000-9.json.123.456.tmp`, `.${live}.abc123.tmp`, `${live}.decision`, `${live}.json`].sort());
+  for (const f of ['1700000000000-7.decision', '.1700000000000-8.k3j2.tmp', '1700000000000-10.json', '1700000000000-10.decision', '1700000000000-11.json', '1700000000000-12.json']) {
+    assert.match(res.stderr, new RegExp(`onscope broker: swept ${f.replace(/\./g, '\\.')} \\(`), f);
+  }
+});
+
 // Failure handling. S-b2 (2026-11-01): in a bg worker a hook that prints nothing or exits 1 leaves the
 // request on a native dialog nobody can answer, and the worker hangs. So:
 // - a session onscope started (registry entry, or its D/sessions/<id> marker) gets an explicit deny on
