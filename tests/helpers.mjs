@@ -12,11 +12,12 @@ export function tempDir(prefix = 'onscope-test-') {
 }
 
 // env holds only PATH plus what the test passes, so the real HOME and CLAUDE_CONFIG_DIR never leak in.
-export function run(script, { args = [], env = {}, input = '' } = {}) {
+export function run(script, { args = [], env = {}, input = '', cwd } = {}) {
   if (!env.HOME) throw new Error('tests must pass a temp HOME');
   const res = spawnSync(process.execPath, [join(ROOT, script), ...args], {
     env: { PATH: process.env.PATH, ...env },
     input,
+    cwd,
     encoding: 'utf8',
   });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };

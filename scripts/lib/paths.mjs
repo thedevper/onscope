@@ -9,29 +9,44 @@ export function pluginRoot() {
   return process.env.CLAUDE_PLUGIN_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 }
 
-// An absolute, normalised path that is not the filesystem root, or undefined. Every write
-// target is built from the config dir, so a relative value (it would follow each process's
-// cwd) or "/" is never used.
-function absDir(value) {
+// An absolute, normalised path, or undefined. A relative value would follow each process's
+// cwd. The config dir itself may never be the filesystem root; a home may (root in a container).
+function absDir(value, { root = false } = {}) {
   if (!value || !isAbsolute(value)) return undefined;
   const dir = resolve(value);
-  return dir === dirname(dir) ? undefined : dir;
+  return !root && dir === dirname(dir) ? undefined : dir;
 }
 
-// The user's Claude Code config dir, honouring CLAUDE_CONFIG_DIR like Claude Code does. A hook
-// may run without CLAUDE_CONFIG_DIR (bg sessions drop env), but it always gets
+// The account's home when HOME is empty or relative. os.homedir() returns $HOME even when it is
+// empty; userInfo() throws when the uid has no passwd entry.
+function home() {
+  const dir = absDir(process.env.HOME, { root: true }) ?? absDir(homedir(), { root: true });
+  if (dir) return dir;
+  try {
+    return userInfo().homedir;
+  } catch {
+    throw new Error('no usable home folder: set HOME or CLAUDE_CONFIG_DIR to an absolute path');
+  }
+}
+
+// The user's Claude Code config dir, honouring CLAUDE_CONFIG_DIR like Claude Code does. A set
+// but relative or root CLAUDE_CONFIG_DIR is refused, never replaced: it names the profile the
+// user chose, and falling back would write settings into another one. A hook may run without
+// CLAUDE_CONFIG_DIR (bg sessions drop env), but it always gets
 // CLAUDE_PLUGIN_DATA = <config>/plugins/data/<id>, so the config dir is read back from that.
 export function configDir() {
-  const set = absDir(process.env.CLAUDE_CONFIG_DIR);
-  if (set) return set;
+  const raw = process.env.CLAUDE_CONFIG_DIR;
+  if (raw) {
+    const set = absDir(raw);
+    if (!set) throw new Error(`CLAUDE_CONFIG_DIR must be an absolute path, not the filesystem root; got "${raw}"`);
+    return set;
+  }
   const data = absDir(process.env.CLAUDE_PLUGIN_DATA);
   if (data && basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins') {
     const config = absDir(dirname(dirname(dirname(data))));
     if (config) return config;
   }
-  // os.homedir() returns $HOME even when it is empty, so fall back to the account's home.
-  const home = absDir(process.env.HOME) ?? absDir(homedir()) ?? userInfo().homedir;
-  return join(home, '.claude');
+  return join(home(), '.claude');
 }
 
 export function settingsPath() {
