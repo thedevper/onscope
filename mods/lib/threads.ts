@@ -69,24 +69,46 @@ function list($: Fs, dir: string) {
   return $.fs.list(dir).catch(() => [])
 }
 
+// A listing for a scan that says whether it was complete: a folder that does not exist is empty; one
+// that exists but cannot be listed marks the scan incomplete.
+async function listChecked($: Fs, dir: string, scan: { complete: boolean }) {
+  try {
+    return await $.fs.list(dir)
+  } catch {
+    if (await $.fs.exists(dir).catch(() => true)) scan.complete = false
+    return []
+  }
+}
+
+
 // Parsed threads by path, kept while mtime and size match; paths gone from the last scan drop out.
 const cache = new Map<string, Thread>()
 
 // Every thread under every domain of the data dir.
 export async function listThreads($: Fs): Promise<Thread[]> {
+  return (await listThreadsChecked($)).threads
+}
+
+// The same, and whether the scan was complete: false when a folder that exists could not be listed
+// or a thread file could not be read (a folder that does not exist is simply empty).
+export async function listThreadsChecked($: Fs): Promise<{ threads: Thread[]; complete: boolean }> {
   const root = await dataDir($)
   const threads: Thread[] = []
+  const scan = { complete: true }
   if (root) {
-    for (const domain of await list($, `${root}/domains`)) {
+    for (const domain of await listChecked($, `${root}/domains`, scan)) {
       if (domain.kind !== 'dir') continue
       const domainDir = `${root}/domains/${domain.name}`
-      for (const entry of await list($, `${domainDir}/threads`)) {
+      for (const entry of await listChecked($, `${domainDir}/threads`, scan)) {
         if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue
         const path = `${domainDir}/threads/${entry.name}`
         let thread = cache.get(path)
         if (thread?.mtimeMs !== entry.mtimeMs || thread.size !== entry.size) {
           const text = await $.fs.read(path).catch(() => undefined)
-          if (typeof text !== 'string') continue
+          if (typeof text !== 'string') {
+            scan.complete = false
+            continue
+          }
           thread = { ...parseThread(text), path, domainDir, mtimeMs: entry.mtimeMs, size: entry.size }
           cache.set(path, thread)
         }
@@ -96,7 +118,7 @@ export async function listThreads($: Fs): Promise<Thread[]> {
   }
   const seen = new Set(threads.map(t => t.path))
   for (const path of cache.keys()) if (!seen.has(path)) cache.delete(path)
-  return threads
+  return { threads, complete: scan.complete }
 }
 
 // The thread this session last wrote, or undefined: no thread, no band.

@@ -1269,3 +1269,16 @@ test('an existing stall still ends on a real change while the thread listing fai
   await ui.unmount()
   expect(stallToasts(w)).toHaveLength(1)
 })
+
+test('a worker that never wrote its thread is still stalled when the thread listing was clean', async ($, on) => {
+  const files = stale()
+  delete files[`${DATA}/domains/shop-demo/threads/checkout.md`] // worker-3's thread does not exist yet
+  const w = world(on, files)
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(1_000)
+  expect(stallToasts(w)).toHaveLength(1)
+  expect(stallToasts(w)[0]).toContain('worker-3')
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('⚠ ค้าง 30 นาที')
+  await ui.unmount()
+})

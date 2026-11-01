@@ -24,7 +24,7 @@ import type { Request } from './lib/requests'
 import { editsOf, journalTimes, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { checkMark, listThreads, sessionSlug } from './lib/threads'
+import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
 import type { Thread } from './lib/threads'
 
 const PANE = 'onscope-master'
@@ -395,7 +395,7 @@ async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
 // appears, the thread is done or parked, or the worker leaves the registry, never because the agents
 // state is unknown. The cheap signals (start, thread) are read every tick; the slow ones at most every
 // RECHECK_MS, and always afresh before an episode begins.
-async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], live: { list: Agent[]; error?: string }, stems: Set<string>, now: number) {
+async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, stems: Set<string>, now: number) {
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
@@ -435,9 +435,10 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
       if (last > began) stalls.delete(w.name)
       continue
     }
-    // A request that cannot be read may be any worker's, and a thread that was not found (unreadable,
-    // or its listing failed) may be done, parked or asking: no new stall starts while either holds.
-    if (!complete || (w.thread && !thread) || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    // A request that cannot be read may be any worker's, and a thread not found in a scan that was not
+    // complete (a file or folder that could not be read) may be done, parked or asking: no new stall
+    // starts while either holds. A thread missing from a complete scan does not exist yet.
+    if (!complete || (w.thread && !thread && !threadsComplete) || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
     const s = slow.get(w.name)
     if (s && now - s.checked < RECHECK_MS && now - Math.max(last, s.at) < (await limit())) continue
     last = Math.max(last, (await slowRead(w, session)).at)
@@ -485,9 +486,9 @@ async function tickNow($: EngineInterface) {
     for (const k of [...statuses.keys()]) if (!names.has(k)) statuses.delete(k)
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
   }
-  const threads = await listThreads($).catch(() => [] as Thread[])
+  const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
