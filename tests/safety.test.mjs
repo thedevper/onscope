@@ -612,3 +612,20 @@ test('set refuses to overwrite a safety.json that does not parse or has the wron
   }
   assert.equal(readFileSync(settingsFile, 'utf8'), settingsBefore);
 });
+
+test('set writes safety.json under a lock: a held lock stops it, and parallel sets lose none', async () => {
+  const { repo, env, safetyFile } = sandbox();
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
+  writeFileSync(`${safetyFile}.lock`, `${process.pid} held-by-the-test`);
+  const held = run('scripts/safety.mjs', { args: ['set', 'push', 'ask', '--scope', 'global', '--yes'], env: { ...env, ONSCOPE_LOCK_WAIT_MS: '300' } });
+  assert.notEqual(held.code, 0);
+  assert.equal(existsSync(safetyFile), false, 'nothing was written while the lock was held');
+  rmSync(`${safetyFile}.lock`);
+  const lines = ['commit', 'push', 'production', 'secret-scan', 'rm-trash', 'sandbox'];
+  const done = await Promise.all(lines.map((line) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', line, 'ask', '--scope', 'global', '--yes'], { env: { PATH: process.env.PATH, ...env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: repo });
+    p.on('close', resolve);
+  })));
+  assert.deepEqual(done, lines.map(() => 0));
+  assert.equal(load(safetyFile).log.length, lines.length, 'every parallel set is in the log');
+});

@@ -20,6 +20,7 @@ import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { argsKey, marked, propose, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
+import { withLock } from '../skills/map/scripts/store.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
 export { LINES, VALUES };
@@ -274,10 +275,17 @@ function scopeKey(args) {
   throw new Error(`unknown scope "${scope}" (use global, repo, repo:<folder> or domain:<domain>)`);
 }
 
+// An exit-2 refusal raised inside set: thrown, not process.exit, so the safety.json lock is released.
+class Stop extends Error {}
+
+// set writes safety.json read-modify-write, so a write runs under its lock; a preview writes nothing.
 function set(args, write, key) {
+  return write ? withLock(safetyPath(), () => setUnlocked(args, write, key)) : setUnlocked(args, write, key);
+}
+
+function setUnlocked(args, write, key) {
   if (args.source !== undefined && args.source !== 'owner') {
-    console.error(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
-    process.exit(2);
+    throw new Stop(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
   }
   const [line, value, ...extra] = args._;
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
@@ -297,8 +305,7 @@ function set(args, write, key) {
   try {
     state = readSafetyStrict();
   } catch (err) {
-    console.error(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
-    process.exit(2);
+    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
   }
   const next = structuredClone(state);
   // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
@@ -315,8 +322,7 @@ function set(args, write, key) {
   if (write && loosens) {
     const mark = takeMark({ scope, line, to: value }, key);
     if (!mark) {
-      console.error(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
-      process.exit(2);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
     }
     request = mark.request;
   }
@@ -336,8 +342,7 @@ function set(args, write, key) {
       try {
         asked = propose({ request, scope, line, to: value }, key);
       } catch (err) {
-        console.error(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
-        process.exit(2);
+        throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
       }
       if (!asked) {
         console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
@@ -379,6 +384,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes, argsKey(process.argv.slice(3)));
     else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
   } catch (err) {
+    if (err instanceof Stop) {
+      console.error(err.message);
+      process.exit(2);
+    }
     console.error(`onscope safety: ${err.message}. Nothing was written.`);
     process.exit(1);
   }
