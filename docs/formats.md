@@ -25,6 +25,7 @@ D/
   queue/<id>.decision      the human decision for it (pane only)
   broker.json              broker config
   workers.json             worker registry
+  review-log.jsonl         one line per review finding (skills/review/scripts/log.mjs)
   setup-state.json         what /setup added to settings.json
 ```
 `D` is outside `CLAUDE_PLUGIN_DATA`, so Claude Code does not delete it when the plugin is uninstalled, and `--keep-data` does not apply to it. Delete the folder by hand to remove onscope's data.
@@ -198,6 +199,20 @@ The broker acts only for session ids listed here. Every other session gets no ou
 }
 ```
 - Written by the master skill when it starts a worker (`claude --bg --name <name> --permission-mode default`); an entry is removed when the worker ends.
+
+## Review log: review-log.jsonl
+Append-only, one JSON object per line, written only by `skills/review/scripts/log.mjs` (`add`), read by its `summary`.
+```json
+{"date":"2026-11-01T10:15:00.123+07:00","repo":"shop-demo-api","depth":1,"check":"off-by-one","finding":"pagination loop reads one past the end","outcome":"fixed"}
+```
+- **Fields:** exactly `date`, `repo`, `depth`, `check`, `finding`, `outcome`.
+- **date:** full ISO with milliseconds and the local zone. All findings of one review share one date, so a review is one `date` + `repo` pair; a review with no findings writes nothing.
+- **repo:** `--repo`, else the repository's name from the git common dir (the same in every linked worktree), else the top-level folder, else the current folder.
+- **depth:** 0 (self-check), 1 (quick) or 2 (deep).
+- **check:** a short stable name (the lens or the bug kind), at most 80 chars. **finding:** one line (newlines become ` ⏎ `), at most 300 chars.
+- **outcome:** `fixed`, `dismissed` or `missed` (a bug found later that a review should have caught). Anything else is refused and nothing is written.
+- `<private>` spans are removed. A finding whose raw text or final row holds a credential shape is dropped.
+- **summary --since:** a date alone (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) means local midnight; an out-of-range month or day is refused. Rows with a bad date or a non-string check are skipped.
 
 ## Setup record: `<config dir>/onscope/setup-state.json`
 The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
