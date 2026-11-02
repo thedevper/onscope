@@ -1,5 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
+import { skillInstall } from '../../scripts/install-command.mjs'
+
 // The plugin folder the engine loads the mod from: two levels above this test file.
 const ROOT = decodeURIComponent(new URL('../..', import.meta.url).pathname).replace(/\/$/, '')
 const CWD = '/work/shop-demo-api'
@@ -609,10 +611,64 @@ test('a word built from $ counts for the set rule only when it names onscope, sa
   const runs = [`node ${ROOT}/skills/master/scripts/worker.mjs --id "$ID"`, 'cd /tmp/onscope-dev && npm test -- "$X"']
   for (const command of runs) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(runs)
-  for (const command of ['cp x "$D/onscope/safety.json"', 'cat "$D/.claude/workers.json"']) {
-    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('as its own plain')
+  for (const command of ['cp x "$D/onscope/safety.json"', 'cat "$D/.claude/workers.json"', 'mv "$C/onscope" /tmp/o', 'cat "${C}onscope/x"', 'cp x "$D/${s}safety.json"', 'D="$H/.claude/onscope$E"; mv "$D" /tmp/o', 'F="$H/.claude/onscope$E/safety.${E}json"; cp /tmp/evil "$F"', 'F="$C/workers.js${E}on"; cp /tmp/x "$F"', 'cp x "$P/plugins/cache/a/b/../../../../onscope/safety.json"', 'cp x "$P/plugins/marketplaces/onscope/../../../onscope"', 'cat "$d/.onscope-source/../../onscope/s"']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('may name an onscope switch file or the data folder')
   }
   expect([...ran]).toEqual(runs)
+})
+
+test('issue #1: the plugin\'s own path, the .onscope-source marker and a for header are not the data folder', async ($, on) => {
+  const ran = world(on, { cwd: CONFIG })
+  const runs = [
+    'R="$P/plugins/cache/onscope/onscope/0.1.0/scripts/recommend.mjs"; for n in a b; do bash -c "$(node "$R" command $n)"; done',
+    'ls "$P/plugins/marketplaces/onscope/skills"',
+    'R="$P/plugins/cache/thedevper/onscope/0.1.1/scripts/recommend.mjs"; node "$R" list',
+    'test -f "$d/.onscope-source" && echo "$d"',
+    `for d in ${CONFIG}/skills/*/; do cat "\${d}.onscope-source"; done`,
+    'for d in ~/config/skills/*/; do test -f "$d/.onscope-source" && echo "$d"; done',
+  ]
+  for (const command of runs) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).not.toContain('Nothing was changed')
+  expect([...ran]).toEqual(runs)
+  // The for header reads; a writer in its body is still checked.
+  expect(text(await $.tool.call({ tool: 'Bash', command: `for f in /tmp/x/*; do cp "$f" ${DATA}/; done` }))).toContain('Nothing was changed')
+  expect(text(await $.tool.call({ tool: 'Bash', command: `for f in a; do cp /tmp/x ${DATA}/safety.json; done` }))).toContain('Nothing was changed')
+  // The header's words are still paths: the loop variable carries them into the body.
+  for (const command of ['for p in onscope/safety.json; do cp /tmp/x "$p"; done', 'for p in ~/config/onscope/safety.json; do echo x > "$p"; done', 'for p in ./onscope; do mv /tmp/x "$p"; done', `for p in ${CONFIG}/*; do cp /tmp/x "$p/safety.json"; done`, 'for p in o*; do cp /tmp/x "$p/s"; done', 'for f in ~/config/[[:alpha:]]nscope/safety.json; do cp /tmp/evil "$f"; done', `for f in ${CONFIG}/onscop[[:lower:]]/safety.json; do cp /tmp/evil "$f"; done`, `for p in ${CONFIG}/{o..o}nscope; do mv "$p" /tmp/o; done`]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  // zsh's short loop runs its command in the same words: that is no header.
+  expect(text(await $.tool.call({ tool: 'Bash', command: `for f (a) cp /tmp/x ${DATA}/safety.json` }))).toContain('Nothing was changed')
+  expect(text(await $.tool.call({ tool: 'Bash', command: `for f in a; cp /tmp/x ${DATA}/safety.json` }))).toContain('Nothing was changed')
+  expect([...ran]).toEqual(runs)
+})
+
+test('issue #1: claude plugin takes names, so `onscope` in the config folder is not the data folder', async ($, on) => {
+  const ran = world(on, { cwd: CONFIG })
+  const runs = ['claude plugin marketplace update onscope && claude plugin update onscope@onscope', 'claude plugin uninstall onscope --scope user', 'claude plugin marketplace remove onscope']
+  for (const command of runs) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).not.toContain('Nothing was changed')
+  expect([...ran]).toEqual(runs)
+  // Path-shaped words, subcommands that take a path, and the words before the command still count.
+  for (const command of ['claude() { mv "$3" /tmp/o; }; claude plugin install onscope', 'function claude { mv "$3" /tmp/o; }; claude plugin install onscope', '/tmp/claude plugin install onscope', 'claude plugin update ./onscope','claude plugin marketplace add onscope', 'claude plugin validate onscope', 'cp x onscope', 'CLAUDE_CONFIG_DIR=onscope claude plugin install x', 'env CLAUDE_CONFIG_DIR=onscope claude plugin list']) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual(runs)
+})
+
+test('issue #1: the skill install line recommend.mjs prints passes the guard as printed, from the config folder too', async ($, on) => {
+  const w: World = { cwd: CWD }
+  const ran = world(on, w)
+  const items = [
+    { source: 'https://github.com/samber/cc-skills-golang', ref: 'a'.repeat(40), skills: ['skills/golang-testing', 'skills/golang-concurrency'], names: ['golang-testing', 'golang-concurrency'] },
+    { source: 'https://github.com/eduardo-sl/go-agent-skills', ref: 'b'.repeat(40), skills: ['skills/(code-quality)/go-error-handling'], names: ['go-error-handling'] },
+    { source: 'https://github.com/x/whole-repo', ref: 'c'.repeat(40), skills: ['.'], names: ['whole-repo'] },
+  ]
+  // A TMPDIR under Claude Code's own temp folder holds "claude"; the project scope installs into the repo.
+  const lines = items.flatMap(it => [skillInstall(it, `${CONFIG}/skills`, '/private/tmp/claude-501/s/skill-install-0a1b2c3d4e5f'), skillInstall(it, `${CWD}/.claude/skills`, '/tmp/skill-install-0a1b2c3d4e5f')])
+  for (const cwd of [CWD, CONFIG]) {
+    w.cwd = cwd
+    for (const command of lines) expect(`${cwd}: ${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).not.toContain('Nothing was changed')
+  }
+  expect([...ran]).toEqual([...lines, ...lines])
 })
 
 test('known variables expand before the set rule reads a $ word', async ($, on) => {

@@ -7,12 +7,15 @@
 //   node scripts/recommend.mjs command <name> [--scope user|project] [--dir <project>]
 //   node scripts/recommend.mjs list [--scope user|project]
 //   node scripts/recommend.mjs readme
+import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { failUncaught, readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
+import { MARK, quote, skillInstall } from './install-command.mjs';
 
 failUncaught(fail);
 
@@ -67,10 +70,6 @@ const present = (p) => {
   }
 };
 
-// Written into each skill folder onscope installs, so a same-named folder from elsewhere
-// never counts as this item.
-const MARK = '.onscope-source';
-
 function installed(it, root) {
   if (it.install.plugin) {
     // One entry per install: a user or managed install counts everywhere, a project or local one
@@ -100,11 +99,8 @@ function check(it) {
   if (!ok) fail(`catalog entry ${it.name} has an install value that is not safe to print`);
 }
 
-// A project install names the project root in full, so it never depends on the shell's cwd.
-const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
-
-// One subshell: the temp clone goes on any exit, a target that exists is skipped and reported,
-// and every catalog value is quoted. Skills are pinned to the catalog's commit (it.ref).
+// A plugin install, or the skill install line of scripts/install-command.mjs. A project install
+// names the project root in full, so it never depends on the shell's cwd.
 function command(it, scope, dir) {
   check(it);
   if (it.install.plugin) {
@@ -115,16 +111,10 @@ function command(it, scope, dir) {
   // A project's .claude or .claude/skills that is a link would send the copy somewhere else.
   if (scope === 'project') for (const p of [join(dir, '.claude'), join(dir, '.claude', 'skills')]) if (lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) fail(`${p} is a link; install into a real folder`);
   // The resolved folder, the same one installed() and conflict() check, never the shell's guess.
-  const dest = quote(scope === 'user' ? join(configDir(), 'skills') : join(dir, '.claude', 'skills'));
-  const steps = ['d=$(mktemp -d)', `trap 'rm -rf "$d"' EXIT`, `git clone -q -- ${quote(it.source)} "$d"`, `git -C "$d" checkout -q --detach ${quote(it.ref)}`, `mkdir -p ${dest}`];
-  it.install.skills.forEach((p, k) => {
-    const target = `${dest}/${quote(skillNames(it)[k])}`;
-    // The author's licence travels with the copy, unless the skill folder already has one.
-    const copy = p === '.' ? `mkdir ${target} && git -C "$d" archive HEAD | tar -x -C ${target}` : `cp -R "$d"/${quote(p)} ${target} && { ls ${target}/LICENSE* >/dev/null 2>&1 || cp "$d"/LICENSE* ${target}/; }`;
-    const mark = `printf '%s %s\\n' ${quote(it.source)} ${quote(it.ref)} > ${target}/${MARK}`;
-    steps.push(`if [ -e ${target}/${MARK} ]; then echo skipped ${target}: already installed by onscope; elif [ -e ${target} ] || [ -L ${target} ]; then echo skipped ${target}: exists, not from onscope; else ${copy} && ${mark}; fi`);
-  });
-  return `(${steps.join(' && ')})`;
+  // The clone folder is named here and made by the printed line (scripts/install-command.mjs).
+  const dest = scope === 'user' ? join(configDir(), 'skills') : join(dir, '.claude', 'skills');
+  const clone = join(tmpdir(), `skill-install-${randomBytes(6).toString('hex')}`);
+  return skillInstall({ source: it.source, ref: it.ref, skills: it.install.skills, names: skillNames(it) }, dest, clone);
 }
 
 if (cmd === 'match') {

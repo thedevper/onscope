@@ -21,7 +21,9 @@
 //   runs (READ, reads). Elsewhere a command outside it is denied when a word or redirect resolves
 //   into the data folder or onto the plugin's safety.mjs, after known variables expand; so is a
 //   $-built word or pattern that may name it, find -exec or xargs near it, and an extraction or
-//   recursive copy into a folder above it (guard). git log, diff and the other reads pass.
+//   recursive copy into a folder above it (guard). git log, diff and the other reads pass, and
+//   so do the plain words of the `claude plugin` subcommands that take a plugin or marketplace
+//   name (PLUGIN_NAMES). A `for x in …` header's words are paths, without the NAMES pattern rule.
 // - In the config folder, git may not bring in a tree that has onscope/ (gitInConfig).
 // - The plugin's own worker.mjs and map.mjs do not run with a substitution in their words (runnerCode).
 // - `safety.mjs set` runs only as one plain `node …/safety.mjs …` command of the plugin's own
@@ -245,6 +247,13 @@ export function plainSafety(command: string): string | undefined {
   return /^\s*node\s+("[^"]*safety\.mjs"|'[^']*safety\.mjs'|[^\s"']*safety\.mjs)(\s|$)/.test(command) ? cs[0]?.w[1]?.t : undefined
 }
 
+// Whether a word may name a switch file or the data folder: onscope, safety. or workers. anywhere
+// in it, once Claude Code's plugin install paths (plugins/cache/<marketplace>/<plugin>[/<version>],
+// plugins/marketplaces/<name>) and the .onscope-source marker are taken out (issue #1). Those
+// parts hold no $ and no segment starting with `.`, so a `..` out of them is still read.
+const PLUGIN_PATH = /plugins\/cache\/[^/$.][^/$]*\/[^/$.][^/$]*(\/[^/$.][^/$]*)?|plugins\/marketplaces\/[^/$.][^/$]*|\.onscope-source(?![\w$.{-])/gi
+const namesSwitch = (t: string) => /onscope|safety\.|workers\./i.test(t.replace(PLUGIN_PATH, ''))
+
 // A Bash command that could change the safety switches other than through that plain form.
 // Words are read with quotes, backslashes and $( ) taken apart first.
 export function safetyBypass(command: string, env: Env = {}): string | undefined {
@@ -256,8 +265,9 @@ export function safetyBypass(command: string, env: Env = {}): string | undefined
   const lineWord = new RegExp(`(^|\\s)(${LINES.join('|')})(\\s|$)`)
   if (/safety\.mjs/i.test(text) && /(^|\s)set(\s|$)/.test(text)) return SET
   // A word built from $ counts only when it names a switch file or folder itself, not when the
-  // line does elsewhere (the plugin's own path holds "onscope").
-  if (cs.some(c => c.w.some(x => expand(x, env, undefined).dyn && /onscope|safety\.|workers\.json/i.test(expand(x, env, undefined).t)))) return SET
+  // line does elsewhere, nor for the plugin's own path or the .onscope-source marker (issue #1).
+  const named = cs.flatMap(c => c.w.map(x => expand(x, env, undefined))).find(x => x.dyn && namesSwitch(x.t))
+  if (named) return `${named.t} is built from $ and may name an onscope switch file or the data folder; spell the path out, or change a switch with \`safety.mjs set\`, which asks the owner`
   for (const c of cs) {
     const { w } = bare(c.w)
     const name = base(w[0]?.t ?? '')
@@ -287,6 +297,9 @@ async function shown($: EngineInterface, cwd: string): Promise<{ off: boolean; t
     return { off: false, top: null }
   }
 }
+
+// The `claude plugin` subcommands whose words are plugin names (claude plugin --help, 2.1.316).
+const PLUGIN_NAMES = /^(install|i|uninstall|remove|update|enable|disable|configure|details|list|prune|autoremove)$/
 
 // A nested claude that would carry a prompt into a session (-p, --continue, --resume).
 const NESTED = /^(-p|--print|-c|--continue|-r|--resume|--session-id|--fork-session)(=|$)/
@@ -396,7 +409,7 @@ function expand(x: Word, env: Env, dir: string | undefined): Word {
 // The commands of a line with the folder each runs in, following cd, pushd and popd from `cwd` as
 // the secret scan does. `at` is where it works (git -C, tar -C, unzip -d). undefined stands for a
 // folder that cannot be known (cd to an expansion, cd -). Known variables are expanded first.
-type Step = { c: Cmd; w: Word[]; name: string; args: Word[]; dir: string | undefined; at: string | undefined }
+type Step = { c: Cmd; w: Word[]; name: string; args: Word[]; dir: string | undefined; at: string | undefined; head?: boolean }
 export function steps(command: string, cwd: string | undefined, home: string | undefined, env: Env = {}): Step[] {
   let dir = cwd
   const stack: (string | undefined)[] = []
@@ -417,6 +430,13 @@ export function steps(command: string, cwd: string | undefined, home: string | u
       continue
     }
     if (!w.length && !c.out.length) continue
+    // A plain `for x in words` header runs nothing; its words are still checked as paths, since x
+    // carries them into the body (issue #1). zsh's short `for x (…) cmd` runs cmd in the same
+    // words, so it is no header.
+    if (name === 'for' && /^[A-Za-z_]\w*$/.test(args[0]?.t ?? '') && args[1]?.t === 'in' && !c.out.length) {
+      out.push({ c, w, name, args: args.slice(2), dir, at: dir, head: true })
+      continue
+    }
     const t = args.map(x => x.t)
     const valueOf = (re: RegExp) => {
       const k = t.findIndex(a => re.test(a))
@@ -642,7 +662,7 @@ async function guard($: EngineInterface, command: string, data: string | undefin
   const all = steps(command, await $.session.cwd(), home, await knownEnv($))
   // Every plain path on the line, for find -exec and xargs.
   const paths = all.flatMap(s => s.c.w.filter(x => !x.dyn && !x.glob && (/^[/~.]/.test(x.t) || x.t.includes('/'))).map(x => reach(s.dir, x.t, home)))
-  for (const { c, w, name, args, dir, at } of all) {
+  for (const { c, w, name, args, dir, at, head } of all) {
     if (reads(c, w)) continue
     const what = `\`${name || 'a redirect'}\``
     const outs = c.out.filter(o => o.dyn || !SINK.test(o.t))
@@ -663,7 +683,16 @@ async function guard($: EngineInterface, command: string, data: string | undefin
       }
     }
     const gitRead = name === 'git' && GIT_READS.test(gitSub(args).sub) && !args.some(a => /^--output(=|$)/.test(a.t))
-    for (const word of [...(gitRead ? [] : c.w), ...outs]) {
+    // The `claude plugin` subcommands that take plugin or marketplace names, not paths: there a
+    // plain word without / . or ~ is a name (`claude plugin update onscope` in the config folder,
+    // issue #1). Only its own arguments: an assignment or a wrapper's words before it stay paths.
+    const [s1, s2] = [args[1]?.t ?? '', args[2]?.t ?? '']
+    // Only the bare `claude` from PATH, on a line that defines no function or alias of that name.
+    const pluginCli = w[0]?.t === 'claude' && !w[0]?.dyn && !/\bclaude\s*\(\s*\)|\bfunction\s+claude\b|\balias\b/.test(command) && args[0]?.t === 'plugin' &&(PLUGIN_NAMES.test(s1) || (s1 === 'marketplace' && /^(update|remove|rm|list)$/.test(s2)))
+    const isName = (x: Word) => pluginCli && args.includes(x) && !x.dyn && !x.glob && !x.br && !/^[.~]|\//.test(x.t)
+    // A for header has only its words after `in`.
+    const own = head ? args : gitRead ? [] : c.w.filter(x => !isName(x))
+    for (const word of [...own, ...outs]) {
       const values = (t: string) => [t, ...(t.includes('=') ? [t.slice(t.indexOf('=') + 1)] : [])]
       const literal = async (t: string) => {
         for (const v of values(t)) {
@@ -683,7 +712,11 @@ async function guard($: EngineInterface, command: string, data: string | undefin
         continue
       }
       if (word.glob || (word.br && /\{[^{}]*(,|\.\.)[^{}]*\}/.test(word.t))) {
-        if (NAMES.test(word.t)) return `${what} has a pattern that may name the onscope data folder (${word.t})`
+        // A for header's pattern writes nothing itself: only the exact checks below apply, so
+        // `for d in ~/.claude/skills/*/` passes while `for d in ~/.claude/*` does not.
+        // Only for a pattern globRegex reads as the shell does: no [[:class:]], {a..b}, extglob or \.
+        const modeled = !/\[\[?[:=.]|\{[^{}]*\.\.[^{}]*\}|[()\\]/.test(word.t)
+        if (!(head && modeled) && NAMES.test(word.t)) return `${what} has a pattern that may name the onscope data folder (${word.t})`
         const m = /\{([^{}]*,[^{}]*)\}/.exec(word.t)
         for (const alt of m ? (m[1] as string).split(',').map(x => word.t.replace(m[0], x)) : [word.t]) {
           const g = alt.search(/[*?[{]/)

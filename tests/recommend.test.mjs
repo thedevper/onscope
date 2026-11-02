@@ -273,11 +273,23 @@ test('the install chain checks out the pinned ref, skips a target that exists, a
   const plugin = localRepo(home);
   const tmp = join(home, 'tmp');
   mkdirSync(tmp);
-  const env = { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'data'), CLAUDE_PLUGIN_ROOT: plugin };
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_DATA: join(home, 'data'), CLAUDE_PLUGIN_ROOT: plugin, TMPDIR: tmp };
   assert.equal(run('scripts/recommend.mjs', { args: ['answer', 'pack', 'yes', '--global'], env }).code, 0);
   const cmd = run('scripts/recommend.mjs', { args: ['command', 'pack', '--dir', goRepo], env });
   assert.equal(cmd.code, 0, cmd.stderr);
   assert.match(cmd.stdout, /trap /);
+  // The clone folder is a literal path under TMPDIR, named but not made when printed (issue #1).
+  const clone = new RegExp(`mkdir -m 700 '(${tmp}/skill-install-[0-9a-f]{12})'`).exec(cmd.stdout)?.[1];
+  assert.ok(clone, cmd.stdout);
+  assert.doesNotMatch(cmd.stdout, /\$/, 'no word built from $');
+  assert.deepEqual(readdirSync(tmp), [], 'printing makes no folder');
+  // A folder already there under that name stops the chain and is left alone.
+  mkdirSync(clone);
+  writeFileSync(join(clone, 'keep'), 'x\n');
+  assert.notEqual(spawnSync('sh', ['-c', cmd.stdout], { env: { PATH: process.env.PATH, HOME: home }, encoding: 'utf8' }).status, 0);
+  assert.equal(readFileSync(join(clone, 'keep'), 'utf8'), 'x\n', 'a folder it did not make is not removed');
+  assert.equal(existsSync(join(config, 'skills')), false);
+  rmSync(clone, { recursive: true });
   mkdirSync(join(config, 'skills', 'alpha'), { recursive: true });
   writeFileSync(join(config, 'skills', 'alpha', 'SKILL.md'), 'mine\n');
   const sh = spawnSync('sh', ['-c', cmd.stdout], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: tmp }, encoding: 'utf8' });
@@ -300,8 +312,8 @@ test('every catalog value in the printed shell is single-quoted', () => {
   assert.equal(rec('answer', 'golang-eduardo', 'yes', '--global').code, 0);
   assert.equal(rec('answer', 'slidev', 'yes', '--global').code, 0);
   const skills = rec('command', 'golang-eduardo', '--dir', goRepo).stdout;
-  assert.ok(skills.includes(`git clone -q -- 'https://github.com/eduardo-sl/go-agent-skills' "$d"`), skills);
-  assert.ok(skills.includes(`"$d"/'skills/(code-quality)/go-error-handling'`), skills);
+  assert.match(skills, /git clone -q -- 'https:\/\/github\.com\/eduardo-sl\/go-agent-skills' '[^']*\/skill-install-[0-9a-f]{12}'/);
+  assert.match(skills, /'[^']*\/skill-install-[0-9a-f]{12}'\/'skills\/\(code-quality\)\/go-error-handling'/);
   assert.match(skills, /checkout -q --detach '[0-9a-f]{40}'/);
   const plugin = rec('command', 'slidev', '--dir', goRepo).stdout;
   assert.ok(plugin.includes(`marketplace add 'rhuss/cc-rhuss-marketplace'`), plugin);

@@ -17,7 +17,7 @@ const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowe
 const PUSH_ASK = 'Bash(git push *)';
 // Every install recommend.mjs prints goes through the native permission dialog: a recorded
 // yes is typed by the model, so it is a reminder, not consent. The git clone rule matches only
-// the form recommend prints (`git clone -q -- <source> "$d"`), not an ordinary clone.
+// the form recommend prints (`git clone -q -- <source> '<temp folder>'`), not an ordinary clone.
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
 // A safety switch changes only after the owner allows `safety.mjs set` in the permission prompt;
 // an explicit ask rule prompts in auto mode too (not in bypassPermissions). The rm-trash mod
