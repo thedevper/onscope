@@ -194,7 +194,7 @@ function workerSettings(rec, clone, token, sign, pin) {
   };
   const back = [clone, ROOT, ...readdirSync(D).filter((c) => c !== 'queue').map((c) => join(D, c)), ...READ_BACK.map((f) => join(HOME, f)).filter((f) => existsSync(f)).flatMap((f) => [f, realOr(f)]), ...[rec.node, rec.git, rec.claude].map(prefix), ...(sign?.read ?? []).map(realOr)];
   fs.allowRead = [...new Set(back)].filter((p) => under(p, HOME) && p !== HOME);
-  sandbox.network = { allowedDomains: DOMAINS, strictAllowlist: true, ...(sign ? { allowUnixSockets: [sign.socket] } : {}) };
+  sandbox.network = { allowedDomains: DOMAINS, strictAllowlist: true, ...(sign ? { allowUnixSockets: sign.sockets ?? [sign.socket] } : {}) };
   const allow = pin.map((c) => `Bash(${rec.node} ${MAP} ${c} *)`);
   const ask = PUBLISH.flatMap((c) => [`Bash(${c})`, `Bash(${c} *)`]);
   return { env: { ONSCOPE_CLAIM: token, ...NO_CREDS, ...sign?.env }, sandbox, permissions: { ...(allow.length ? { allow } : {}), ask, deny } };
@@ -319,15 +319,19 @@ function signingSetup(repo) {
     const dir = (k) => new RegExp(`^${k}:(.*)$`, 'm').exec(out.stdout)?.[1].replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
     const [home, socket] = [dir('homedir'), dir('agent-socket')];
     if (!isAbsolute(home || '')) no('gpgconf names no gpg home');
-    if (/^\s*use-keyboxd\b/m.test(existsSync(join(home, 'common.conf')) ? readFileSync(join(home, 'common.conf'), 'utf8') : '')) no(`your gpg home ${home} keeps its keys in keyboxd (use-keyboxd in common.conf), which workers do not support yet`);
+    // keyboxd (use-keyboxd, the GnuPG 2.4 default): the public keys live in the keyboxd daemon, which the gpg
+    // client reaches through its socket. The daemon runs outside the sandbox; the sandbox gets only its socket.
+    const kbx = /^\s*use-keyboxd\b/m.test(existsSync(join(home, 'common.conf')) ? readFileSync(join(home, 'common.conf'), 'utf8') : '') ? dir('keyboxd-socket') ?? '' : null;
+    if (kbx !== null && !isSocket(kbx)) no(`your gpg home ${home} keeps its keys in keyboxd (use-keyboxd in common.conf), and the keyboxd socket ${kbx || '(none)'} is not there; start it (gpgconf --launch keyboxd)`);
     if (!isSocket(socket)) no(`the gpg agent socket ${socket || '(none)'} is not there; start gpg-agent (gpgconf --launch gpg-agent)`);
     // The gpg client in the sandbox reads back only the keyrings, trust files and config of its home.
-    const keep = ['pubring.kbx', 'pubring.gpg', 'trustdb.gpg', 'gpg.conf', 'gpg-agent.conf', 'tofu.db'].filter((c) => existsSync(join(realOr(home), c)));
+    const keep = ['pubring.kbx', 'pubring.gpg', 'trustdb.gpg', 'gpg.conf', 'gpg-agent.conf', 'tofu.db', 'common.conf'].filter((c) => existsSync(join(realOr(home), c)));
+    const sockets = kbx ? [socket, kbx] : [socket];
     const want = ownerKey({ format, key }) ?? noKey(key);
     // --fetch takes only signatures at ultimate trust, so the owner's key must be there now.
     const keys = spawnSync(program, ['--batch', '--with-colons', '--list-keys', want], { encoding: 'utf8', env: { PATH, HOME, GNUPGHOME: home, ...pick(['LANG']) } });
     if (keys.status !== 0 || /^pub:([^:]*)/m.exec(keys.stdout)?.[1] !== 'u') no(`your key ${want} is not at ultimate trust in ${home} (gpg --edit-key ${want} trust), so --fetch would refuse every commit`);
-    return { format, key, want, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, deny: [home], denyRead: [join(realOr(home), 'private-keys-v1.d')], read: [...keep.map((c) => join(realOr(home), c)), socket] };
+    return { format, key, want, config: { 'gpg.program': program, 'gpg.openpgp.program': program }, env: { GNUPGHOME: home }, socket, sockets, deny: [home], denyRead: [join(realOr(home), 'private-keys-v1.d')], read: [...keep.map((c) => join(realOr(home), c)), ...sockets] };
   }
   if (format === 'ssh') {
     const program = binary('ssh-keygen', prog('gpg.ssh.program'));
@@ -599,7 +603,7 @@ try {
   clone = join(checkWorkersDir(repo), o.name);
   checkDestination(clone);
   sign = signingSetup(repo);
-  if (sign) noGlob([sign.socket, ...sign.deny]);
+  if (sign) noGlob([...(sign.sockets ?? [sign.socket]), ...sign.deny]);
 } catch (err) {
   fail(err.message);
 }

@@ -1846,18 +1846,38 @@ test('a repo-local commit.gpgsign=false overridden by the global true: the start
   assert.match(readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8'), /a repo-local `false` does not switch it off/);
 });
 
-test('a gpg home that uses keyboxd stops the start with a clear message', async () => {
+test('a gpg home that uses keyboxd without a running keyboxd stops the start with a clear message', async () => {
   const s = setup();
   const srv = await ownerSignsGpg(s, OWNER_FPR);
   writeFileSync(join(realpathSync.native(s.home), '.gnupg', 'common.conf'), '# keys in keyboxd\nuse-keyboxd\n');
   try {
     const res = run(s, BASE);
     assert.notEqual(res.code, 0);
-    assert.match(res.stderr, /use-keyboxd/);
+    assert.match(res.stderr, /use-keyboxd[\s\S]*gpgconf --launch keyboxd/);
     assert.deepEqual(s.calls(), [], 'no worker started');
   } finally {
     srv.close();
   }
+});
+
+test('keyboxd (use-keyboxd): the worker starts, and its sandbox reaches the agent and keyboxd sockets only', async () => {
+  const s = setup();
+  const gnupg = join(realpathSync.native(s.home), '.gnupg');
+  const srv = await ownerSignsGpg(s, OWNER_FPR);
+  writeFileSync(join(gnupg, 'common.conf'), 'use-keyboxd\n');
+  tool(s, 'gpgconf', `printf 'homedir:%s\\nagent-socket:%s\\nkeyboxd-socket:%s\\n' '${gnupg}' '${gnupg}/S.gpg-agent' '${gnupg}/S.keyboxd'`);
+  const kbx = await listen(join(gnupg, 'S.keyboxd'));
+  try {
+    const res = run(s, BASE);
+    assert.equal(res.code, 0, res.stderr);
+  } finally {
+    srv.close();
+    kbx.close();
+  }
+  const w = settingsOf(bgCall(s));
+  assert.deepEqual(w.sandbox.network.allowUnixSockets, [join(gnupg, 'S.gpg-agent'), join(gnupg, 'S.keyboxd')]);
+  assert.ok(w.sandbox.filesystem.allowRead.includes(join(gnupg, 'common.conf')), 'gpg reads use-keyboxd from common.conf');
+  assert.ok(w.sandbox.filesystem.denyRead.includes(join(gnupg, 'private-keys-v1.d')), 'private keys stay unreadable');
 });
 
 test('an install prefix that is a shared root (~/.local/share) falls back to the binary\'s own folder', () => {
