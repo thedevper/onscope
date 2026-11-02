@@ -67,7 +67,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>() }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -81,6 +81,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const stats: string[] = []
   const statuses: (string | undefined)[] = []
   const fills: string[] = []
+  const sends: { to: unknown; text: string }[] = []
   const copies: string[] = []
   const store = new Map<string, unknown>()
   const clock = mock.clock(on, { now: NOW })
@@ -105,6 +106,10 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     fills.push(e.text)
     fillModes.push(e.mode)
     return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+  on('session.send', (_, e) => {
+    sends.push({ to: e.to, text: e.text })
+    return o.undelivered ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('prompt.read', () => ({ value: { text: o.draft ?? '', cursor: (o.draft ?? '').length } }) as never)
   on('ui.invalidate', (_, e, next) => {
@@ -184,7 +189,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, copies, fillModes, live, invalidates: () => invalidates }
+  return { clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, copies, fillModes, live, invalidates: () => invalidates }
 }
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
@@ -590,7 +595,7 @@ const asking = (waiting: string) => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page', waiting), mtimeMs: NOW - 60_000 },
 })
 
-test('a worker question is a card; its options become buttons that fill the prompt, never send', async ($, on) => {
+test('a worker question is a card; an option press goes straight to the worker session, อื่นๆ fills the prompt', async ($, on) => {
   const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') })
   await $.session.start(START)
   for (const surface of SURFACES) {
@@ -609,7 +614,8 @@ test('a worker question is a card; its options become buttons that fill the prom
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   await ui.press({ key: 'ans-worker-3-other' })
-  expect(w.fills).toEqual(['ตอบ worker-3: ถ่ายใหม่', 'ตอบ worker-3: '])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'ตอบ: ถ่ายใหม่' }]) // the engine passes { sessionId } on as the id
+  expect(w.fills).toEqual(['ตอบ worker-3: '])
   expect(w.decisions()).toEqual({})
   await ui.unmount()
 })
@@ -623,14 +629,14 @@ test('a question with no options gets only อื่นๆ and เปิด sess
   await ui.unmount()
 })
 
-test('เปิด session copies the attach line for the worker and says so', async ($, on) => {
+test('เปิด session copies the worker name and says which workspace it is in', async ($, on) => {
   const w = world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
   await ui.press({ key: 'open-worker-2' })
-  expect(w.copies).toEqual(['claude attach worker-2'])
-  expect(w.toasts.at(-1)).toMatch(/claude attach worker-2/)
+  expect(w.copies).toEqual(['worker-2'])
+  expect(w.toasts.at(-1)).toMatch(/workspace ชื่อ "worker-2"/)
   expect(w.decisions()).toEqual({})
   await ui.unmount()
 })
@@ -804,8 +810,8 @@ test('quota toasts: reset times within one minute are one window, concurrent mea
   expect([...w.store.values()].flat().some(k => String(k).endsWith(' '))).toBe(false) // no key without a window
 })
 
-test('a question answer never wipes a draft: it is appended when the box holds text', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { draft: 'my half-typed note' })
+test('an answer that cannot be sent falls back to the prompt box, appended to a draft', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { draft: 'my half-typed note', undelivered: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -1003,8 +1009,8 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
   const hidden = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
   expect(await texts(ui)).not.toMatch(hidden)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.text).join(' ')).not.toMatch(hidden)
-  expect(w.fills.join('')).not.toMatch(hidden)
-  expect(w.fills[0]).toMatch(/ตอบ worker-3: yes$/)
+  expect(w.sends.map(x => x.text).join('')).not.toMatch(hidden)
+  expect(w.sends[0]?.text).toBe('ตอบ: yes')
   await ui.unmount()
 })
 

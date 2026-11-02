@@ -7,8 +7,8 @@
 // the theme, and no hook or timer writes anything to the queue: tests/mods/master-pane.test.tsx
 // and tests/master-pane-writers.test.mjs hold that. Fails closed: a request that cannot be read
 // or parsed, or has no valid nonce, gets ปฏิเสธ only; a destructive one gets no primary button and
-// its อนุมัติ takes a second press. A question's option only fills the prompt box: the person
-// still sends it, and the master model forwards it.
+// its อนุมัติ takes a second press. A question's option, pressed, goes straight to that worker's
+// session with $.session.send (reply()); "อื่นๆ" fills the prompt box for the person to finish.
 //
 // The mod runs in the engine, not in the master's Bash sandbox, so $.fs reads D/queue although
 // the master's shell cannot (docs/formats.md, Master settings). Checked live 2026-11-01: a probe
@@ -46,7 +46,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; repo: string; text: string; options: string[] }
+type Question = { worker: string; session: string | null; repo: string; text: string; options: string[] }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
@@ -173,7 +173,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
     // or, through an option, the prompt box.
     const q = parseQuestion(line)
-    return [{ worker: w.name, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean) }]
+    return [{ worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean) }]
   })
   const rows = list.map((w): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
@@ -273,10 +273,8 @@ async function pressAllow($: EngineInterface, stem: string, nonce: string, expir
   await decide($, stem, `allow ${nonce}`)
 }
 
-// A question's answer goes into the prompt box as a draft; the person sends it (or edits it) and
-// the master model forwards it to the worker. Nothing is sent from here.
-// Puts one line in the prompt box (an answer `ตอบ <worker>: ...`, or the n key's new-worker line);
-// the person still sends it.
+// Puts one line in the prompt box (an answer the pane could not send, "อื่นๆ", or the n key's new-worker
+// line); the person still sends it.
 async function answer($: EngineInterface, line: string) {
   const box = await $.prompt.read()
   const draft = box.text.trim() !== ''
@@ -284,12 +282,18 @@ async function answer($: EngineInterface, line: string) {
   if (!filled.isFilled) $.ui.toast(`onscope: ใส่ข้อความในช่องพิมพ์ไม่ได้ พิมพ์เอง: ${line}`)
 }
 
-// A background session opens in a terminal with `claude attach <name>`, which a mod cannot run in
-// the person's terminal: the line goes to the clipboard.
+// The owner's chosen answer goes straight to the worker's session (owner decision 2026-11-02), which
+// carries on. Without a session, or when it is not delivered, the line goes into the prompt box instead.
+async function reply($: EngineInterface, q: Question, option: string) {
+  const sent = q.session ? await $.session.send({ to: { sessionId: q.session }, text: `ตอบ: ${option}` }).catch(() => undefined) : undefined
+  if (sent?.isDelivered) $.ui.toast(`onscope: ส่งคำตอบให้ ${q.worker} แล้ว`)
+  else await answer($, `ตอบ ${q.worker}: ${option}`)
+}
+
+// A worker is an ordinary session in its own cmux workspace or Terminal window, named after it.
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
-  const line = `claude attach ${worker}`
-  const copied = await $.ui.copy({ text: line, surface })
-  $.ui.toast(copied.isCopied ? `onscope: คัดลอก "${line}" แล้ว วางในเทอร์มินัลเพื่อเปิด session` : `onscope: เปิด session ด้วย "${line}" ในเทอร์มินัล`)
+  const copied = await $.ui.copy({ text: worker, surface })
+  $.ui.toast(`onscope: ${worker} อยู่ใน workspace ชื่อ "${worker}"${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
@@ -775,7 +779,7 @@ export const register: Register = on => {
         <Box flexDirection="row" gap={2} justifyContent="flex-end">
           {q.options.map((o, k) => {
             const key = nextKey()
-            return <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" gap={1}><Button key={`ans-${q.worker}-${k}`} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => answer($, `ตอบ ${q.worker}: ${o}`))}>{o}</Button></Box>
+            return <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" gap={1}><Button key={`ans-${q.worker}-${k}`} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => reply($, q, o))}>{o}</Button></Box>
           })}
           <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, `ตอบ ${q.worker}: `))}>อื่นๆ</Button>
           {openButton(q.worker)}
