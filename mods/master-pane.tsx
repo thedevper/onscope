@@ -48,7 +48,7 @@ type Card =
   | { stem: string; error: string }
 type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
-type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
+type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 type Row = { name: string; domain: string; waitSince?: number; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
 type View = 't' | 'b' | 'l'
@@ -296,10 +296,34 @@ async function reply($: EngineInterface, q: Question, option: string) {
   else await answer($, `ตอบ ${q.worker}: ${option}`)
 }
 
-// A worker is an ordinary session in its own cmux workspace or Terminal window, named after it.
+// A worker is an ordinary session, opened by worker.mjs or reused where it already ran, so its cmux
+// workspace is not always named after it. cmux puts CMUX_WORKSPACE_ID and CMUX_SURFACE_ID in the
+// environment of what runs in it: read them off the worker's process and switch there. Outside cmux,
+// or when that fails, the worker's name is copied instead.
+const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
+async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
+  const D = await masterData($)
+  const reg = D ? await readWorkers($, D) : []
+  const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
+  const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
+  if (!pid || !Number.isInteger(pid)) return false
+  const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
+  // The environment follows the arguments, so the last match is cmux's own, not an argument's.
+  const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
+  const ws = last('CMUX_WORKSPACE_ID')
+  const panel = last('CMUX_SURFACE_ID')
+  if (!ws || !CMUX_ID.test(ws)) return false
+  const cmux = 'cmux' // on PATH: the master itself runs in cmux
+  const selected = await $.process.run([cmux, 'select-workspace', '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
+  if (selected?.exitCode !== 0) return false
+  if (panel && CMUX_ID.test(panel)) await $.process.run([cmux, 'focus-panel', '--panel', panel, '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
+  return true
+}
+
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
+  if (await focusWorker($, worker)) return
   const copied = await $.ui.copy({ text: worker, surface })
-  $.ui.toast(`onscope: ${worker} อยู่ใน workspace ชื่อ "${worker}"${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
+  $.ui.toast(`onscope: สลับไป ${worker} ไม่ได้ หา workspace ของ ${worker} เอง${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight

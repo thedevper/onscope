@@ -45,12 +45,12 @@ test('master pane lint: one file write, one no-clobber link and one temp removal
 test('master pane lint: decide() and pressAllow() are reached only from a Button onPress', () => {
   const decideCalls = calls(SRC, 'decide');
   assert.ok(decideCalls.length >= 2);
-  for (const l of decideCalls) assert.ok(/onPress=\{onPress\(\$, \(\) => decide\(/.test(l) || /^\s*await decide\(\$, stem, `allow \$\{nonce\}`\)$/.test(l), l);
+  for (const l of decideCalls) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => decide\(/.test(l) || /^\s*await decide\(\$, stem, `allow \$\{nonce\}`\)$/.test(l), l);
   // The one plain call is pressAllow's last line; pressAllow itself is called only from onPress.
   assert.match(body(SRC, 'pressAllow'), /await decide\(\$, stem, `allow \$\{nonce\}`\)/);
   const allowCalls = calls(SRC, 'pressAllow');
   assert.ok(allowCalls.length >= 1);
-  for (const l of allowCalls) assert.match(l, /onPress=\{onPress\(\$, \(\) => pressAllow\(/, l);
+  for (const l of allowCalls) assert.match(l, /(onPress=\{|, )onPress\(\$, \(\) => pressAllow\(/, l);
 });
 
 test('master pane lint: the timer, the hooks and the command never reach the writer', () => {
@@ -80,13 +80,15 @@ test('master pane lint: a question answer is sent or filled only from a press', 
   for (const name of ['reply', 'openSession']) {
     const lines = calls(SRC, name);
     assert.ok(lines.length >= 1, name);
-    for (const l of lines) assert.match(l, new RegExp(`onPress=\\{onPress\\(\\$, \\(\\) => ${name}\\(`), l);
+    for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, )onPress\\(\\$, \\(\\) => ${name}\\(`), l);
     assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
   }
   // answer() runs from a press, or as reply()'s fallback when the send did not land.
-  for (const l of calls(SRC, 'answer')) assert.ok(/onPress=\{onPress\(\$, \(\) => answer\(/.test(l) || /^\s*else await answer\(\$, `ตอบ /.test(l), l);
+  for (const l of calls(SRC, 'answer')) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => answer\(/.test(l) || /^\s*else await answer\(\$, `ตอบ /.test(l), l);
 });
 
+// A press reaches its work through onPress, given to a Button directly or through chip() (the Mix
+// design's framed button), which passes it on as the Button's onPress.
 // A gating hook needs its own failure path (claude plugin validate flags one without .catch). The
 // test kit's mocks cannot make the mod's code throw (a throwing or malformed mock answer is skipped
 // for the engine's default), so this is checked in the source.

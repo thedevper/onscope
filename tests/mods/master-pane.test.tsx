@@ -60,6 +60,8 @@ const threads = () => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page'), mtimeMs: NOW - 60_000 },
 })
 
+const WS = '9A8ED0B5-0174-4BF9-9EA2-574056C5C164'
+const SURF = '0DF315B9-DD55-4388-8579-18885DED5E65'
 const AGENTS = [
   { pid: 11, id: 'a1', cwd: CLONE, kind: 'background', startedAt: NOW - 600_000, sessionId: 'sess-w2', name: 'worker-2', status: 'blocked', state: 'waiting' },
   { pid: 12, id: 'a2', cwd: '/work/shop-demo-web-workers/worker-3', kind: 'background', startedAt: NOW - 1_800_000, sessionId: 'sess-w3', name: 'worker-3', status: 'busy', state: 'working' },
@@ -67,7 +69,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>() }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -184,6 +186,9 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       if (target) delete files[target]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
+    // A worker running in cmux: its process environment names its workspace and surface.
+    if (e.argv[0] === '/bin/ps' && o.cmux && e.argv.at(-1) === '11') return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
   })
@@ -668,15 +673,29 @@ test('an [อนุมัติ] question shows its choices but sends nothing: i
   await ui.unmount()
 })
 
-test('เปิด session copies the worker name and says which workspace it is in', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), ...threads() })
+test('เปิด session switches cmux to the worker workspace and surface, read off its process', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() }, { cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
   await ui.press({ key: 'open-worker-2' })
-  expect(w.copies).toEqual(['worker-2'])
-  expect(w.toasts.at(-1)).toMatch(/workspace ชื่อ "worker-2"/)
+  expect(w.runs.filter(r => r[0] === '/bin/ps' || r[0] === 'cmux')).toEqual([
+    ['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', '11'],
+    ['cmux', 'select-workspace', '--workspace', WS],
+    ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
+  ])
+  expect(w.copies).toEqual([])
   expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('เปิด session outside cmux copies the worker name and says so', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-2' })
+  expect(w.copies).toEqual(['worker-2'])
+  expect(w.toasts.at(-1)).toMatch(/สลับไป worker-2 ไม่ได้/)
   await ui.unmount()
 })
 
