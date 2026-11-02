@@ -120,6 +120,17 @@ test('a node file held by another session is not written; a stale lock is taken 
   assert.equal(existsSync(dom('nodes', 'table-orders.md.lock')), false, 'the lock is released');
 });
 
+test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const q = `${'ย้าย cron jobs เข้า app หรือไม่ '.repeat(10)}[A: ${'bots อยู่ blog ต่อ '.repeat(5)}| B: ${'ยกเลิกการย้ายทั้งหมด '.repeat(5)}]`;
+  assert.ok(q.length > 300 && q.length < 1200);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', q, '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), new RegExp(`^waiting_on_owner: ${q.trim().replace(/[[\]|]/g, '\\$&')}$`, 'm'));
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'x'.repeat(1500), '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: x{1200}$/m);
+});
+
 test('thread: create, update next/decision/park/check, and a destination change keeps the old one', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);

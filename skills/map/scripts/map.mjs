@@ -158,7 +158,9 @@ const cmds = {
       if (o.decision !== undefined) t = section(t, 'Decisions', [`- ${date}: ${val(o.decision, 'decision')}`], true);
       if (o.park !== undefined) t = section(t, 'Parked', [`- ${val(o.park, 'parked idea')}`], true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
-      if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', S.oneLine(o.waiting, 300) || 'null');
+      // A question with its choices, each a whole sentence (brief.md): the owner answers from the pane alone,
+      // so it is kept whole up to 1200 characters (300 cut a live question's choices off, 2026-11-02).
+      if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', S.oneLine(o.waiting, 1200) || 'null');
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));
