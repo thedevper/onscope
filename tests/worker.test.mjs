@@ -408,7 +408,7 @@ test('--master-settings: no sandbox and no deny rules (owner decision); allow ru
   const node = process.execPath;
   const cwd = realpathSync.native(s.cwd);
   assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude'), ONSCOPE_NODE: node, ONSCOPE_CWD: cwd });
-  assert.equal(m.sandbox, undefined, 'the master runs without a sandbox');
+  assert.deepEqual(m.sandbox, { enabled: false }, 'the master runs without a sandbox, off by name (cmux merges onto an older copy)');
   assert.equal(m.permissions.deny, undefined);
   const writes = MAP_WRITES.map((c) => `${node} ${p.map} ${c} *`);
   assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, ...writes.map((c) => `Bash(${c})`)]);

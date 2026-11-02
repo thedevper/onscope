@@ -166,6 +166,9 @@ function checkWorkersDir(repo) {
 function masterSettings(rec) {
   return {
     env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
+    // Off by name, not by leaving the key out: cmux merges --settings onto its earlier copy of this file, so
+    // a sandbox block from an older onscope stayed on (2026-11-02).
+    sandbox: { enabled: false },
     permissions: { allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
   };
 }
