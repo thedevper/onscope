@@ -301,23 +301,40 @@ async function reply($: EngineInterface, q: Question, option: string) {
 // environment of what runs in it: read them off the worker's process and switch there. Outside cmux,
 // or when that fails, the worker's name is copied instead.
 const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
-async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
+async function focusWorker($: EngineInterface, worker: string): Promise<{ panel?: string } | undefined> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
   const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
-  if (!pid || !Number.isInteger(pid)) return false
+  if (!pid || !Number.isInteger(pid)) return undefined
   const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
   // The environment follows the arguments, so the last match is cmux's own, not an argument's.
   const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
   const ws = last('CMUX_WORKSPACE_ID')
   const panel = last('CMUX_SURFACE_ID')
-  if (!ws || !CMUX_ID.test(ws)) return false
+  if (!ws || !CMUX_ID.test(ws)) return undefined
   const cmux = 'cmux' // on PATH: the master itself runs in cmux
   const selected = await $.process.run([cmux, 'select-workspace', '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  if (selected?.exitCode !== 0) return false
-  if (panel && CMUX_ID.test(panel)) await $.process.run([cmux, 'focus-panel', '--panel', panel, '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  return true
+  if (selected?.exitCode !== 0) return undefined
+  if (!panel || !CMUX_ID.test(panel)) return {}
+  await $.process.run([cmux, 'focus-panel', '--panel', panel, '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
+  return { panel }
+}
+
+// An approval is the owner's own message in the worker's session (a cross-session one is a peer's).
+// The pane takes the owner there and pastes the chosen choice into the worker's prompt box, without
+// Enter: the owner reads it and presses Enter, so the send is theirs (owner decision 2026-11-02).
+// `cmux send --paste` keeps the text as is (no \n becomes Enter) and refuses a prompt holding a draft.
+async function approveIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
+  const text = option.replace(/[\r\n]+/g, ' ')
+  const at = await focusWorker($, q.worker)
+  const pasted = at?.panel ? await $.process.run(['cmux', 'send', '--surface', at.panel, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  if (pasted?.exitCode === 0) {
+    $.ui.toast(`onscope: ใส่ "${text}" ในช่องพิมพ์ของ ${q.worker} แล้ว กด Enter เพื่ออนุมัติ`)
+    return
+  }
+  const copied = await $.ui.copy({ text, surface })
+  $.ui.toast(`onscope: ${at ? 'สลับไปแล้ว แต่' : `สลับไป ${q.worker} ไม่ได้ และ`}ใส่คำตอบในช่องพิมพ์ไม่ได้ (มีข้อความค้างอยู่?)${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter' : ` พิมพ์เอง: ${text}`}`)
 }
 
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
@@ -826,21 +843,27 @@ export const register: Register = on => {
 
     // The whole question and every choice, never cut: the owner answers from what is shown here.
     // One choice per row, so a long one wraps under its own key.
-    // An approval is answered in the worker's own session: its choices are shown, its one button goes there.
+    // An approval is sent by the owner in the worker's own session: a choice takes them there with it
+    // in the prompt box, and they press Enter. Without choices, one button just goes there.
     const approvalQuestion = (q: Question) => {
-      const button = WORKER_NAME.test(q.worker) && !opened.has(q.worker)
-      const key = button ? nextKey() : undefined
-      if (button) opened.add(q.worker)
+      const go = WORKER_NAME.test(q.worker)
+      const solo = go && !q.options.length && !opened.has(q.worker)
+      if (solo) opened.add(q.worker)
       return (
         <Box key={`q-${q.worker}`} flexDirection="column">
           <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text bold color={P.warn}>อนุมัติ</Text> <Text color={P.text}>{q.text}</Text></Text>
-          {q.options.map((o, k) => <Box key={`opt-${q.worker}-${k}`} paddingLeft={2}><Text wrap="wrap" color={P.text}>• {o}</Text></Box>)}
-          <Text color={P.dim} wrap="wrap">  ต้องพิมพ์คำตอบใน session ของ {q.worker} เอง: Claude Code ไม่นับคำตอบที่ส่งข้าม session เป็นคำของคุณ</Text>
-          {button && (
-            <Box flexDirection="row" paddingLeft={2}>
-              {chip(`approve-${q.worker}`, 'ไปอนุมัติใน session', onPress($, () => openSession($, q.worker, e.surface)), 'primary', key)}
+          {go && q.options.length > 0 && (
+            <Box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={2}>
+              {q.options.map((o, k) => chip(`approve-${q.worker}-${k}`, o, onPress($, () => approveIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
             </Box>
           )}
+          {solo && (
+            <Box flexDirection="row" paddingLeft={2}>
+              {chip(`approve-${q.worker}`, 'ไปอนุมัติใน session', onPress($, () => openSession($, q.worker, e.surface)), 'primary', nextKey())}
+            </Box>
+          )}
+          <Text color={P.dim} wrap="wrap">  {q.options.length ? `กดแล้วจะไปที่ ${q.worker} พร้อมคำตอบในช่องพิมพ์ กด Enter ที่นั่นเพื่ออนุมัติ` : `พิมพ์คำตอบใน session ของ ${q.worker} เอง`} (Claude Code ไม่นับคำตอบที่ส่งข้าม session เป็นคำของคุณ)</Text>
+          <Box flexDirection="row" paddingLeft={2}>{openButton(q.worker)}</Box>
         </Box>
       )
     }

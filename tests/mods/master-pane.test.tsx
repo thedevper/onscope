@@ -187,7 +187,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
     // A worker running in cmux: its process environment names its workspace and surface.
-    if (e.argv[0] === '/bin/ps' && o.cmux && e.argv.at(-1) === '11') return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
+    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
@@ -653,23 +653,41 @@ test('a question with no options gets only อื่นๆ and เปิด sess
   await ui.unmount()
 })
 
-test('an [อนุมัติ] question shows its choices but sends nothing: its one button goes to the worker session', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]') })
+test('an [อนุมัติ] question: a choice goes to the worker session and is pasted in its prompt, never sent', async ($, on) => {
+  const ask = asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]')
+  const w = world(on, { ...workers(), ...ask }, { cmux: true })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     const all = (await texts(ui)).replace(/\s+/g, ' ')
-    for (const want of ['push main ไป repo ใหม่ได้ไหม', 'push เลย ทั้ง main และ branch', 'รอก่อน ยังไม่ push', 'ต้องพิมพ์คำตอบใน session ของ worker-3 เอง']) expect(all).toContain(want)
+    for (const want of ['push main ไป repo ใหม่ได้ไหม', 'push เลย ทั้ง main และ branch', 'รอก่อน ยังไม่ push', 'กด Enter ที่นั่นเพื่ออนุมัติ']) expect(all).toContain(want)
     expect(all).not.toContain('[อนุมัติ]')
-    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open|approve)-/.test(k ?? ''))
-    expect(keys).toEqual(['approve-worker-3'])
+    const keys = (await ui.findAll({ type: 'Button' })).filter(b => /^(ans|open|approve)-/.test(b.key ?? ''))
+    expect(keys.map(b => [b.key, b.props.hotkey ?? null])).toEqual([['approve-worker-3-0', '1'], ['approve-worker-3-1', '2'], ['open-worker-3', null]])
     await ui.unmount()
   }
   const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'approve-worker-3' })
+  await ui.press({ key: 'approve-worker-3-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([
+    ['cmux', 'select-workspace', '--workspace', WS],
+    ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
+    ['cmux', 'send', '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'],
+  ])
+  expect(w.runs.some(r => r.includes('send-key'))).toBe(false)
   expect(w.sends).toEqual([])
   expect(w.fills).toEqual([])
-  expect(w.copies).toEqual(['worker-3'])
+  expect(w.toasts.at(-1)).toMatch(/กด Enter เพื่ออนุมัติ/)
+  await ui.unmount()
+})
+
+test('an [อนุมัติ] choice outside cmux copies the answer and says to paste it', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push ได้ไหม [push เลย | รอก่อน]') })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'approve-worker-3-1' })
+  expect(w.copies).toEqual(['รอก่อน'])
+  expect(w.sends).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/คัดลอกคำตอบแล้ว/)
   await ui.unmount()
 })
 
