@@ -24,7 +24,7 @@ Run every step with `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <co
 ## Work thread (autosaved by you, never asks)
 `thread <domain> <name> --session ${CLAUDE_SESSION_ID} [options]`, whenever a step finishes or a decision is made:
 - `--destination "<in the user's words>"` at the start (rule 6). Set it yourself; a change keeps the old one in Decisions.
-- `--next`, `--decision`, `--blocker`, `--status in-progress|waiting|done|parked`, `--waiting "<question for the owner>"`, `--nodes a,b`.
+- `--next`, `--decision`, `--blocker`, `--status in-progress|waiting|done|parked`, `--waiting "<question for the owner>"` (once per open question; `--waiting ""` clears), `--nodes a,b`.
 - `--check ⏳|✅|"⚠️ <gap>"` at the end, after checking the result against the destination.
 - One session owns a thread (the first to write it). Another session only adds `--note "<text>"`; it passes `--take` to become the owner, when the user hands the work over.
 

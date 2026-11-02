@@ -120,6 +120,15 @@ test('a node file held by another session is not written; a stale lock is taken 
   assert.equal(existsSync(dom('nodes', 'table-orders.md.lock')), false, 'the lock is released');
 });
 
+test('thread --waiting takes every open question at once, joined by ;; on the one line; --waiting "" clears them', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--waiting', 'Q1 a;;b [x | y]', '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\] ;; Q1 a;b \[x \| y\]$/m);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
+});
+
 test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);

@@ -46,7 +46,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean }
+type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean; index: number; count: number }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
@@ -180,10 +180,14 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const questions = list.flatMap((w): Question[] => {
     const line = threadOf(w)?.waitingOnOwner
     if (!line) return []
+    // Every open question of a worker, joined by ` ;; ` (map.mjs --waiting, one per question).
     // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
     // or, through an option, the prompt box.
-    const q = parseQuestion(line)
-    return [{ worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval }]
+    const lines = line.split(/\s+;;\s+/).filter(Boolean)
+    return lines.map((l, index) => {
+      const q = parseQuestion(l)
+      return { worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: lines.length }
+    })
   })
   const rows = list.map((w): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
@@ -329,7 +333,9 @@ async function focusWorker($: EngineInterface, worker: string): Promise<boolean>
 // approvals too; no jump to the worker). `cmux send --paste` keeps the text as is (no \n becomes
 // Enter) and refuses a prompt holding a draft; then nothing is sent and the choice is copied.
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
-  const text = option.replace(/[\r\n]+/g, ' ')
+  // With several questions open, the answer names its question, so the worker knows which one it is.
+  const about = [...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text
+  const text = (q.count > 1 ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
   const at = await locateWorker($, q.worker)
   const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
   const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
@@ -710,7 +716,7 @@ export const register: Register = on => {
       answered.set(k, { ...s, checked: true, stuck: await stillInPrompt($, s) })
     }
     const asked = snap.questions.filter(q => answered.get(`${q.worker}\n${q.text}`)?.stuck !== false)
-    const done = new Set(snap.questions.filter(q => !asked.includes(q)).map(q => q.worker))
+    const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker)).map(q => q.worker))
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
     const waiting = snap.cards.length + asked.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
@@ -883,22 +889,23 @@ export const register: Register = on => {
     const question = (q: Question) => {
       const key = `${q.worker}\n${q.text}`
       const sent = answered.get(key)?.text
+      const id = q.index ? `${q.worker}-${q.index}` : q.worker // Button keys must be unique per question
       return (
-      <Box key={`q-${q.worker}`} flexDirection="column">
+      <Box key={`q-${id}`} flexDirection="column">
         <Text wrap="wrap"><Text bold>{q.worker}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
             <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ค้างอยู่ในช่องพิมพ์ของ {q.worker} ยังไม่ถูกส่ง</Text>
-            {chip(`resend-${q.worker}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey())}
-            {chip(`ans-${q.worker}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
+            {chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey())}
+            {chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
           </Box>
         )}
         {sent === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={2}>
-            {q.options.map((o, k) => chip(`ans-${q.worker}-${k}`, o, onPress($, () => answerIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
+            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, onPress($, () => answerIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
           </Box>
         )}
-        {sent === undefined && WORKER_NAME.test(q.worker) && <Box flexDirection="row" paddingLeft={2}>{chip(`ans-${q.worker}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}</Box>}
+        {sent === undefined && WORKER_NAME.test(q.worker) && <Box flexDirection="row" paddingLeft={2}>{chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}</Box>}
       </Box>
       )
     }
@@ -915,6 +922,21 @@ export const register: Register = on => {
       </Box>
     ) : (
       <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1}>{empty}</Box>
+    )
+
+    // Workers that wait on nothing and do nothing (owner 2026-11-02: idle workers were hard to follow):
+    // one line each, with its Next and its check, and a way into the session.
+    const idle = snap.rows.filter(r => !r.asking && !r.pending && ['ว่าง', 'เสร็จ'].includes(column(r.state)))
+    const idleBox = idle.length > 0 && (
+      <Box key="idle" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1}>
+        <Text bold color={P.idle}>○ ว่าง {idle.length} ไม่มีคำถาม</Text>
+        {idle.map(r => (
+          <Box key={`idle-${r.name}`} flexDirection="row" gap={1} flexWrap="wrap">
+            <Text wrap="wrap"><Text color={P.text}>{r.name}</Text> <Text color={P.dim}>{r.check} {r.next || 'ไม่มีถัดไป'}</Text></Text>
+            {openButton(r.name)}
+          </Box>
+        ))}
+      </Box>
     )
 
     const glyphOf = (r: Row): [string, string] =>
@@ -1035,6 +1057,7 @@ export const register: Register = on => {
         </Box>
         {cockpit}
         {waitBox}
+        {idleBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>

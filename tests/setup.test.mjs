@@ -404,7 +404,7 @@ test('both presets make a safety switch change ask the owner first', () => {
 
 // The master start line of skills/master/SKILL.md, with the settings path shell-quoted: the owner types
 // exactly this one line, so /setup prints it as it is, on every run.
-const startLine = (file) => `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '${file.replaceAll("'", `'\\''`)}'`;
+const startLine = (file) => `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '${file.replaceAll("'", `'\\''`)}' --name onscope-master`;
 
 test('setup prints the master start line, quoted, and the folder the master settings were made for', () => {
   const { home, config, setup } = sandbox();
@@ -439,7 +439,7 @@ test('the master start line survives a config folder name with quotes, $ and spa
   const res = run('scripts/setup.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
   assert.equal(res.code, 0, res.stderr);
   const line = res.stdout.split('\n').find((l) => l.trim().startsWith('claude --strict-mcp-config')).trim();
-  const want = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', join(realpathSync.native(join(config, 'onscope')), 'master-settings.json')];
+  const want = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', join(realpathSync.native(join(config, 'onscope')), 'master-settings.json'), '--name', 'onscope-master'];
   assert.deepEqual(wordsIn('sh', line), want, 'sh');
   if (!FISH) return t.skip('fish is not installed, so the fish half of this test did not run');
   assert.deepEqual(wordsIn(FISH, line), want, 'fish');

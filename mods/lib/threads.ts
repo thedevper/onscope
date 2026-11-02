@@ -30,8 +30,9 @@ const PLACEHOLDER = /^(none|ไม่มี|-)?$/i
 export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'mtimeMs' | 'size'> {
   const text = raw.replace(/^﻿/, '').replace(/\r\n?/g, '\n')
   const fm = /^---\n([\s\S]*?)\n---/.exec(text)?.[1] ?? ''
-  const field = (key: string) =>
-    unquote(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1]?.replace(/\s+#.*$/, '').trim() ?? '')
+  // A trailing ` # …` is a comment, except in waiting_on_owner: a question may say "PR #1".
+  const field = (key: string, comments = true) =>
+    unquote(new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1]?.replace(comments ? /\s+#.*$/ : /$^/, '').trim() ?? '')
   const line = (label: string) => new RegExp(`^\\*\\*${label}:\\*\\*[ \\t]*(.*)$`, 'm').exec(text)?.[1]?.trim() ?? ''
   const bullets = (heading: string) =>
     (new RegExp(`^## ${heading}[ \\t]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm').exec(text)?.[1] ?? '')
@@ -39,7 +40,7 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
       .filter(l => l.startsWith('- '))
       .map(l => l.slice(2).trim())
   const body = fm ? text.slice(text.indexOf('\n---', 3) + 4) : text
-  const waiting = field('waiting_on_owner')
+  const waiting = field('waiting_on_owner', false)
   return {
     id: field('id'),
     title: /^# (.+)$/m.exec(body)?.[1]?.trim() ?? '',

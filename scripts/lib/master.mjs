@@ -13,7 +13,9 @@ export function noBackslash(paths) {
 
 // Shell-quoted, so a $, quote or space in the path stays literal (sh, bash, zsh and fish alike).
 const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+// A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
+export const MASTER_NAME = 'onscope-master';
 export function masterStartLine(file) {
   noBackslash([file]);
-  return `claude ${MCP[0]} ${MCP[1]} ${quote(MCP[2])} --setting-sources user --settings ${quote(file)}`;
+  return `claude ${MCP[0]} ${MCP[1]} ${quote(MCP[2])} --setting-sources user --settings ${quote(file)} --name ${MASTER_NAME}`;
 }

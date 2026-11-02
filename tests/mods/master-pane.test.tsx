@@ -651,6 +651,23 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
   await ui.unmount()
 })
 
+test('every open question of a worker shows at once; an answer names its question and leaves the others', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; [อนุมัติ] push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true, agents: AGENTS.map(a => a.sessionId === 'sess-w2' ? { ...a, status: 'idle', state: undefined } : a) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-other'])
+  expect(await texts(ui)).toContain('รอคุณ 2')
+  // worker-2 asks nothing and does nothing: listed under ว่าง with its Next, a way into its session.
+  expect(await texts(ui)).toMatch(/○ ว่าง 1 ไม่มีคำถาม[\s\S]*worker-2[\s\S]*Wire the approve button\./)
+  expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'open-worker-2')).toBe(true)
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push branch ขึ้น origin → push'])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-other'])
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
+  await ui.unmount()
+})
+
 test('a long question and its choices are shown whole, never cut', async ($, on) => {
   const long = 'Group 2 (staging) ใช้เงิน OpenAI ไม่เกิน US$5 และสร้าง campaign measurement ใหม่ใน staging ได้ไหม เพื่อวัด cost และ latency ของทุก model'
   const a = 'ยืนยัน รันได้ ใช้งบไม่เกิน US$5 แล้วลบ campaign ทิ้งหลังวัดเสร็จ'
