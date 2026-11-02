@@ -62,6 +62,7 @@ test('--b1 fills the B1 row from three claude calls, each in a fresh empty folde
     assert.ok(c.empty, `cwd not empty: ${c.cwd}`);
     assert.ok(!existsSync(c.cwd), `cwd left behind: ${c.cwd}`);
     assert.ok(c.args.includes('--max-turns') && c.args.includes('haiku'));
+    assert.ok(c.args.includes('--strict-mcp-config'), 'MCP servers stay off so runs repeat');
   }
   assert.equal(calls.filter((c) => c.args.includes('--plugin-dir')).length, 2);
   // The worst case appends the real B3 resume injection (Thai text from the SessionStart hook).

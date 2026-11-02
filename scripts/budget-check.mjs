@@ -89,7 +89,8 @@ row('B3', 'resume injection', '≤ 2,000 chars', b3 === null ? 'not measured' : 
 function startupTokens(extra) {
   const cwd = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
   try {
-    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
+    // --strict-mcp-config: MCP servers connect at different times per call, which swings totals by thousands; onscope ships none.
+    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
     if (res.error) throw new Error(res.error.code || 'spawn failed');
     if (res.status !== 0) throw new Error(`claude exited ${res.status}`);
     let u;
