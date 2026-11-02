@@ -8,7 +8,6 @@
 //   Decisions entry for the change, which v1 does not read.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import { absDir, dataDir } from './lib/paths'
 import { setStatus } from './lib/status'
 import { checkMark, clockTime, latestThreadForSession, savedAt } from './lib/threads'
 
@@ -35,12 +34,6 @@ async function current($: EngineInterface, session: string): Promise<Band | null
   return { destination: thread.destination, parked: thread.parked, check: checkMark(thread.check), domainDir: thread.domainDir }
 }
 
-// The master session draws its own band and pane; ONSCOPE_MASTER names its data dir.
-async function isMaster($: EngineInterface) {
-  const D = await dataDir($)
-  return Boolean(D && absDir(await $.env.get('ONSCOPE_MASTER')) === D)
-}
-
 let shownBand = 'null'
 let poll: Timer | undefined // one per module load; a reload drops it and the next draw starts it again
 let interactive: boolean | undefined // from session.start; unknown after a reload
@@ -61,10 +54,7 @@ async function refresh($: EngineInterface) {
     const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
     // Every refresh: the shared line writes only on a change, and always on its first call after a
     // load, so a reload clears a stale mark (mods/lib/status.ts).
-    // With it the destination again at the bottom, outside the master (owner 2026-11-02): another
-    // plugin's band (replay-theater's Replay row) can hold the one band slot in a session that edits.
-    const goal = shown && !(await isMaster($)) ? `🎯 ${cut(shown.destination, CUT)}` : undefined
-    setStatus($, { goal, save: mark })
+    setStatus($, 'save', mark)
   } finally {
     busy = false
   }

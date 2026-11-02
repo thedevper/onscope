@@ -102,6 +102,8 @@ let showParked = false // the พักไว้ list, opened from its counter
 const doneToasted = new Set<string>() // workers whose finish was toasted (a load seeds it silently)
 let doneSeeded = false
 const NOPE = 'ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก' // the ไม่ทำ chip's answer (brief: drop it for good)
+// The เก็บไว้ทีหลัง chip's answer (brief: park it as a backlog card where the map skill parks: rodu, or the user's own)
+const LATER = 'เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม'
 const finished = (r: { check: string; status: string }) => r.check === '✅' || r.status === 'done'
 
 // The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
@@ -352,9 +354,9 @@ async function typeInto($: EngineInterface, worker: string, text: string) {
 
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
   // With several questions open, the answer names its question, so the worker knows which one it is.
-  // ไม่ทำ always names it: the worker must know what it is to drop for good.
+  // ไม่ทำ and เก็บไว้ทีหลัง always name it: the worker must know what to drop or park.
   const about = [...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text
-  const text = (q.count > 1 || option === NOPE ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
+  const text = (q.count > 1 || option === NOPE || option === LATER ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
   const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
   const sent = { exitCode: entered ? 0 : 1 }
   if (at?.panel && pasted) {
@@ -455,14 +457,18 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   return { drop: sent ? `onscope: ส่งให้ ${worker} แล้ว` : `onscope: ใส่ข้อความในช่องพิมพ์ของ ${worker} แล้ว แต่กด Enter ไม่ได้ ไปกด Enter ที่ worker` }
 }
 
-// ปิด worker: takes it out of workers.json and removes its marker (worker.mjs --end); its session stays
-// open. Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
+// ปิด worker: takes it out of workers.json and removes its marker (worker.mjs --end), then closes its
+// cmux tab, which ends its session (owner 2026-11-03). Found before the end: the registry names it.
+// Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
 async function endWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
+  const at = await locateWorker($, worker)
   const r = await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], { timeoutMs: 10_000 }).catch(() => undefined)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
-  $.ui.toast(r?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการ worker; session ยังเปิดอยู่ ปิดแท็บเองได้)` : `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
+  if (r?.exitCode !== 0) return $.ui.toast(`onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
+  const closed = at?.panel ? await $.process.run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', at.ws], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
+  $.ui.toast(closed?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ cmux`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
@@ -1022,6 +1028,7 @@ export const register: Register = on => {
         {sent === undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" gap={2} paddingLeft={2}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', onPress($, () => answerIn($, q, NOPE, e.surface)))}
+            {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', onPress($, () => answerIn($, q, LATER, e.surface)))}
             {chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
           </Box>
         )}

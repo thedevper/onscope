@@ -618,9 +618,9 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'ไม่ทำ', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
-    expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null, null]) // a plain Button draws its key as `1: `
-    expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false, false])
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'ไม่ทำ', 'เก็บไว้ทีหลัง', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
+    expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null, null, null]) // a plain Button draws its key as `1: `
+    expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false, false, false])
     // The row carries the badge too.
     expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
     await ui.unmount()
@@ -659,14 +659,14 @@ test('every open question of a worker shows at once; an answer names its questio
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
-  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-no', 'ans-worker-3-1-other'])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-no', 'ans-worker-3-1-later', 'ans-worker-3-1-other'])
   expect(await texts(ui)).toContain('รอคุณ 2')
   // worker-2 asks nothing and does nothing: listed under ว่าง with its Next, a way into its session.
   expect(await texts(ui)).toMatch(/○ ว่าง 1 ไม่มีคำถาม[\s\S]*worker-2[\s\S]*Wire the approve button\./)
   expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'open-worker-2')).toBe(true)
   await ui.press({ key: 'ans-worker-3-1-0' })
   expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push branch ขึ้น origin → push'])
-  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-other'])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other'])
   expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
   await ui.unmount()
 })
@@ -686,12 +686,12 @@ test('a long question and its choices are shown whole, never cut', async ($, on)
   }
 })
 
-test('a question with no options gets only ไม่ทำ and อื่นๆ', async ($, on) => {
+test('a question with no options gets only ไม่ทำ, เก็บไว้ทีหลัง and อื่นๆ', async ($, on) => {
   world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
-  expect(keys).toEqual(['ans-worker-3-no', 'ans-worker-3-other'])
+  expect(keys).toEqual(['ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other'])
   await ui.unmount()
 })
 
@@ -1426,6 +1426,15 @@ test('ไม่ทำ answers in the worker session with the question named, and
   await ui.unmount()
 })
 
+test('เก็บไว้ทีหลัง asks the worker to park the question as a backlog card, naming it', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ทำ dark mode ไหม [ทำเลย | ยังก่อน]') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-later' })
+  expect(w.runs.filter(r => r[0] === 'cmux')[0]?.at(-1)).toBe('ทำ dark mode ไหม → เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม')
+  await ui.unmount()
+})
+
 // worker-2 idle and its thread done: the ว่าง box offers อ่านล่าสุด, ตอบ and ปิด worker.
 const idleDone = (on: On, extra: Parameters<typeof world>[2] = {}) => {
   const done = thread('thread:refund-flow', 'admin approves a refund in one click').replace('**Check:** ⏳', '**Check:** ✅ refund approved in one click').replace('status: in-progress', 'status: done')
@@ -1489,7 +1498,7 @@ test('a @worker reply that cannot be typed into the worker enters the master as 
   expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-2 ไม่ได้/)
 })
 
-test('ปิด worker shows only for a finished worker and runs worker.mjs --end; a finish is toasted once, not at load', async ($, on) => {
+test('ปิด worker shows only for a finished worker, runs worker.mjs --end and closes its cmux tab; a finish is toasted once, not at load', async ($, on) => {
   const w = idleDone(on)
   await $.session.start(START)
   await w.clock.advance(1_000)
@@ -1500,7 +1509,9 @@ test('ปิด worker shows only for a finished worker and runs worker.mjs --en
   const end = w.runs.find(r => r[0] === 'node')
   expect(end?.slice(-2)).toEqual(['--end', 'worker-2'])
   expect(end?.[1]).toMatch(/\/skills\/master\/scripts\/worker\.mjs$/)
-  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว/)
+  expect(w.runs.filter(r => r[0] === 'cmux').at(-1)).toEqual(['cmux', 'close-surface', '--surface', SURF, '--workspace', WS])
+  expect(w.runs.findIndex(r => r[0] === 'node')).toBeLessThan(w.runs.findIndex(r => r[1] === 'close-surface'))
+  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว \(ออกจากรายการและปิดแท็บ\)/)
   await ui.unmount()
   // worker-3 finishes later: one toast.
   const done3 = thread('thread:checkout', 'new checkout page').replace('**Check:** ⏳', '**Check:** ✅ shipped')
