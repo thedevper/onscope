@@ -615,6 +615,20 @@ test('a preview whose request cannot be recorded still gives the undo wording, a
   }
 });
 
+test('a preview held up by the pending lock says to run it again, keeps the undo wording, and never says it cannot be applied', () => {
+  const { env, home } = sandbox();
+  const data = join(home, 'config', 'onscope');
+  const args = ['push', 'auto', '--scope', 'global'];
+  hookSees(env, 'test-session-locked-pending', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
+  writeFileSync(join(data, 'safety.pending.json.lock'), `${process.pid} held-by-the-test`);
+  const res = node('safety.mjs', { ...env, ONSCOPE_LOCK_WAIT_MS: '300' }, ['preview', ...args]);
+  assert.equal(res.code, 2, res.stderr);
+  assert.match(res.stderr, /^onscope safety: .*locked by another session; try again\. Nothing was written and nothing was proposed; run the preview again in a moment\./);
+  assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
+  assert.doesNotMatch(res.stderr, /cannot be applied from this session/);
+  assert.doesNotMatch(res.stdout + res.stderr, /--yes|confirm push|safety\.mjs/);
+});
+
 test('a preview that cannot read its state says so, exits 2, proposes nothing and hands out no --yes', () => {
   const { env, home } = sandbox();
   const data = join(home, 'config', 'onscope');

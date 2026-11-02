@@ -66,7 +66,7 @@ function guarded(lock, fn) {
       }
       continue;
     }
-    if (Date.now() > until) throw new Error(`${lock} guard is stuck; try again`);
+    if (Date.now() > until) throw Object.assign(new Error(`${lock} guard is stuck; try again`), { locked: true });
     pause(2);
   }
   try {
@@ -94,7 +94,7 @@ export function withLock(file, fn) {
       removeIf(lock, held);
       continue;
     }
-    if (Date.now() > until) throw new Error(`${file} is locked by another session; try again`);
+    if (Date.now() > until) throw Object.assign(new Error(`${file} is locked by another session; try again`), { locked: true });
     pause(20 + Math.floor(Math.random() * 30));
   }
   try {
