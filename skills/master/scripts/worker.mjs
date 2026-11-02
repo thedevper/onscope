@@ -20,11 +20,10 @@
 import { spawnSync } from 'node:child_process';
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { createHash } from 'node:crypto';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
@@ -360,14 +359,7 @@ function resolveRepo(path) {
   if (repo === HOME) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
   ownGitDir(repo);
   if (common !== join(repo, '.git')) throw new Error(`${repo}'s git dir is ${common}, not its own .git; refused`);
-  const registered = (readJson(join(D, 'broker.json'))?.repos ?? []).some((r) => {
-    try {
-      return realpathSync.native(r) === repo;
-    } catch {
-      return false;
-    }
-  });
-  return { repo, registered };
+  return { repo, registered: registeredRepos().includes(repo) };
 }
 
 // Project skills, agents and commands may load in a worker even under --setting-sources user, and a hooks:

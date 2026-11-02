@@ -1,13 +1,13 @@
 // The domain map on disk (docs/formats.md): paths, frontmatter, journal files, facts, inbox, locks.
 // Shared by map.mjs, the journal hook and the session-start hook. Stdlib only.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { clean, hasCredential } from '../../../scripts/lib/redact.mjs';
 import { atOrAboveHome, dataDir, home, real } from '../../../scripts/lib/paths.mjs';
-import { gone, withLock } from '../../../scripts/lib/lock.mjs';
+import { gone, mtime, withLock } from '../../../scripts/lib/lock.mjs';
 
-export { withLock };
+export { mtime, withLock };
 
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -117,13 +117,6 @@ export function journalFiles(d) {
   const names = new Set(listFiles(dir));
   if (existsSync(dir)) for (const n of readdirSync(dir)) if (MOVING.test(n) && gone(MOVING.exec(n)[2])) names.add(MOVING.exec(n)[1]);
   return [...names];
-}
-export function mtime(file) {
-  try {
-    return statSync(file).mtimeMs;
-  } catch {
-    return 0;
-  }
 }
 
 // The session's domain: where its journal already lives, else the domain whose bound folder is closest

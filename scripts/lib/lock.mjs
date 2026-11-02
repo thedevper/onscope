@@ -11,7 +11,7 @@ const readOr = (file, fallback = null) => {
     return fallback;
   }
 };
-const mtime = (file) => {
+export const mtime = (file) => {
   try {
     return statSync(file).mtimeMs;
   } catch {

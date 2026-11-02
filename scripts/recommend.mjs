@@ -10,16 +10,11 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
+import { failUncaught, readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
 
-// A rule the user must fix (a bad CLAUDE_CONFIG_DIR or HOME, an unknown option) is one line;
-// anything else keeps its stack, so a real bug stays visible.
-process.on('uncaughtException', (e) => {
-  const expected = String(e?.code ?? '').startsWith('ERR_PARSE_ARGS') || /CLAUDE_CONFIG_DIR|no usable home folder|\.json is not valid JSON:/.test(e?.message ?? '');
-  fail(expected ? e.message : (e?.stack ?? String(e)));
-});
+failUncaught(fail);
 
 const { values: opt, positionals: [cmd, name, answer] } = parseArgs({
   allowPositionals: true,
@@ -152,8 +147,8 @@ if (cmd === 'match') {
     const hits = [...(it.triggers.files ?? []).filter((f) => files.has(f.toLowerCase())), ...(it.triggers.packages ?? []).filter((p) => deps.has(p))];
     const { name: n, for: what, source, licence, scope, why } = it;
     // A yes that never got installed is offered again rather than forgotten.
-    if (said === 'yes') offer.push({ name: n, for: what, source, licence, scope, why, reason: 'answered yes, not installed yet' });
-    else if (hits.length) offer.push({ name: n, for: what, source, licence, scope, why, reason: `found ${hits.join(', ')}` });
+    const reason = said === 'yes' ? 'answered yes, not installed yet' : hits.length ? `found ${hits.join(', ')}` : null;
+    if (reason) offer.push({ name: n, for: what, source, licence, scope, why, reason });
     else candidates.push({ name: n, for: what, topics: it.triggers.topics });
   }
   console.log(JSON.stringify({ project: dir, offer, candidates, conflicts }, null, 2));

@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readStdin } from '../../../scripts/lib/io.mjs';
 import { home } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 

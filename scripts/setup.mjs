@@ -41,19 +41,10 @@ const MANAGED = {
   'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
 };
 
+// Each preset is MANAGED with one list narrowed (a spread keeps the key order).
 export const PRESETS = {
-  default: {
-    'autoMode.allow': [COMMIT_ALLOW],
-    'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
-    'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
-  },
-  owner: {
-    'autoMode.allow': [COMMIT_ALLOW, PUSH_ALLOW],
-    'autoMode.soft_deny': MANAGED['autoMode.soft_deny'],
-    'autoMode.hard_deny': MANAGED['autoMode.hard_deny'],
-    'permissions.ask': [...INSTALL_ASK, SAFETY_ASK],
-  },
+  default: { ...MANAGED, 'autoMode.allow': [COMMIT_ALLOW] },
+  owner: { ...MANAGED, 'permissions.ask': [...INSTALL_ASK, SAFETY_ASK] },
 };
 
 // Apply a preset. added = { key: [entries onscope added earlier] } from the state file.

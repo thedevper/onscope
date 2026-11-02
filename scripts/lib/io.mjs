@@ -14,6 +14,15 @@ export async function readStdin() {
   }
 }
 
+// A rule the user must fix (a bad CLAUDE_CONFIG_DIR or HOME, an unknown option) is one line;
+// anything else keeps its stack, so a real bug stays visible.
+export function failUncaught(fail) {
+  process.on('uncaughtException', (e) => {
+    const expected = String(e?.code ?? '').startsWith('ERR_PARSE_ARGS') || /CLAUDE_CONFIG_DIR|no usable home folder|\.json is not valid JSON:/.test(e?.message ?? '');
+    fail(expected ? e.message : (e?.stack ?? String(e)));
+  });
+}
+
 // undefined when the file is missing; throws when it exists but is not valid JSON.
 export function readJson(path) {
   if (!existsSync(path)) return undefined;
