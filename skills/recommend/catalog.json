@@ -132,6 +132,18 @@
       "why": "Prompt work comes up often and has its own craft."
     },
     {
+      "name": "security-audit",
+      "for": "Security reviews and full audits with independently verified, machine-readable findings",
+      "source": "https://github.com/cloudflare/security-audit-skill",
+      "ref": "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-02 gh api repos/cloudflare/security-audit-skill: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/security-audit"] },
+      "triggers": { "topics": ["security review", "security audit", "pen test", "vulnerability", "ตรวจความปลอดภัย"] },
+      "why": "Guidance by default; the full six-phase audit runs only when asked, and target code runs only in a sandbox."
+    },
+    {
       "name": "nothing-design",
       "for": "Monochrome, typographic UI in the Nothing design language",
       "source": "https://github.com/dominikmartn/nothing-design-skill",

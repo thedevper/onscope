@@ -46,6 +46,7 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere): Running commands and fixing CI failures with proof of what ran.
 - [ecc-council](https://github.com/affaan-m/ECC) (MIT, everywhere): Weighing a hard decision from several independent viewpoints.
 - [prompt-master](https://github.com/nidhinjs/prompt-master) (MIT, everywhere): Writing and tightening prompts for AI tools.
+- [security-audit](https://github.com/cloudflare/security-audit-skill) (MIT, everywhere): Security reviews and full audits with independently verified, machine-readable findings.
 - [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere): Monochrome, typographic UI in the Nothing design language.
 - [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project): PRDs, experiment design, OKRs and lean canvas.
 - [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
