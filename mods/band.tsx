@@ -6,8 +6,6 @@
 //   is not drawn; v1 shows the one-line band only.
 // - The "(changed HH:MM)" suffix after a destination change is not shown; it needs the thread's
 //   Decisions entry for the change, which v1 does not read.
-//
-// mods/lib/paths.ts holds the dataDir rule; M4's rm-trash is to share it (one file).
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import { setStatus } from './lib/status'
@@ -46,24 +44,20 @@ async function refresh($: EngineInterface) {
   if (busy) return
   busy = true
   try {
-    await refreshNow($)
+    const session = await $.session.id()
+    const shown = await current($, session)
+    if (JSON.stringify(shown) !== shownBand) {
+      shownBand = JSON.stringify(shown)
+      $.ui.invalidate('ui.render')
+    }
+    const saved = await savedAt($, session, shown?.domainDir)
+    const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
+    // Every refresh: the shared line writes only on a change, and always on its first call after a
+    // load, so a reload clears a stale mark (mods/lib/status.ts).
+    setStatus($, 'save', mark)
   } finally {
     busy = false
   }
-}
-
-async function refreshNow($: EngineInterface) {
-  const session = await $.session.id()
-  const shown = await current($, session)
-  if (JSON.stringify(shown) !== shownBand) {
-    shownBand = JSON.stringify(shown)
-    $.ui.invalidate('ui.render')
-  }
-  const saved = await savedAt($, session, shown?.domainDir)
-  const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
-  // Every refresh: the shared line writes only on a change, and always on its first call after a
-  // load, so a reload clears a stale mark (mods/lib/status.ts).
-  setStatus($, 'save', mark)
 }
 
 // Started from session.start in an interactive session, or from the first band drawn (after a

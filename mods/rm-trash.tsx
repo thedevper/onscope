@@ -14,34 +14,23 @@
 //
 // Also, whatever the switch, the switch files are guarded by resolved path (text and real path):
 // safety*.json and workers.json in the onscope data folder, and the plugin's own scripts/safety.mjs.
-// - Edit, Write and NotebookEdit of a switch file are denied.
+// skills/safety/SKILL.md says what this guards and its known limits; each rule's details are at
+// its function below.
+// - Edit, Write and NotebookEdit of a switch file are denied (isSafetyFile).
 // - In the data folder (the shell folder, or git -C / tar -C / unzip -d there) only the read set
-//   runs: cat, head, tail, ls, stat, wc, grep, diff, file (no -C), jq (no -i), echo, printf, test,
-//   realpath, readlink, du, tree (no -o), rg (no --pre), sed -n (no -i, -f or w/W/e), find (no
-//   -exec, -ok, -delete, -fprint, -fls), with no redirect but /dev/null and no assignment before it.
-// - Elsewhere, a command outside the read set is denied when a word (the program word and a
-//   wrapper's words too) or redirect resolves into the data folder or onto the plugin's own
-//   safety.mjs. HOME, CLAUDE_CONFIG_DIR, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR and PWD are
-//   expanded first; a word with another $ or a substitution is denied when it names onscope,
-//   claude, home, safety.* or workers.json or starts in a folder at or above the data folder. An
-//   unquoted glob or brace is read the same way; find -exec and xargs are denied when a path on
-//   the line is the data folder or above it; also an extraction (tar -x, unzip) or recursive copy
-//   (cp -r, rsync, ditto) into a folder above the data folder. git log, diff, show, grep, status
-//   and the other reads are not checked word by word.
-// - In the config folder, git may not bring in a tree that has onscope/ (each revision is
-//   checked with ls-tree; a pull or merge from a path or URL, another --git-dir or --work-tree,
-//   an alias, -c or git config of a key outside a short allowlist, and a patch naming onscope/
-//   are denied; git that cannot tell is denied). git config --global keeps the same allowlist.
-// - The plugin's own skills/master/scripts/worker.mjs and skills/map/scripts/map.mjs (by real path) do not run
-//   with a substitution, process substitution, ${…} operator or zsh glob qualifier in their words.
+//   runs (READ, reads). Elsewhere a command outside it is denied when a word or redirect resolves
+//   into the data folder or onto the plugin's safety.mjs, after known variables expand; so is a
+//   $-built word or pattern that may name it, find -exec or xargs near it, and an extraction or
+//   recursive copy into a folder above it (guard). git log, diff and the other reads pass.
+// - In the config folder, git may not bring in a tree that has onscope/ (gitInConfig).
+// - The plugin's own worker.mjs and map.mjs do not run with a substitution in their words (runnerCode).
 // - `safety.mjs set` runs only as one plain `node …/safety.mjs …` command of the plugin's own
-//   file; inline code naming the switch files is denied.
+//   file; inline code naming the switch files is denied (plainSafety, safetyBypass).
+// - While a switch change waits for the owner's yes (safety.pending.json exists), a nested
+//   `claude -p`, `--continue` or `--resume` is denied; one that skips permissions always is.
 // Lines are read through scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings
-// opened up (segments). While a switch change waits for the owner's yes (safety.pending.json
-// exists), a nested `claude -p`, `--continue` or `--resume` is denied (also as a program word built
-// from $, $0 or {}); a nested claude that skips permissions is always denied. Every git call
-// starts with GIT_SAFE. Known limit: code run another way by the same user can still write the
-// files; only an OS sandbox closes that.
+// opened up (segments). Every git call starts with GIT_SAFE. Known limit: code run another way by
+// the same user can still write the files; only an OS sandbox closes that.
 //
 // Fails closed for rm and for those guards: if a hook throws before passing the call on, the call
 // is denied (nothing is lost; the model can retry or the owner can switch the line off), while
@@ -479,7 +468,8 @@ const GIT_BUILTIN = /^(add|rm|mv|config|init|clone|gc|clean|notes|archive|bisect
 
 // Why a git command run in the config folder (a repo there, such as dotclaude) could write the
 // switch files, or undefined. Every revision it may bring in is checked with ls-tree for onscope/;
-// anything git cannot tell is a reason.
+// anything git cannot tell is a reason. Also a reason: a pull or merge from a path or URL, another
+// --git-dir or --work-tree, an alias, -c or a config key outside SAFE_KEY, a patch naming onscope/.
 async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: string, home: string | undefined): Promise<string | undefined> {
   const t = args.map(a => a.t)
   if (/(^|[\s;&|(])GIT_(DIR|WORK_TREE)=/.test(line) || t.some(a => /^--(git-dir|work-tree)(=|$)/.test(a))) return 'git with another --git-dir or --work-tree in the config folder'
@@ -545,13 +535,8 @@ async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: 
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
 function absPath(value: string | undefined): string | undefined {
-  if (!value?.startsWith('/')) return undefined
-  const parts: string[] = []
-  for (const p of value.split('/')) {
-    if (p === '..') parts.pop()
-    else if (p && p !== '.') parts.push(p)
-  }
-  return parts.length ? `/${parts.join('/')}` : undefined
+  const p = value?.startsWith('/') ? reach(undefined, value, undefined) : undefined
+  return p === '/' ? undefined : p
 }
 
 // The Trash folder: ONSCOPE_TRASH_DIR when set, else ~/.Trash (macOS) or the freedesktop Trash.
@@ -750,15 +735,12 @@ async function guard($: EngineInterface, command: string, data: string | undefin
 }
 
 export const register: Register = on => {
+  const pathOf = (e: unknown) => String((e as { file_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
   for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
     on('tool.call', { tool }, async ($, e, next) => {
-      const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-      const file = await isSafetyFile($, await dataDir($), path)
+      const file = await isSafetyFile($, await dataDir($), pathOf(e))
       return file ? SAFETY_DENY(`${file} is an onscope switch file; it changes only through \`safety.mjs set\`, which asks the owner`) : next(e)
-    }).catch(($, e, next) => {
-      const path = String((e as { file_path?: string; notebook_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-      return next.called || !/(safety|workers)\.json$/i.test(path) ? next(e) : SAFETY_DENY('the safety.json guard failed')
-    })
+    }).catch(($, e, next) => (next.called || !/(safety|workers)\.json$/i.test(pathOf(e)) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
   }
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {

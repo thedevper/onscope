@@ -699,12 +699,10 @@ export const register: Register = on => {
             <Text color={P.dim}>┃   {done} รอ worker</Text>
           ) : (
             <Box flexDirection="row" gap={2}>
-              {!c.expired && (c.danger ? (
-                <Button key={`allow-${c.stem}`} variant="secondary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>{isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
-              ) : (
-                // No Allow hotkey: as the first card leaves, a key pressed for it would land on the next.
-                <Button key={`allow-${c.stem}`} variant="primary" onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>อนุมัติ</Button>
-              ))}
+              {/* No Allow hotkey: as the first card leaves, a key pressed for it would land on the next. */}
+              {!c.expired && (
+                <Button key={`allow-${c.stem}`} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
+              )}
               {deny}
               {openButton(req.worker)}
             </Box>
