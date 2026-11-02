@@ -115,7 +115,7 @@ test('opens a new bypass session in the repo folder in a cmux workspace, with th
   assert.doesNotMatch(command, /--worktree|--settings|--bg/);
   assert.match(command, /Read your onscope worker brief at .*briefs\/refund\.md and start/);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
-  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'onscope/refund', 'waiting_on_owner', 'ตอบ:', s.repo]) assert.ok(brief.includes(want), want);
+  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'onscope/refund', 'waiting_on_owner', '[อนุมัติ]', s.repo]) assert.ok(brief.includes(want), want);
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
   const [w] = workers(s);
   assert.equal(w.session, 'new-refund');

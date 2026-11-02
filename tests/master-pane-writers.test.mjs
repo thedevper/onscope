@@ -76,7 +76,7 @@ test('master pane lint: a question answer is sent or filled only from a press', 
   assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 1);
   assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 1);
   assert.match(body(SRC, 'answer'), /\$\.prompt\.read\(\)[\s\S]*\$\.prompt\.fill\(/);
-  for (const name of ['answerIn', 'openSession']) {
+  for (const name of ['answerIn', 'resend', 'openSession']) {
     const lines = calls(SRC, name);
     assert.ok(lines.length >= 1, name);
     for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, )onPress\\(\\$, \\(\\) => ${name}\\(`), l);

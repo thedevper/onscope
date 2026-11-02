@@ -70,7 +70,7 @@ const AGENTS = [
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean } = {}) {
-  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>() }
+  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), screen: '' }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -188,6 +188,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     }
     // A worker running in cmux: its process environment names its workspace and surface.
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'read-screen' && o.cmux) return { value: { exitCode: 0, stdout: live.screen, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
@@ -621,13 +622,29 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
     expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
     await ui.unmount()
   }
-  const ui = await $.ui.mount(pane('terminal'))
+  let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
-  const go = [['cmux', 'select-workspace', '--workspace', WS], ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS]]
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([...go, ['cmux', 'send', '--surface', SURF, '--paste', '--', 'ถ่ายใหม่'], ['cmux', 'send-key', '--surface', SURF, 'Enter']])
+  // In the background: the owner stays in the master.
+  const at = ['--workspace', WS, '--surface', SURF]
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([['cmux', 'send', ...at, '--paste', '--', 'ถ่ายใหม่'], ['cmux', 'send-key', ...at, 'Enter']])
   expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
-  await ui.press({ key: 'ans-worker-3-other' })
-  expect(w.runs.filter(r => r[0] === 'cmux').slice(4)).toEqual(go)
+  // Answered: gone from the master at once.
+  const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
+  expect(await shown()).toEqual([])
+  expect(await texts(ui)).toContain('ไม่มีอะไรรอคุณ')
+  await ui.unmount()
+  // Still sitting in the worker's prompt 5 s later (a hook held the Enter): back, with ส่งซ้ำ.
+  w.live.screen = 'some output\n❯ ถ่ายใหม่\n'
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(w.runs.filter(r => r[1] === 'read-screen')).toEqual([['cmux', 'read-screen', ...at]])
+  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ค้างอยู่ในช่องพิมพ์ของ worker-3')
+  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
+  await ui.press({ key: 'ans-worker-3-other' }) // ไปดูที่ worker: the one press that leaves the master
+  expect(w.runs.filter(r => r[0] === 'cmux').slice(-2)).toEqual([['cmux', 'select-workspace', '--workspace', WS], ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS]])
+  await ui.press({ key: 'resend-worker-3' })
+  expect(w.runs.filter(r => r[0] === 'cmux').at(-1)).toEqual(['cmux', 'send-key', ...at, 'Enter'])
+  expect(await shown()).toEqual([]) // sent again: gone again
   expect(w.sends).toEqual([]) // never across sessions: a worker takes that as a peer's word
   expect(w.fills).toEqual([])
   expect(w.decisions()).toEqual({})
@@ -670,7 +687,7 @@ test('an [อนุมัติ] question is labelled so, and its choice is sent
   }
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux').slice(2)).toEqual([['cmux', 'send', '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'], ['cmux', 'send-key', '--surface', SURF, 'Enter']])
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'], ['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter']])
   expect(w.sends).toEqual([])
   await ui.unmount()
 })

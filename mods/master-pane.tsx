@@ -75,6 +75,12 @@ const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive req
 const inFlight = new Set<string>() // stems whose press is still being handled
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
+// `${worker}\n${question}` -> the choice typed and sent to that worker, until its question changes.
+// An answered question leaves the รอคุณ box; it comes back when the answer is found still sitting in
+// the worker's prompt (a hook there held the Enter), checked once STUCK_MS after the send.
+type Sent = { text: string; at: number; ws: string; panel: string; stuck?: boolean; checked?: boolean }
+const answered = new Map<string, Sent>()
+const STUCK_MS = 5_000
 const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิเสธแล้ว'>()
 const statuses = new Map<string, Status>()
 const seenStatus = new Set<string>()
@@ -291,7 +297,7 @@ async function answer($: EngineInterface, line: string) {
 // environment of what runs in it: read them off the worker's process and switch there. Outside cmux,
 // or when that fails, the worker's name is copied instead.
 const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
-async function focusWorker($: EngineInterface, worker: string): Promise<{ panel?: string } | undefined> {
+async function locateWorker($: EngineInterface, worker: string): Promise<{ ws: string; panel?: string } | undefined> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
@@ -303,35 +309,55 @@ async function focusWorker($: EngineInterface, worker: string): Promise<{ panel?
   const ws = last('CMUX_WORKSPACE_ID')
   const panel = last('CMUX_SURFACE_ID')
   if (!ws || !CMUX_ID.test(ws)) return undefined
-  const cmux = 'cmux' // on PATH: the master itself runs in cmux
-  const selected = await $.process.run([cmux, 'select-workspace', '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  if (selected?.exitCode !== 0) return undefined
-  if (!panel || !CMUX_ID.test(panel)) return {}
-  await $.process.run([cmux, 'focus-panel', '--panel', panel, '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  return { panel }
+  return panel && CMUX_ID.test(panel) ? { ws, panel } : { ws }
+}
+
+// cmux is on PATH: the master itself runs in cmux.
+async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
+  const at = await locateWorker($, worker)
+  if (!at) return false
+  const selected = await $.process.run(['cmux', 'select-workspace', '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
+  if (selected?.exitCode !== 0) return false
+  if (at.panel) await $.process.run(['cmux', 'focus-panel', '--panel', at.panel, '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
+  return true
 }
 
 // An answer is the owner's own message in the worker's own session: Claude Code labels a message
 // sent across sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So a
-// pressed choice switches cmux to the worker, pastes the choice into its prompt box and presses Enter
-// there (owner decision 2026-11-02: the press is the owner's answer, approvals too). `cmux send --paste`
-// keeps the text as is (no \n becomes Enter) and refuses a prompt holding a draft; then nothing is
-// sent, the choice is copied and the toast says so.
+// pressed choice is pasted into the worker's prompt box and Enter pressed there, in the background:
+// the owner stays in the master (owner decisions 2026-11-02: the press is the owner's answer,
+// approvals too; no jump to the worker). `cmux send --paste` keeps the text as is (no \n becomes
+// Enter) and refuses a prompt holding a draft; then nothing is sent and the choice is copied.
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
   const text = option.replace(/[\r\n]+/g, ' ')
-  const at = await focusWorker($, q.worker)
-  const pasted = at?.panel ? await $.process.run(['cmux', 'send', '--surface', at.panel, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  const sent = at?.panel && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', '--surface', at.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  if (sent?.exitCode === 0) {
-    $.ui.toast(`onscope: ตอบ ${q.worker} แล้ว: ${text}`)
-    return
-  }
-  if (pasted?.exitCode === 0) {
-    $.ui.toast(`onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด Enter เองที่นั่น`)
+  const at = await locateWorker($, q.worker)
+  const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
+  const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  const sent = to && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', ...to, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  if (at?.panel && pasted?.exitCode === 0) {
+    answered.set(`${q.worker}\n${q.text}`, { text, at: await $.clock.now(), ws: at.ws, panel: at.panel, stuck: sent?.exitCode !== 0, checked: sent?.exitCode !== 0 })
+    $.ui.invalidate('ui.render')
+    $.ui.toast(sent?.exitCode === 0 ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  $.ui.toast(`onscope: ${at ? 'สลับไปแล้ว แต่' : `สลับไป ${q.worker} ไม่ได้ และ`}ใส่คำตอบไม่ได้ (ช่องพิมพ์มีข้อความค้างอยู่?)${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter' : ` พิมพ์เอง: ${text}`}`)
+  $.ui.toast(`onscope: ${to ? 'ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (มีข้อความค้างอยู่?)' : `หา session ของ ${q.worker} ใน cmux ไม่เจอ`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+}
+
+// Is the answer still in the worker's prompt box (the `❯` line)? A long one wraps, so its start is enough.
+async function stillInPrompt($: EngineInterface, s: Sent): Promise<boolean> {
+  const r = await $.process.run(['cmux', 'read-screen', '--workspace', s.ws, '--surface', s.panel], { timeoutMs: 3_000 }).catch(() => undefined)
+  const prompt = r?.exitCode === 0 ? r.stdout.split('\n').filter(l => l.startsWith('❯')).at(-1) : undefined
+  return Boolean(prompt?.includes(s.text.slice(0, 20)))
+}
+
+// Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
+async function resend($: EngineInterface, key: string, worker: string) {
+  const s = answered.get(key)
+  const sent = s ? await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  if (s && sent?.exitCode === 0) answered.set(key, { ...s, at: await $.clock.now(), stuck: false, checked: false })
+  $.ui.invalidate('ui.render')
+  $.ui.toast(sent?.exitCode === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
 }
 
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
@@ -553,7 +579,8 @@ async function tickNow($: EngineInterface) {
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
-  const asking = (typeof reg === 'string' ? [] : reg).filter(w => threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
+  const sentTo = new Set([...answered].filter(([, s]) => !s.stuck).map(([k]) => k.slice(0, k.indexOf('\n'))))
+  const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
   if (!seenLoaded) {
@@ -674,7 +701,18 @@ export const register: Register = on => {
     const desktop = e.surface === 'desktop' && Svg !== undefined
     const width = e.props.bodyColumns
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
-    const waiting = snap.cards.length + snap.questions.length
+    // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
+    // unless its answer is still sitting in the worker's prompt. Answers to questions gone are dropped.
+    const live = new Set(snap.questions.map(q => `${q.worker}\n${q.text}`))
+    for (const k of answered.keys()) if (!live.has(k)) answered.delete(k)
+    for (const [k, s] of answered) {
+      if (s.checked || now - s.at < STUCK_MS) continue
+      answered.set(k, { ...s, checked: true, stuck: await stillInPrompt($, s) })
+    }
+    const asked = snap.questions.filter(q => answered.get(`${q.worker}\n${q.text}`)?.stuck !== false)
+    const done = new Set(snap.questions.filter(q => !asked.includes(q)).map(q => q.worker))
+    for (const r of snap.rows) if (done.has(r.name)) r.asking = false
+    const waiting = snap.cards.length + asked.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
@@ -744,7 +782,7 @@ export const register: Register = on => {
     const countersBox = box('counters', (
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
-        {counter('รอคุณ', asking + snap.questions.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+        {counter('รอคุณ', asking + asked.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
         {counter('🅿 พักไว้', parked, P.text)}
       </Box>
@@ -842,17 +880,28 @@ export const register: Register = on => {
     // One choice per row, so a long one wraps under its own key.
     // A choice is answered in the worker's own session (answerIn). An approval ([อนุมัติ]: money, push,
     // production) is labelled so; it is sent the same way, so its choices need reading first.
-    const question = (q: Question) => (
+    const question = (q: Question) => {
+      const key = `${q.worker}\n${q.text}`
+      const sent = answered.get(key)?.text
+      return (
       <Box key={`q-${q.worker}`} flexDirection="column">
-        <Text wrap="wrap"><Text bold>{q.worker}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={P.text}>{q.text}</Text></Text>
-        {q.options.length > 0 && WORKER_NAME.test(q.worker) && (
+        <Text wrap="wrap"><Text bold>{q.worker}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
+        {sent !== undefined && WORKER_NAME.test(q.worker) && (
+          <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ค้างอยู่ในช่องพิมพ์ของ {q.worker} ยังไม่ถูกส่ง</Text>
+            {chip(`resend-${q.worker}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey())}
+            {chip(`ans-${q.worker}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
+          </Box>
+        )}
+        {sent === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={2}>
             {q.options.map((o, k) => chip(`ans-${q.worker}-${k}`, o, onPress($, () => answerIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
           </Box>
         )}
-        {WORKER_NAME.test(q.worker) && <Box flexDirection="row" paddingLeft={2}>{chip(`ans-${q.worker}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}</Box>}
+        {sent === undefined && WORKER_NAME.test(q.worker) && <Box flexDirection="row" paddingLeft={2}>{chip(`ans-${q.worker}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}</Box>}
       </Box>
-    )
+      )
+    }
 
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
@@ -861,7 +910,7 @@ export const register: Register = on => {
           <Text color={P.dim}>1-8 กดตอบ</Text>
         </Box>
         {/* A hairline between requests and questions, so each one reads on its own. */}
-        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...snap.questions.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
+        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...asked.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
         {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
       </Box>
     ) : (
