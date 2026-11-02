@@ -59,6 +59,6 @@ onscope ships only its own skills. These skills and plugins by other authors are
 
 ## Development
 
-`npm test` runs the tests (Node 22 or newer). `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table. File formats are in [docs/formats.md](docs/formats.md).
+`npm test` runs the tests (Node 22 or newer). `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table; `npm run budgets` also measures B1 (startup tokens) with three haiku calls, which costs about $0.01-0.02 per run and needs a logged-in `claude`. File formats are in [docs/formats.md](docs/formats.md).
 
 MIT licensed. Borrowed ideas are credited in [CREDITS.md](CREDITS.md).

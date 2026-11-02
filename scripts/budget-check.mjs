@@ -1,12 +1,16 @@
-// Budgets B2-B7 from budgets.md, counted from the repo (B3 by running the SessionStart hook). Prints one table and always exits 0:
-// every budget only warns. B1 (startup tokens) comes from the benchmark smoke run, not from here.
+// Budgets B1-B7 from budgets.md, counted from the repo (B3 by running the SessionStart hook). Prints one table; every budget
+// only warns. B1 (startup tokens) needs --b1 (`npm run budgets`): three haiku `claude -p` calls in empty temp folders (bare,
+// with --plugin-dir, and with the B3 injection appended), about $0.01-0.02 per run with a logged-in claude
+// (ONSCOPE_CLAUDE_BIN overrides the binary). Exits 1 only when --b1 was asked and B1 could not be measured.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { pluginRoot } from './lib/paths.mjs';
 
-const root = process.argv[2] || pluginRoot();
+const args = process.argv.slice(2);
+const wantB1 = args.includes('--b1');
+const root = args.find((a) => a !== '--b1') || pluginRoot();
 const chars = (s) => [...s].length;
 const read = (p) => readFileSync(join(root, p), 'utf8');
 
@@ -43,14 +47,12 @@ function skillDescription(text) {
 const rows = [];
 const row = (id, what, budget, now, ok) => rows.push([id, what, budget, now, ok === null ? '–' : ok ? '✅' : '⚠️']);
 
-row('B1', 'startup context', '≤ 4,000 tokens', 'measured by the benchmark', null);
-
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
 row('B2', 'rules page', '≤ 4,000 chars', String(rulesChars), rulesChars <= 4000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
-// items) and count the memory part it injects after the rules.
-function resumeChars() {
+// items) and return the memory part it injects after the rules.
+function resumeText() {
   if (!existsSync(join(root, 'scripts/session-start.mjs'))) return null;
   const tmp = mkdtempSync(join(tmpdir(), 'onscope-b3-'));
   try {
@@ -72,15 +74,51 @@ function resumeChars() {
     });
     const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
     const rules = read('rules/rules.md').trim();
-    return chars(ctx.slice(ctx.indexOf(rules) + rules.length).trim());
+    return ctx.slice(ctx.indexOf(rules) + rules.length).trim();
   } catch {
     return null;
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 }
-const b3 = resumeChars();
+const resume = resumeText();
+const b3 = resume === null ? null : chars(resume);
 row('B3', 'resume injection', '≤ 2,000 chars', b3 === null ? 'not measured' : String(b3), b3 === null ? null : b3 <= 2000);
+
+// B1: total startup tokens of one haiku turn, each call in its own empty temp folder.
+function startupTokens(extra) {
+  const cwd = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
+  try {
+    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
+    if (res.error) throw new Error(res.error.code || 'spawn failed');
+    if (res.status !== 0) throw new Error(`claude exited ${res.status}`);
+    let u;
+    try { u = JSON.parse(res.stdout).usage; } catch { throw new Error('reply is not JSON'); }
+    const total = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].reduce((sum, k) => sum + (u?.[k] ?? NaN), 0);
+    if (!Number.isFinite(total)) throw new Error('reply has no usage');
+    return total;
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+let b1Failed = false;
+let b1Note = '';
+if (!wantB1) {
+  row('B1', 'startup context', '≤ 4,000 tokens', 'not measured: run with --b1', null);
+} else {
+  try {
+    const worstText = resume || 'ทดสอบ'.repeat(400);
+    if (!resume) b1Note = 'B1 worst case used a fixed 2,000-char Thai text: B3 was not measured.';
+    const bare = startupTokens([]);
+    const plain = startupTokens(['--plugin-dir', root]) - bare;
+    const worst = startupTokens(['--plugin-dir', root, '--append-system-prompt', worstText]) - bare;
+    row('B1', 'startup context', '≤ 4,000 tokens', `+${plain} (worst +${worst})`, plain <= 4000 && worst <= 4000);
+  } catch (e) {
+    b1Failed = true;
+    row('B1', 'startup context', '≤ 4,000 tokens', `not measured: ${e.message}`, null);
+  }
+}
+rows.unshift(rows.pop()); // B1 needs the B3 text, so it is counted after B3 but listed first
 
 const hooks = existsSync(join(root, 'hooks/hooks.json')) ? JSON.parse(read('hooks/hooks.json')).hooks ?? {} : {};
 let handlers = 0;
@@ -114,4 +152,6 @@ console.log(fmt(head));
 for (const r of rows) console.log(fmt(r));
 for (const p of longDesc) console.log(`⚠️ ${p}: description is ${chars(skillDescription(read(p)))} chars`);
 const warned = rows.filter((r) => r[4] === '⚠️').length;
+if (b1Note) console.log(b1Note);
 console.log(warned ? `${warned} budget(s) over: warn only, nothing blocks.` : 'All counted budgets within limits (– = not counted here).');
+if (b1Failed) process.exitCode = 1;

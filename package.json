@@ -6,6 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "budgets": "node scripts/budget-check.mjs --b1",
     "test": "node --test tests/*.test.mjs && claude plugin test .",
     "test:mods": "claude plugin test .",
     "test:node": "node --test tests/*.test.mjs"
