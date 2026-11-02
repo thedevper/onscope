@@ -125,6 +125,8 @@ test('thread --waiting takes every open question at once, joined by ;; on the on
   ok(['init', 'shop-demo']);
   ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--waiting', 'Q1 a;;b [x | y]', '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\] ;; Q1 a;b \[x \| y\]$/m);
+  ok(['thread', 'shop-demo', 'bots', ...Array.from({ length: 11 }, (_, i) => ['--waiting', `Q${i + 1} [a | b]`]).flat(), '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: Q1 .* ;; Q11 \[a \| b\]$/m, 'none dropped');
   ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
 });
