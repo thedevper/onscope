@@ -115,13 +115,22 @@ test('opens a new bypass session in the repo folder in a cmux workspace, with th
   assert.doesNotMatch(command, /--worktree|--settings|--bg/);
   assert.match(command, /Read your onscope worker brief at .*briefs\/refund\.md and start/);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
-  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'onscope/refund', 'waiting_on_owner', '[อนุมัติ]', s.repo]) assert.ok(brief.includes(want), want);
+  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'feat/refund', 'onscope git skill', 'waiting_on_owner', '[อนุมัติ]', s.repo]) assert.ok(brief.includes(want), want);
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
   const [w] = workers(s);
   assert.equal(w.session, 'new-refund');
   assert.equal(w.master, 'master-sid');
   assert.equal(w.repoPath, s.repo);
   assert.match(res.stdout, /started refund in a new cmux workspace/);
+});
+
+test('--type picks the branch prefix of the git standard; anything else is refused', () => {
+  const s = setup();
+  assert.equal(start(s, 'login-loop', ['--type', 'fix']).code, 0);
+  assert.match(readFileSync(join(s.data, 'briefs', 'login-loop.md'), 'utf8'), /branch fix\/login-loop,/);
+  const bad = start(s, 'docs-x', ['--type', 'docs']);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /--type must be feat, fix, hotfix, release or chore/);
 });
 
 test('a second worker in the same repo gets its own worktree (claude --worktree)', () => {

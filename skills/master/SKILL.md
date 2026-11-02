@@ -27,8 +27,9 @@ To add a repo for workers, bind it to a map domain (map skill), or add its real 
 2. **Pick the thread.** The domain's thread for this work if the map has one; otherwise a new one. Every worker gets one domain and one thread.
 3. **Start each one** with its own call, using the exact `<worker command>` that `--master-settings` printed (node path, then script path):
    ```
-   <worker command> --repo <repo folder> --name <name> --domain <domain> --thread <thread> --destination "<destination>" --owns "<files>" --master "${CLAUDE_SESSION_ID}"
+   <worker command> --repo <repo folder> --name <name> --domain <domain> --thread <thread> --destination "<destination>" --type <feat|fix|hotfix|release|chore> --owns "<files>" --master "${CLAUDE_SESSION_ID}"
    ```
+   - `--type` is the kind of work (onscope git skill): `feat` (default), `fix`, `hotfix`, `release` or `chore`. The branch is `<type>/<name>`, so the name is a short kebab about the work (`refund-api`), not about the worker.
    - It writes the brief to `D/briefs/<name>.md` and registers the worker.
    - If an idle session is already open in that folder, it becomes the worker: the output names it, and you send it the line the output gives with SendMessage, at once.
    - Otherwise it opens a new session there in a new cmux workspace named `<name>`, which reads its brief and starts on its own. A repo that already has a worker gets the new one in its own git worktree (`claude --worktree`).

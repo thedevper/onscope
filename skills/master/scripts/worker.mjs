@@ -1,6 +1,6 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> --thread <thread> --destination <text>
-//                   [--owns <files>] [--master <session id>] [--dry-run]
+//                   [--type feat|fix|hotfix|release|chore] [--owns <files>] [--master <session id>] [--dry-run]
 //   node worker.mjs --end <name>        take a worker out of the registry (its session stays open)
 //   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
 //                                                --open also starts it (a new cmux workspace or Terminal window)
@@ -114,7 +114,7 @@ function openTerminal(name, cwd, line, focus) {
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'owns', 'master', 'end'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
@@ -213,6 +213,7 @@ try {
   }
   for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
   if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
+  if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
   if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
 } catch (err) {
   fail(err.message);
@@ -235,7 +236,7 @@ const taken = new Set(workers.map((w) => w.session).concat(o.master, process.env
 const busy = workers.some((w) => w.repoPath === repo);
 const idle = busy ? undefined : sessions.find((s) => s.status === 'idle' && !taken.has(s.sessionId) && sameDir(s.cwd, repo) && !sameDir(s.cwd, rec.cwd));
 const masterName = sessions.find((s) => s.sessionId === o.master)?.name ?? o.master ?? 'the master';
-const branch = `onscope/${o.name}`;
+const branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
 const fill = { name: o.name, master: masterName, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns?.trim() || 'whatever the destination needs in this repo', where: busy ? `your own git worktree of ${repo} (Claude Code made it for this session)` : repo };
 const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8').replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k]);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
