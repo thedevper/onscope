@@ -594,6 +594,27 @@ test('a preview nothing can confirm hands out no set --yes command, and the arme
   assert.match(armed.stdout, /Apply it with: node .* set 'push' 'auto' --scope 'global' --yes/);
 });
 
+test('a preview whose request cannot be recorded still gives the undo wording, and no command', () => {
+  const { env, home } = sandbox();
+  if (userInfo().uid === 0) return;
+  const data = join(home, 'config', 'onscope');
+  const args = ['push', 'auto', '--scope', 'global'];
+  hookSees(env, 'test-session-readonly', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
+  chmodSync(data, 0o555); // readable, but the request cannot be written (EPERM/EACCES in a sandbox)
+  try {
+    const res = node('safety.mjs', env, ['preview', ...args]);
+    assert.equal(res.code, 2, res.stderr);
+    const out = res.stdout + res.stderr;
+    assert.match(out, /global: push ask → auto/);
+    assert.match(res.stderr, /Nothing was written and nothing was proposed/);
+    assert.match(res.stderr, /cannot be applied from this session/);
+    assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
+    assert.doesNotMatch(out, /--yes|confirm push|safety\.mjs/);
+  } finally {
+    chmodSync(data, 0o755);
+  }
+});
+
 test('a preview that cannot read its state says so, exits 2, proposes nothing and hands out no --yes', () => {
   const { env, home } = sandbox();
   const data = join(home, 'config', 'onscope');

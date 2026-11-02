@@ -348,7 +348,9 @@ function setUnlocked(args, write, key) {
         try {
           asked = propose({ request, scope, line, to: value }, key);
         } catch (err) {
-          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+          // Still exit 2 (the owner sees why), but with what SKILL.md step 3 shows: the change line is
+          // printed above; here the reason, that it cannot be applied from here, and the undo wording.
+          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed: this change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
         }
         if (!asked) {
           console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
