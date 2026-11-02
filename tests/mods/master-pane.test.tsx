@@ -579,9 +579,9 @@ test('the waiting block and the rows carry the Thai labels of master-pane.md', a
   const all = await texts(ui)
   expect(all).toMatch(/รอคุณ 1/)
   expect(all).toMatch(/Sessions 2/)
-  expect(await label(ui, 'view-t')).toBe('t ต้นไม้ตามปลายทาง')
-  expect(await label(ui, 'view-b')).toBe('b บอร์ด')
-  expect(await label(ui, 'view-l')).toBe('l ไทม์ไลน์')
+  expect(await label(ui, 'view-t')).toBe('ต้นไม้ตามปลายทาง')
+  expect(await label(ui, 'view-b')).toBe('บอร์ด')
+  expect(await label(ui, 'view-l')).toBe('ไทม์ไลน์')
   await ui.unmount()
 })
 
