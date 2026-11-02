@@ -9,6 +9,8 @@ test('prints the B1-B7 table for this repo and exits 0', () => {
   assert.equal(res.code, 0, res.stderr);
   for (const id of ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']) assert.match(res.stdout, new RegExp(`^${id} `, 'm'));
   assert.match(res.stdout, /^B4 .*8 \/ 2 +✅/m);
+  // Raised from 3,000 by the owner on 2026-11-02: a full Thai resume costs about 1,400 tokens.
+  assert.match(res.stdout, /^B1 +startup context +≤ 4,000 tokens/m);
 });
 
 test('over-budget numbers warn and still exit 0', () => {

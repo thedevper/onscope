@@ -61,7 +61,7 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 
 | # | What | Budget | Now |
 |---|---|---|---|
-| B1 | startup context | ≤ 3,000 tokens | +2,396 in a folder with no domain; ⚠ up to about +3,798 in a domain-bound repo with a full Thai resume (over budget, open) |
+| B1 | startup context | ≤ 4,000 tokens | +2,396 with no domain; +3,798 with a full 2,000-character Thai resume |
 | B2 | rules page | ≤ 4,000 chars | 3,833 |
 | B3 | resume injection | ≤ 2,000 chars | 1,390 |
 | B4 | hooks (entries / blocking) | ≤ 8 / ≤ 2 | 8 / 2 |
@@ -70,7 +70,8 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 | B7 | script lines / mods TSX | ≤ 4,800 / ≤ 2,200 | 4,451 / 2,042 |
 
 - B1 was measured with a haiku `claude -p` in an empty folder: bare Claude Code 20,327 tokens, with onscope 22,723 (+2,396). That is 2 runs with identical results.
-- B1 worst case, also measured: onscope plus `--append-system-prompt` holding 2,000 characters of resume-like Thai text (the B3 cap) gave 24,125 tokens. That is about +3,798 over bare, so 2,000 Thai characters cost about 1,402 tokens. ⚠ It is over the ≤ 3,000 budget by about 800. This is an open item for the trim pass; the owner decides the fix.
+- B1 worst case, also measured: onscope plus `--append-system-prompt` holding 2,000 characters of resume-like Thai text (the B3 cap) gave 24,125 tokens. That is +3,798 over bare, so 2,000 Thai characters cost about 1,400 tokens.
+- Both B1 numbers are within the ≤ 4,000 budget. The owner raised B1 from ≤ 3,000 on 2026-11-02, because Thai resume text costs about 1,400 tokens per 2,000 characters, so a full resume alone would push a domain-bound repo past 3,000.
 - B2–B7 come from `node scripts/budget-check.mjs`.
 
 ## Known limits

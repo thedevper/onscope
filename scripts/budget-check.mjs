@@ -43,7 +43,7 @@ function skillDescription(text) {
 const rows = [];
 const row = (id, what, budget, now, ok) => rows.push([id, what, budget, now, ok === null ? '–' : ok ? '✅' : '⚠️']);
 
-row('B1', 'startup context', '≤ 3,000 tokens', 'measured by the benchmark', null);
+row('B1', 'startup context', '≤ 4,000 tokens', 'measured by the benchmark', null);
 
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
 row('B2', 'rules page', '≤ 4,000 chars', String(rulesChars), rulesChars <= 4000);

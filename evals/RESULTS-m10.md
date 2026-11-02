@@ -8,6 +8,13 @@ Command: `CLAUDE_CONFIG_DIR=~/.claude-v4 claude plugin eval . --runs 1 --ablatio
 - The $10 ceiling was exceeded by $0.16. Runs already in flight when it was crossed spent it. The log says "nothing was skipped", and every case has both runs.
 - One run per arm is a smoke check, not a rate.
 
+## B1 startup context
+
+- Budget ≤ 4,000 tokens. The owner raised it from ≤ 3,000 on 2026-11-02, because Thai resume text costs about 1,400 tokens per 2,000 characters.
+- Measured with a haiku `claude -p` in an empty folder: bare Claude Code 20,327 tokens, with onscope 22,723, so +2,396 with no domain (2 runs, identical).
+- With a full 2,000-character Thai resume added through `--append-system-prompt` (the B3 cap): 24,125 tokens, so +3,798.
+- Both are within budget.
+
 ## Per case
 
 Copied from the run's log.
