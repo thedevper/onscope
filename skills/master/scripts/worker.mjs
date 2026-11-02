@@ -3,7 +3,8 @@
 //                   [--owns <files>] [--master <session id>] [--dry-run]
 //   node worker.mjs --fetch <name>      take onscope/<name> from the worker's clone into the repo, after checks
 //   node worker.mjs --end <name>        remove a finished worker (its session marker stays as a tombstone)
-//   node worker.mjs --master-settings   write D/master-settings.json and print how to start a master
+//   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
+//                                                --open also starts it (a new cmux workspace or Terminal window)
 // A start: checks (master settings, recorded tools and cwd, registered repo, clone folder) -> a separate
 // clone of the repo beside it, in <repo>-workers/<name>, on branch onscope/<name> -> registry entry
 // (session pending, hash of a one-time claim token) -> `claude --strict-mcp-config --mcp-config <empty>
@@ -75,8 +76,11 @@ function checkTool(name, p) {
   }
   return p;
 }
+// A terminal's per-window wrapper shim (cmux puts <app data>/cmux-cli-shims/<window id> first on PATH) is not
+// the tool: it disappears with its window and adds the terminal's own --settings and hooks to every call.
+const SHIM_DIR = /(^|\/)cmux-cli-shims(\/|$)/;
 function which(name) {
-  const hit = (process.env.PATH || '').split(':').filter(isAbsolute).map((d) => join(d, name)).find((p) => {
+  const hit = (process.env.PATH || '').split(':').filter((d) => isAbsolute(d) && !SHIM_DIR.test(d)).map((d) => join(d, name)).find((p) => {
     try {
       accessSync(p, constants.X_OK);
       return statSync(p).isFile();
@@ -194,10 +198,25 @@ function workerSettings(rec, clone, token, sign, pin) {
   return { env: { ONSCOPE_CLAIM: token, ...NO_CREDS, ...sign?.env }, sandbox, permissions: { ...(allow.length ? { allow } : {}), ask, deny } };
 }
 
+// --open: start the master for the owner (the owner speaks, Claude runs) in a new terminal in CWD, with the
+// start line: a new cmux workspace inside cmux, else a new Terminal window on macOS. Returns what it did, or
+// '' when it could not, and the caller prints the start line instead.
+function openMaster(line) {
+  const ok = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 }).status === 0;
+  let cmux = '';
+  try {
+    if (process.env.CMUX_SOCKET_PATH) cmux = which('cmux');
+  } catch {}
+  if (cmux && ok(cmux, ['new-workspace', '--name', 'onscope master', '--cwd', CWD, '--command', line, '--focus', 'true'])) return `opened the master in a new cmux workspace, "onscope master" (${CWD})`;
+  const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', 'tell application "Terminal" to activate', 'end run'];
+  if (process.platform === 'darwin' && ok('/usr/bin/osascript', [...script.flatMap((l) => ['-e', l]), CWD, line])) return `opened the master in a new Terminal window (${CWD})`;
+  return '';
+}
+
 const { values: o } = parseArgs({
   options: Object.fromEntries(
     ['repo', 'name', 'domain', 'thread', 'destination', 'owns', 'master', 'end', 'fetch'].map((k) => [k, { type: 'string' }])
-      .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }]]),
+      .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
 const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
@@ -542,7 +561,8 @@ try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(rec));
     for (const dir of registeredRepos().map(checkWorkersDir)) if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o755 });
-    process.stdout.write(`wrote ${settingsFile}\nstart the master in ${CWD} with: ${startLine()}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
+    const opened = o.open ? openMaster(startLine()) : '';
+    process.stdout.write(`wrote ${settingsFile}\n${opened || `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command (the sandbox exclusion matches only it): ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }
   if (o.end) {

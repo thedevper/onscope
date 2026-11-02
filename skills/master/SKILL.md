@@ -32,9 +32,9 @@ The master starts and follows background workers. Only the owner approves a work
 ## Become the master
 If this session is not a master yet (`worker.mjs` refuses with "not an onscope master session"), run once:
 ```
-node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs --master-settings
+node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs --master-settings --open
 ```
-Run it from the folder the master will work in (not the home folder); the master settings are tied to that folder. It writes them into onscope's data folder and prints the one start line, `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '<file>'`, and the exact line that runs `worker.mjs` (the recorded node, then the script path). Ask the owner to start the master with that start line, in that folder. It is the one command onscope asks the owner to type, because a running session cannot gain a sandbox. Dry runs work in any session.
+Run it from the folder the master will work in (not the home folder); the master settings are tied to that folder. It writes them into onscope's data folder and prints the one start line, `claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources user --settings '<file>'`, and the exact line that runs `worker.mjs` (the recorded node, then the script path). A running session cannot gain a sandbox, so the master is a new session; the owner never types its start line. Add `--open` and the script starts it for the owner, in that folder: a new cmux workspace inside cmux, otherwise a new Terminal window on macOS. Tell the owner in one line where it opened and that the master is that new session (this one stays a normal session). Only when the output says it could not open one (it then prints the start line), show that line exactly as printed and ask the owner to run it in that folder. Dry runs work in any session.
 To add a repo for workers, the owner asks for it in a normal session, which adds the repo's path to `"repos"` in onscope's `broker.json`. A master session cannot change that list.
 
 ## Start workers

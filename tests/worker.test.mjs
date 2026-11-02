@@ -443,6 +443,31 @@ test('--master-settings refuses inside a master, in the home folder, and binarie
   }
 });
 
+test('--master-settings records the real claude, not a cmux per-window shim earlier on PATH', () => {
+  const s = setup();
+  const shim = join(s.home, 'cmuxterm', 'cmux-cli-shims', 'WINDOW-1');
+  mkdirSync(shim, { recursive: true });
+  writeFileSync(join(shim, 'claude'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(shim, 'claude'), 0o755);
+  const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { PATH: `${shim}:${s.env.PATH}`, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp') }, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8')).env.ONSCOPE_CLAUDE, join(s.bin, 'claude'));
+});
+
+test('--master-settings --open starts the master in a new cmux workspace with the start line, in the cwd', () => {
+  const s = setup();
+  const args = join(s.home, 'cmux-args.json');
+  writeFileSync(join(s.bin, 'cmux'), `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(args)}, JSON.stringify(process.argv.slice(2)));\n`);
+  chmodSync(join(s.bin, 'cmux'), 0o755);
+  const res = spawnSync(process.execPath, [WORKER, '--master-settings', '--open'], { env: { PATH: s.env.PATH, HOME: s.home, CLAUDE_CONFIG_DIR: s.cfg, TMPDIR: join(s.home, 'tmp'), CMUX_SOCKET_PATH: join(s.home, 'cmux.sock') }, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const cwd = realpathSync.native(s.cwd);
+  const line = `claude ${MCP} --setting-sources user --settings '${join(paths(s).d, 'master-settings.json')}'`;
+  assert.deepEqual(JSON.parse(readFileSync(args, 'utf8')), ['new-workspace', '--name', 'onscope master', '--cwd', cwd, '--command', line, '--focus', 'true']);
+  assert.match(res.stdout, /opened the master in a new cmux workspace/);
+  assert.doesNotMatch(res.stdout, /start the master in/, 'no line for the owner to type');
+});
+
 test("an empty or relative HOME falls back to the account's home (paths.mjs home()), never the cwd", () => {
   for (const HOME of ['', 'relative-home']) {
     const s = setup();
