@@ -157,19 +157,16 @@ function checkWorkersDir(repo) {
   return dir;
 }
 
-// The master session's settings, passed with --settings so only that session gets them. Its shell writes
-// only to its cwd and TMPDIR (the sandbox defaults), minus any .claude under its cwd and its .mcp.json,
-// which a later session there would load, and the workers folder of every registered repo (so registering a
-// repo means running --master-settings again). This script and the map write commands run outside, and are
-// allowed. The plugin root is write-denied, so the model cannot change them. The env records the git,
-// claude and node this script runs and the cwd the master must run in, read back from this file, which
-// the master cannot write.
+// The master session's settings, passed with --settings so only that session gets them. Owner decision
+// (2026-11-02): the master runs without a sandbox, like the owner's own sessions. The sandboxed master could
+// not run git, map init/bind, gh or a delete to the Trash, so it could not do its own work. What that
+// gives up: the master's shell can now write onscope's data (the approval queue included), so a decision is
+// guarded only by the nonce layer. Workers keep their sandbox. The env records the git, claude and node this
+// script runs and the cwd the master must run in.
 function masterSettings(rec) {
-  const { sandbox, deny } = block(rec, [], [SELF, ...MAP_WRITES], [...registeredRepos().map(checkWorkersDir), join(rec.cwd, '.claude'), join(rec.cwd, '**', '.claude')], [join(rec.cwd, '.mcp.json')]);
   return {
     env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
-    sandbox,
-    permissions: { allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`), deny },
+    permissions: { allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
   };
 }
 // A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and

@@ -4,8 +4,8 @@ import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { ROOT } from './helpers.mjs';
 
-// Policy lint, not a boundary: it keeps onscope's own code from writing approvals. What stops the
-// master model is the master sandbox (masterSettings in worker.mjs, tested in worker.test.mjs).
+// Policy lint, not a boundary: it keeps onscope's own code from writing approvals. The master runs
+// without a sandbox (owner decision 2026-11-02); a decision without its nonce counts as deny.
 const ALLOWED = new Set(['mods/master-pane.tsx', 'scripts/broker.mjs']);
 const SKIP = /^(\.git|node_modules|tests|docs)(\/|$)/;
 

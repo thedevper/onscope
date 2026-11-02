@@ -400,23 +400,17 @@ const OWNER_FPR = 'AAAABBBBCCCCDDDDEEEEFFFF0000111122223333';
 const listKeys = (home) => `*--list-keys*) v=$(cat '${join(home, 'validity')}' 2>/dev/null || echo u); printf 'pub:%s:255:22:0000111122223333:1:::::::scESC:::::ed25519:::0:\\nfpr:::::::::${OWNER_FPR}:\\n' "$v";;`;
 const MCP = `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`;
 
-test('--master-settings: sandbox on; D, plugin, config dir, worker clones and the cwd .claude/.mcp.json denied; exact node exclusions; tools and cwd recorded', () => {
+test('--master-settings: no sandbox and no deny rules (owner decision); allow rules, tools and cwd recorded', () => {
   const s = setup();
   const file = join(s.data, 'master-settings.json');
   const m = JSON.parse(readFileSync(file, 'utf8'));
   const p = paths(s);
   const node = process.execPath;
   const cwd = realpathSync.native(s.cwd);
-  const wroot = join(realpathSync.native(s.home), 'work', 'demo-api-workers');
   assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude'), ONSCOPE_NODE: node, ONSCOPE_CWD: cwd });
-  assert.equal(m.sandbox.enabled, true);
-  assert.equal(m.sandbox.allowUnsandboxedCommands, false);
-  assert.equal(m.sandbox.failIfUnavailable, true);
-  const deny = [p.d, p.root, p.cfg, wroot, join(cwd, '.claude'), join(cwd, '**', '.claude'), join(cwd, '.mcp.json')];
-  assert.deepEqual(m.sandbox.filesystem, { allowWrite: [], denyWrite: deny, denyRead: [join(p.d, 'queue')] });
-  assert.deepEqual(m.permissions.deny, ['Edit', 'Write'].flatMap((t) => deny.map((d) => `${t}(/${d}/**)`)).concat(['Edit', 'Write'].map((t) => `${t}(/${join(cwd, '.mcp.json')})`)));
+  assert.equal(m.sandbox, undefined, 'the master runs without a sandbox');
+  assert.equal(m.permissions.deny, undefined);
   const writes = MAP_WRITES.map((c) => `${node} ${p.map} ${c} *`);
-  assert.deepEqual(m.sandbox.excludedCommands, [`${node} ${p.w} *`, ...writes], 'map: only the commands that write under D');
   assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, ...writes.map((c) => `Bash(${c})`)]);
   const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { ...s.env, ONSCOPE_MASTER: '' }, cwd: s.cwd, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
@@ -665,7 +659,7 @@ test('the master skill: short description, honest about enforcement, and the eva
   const desc = /^description: (.*)$/m.exec(skill)[1];
   assert.ok(desc.length <= 300, `description is ${desc.length} chars`);
   assert.doesNotMatch(skill, /no way to make one/);
-  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /`init`, `bind` and `answer` are not excluded/, /`map\.mjs park` and the read commands stay sandboxed/]) assert.match(skill, want);
+  for (const want of [/<worker command> --repo/, /scripts\/worker\.mjs --master-settings/, /--dry-run/, /--master-settings/, /map\.mjs/, /hint/, /broker\.json/, /--setting-sources user --settings/, /--strict-mcp-config/, /--fetch/, /exact line/, /skills, agents and commands/, /No sandbox on the master/, /guarded only by the nonce layer/]) assert.match(skill, want);
   assert.doesNotMatch(skill, /without the repo's own git hooks or Claude project settings\./, 'project skills, agents and commands still load');
   // Review round 12: Go downloads, what a signature proves, asked under any session, the planted token.
   assert.match(skill, /`go mod download`/);
@@ -1371,14 +1365,12 @@ test('signing that cannot work in the sandbox stops the start with a clear messa
 
 // --- clones beside the repo ---
 
-test('clones go beside the repo in <repo>-workers, and the master is write-denied that folder', () => {
+test('clones go beside the repo in <repo>-workers', () => {
   const s = setup();
   const res = run(s, BASE);
   assert.equal(res.code, 0, res.stderr);
   assert.ok(existsSync(join(s.worktree, '.git')));
   assert.equal(workers(s)[0].worktree, join(realpathSync.native(s.home), 'work', 'demo-api-workers', 'worker-1'));
-  const m = JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8'));
-  assert.ok(m.sandbox.filesystem.denyWrite.includes(join(realpathSync.native(s.home), 'work', 'demo-api-workers')));
   assert.equal(existsSync(join(s.home, 'onscope-workers')), false, 'no folder in HOME any more');
 });
 
