@@ -61,6 +61,16 @@ function resume({ cwd, session_id }) {
   return S.memoryBlock(top, body, end, RESUME_MAX);
 }
 
+function masterPage(D) {
+  const page = readFileSync(join(pluginRoot(), 'rules', 'master.md'), 'utf8').trim();
+  let repos = [];
+  try {
+    repos = JSON.parse(readFileSync(join(D, 'broker.json'), 'utf8')).repos ?? [];
+  } catch {}
+  const list = Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet';
+  return `${page}\n\nRegistered repos (workers start only here):\n${list}`;
+}
+
 const input = await readStdin();
 // A worker started by the master claims its registry entry before its first turn. A claim error never
 // stops the rules injection, so even the module is loaded inside the try.
@@ -72,6 +82,11 @@ try {
 }
 const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim();
 let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${rules}`;
+// A master session (ONSCOPE_MASTER, set only by the master settings) also gets the master page and the
+// repos registered for workers, so it hands repo work to workers instead of doing it itself.
+try {
+  if (process.env.ONSCOPE_MASTER) context += `\n\n${masterPage(process.env.ONSCOPE_MASTER)}`;
+} catch {}
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;

@@ -612,7 +612,7 @@ export const register: Register = on => {
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     const waiting = snap.cards.length + snap.questions.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
-    if (!waiting && !snap.rows.length && !snap.problems.length) return <Box flexDirection="column">{empty}</Box>
+    // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
     // Header: the counters and the two quota windows.
     const meters = ['five_hour', 'seven_day'].map(kind => {
@@ -795,7 +795,7 @@ export const register: Register = on => {
             {viewButton('b', 'บอร์ด')}
             {viewButton('l', 'ไทม์ไลน์')}
           </Box>
-          {body}
+          {snap.rows.length ? body : <Text color={P.dim}>ยังไม่มี worker: สั่งงานใน master แล้ว worker จะขึ้นที่นี่</Text>}
         </Box>
       </Box>
     )

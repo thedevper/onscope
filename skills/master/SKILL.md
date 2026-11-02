@@ -1,9 +1,11 @@
 ---
 name: master
-description: Run work across repos from one master session - split a task into background workers (one worktree each), forward follow-ups and answers, show a digest of who is doing what. Use when the user asks to start, split or hand off work to workers, check on them, or answer a worker.
+description: Run work across repos from one master session - split work into background workers (own clone each), forward answers, show who does what. Use when the user asks to start, split or hand off work, check on or answer workers, and in a master session for any change to a registered repo.
 ---
 
 # onscope master
+
+In a master session (started with the master settings) the SessionStart hook adds `rules/master.md` and the repos registered for workers: there, every change to a registered repo goes to a worker, whatever its size; anything else the master does itself or offers to register.
 
 The master starts and follows background workers. Only the owner approves a worker's permission request, with a button press in the master pane. The master describes requests; it never approves one.
 

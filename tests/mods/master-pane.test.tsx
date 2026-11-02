@@ -527,13 +527,16 @@ test('views: t tree (default), b board, l timeline', async ($, on) => {
   }
 })
 
-test('empty state: nothing waiting and no workers draws one dim line and nothing else', async ($, on) => {
+test('empty state: nothing waiting and no workers still draws the header, quota and Sessions', async ($, on) => {
   world(on, {}, { agents: [] })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
-    expect(await texts(ui)).toMatch(/ไม่มีอะไรรอคุณ ✨ 0 sessions กำลังทำงาน/)
-    expect(await ui.findAll({ type: 'Button' })).toEqual([])
+    const t = await texts(ui)
+    expect(t).toMatch(/onscope · master/)
+    expect(t).toMatch(/ไม่มีอะไรรอคุณ ✨ 0 sessions กำลังทำงาน/)
+    expect(t).toMatch(/Sessions 0/)
+    expect(t).toMatch(/ยังไม่มี worker/)
     await ui.unmount()
   }
 })
