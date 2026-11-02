@@ -50,7 +50,7 @@ type Question = { worker: string; repo: string; text: string; options: string[] 
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
+type Row = { name: string; domain: string; waitSince?: number; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
 type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
@@ -61,10 +61,14 @@ const PALETTES = {
   amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
 } as const
 const AMBER_BACKDROP = '#1A1200'
+const DOCK_SHARE = 0.4 // the pane's share of the terminal when docked (owner's design: ~40%, right side)
 
 // Module state: a reload starts it over, which only forgets a view choice, an armed confirm (so a
 // destructive อนุมัติ needs two presses again) and decisions already written (their files remain).
 let view: View = 't'
+let help = false // the ? key's help box
+let askedColumns: number | undefined // the dock width last asked for
+let lastDecidedAt = -Infinity // a keyed อนุมัติ pressed this soon (CONFIRM_MS) after a decision is ignored
 let theme: Theme | undefined // read from $.store on first draw
 const armed = new Map<string, number>() // `${stem} ${nonce}` of destructive requests pressed once -> when
 const inFlight = new Set<string>() // stems whose press is still being handled
@@ -176,6 +180,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
     return {
       name: w.name,
+      domain: clean(thread?.domain ?? ''),
+      waitSince: pending && 'req' in pending ? pending.req.createdMs : undefined,
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
@@ -222,6 +228,7 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
       await $.process.run(['/bin/rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
     }
     decided.set(stem, text === 'deny' ? 'ปฏิเสธแล้ว' : 'อนุมัติแล้ว')
+    lastDecidedAt = await $.clock.now()
     return true
   } finally {
     deciding.delete(stem)
@@ -230,7 +237,10 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
 
 // `drawnArmed` and `drawnDanger` are what the pressed Button showed: only a Button drawn as the
 // confirm can allow a destructive request, and a request drawn destructive stays so at the press.
-async function pressAllow($: EngineInterface, stem: string, nonce: string, expiresMs: number, drawnArmed: boolean, drawnDanger: boolean) {
+async function pressAllow($: EngineInterface, stem: string, nonce: string, expiresMs: number, drawnArmed: boolean, drawnDanger: boolean, keyed = false) {
+  // A keyed อนุมัติ pressed within CONFIRM_MS of the last decision is ignored: a key pressed twice as one
+  // card leaves would otherwise land on the next card under the same key.
+  if (keyed && (await $.clock.now()) - lastDecidedAt < CONFIRM_MS) return $.ui.toast('onscope: กดเร็วเกินไปหลังคำขอก่อนหน้า กดอีกครั้ง')
   const D = await masterData($)
   if (!D) return
   // Read the request again: what is allowed is what is on disk now, with the nonce and expiry that
@@ -264,11 +274,13 @@ async function pressAllow($: EngineInterface, stem: string, nonce: string, expir
 
 // A question's answer goes into the prompt box as a draft; the person sends it (or edits it) and
 // the master model forwards it to the worker. Nothing is sent from here.
-async function answer($: EngineInterface, worker: string, text: string) {
+// Puts one line in the prompt box (an answer `ตอบ <worker>: ...`, or the n key's new-worker line);
+// the person still sends it.
+async function answer($: EngineInterface, line: string) {
   const box = await $.prompt.read()
   const draft = box.text.trim() !== ''
-  const filled = await $.prompt.fill({ text: `${draft ? '\n' : ''}ตอบ ${worker}: ${text}`, mode: draft ? 'append' : 'replace' })
-  if (!filled.isFilled) $.ui.toast(`onscope: ใส่คำตอบในช่องพิมพ์ไม่ได้ พิมพ์เอง: ตอบ ${worker}: ${text}`)
+  const filled = await $.prompt.fill({ text: `${draft ? '\n' : ''}${line}`, mode: draft ? 'append' : 'replace' })
+  if (!filled.isFilled) $.ui.toast(`onscope: ใส่ข้อความในช่องพิมพ์ไม่ได้ พิมพ์เอง: ${line}`)
 }
 
 // A background session opens in a terminal with `claude attach <name>`, which a mod cannot run in
@@ -614,7 +626,25 @@ export const register: Register = on => {
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
-    // Header: the counters and the two quota windows.
+    // The Mix design (owner's pick, design artifact KHENe64VkK44QC7Brme2VS): a cockpit header (quota,
+    // counters, ON SCOPE), the รอคุณ box with numbered keys, then tree / board / timeline and a key line.
+    // Docked beside a fullscreen transcript it asks for 40% of the terminal (the master runs tui fullscreen).
+    const cols = e.viewport?.columns
+    if (e.props.placement === 'dock' && cols) {
+      const want = Math.max(24, Math.round(cols * DOCK_SHARE))
+      if (askedColumns !== want) {
+        askedColumns = want
+        void $.ui.open({ id: PANE, title: TITLE, columns: want }).catch(() => undefined)
+      }
+    }
+
+    // Keys 1-8 go to the buttons of the รอคุณ box in order, as drawn.
+    let keyCount = 0
+    const nextKey = () => (keyCount < 8 ? String(++keyCount) : undefined)
+
+    const box = (key: string, children: unknown, grow = 1, color: string = P.dim) => (
+      <Box key={key} borderStyle="round" borderColor={color} flexDirection="column" paddingX={1} flexGrow={grow} minWidth={18}>{children}</Box>
+    )
     const meters = ['five_hour', 'seven_day'].map(kind => {
       const r = quota.find(q => q.kind === kind)
       const name = kind === 'five_hour' ? '5h' : '7d'
@@ -630,37 +660,51 @@ export const register: Register = on => {
         )
       }
       return (
-        <Text key={`meter-${name}`}>
-          {name} <Text color={color}>{width >= 110 ? `${bar(r.percentUsed)} ` : ''}{Math.round(r.percentUsed)}%</Text>
-          {reset}
-        </Text>
+        <Box key={`meter-${name}`} flexDirection="column">
+          <Text>{name} <Text color={color}>{Math.round(r.percentUsed)}%</Text>{reset}</Text>
+          <Text color={color}>{bar(r.percentUsed)}</Text>
+        </Box>
       )
     })
-    const count = (s: string) => snap.rows.filter(r => column(r.state) === s).length
+    const asking = snap.rows.filter(r => r.pending || r.asking).length
+    const count = (s: string) => snap.rows.filter(r => column(r.state) === s && !(r.pending || r.asking)).length
     const parked = snap.rows.reduce((n, r) => n + r.parked, 0)
-    const header = (
-      <Box flexDirection="row" justifyContent="space-between">
-        <Text bold>onscope · master <Text color={P.dim}>● {count('ทำงาน')} ◐ {count('รอ')} ✓ {count('เสร็จ')} 🅿 {parked}{snap.questions.length ? ` ? ${snap.questions.length}` : ''}</Text></Text>
-        <Box flexDirection="row" gap={2}>{meters}</Box>
+    const counter = (label: string, n: number, color: string) => (
+      <Box key={`count-${label}`} flexDirection="column">
+        <Text color={P.dim}>{label}</Text>
+        <Text bold color={color}>{n}</Text>
       </Box>
     )
-
-    // The ON SCOPE strip: edited files against each worker's owns (lib/scope.ts says what is left).
-    const strip = snap.scopes.length ? (
-      <Box key="onscope-strip" flexDirection="column">
-        <Text>
-          <Text bold>ON SCOPE </Text>
-          {snap.scopes.map((s, k) => {
-            const sep = k ? '  ' : ''
-            if (!s.owns) return <Text key={`scope-${s.name}`} color={P.dim}>{sep}{s.name} ไม่มี owns</Text>
-            if (!s.edited) return <Text key={`scope-${s.name}`} color={P.dim}>{sep}{s.name} ยังไม่แก้ไฟล์</Text>
-            if (!s.outside.length) return <Text key={`scope-${s.name}`} color={P.ok}>{sep}✓ {s.name} {s.inside}/{s.edited}</Text>
-            return <Text key={`scope-${s.name}`} color={P.warn}>{sep}⚠ {s.name} {s.inside}/{s.edited} นอก owns: {s.outside.slice(0, 2).join(', ')}{s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}</Text>
-          })}
-        </Text>
-        <Text color={P.dim}>เทียบไฟล์ที่แก้กับ owns ของ worker; รายการไฟล์ของเป้าหมาย (V4-24) ยังไม่มีในเธรด</Text>
+    const edited = snap.scopes.filter(s => s.owns && s.edited)
+    const inside = edited.filter(s => !s.outside.length).length
+    const outside = edited.find(s => s.outside.length)
+    const cockpit = (
+      <Box key="cockpit" flexDirection="row" flexWrap="wrap" gap={1}>
+        {box('quota', [<Text key="quota-title" color={P.dim}>QUOTA</Text>, ...meters])}
+        {box('counters', (
+          <Box flexDirection="row" justifyContent="space-between" gap={2}>
+            {counter('ทำงาน', count('ทำงาน'), P.ok)}
+            {counter('รอคุณ', asking + snap.questions.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+            {counter('เสร็จ', count('เสร็จ'), P.done)}
+            {counter('🅿 พักไว้', parked, P.dim)}
+          </Box>
+        ), 2)}
+        {box('onscope-strip', [
+          <Box key="scope-head" flexDirection="row" justifyContent="space-between">
+            <Text color={P.dim}>ON SCOPE</Text>
+            <Text color={outside ? P.warn : P.ok}>{edited.length ? `${inside}/${edited.length}` : '–'}</Text>
+          </Box>,
+          <Text key="scope-bars">{snap.scopes.map(s => <Text key={`seg-${s.name}`} color={!s.owns || !s.edited ? P.dim : s.outside.length ? P.bad : P.ok}>▬▬▬ </Text>)}</Text>,
+          outside
+            ? null
+            : <Text key="scope-ok" color={P.dim}>{snap.scopes.length ? 'ทุก worker อยู่ใน owns' : 'ยังไม่มี worker'}</Text>,
+          ...snap.scopes.filter(s => !s.owns || s.outside.length).map(s =>
+            !s.owns
+              ? <Text key={`scope-${s.name}`} color={P.dim} wrap="truncate-end">{s.name} ไม่มี owns</Text>
+              : <Text key={`scope-${s.name}`} color={P.warn} wrap="truncate-end">⚠ {s.name} {s.inside}/{s.edited} นอก owns: {s.outside.slice(0, 2).join(', ')}{s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}</Text>),
+        ])}
       </Box>
-    ) : null
+    )
 
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
     const openButton = (worker: string) => {
@@ -669,16 +713,18 @@ export const register: Register = on => {
       return <Button key={`open-${worker}`} plain onPress={onPress($, () => openSession($, worker, e.surface))}>เปิด session</Button>
     }
 
-    const card = (c: Card, first: boolean) => {
+    const card = (c: Card) => {
       const done = decided.get(c.stem)
+      const allowKey = 'req' in c && !c.danger && !c.expired && !done ? nextKey() : undefined // อนุมัติ first, then ปฏิเสธ
+      const denyKey = STEM.test(c.stem) && !done && 'req' in c && !c.danger ? nextKey() : undefined // a destructive card has no keys
       const deny = STEM.test(c.stem) && !done && (
-        <Button key={`deny-${c.stem}`} hotkey={first && 'req' in c && !c.danger ? '2' : undefined} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>ปฏิเสธ</Button>
+        <Box key={`deny-box-${c.stem}`} flexDirection="row" gap={1}>{denyKey && <Text color={P.dim}>{denyKey}</Text>}<Button key={`deny-${c.stem}`} hotkey={denyKey} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>ปฏิเสธ</Button></Box>
       )
       if ('error' in c) {
         return (
           <Box key={`card-${c.stem}`} flexDirection="column">
-            <Text color={P.bad}>┃ ✕ {c.stem}: {c.error}</Text>
-            {done ? <Text color={P.dim}>┃   {done}</Text> : <Box flexDirection="row">{deny}</Box>}
+            <Text color={P.bad}>✕ {c.stem}: {c.error}</Text>
+            {done ? <Text color={P.dim}>  {done}</Text> : <Box flexDirection="row">{deny}</Box>}
           </Box>
         )
       }
@@ -688,115 +734,200 @@ export const register: Register = on => {
       const shown = full.length > MAX_SUBJECT ? `${full.slice(0, MAX_SUBJECT)} … (ตัดไป ${full.length - MAX_SUBJECT} ตัวอักษร)` : full
       const danger = Boolean(c.danger)
       const reason = typeof req.input.description === 'string' ? req.input.description : ''
+      // A destructive request gets no key (it takes two presses). A keyed อนุมัติ ignores a press within
+      // CONFIRM_MS of the last decision, so a key pressed twice as one card leaves does not land on the next.
       return (
         <Box key={`card-${c.stem}`} flexDirection="column">
-          <Text color={P.accent}>┃ ⚠ อนุมัติ  {req.worker} · {req.tool} <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text></Text>
-          <Text wrap="wrap">┃   {shown}</Text>
-          {reason && <Text color={P.dim}>┃   เหตุผล: {cut(clean(reason))}</Text>}
-          <Text color={P.dim} wrap="wrap">┃   cwd {clean(req.cwd)}</Text>
-          {c.danger && <Text color={P.bad}>┃   ⚠ อันตราย: {c.danger}</Text>}
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold wrap="wrap">{req.worker} <Text color={P.dim}>{req.tool}{req.tool === 'Bash' ? ' $' : ''}</Text> {shown}</Text>
+            <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
+          </Box>
+          {reason && <Text color={P.dim}>  เหตุผล: {cut(clean(reason))}</Text>}
+          <Text color={P.dim} wrap="wrap">  cwd {clean(req.cwd)}</Text>
+          {c.danger && <Text color={P.bad}>  ⚠ อันตราย: {c.danger}</Text>}
           {done ? (
-            <Text color={P.dim}>┃   {done} รอ worker</Text>
+            <Text color={P.dim}>  {done} รอ worker</Text>
           ) : (
-            <Box flexDirection="row" gap={2}>
-              {/* No Allow hotkey: as the first card leaves, a key pressed for it would land on the next. */}
+            <Box flexDirection="row" gap={2} justifyContent="flex-end">
               {!c.expired && (
-                <Button key={`allow-${c.stem}`} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger), c.stem)}>{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button>
+                <Box key={`allow-box-${c.stem}`} flexDirection="row" gap={1}>{allowKey && <Text color={P.dim}>{allowKey}</Text>}<Button key={`allow-${c.stem}`} hotkey={allowKey} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger, Boolean(allowKey)), c.stem)}>{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button></Box>
               )}
               {deny}
               {openButton(req.worker)}
             </Box>
           )}
-          {c.danger && !done && !c.expired && <Text color={P.dim}>┃   อันตราย: กดอนุมัติสองครั้ง</Text>}
+          {c.danger && !done && !c.expired && <Text color={P.dim}>  อันตราย: กดอนุมัติสองครั้ง</Text>}
         </Box>
       )
     }
 
     const question = (q: Question) => (
       <Box key={`q-${q.worker}`} flexDirection="column">
-        <Text color={P.accent}>┃ ? คำถาม  {q.worker}{q.repo ? ` · ${q.repo}` : ''}</Text>
-        <Text>┃   {cut(q.text)}</Text>
-        <Box flexDirection="row" gap={2}>
-          {q.options.map((o, k) => (
-            <Button key={`ans-${q.worker}-${k}`} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => answer($, q.worker, o))}>{o}</Button>
-          ))}
-          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, q.worker, ''))}>อื่นๆ</Button>
+        <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text color={P.accent}>?</Text> {cut(q.text)}</Text>
+        <Box flexDirection="row" gap={2} justifyContent="flex-end">
+          {q.options.map((o, k) => {
+            const key = nextKey()
+            return <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" gap={1}>{key && <Text color={P.dim}>{key}</Text>}<Button key={`ans-${q.worker}-${k}`} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => answer($, `ตอบ ${q.worker}: ${o}`))}>{o}</Button></Box>
+          })}
+          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, `ตอบ ${q.worker}: `))}>อื่นๆ</Button>
           {openButton(q.worker)}
         </Box>
       </Box>
     )
 
-    const rowText = (r: Row) => {
-      const glyph = isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
+    const waitBox = waiting ? (
+      <Box key="waiting" borderStyle="round" borderColor={P.accent} flexDirection="column" paddingX={1} gap={1}>
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
+          <Text color={P.dim}>1-8 กดตอบ</Text>
+        </Box>
+        {snap.cards.slice(0, MAX_CARDS).map(c => card(c))}
+        {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
+        {snap.questions.map(question)}
+      </Box>
+    ) : (
+      <Box key="waiting" borderStyle="round" borderColor={P.dim} paddingX={1}>{empty}</Box>
+    )
+
+    const glyphOf = (r: Row): [string, string] =>
+      r.pending ? ['◐', P.accent] : r.asking ? ['?', P.accent] : isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
+    const nameWidth = Math.min(16, Math.max(8, ...snap.rows.map(r => r.name.length + 1)))
+    const rowText = (r: Row, lead = '') => {
+      const [g, c] = glyphOf(r)
+      const status = r.stalled !== undefined
+        ? <Text color={P.warn}>⚠ ค้าง {r.stalled} นาที</Text>
+        : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
+        : r.asking ? <Text color={P.accent}>? คำถาม รอคำตอบ</Text>
+        : <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
       return (
         <Box key={`row-${r.name}`}>
           <Text wrap="truncate-end">
-            <Text color={glyph[1]}>{glyph[0]}</Text> {r.name} <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
-            {r.stalled !== undefined ? <Text color={P.warn}> · ⚠ ค้าง {r.stalled} นาที</Text> : ''}
-            {r.pending ? <Text color={P.accent}> · รออนุมัติ: {r.pending}</Text> : ''}
-            {r.asking ? <Text color={P.accent}> · ? คำถาม</Text> : ''}
-            {r.destination ? ` 🎯 ${r.destination} ${r.check}` : ''}
-            {r.parked ? <Text color={P.dim}> 🅿 {r.parked}</Text> : ''}
-            <Text color={P.dim}> {r.thread}{r.next ? ` · ถัดไป: ${r.next}` : ''}</Text>
+            <Text color={P.dim}>{lead}</Text><Text color={c}>{g}</Text> {r.name.padEnd(nameWidth)}<Text color={P.dim}>{r.next ? `${cut(r.next, 24)}  ` : ''}</Text>{status}
           </Text>
         </Box>
       )
     }
+
     let body
     if (view === 'b') {
-      body = ['ทำงาน', 'รอ', 'ว่าง', 'เสร็จ'].map(col => {
-        const in_ = snap.rows.filter(r => column(r.state) === col)
-        return (
-          <Box key={`col-${col}`} flexDirection="column">
-            <Text bold>{col} {in_.length}</Text>
-            {in_.map(rowText)}
-          </Box>
-        )
-      })
+      const cols4: [string, (r: Row) => boolean][] = [
+        ['ทำงาน', r => !(r.pending || r.asking) && column(r.state) === 'ทำงาน'],
+        ['รอคุณ', r => Boolean(r.pending || r.asking) || column(r.state) === 'รอ'],
+        ['ว่าง', r => !(r.pending || r.asking) && column(r.state) === 'ว่าง'],
+        ['เสร็จ', r => !(r.pending || r.asking) && column(r.state) === 'เสร็จ'],
+      ]
+      body = (
+        <Box flexDirection="row" gap={1} flexWrap="wrap">
+          {cols4.map(([col, test]) => {
+            const in_ = snap.rows.filter(test)
+            return (
+              <Box key={`col-${col}`} flexDirection="column" flexGrow={1} minWidth={14} borderStyle="round" borderColor={col === 'รอคุณ' && in_.length ? P.accent : P.dim} paddingX={1}>
+                <Text bold color={col === 'รอคุณ' ? P.accent : undefined}>{col} {in_.length}</Text>
+                {in_.map(r => {
+                  const [g, c] = glyphOf(r)
+                  return (
+                    <Box key={`card-${col}-${r.name}`} flexDirection="column">
+                      <Text wrap="truncate-end"><Text color={c}>{g}</Text> {r.name}</Text>
+                      {r.next ? <Text color={P.dim} wrap="truncate-end">  {r.next}</Text> : null}
+                    </Box>
+                  )
+                })}
+              </Box>
+            )
+          })}
+        </Box>
+      )
     } else if (view === 'l') {
-      const span = Math.max(1, ...snap.rows.map(r => now - r.startedMs))
-      body = snap.rows.map(r => (
-        <Box key={`line-${r.name}`} flexDirection="column">
-          {rowText(r)}
-          <Text color={P.dim}>  {bar(((now - r.startedMs) / span) * 100)} เริ่ม {clock(r.startedMs)} · {age(now - r.startedMs)}</Text>
+      // One lane per worker over the same span: ━ working, ┅ waiting for the owner (from the request's time).
+      const first = Math.min(now, ...snap.rows.map(r => r.startedMs))
+      const span = Math.max(60_000, now - first)
+      const lane = Math.max(10, Math.min(40, width - nameWidth - 12))
+      const at = (ms: number) => Math.round(((ms - first) / span) * lane)
+      body = (
+        <Box flexDirection="column">
+          <Text color={P.dim}>{''.padEnd(nameWidth + 2)}{clock(first)}{''.padEnd(Math.max(1, lane - 9))}{clock(now)}</Text>
+          {snap.rows.map(r => {
+            const [g, c] = glyphOf(r)
+            const s = at(r.startedMs)
+            const w = r.waitSince !== undefined ? Math.max(s, at(r.waitSince)) : lane
+            return (
+              <Text key={`lane-${r.name}`} wrap="truncate-end">
+                <Text color={c}>{g}</Text> {r.name.padEnd(nameWidth)}<Text color={P.dim}>{'·'.repeat(s)}</Text><Text color={c}>{'━'.repeat(Math.max(0, w - s))}</Text><Text color={P.accent}>{'┅'.repeat(Math.max(0, lane - w))}</Text>
+              </Text>
+            )
+          })}
         </Box>
-      ))
+      )
     } else {
-      const groups = new Map<string, Row[]>()
-      for (const r of snap.rows) groups.set(r.destination || '(ไม่มีเป้าหมาย)', [...(groups.get(r.destination || '(ไม่มีเป้าหมาย)') ?? []), r])
-      body = [...groups].map(([dest, rows]) => (
-        <Box key={`dest-${dest}`} flexDirection="column">
-          <Text bold>🎯 {dest}</Text>
-          {rows.map(r => <Box key={`in-${r.name}`} paddingLeft={2}>{rowText(r)}</Box>)}
+      // ต้นไม้ตามปลายทาง: domain → 🎯 destination → worker.
+      const domains = new Map<string, Map<string, Row[]>>()
+      for (const r of snap.rows) {
+        const d = r.domain || '(ไม่มี domain)'
+        const dests = domains.get(d) ?? new Map<string, Row[]>()
+        const dest = r.destination || '(ไม่มีเป้าหมาย)'
+        dests.set(dest, [...(dests.get(dest) ?? []), r])
+        domains.set(d, dests)
+      }
+      body = (
+        <Box flexDirection="column" gap={1}>
+          {[...domains].map(([d, dests]) => {
+            const n = [...dests.values()].reduce((k, rs) => k + rs.length, 0)
+            const list = [...dests]
+            return (
+              <Box key={`dom-${d}`} flexDirection="column">
+                <Text><Text bold color={P.accent}>{d}</Text> <Text color={P.dim}>{n} sessions</Text></Text>
+                {list.map(([dest, rows], i) => {
+                  const lastDest = i === list.length - 1
+                  const check = rows.every(r => r.check === '✅') ? '✅' : rows.some(r => r.check === '⚠️') ? '⚠️' : '⏳'
+                  const parkedHere = Math.max(0, ...rows.map(r => r.parked))
+                  return (
+                    <Box key={`dest-${d}-${dest}`} flexDirection="column">
+                      <Text wrap="truncate-end"><Text color={P.dim}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> 🅿 {parkedHere}</Text> : ''}</Text>
+                      {rows.map((r, j) => rowText(r, `${lastDest ? '   ' : '│  '}${j === rows.length - 1 ? '└─ ' : '├─ '}`))}
+                    </Box>
+                  )
+                })}
+              </Box>
+            )
+          })}
         </Box>
-      ))
+      )
     }
-    const viewButton = (v: View, label: string) => (
-      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{label}</Button>
+    const tab = (v: View, label: string) => (
+      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold color={P.accent}>{v} {label}</Text> : `${v} ${label}`}</Button>
     )
 
     return (
       <Box flexDirection="column" gap={1}>
-        {header}
-        {strip}
-        {waiting ? (
-          <Box flexDirection="column" gap={1}>
-            <Text bold color={P.accent}>รอคุณ {waiting}</Text>
-            {snap.cards.slice(0, MAX_CARDS).map((c, k) => card(c, k === 0))}
-            {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
-            {snap.questions.map(question)}
-          </Box>
-        ) : empty}
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
+          <Text color={P.dim}>{clock(now)}</Text>
+        </Box>
+        {cockpit}
+        {waitBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>
-            <Text bold>Sessions {snap.rows.length}</Text>
-            {viewButton('t', 'ต้นไม้')}
-            {viewButton('b', 'บอร์ด')}
-            {viewButton('l', 'ไทม์ไลน์')}
+            {tab('t', 'ต้นไม้ตามปลายทาง')}
+            {tab('b', 'บอร์ด')}
+            {tab('l', 'ไทม์ไลน์')}
+            <Text color={P.dim}>Sessions {snap.rows.length}</Text>
           </Box>
           {snap.rows.length ? body : <Text color={P.dim}>ยังไม่มี worker: สั่งงานใน master แล้ว worker จะขึ้นที่นี่</Text>}
         </Box>
+        <Box flexDirection="row" gap={2} flexWrap="wrap">
+          <Text color={P.dim}>t ต้นไม้  b บอร์ด  l ไทม์ไลน์</Text>
+          <Button key="new-worker" plain hotkey="n" onPress={onPress($, () => answer($, 'เริ่ม worker ใหม่: '))}>n worker ใหม่</Button>
+          <Button key="help" plain hotkey="h" onPress={() => { help = !help; $.ui.invalidate('ui.render') }}>h ช่วย</Button>
+        </Box>
+        {help && (
+          <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
+            <Text>1-8  ตอบปุ่มในกล่องรอคุณตามลำดับ (คำขออันตรายไม่มีเลข ต้องกดอนุมัติสองครั้ง)</Text>
+            <Text>t b l  สลับต้นไม้ / บอร์ด / ไทม์ไลน์</Text>
+            <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
+            <Text>Tab  เดินไปตามปุ่ม · Esc  คืนคีย์บอร์ดให้ช่องพิมพ์</Text>
+          </Box>
+        )}
       </Box>
     )
   })

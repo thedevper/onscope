@@ -169,6 +169,8 @@ function masterSettings(rec) {
     // Off by name, not by leaving the key out: cmux merges --settings onto its earlier copy of this file, so
     // a sandbox block from an older onscope stayed on (2026-11-02).
     sandbox: { enabled: false },
+    // The master pane docks beside the transcript only in the fullscreen renderer (owner's design: right side, ~40%).
+    tui: 'fullscreen',
     // Owner decision (2026-11-02): the master runs in bypassPermissions, like the owner's own sessions;
     // auto mode asked too often. Workers keep their own settings and the owner's approvals.
     permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },

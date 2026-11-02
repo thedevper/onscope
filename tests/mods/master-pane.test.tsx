@@ -216,7 +216,7 @@ test('a pending request is drawn as a card: worker, tool, command, cwd, age', as
     expect(all).toContain(CLONE)
     expect(all).toMatch(/2m ที่แล้ว · เหลือ 8:00/)
     expect(all).toContain('เหตุผล: Run the tests')
-    expect(all).toContain('⚠ อนุมัติ')
+    expect(all).toContain('▲ รอคุณ 1')
     expect(all).not.toMatch(/อันตราย/)
     await ui.unmount()
   }
@@ -236,8 +236,9 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   const ui = await $.ui.mount(pane('terminal'))
   const allow = (await buttons(ui)).find(b => b.key?.startsWith('allow-'))
   expect(allow?.props.variant).toBe('primary')
-  // No Allow hotkey: a key pressed as the first card leaves would land on the next one. Deny keeps 2.
-  expect(allow?.props.hotkey).toBeUndefined()
+  // Keys 1-8 in order (the Mix design): อนุมัติ 1, ปฏิเสธ 2. A press within CONFIRM_MS of the last
+  // decision is ignored, so a key pressed twice as one card leaves does not land on the next.
+  expect(allow?.props.hotkey).toBe('1')
   expect((await buttons(ui)).find(b => b.key?.startsWith('deny-'))?.props.hotkey).toBe('2')
   expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ')
   expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
@@ -450,11 +451,11 @@ test('rows: one per worker with state, pending approval, destination and thread'
     expect(rows.map(r => r.key).sort()).toEqual(['row-worker-2', 'row-worker-3'])
     const w2 = rows.find(r => r.key === 'row-worker-2')?.text ?? ''
     expect(w2).toContain('รออนุมัติ: Bash')
-    expect(w2).toContain('admin approves a refund in one click')
-    expect(w2).toContain('thread:refund-flow')
+    // The tree draws the destination on the 🎯 line above the row (domain → 🎯 → worker).
+    expect(await texts(ui)).toMatch(/shop-demo[\s\S]*🎯 admin approves a refund in one click[\s\S]*worker-2/)
     const w3 = rows.find(r => r.key === 'row-worker-3')?.text ?? ''
     expect(w3).toContain('ทำงาน · 30m')
-    expect(w3).toContain('new checkout page')
+    expect(await texts(ui)).toMatch(/🎯 new checkout page[\s\S]*worker-3/)
     await ui.unmount()
   }
 })
@@ -469,7 +470,7 @@ test('STATUS messages from peers are taken by the mod and deduped by id', async 
   expect(await $.session.receive({ origin: { kind: 'peer' }, text: status('m1', 'write tests') })).toMatchObject({ consumed: expect.any(String) })
   const ui = await $.ui.mount(pane('terminal'))
   const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
-  expect(row).toContain('ถัดไป: open the PR')
+  expect(row).toContain('open the PR')
   expect(row).not.toContain('write tests')
   await ui.unmount()
   // Anything else, and a STATUS line from the person's own bridge, reaches the model.
@@ -485,8 +486,8 @@ test('STATUS dedupe is per sender and message id: another worker\'s same id, and
   await $.session.receive({ origin: { kind: 'peer' }, text: status('worker-3', 'm1', 'style checkout') })
   for (const next of ['write tests', 'open the PR', 'write tests']) await $.session.receive({ origin: { kind: 'peer' }, text: status('worker-2', undefined, next) })
   const ui = await $.ui.mount(pane('terminal'))
-  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('ถัดไป: style checkout')
-  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('ถัดไป: write tests')
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('style checkout')
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('write tests')
   await ui.unmount()
 })
 
@@ -518,9 +519,9 @@ test('views: t tree (default), b board, l timeline', async ($, on) => {
     }
     expect(await texts(ui)).toMatch(/🎯 admin approves a refund in one click/)
     await ui.press({ key: 'view-b' })
-    expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*รอ 1/)
+    expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*รอคุณ 1/)
     await ui.press({ key: 'view-l' })
-    expect(await texts(ui)).toMatch(/▰/)
+    expect(await texts(ui)).toMatch(/━/)
     await ui.press({ key: 'view-t' })
     expect(await texts(ui)).toMatch(/🎯 new checkout page/)
     await ui.unmount()
@@ -533,7 +534,7 @@ test('empty state: nothing waiting and no workers still draws the header, quota 
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     const t = await texts(ui)
-    expect(t).toMatch(/onscope · master/)
+    expect(t).toMatch(/onscope \/\/ master/)
     expect(t).toMatch(/ไม่มีอะไรรอคุณ ✨ 0 sessions กำลังทำงาน/)
     expect(t).toMatch(/Sessions 0/)
     expect(t).toMatch(/ยังไม่มี worker/)
@@ -578,9 +579,9 @@ test('the waiting block and the rows carry the Thai labels of master-pane.md', a
   const all = await texts(ui)
   expect(all).toMatch(/รอคุณ 1/)
   expect(all).toMatch(/Sessions 2/)
-  expect(await label(ui, 'view-t')).toBe('ต้นไม้')
-  expect(await label(ui, 'view-b')).toBe('บอร์ด')
-  expect(await label(ui, 'view-l')).toBe('ไทม์ไลน์')
+  expect(await label(ui, 'view-t')).toBe('t ต้นไม้ตามปลายทาง')
+  expect(await label(ui, 'view-b')).toBe('b บอร์ด')
+  expect(await label(ui, 'view-l')).toBe('l ไทม์ไลน์')
   await ui.unmount()
 })
 
@@ -595,7 +596,7 @@ test('a worker question is a card; its options become buttons that fill the prom
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     const all = await texts(ui)
-    expect(all).toMatch(/\? คำถาม/)
+    expect(all).toMatch(/worker-3 \? ใช้คลิป/)
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
@@ -647,7 +648,7 @@ test('ON SCOPE strip: files each worker edited against its owns, with what is le
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
-    expect(strip).toMatch(/ON SCOPE/)
+    expect(strip).toMatch(/ON SCOPE[\s\S]*1\/2/)
     expect(strip).toMatch(/⚠ worker-2 1\/2 นอก owns: README\.md/)
     expect(strip).toMatch(/worker-3 ไม่มี owns/)
     await ui.unmount()
@@ -665,7 +666,7 @@ test('desktop draws two Svg quota rings; the terminal keeps text meters', async 
   await desk.unmount()
   const term = await $.ui.mount(pane('terminal'))
   expect(await term.findAll({ type: 'Svg' })).toEqual([])
-  expect(await texts(term)).toMatch(/5h ▰▰▰▰▰▰▱▱▱▱ 62%/)
+  expect(await texts(term)).toMatch(/5h 62%[\s\S]*▰▰▰▰▰▰▱▱▱▱/)
   await term.unmount()
 })
 
@@ -673,7 +674,7 @@ test('the amber theme is the owner\'s pick through /master-pane theme, kept in t
   const w = world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('desktop'))
-  const head = async () => (await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('รอคุณ'))?.props.color
+  const head = async () => (await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('▲ รอคุณ'))?.props.color
   expect(await head()).toBe('permission')
   expect((await $.command.run({ ...MASTER_CMD, args: 'theme amber' })).text).toMatch(/amber/)
   expect(w.store.get('masterPaneTheme')).toBe('amber')
@@ -760,7 +761,7 @@ test('a STATUS line inside a longer message is taken out; the rest reaches the m
   expect(r.text).toContain('Can you check the payment API key?')
   expect(r.text).not.toContain('ONSCOPE-STATUS')
   const ui = await $.ui.mount(pane('terminal'))
-  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('ถัดไป: open the PR')
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('open the PR')
   await ui.unmount()
 })
 
@@ -1013,8 +1014,8 @@ test('a hidden character in a worker\'s thread id is not drawn in its row', asyn
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const row = (await ui.findAll({ key: 'row-worker-9' }))[0]?.text ?? ''
-  expect(row).toContain('thread:oddid')
-  expect(row).not.toMatch(/[\u202e]/)
+  expect(row).toContain('worker-9')
+  expect(await texts(ui)).not.toMatch(/[\u202e]/)
   await ui.unmount()
 })
 
@@ -1089,7 +1090,7 @@ test('a workers.json that is unreadable or malformed for a moment keeps the stor
     await w.clock.advance(1_000)
     w.files[`${DATA}/workers.json`] = good
     const ui = await $.ui.mount(pane('terminal'))
-    expect(await rowOf(ui, 'worker-3')).toContain('ถัดไป: keep me')
+    expect(await rowOf(ui, 'worker-3')).toContain('keep me')
     await ui.unmount()
   }
 })
