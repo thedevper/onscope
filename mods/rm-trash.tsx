@@ -470,6 +470,7 @@ const GIT_BUILTIN = /^(add|rm|mv|config|init|clone|gc|clean|notes|archive|bisect
 // switch files, or undefined. Every revision it may bring in is checked with ls-tree for onscope/;
 // anything git cannot tell is a reason. Also a reason: a pull or merge from a path or URL, another
 // --git-dir or --work-tree, an alias, -c or a config key outside SAFE_KEY, a patch naming onscope/.
+// git config --global or --system keeps the same SAFE_KEY allowlist anywhere (guard calls configWrite).
 async function gitInConfig($: EngineInterface, dir: string, args: Word[], line: string, home: string | undefined): Promise<string | undefined> {
   const t = args.map(a => a.t)
   if (/(^|[\s;&|(])GIT_(DIR|WORK_TREE)=/.test(line) || t.some(a => /^--(git-dir|work-tree)(=|$)/.test(a))) return 'git with another --git-dir or --work-tree in the config folder'
