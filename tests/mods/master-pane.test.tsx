@@ -69,7 +69,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>() }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -188,6 +188,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     }
     // A worker running in cmux: its process environment names its workspace and surface.
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
@@ -603,8 +604,8 @@ const asking = (waiting: string) => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page', waiting), mtimeMs: NOW - 60_000 },
 })
 
-test('a worker question is a card; an option press goes straight to the worker session, อื่นๆ fills the prompt', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') })
+test('a worker question is a card; a choice is typed and sent in the worker session, อื่นๆ goes there to type', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
@@ -613,7 +614,7 @@ test('a worker question is a card; an option press goes straight to the worker s
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ (พิมพ์เอง)'])
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
     expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null]) // a plain Button draws its key as `1: `
     expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false])
     // The row carries the badge too.
@@ -622,9 +623,13 @@ test('a worker question is a card; an option press goes straight to the worker s
   }
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
+  const go = [['cmux', 'select-workspace', '--workspace', WS], ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS]]
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([...go, ['cmux', 'send', '--surface', SURF, '--paste', '--', 'ถ่ายใหม่'], ['cmux', 'send-key', '--surface', SURF, 'Enter']])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
   await ui.press({ key: 'ans-worker-3-other' })
-  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'ตอบ: ถ่ายใหม่' }]) // the engine passes { sessionId } on as the id
-  expect(w.fills).toEqual(['ตอบ worker-3: '])
+  expect(w.runs.filter(r => r[0] === 'cmux').slice(4)).toEqual(go)
+  expect(w.sends).toEqual([]) // never across sessions: a worker takes that as a peer's word
+  expect(w.fills).toEqual([])
   expect(w.decisions()).toEqual({})
   await ui.unmount()
 })
@@ -644,47 +649,37 @@ test('a long question and its choices are shown whole, never cut', async ($, on)
   }
 })
 
-test('a question with no options gets only อื่นๆ and เปิด session', async ($, on) => {
+test('a question with no options gets only อื่นๆ', async ($, on) => {
   world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
-  expect(keys).toEqual(['ans-worker-3-other', 'open-worker-3'])
+  expect(keys).toEqual(['ans-worker-3-other'])
   await ui.unmount()
 })
 
-test('an [อนุมัติ] question: a choice goes to the worker session and is pasted in its prompt, never sent', async ($, on) => {
-  const ask = asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]')
-  const w = world(on, { ...workers(), ...ask }, { cmux: true })
+test('an [อนุมัติ] question is labelled so, and its choice is sent the same way, in the worker session', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]') }, { cmux: true })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     const all = (await texts(ui)).replace(/\s+/g, ' ')
-    for (const want of ['push main ไป repo ใหม่ได้ไหม', 'push เลย ทั้ง main และ branch', 'รอก่อน ยังไม่ push', 'กด Enter ที่นั่นเพื่ออนุมัติ']) expect(all).toContain(want)
+    for (const want of ['worker-3 อนุมัติ push main ไป repo ใหม่ได้ไหม', 'push เลย ทั้ง main และ branch', 'รอก่อน ยังไม่ push']) expect(all).toContain(want)
     expect(all).not.toContain('[อนุมัติ]')
-    const keys = (await ui.findAll({ type: 'Button' })).filter(b => /^(ans|open|approve)-/.test(b.key ?? ''))
-    expect(keys.map(b => [b.key, b.props.hotkey ?? null])).toEqual([['approve-worker-3-0', '1'], ['approve-worker-3-1', '2'], ['open-worker-3', null]])
     await ui.unmount()
   }
   const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'approve-worker-3-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([
-    ['cmux', 'select-workspace', '--workspace', WS],
-    ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
-    ['cmux', 'send', '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'],
-  ])
-  expect(w.runs.some(r => r.includes('send-key'))).toBe(false)
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux').slice(2)).toEqual([['cmux', 'send', '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'], ['cmux', 'send-key', '--surface', SURF, 'Enter']])
   expect(w.sends).toEqual([])
-  expect(w.fills).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/กด Enter เพื่ออนุมัติ/)
   await ui.unmount()
 })
 
-test('an [อนุมัติ] choice outside cmux copies the answer and says to paste it', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push ได้ไหม [push เลย | รอก่อน]') })
+test('a choice outside cmux is copied, and nothing is sent', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'approve-worker-3-1' })
+  await ui.press({ key: 'ans-worker-3-1' })
   expect(w.copies).toEqual(['รอก่อน'])
   expect(w.sends).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/คัดลอกคำตอบแล้ว/)
@@ -886,13 +881,14 @@ test('quota toasts: reset times within one minute are one window, concurrent mea
   expect([...w.store.values()].flat().some(k => String(k).endsWith(' '))).toBe(false) // no key without a window
 })
 
-test('an answer that cannot be sent falls back to the prompt box, appended to a draft', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { draft: 'my half-typed note', undelivered: true })
+test('a worker prompt holding a draft refuses the paste: no Enter is pressed, the choice is copied', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { cmux: true, promptDraft: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.fillModes).toEqual(['append'])
-  expect(w.fills[0]).toMatch(/ตอบ worker-3: ใช่$/)
+  expect(w.runs.some(r => r.includes('send-key'))).toBe(false)
+  expect(w.copies).toEqual(['ใช่'])
+  expect(w.toasts.at(-1)).toMatch(/ข้อความค้าง/)
   await ui.unmount()
 })
 
@@ -1077,7 +1073,7 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
     ...workers(list),
     ...threads(),
     [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new\u202e checkout page', 'ok\u202e? [y\u0007es | n\u2066o]'), mtimeMs: NOW - 60_000 },
-  })
+  }, { cmux: true })
   await $.session.start(START)
   await $.session.receive({ origin: { kind: 'peer' }, text: '<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"c1","worker":"worker-3","state":"working","next":"ship\u202e it"}\n</cross-session-message>' })
   const ui = await $.ui.mount(pane('terminal'))
@@ -1085,8 +1081,9 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
   const hidden = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
   expect(await texts(ui)).not.toMatch(hidden)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.text).join(' ')).not.toMatch(hidden)
-  expect(w.sends.map(x => x.text).join('')).not.toMatch(hidden)
-  expect(w.sends[0]?.text).toBe('ตอบ: yes')
+  const typed = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')
+  expect(typed.flat().join(' ')).not.toMatch(hidden)
+  expect(typed[0]?.at(-1)).toBe('yes')
   await ui.unmount()
 })
 

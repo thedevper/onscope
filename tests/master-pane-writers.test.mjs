@@ -66,9 +66,8 @@ test('master pane lint: the timer, the hooks and the command never reach the wri
 
 test('master pane lint: the mod gives the model no tool, agent or model call, and never submits a prompt', () => {
   for (const src of [SRC, LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
-  // The one send: a pressed answer to the worker's own session, inside reply().
-  assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 1);
-  assert.match(body(SRC, 'reply'), /\$\.session\.send\(\{ to: \{ sessionId: q\.session \}/);
+  // No send across sessions: a worker takes it as a peer's word. An answer is typed in the worker's own session.
+  assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 0);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.session\./);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.prompt\./);
 });
@@ -77,14 +76,14 @@ test('master pane lint: a question answer is sent or filled only from a press', 
   assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 1);
   assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 1);
   assert.match(body(SRC, 'answer'), /\$\.prompt\.read\(\)[\s\S]*\$\.prompt\.fill\(/);
-  for (const name of ['reply', 'openSession', 'approveIn']) {
+  for (const name of ['answerIn', 'openSession']) {
     const lines = calls(SRC, name);
     assert.ok(lines.length >= 1, name);
     for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, )onPress\\(\\$, \\(\\) => ${name}\\(`), l);
     assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
   }
-  // answer() runs from a press, or as reply()'s fallback when the send did not land.
-  for (const l of calls(SRC, 'answer')) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => answer\(/.test(l) || /^\s*else await answer\(\$, `ตอบ /.test(l), l);
+  // answer() runs only from a press.
+  for (const l of calls(SRC, 'answer')) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => answer\(/.test(l), l);
 });
 
 // A press reaches its work through onPress, given to a Button directly or through chip() (the Mix
