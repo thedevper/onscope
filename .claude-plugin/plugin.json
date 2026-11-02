@@ -1,9 +1,16 @@
 {
   "name": "onscope",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "Working rules, safe settings setup and session memory for Claude Code: one plugin, small budgets.",
-  "author": { "name": "thedevper" },
+  "author": {
+    "name": "thedevper"
+  },
   "repository": "https://github.com/thedevper/onscope",
   "license": "MIT",
-  "keywords": ["rules", "safety", "settings", "memory"]
+  "keywords": [
+    "rules",
+    "safety",
+    "settings",
+    "memory"
+  ]
 }
