@@ -39,7 +39,7 @@ To add a repo for workers, bind it to a map domain (map skill), or add its real 
 
 ## Follow up
 - **Forward** the owner's follow-ups to a worker with SendMessage, in the owner's words.
-- **Questions** sit in the worker's thread `waiting_on_owner` and show in the pane with their choices; a press sends the answer to the worker. When the owner answers you in words instead, forward it as `ตอบ: <answer>`.
+- **Questions** sit in the worker's thread `waiting_on_owner` and show in the pane with their choices; a press sends the answer to the worker. When the owner answers you in words instead, forward it as `ตอบ: <answer>`. An `[อนุมัติ]` question (money, push, production) is the exception: a forwarded answer does not count, so tell the owner to type it in the worker's session.
 - **Digest** on request: `claude agents --json` (state) merged with each worker's thread (destination, status, next, waiting on owner). One line per worker.
 - **Liveness:** never report a worker as running without a fresh check of its state and its last change, read now.
 - **Stalled** (the pane marks the row `⚠ ค้าง N นาที`): send one nudge with SendMessage, "you have stopped; report or continue". If it is marked again, tell the owner; do not nudge again.

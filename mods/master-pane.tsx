@@ -46,7 +46,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; repo: string; text: string; options: string[] }
+type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
@@ -151,11 +151,17 @@ async function readAgents($: EngineInterface, now: number) {
   return agents
 }
 
-// A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`.
-export function parseQuestion(line: string): { text: string; options: string[] } {
-  const m = /^(.*?)\s*\[([^\]]*)\]\s*$/.exec(line)
-  if (!m) return { text: line, options: [] }
-  return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6) }
+// A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`. A leading
+// `[อนุมัติ]` marks an approval (money, push, production, a permanent delete): Claude Code labels a
+// message sent across sessions as a peer's, never the owner's, so the owner answers it in the worker's
+// own session and the pane only shows it (2026-11-02: workers refused the pane's "push เลย").
+const APPROVAL = /^\s*\[อนุมัติ\]\s*/
+export function parseQuestion(line: string): { text: string; options: string[]; approval: boolean } {
+  const approval = APPROVAL.test(line)
+  const rest = line.replace(APPROVAL, '')
+  const m = /^(.*?)\s*\[([^\]]*)\]\s*$/.exec(rest)
+  if (!m) return { text: rest, options: [], approval }
+  return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6), approval }
 }
 
 type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
@@ -173,7 +179,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
     // or, through an option, the prompt box.
     const q = parseQuestion(line)
-    return [{ worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean) }]
+    return [{ worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval }]
   })
   const rows = list.map((w): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
@@ -728,11 +734,22 @@ export const register: Register = on => {
       </Box>
     )
 
+    // A button as the Mix design draws it: a rounded frame, the primary one filled. A framed Button only
+    // draws `[ label ]`, so the frame is a Box around a plain Button, which draws its key as `1: `.
+    // A quiet one (อื่นๆ, เปิด session) is plain text with no frame.
+    type Tone = 'primary' | 'normal' | 'quiet'
+    const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string) => {
+      const fill = tone === 'primary'
+      const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} color={fill ? P.backdrop : tone === 'quiet' ? P.dim : P.text}>{text}</Text></Button>
+      if (tone === 'quiet') return <Box key={`${key}-chip`}>{button}</Box>
+      return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1}>{button}</Box>
+    }
+
     const opened = new Set<string>() // one เปิด session per worker: Button keys must be unique
     const openButton = (worker: string) => {
       if (!WORKER_NAME.test(worker) || opened.has(worker)) return null
       opened.add(worker)
-      return <Button key={`open-${worker}`} plain onPress={onPress($, () => openSession($, worker, e.surface))}>เปิด session</Button>
+      return chip(`open-${worker}`, 'เปิด session', onPress($, () => openSession($, worker, e.surface)), 'quiet')
     }
 
     const card = (c: Card) => {
@@ -740,7 +757,7 @@ export const register: Register = on => {
       const allowKey = 'req' in c && !c.danger && !c.expired && !done ? nextKey() : undefined // อนุมัติ first, then ปฏิเสธ
       const denyKey = STEM.test(c.stem) && !done && 'req' in c && !c.danger ? nextKey() : undefined // a destructive card has no keys
       const deny = STEM.test(c.stem) && !done && (
-        <Box key={`deny-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`deny-${c.stem}`} hotkey={denyKey} label="ปฏิเสธ" onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>{denyKey ? <Text bold color={P.accent}>{denyKey} </Text> : ''}ปฏิเสธ</Button></Box>
+        chip(`deny-${c.stem}`, 'ปฏิเสธ', onPress($, () => decide($, c.stem, 'deny'), c.stem, true), 'normal', denyKey)
       )
       if ('error' in c) {
         return (
@@ -772,7 +789,7 @@ export const register: Register = on => {
           ) : (
             <Box flexDirection="row" gap={2} justifyContent="flex-end">
               {!c.expired && (
-                <Box key={`allow-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`allow-${c.stem}`} hotkey={allowKey} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger, Boolean(allowKey)), c.stem)} label={!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}>{allowKey ? <Text bold color={P.accent}>{allowKey} </Text> : ''}{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button></Box>
+                chip(`allow-${c.stem}`, !danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…', onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger, Boolean(allowKey)), c.stem), danger ? 'normal' : 'primary', allowKey)
               )}
               {deny}
               {openButton(req.worker)}
@@ -785,19 +802,35 @@ export const register: Register = on => {
 
     // The whole question and every choice, never cut: the owner answers from what is shown here.
     // One choice per row, so a long one wraps under its own key.
-    const question = (q: Question) => (
+    // An approval is answered in the worker's own session: its choices are shown, its one button goes there.
+    const approvalQuestion = (q: Question) => {
+      const button = WORKER_NAME.test(q.worker) && !opened.has(q.worker)
+      const key = button ? nextKey() : undefined
+      if (button) opened.add(q.worker)
+      return (
+        <Box key={`q-${q.worker}`} flexDirection="column">
+          <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text bold color={P.warn}>อนุมัติ</Text> <Text color={P.text}>{q.text}</Text></Text>
+          {q.options.map((o, k) => <Box key={`opt-${q.worker}-${k}`} paddingLeft={2}><Text wrap="wrap" color={P.text}>• {o}</Text></Box>)}
+          <Text color={P.dim} wrap="wrap">  ต้องพิมพ์คำตอบใน session ของ {q.worker} เอง: Claude Code ไม่นับคำตอบที่ส่งข้าม session เป็นคำของคุณ</Text>
+          {button && (
+            <Box flexDirection="row" paddingLeft={2}>
+              {chip(`approve-${q.worker}`, 'ไปอนุมัติใน session', onPress($, () => openSession($, q.worker, e.surface)), 'primary', key)}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    const question = (q: Question) => q.approval ? approvalQuestion(q) : (
       <Box key={`q-${q.worker}`} flexDirection="column">
         <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text color={P.accent}>?</Text> <Text color={P.text}>{q.text}</Text></Text>
-        {q.options.map((o, k) => {
-          const key = nextKey()
-          return (
-            <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" paddingLeft={2}>
-              <Button key={`ans-${q.worker}-${k}`} label={o} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => reply($, q, o))}>{key ? <Text bold color={P.accent}>{key} </Text> : ''}<Text wrap="wrap">{o}</Text></Button>
-            </Box>
-          )
-        })}
+        {q.options.length > 0 && (
+          <Box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={2}>
+            {q.options.map((o, k) => chip(`ans-${q.worker}-${k}`, o, onPress($, () => reply($, q, o)), k === 0 ? 'primary' : 'normal', nextKey()))}
+          </Box>
+        )}
         <Box flexDirection="row" gap={2} paddingLeft={2}>
-          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, `ตอบ ${q.worker}: `))}>อื่นๆ (พิมพ์เอง)</Button>
+          {chip(`ans-${q.worker}-other`, 'อื่นๆ (พิมพ์เอง)', onPress($, () => answer($, `ตอบ ${q.worker}: `)), 'quiet')}
           {openButton(q.worker)}
         </Box>
       </Box>
@@ -809,9 +842,9 @@ export const register: Register = on => {
           <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
           <Text color={P.dim}>1-8 กดตอบ</Text>
         </Box>
-        {snap.cards.slice(0, MAX_CARDS).map(c => card(c))}
+        {/* A hairline between requests and questions, so each one reads on its own. */}
+        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...snap.questions.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
         {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
-        {snap.questions.map(question)}
       </Box>
     ) : (
       <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1}>{empty}</Box>

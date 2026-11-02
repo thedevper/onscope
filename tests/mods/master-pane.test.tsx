@@ -205,6 +205,8 @@ const SURFACES = ['terminal', 'desktop'] as const
 const START = { cwd: '/work/master', surface: 'terminal', isInteractive: true } as const
 const MASTER_CMD = { command: 'master-pane', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 type Ui = { findAll: (q: { type?: string; key?: string; text?: string | RegExp }) => Promise<{ key?: string; text: string; props: Record<string, unknown> }[]> }
+// A button's frame (the Mix design's chip) is filled only for the primary choice.
+const filled = async (ui: Ui, key: string) => Boolean((await ui.findAll({ key: `${key}-chip` }))[0]?.props.backgroundColor)
 const texts = async (ui: Ui) => (await ui.findAll({ type: 'Text' })).map(t => t.text).join('\n')
 const buttons = async (ui: Ui) => (await ui.findAll({ type: 'Button' })).filter(b => /^(allow|deny)-/.test(b.key ?? ''))
 const label = async (ui: Ui, key: string) => (await ui.findAll({ key }))[0]?.text
@@ -240,13 +242,14 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const allow = (await buttons(ui)).find(b => b.key?.startsWith('allow-'))
-  expect(allow?.props.variant).toBe('primary')
+  expect(await filled(ui, allow?.key ?? '')).toBe(true)
   // Keys 1-8 in order (the Mix design): อนุมัติ 1, ปฏิเสธ 2. A press within CONFIRM_MS of the last
   // decision is ignored, so a key pressed twice as one card leaves does not land on the next.
   expect(allow?.props.hotkey).toBe('1')
   expect((await buttons(ui)).find(b => b.key?.startsWith('deny-'))?.props.hotkey).toBe('2')
-  expect(await label(ui, 'allow-1793471160963-31327')).toBe('1 อนุมัติ')
-  expect(await label(ui, 'deny-1793471160963-31327')).toBe('2 ปฏิเสธ')
+  expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ')
+  expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
+  expect((await buttons(ui)).filter(b => /^(allow|deny)-/.test(b.key ?? '')).map(b => b.props.hotkey)).toEqual(['1', '2'])
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
   // Never a write to the decision file itself: the text goes to a temp file beside it, then link.
@@ -325,7 +328,7 @@ for (const [name, o] of DESTRUCTIVE) {
     const ui = await $.ui.mount(pane('terminal'))
     const before = await buttons(ui)
     expect(before.map(b => b.key).sort()).toEqual(['allow-1793471160963-31327', 'deny-1793471160963-31327'])
-    expect(before.filter(b => b.props.variant === 'primary')).toEqual([])
+    expect(await filled(ui, 'allow-1793471160963-31327')).toBe(false)
     expect(before.filter(b => b.props.hotkey !== undefined)).toEqual([])
     expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ…')
     expect(await texts(ui)).toMatch(/อันตราย: กดอนุมัติสองครั้ง/)
@@ -605,8 +608,9 @@ test('a worker question is a card; an option press goes straight to the worker s
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['1 คลิปเดิม', '2 ถ่ายใหม่', 'อื่นๆ (พิมพ์เอง)']) // a framed Button does not draw its hotkey, so the key is in the label
-    expect(opts.map(b => b.props.variant ?? null)).toEqual(['primary', null, null])
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ (พิมพ์เอง)'])
+    expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null]) // a plain Button draws its key as `1: `
+    expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false])
     // The row carries the badge too.
     expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
     await ui.unmount()
@@ -641,6 +645,26 @@ test('a question with no options gets only อื่นๆ and เปิด sess
   const ui = await $.ui.mount(pane('terminal'))
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
   expect(keys).toEqual(['ans-worker-3-other', 'open-worker-3'])
+  await ui.unmount()
+})
+
+test('an [อนุมัติ] question shows its choices but sends nothing: its one button goes to the worker session', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]') })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const all = (await texts(ui)).replace(/\s+/g, ' ')
+    for (const want of ['push main ไป repo ใหม่ได้ไหม', 'push เลย ทั้ง main และ branch', 'รอก่อน ยังไม่ push', 'ต้องพิมพ์คำตอบใน session ของ worker-3 เอง']) expect(all).toContain(want)
+    expect(all).not.toContain('[อนุมัติ]')
+    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open|approve)-/.test(k ?? ''))
+    expect(keys).toEqual(['approve-worker-3'])
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'approve-worker-3' })
+  expect(w.sends).toEqual([])
+  expect(w.fills).toEqual([])
+  expect(w.copies).toEqual(['worker-3'])
   await ui.unmount()
 })
 
@@ -731,7 +755,7 @@ test('a long command is drawn whole, wrapped, with control and bidi characters s
   expect(all).toContain(long)
   expect(all).not.toContain('\u0007')
   expect(all).not.toMatch(/[\u200b\ufeff]/)
-  expect(all).not.toMatch(/…/)
+  expect(all.replace('อนุมัติ…', '')).not.toMatch(/…/) // the destructive Allow's own label ends in …
   await ui.unmount()
 })
 
