@@ -93,7 +93,7 @@ function startupTokens(extra) {
     // --setting-sources project: the temp cwd has no project settings, so user plugins (onscope itself, once installed) and
     // user hooks load in neither arm; auth is not a setting.
     const base = ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', '--setting-sources', 'project'];
-    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', [...base, ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
+    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', [...base, ...extra], { cwd, encoding: 'utf8', timeout: Number(process.env.ONSCOPE_B1_TIMEOUT_MS) || 120e3 });
     if (res.error?.code === 'ETIMEDOUT') throw new Error('claude timed out');
     if (res.error) throw new Error(res.error.code || 'spawn failed');
     if (res.signal) throw new Error(`claude killed by ${res.signal}`);
@@ -120,7 +120,7 @@ if (!wantB1) {
     const bare = startupTokens([]);
     const plain = startupTokens(['--plugin-dir', root]) - bare;
     const worst = startupTokens(['--plugin-dir', root, '--append-system-prompt', worstText]) - bare;
-    if (plain < 0) throw new Error('onscope total below bare');
+    if (plain <= 0) throw new Error('onscope added nothing'); // the rules page alone is ~3.8k chars
     if (worst < plain) throw new Error('worst case below plain');
     row('B1', 'startup context', '≤ 4,000 tokens', `+${plain} (worst +${worst})`, plain <= 4000 && worst <= 4000);
   } catch (e) {

@@ -44,8 +44,9 @@ const mode = process.env.FAKE_MODE || 'ok';
 if (mode === 'garbled') { process.stdout.write('not json'); process.exit(0); }
 if (mode === 'exit') process.exit(3);
 if (mode === 'kill') process.kill(process.pid, 'SIGKILL');
+if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
 if (mode === 'nousage') { process.stdout.write('{"result":"ok"}'); process.exit(0); }
-const extra = { over: 4500, bigbare: -100 }[mode] ?? 2000;
+const extra = { over: 4500, bigbare: -100, noplugin: 0 }[mode] ?? 2000;
 const total = mode === 'zero' ? 0 : 20000 + (a.includes('--plugin-dir') ? extra : 0) + (i < 0 ? 0 : mode === 'worstlow' ? -500 : 1500);
 process.stdout.write(JSON.stringify({ is_error: mode === 'is_error', usage: { input_tokens: total && 10, cache_read_input_tokens: total && total - 110, cache_creation_input_tokens: total && 100 } }));
 `, { mode: 0o755 });
@@ -109,12 +110,14 @@ for (const [mode, reason] of [
   ['exit', /claude exited 3/],
   ['nousage', /reply has no usage/],
   ['kill', /claude killed by SIGKILL/],
-  ['bigbare', /onscope total below bare/],
+  ['bigbare', /onscope added nothing/],
+  ['noplugin', /onscope added nothing/],
+  ['slow', /claude timed out/],
   ['worstlow', /worst case below plain/],
 ]) {
   test(`--b1 with a ${mode} reply says not measured and exits 1`, () => {
     const fake = fakeClaude();
-    const res = run('scripts/budget-check.mjs', { args: ['--b1'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: mode } });
+    const res = run('scripts/budget-check.mjs', { args: ['--b1'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: mode, ...(mode === 'slow' && { ONSCOPE_B1_TIMEOUT_MS: '1000' }) } });
     assert.equal(res.code, 1, res.stdout);
     assert.match(res.stdout, new RegExp(`^B1 .*not measured: ${reason.source}`, 'm'));
   });
