@@ -57,7 +57,8 @@ export function applyPreset(settings, presetName, added = {}) {
   const out = structuredClone(settings);
   const permissions = out.permissions ?? {};
   if (typeof permissions !== 'object' || Array.isArray(permissions)) throw new Error('"permissions" in settings must be an object');
-  out.permissions = { ...permissions, defaultMode: 'auto' };
+  // Owner decision (2026-11-02): an owner who chose bypassPermissions keeps it; anything else becomes auto.
+  out.permissions = { ...permissions, defaultMode: permissions.defaultMode === 'bypassPermissions' ? 'bypassPermissions' : 'auto' };
   const addedNext = {};
   const notes = [];
   for (const [key, managed] of Object.entries(MANAGED)) {
@@ -189,7 +190,7 @@ function main() {
   console.log(diffLines(oldText, newText));
   if (seen && rawText.trimEnd() !== oldText) console.log('\nNote: the file\'s formatting will change: it is rewritten as 2-space JSON. The diff above shows every change in content.');
   const mode = before.permissions?.defaultMode;
-  if (mode !== undefined && mode !== 'auto') console.log(`\nNote: permissions.defaultMode changes from "${mode}" to "auto". onscope runs Claude Code in auto mode; the safety lines rely on it.`);
+  if (mode !== undefined && mode !== 'auto' && mode !== 'bypassPermissions') console.log(`\nNote: permissions.defaultMode changes from "${mode}" to "auto". onscope runs Claude Code in auto mode; the safety lines rely on it.`);
   if (!args.yes) {
     console.log('\nNothing written. Run again with --yes to apply this diff.');
     return;

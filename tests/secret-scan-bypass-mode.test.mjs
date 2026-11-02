@@ -1,0 +1,32 @@
+// Owner decision (2026-11-02): in bypassPermissions the secret scan never asks; what it would ask
+// becomes a warning. Other modes ask as before.
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { tempDir } from './helpers.mjs';
+import { runEntry, sandbox } from './secret-scan-helpers.mjs';
+
+const run = (s, command, cwd, mode) => {
+  const res = runEntry({ env: s.env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', permission_mode: mode, tool_input: { command } }) });
+  return { ...res, out: res.code === 0 && res.stdout.trim() ? JSON.parse(res.stdout) : {} };
+};
+
+test('bypassPermissions: a read-only git loop outside a repo warns instead of asking; default mode still asks', () => {
+  const s = sandbox();
+  const outside = tempDir();
+  const loop = `for d in ${join(s.home, '*')}/; do git -C "$d" branch --show-current; done`;
+  const asked = run(s, loop, outside, 'default');
+  assert.equal(asked.out.hookSpecificOutput?.permissionDecision, 'ask', asked.stdout);
+  const bypass = run(s, loop, outside, 'bypassPermissions');
+  assert.equal(bypass.code, 0, bypass.stderr);
+  assert.equal(bypass.out.hookSpecificOutput, undefined, 'no ask in bypassPermissions');
+  assert.match(bypass.out.systemMessage ?? '', /bypassPermissions: not asked/);
+});
+
+test('bypassPermissions: a credential in a commit warns instead of asking', () => {
+  const s = sandbox();
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const bypass = run(s, 'git commit -m x', s.repo, 'bypassPermissions');
+  assert.equal(bypass.out.hookSpecificOutput, undefined);
+  assert.match(bypass.out.systemMessage ?? '', /credential/);
+});

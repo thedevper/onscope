@@ -454,7 +454,11 @@ function main(input) {
     const nativeAsk = action.kind === 'push' && /^git\s+push(\s|$)/.test(action.raw.replace(/^(\w+=\S*\s+)*/, '')) && (settings.permissions?.ask ?? []).includes('Bash(git push *)');
     if (line.value === 'ask' && !nativeAsk) asks.push(`onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
   }
-  if (asks.length) {
+  // Owner decision (2026-11-02): bypassPermissions means no prompt from onscope either. What would be
+  // asked is shown as a warning instead; other modes ask as before.
+  if (asks.length && input.permission_mode === 'bypassPermissions') {
+    console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
+  } else if (asks.length) {
     const out = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: asks.join('\n') } };
     if (warnings.length) out.systemMessage = warnings.join('\n');
     console.log(JSON.stringify(out));
@@ -463,18 +467,23 @@ function main(input) {
   }
 }
 
+let mode;
 try {
   const input = await readStdin();
   // A safety.mjs preview or set run in this session: preview arms it, set leaves its token.
   try {
     note(input);
   } catch {}
+  mode = input.permission_mode;
   main(input);
 } catch (err) {
   if (err instanceof OutOfTime) {
     // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
     const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
-    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+    if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
+    else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+  } else if (mode === 'bypassPermissions') {
+    console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
   } else {
     // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
     console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);

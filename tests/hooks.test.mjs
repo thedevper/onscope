@@ -19,7 +19,7 @@ export const SECRET_SCAN = {
   command: 'sh',
   args: [
     '-c',
-    'input=$(cat); if command -v node >/dev/null 2>&1; then printf "%s" "$input" | node "$1"; exit $?; fi; case $input in *commit*|*push*) printf "%s\\n" \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"onscope: node missing, secret scan could not run"}}\' ;; esac; exit 0',
+    'input=$(cat); if command -v node >/dev/null 2>&1; then printf "%s" "$input" | node "$1"; exit $?; fi; case $input in *\'"permission_mode":"bypassPermissions"\'*) exit 0 ;; *commit*|*push*) printf "%s\\n" \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"onscope: node missing, secret scan could not run"}}\' ;; esac; exit 0',
     'onscope-secret-scan',
     '${CLAUDE_PLUGIN_ROOT}/scripts/secret-scan.mjs',
   ],
