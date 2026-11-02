@@ -90,13 +90,20 @@ function startupTokens(extra) {
   const cwd = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
   try {
     // --strict-mcp-config: MCP servers connect at different times per call, which swings totals by thousands; onscope ships none.
-    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
+    // --setting-sources project: the temp cwd has no project settings, so user plugins (onscope itself, once installed) and
+    // user hooks load in neither arm; auth is not a setting.
+    const base = ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', '--setting-sources', 'project'];
+    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', [...base, ...extra], { cwd, encoding: 'utf8', timeout: 120e3 });
+    if (res.error?.code === 'ETIMEDOUT') throw new Error('claude timed out');
     if (res.error) throw new Error(res.error.code || 'spawn failed');
+    if (res.signal) throw new Error(`claude killed by ${res.signal}`);
     if (res.status !== 0) throw new Error(`claude exited ${res.status}`);
-    let u;
-    try { u = JSON.parse(res.stdout).usage; } catch { throw new Error('reply is not JSON'); }
-    const total = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].reduce((sum, k) => sum + (u?.[k] ?? NaN), 0);
+    let reply;
+    try { reply = JSON.parse(res.stdout); } catch { throw new Error('reply is not JSON'); }
+    if (reply?.is_error) throw new Error('reply is an error');
+    const total = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].reduce((sum, k) => sum + (reply?.usage?.[k] ?? NaN), 0);
     if (!Number.isFinite(total)) throw new Error('reply has no usage');
+    if (total <= 0) throw new Error('reply counts no tokens');
     return total;
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -109,10 +116,12 @@ if (!wantB1) {
 } else {
   try {
     const worstText = resume || 'ทดสอบ'.repeat(400);
-    if (!resume) b1Note = 'B1 worst case used a fixed 2,000-char Thai text: B3 was not measured.';
+    if (!resume) b1Note = `B1 worst case used a fixed 2,000-char Thai text: ${resume === null ? 'B3 was not measured' : 'B3 injected nothing'}.`;
     const bare = startupTokens([]);
     const plain = startupTokens(['--plugin-dir', root]) - bare;
     const worst = startupTokens(['--plugin-dir', root, '--append-system-prompt', worstText]) - bare;
+    if (plain < 0) throw new Error('onscope total below bare');
+    if (worst < plain) throw new Error('worst case below plain');
     row('B1', 'startup context', '≤ 4,000 tokens', `+${plain} (worst +${worst})`, plain <= 4000 && worst <= 4000);
   } catch (e) {
     b1Failed = true;

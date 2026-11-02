@@ -72,7 +72,7 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 - B1 was measured with a haiku `claude -p` in an empty folder: bare Claude Code 20,327 tokens, with onscope 22,723 (+2,396). That is 2 runs with identical results.
 - B1 worst case, also measured: onscope plus `--append-system-prompt` holding 2,000 characters of resume-like Thai text (the B3 cap) gave 24,125 tokens. That is +3,798 over bare, so 2,000 Thai characters cost about 1,400 tokens.
 - Both B1 numbers are within the ≤ 4,000 budget. The owner raised B1 from ≤ 3,000 on 2026-11-02, because Thai resume text costs about 1,400 tokens per 2,000 characters, so a full resume alone would push a domain-bound repo past 3,000.
-- B2–B7 come from `node scripts/budget-check.mjs`. B1 now comes from `npm run budgets`, which runs the same three haiku calls (bare, with onscope, with the real B3 resume text appended); it costs about $0.01-0.02 per run and needs a logged-in `claude`. It passes `--strict-mcp-config` so MCP servers, which connect at different times per call, stay out and runs repeat to within a few tokens.
+- B2–B7 come from `node scripts/budget-check.mjs`. B1 now comes from `npm run budgets`, which runs the same three haiku calls (bare, with onscope, with the real B3 resume text appended); it costs about $0.01-0.02 per run and needs a logged-in `claude`. It passes `--strict-mcp-config` so MCP servers, which connect at different times per call, stay out and runs repeat to within a few tokens. It also passes `--setting-sources project`, so user plugins and hooks load in neither the bare nor the onscope run.
 
 ## Known limits
 
