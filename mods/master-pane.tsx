@@ -54,13 +54,13 @@ type Row = { name: string; domain: string; waitSince?: number; state: string; st
 type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
-// The colours of each theme. Default: theme keys, so the user's light or dark theme applies.
+// The colours of each theme. Default: the Mix design's own (owner's pick, artifact KHENe64VkK44QC7Brme2VS):
+// amber accent on a near-black warm ground, green working, purple done, warm hairlines.
 // Amber (V5 in master-pane.md): one warm hue on every surface, picked with /master-pane theme amber.
 const PALETTES = {
-  default: { accent: 'permission', ok: 'success', warn: 'warning', bad: 'error', dim: 'subtle', done: 'merged', idle: 'inactive', svg: ['#3fb950', '#d29922', '#f85149', '#8b949e'] },
-  amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
+  default: { accent: '#FFB547', ok: '#9BE07A', warn: '#FFC857', bad: '#FF8A5C', dim: '#8A8A93', done: '#D9B8FF', idle: '#5A5A63', text: '#E8E6E3', line: '#3A2C17', hot: '#5A4626', track: '#2A2A31', backdrop: '#0F0D0A', hotBg: '#17120B', svg: ['#9BE07A', '#FFC857', '#FF8A5C', '#8A8A93'] },
+  amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', text: '#FFD27F', line: '#4A3300', hot: '#7A5400', track: '#2A1E00', backdrop: '#1A1200', hotBg: '#221800', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
 } as const
-const AMBER_BACKDROP = '#1A1200'
 const DOCK_SHARE = 0.4 // the pane's share of the terminal when docked (owner's design: ~40%, right side)
 const DOCK_FRAME = 2 // the dock's frame and separator, in columns
 
@@ -360,12 +360,15 @@ async function currentTheme($: EngineInterface): Promise<Theme> {
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
+// Pads to n cells: Thai vowel and tone marks take no cell of their own.
+const fit = (t: string, n: number) => t + ' '.repeat(Math.max(0, n - [...t.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '')].length))
 const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
 const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
 const left = (ms: number) => `${Math.floor(Math.max(0, ms) / 60_000)}:${pad(Math.floor((Math.max(0, ms) % 60_000) / 1000))}`
-const bar = (pct: number) => {
-  const n = Math.max(0, Math.min(10, Math.round(pct / 10)))
-  return `${'▰'.repeat(n)}${'▱'.repeat(10 - n)}`
+// A thin solid bar, as drawn in the design: the used share and the track, in two colours.
+const bar = (pct: number, w = 10): [string, string] => {
+  const n = Math.max(0, Math.min(w, Math.round((pct / 100) * w)))
+  return ['━'.repeat(n), '━'.repeat(w - n)]
 }
 const level = (pct: number) => (pct >= 90 ? 2 : pct >= 70 ? 1 : 0)
 
@@ -535,7 +538,7 @@ function startPolling($: EngineInterface) {
 }
 
 const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
-  $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), ...(t === 'amber' ? { backgroundColor: AMBER_BACKDROP } : {}) })
+  $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), backgroundColor: PALETTES[t].backdrop })
 
 // The STATUS taker behind the session.receive hook (see there).
 async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next<'session.receive'>) {
@@ -649,7 +652,10 @@ export const register: Register = on => {
     let keyCount = 0
     const nextKey = () => (keyCount < 8 ? String(++keyCount) : undefined)
 
-    const box = (key: string, children: unknown, grow = 1, color: string = P.dim) => (
+    const wide = width >= 90
+    // The inner width of a cockpit box: three in a row when wide, two side by side when docked.
+    const boxInner = Math.max(10, Math.floor((width - (wide ? 4 : 2)) / (wide ? 4 : 2)) - 4)
+    const box = (key: string, children: unknown, grow = 1, color: string = P.line) => (
       <Box key={key} borderStyle="round" borderColor={color} flexDirection="column" paddingX={1} flexGrow={grow} minWidth={18}>{children}</Box>
     )
     const meters = ['five_hour', 'seven_day'].map(kind => {
@@ -666,10 +672,14 @@ export const register: Register = on => {
           </Box>
         )
       }
+      const [used, rest] = bar(r.percentUsed, boxInner)
       return (
         <Box key={`meter-${name}`} flexDirection="column">
-          <Text>{name} <Text color={color}>{Math.round(r.percentUsed)}%</Text>{reset}</Text>
-          <Text color={color}>{bar(r.percentUsed)}</Text>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text color={P.text}>{name}{reset}</Text>
+            <Text bold color={color}>{Math.round(r.percentUsed)}%</Text>
+          </Box>
+          <Text><Text color={color}>{used}</Text><Text color={P.track}>{rest}</Text></Text>
         </Box>
       )
     })
@@ -692,7 +702,7 @@ export const register: Register = on => {
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
         {counter('รอคุณ', asking + snap.questions.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
-        {counter('🅿 พักไว้', parked, P.dim)}
+        {counter('🅿 พักไว้', parked, P.text)}
       </Box>
     ), 2)
     const scopeBox = box('onscope-strip', [
@@ -700,7 +710,7 @@ export const register: Register = on => {
         <Text color={P.dim}>ON SCOPE</Text>
         <Text color={outside ? P.warn : P.ok}>{edited.length ? `${inside}/${edited.length}` : '–'}</Text>
       </Box>,
-      <Text key="scope-bars">{snap.scopes.map(s => <Text key={`seg-${s.name}`} color={!s.owns || !s.edited ? P.dim : s.outside.length ? P.bad : P.ok}>▬▬▬ </Text>)}</Text>,
+      <Text key="scope-bars">{snap.scopes.map(s => <Text key={`seg-${s.name}`} color={!s.owns || !s.edited ? P.track : s.outside.length ? P.bad : P.ok}>{'━'.repeat(Math.max(3, Math.floor(boxInner / Math.max(1, snap.scopes.length)) - 1))} </Text>)}</Text>,
       problemsInScope.length ? null : <Text key="scope-ok" color={P.dim}>{snap.scopes.length ? 'ทุก worker อยู่ใน owns' : 'ยังไม่มี worker'}</Text>,
       ...problemsInScope.map(s =>
         !s.owns
@@ -709,7 +719,7 @@ export const register: Register = on => {
     ])
     // Wide: the three boxes in one row, as drawn. Docked at 40% (about 60 columns): quota and ON SCOPE
     // side by side, the counters under them.
-    const cockpit = width >= 90 ? (
+    const cockpit = wide ? (
       <Box key="cockpit" flexDirection="row" gap={1}>{quotaBox}{countersBox}{scopeBox}</Box>
     ) : (
       <Box key="cockpit" flexDirection="column">
@@ -730,7 +740,7 @@ export const register: Register = on => {
       const allowKey = 'req' in c && !c.danger && !c.expired && !done ? nextKey() : undefined // อนุมัติ first, then ปฏิเสธ
       const denyKey = STEM.test(c.stem) && !done && 'req' in c && !c.danger ? nextKey() : undefined // a destructive card has no keys
       const deny = STEM.test(c.stem) && !done && (
-        <Box key={`deny-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`deny-${c.stem}`} hotkey={denyKey} onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>ปฏิเสธ</Button></Box>
+        <Box key={`deny-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`deny-${c.stem}`} hotkey={denyKey} label="ปฏิเสธ" onPress={onPress($, () => decide($, c.stem, 'deny'), c.stem, true)}>{denyKey ? <Text bold color={P.accent}>{denyKey} </Text> : ''}ปฏิเสธ</Button></Box>
       )
       if ('error' in c) {
         return (
@@ -762,7 +772,7 @@ export const register: Register = on => {
           ) : (
             <Box flexDirection="row" gap={2} justifyContent="flex-end">
               {!c.expired && (
-                <Box key={`allow-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`allow-${c.stem}`} hotkey={allowKey} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger, Boolean(allowKey)), c.stem)}>{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button></Box>
+                <Box key={`allow-box-${c.stem}`} flexDirection="row" gap={1}><Button key={`allow-${c.stem}`} hotkey={allowKey} variant={danger ? 'secondary' : 'primary'} onPress={onPress($, () => pressAllow($, c.stem, req.nonce, req.expiresMs, isArmed, danger, Boolean(allowKey)), c.stem)} label={!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}>{allowKey ? <Text bold color={P.accent}>{allowKey} </Text> : ''}{!danger ? 'อนุมัติ' : isArmed ? 'ยืนยันอนุมัติ' : 'อนุมัติ…'}</Button></Box>
               )}
               {deny}
               {openButton(req.worker)}
@@ -773,22 +783,28 @@ export const register: Register = on => {
       )
     }
 
+    // The whole question and every choice, never cut: the owner answers from what is shown here.
+    // One choice per row, so a long one wraps under its own key.
     const question = (q: Question) => (
       <Box key={`q-${q.worker}`} flexDirection="column">
-        <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text color={P.accent}>?</Text> {cut(q.text)}</Text>
-        <Box flexDirection="row" gap={2} justifyContent="flex-end">
-          {q.options.map((o, k) => {
-            const key = nextKey()
-            return <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" gap={1}><Button key={`ans-${q.worker}-${k}`} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => reply($, q, o))}>{o}</Button></Box>
-          })}
-          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, `ตอบ ${q.worker}: `))}>อื่นๆ</Button>
+        <Text wrap="wrap"><Text bold>{q.worker}</Text> <Text color={P.accent}>?</Text> <Text color={P.text}>{q.text}</Text></Text>
+        {q.options.map((o, k) => {
+          const key = nextKey()
+          return (
+            <Box key={`ans-box-${q.worker}-${k}`} flexDirection="row" paddingLeft={2}>
+              <Button key={`ans-${q.worker}-${k}`} label={o} hotkey={key} variant={k === 0 ? 'primary' : undefined} onPress={onPress($, () => reply($, q, o))}>{key ? <Text bold color={P.accent}>{key} </Text> : ''}<Text wrap="wrap">{o}</Text></Button>
+            </Box>
+          )
+        })}
+        <Box flexDirection="row" gap={2} paddingLeft={2}>
+          <Button key={`ans-${q.worker}-other`} plain onPress={onPress($, () => answer($, `ตอบ ${q.worker}: `))}>อื่นๆ (พิมพ์เอง)</Button>
           {openButton(q.worker)}
         </Box>
       </Box>
     )
 
     const waitBox = waiting ? (
-      <Box key="waiting" borderStyle="round" borderColor={P.accent} flexDirection="column" paddingX={1} gap={1}>
+      <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={P.accent}>▲ รอคุณ {waiting}</Text>
           <Text color={P.dim}>1-8 กดตอบ</Text>
@@ -798,12 +814,13 @@ export const register: Register = on => {
         {snap.questions.map(question)}
       </Box>
     ) : (
-      <Box key="waiting" borderStyle="round" borderColor={P.dim} paddingX={1}>{empty}</Box>
+      <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1}>{empty}</Box>
     )
 
     const glyphOf = (r: Row): [string, string] =>
       r.pending ? ['◐', P.accent] : r.asking ? ['?', P.accent] : isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
     const nameWidth = Math.min(16, Math.max(8, ...snap.rows.map(r => r.name.length + 1)))
+    const nextWidth = Math.max(8, Math.min(28, width - nameWidth - 22)) // lead 6, gap 2, status about 14
     const rowText = (r: Row, lead = '') => {
       const [g, c] = glyphOf(r)
       const status = r.stalled !== undefined
@@ -814,7 +831,7 @@ export const register: Register = on => {
       return (
         <Box key={`row-${r.name}`}>
           <Text wrap="truncate-end">
-            <Text color={P.dim}>{lead}</Text><Text color={c}>{g}</Text> {r.name.padEnd(nameWidth)}<Text color={P.dim}>{r.next ? `${cut(r.next, 24)}  ` : ''}</Text>{status}
+            <Text color={P.idle}>{lead}</Text><Text color={c}>{g}</Text> <Text color={P.text}>{r.name.padEnd(nameWidth)}</Text><Text color={P.dim}>{fit(cut(r.next, nextWidth), nextWidth + 2)}</Text>{status}
           </Text>
         </Box>
       )
@@ -894,7 +911,7 @@ export const register: Register = on => {
                   const parkedHere = Math.max(0, ...rows.map(r => r.parked))
                   return (
                     <Box key={`dest-${d}-${dest}`} flexDirection="column">
-                      <Text wrap="truncate-end"><Text color={P.dim}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> 🅿 {parkedHere}</Text> : ''}</Text>
+                      <Text wrap="truncate-end"><Text color={P.idle}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold color={P.text}>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> 🅿 {parkedHere}</Text> : ''}</Text>
                       {rows.map((r, j) => rowText(r, `${lastDest ? '   ' : '│  '}${j === rows.length - 1 ? '└─ ' : '├─ '}`))}
                     </Box>
                   )
@@ -906,11 +923,12 @@ export const register: Register = on => {
       )
     }
     const tab = (v: View, label: string) => (
-      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold color={P.accent}>{label}</Text> : label}</Button>
+      <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold underline color={P.accent}>{label}</Text> : label}</Button>
     )
 
+    const rows = e.props.scroll?.bodyRows
     return (
-      <Box flexDirection="column" gap={1}>
+      <Box flexDirection="column" gap={1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
           <Text color={P.dim}>{clock(now)}</Text>
@@ -925,8 +943,10 @@ export const register: Register = on => {
             {tab('l', 'ไทม์ไลน์')}
             <Text color={P.dim}>Sessions {snap.rows.length}</Text>
           </Box>
+          <Text color={P.line}>{'─'.repeat(Math.max(1, width))}</Text>
           {snap.rows.length ? body : <Text color={P.dim}>ยังไม่มี worker: สั่งงานใน master แล้ว worker จะขึ้นที่นี่</Text>}
         </Box>
+        <Box flexGrow={1} />
         <Box flexDirection="row" gap={2}>
           <Button key="new-worker" plain hotkey="n" onPress={onPress($, () => answer($, 'เริ่ม worker ใหม่: '))}>worker ใหม่</Button>
           <Button key="help" plain hotkey="h" onPress={() => { help = !help; $.ui.invalidate('ui.render') }}>ช่วย</Button>

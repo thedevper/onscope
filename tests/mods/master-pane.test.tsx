@@ -245,8 +245,8 @@ test('Allow writes `allow <nonce>` through a temp file in the queue folder and a
   // decision is ignored, so a key pressed twice as one card leaves does not land on the next.
   expect(allow?.props.hotkey).toBe('1')
   expect((await buttons(ui)).find(b => b.key?.startsWith('deny-'))?.props.hotkey).toBe('2')
-  expect(await label(ui, 'allow-1793471160963-31327')).toBe('อนุมัติ')
-  expect(await label(ui, 'deny-1793471160963-31327')).toBe('ปฏิเสธ')
+  expect(await label(ui, 'allow-1793471160963-31327')).toBe('1 อนุมัติ')
+  expect(await label(ui, 'deny-1793471160963-31327')).toBe('2 ปฏิเสธ')
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
   // Never a write to the decision file itself: the text goes to a temp file beside it, then link.
@@ -605,7 +605,7 @@ test('a worker question is a card; an option press goes straight to the worker s
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ'])
+    expect(opts.map(b => b.text)).toEqual(['1 คลิปเดิม', '2 ถ่ายใหม่', 'อื่นๆ (พิมพ์เอง)']) // a framed Button does not draw its hotkey, so the key is in the label
     expect(opts.map(b => b.props.variant ?? null)).toEqual(['primary', null, null])
     // The row carries the badge too.
     expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
@@ -618,6 +618,21 @@ test('a worker question is a card; an option press goes straight to the worker s
   expect(w.fills).toEqual(['ตอบ worker-3: '])
   expect(w.decisions()).toEqual({})
   await ui.unmount()
+})
+
+test('a long question and its choices are shown whole, never cut', async ($, on) => {
+  const long = 'Group 2 (staging) ใช้เงิน OpenAI ไม่เกิน US$5 และสร้าง campaign measurement ใหม่ใน staging ได้ไหม เพื่อวัด cost และ latency ของทุก model'
+  const a = 'ยืนยัน รันได้ ใช้งบไม่เกิน US$5 แล้วลบ campaign ทิ้งหลังวัดเสร็จ'
+  const b = 'ข้าม Group 2 ไปก่อน วัดแค่ Group 1 จาก metric ที่มีอยู่แล้ว'
+  world(on, { ...workers(), ...asking(`${long} [${a} | ${b}]`) })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const all = (await texts(ui)).replace(/\s+/g, ' ')
+    for (const want of [long, a, b]) expect(all).toContain(want)
+    expect(all).not.toMatch(/…/)
+    await ui.unmount()
+  }
 })
 
 test('a question with no options gets only อื่นๆ and เปิด session', async ($, on) => {
@@ -672,7 +687,7 @@ test('desktop draws two Svg quota rings; the terminal keeps text meters', async 
   await desk.unmount()
   const term = await $.ui.mount(pane('terminal'))
   expect(await term.findAll({ type: 'Svg' })).toEqual([])
-  expect(await texts(term)).toMatch(/5h 62%[\s\S]*▰▰▰▰▰▰▱▱▱▱/)
+  expect(await texts(term)).toMatch(/5h[\s\S]*62%\n━{30}\n━{19}\n━{11}/) // a solid bar: 62% of 30 cells used, the rest the track
   await term.unmount()
 })
 
@@ -681,12 +696,12 @@ test('the amber theme is the owner\'s pick through /master-pane theme, kept in t
   await $.session.start(START)
   const ui = await $.ui.mount(pane('desktop'))
   const head = async () => (await ui.findAll({ type: 'Text' })).find(t => t.text.startsWith('▲ รอคุณ'))?.props.color
-  expect(await head()).toBe('permission')
+  expect(await head()).toBe('#FFB547')
   expect((await $.command.run({ ...MASTER_CMD, args: 'theme amber' })).text).toMatch(/amber/)
   expect(w.store.get('masterPaneTheme')).toBe('amber')
   expect(await head()).toBe('#FFB000')
   expect((await $.command.run({ ...MASTER_CMD, args: 'theme default' })).text).toMatch(/default/)
-  expect(await head()).toBe('permission')
+  expect(await head()).toBe('#FFB547')
   expect((await $.command.run({ ...MASTER_CMD, args: 'theme pink' })).text).toMatch(/amber|default/)
   expect(w.store.get('masterPaneTheme')).toBe('default')
   expect(w.decisions()).toEqual({})
