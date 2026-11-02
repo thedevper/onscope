@@ -410,6 +410,7 @@ test('--master-settings: no sandbox and no deny rules (owner decision); allow ru
   assert.deepEqual(m.env, { ONSCOPE_MASTER: p.d, ONSCOPE_GIT: spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), ONSCOPE_CLAUDE: join(s.bin, 'claude'), ONSCOPE_NODE: node, ONSCOPE_CWD: cwd });
   assert.deepEqual(m.sandbox, { enabled: false }, 'the master runs without a sandbox, off by name (cmux merges onto an older copy)');
   assert.equal(m.permissions.deny, undefined);
+  assert.equal(m.permissions.defaultMode, 'bypassPermissions', 'owner decision: the master asks no permission');
   const writes = MAP_WRITES.map((c) => `${node} ${p.map} ${c} *`);
   assert.deepEqual(m.permissions.allow, [`Bash(${node} ${p.w} *)`, ...writes.map((c) => `Bash(${c})`)]);
   const res = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: { ...s.env, ONSCOPE_MASTER: '' }, cwd: s.cwd, encoding: 'utf8' });

@@ -104,6 +104,7 @@ test('owner decision 2026-11-02: commands the old data-folder guard refused by m
     `for p in 1 2; do grep -h name ${CONFIG}/sessions/$p.json; done`,
     `cat ${DATA}/broker.json`,
     `printf '%s\\n' abc > ${CONFIG}/onscope.pin`,
+    'printf "a b\\n" | bash /tmp/restart.sh',
   ]
   for (const command of runs) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).not.toContain('deny')
   expect([...ran]).toEqual(runs)

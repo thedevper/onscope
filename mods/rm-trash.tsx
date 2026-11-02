@@ -91,7 +91,10 @@ function form(c: Cmd, whole: string): string | undefined {
   }
   if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
   if (SHELLS.test(name) || name === 'eval') {
-    if (c.piped || c.here) return 'a shell reading commands from a pipe or here-document'
+    // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
+    const file = args.some(a => !a.startsWith('-'))
+    if (c.here && !file) return deleteForm(c.body) ? 'a shell here-document that deletes' : undefined
+    if (c.piped && !file) return 'a shell reading commands from a pipe'
     const k = name === 'eval' ? 0 : args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
     return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' ')) && `${name} runs a string that deletes`
   }

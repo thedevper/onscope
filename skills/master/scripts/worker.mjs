@@ -169,7 +169,9 @@ function masterSettings(rec) {
     // Off by name, not by leaving the key out: cmux merges --settings onto its earlier copy of this file, so
     // a sandbox block from an older onscope stayed on (2026-11-02).
     sandbox: { enabled: false },
-    permissions: { allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
+    // Owner decision (2026-11-02): the master runs in bypassPermissions, like the owner's own sessions;
+    // auto mode asked too often. Workers keep their own settings and the owner's approvals.
+    permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
   };
 }
 // A worker gets the same block, writes only its own clone (minus any .claude in it, nested ones too), and
