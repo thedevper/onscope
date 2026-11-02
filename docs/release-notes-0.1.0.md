@@ -27,7 +27,7 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 
 ## Master session and approvals (M8)
 
-- `worker.mjs` starts each background worker in its own clone (`<repo>-workers/<name>`, branch `onscope/<name>`), sandboxed, without MCP servers or project settings. The worker's branch comes back only through `--fetch`, which checks owned files, signatures and modes.
+- `worker.mjs` starts each background worker in its own clone (`<repo>-workers/<name>`, branch `onscope/<name>`), sandboxed, without MCP servers or project settings. The worker's branch comes back only through `--fetch`. It checks the owned files and file modes, and, when the owner signs commits (`commit.gpgsign`), every commit's signature.
 - A worker's permission requests go to `scripts/broker.mjs`, which queues them. Only a button press in the master pane writes a decision (`allow <nonce>` or `deny`). Nothing approves on its own, and every error answers deny for an onscope worker.
 - The pane shows:
   - approval cards (a destructive request needs two presses);
@@ -50,7 +50,7 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 ## Safety switch
 
 - `safety` changes one line (commit, push, production, secret-scan, rm-trash, sandbox) for a scope. It does this only after a preview shown to the owner and a yes in the owner's own next message. A request that comes from a file or a tool is refused.
-- The preview always gives the undo wording.
+- Every preview that shows a change also gives the undo wording. A `safety.json` or pending file that cannot be read stops the preview with exit 2 before any change is shown.
 - When the yes cannot be recorded from the session (no hook, a sandbox that hides the data folder, a permission error), the preview says the change cannot be applied from there and hands out no command. A lock timeout says to run the preview again.
 
 ## Eval
@@ -61,7 +61,7 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 
 | # | What | Budget | Now |
 |---|---|---|---|
-| B1 | startup context | ≤ 3,000 tokens | +2,396 (bare 20,327, with onscope 22,723) |
+| B1 | startup context | ≤ 3,000 tokens | +2,396 in a folder with no domain; ⚠ up to about +3,798 in a domain-bound repo with a full Thai resume (over budget, open) |
 | B2 | rules page | ≤ 4,000 chars | 3,833 |
 | B3 | resume injection | ≤ 2,000 chars | 1,390 |
 | B4 | hooks (entries / blocking) | ≤ 8 / ≤ 2 | 8 / 2 |
@@ -69,15 +69,15 @@ onscope is a Claude Code plugin that keeps Claude on the job you asked for. It s
 | B6 | skills / descriptions > 300 chars | ≤ 12 / 0 | 8 / 0 |
 | B7 | script lines / mods TSX | ≤ 4,800 / ≤ 2,200 | 4,451 / 2,042 |
 
-- B1 was measured with a haiku `claude -p` in an empty folder, bare Claude Code against onscope, over 2 runs with identical results.
-- In a repo bound to a domain, the resume injection adds up to 2,000 more characters (about 500–700 tokens).
+- B1 was measured with a haiku `claude -p` in an empty folder: bare Claude Code 20,327 tokens, with onscope 22,723 (+2,396). That is 2 runs with identical results.
+- B1 worst case, also measured: onscope plus `--append-system-prompt` holding 2,000 characters of resume-like Thai text (the B3 cap) gave 24,125 tokens. That is about +3,798 over bare, so 2,000 Thai characters cost about 1,402 tokens. ⚠ It is over the ≤ 3,000 budget by about 800. This is an open item for the trim pass; the owner decides the fix.
 - B2–B7 come from `node scripts/budget-check.mjs`.
 
 ## Known limits
 
 - **Transcript path:** stall detection finds a worker's transcript at `<config dir>/projects/<clone path with every non-alphanumeric character as ->/<session>.jsonl`. A folder that Claude Code names differently, such as one for a very long path, is not found, and then only the other signals count.
 - **Packed refs:** once git packs a worker's refs, its branch head has no ref file and doesn't count as a change.
-- **Unreadable queue file:** a request file that cannot be read and that no broker owns (for example mode 000) blocks new stalls until the owner clears it. Existing stalls still end.
+- **Unreadable queue file:** a `<id>.json` request file that cannot be read and that no broker owns (for example a file with mode 000) blocks new stalls until the owner clears it. Existing stalls still end. A folder named `<id>.json` is not counted as a request and blocks nothing.
 - **30 s recheck:** the branch head, journal and transcript are read at most every 30 s per worker, so a move there can take up to 30 s to end a stall.
 - **Remote Control:** mod panes don't render over Remote Control (on the phone). Open the master session itself to see approvals ([skills/master/SKILL.md](../skills/master/SKILL.md), Approvals).
 - Full lists: [formats.md](formats.md) and the "Not enforced" section of the master skill.
