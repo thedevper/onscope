@@ -60,15 +60,22 @@ export async function journalTimes($: Fs, root: string): Promise<Map<string, num
 
 export type Scope = { name: string; owns: boolean; edited: number; inside: number; outside: string[] }
 
-// One worker's standing: how many edited files fall inside its owns. A path outside the clone is
-// outside by definition and is shown whole; one inside is shown relative to the clone.
+// owns as workers.json holds it may mix globs with prose: "/abs/shop/** (new repo only)", "blog
+// repo". Only a token with a slash, a wildcard or a file extension names files; prose is skipped, and owns with no such
+// token counts as none (owner 2026-11-02: the strip read every worker as outside).
+const pathy = (t: string) => (/[/*?]/.test(t) || /\.[A-Za-z0-9]+$/.test(t)) && !/^\(|\)$/.test(t)
+
+// One worker's standing: how many edited files fall inside its owns. An absolute glob is matched
+// against the edited path as recorded; a relative one against the path inside the clone. A path
+// outside is shown relative to the clone when it is inside it, else whole.
 export function scopeOf(name: string, owns: string | null | undefined, clone: string | undefined, edits: string[]): Scope {
-  if (!owns) return { name, owns: false, edited: edits.length, inside: 0, outside: [] }
-  const match = ownsMatcher(owns)
+  const globs = (owns ?? '').split(/[\s,]+/).filter(pathy).join(' ')
+  if (!globs) return { name, owns: false, edited: edits.length, inside: 0, outside: [] }
+  const match = ownsMatcher(globs)
   const outside: string[] = []
   for (const e of edits) {
     const rel = clone && e.startsWith(`${clone}/`) ? e.slice(clone.length + 1) : undefined
-    if (!rel || !match(rel)) outside.push(rel ?? e)
+    if (!match(e) && !(rel && match(rel))) outside.push(rel ?? e)
   }
   return { name, owns: true, edited: edits.length, inside: edits.length - outside.length, outside }
 }

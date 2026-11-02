@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { destructive, parseRequest } from '../../mods/lib/requests'
+import { scopeOf } from '../../mods/lib/scope'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
 // (the broker queue, workers.json, threads), `claude agents --json`, `/bin/link`, the store, toasts.
@@ -70,7 +71,7 @@ const AGENTS = [
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean } = {}) {
-  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), screen: '' }
+  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), screen: '', transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -191,6 +192,8 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === 'cmux' && e.argv[1] === 'read-screen' && o.cmux) return { value: { exitCode: 0, stdout: live.screen, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
+    if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: live.transcript, stderr: '' } } as never
+    if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
   })
@@ -615,9 +618,9 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
-    expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null]) // a plain Button draws its key as `1: `
-    expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false])
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'ไม่ทำ', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
+    expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null, null]) // a plain Button draws its key as `1: `
+    expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false, false])
     // The row carries the badge too.
     expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
     await ui.unmount()
@@ -656,14 +659,14 @@ test('every open question of a worker shows at once; an answer names its questio
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
-  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-other'])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-no', 'ans-worker-3-1-other'])
   expect(await texts(ui)).toContain('รอคุณ 2')
   // worker-2 asks nothing and does nothing: listed under ว่าง with its Next, a way into its session.
   expect(await texts(ui)).toMatch(/○ ว่าง 1 ไม่มีคำถาม[\s\S]*worker-2[\s\S]*Wire the approve button\./)
   expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'open-worker-2')).toBe(true)
   await ui.press({ key: 'ans-worker-3-1-0' })
   expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push branch ขึ้น origin → push'])
-  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-other'])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-other'])
   expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
   await ui.unmount()
 })
@@ -683,12 +686,12 @@ test('a long question and its choices are shown whole, never cut', async ($, on)
   }
 })
 
-test('a question with no options gets only อื่นๆ', async ($, on) => {
+test('a question with no options gets only ไม่ทำ and อื่นๆ', async ($, on) => {
   world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
-  expect(keys).toEqual(['ans-worker-3-other'])
+  expect(keys).toEqual(['ans-worker-3-no', 'ans-worker-3-other'])
   await ui.unmount()
 })
 
@@ -769,7 +772,7 @@ test('ON SCOPE strip: files each worker edited against its owns, with what is le
 test('desktop draws two Svg quota rings; the terminal keeps text meters', async ($, on) => {
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)
-  await $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 62, resetsAt: '2026-11-01T09:40:00Z' }, { kind: 'seven_day', percentUsed: 31 }], changed: ['rateLimits'] })
+  await $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 62, resetsAt: '2026-11-01T09:40:00Z' }, { kind: 'seven_day', percentUsed: 31, resetsAt: '2026-11-08T14:00:00Z' }], changed: ['rateLimits'] })
   const desk = await $.ui.mount(pane('desktop'))
   const rings = await desk.findAll({ type: 'Svg' })
   expect(rings.map(r => r.props.alt)).toEqual(['5h 62%', '7d 31%'])
@@ -777,7 +780,12 @@ test('desktop draws two Svg quota rings; the terminal keeps text meters', async 
   await desk.unmount()
   const term = await $.ui.mount(pane('terminal'))
   expect(await term.findAll({ type: 'Svg' })).toEqual([])
-  expect(await texts(term)).toMatch(/5h[\s\S]*62%\n━{30}\n━{19}\n━{11}/) // a solid bar: 62% of 30 cells used, the rest the track
+  expect(await texts(term)).toMatch(/5h[\s\S]*62%\n━{30}\n━{19}\n━{11}/)
+  // 7d names the day it resets; 5h does not (local time, as the pane draws it).
+  const r7 = new Date('2026-11-08T14:00:00Z')
+  const hm = `${String(r7.getHours()).padStart(2, '0')}:${String(r7.getMinutes()).padStart(2, '0')}`
+  expect(await texts(term)).toContain(`↻${['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'][r7.getDay()]} ${hm}`)
+  expect(await texts(term)).not.toMatch(/5h ↻[A-Z]/) // a solid bar: 62% of 30 cells used, the rest the track
   await term.unmount()
 })
 
@@ -1182,7 +1190,7 @@ test('an idle worker is stalled too; not while it has a pending approval or ques
   expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // a question
   await ui.unmount()
   for (const p of Object.keys(quiet.files).filter(p => p.startsWith(`${QUEUE}/`))) delete quiet.files[p]
-  Object.assign(quiet.files, threads(), journal('sess-w2', ['10:14 prompt  carry on']), { [`/work/shop-demo-web-workers/worker-3/.git/refs/heads/onscope/worker-3`]: { text: 'abc\n', mtimeMs: NOW - 60_000 } })
+  Object.assign(quiet.files, threads(), journal('sess-w2', ['10:14 prompt  carry on']), { [`/work/shop-demo-web-workers/worker-3/.git/refs/heads/feat/worker-3`]: { text: 'abc\n', mtimeMs: NOW - 60_000 } })
   for (const k of ['refund-flow', 'checkout']) quiet.files[`${DATA}/domains/shop-demo/threads/${k}.md`]!.mtimeMs = OLD
   await quiet.clock.advance(1_000)
   ui = await $.ui.mount(pane('terminal'))
@@ -1406,4 +1414,122 @@ test('with no domains folder at all, a worker whose thread is missing can still 
   for (let i = 0; i < 3; i++) await w.clock.advance(1_000)
   expect(stallToasts(w)).toHaveLength(1)
   expect(stallToasts(w)[0]).toContain('worker-3')
+})
+
+test('ไม่ทำ answers in the worker session with the question named, and the question leaves the master', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('rotate Stripe key แล้วหรือยัง [rotate แล้ว | ยัง เตือนอีกที] ') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-no' })
+  expect(w.runs.filter(r => r[0] === 'cmux')[0]?.at(-1)).toBe('rotate Stripe key แล้วหรือยัง → ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก')
+  expect((await ui.findAll({ type: 'Button' })).some(b => (b.key ?? '').startsWith('ans-'))).toBe(false)
+  await ui.unmount()
+})
+
+// worker-2 idle and its thread done: the ว่าง box offers อ่านล่าสุด, ตอบ and ปิด worker.
+const idleDone = (on: On, extra: Parameters<typeof world>[2] = {}) => {
+  const done = thread('thread:refund-flow', 'admin approves a refund in one click').replace('**Check:** ⏳', '**Check:** ✅ refund approved in one click').replace('status: in-progress', 'status: done')
+  return world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: done, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: AGENTS.map(a => (a.sessionId === 'sess-w2' ? { ...a, status: 'idle', state: undefined } : a)), ...extra })
+}
+
+test('อ่านล่าสุด shows the idle worker\'s last message from the tail of its transcript; pressed again it hides', async ($, on) => {
+  const w = idleDone(on)
+  const line = (o: unknown) => JSON.stringify(o)
+  w.live.transcript = [
+    'cut-off half line',
+    line({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'old answer' }] } }),
+    line({ type: 'user', message: { content: 'go on' } }),
+    line({ type: 'assistant', message: { id: 'm2', content: [{ type: 'text', text: 'PR #12 เปิดแล้ว\nรอคุณ merge' }] } }),
+    line({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', name: 'Bash', input: {} }] } }),
+  ].join('\n')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'last-worker-2' })
+  const tail = w.runs.find(r => r[0] === '/usr/bin/tail')
+  expect(tail?.at(-1)).toBe(`${CONFIG}/projects/${CLONE.replace(/[^A-Za-z0-9]/g, '-')}/sess-w2.jsonl`)
+  const all = await texts(ui)
+  expect(all).toContain('PR #12 เปิดแล้ว')
+  expect(all).toContain('รอคุณ merge')
+  expect(all).not.toContain('old answer')
+  expect(await label(ui, 'last-worker-2')).toBe('ซ่อน')
+  await ui.press({ key: 'last-worker-2' })
+  expect(await texts(ui)).not.toContain('PR #12 เปิดแล้ว')
+  w.live.transcript = undefined
+  await ui.press({ key: 'last-worker-2' })
+  expect(await texts(ui)).toContain('อ่านไม่ได้: ไม่พบ transcript')
+  await ui.unmount()
+})
+
+test('ตอบ puts @worker in the master prompt; a typed @worker reply goes into that worker and never to the master model', async ($, on) => {
+  const w = idleDone(on)
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reply-worker-2' })
+  expect(w.fills).toEqual(['@worker-2 '])
+  await ui.unmount()
+  expect(await $.prompt.submit({ text: '@worker-2 merge ได้เลย\nแล้วลบ branch' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  const at = ['--workspace', WS, '--surface', SURF]
+  expect(w.runs.filter(r => r[0] === 'cmux').slice(-2)).toEqual([['cmux', 'send', ...at, '--paste', '--', 'merge ได้เลย\nแล้วลบ branch'], ['cmux', 'send-key', ...at, 'Enter']])
+  expect(passed).toEqual([])
+  // Not a worker, or no @ at the start: the master gets it as typed.
+  for (const text of ['@nobody hi', 'hello @worker-2']) await $.prompt.submit({ text })
+  expect(passed).toEqual(['@nobody hi', 'hello @worker-2'])
+  expect(w.sends).toEqual([])
+})
+
+test('a @worker reply that cannot be typed into the worker enters the master as typed, with a toast', async ($, on) => {
+  const w = idleDone(on, { promptDraft: true })
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-2 hi' })
+  expect(passed).toEqual(['@worker-2 hi'])
+  expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-2 ไม่ได้/)
+})
+
+test('ปิด worker shows only for a finished worker and runs worker.mjs --end; a finish is toasted once, not at load', async ($, on) => {
+  const w = idleDone(on)
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(w.toasts.some(t => /เสร็จแล้ว/.test(t))).toBe(false)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^end-/.test(k ?? ''))).toEqual(['end-worker-2'])
+  await ui.press({ key: 'end-worker-2' })
+  const end = w.runs.find(r => r[0] === 'node')
+  expect(end?.slice(-2)).toEqual(['--end', 'worker-2'])
+  expect(end?.[1]).toMatch(/\/skills\/master\/scripts\/worker\.mjs$/)
+  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว/)
+  await ui.unmount()
+  // worker-3 finishes later: one toast.
+  const done3 = thread('thread:checkout', 'new checkout page').replace('**Check:** ⏳', '**Check:** ✅ shipped')
+  w.files[`${DATA}/domains/shop-demo/threads/checkout.md`] = { text: done3, mtimeMs: NOW + 1_000 }
+  await w.clock.advance(1_000)
+  await w.clock.advance(1_000)
+  expect(w.toasts.filter(t => /worker-3 เสร็จแล้ว/.test(t)).length).toBe(1)
+})
+
+test('the พักไว้ counter opens the list of every worker\'s parked ideas', async ($, on) => {
+  const parkedThread = thread('thread:refund-flow', 'admin approves a refund in one click') + '\n## Parked\n- partial refunds (card: rodu)\n- refund emails\n'
+  world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: parkedThread, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('partial refunds')
+  await ui.press({ key: 'parked' })
+  const all = await texts(ui)
+  expect(all).toMatch(/พักไว้ 2/)
+  expect(all).toContain('partial refunds (card: rodu)')
+  expect(all).toContain('refund emails')
+  await ui.press({ key: 'parked' })
+  expect(await texts(ui)).not.toContain('partial refunds')
+  await ui.unmount()
+})
+
+test('ON SCOPE: absolute owns globs match the edited path as recorded; prose in owns is skipped, and owns with only prose is none', () => {
+  const edits = ['/work/acme/shop/apps/web/page.tsx', '/work/acme/shop-admin/src/x.ts']
+  const s = scopeOf('shop-mono', '/work/acme/shop/** (new repo only)', '/work/acme/shop-admin', edits)
+  expect(s).toEqual({ name: 'shop-mono', owns: true, edited: 2, inside: 1, outside: ['src/x.ts'] })
+  expect(scopeOf('tb', 'blog repo', '/work/tb', edits).owns).toBe(false)
+  expect(scopeOf('w', 'handlers/refunds/**, README.md', '/work/a', ['/work/a/handlers/refunds/x.ts', '/work/a/README.md']).inside).toBe(2)
 })

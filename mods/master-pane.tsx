@@ -16,7 +16,7 @@
 // permitted", and $.env.get read an env value set by --settings.
 //
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
-import type { EngineInterface, Next, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
+import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
@@ -48,9 +48,9 @@ type Card =
   | { stem: string; error: string }
 type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean; index: number; count: number }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
-type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number } // spike S7's fields we read
+type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; domain: string; waitSince?: number; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; startedMs: number }
+type Row = { name: string; domain: string; waitSince?: number; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number }
 type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
@@ -97,6 +97,12 @@ let agents: { at: number; list: Agent[]; error?: string } | undefined
 let poll: Timer | undefined
 let shownQueue = ''
 let shownAgents = ''
+const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
+let showParked = false // the พักไว้ list, opened from its counter
+const doneToasted = new Set<string>() // workers whose finish was toasted (a load seeds it silently)
+let doneSeeded = false
+const NOPE = 'ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก' // the ไม่ทำ chip's answer (brief: drop it for good)
+const finished = (r: { check: string; status: string }) => r.check === '✅' || r.status === 'done'
 
 // The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
 // no worker claim is set. Any other session draws no card and reads no queue.
@@ -206,6 +212,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       check: thread ? checkMark(thread.check) : '⏳',
       next: clean(statuses.get(w.name)?.next ?? thread?.next ?? ''),
       parked: thread?.parked ?? 0,
+      parkedItems: (thread?.parkedItems ?? []).map(clean),
+      status: thread?.status ?? '',
       startedMs: Date.parse(w.started ?? '') || now,
     }
   })
@@ -332,15 +340,24 @@ async function focusWorker($: EngineInterface, worker: string): Promise<boolean>
 // the owner stays in the master (owner decisions 2026-11-02: the press is the owner's answer,
 // approvals too; no jump to the worker). `cmux send --paste` keeps the text as is (no \n becomes
 // Enter) and refuses a prompt holding a draft; then nothing is sent and the choice is copied.
-async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
-  // With several questions open, the answer names its question, so the worker knows which one it is.
-  const about = [...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text
-  const text = (q.count > 1 ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
-  const at = await locateWorker($, q.worker)
+// Pastes text into a worker's prompt box and presses Enter there. `pasted` is false when the worker
+// was not found in cmux or its prompt holds a draft (cmux send --paste refuses one).
+async function typeInto($: EngineInterface, worker: string, text: string) {
+  const at = await locateWorker($, worker)
   const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
   const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
   const sent = to && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', ...to, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  if (at?.panel && pasted?.exitCode === 0) {
+  return { at, to, pasted: Boolean(to && pasted?.exitCode === 0), sent: sent?.exitCode === 0 }
+}
+
+async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
+  // With several questions open, the answer names its question, so the worker knows which one it is.
+  // ไม่ทำ always names it: the worker must know what it is to drop for good.
+  const about = [...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text
+  const text = (q.count > 1 || option === NOPE ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
+  const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
+  const sent = { exitCode: entered ? 0 : 1 }
+  if (at?.panel && pasted) {
     answered.set(`${q.worker}\n${q.text}`, { text, at: await $.clock.now(), ws: at.ws, panel: at.panel, stuck: sent?.exitCode !== 0, checked: sent?.exitCode !== 0 })
     $.ui.invalidate('ui.render')
     $.ui.toast(sent?.exitCode === 0 ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
@@ -370,6 +387,82 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
   if (await focusWorker($, worker)) return
   const copied = await $.ui.copy({ text: worker, surface })
   $.ui.toast(`onscope: สลับไป ${worker} ไม่ได้ หา workspace ของ ${worker} เอง${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
+}
+
+// The worker's last message, from the tail of its transcript (<config>/projects/<cwd slug>/<session>.jsonl;
+// the folder name is the session's cwd with every other character a dash). Only the tail is read: a
+// transcript runs to many MB and $.fs.read stops at 4 MiB. A message is the text blocks of the last
+// assistant entry that has text, joined with the earlier blocks of that same message.
+const TAIL_BYTES = 3_000_000
+async function lastMessage($: EngineInterface, worker: string): Promise<string> {
+  const D = await masterData($)
+  const reg = D ? await readWorkers($, D) : []
+  const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
+  const agent = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session) : undefined
+  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return 'อ่านไม่ได้: ไม่พบ session ของ worker นี้ที่ยังรันอยู่'
+  const path = `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
+  const r = await $.process.run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], { timeoutMs: 5_000 }).catch(() => undefined)
+  if (r?.exitCode !== 0) return 'อ่านไม่ได้: ไม่พบ transcript ของ worker นี้'
+  let id: string | undefined
+  const parts: string[] = []
+  for (const line of r.stdout.split('\n').reverse()) {
+    let entry: { type?: string; message?: { id?: string; content?: unknown } }
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (entry.type !== 'assistant' || !Array.isArray(entry.message?.content)) continue
+    if (id !== undefined && entry.message?.id !== id) break
+    const texts = (entry.message.content as { type?: string; text?: unknown }[]).filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text as string)
+    if (!texts.length) continue
+    id ??= entry.message?.id ?? ''
+    parts.unshift(texts.join('\n'))
+    if (!id) break
+  }
+  return parts.join('\n').trim() || 'ยังไม่มีข้อความจาก worker นี้'
+}
+
+async function toggleLast($: EngineInterface, worker: string) {
+  if (lastMessages.delete(worker)) return $.ui.invalidate('ui.render')
+  lastMessages.set(worker, 'กำลังอ่าน…')
+  $.ui.invalidate('ui.render')
+  lastMessages.set(worker, await lastMessage($, worker))
+  $.ui.invalidate('ui.render')
+}
+
+// A reply typed in the master as `@<worker> <text>` goes into that worker's own prompt, as the owner's
+// own words (answerIn's reason), and never reaches the master model. Only a prompt the owner typed
+// (composer, or the Remote Control bridge) and only a name in workers.json; anything else, or a send
+// that fails, enters the master as typed, so the master can still pass it on.
+const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
+async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
+  const m = REPLY.exec(e.text.trim())
+  // The engine stamps every origin; one left unstamped (the test kit) is read as the owner's own.
+  const from = (e.origin as { kind?: string } | undefined)?.kind
+  if (!m || e.command || e.isMeta || (from !== undefined && from !== 'composer' && from !== 'bridge')) return next(e)
+  const [, worker = '', text = ''] = m
+  const D = await masterData($)
+  const reg = D ? await readWorkers($, D) : []
+  if (typeof reg === 'string' || !reg.some(w => w.name === worker)) return next(e)
+  const { pasted, sent } = await typeInto($, worker, text.trim())
+  if (!pasted) {
+    $.ui.toast(`onscope: ส่งตรงเข้า ${worker} ไม่ได้ (หาไม่เจอ หรือมีข้อความค้างในช่องพิมพ์) ให้ master ส่งต่อแทน`)
+    return next(e)
+  }
+  lastMessages.delete(worker)
+  $.ui.invalidate('ui.render')
+  return { drop: sent ? `onscope: ส่งให้ ${worker} แล้ว` : `onscope: ใส่ข้อความในช่องพิมพ์ของ ${worker} แล้ว แต่กด Enter ไม่ได้ ไปกด Enter ที่ worker` }
+}
+
+// ปิด worker: takes it out of workers.json and removes its marker (worker.mjs --end); its session stays
+// open. Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
+async function endWorker($: EngineInterface, worker: string) {
+  if (!WORKER_NAME.test(worker)) return
+  const r = await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], { timeoutMs: 10_000 }).catch(() => undefined)
+  lastMessages.delete(worker)
+  $.ui.invalidate('ui.render')
+  $.ui.toast(r?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการ worker; session ยังเปิดอยู่ ปิดแท็บเองได้)` : `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
@@ -438,6 +531,7 @@ async function currentTheme($: EngineInterface): Promise<Theme> {
 const pad = (n: number) => String(n).padStart(2, '0')
 // Pads to n cells: Thai vowel and tone marks take no cell of their own.
 const fit = (t: string, n: number) => t + ' '.repeat(Math.max(0, n - [...t.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '')].length))
+const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
 const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
 const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
 const left = (ms: number) => `${Math.floor(Math.max(0, ms) / 60_000)}:${pad(Math.floor((Math.max(0, ms) % 60_000) / 1000))}`
@@ -500,7 +594,8 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   const slowRead = async (w: Worker, session: string) => {
     const clone = absDir(w.worktree)
     const mtime = (path: string) => $.fs.stat(path).then(st => st.mtimeMs, () => 0)
-    const head = clone ? await mtime(`${clone}/.git/refs/heads/onscope/${w.name}`) : 0
+    // The worker's branch is <type>/<name> since 0.1.24 (onscope/<name> before).
+    const head = clone ? Math.max(...(await Promise.all(['feat', 'fix', 'hotfix', 'release', 'chore', 'onscope'].map(t => mtime(`${clone}/.git/refs/heads/${t}/${w.name}`))))) : 0
     const transcript = clone && /^[A-Za-z0-9-]{1,100}$/.test(session) ? await mtime(`${config}/projects/${clone.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`) : 0
     journals ??= await journalTimes($, D)
     const s = { at: Math.max(head, transcript, journals.get(sessionSlug(session)) ?? 0), checked: now }
@@ -588,6 +683,16 @@ async function tickNow($: EngineInterface) {
   const sentTo = new Set([...answered].filter(([, s]) => !s.stuck).map(([k]) => k.slice(0, k.indexOf('\n'))))
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const open = [...stems].filter(k => !decided.has(k)).length
+  // A worker whose thread turns done or ✅ is toasted once; the workers already done at load are not.
+  if (typeof reg !== 'string' && threadsComplete) {
+    for (const w of reg) {
+      const t = threads.find(t => w.thread && t.id === w.thread)
+      if (!t || !finished({ check: checkMark(t.check), status: t.status }) || doneToasted.has(w.name)) continue
+      doneToasted.add(w.name)
+      if (doneSeeded) $.ui.toast(`✅ onscope: ${w.name} เสร็จแล้ว ตรวจแล้วกด ปิด worker ในกล่องว่างของ master pane`)
+    }
+    doneSeeded = true
+  }
   setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
   if (!seenLoaded) {
     const raw = await $.store.get(SEEN_KEY).catch(() => undefined)
@@ -694,6 +799,9 @@ export const register: Register = on => {
   // A failure anywhere in it hands the message on unchanged: the model still gets it.
   on('session.receive', ($, e, next) => takeStatus($, e, next)).catch(($, e, next) => next(e))
 
+  // `@<worker> <text>` typed in the master goes to that worker (forwardReply); a failure enters it as typed.
+  on('prompt.submit', ($, e, next) => forwardReply($, e, next)).catch(($, e, next) => next(e))
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button } = elements
@@ -751,7 +859,10 @@ export const register: Register = on => {
       const name = kind === 'five_hour' ? '5h' : '7d'
       if (!r) return <Text key={`meter-${name}`} color={P.dim}>{name} –</Text>
       const color = [P.ok, P.warn, P.bad][level(r.percentUsed)]
-      const reset = r.resetsAt ? <Text color={P.dim}> ↻{clock(Date.parse(r.resetsAt))}</Text> : ''
+      // 7d also names the day it resets (owner 2026-11-02): ↻SUN 21:00.
+      const at = Date.parse(r.resetsAt ?? '')
+      const day = kind === 'seven_day' && Number.isFinite(at) ? `${DAYS[new Date(at).getDay()]} ` : ''
+      const reset = r.resetsAt ? <Text color={P.dim}> ↻{day}{clock(at)}</Text> : ''
       if (desktop && Svg) {
         return (
           <Box key={`meter-${name}`} flexDirection="row" gap={1}>
@@ -790,7 +901,10 @@ export const register: Register = on => {
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
         {counter('รอคุณ', asking + asked.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
-        {counter('🅿 พักไว้', parked, P.text)}
+        <Box key="count-parked" flexDirection="column">
+          <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
+          <Text bold color={P.text}>{parked}</Text>
+        </Box>
       </Box>
     ), 2)
     const scopeBox = box('onscope-strip', [
@@ -905,7 +1019,12 @@ export const register: Register = on => {
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, onPress($, () => answerIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
           </Box>
         )}
-        {sent === undefined && WORKER_NAME.test(q.worker) && <Box flexDirection="row" paddingLeft={2}>{chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}</Box>}
+        {sent === undefined && WORKER_NAME.test(q.worker) && (
+          <Box flexDirection="row" gap={2} paddingLeft={2}>
+            {chip(`ans-${id}-no`, 'ไม่ทำ', onPress($, () => answerIn($, q, NOPE, e.surface)))}
+            {chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
+          </Box>
+        )}
       </Box>
       )
     }
@@ -930,12 +1049,42 @@ export const register: Register = on => {
     const idleBox = idle.length > 0 && (
       <Box key="idle" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1}>
         <Text bold color={P.idle}>○ ว่าง {idle.length} ไม่มีคำถาม</Text>
-        {idle.map(r => (
-          <Box key={`idle-${r.name}`} flexDirection="row" gap={1} flexWrap="wrap">
-            <Text wrap="wrap"><Text color={P.text}>{r.name}</Text> <Text color={P.dim}>{r.check} {r.next || 'ไม่มีถัดไป'}</Text></Text>
-            {openButton(r.name)}
+        {idle.map(r => {
+          const last = lastMessages.get(r.name)
+          const ok = WORKER_NAME.test(r.name)
+          return (
+            <Box key={`idle-${r.name}`} flexDirection="column">
+              <Box flexDirection="row" gap={1} flexWrap="wrap">
+                <Text wrap="wrap"><Text color={P.text}>{r.name}</Text> <Text color={P.dim}>{r.check} {r.next || 'ไม่มีถัดไป'}</Text></Text>
+                {ok && chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
+                {ok && chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
+                {ok && finished(r) && chip(`end-${r.name}`, 'ปิด worker', onPress($, () => endWorker($, r.name)), 'quiet')}
+                {openButton(r.name)}
+              </Box>
+              {last !== undefined && (
+                <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
+                  {last.split('\n').map((l, i) => <Text key={`last-${r.name}-${i}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
+                  <Text color={P.dim}>ตอบ: กด ตอบ แล้วพิมพ์ต่อจาก @{r.name} ในช่องพิมพ์ของ master</Text>
+                </Box>
+              )}
+            </Box>
+          )
+        })}
+      </Box>
+    )
+
+    // The parked ideas of every worker's thread, opened from the พักไว้ counter (p). Each is also a
+    // backlog card (rodu, or the repo's .onscope/parked.md) where the map skill parked it.
+    const parkedBox = showParked && (
+      <Box key="parked-list" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1}>
+        <Text bold color={P.text}>พักไว้ {parked} <Text color={P.dim}>ไอเดียที่พักไว้ (เป็นการ์ดใน backlog แล้ว) · p ปิด</Text></Text>
+        {snap.rows.filter(r => r.parkedItems.length).map(r => (
+          <Box key={`parked-${r.name}`} flexDirection="column">
+            <Text color={P.accent}>{r.name}</Text>
+            {r.parkedItems.map((p, i) => <Text key={`parked-${r.name}-${i}`} wrap="wrap" color={P.dim}>  · {p}</Text>)}
           </Box>
         ))}
+        {parked ? null : <Text color={P.dim}>ไม่มีไอเดียที่พักไว้</Text>}
       </Box>
     )
 
@@ -1033,7 +1182,7 @@ export const register: Register = on => {
                   const parkedHere = Math.max(0, ...rows.map(r => r.parked))
                   return (
                     <Box key={`dest-${d}-${dest}`} flexDirection="column">
-                      <Text wrap="truncate-end"><Text color={P.idle}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold color={P.text}>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> 🅿 {parkedHere}</Text> : ''}</Text>
+                      <Text wrap="truncate-end"><Text color={P.idle}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold color={P.text}>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> พัก {parkedHere}</Text> : ''}</Text>
                       {rows.map((r, j) => rowText(r, `${lastDest ? '   ' : '│  '}${j === rows.length - 1 ? '└─ ' : '├─ '}`))}
                     </Box>
                   )
@@ -1056,6 +1205,7 @@ export const register: Register = on => {
           <Text color={P.dim}>{clock(now)}</Text>
         </Box>
         {cockpit}
+        {parkedBox}
         {waitBox}
         {idleBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
@@ -1077,7 +1227,8 @@ export const register: Register = on => {
         {help && (
           <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
             <Text>1-8  ตอบปุ่มในกล่องรอคุณตามลำดับ (คำขออันตรายไม่มีเลข ต้องกดอนุมัติสองครั้ง)</Text>
-            <Text>t b l  สลับต้นไม้ / บอร์ด / ไทม์ไลน์</Text>
+            <Text>t b l  สลับต้นไม้ / บอร์ด / ไทม์ไลน์ · p  รายการพักไว้</Text>
+            <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>Tab  เดินไปตามปุ่ม · Esc  คืนคีย์บอร์ดให้ช่องพิมพ์</Text>
           </Box>

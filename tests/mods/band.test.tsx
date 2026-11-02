@@ -81,6 +81,7 @@ function world(
 }
 
 const SURFACES = ['terminal', 'desktop'] as const
+const GOAL = `🎯 ${[...LONG_DEST].slice(0, 39).join('')}… · `
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
 const bandText = async (ui: { find: (q: { type: 'Text'; text: RegExp }) => Promise<{ text?: string } | undefined> }) =>
   (await ui.find({ type: 'Text', text: /🎯/ }))?.text
@@ -121,7 +122,14 @@ test("the save mark is the time of this session's newest journal file", async ($
   const { clock, statuses } = world(on, base())
   await $.session.start(START)
   await clock.settle()
-  expect(statuses.at(-1)).toBe('💾 14:05')
+  expect(statuses.at(-1)).toBe(`${GOAL}💾 14:05`)
+})
+
+test('outside the master the destination is also in the status line; in the master it is not', async ($, on) => {
+  const one = world(on, base(), { env: { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA } })
+  await $.session.start(START)
+  await one.clock.settle()
+  expect(one.statuses.at(-1)).toBe('💾 14:05')
 })
 
 test('the save mark falls back to an older day when today has no journal yet', async ($, on) => {
@@ -132,7 +140,7 @@ test('the save mark falls back to an older day when today has no journal yet', a
   await clock.settle()
   const d = new Date(YESTERDAY_SAVED)
   expect(d.getHours()).toBe(18) // the fixture time, independent of the reader
-  expect(statuses.at(-1)).toBe('💾 18:00')
+  expect(statuses.at(-1)).toBe(`${GOAL}💾 18:00`)
 })
 
 test('a narrow band shows only the destination, cut to about 40 characters', async ($, on) => {
@@ -323,11 +331,11 @@ test("another session's save does not move this session's save mark", async ($, 
   const { clock, statuses } = world(on, files)
   await $.session.start(START)
   await clock.settle()
-  expect(statuses.at(-1)).toBe('💾 14:05')
+  expect(statuses.at(-1)).toBe(`${GOAL}💾 14:05`)
   files[`${DATA}/domains/shop-demo/journal/2026-10-31-sess-other.md`] = { text: 'more\n', mtimeMs: NOW + 1_000 }
   files[`${DATA}/domains/_unsorted/journal/2026-10-31-sess-other.md`] = { text: 'more\n', mtimeMs: NOW + 2_000 }
   await clock.advance(5_000)
-  expect(statuses.filter(Boolean).every(s => s === '💾 14:05')).toBe(true)
+  expect(statuses.filter(Boolean).every(s => s === `${GOAL}💾 14:05`)).toBe(true)
 })
 
 test("with no thread, the save mark comes only from this session's journal files, in any domain", async ($, on) => {

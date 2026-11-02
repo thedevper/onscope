@@ -19,6 +19,7 @@ export type Thread = {
   check: string
   next: string
   parked: number
+  parkedItems: string[]
   mtimeMs: number
   size: number
 }
@@ -41,6 +42,7 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
       .map(l => l.slice(2).trim())
   const body = fm ? text.slice(text.indexOf('\n---', 3) + 4) : text
   const waiting = field('waiting_on_owner', false)
+  const parked = bullets('Parked').filter(b => !PLACEHOLDER.test(b))
   return {
     id: field('id'),
     title: /^# (.+)$/m.exec(body)?.[1]?.trim() ?? '',
@@ -53,7 +55,8 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
     destination: line('Destination'),
     check: line('Check'),
     next: bullets('Next')[0] ?? '',
-    parked: bullets('Parked').filter(b => !PLACEHOLDER.test(b)).length,
+    parked: parked.length,
+    parkedItems: parked,
   }
 }
 
