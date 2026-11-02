@@ -3,7 +3,7 @@
 // the ON SCOPE strip and the quota header (Svg rings on desktop, text on the terminal).
 //
 // Only a person's press decides. The one function that writes a decision, decide(), is called only
-// from a Button's onPress. No tool is registered, the /master command only opens the pane or sets
+// from a Button's onPress. No tool is registered, the /master-pane command only opens the pane or sets
 // the theme, and no hook or timer writes anything to the queue: tests/mods/master-pane.test.tsx
 // and tests/master-pane-writers.test.mjs hold that. Fails closed: a request that cannot be read
 // or parsed, or has no valid nonce, gets ปฏิเสธ only; a destructive one gets no primary button and
@@ -55,7 +55,7 @@ type View = 't' | 'b' | 'l'
 type Theme = 'default' | 'amber'
 
 // The colours of each theme. Default: theme keys, so the user's light or dark theme applies.
-// Amber (V5 in master-pane.md): one warm hue on every surface, picked with /master theme amber.
+// Amber (V5 in master-pane.md): one warm hue on every surface, picked with /master-pane theme amber.
 const PALETTES = {
   default: { accent: 'permission', ok: 'success', warn: 'warning', bad: 'error', dim: 'subtle', done: 'merged', idle: 'inactive', svg: ['#3fb950', '#d29922', '#f85149', '#8b949e'] },
   amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
@@ -557,21 +557,21 @@ export const register: Register = on => {
   // Matched on isInteractive: the band holds the module's one unmatched session.start hook.
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e)
-    await $.command.register({ name: 'master', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master theme amber|default)', argumentHint: '[theme amber|default]' })
+    await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
     if (await masterData($)) {
       startPolling($)
-      void currentTheme($).then(t => openPane($, t, false)).catch(() => undefined)
+      void currentTheme($).then(t => openPane($, t, true)).catch(() => undefined)
     }
     return started
   })
 
   // Opens the pane, or sets the theme. Nothing else: no argument decides a request.
-  on('command.run', { command: 'master' }, async ($, e) => {
+  on('command.run', { command: 'master-pane' }, async ($, e) => {
     if (!(await masterData($))) return { text: 'onscope: session นี้ไม่ใช่ master (เริ่มด้วยบรรทัดที่ /setup พิมพ์ให้)' }
     startPolling($)
     const words = e.args.trim().split(/\s+/)
     if (words[0] === 'theme') {
-      if (words[1] !== 'amber' && words[1] !== 'default') return { text: 'onscope: ใช้ /master theme amber หรือ /master theme default' }
+      if (words[1] !== 'amber' && words[1] !== 'default') return { text: 'onscope: ใช้ /master-pane theme amber หรือ /master-pane theme default' }
       theme = words[1]
       await $.store.set(THEME_KEY, theme)
       await openPane($, theme, true)

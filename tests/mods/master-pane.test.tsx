@@ -198,7 +198,7 @@ const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
 
 const SURFACES = ['terminal', 'desktop'] as const
 const START = { cwd: '/work/master', surface: 'terminal', isInteractive: true } as const
-const MASTER_CMD = { command: 'master', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+const MASTER_CMD = { command: 'master-pane', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 type Ui = { findAll: (q: { type?: string; key?: string; text?: string | RegExp }) => Promise<{ key?: string; text: string; props: Record<string, unknown> }[]> }
 const texts = async (ui: Ui) => (await ui.findAll({ type: 'Text' })).map(t => t.text).join('\n')
 const buttons = async (ui: Ui) => (await ui.findAll({ type: 'Button' })).filter(b => /^(allow|deny)-/.test(b.key ?? ''))
@@ -666,7 +666,7 @@ test('desktop draws two Svg quota rings; the terminal keeps text meters', async 
   await term.unmount()
 })
 
-test('the amber theme is the owner\'s pick through /master theme, kept in the store', async ($, on) => {
+test('the amber theme is the owner\'s pick through /master-pane theme, kept in the store', async ($, on) => {
   const w = world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('desktop'))

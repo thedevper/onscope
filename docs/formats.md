@@ -274,7 +274,7 @@ Shown only in the master session: `ONSCOPE_MASTER` equals `D` and `ONSCOPE_CLAIM
   - The start time and the thread are read every tick; the branch head, journal and transcript at most every 30 s per worker (`RECHECK_MS`), and afresh before an episode begins; the queue's requests are parsed again only when its listing changes. So a move in those three can take up to 30 s to end an episode.
   - Known limits: a branch head that git packed has no ref file, and a transcript folder Claude Code names differently (a very long path) is not found; both then count only through the other signals. One foreground Bash call writes nothing to these files while it runs, but the Bash tool stops at 10 minutes, below the 15-minute default.
 - **Status line:** `mods/lib/status.ts` composes the plugin's one status line from named parts (band `save`, pane `master`).
-- **`$.store` keys:** `masterPaneQuotaToasts` (quota toasts done, per window, last 40), `masterPaneTheme` (`amber` | `default`, set with `/master theme`), `masterPaneSeenRequests` (request ids already toasted, last 200).
+- **`$.store` keys:** `masterPaneQuotaToasts` (quota toasts done, per window, last 40), `masterPaneTheme` (`amber` | `default`, set with `/master-pane theme`), `masterPaneSeenRequests` (request ids already toasted, last 200).
 
 ## Broker config: broker.json
 Read from the file, never from env (env does not reach hooks in `--bg` sessions). Written only by the owner from a normal session; the master cannot write `D`.
