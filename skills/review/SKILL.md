@@ -5,7 +5,7 @@ description: Review a code change once it is finished in this session, or a diff
 
 # onscope review
 
-Runs once when a code change made in this session is finished, never per turn, and when the user asks for a review of a diff or PR. A master worker runs it before it reports done. Not for questions, explanations, plans or turns that changed no code. Nothing here blocks: findings are fixed or carded, then the work goes on.
+Runs once when a code change made in this session is finished, never per turn, and when the user asks for a review of a diff or PR. A master worker runs it before it reports done. Not for questions or explanations. A finished non-code deliverable (a document, a plan, a script for a clip) gets depth 0: re-read it against the destination, give every fact that changes a source and a date, and say which of drafted / sent / confirmed is true. No code reviewers run. Nothing here blocks: findings are fixed or carded, then the work goes on. Review is one layer, not proof.
 
 ## 1. Destination and diff
 - **Destination:** the one line from the thread (`**Destination:**`) or, without a thread, the task in the user's words.
@@ -18,13 +18,14 @@ Read it from what the diff touches (paths, size, risky areas), never from a scor
 | Depth | When the diff touches | Runs |
 |---|---|---|
 | 0 self-check | docs, comments, config values, a tiny edit with no logic | re-read the diff against the destination; run the touched tests |
-| 1 quick | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent |
-| 2 deep | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review`; the full test suite; the lens agent |
+| 1 quick | a normal code change | `/simplify`, then `/code-review medium`; the related tests; the lens agent; if the repo has a linter or security scanner config, run it on the changed files |
+| 2 deep | production or deploy config, auth, login, sessions, passwords, tokens, money, SQL or other queries built from input, migrations, deletes of user data, or a wide change (more than ~10 files or ~300 lines) | `/simplify`, then `/code-review high`; `/security-review`; the full test suite; the lens agent; if the repo has a linter or security scanner config, run it on the changed files |
 
 Open the report with the depth, by number and name, as its own plain line (no bold or other markup around it): `Review depth <n> (<name>): <the reason, read from the diff>`. Keep that line even in a plain-words reply.
 
 ## 3. Run it
 Do every item the depth row lists. One you skip or cannot run is named in the report as skipped.
+- **Order:** run the check first, then the diff tells (are tests touched? how big is it?), then the lens and prose judgement.
 - **Lens agent** (depths 1 and 2, always): start the `onscope:review-lens` agent with the destination, the depth and the diff command, then do your own pass while it runs. Built-in `/code-review` does not see onscope's rules; the lens carries them (destination fit, test hygiene, least code, truthful report).
 - **Bundled reviewers, in this order, each through the Skill tool:** (1) `simplify`, before you fix anything; (2) `code-review` with args `medium` (depth 1) or `high` (depth 2); (3) `security-review` (depth 2). None is optional: not a small diff, not a fix you already made, not another reviewer having covered it. Skip one only when it is missing from your skill list or its Skill call returned an error. Then quote that error (or "not in my skill list") in the report and do its pass yourself: read every hunk for off-by-one and boundary errors, injection (SQL, shell, path), unchecked input, lost errors and wrong logic.
 - **Tests:** run what the depth says. A test you could not run is reported as not run.

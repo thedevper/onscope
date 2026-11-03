@@ -9,7 +9,7 @@ The owner's standard (2026-11-02), for every repo and for the team to come. Rese
 
 ## Flow: GitHub flow
 - `main` is the one long-lived branch and is always deployable. No `develop`.
-- One task = one branch = one PR. Branch from the latest `main`, merge back into `main` by PR, delete the branch after the merge. Aim for a branch that lives a day or two.
+- One task = one branch = one PR. Branch from the latest `main`, merge back into `main` by PR, delete the branch after the merge. Aim for a branch that lives a day or two. Keep the diff small enough to review in one sitting.
 - Staging is a preview deployment of the branch or PR (Vercel preview, a Cloud Build PR trigger), not a branch.
 - Versioned releases are tags on `main` (`v1.2.3`). A `release/<version>` branch is cut from `main` only when a release needs stabilising or an old version needs a fix; fix on `main` first, then cherry-pick.
 - A repo that still has `develop` is being moved off it: branch from and PR into `develop` there until the owner's migration lands, and say so in the PR.
@@ -31,6 +31,7 @@ The owner's standard (2026-11-02), for every repo and for the team to come. Rese
 
 ## Commits and PRs
 - Conventional Commits, and the commit type matches the branch type: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `ci:` (a `chore/` branch may hold `docs:`, `refactor:` and the like). `!` or a `BREAKING CHANGE:` footer for a breaking change.
+- A non-trivial commit says why, and how it was checked.
 - PR title = the main commit subject. The PR body says what changed, why, and how it was tested.
 - Squash-merge by default, so `main` reads one commit per PR.
 
