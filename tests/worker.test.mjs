@@ -292,6 +292,11 @@ test('--who prints a worker’s current session name by its id, after a resume r
   s.session(process.pid, { sessionId: 'new-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
   assert.equal(run(s, ['--who', 'refund']).stdout, 'demo-api-6f\n');
   assert.match(run(s, ['--who', 'nobody']).stderr, /no worker named nobody/);
+  assert.doesNotMatch(run(s, ['--who', 'refund']).stderr, /also named/);
+  s.session(process.ppid, { sessionId: 'old-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  const twin = run(s, ['--who', 'refund']);
+  assert.equal(twin.stdout, 'demo-api-6f\n');
+  assert.match(twin.stderr, /also named demo-api-6f: session old-refund/);
 });
 
 test('the brief names the fixed master name, not the master session’s current name', () => {

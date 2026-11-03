@@ -248,8 +248,13 @@ try {
     // shop-release reached a stale master name). The master looks a worker up by id before SendMessage.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.who);
     if (!w) fail(`no worker named ${o.who}`);
-    const s = w.session && liveSessions().find((x) => x.sessionId === w.session);
+    const live = liveSessions();
+    const s = w.session && live.find((x) => x.sessionId === w.session);
     if (!s) fail(`worker ${o.who} has no live session${w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
+    // Another live session with the same name makes SendMessage to that name ambiguous (owner 2026-11-03:
+    // two sessions were named old-host-migration, the worker and an old idle one).
+    const twins = live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId);
+    for (const t of twins) process.stderr.write(`also named ${s.name}: session ${t.sessionId} in ${t.cwd} (pid ${t.pid}), not this worker\n`);
     process.stdout.write(`${s.name}\n`);
     process.exit(0);
   }

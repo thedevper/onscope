@@ -59,4 +59,5 @@ JSON
 
 ## Tune notes
 - 2026-11-01: first version (depths from the v1 design, two lenses plus rules carried by the lens agent).
+- 2026-11-03: from the 8 `missed` in the log, all at depth 2 (so no depth change): the lens gets a guards lens (each guard proven against a bad and a good input; allowlists scoped to the finding), a ci-and-deploy lens (versions checked to exist; triggers scoped), independent evidence in truthful-report, and literal-mirroring tests in test-hygiene.
 - 2026-11-01: beyond the design. Depth 2 also covers deploy config, sessions, passwords, tokens, queries built from input and deletes of user data, and "wide" is ~10 files or ~300 lines. The lens has 5 lenses (destination, test hygiene, least code, truthful report, bugs on the way), not 2. Why: the review-lens needs the rules /code-review cannot see (S9). `/security-review` runs at every depth 2, as the design says.

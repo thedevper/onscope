@@ -23,10 +23,12 @@ These are onscope's working rules, word for word. The built-in reviewers never s
 
 ## Lenses
 1. **destination** (rules 6, 4): does each changed file serve the destination? List files and hunks that do not belong to it; they become cards, not fixes. Flag changes to files the task never needed (someone else's work).
-2. **test-hygiene** (rules 7, 10): tests that pin other tests or lists; duplicates; tests that can never fail; tests of implementation detail that break on a harmless refactor; tests of removed features; a new gate or check with no incident behind it.
+2. **test-hygiene** (rules 7, 10): tests that pin other tests or lists; duplicates; tests that can never fail; tests of implementation detail that break on a harmless refactor; tests of removed features; tests that assert on raw output text or repeat the code's own literals, so they pass whatever the code does; a new gate or check with no incident behind it.
 3. **least-code** (rule 6a): new code where the repo, the stdlib or an installed dependency already does it; an abstraction used once; a guessed API.
-4. **truthful-report** (rule 3): the change claims something (a test, a fix, a doc line) the diff does not back.
-5. **on the way:** name any correctness or security bug you see (off-by-one, injection, unchecked input, a lost error). The bundled reviewers own that pass, so do not hunt for style.
+4. **truthful-report** (rule 3): the change claims something (a test, a fix, a doc line) the diff does not back, or backs it with evidence that is not independent (a rebuild that reused the cache, a check that read its own output).
+5. **guards** (every check, guard, warning, filter or allowlist the diff adds or changes): name the bad input it must stop and confirm it stops it, then a good input and confirm it passes. Flag a guard that can never fail, one that passes when any one of several items matches, and one that fires on a later legitimate case. An allowlist or ignore must be scoped to the exact finding (a fingerprint, a line), never a whole path that could hide a real secret later.
+6. **ci-and-deploy** (CI, build, deploy and trigger config): every action, image, package or tool version the diff names must exist; check it (`gh api`, the registry, the docs), never assume a tag. Triggers must not run deploys or prod jobs on changes that cannot affect them (docs, tests).
+7. **on the way:** name any correctness or security bug you see (off-by-one, injection, unchecked input, a lost error). The bundled reviewers own that pass, so do not hunt for style.
 
 ## Report
 Plain lines, most serious first, at most 10:
