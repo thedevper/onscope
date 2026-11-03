@@ -55,15 +55,17 @@ row('B2', 'rules page', '≤ 6,500 chars', String(rulesChars), rulesChars <= 650
 // items) and return the memory part it injects after the rules.
 function resumeText() {
   if (!existsSync(join(root, 'scripts/session-start.mjs'))) return null;
-  const tmp = mkdtempSync(join(tmpdir(), 'onscope-b3-'));
+  const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'onscope-b3-'))); // one form of the path throughout
   try {
+    // The bound folder is never made: the resume still finds the domain (real() resolves a missing folder), and
+    // session-start's scan spawn fails on the missing cwd (ENOENT, caught there), so no scan runs. A scan of a real
+    // folder would log into this fixture after the cleanup below removed it: a leftover folder every run.
     const repo = join(tmp, 'repo');
     const dom = join(tmp, 'config', 'onscope', 'domains', 'demo');
     for (const d of ['threads', 'journal', 'nodes']) mkdirSync(join(dom, d), { recursive: true });
-    mkdirSync(repo);
     const t = (n) => 'ที่'.repeat(n);
     const day = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 10);
-    writeFileSync(join(dom, 'domain.md'), `---\nname: demo\nkind: tech\nfolders:\n  - ${realpathSync.native(repo)}\n---\n`);
+    writeFileSync(join(dom, 'domain.md'), `---\nname: demo\nkind: tech\nfolders:\n  - ${repo}\n---\n`);
     writeFileSync(join(dom, 'threads', 'big.md'), `---\nstatus: in-progress\nupdated: 2026-01-01T00:00\n---\n# big\n**Destination:** ${t(900)}\n\n## Next\n- ${t(900)}\n`);
     writeFileSync(join(dom, 'journal', '2026-01-01-old.md'), `10:00 stop    ${t(300)}\n`.repeat(20));
     writeFileSync(join(dom, 'inbox.md'), Array.from({ length: 20 }, (_, i) => `- id: 2026-01-01-${i}\n  kind: fact\n  node: a:b\n  text: ${t(300)}\n  asked_by: [x]\n`).join(''));

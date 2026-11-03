@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -11,6 +11,19 @@ test('prints the B1-B7 table for this repo and exits 0', () => {
   assert.match(res.stdout, /^B4 .*✅/m); // not the real count: a hook change must not break this test (rule 10)
   // Raised from 3,000 on 2026-11-02 (a full Thai resume costs about 1,400 tokens) and to 4,500 on 2026-11-04 (the 0.2.0 rules page).
   assert.match(res.stdout, /^B1 +startup context +≤ 4,500 tokens/m);
+});
+
+test('B3 is measured and leaves no fixture folder behind, not even one a late scan writes into', () => {
+  // budget-check makes its B3 fixture in the temp dir; TMPDIR points that at a folder this test owns.
+  const tmp = tempDir();
+  const res = run('scripts/budget-check.mjs', { env: { HOME: tempDir(), TMPDIR: tmp } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^B3 +resume injection +≤ 2,000 chars +[1-9]\d* /m, 'B3 still measures the resume');
+  // A scan spawned by the fixture's session-start would recreate the folder when it logs, after the cleanup.
+  // Wait 1 s (before the fix the leftover showed 26-39 ms after exit): a slower machine can only make this miss
+  // a late write, a false pass, never fail wrongly.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+  assert.deepEqual(readdirSync(tmp).filter((n) => n.startsWith('onscope-b3-')), []);
 });
 
 test('over-budget numbers warn and still exit 0', () => {
