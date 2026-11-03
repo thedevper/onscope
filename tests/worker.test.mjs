@@ -285,6 +285,24 @@ test('--bind ties a worker left with session null to the live session of its nam
   assert.ok(existsSync(join(s.data, 'sessions', 'live-refund')), 'the broker marker');
 });
 
+test('--rebrief rewrites a running worker’s brief from the current template and keeps its destination', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const file = workers(s)[0].brief;
+  const old = readFileSync(file, 'utf8');
+  writeFileSync(file, old.replace(/\*\*Your destination moves with the talk\.\*\*[^\n]*\n/, ''));
+  const res = run(s, ['--rebrief', 'all']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /refund: brief rewritten; no live session/);
+  const now = readFileSync(file, 'utf8');
+  assert.match(now, /Your destination moves with the talk/);
+  assert.match(now, /at your start: /);
+  assert.equal(/Work on branch (\S+)/.exec(now)[1], /Work on branch (\S+)/.exec(old)[1]);
+  s.session(process.pid, { sessionId: workers(s)[0].session, cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  assert.match(run(s, ['--rebrief', 'refund']).stdout, /SendMessage to "demo-api-6f"/);
+  assert.notEqual(run(s, ['--rebrief', 'nobody']).code, 0);
+});
+
 test('--who prints a worker’s current session name by its id, after a resume renamed it', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);

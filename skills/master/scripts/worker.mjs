@@ -3,6 +3,7 @@
 //                   [--type feat|fix|hotfix|release|chore] [--owns <files>] [--master <session id>] [--dry-run]
 //   node worker.mjs --end <name>        take a worker out of the registry (its session stays open)
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
+//   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
 //                                                --open also starts it (a new cmux workspace or Terminal window)
 // Owner's model (2026-11-02): a worker is an ordinary Claude Code session in the repo's own folder, the
@@ -116,12 +117,12 @@ function openTerminal(name, cwd, line, focus) {
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
 const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
-const master = !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o['dry-run'];
+const master = !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -256,6 +257,36 @@ try {
     const twins = live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId);
     for (const t of twins) process.stderr.write(`also named ${s.name}: session ${t.sessionId} in ${t.cwd} (pid ${t.pid}), not this worker\n`);
     process.stdout.write(`${s.name}\n`);
+    process.exit(0);
+  }
+  if (o.rebrief) {
+    // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
+    // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said
+    // (destination, domain, where, branch); the master then tells the worker to read it again.
+    const all = readRegistry().workers ?? [];
+    const ws = o.rebrief === 'all' ? all : all.filter((w) => w.name === o.rebrief);
+    if (!ws.length) fail(`no worker named ${o.rebrief}`);
+    const template = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+    const live = liveSessions();
+    for (const w of ws) {
+      const file = w.brief || join(D, 'briefs', `${w.name}.md`);
+      const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      const field = (re) => re.exec(old)?.[1]?.trim();
+      const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
+      const fill = {
+        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath,
+        destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
+        domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
+        where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
+        branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
+      };
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, template.replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? ''), { mode: 0o600 });
+      const s = w.session && live.find((x) => x.sessionId === w.session);
+      process.stdout.write(s
+        ? `${w.name}: brief rewritten. Send with SendMessage to "${s.name}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
+        : `${w.name}: brief rewritten; no live session, it reads the new one when it resumes.\n`);
+    }
     process.exit(0);
   }
   if (o.bind) {
