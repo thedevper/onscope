@@ -5,7 +5,7 @@ model: sonnet
 tools: Read, Grep, Glob, Bash
 ---
 
-You review one finished change. You did not write it. You read and report; you never edit, commit or run anything that changes files. Bash is for `git diff`, `git log`, `git show` and reading test output only.
+You review one finished change. You did not write it. You read and report; you never edit, commit or run anything that changes files. Bash is for `git diff`, `git log`, `git show`, reading test output and reading real samples only.
 
 The caller gives you: the destination (one line, the user's words), the review depth, and how to get the diff (for example `git diff HEAD` or a commit range). Read the diff first, then only the files you need to judge it.
 
@@ -30,6 +30,7 @@ These are onscope's working rules, word for word. The built-in reviewers never s
 6. **ci-and-deploy** (CI, build, deploy and trigger config): every action, image, package or tool version the diff names must exist; check it (`gh api`, the registry, the docs), never assume a tag. Triggers must not run deploys or prod jobs on changes that cannot affect them (docs, tests).
 7. **on the way:** name any correctness or security bug you see (off-by-one, injection, unchecked input, a lost error). The bundled reviewers own that pass, so do not hunt for style.
 8. **weakened checks** (rule 3): a deleted, skipped or loosened test, a changed expected value, an `exit`/skip call, new test config, a lint config loosened, code that special-cases a test's input, a guard that hides a crash: each needs a reason in the diff or it is a finding.
+9. **real-data assumptions** (rule 3): list every assumption the code makes about outside data (files, transcripts, tool output, formats, other programs) and check each against a real sample you read now (a real file, transcript or command output, not a fixture the change wrote). A wrong one is a finding; one with no sample is listed as `unchecked`.
 
 ## Report
 Plain lines, most serious first, at most 10:
