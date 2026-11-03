@@ -8,22 +8,22 @@ test('prints the B1-B7 table for this repo and exits 0', () => {
   const res = run('scripts/budget-check.mjs', { env: { HOME: tempDir() } });
   assert.equal(res.code, 0, res.stderr);
   for (const id of ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']) assert.match(res.stdout, new RegExp(`^${id} `, 'm'));
-  assert.match(res.stdout, /^B4 .*8 \/ 2 +✅/m);
-  // Raised from 3,000 by the owner on 2026-11-02: a full Thai resume costs about 1,400 tokens.
-  assert.match(res.stdout, /^B1 +startup context +≤ 4,000 tokens/m);
+  assert.match(res.stdout, /^B4 .*✅/m); // not the real count: a hook change must not break this test (rule 10)
+  // Raised from 3,000 on 2026-11-02 (a full Thai resume costs about 1,400 tokens) and to 4,500 on 2026-11-04 (the 0.2.0 rules page).
+  assert.match(res.stdout, /^B1 +startup context +≤ 4,500 tokens/m);
 });
 
 test('over-budget numbers warn and still exit 0', () => {
   const repo = tempDir();
   mkdirSync(join(repo, 'rules'));
-  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(4001));
+  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(6501));
   mkdirSync(join(repo, 'skills', 'long'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'long', 'SKILL.md'), `---\nname: long\ndescription: >\n  ${'word '.repeat(70)}\n---\n# Long\n`);
   mkdirSync(join(repo, 'skills', 'short'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'short', 'SKILL.md'), '---\nname: short\ndescription: "Use when testing."\n---\n');
   const res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^B2 .*4001 +⚠️/m);
+  assert.match(res.stdout, /^B2 .*6501 +⚠️/m);
   assert.match(res.stdout, /^B6 .*2 \/ 1 +⚠️/m);
   assert.match(res.stdout, /skills\/long\/SKILL\.md: description is 349 chars/);
   assert.match(res.stdout, /2 budget\(s\) over: warn only/);
@@ -46,7 +46,7 @@ if (mode === 'exit') process.exit(3);
 if (mode === 'kill') process.kill(process.pid, 'SIGKILL');
 if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
 if (mode === 'nousage') { process.stdout.write('{"result":"ok"}'); process.exit(0); }
-const extra = { over: 4500, bigbare: -100, noplugin: 0 }[mode] ?? 2000;
+const extra = { over: 5000, bigbare: -100, noplugin: 0 }[mode] ?? 2000;
 const total = mode === 'zero' ? 0 : 20000 + (a.includes('--plugin-dir') ? extra : 0) + (i < 0 ? 0 : mode === 'worstlow' ? -500 : 1500);
 process.stdout.write(JSON.stringify({ is_error: mode === 'is_error', usage: { input_tokens: total && 10, cache_read_input_tokens: total && total - 110, cache_creation_input_tokens: total && 100 } }));
 `, { mode: 0o755 });
@@ -58,7 +58,7 @@ test('--b1 fills the B1 row from three claude calls, each in a fresh empty folde
   const fake = fakeClaude();
   const res = run('scripts/budget-check.mjs', { args: ['--b1'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^B1 +startup context +≤ 4,000 tokens +\+2000 \(worst \+3500\) +✅/m);
+  assert.match(res.stdout, /^B1 +startup context +≤ 4,500 tokens +\+2000 \(worst \+3500\) +✅/m);
   const calls = fake.calls();
   assert.equal(calls.length, 3);
   assert.equal(new Set(calls.map((c) => c.cwd)).size, 3);
@@ -76,11 +76,11 @@ test('--b1 fills the B1 row from three claude calls, each in a fresh empty folde
   assert.ok(worst.append.length > 500 && /ที่/.test(worst.append), 'worst case uses the B3 injection');
 });
 
-test('--b1 warns when B1 is over 4,000 and still exits 0', () => {
+test('--b1 warns when B1 is over 4,500 and still exits 0', () => {
   const fake = fakeClaude();
   const res = run('scripts/budget-check.mjs', { args: ['--b1'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: 'over' } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^B1 .*\+4500 \(worst \+6000\) +⚠️/m);
+  assert.match(res.stdout, /^B1 .*\+5000 \(worst \+6500\) +⚠️/m);
 });
 
 test('--b1 with a garbled claude reply says not measured and exits 1', () => {

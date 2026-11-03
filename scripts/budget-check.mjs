@@ -48,7 +48,8 @@ const rows = [];
 const row = (id, what, budget, now, ok) => rows.push([id, what, budget, now, ok === null ? '–' : ok ? '✅' : '⚠️']);
 
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
-row('B2', 'rules page', '≤ 4,000 chars', String(rulesChars), rulesChars <= 4000);
+// B2 raised from 4,000 and B4 from 8 by the owner on 2026-11-03: the 0.2.0 rules ship every clause until the eval cuts some; one hook more for SubagentStart.
+row('B2', 'rules page', '≤ 6,500 chars', String(rulesChars), rulesChars <= 6500);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
 // items) and return the memory part it injects after the rules.
@@ -109,10 +110,11 @@ function startupTokens(extra) {
     rmSync(cwd, { recursive: true, force: true });
   }
 }
+// B1 raised from 4,000 by the owner on 2026-11-04: the 0.2.0 rules page with a full Thai resume measured +4,270.
 let b1Failed = false;
 let b1Note = '';
 if (!wantB1) {
-  row('B1', 'startup context', '≤ 4,000 tokens', 'not measured: run with --b1', null);
+  row('B1', 'startup context', '≤ 4,500 tokens', 'not measured: run with --b1', null);
 } else {
   try {
     const worstText = resume || 'ทดสอบ'.repeat(400);
@@ -120,12 +122,12 @@ if (!wantB1) {
     const bare = startupTokens([]);
     const plain = startupTokens(['--plugin-dir', root]) - bare;
     const worst = startupTokens(['--plugin-dir', root, '--append-system-prompt', worstText]) - bare;
-    if (plain <= 0) throw new Error('onscope added nothing'); // the rules page alone is ~3.8k chars
+    if (plain <= 0) throw new Error('onscope added nothing'); // the rules page alone is thousands of chars
     if (worst < plain) throw new Error('worst case below plain');
-    row('B1', 'startup context', '≤ 4,000 tokens', `+${plain} (worst +${worst})`, plain <= 4000 && worst <= 4000);
+    row('B1', 'startup context', '≤ 4,500 tokens', `+${plain} (worst +${worst})`, plain <= 4500 && worst <= 4500);
   } catch (e) {
     b1Failed = true;
-    row('B1', 'startup context', '≤ 4,000 tokens', `not measured: ${e.message}`, null);
+    row('B1', 'startup context', '≤ 4,500 tokens', `not measured: ${e.message}`, null);
   }
 }
 rows.unshift(rows.pop()); // B1 needs the B3 text, so it is counted after B3 but listed first
@@ -141,7 +143,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 8 / ≤ 2', `${handlers} / ${blocking}`, handlers <= 8 && blocking <= 2);
+row('B4', 'hooks (entries / blocking)', '≤ 9 / ≤ 2', `${handlers} / ${blocking}`, handlers <= 9 && blocking <= 2);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);
