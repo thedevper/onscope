@@ -138,7 +138,7 @@ test('thread --waiting takes every open question at once, joined by ;; on the on
 test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
   const { map, ok, dom } = setup();
   ok(['init', 'shop-demo']);
-  const q = `${'ย้าย cron jobs เข้า app หรือไม่ '.repeat(10)}[A: ${'bots อยู่ blog ต่อ '.repeat(5)}| B: ${'ยกเลิกการย้ายทั้งหมด '.repeat(5)}]`;
+  const q = `${'ย้าย cron jobs เข้า api หรือไม่ '.repeat(10)}[A: ${'jobs อยู่ worker ต่อ '.repeat(5)}| B: ${'ยกเลิกการย้ายทั้งหมด '.repeat(5)}]`;
   assert.ok(q.length > 300 && q.length < 1200);
   ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', q, '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), new RegExp(`^waiting_on_owner: ${q.trim().replace(/[[\]|]/g, '\\$&')}$`, 'm'));

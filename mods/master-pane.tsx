@@ -174,7 +174,7 @@ async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | st
   try {
     const reg = JSON.parse(text) as { workers?: unknown }
     if (!Array.isArray(reg.workers)) return 'workers.json เสียรูป'
-    // A thread written without its "thread:" prefix is the same thread (old-host-migration, 2026-11-03:
+    // A thread written without its "thread:" prefix is the same thread (2026-11-03:
     // its question showed as a closed session's, with no buttons).
     return reg.workers.filter((w): w is Worker => Boolean(w) && typeof (w as Worker).name === 'string')
       .map(w => (typeof w.thread === 'string' && w.thread && !w.thread.startsWith('thread:') ? { ...w, thread: `thread:${w.thread}` } : w))
@@ -266,7 +266,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       // No session in the registry, but a live one of its name: a start that was cut off (ผูก session).
       unbound: !w.session && live.list.some(a => a.name === w.name),
       // Done in its thread, still a worker 10 minutes on: its report never reached the master (owner
-      // 2026-11-03: a renamed master lost shop-release's report). Minutes since the thread last changed.
+      // 2026-11-03: a renamed master lost a worker's report). Minutes since the thread last changed.
       unreported: unreportedFor(w, thread, now),
     }
   })

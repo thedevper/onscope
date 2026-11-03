@@ -344,7 +344,7 @@ function setUnlocked(args, write, key) {
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
     if (!write) {
       // A master or worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes
-      // that is dropped: say so at once (2026-11-03: blog-mono asked the owner twice, and blamed a
+      // that is dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a
       // message that came in between).
       if (loosens && orchestrated(process.env.CLAUDE_CODE_SESSION_ID)) {
         console.log(`\nNothing written. This session is the onscope master or one of its workers, and a yes typed here never confirms a switch. Ask the owner to say it in a session of their own that is not the master or a worker, for example: "${line} ${value} for ${scope}".\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);

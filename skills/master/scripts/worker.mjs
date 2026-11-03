@@ -245,14 +245,14 @@ try {
   }
   if (o.who) {
     // A session's name changes when it is resumed without --name; its id does not (owner 2026-11-03:
-    // shop-release reached a stale master name). The master looks a worker up by id before SendMessage.
+    // a worker reached a stale master name). The master looks a worker up by id before SendMessage.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.who);
     if (!w) fail(`no worker named ${o.who}`);
     const live = liveSessions();
     const s = w.session && live.find((x) => x.sessionId === w.session);
     if (!s) fail(`worker ${o.who} has no live session${w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
     // Another live session with the same name makes SendMessage to that name ambiguous (owner 2026-11-03:
-    // two sessions were named old-host-migration, the worker and an old idle one).
+    // two sessions shared one name, the worker and an old idle one).
     const twins = live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId);
     for (const t of twins) process.stderr.write(`also named ${s.name}: session ${t.sessionId} in ${t.cwd} (pid ${t.pid}), not this worker\n`);
     process.stdout.write(`${s.name}\n`);
@@ -260,7 +260,7 @@ try {
   }
   if (o.bind) {
     // A worker whose start was cut off keeps session null while its session runs (owner 2026-11-03:
-    // shop-mono showed as not running). Bind it to the live session of the same name in its folder.
+    // a worker showed as not running). Bind it to the live session of the same name in its folder.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.bind);
     if (!w) fail(`no worker named ${o.bind}`);
     const live = liveSessions().filter((s) => s.name === o.bind && [w.worktree, w.repoPath].some((d) => d && sameDir(s.cwd, real(d))));

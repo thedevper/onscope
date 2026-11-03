@@ -1769,6 +1769,6 @@ test('ON SCOPE: absolute owns globs match the edited path as recorded; prose in 
   const edits = ['/work/acme/shop/apps/web/page.tsx', '/work/acme/shop-admin/src/x.ts']
   const s = scopeOf('shop-mono', '/work/acme/shop/** (new repo only)', '/work/acme/shop-admin', edits)
   expect(s).toEqual({ name: 'shop-mono', owns: true, edited: 2, inside: 1, outside: ['src/x.ts'] })
-  expect(scopeOf('tb', 'blog repo', '/work/tb', edits).owns).toBe(false)
+  expect(scopeOf('blog', 'blog repo', '/work/blog', edits).owns).toBe(false)
   expect(scopeOf('w', 'handlers/refunds/**, README.md', '/work/a', ['/work/a/handlers/refunds/x.ts', '/work/a/README.md']).inside).toBe(2)
 })
