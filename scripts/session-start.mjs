@@ -1,13 +1,28 @@
 // SessionStart hook: inject onscope's rules page, then the memory part (resume + expiring facts, ≤2,000 chars).
+// With --subagent (the SubagentStart hook) it prints only the short subagent block: no claim, memory or scan.
 // It reads and never writes (domain-map-examples.md). A broken memory file, or a memory scan past its
 // deadline, never stops the rules: the memory part is skipped instead.
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
 import { pluginRoot } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
+
+// Ledger §2.1: only the lensed rules a subagent can act on; plugin tool hooks already carry the hard lines into it.
+const SUBAGENT = `You are a subagent; you report to the session that started you, not to the user.
+- Report truthfully: say what failed, was skipped or is unchecked. "Done" only after it ran. (rule 3)
+- Don't touch others' work: no reset or stash over it, no \`add -A\`, no force push. (rule 4)
+- Least code, with its floor: where input crosses a boundary, check it is validated and add the check if missing; never cut data-loss handling or anything asked for. (rule 6a)
+- Never weaken a check to make it pass, and never special-case the test's input; if it cannot pass honestly, say so.
+- Your last message is your result.`;
+if (process.argv.includes('--subagent')) {
+  await readStdin(); // drained, so the hook's writer never meets a closed pipe
+  // writeSync: process.stdout to a pipe is async on macOS, so an exit right after write() could cut it.
+  writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: SUBAGENT } }));
+  process.exit(0);
+}
 
 const RESUME_MAX = 2000; // budget B3, in units (S.units: non-Latin characters count 2), measured on the whole memory part
 const deadline = Date.now() + Number(process.env.ONSCOPE_MEMORY_MS ?? 2000);
@@ -45,7 +60,11 @@ function resume({ cwd, session_id }) {
     }
   }
   tick();
-  const exp = S.expiringFacts(7, undefined, tick);
+  // Only the facts of this folder's and session's domains, in a fixed order, so the same memory prints the same block.
+  const key = (f) => [f.until, f.domain, f.node, f.text].join('\0');
+  const exp = (domains.size ? S.expiringFacts(7, undefined, tick) : [])
+    .filter((f) => domains.has(f.domain))
+    .sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)); // code units, not the locale
   if (exp.length) out.push('Facts expiring within 7 days (offer: renew / let expire):', ...exp.map((f) => `- [${f.domain}] ${f.node}: ${cut(f.text, 140)} (ends ${f.until})`));
   if (!out.length) return '';
   const mapCmd = `node "${join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')}"`;

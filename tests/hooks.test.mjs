@@ -27,7 +27,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 8 planned entries', () => {
+test('hooks.json holds the 9 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -38,6 +38,7 @@ test('hooks.json holds the 8 planned entries', () => {
       'SessionEnd:scripts/journal.mjs',
       'SessionStart:scripts/session-start.mjs',
       'Stop:scripts/journal.mjs',
+      'SubagentStart:scripts/session-start.mjs',
       'UserPromptSubmit:scripts/journal.mjs',
     ],
   );

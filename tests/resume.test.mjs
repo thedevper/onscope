@@ -63,10 +63,10 @@ test('resume names the open thread, its next step and the journal tail, and says
   assert.doesNotMatch(mem, /nothing|stale next/, 'only the latest open thread');
 });
 
-test('facts expiring within 7 days are listed, from any domain; struck, open and later ones are not', () => {
-  const { dom, start, home } = world();
+test('facts expiring within 7 days are listed; struck, open and later ones are not', () => {
+  const { dom, start } = world();
   writeFileSync(dom('nodes', 'shop-x.md'), `---\nid: shop:x\ntype: shop\ndomain: shop-demo\naliases: []\nlinks: []\n---\n# x\n\n## Facts\n- [2026-10-28 → ${day(5)}] commission 12% until the end of the month\n  source: chat\n- [2026-10-28 → ${day(20)}] later promo\n  source: chat\n- [2026-10-28 → ] open fact\n  source: chat\n- [2026-10-28 → ${day(2)}] ~~struck fact~~\n  source: chat\n- [2026-10-28 → ${day(-1)}] yesterday fact\n  source: chat\n`);
-  const mem = start({ cwd: home });
+  const mem = start();
   assert.match(mem, new RegExp(`commission 12% until the end of the month.*${day(5)}`));
   assert.doesNotMatch(mem, /later promo|open fact|struck fact|yesterday fact/);
 });
