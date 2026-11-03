@@ -78,9 +78,14 @@ const inFlight = new Set<string>() // stems whose press is still being handled
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 // `${worker}\n${question}` -> the choice typed and sent to that worker, until its question changes.
-// An answered question leaves the รอคุณ box; it comes back when the answer is found still sitting in
-// the worker's prompt (a hook there held the Enter), checked once STUCK_MS after the send.
-type Sent = { text: string; at: number; ws: string; panel: string; stuck?: boolean; checked?: boolean }
+// An answered question leaves the รอคุณ box; from STUCK_MS after the send it comes back until the
+// answer is found in the worker's transcript (2026-11-04: an Enter pressed while the worker was mid-turn
+// left the answer in its prompt for an hour, and one look at the screen 5 s on had called it sent).
+// seen: true found there (never looked for again), false not found or its Enter failed (shown with
+// ส่งซ้ำ), unset not looked for yet.
+type Sent = { text: string; at: number; ws: string; panel: string; seen?: boolean }
+// answered key -> when its transcript was last read; kept out of the store, which it would rewrite every 5 s
+const lookedAt = new Map<string, number>()
 const answered = new Map<string, Sent>()
 // `${worker}\n${question}` -> the choice picked while other questions of that worker are still open:
 // all go in one message once every one has its choice (owner 2026-11-03: a worker started on the first
@@ -485,35 +490,77 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // always name it: the worker must know what to drop or park.
   const one = (x: Question, o: string) => (mine.length > 1 || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
   const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
+  const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
   const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
-  const sent = { exitCode: entered ? 0 : 1 }
   if (at?.panel && pasted) {
-    const now = await $.clock.now()
     for (const x of mine.length > 1 ? mine : [q]) {
-      answered.set(keyOf(x), { text, at: now, ws: at.ws, panel: at.panel, stuck: sent?.exitCode !== 0, checked: sent?.exitCode !== 0 })
+      answered.set(keyOf(x), { text, at: now, ws: at.ws, panel: at.panel, ...(entered ? {} : { seen: false }) })
       drafts.delete(keyOf(x))
     }
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    $.ui.toast(sent?.exitCode === 0 ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
+    $.ui.toast(entered ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
   const copied = await $.ui.copy({ text, surface })
   $.ui.toast(`onscope: ${to ? 'ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (มีข้อความค้างอยู่?)' : `หา session ของ ${q.worker} ใน cmux ไม่เจอ`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
 }
 
-// Is the answer still in the worker's prompt box (the `❯` line)? A long one wraps, so its start is enough.
-async function stillInPrompt($: EngineInterface, s: Sent): Promise<boolean> {
-  const r = await $.process.run(['cmux', 'read-screen', '--workspace', s.ws, '--surface', s.panel], { timeoutMs: 3_000 }).catch(() => undefined)
-  const prompt = r?.exitCode === 0 ? r.stdout.split('\n').filter(l => l.startsWith('❯')).at(-1) : undefined
-  return Boolean(prompt?.includes(s.text.slice(0, 20)))
+// Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
+// queued while the worker was busy (a queued one is written at once as an enqueue), as the whole message
+// stamped since `at` (read before the paste). A tool result that
+// quotes it (the worker reading its thread, whose choices hold the same words) does not count.
+async function delivered($: EngineInterface, worker: string, s: Sent): Promise<boolean> {
+  const tail = await transcriptTail($, worker)
+  if (!tail) return false
+  const raw = JSON.stringify(s.text.trim()).slice(1, -1) // as the transcript's JSON writes it
+  return tail.split('\n').some(line => {
+    if (!line.includes(raw)) return false
+    let e: { type?: string; operation?: string; timestamp?: string; content?: unknown; message?: { content?: unknown } }
+    try {
+      e = JSON.parse(line)
+    } catch {
+      return false
+    }
+    if (!(Date.parse(e.timestamp ?? '') >= s.at)) return false
+    const c = e.type === 'queue-operation' && e.operation === 'enqueue' ? e.content : e.type === 'user' ? e.message?.content : undefined
+    const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
+    // A long paste is kept wrapped: `<pasted_content id="…">\n…\n</pasted_content id="…">` (a queued one is not).
+    const unwrapped = text.trim().replace(/^<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">$/, '$1')
+    return unwrapped.trim() === s.text.trim() // the whole message: a bare `push` is not `ไม่ push`
+  })
+}
+
+// Each answer not yet seen in its worker's transcript is looked for every STUCK_MS from the send, by the
+// poll as well as a draw: a pane left open and unchanged, or closed, still brings its question back
+// (and the status line counts it). True when one changed.
+async function lookForAnswers($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+  let changed = false
+  for (const [k, s] of answered) {
+    if (s.seen || now - Math.max(s.at, lookedAt.get(k) ?? 0) < STUCK_MS) continue
+    lookedAt.set(k, now)
+    const seen = await delivered($, k.slice(0, k.indexOf('\n')), s)
+    if (seen === s.seen) continue
+    answered.set(k, { ...s, seen })
+    changed = true
+  }
+  if (changed) {
+    await keepAnswers($)
+    $.ui.invalidate('ui.render')
+  }
+  return changed
 }
 
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
 async function resend($: EngineInterface, key: string, worker: string) {
   const s = answered.get(key)
   const sent = s ? await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  if (s && sent?.exitCode === 0) for (const [k, v] of answered) if (v.panel === s.panel && v.text === s.text) answered.set(k, { ...v, at: await $.clock.now(), stuck: false, checked: false })
+  // `at` stays the first send's time: an answer that landed late, before this press, still counts.
+  if (s && sent?.exitCode === 0) for (const [k, v] of answered) if (v.panel === s.panel && v.text === s.text) {
+    answered.set(k, { ...v, seen: undefined })
+    lookedAt.set(k, await $.clock.now())
+  }
   await keepAnswers($)
   $.ui.invalidate('ui.render')
   $.ui.toast(sent?.exitCode === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
@@ -575,18 +622,25 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
 // transcript runs to many MB and $.fs.read stops at 4 MiB. A message is the text blocks of the last
 // assistant entry that has text, joined with the earlier blocks of that same message.
 const TAIL_BYTES = 3_000_000
-async function lastMessage($: EngineInterface, worker: string): Promise<string> {
+// The tail of a running worker's transcript: null with no running session, undefined with no transcript.
+async function transcriptTail($: EngineInterface, worker: string): Promise<string | null | undefined> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
   const agent = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session) : undefined
-  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return 'อ่านไม่ได้: ไม่พบ session ของ worker นี้ที่ยังรันอยู่'
+  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return null
   const path = `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
   const r = await $.process.run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], { timeoutMs: 5_000 }).catch(() => undefined)
-  if (r?.exitCode !== 0) return 'อ่านไม่ได้: ไม่พบ transcript ของ worker นี้'
+  return r?.exitCode === 0 ? r.stdout : undefined
+}
+
+async function lastMessage($: EngineInterface, worker: string): Promise<string> {
+  const tail = await transcriptTail($, worker)
+  if (tail === null) return 'อ่านไม่ได้: ไม่พบ session ของ worker นี้ที่ยังรันอยู่'
+  if (tail === undefined) return 'อ่านไม่ได้: ไม่พบ transcript ของ worker นี้'
   let id: string | undefined
   const parts: string[] = []
-  for (const line of r.stdout.split('\n').reverse()) {
+  for (const line of tail.split('\n').reverse()) {
     let entry: { type?: string; message?: { id?: string; content?: unknown } }
     try {
       entry = JSON.parse(line)
@@ -914,7 +968,8 @@ async function tickNow($: EngineInterface) {
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
-  const sentTo = new Set([...answered].filter(([, s]) => !s.stuck).map(([k]) => k.slice(0, k.indexOf('\n'))))
+  await lookForAnswers($)
+  const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => k.slice(0, k.indexOf('\n'))))
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
   const clock = await $.clock.now()
   const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
@@ -1054,18 +1109,12 @@ export const register: Register = on => {
     const width = e.props.bodyColumns
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
-    // unless its answer is still sitting in the worker's prompt. Answers to questions gone are dropped.
+    // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
     const live = new Set(snap.questions.map(keyOf))
     const before = `${answered.size} ${drafts.size}`
-    let checked = false
-    for (const m of [answered, drafts]) for (const k of m.keys()) if (!live.has(k)) m.delete(k)
-    for (const [k, s] of answered) {
-      if (s.checked || now - s.at < STUCK_MS) continue
-      answered.set(k, { ...s, checked: true, stuck: await stillInPrompt($, s) })
-      checked = true
-    }
-    if (checked || before !== `${answered.size} ${drafts.size}`) await keepAnswers($)
-    const asked = snap.questions.filter(q => answered.get(keyOf(q))?.stuck !== false)
+    for (const m of [answered, drafts, lookedAt]) for (const k of m.keys()) if (!live.has(k)) m.delete(k)
+    if (!(await lookForAnswers($)) && before !== `${answered.size} ${drafts.size}`) await keepAnswers($)
+    const asked = snap.questions.filter(q => answered.get(keyOf(q))?.seen === false || !answered.has(keyOf(q)))
     const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker)).map(q => q.worker))
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
     const exact = (a: Question, b: Question) => a.worker !== b.worker && a.text === b.text && a.options.join('|') === b.options.join('|')
@@ -1276,7 +1325,7 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ค้างอยู่ในช่องพิมพ์ของ {q.worker} ยังไม่ถูกส่ง</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} (อาจค้างอยู่ในช่องพิมพ์)</Text>
             {chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey())}
             {chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
           </Box>

@@ -71,7 +71,7 @@ const AGENTS = [
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean } = {}) {
-  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), screen: '', transcript: undefined as string | undefined, endExit: 0 }
+  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -189,7 +189,6 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     }
     // A worker running in cmux: its process environment names its workspace and surface.
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
-    if (e.argv[0] === 'cmux' && e.argv[1] === 'read-screen' && o.cmux) return { value: { exitCode: 0, stdout: live.screen, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: live.transcript, stderr: '' } } as never
@@ -634,12 +633,11 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
   expect(await shown()).toEqual([])
   expect(await texts(ui)).toContain('ไม่มีอะไรรอคุณ')
   await ui.unmount()
-  // Still sitting in the worker's prompt 5 s later (a hook held the Enter): back, with ส่งซ้ำ.
-  w.live.screen = 'some output\n❯ ถ่ายใหม่\n'
+  // Not in the worker's transcript 5 s later (a hook held the Enter): back, with ส่งซ้ำ.
   await w.clock.advance(6_000)
   ui = await $.ui.mount(pane('terminal'))
-  expect(w.runs.filter(r => r[1] === 'read-screen')).toEqual([['cmux', 'read-screen', ...at]])
-  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ค้างอยู่ในช่องพิมพ์ของ worker-3')
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').at(-1)?.at(-1)).toBe(`${CONFIG}/projects/-work-shop-demo-web-workers-worker-3/sess-w3.jsonl`)
+  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ยังไม่ถึง worker-3 (อาจค้างอยู่ในช่องพิมพ์)')
   expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
   await ui.press({ key: 'ans-worker-3-other' }) // ไปดูที่ worker: the one press that leaves the master
   expect(w.runs.filter(r => r[0] === 'cmux').slice(-2)).toEqual([['cmux', 'select-workspace', '--workspace', WS], ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS]])
@@ -649,6 +647,78 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
   expect(w.sends).toEqual([]) // never across sessions: a worker takes that as a peer's word
   expect(w.fills).toEqual([])
   expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+// 2026-11-04: an answer pasted while the worker was mid-turn never left its prompt box, the one look
+// at the screen 5 s on called it sent, and the question stayed out of the pane while the thread still
+// asked it. The pane now keeps looking until the worker's transcript holds the answer.
+test('an answered question comes back until the answer is in the worker transcript, typed or queued; a tool result quoting it does not count', async ($, on) => {
+  const q = 'แผนให้ทุก worker มี worktree ของตัวเอง แต่ยังมีทางใช้ session ว่างในโฟลเดอร์หลัก ซึ่งไม่ใช่ worktree ควรทำอย่างไร'
+  const a = 'เลิกทางใช้ session ว่าง: ทุก worker เปิด session ใหม่ด้วย claude --worktree <name> เสมอ (แนะนำ)'
+  const w = world(on, { ...workers(), ...asking(`${q} [${a} | เก็บทางนี้ไว้แต่ให้ session นั้นเข้า worktree ก่อนเริ่มงาน | เก็บทางนี้ไว้เป็นข้อยกเว้นเดียว]`) }, { cmux: true })
+  const line = (o: unknown) => JSON.stringify(o)
+  const at = (ms: number) => new Date(NOW + ms).toISOString()
+  // Before the send; after it, a tool result that quotes the choice (the worker reading its thread) and a
+  // message that only holds it.
+  w.live.transcript = [
+    line({ type: 'user', timestamp: at(-60_000), message: { content: a } }),
+    line({ type: 'user', timestamp: at(1_000), message: { content: [{ type: 'tool_result', content: `waiting_on_owner: ${q} [${a} | …]` }] } }),
+    line({ type: 'user', timestamp: at(2_000), message: { content: `ไม่ ${a}` } }),
+  ].join('\n')
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(await shown()).toEqual([])
+  // The pane stays open and nothing else changes: the poll looks, and the question comes back.
+  await w.clock.advance(6_000)
+  expect(await texts(ui)).toContain(`⚠ คำตอบ "${a}" ยังไม่ถึง worker-3`)
+  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
+  await ui.unmount()
+  // Still not there a minute on: still shown (a single look no longer decides it).
+  await w.clock.advance(60_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
+  await ui.press({ key: 'resend-worker-3' })
+  await ui.unmount()
+  // It had gone through before ส่งซ้ำ, queued while the worker was busy (an enqueue is written at once):
+  // the press does not move the window, so it still counts.
+  w.live.transcript += `\n${line({ type: 'queue-operation', operation: 'enqueue', timestamp: at(30_000), content: a })}`
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await shown()).toEqual([])
+  const reads = w.runs.filter(r => r[0] === '/usr/bin/tail').length
+  await ui.unmount()
+  await w.clock.advance(60_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await shown()).toEqual([])
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').length).toBe(reads) // seen: never read for it again
+  await ui.unmount()
+})
+
+// A long paste is kept in the transcript wrapped in <pasted_content id="…">; it still counts as delivered.
+test('a combined answer that lands as a wrapped paste counts as delivered; the questions stay out of the pane', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; [อนุมัติ] push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  await ui.press({ key: 'ans-worker-3-0' })
+  const sent = 'คำตอบทุกข้อ (2): 1. merge PR #1 ไหม → merge เลย ;; 2. push branch ขึ้น origin → push'
+  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 1_000).toISOString(), message: { content: `\n\n<pasted_content id="d9bf">\n${sent}\n</pasted_content id="d9bf">\n` } })
+  await w.clock.advance(6_000)
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))).toEqual([])
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+// The incident's own state: an answer kept in the store by the old one-look check, never delivered.
+test('an answer stored as sent by an older pane is looked for again, and its question comes back', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text: 'คลิปเดิม', at: NOW - 3_600_000, ws: WS, panel: SURF, stuck: false, checked: true }]])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('⚠ คำตอบ "คลิปเดิม" ยังไม่ถึง worker-3')
   await ui.unmount()
 })
 
