@@ -1,6 +1,7 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> --thread <thread> --destination <text>
-//                   [--type feat|fix|hotfix|release|chore] [--owns <files>] [--master <session id>] [--dry-run]
+//                   [--type feat|fix|hotfix|release|chore] [--owns <files>] [--check <command>]
+//                   [--out-of-scope <text>] [--master <session id>] [--dry-run]
 //   node worker.mjs --end <name>        take a worker out of the registry (its session stays open)
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
@@ -8,11 +9,10 @@
 //                                                --open also starts it (a new cmux workspace or Terminal window)
 // Owner's model (2026-11-02): a worker is an ordinary Claude Code session in the repo's own folder, the
 // folder the map binds or broker.json registers. A start writes the brief to D/briefs/<name>.md, then
-// - reuses an idle session already open in that folder (not the master, not a worker): it is registered
-//   and the master sends it the brief with SendMessage; or
-// - opens a new session there in a new cmux workspace (else a Terminal window), in bypassPermissions like
-//   the owner's own sessions, with the brief as its first prompt. When the repo already has a worker, the
-//   new one gets its own git worktree (claude --worktree, native).
+// opens a new session there in a new cmux workspace (else a Terminal window), in bypassPermissions like
+// the owner's own sessions, with the brief as its first prompt, in its own git worktree (claude --worktree
+// <name>, native, branched from origin's default branch). An idle session already open in the folder is
+// never taken (owner 2026-11-04): it is likely the owner's own, with uncommitted work.
 // The worker commits, pushes its branch and opens a PR itself (push follows the owner's switch). Its
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
@@ -26,7 +26,6 @@ import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
 import { MASTER_NAME, masterStartLine, noBackslash } from '../../../scripts/lib/master.mjs';
-import { draftOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 
 const fail = (msg) => {
@@ -117,7 +116,7 @@ function openTerminal(name, cwd, line, focus) {
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'check', 'out-of-scope'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
@@ -134,6 +133,13 @@ const ownsOf = (v) => {
 };
 // Threads are ids "thread:<name>"; a bare name is the same thread.
 const threadId = (t) => (t.startsWith('thread:') ? t : `thread:${t}`);
+// The brief from brief.md. A "**Done-check:** {{check}}." or "**Out of scope:** {{outOfScope}}." part
+// whose value is not given is left out, and so is the line when nothing else is on it: each is printed
+// only when known.
+const render = (template, fill) => template.split('\n').flatMap((l) => {
+  const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
+  return /\{\{(check|outOfScope)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+}).join('\n');
 
 // git, claude and node: the recorded ones; a dry run or --end outside a master falls back to PATH.
 let rec;
@@ -174,6 +180,12 @@ function resolveRepo(path) {
   const common = realpathSync.native(git(['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir']));
   const repo = basename(common) === '.git' ? dirname(common) : realpathSync.native(git(['-C', path, 'rev-parse', '--show-toplevel']));
   if (repo === HOME) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
+  // claude --worktree needs a commit to branch from.
+  try {
+    git(['-C', repo, 'rev-parse', '--verify', '-q', 'HEAD']);
+  } catch {
+    throw new Error(`${repo} has no commit yet; a worker's worktree branches from one, so commit first`);
+  }
   return repo;
 }
 const registeredRepos = () => (readJson(join(D, 'broker.json'))?.repos ?? []).flatMap((r) => {
@@ -274,14 +286,14 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath,
+        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope,
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
         branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
       };
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, template.replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? ''), { mode: 0o600 });
+      writeFileSync(file, render(template, fill), { mode: 0o600 });
       const s = w.session && live.find((x) => x.sessionId === w.session);
       process.stdout.write(s
         ? `${w.name}: brief rewritten. Send with SendMessage to "${s.name}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
@@ -325,23 +337,18 @@ try {
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
 
-const workers = readRegistry().workers ?? [];
-const sessions = liveSessions();
-const taken = new Set(workers.map((w) => w.session).concat(o.master, (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID)).filter(Boolean));
-// A repo that already has a worker gets the next one in its own worktree; else the worker works in the
-// folder itself, in an idle session there when there is one.
-const busy = workers.some((w) => w.repoPath === repo);
-const idle = busy ? undefined : sessions.find((s) => s.status === 'idle' && !taken.has(s.sessionId) && sameDir(s.cwd, repo) && !sameDir(s.cwd, rec.cwd));
+// Every worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
+// in the folder is never under it.
 const branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
-const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns, where: busy ? `your own git worktree of ${repo} (Claude Code made it for this session)` : repo };
-const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8').replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k]);
+const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
+const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
-const line = `${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name}${busy ? ` --worktree ${o.name}` : ''} ${quote(prompt)}`;
-const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: repo, thread: o.thread, brief: briefFile, started: isoLocal(Date.now()) };
+const line = `${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
+const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, reuse: idle ? { session: idle.sessionId, name: idle.name } : null, open: idle ? null : { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -367,37 +374,14 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 try {
-  mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
-  writeFileSync(briefFile, brief, { mode: 0o600 });
   updateRegistry((ws) => {
     if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
     return [...ws, entry];
   });
   reserved = true;
-  const setSession = (s) => {
-    updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: s.sessionId, worktree: real(s.cwd) } : w)));
-    bound = true;
-    const marker = markerPath(s.sessionId);
-    if (marker) {
-      mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
-      writeJsonAtomic(marker, { worker: o.name });
-    }
-  };
-  if (idle) {
-    setSession(idle);
-    // A reused session keeps its own name (e.g. demo-api-1a), which changes on each resume; renamed to the
-    // worker's name it stays reachable (owner 2026-11-03). Only into an empty prompt; else it keeps its name.
-    let name = idle.name;
-    const surface = process.env.CMUX_SOCKET_PATH && surfaceOf(idle.pid);
-    if (surface && draftOf(readScreen(surface)) === '' && typeLine(surface, `/rename ${o.name}`)) {
-      for (let i = 0; i < 10 && name !== o.name; i++) {
-        await new Promise((r) => setTimeout(r, 300));
-        name = liveSessions().find((s) => s.sessionId === idle.sessionId)?.name ?? name;
-      }
-    }
-    process.stdout.write(`worker ${o.name} is the idle session "${name}" in ${repo} (session ${idle.sessionId}).\nSend it the brief now with SendMessage to "${name}": ${prompt}\n`);
-    process.exit(0);
-  }
+  // Written only once the name is reserved, so a clashing start never overwrites a running worker's brief.
+  mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
+  writeFileSync(briefFile, brief, { mode: 0o600 });
   const runStart = Date.now();
   const where = openTerminal(o.name, repo, line, false);
   if (!where) throw new Error(`could not open a terminal (no cmux, no Terminal). The owner can start it in ${repo} with: ${line}`);
@@ -411,8 +395,14 @@ try {
     drop();
     fail(`opened ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s${trusted() ? '' : ` (${repo} is not trusted yet: the owner accepts the trust dialog there once)`}. Look at that workspace; start again once it runs`);
   }
-  setSession(found);
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}${busy ? `, in its own worktree ${found.cwd}` : ''}. It reads its brief and starts on its own.\n`);
+  updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
+  bound = true;
+  const marker = markerPath(found.sessionId);
+  if (marker) {
+    mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+    writeJsonAtomic(marker, { worker: o.name });
+  }
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.\n`);
 } catch (err) {
   try {
     drop();

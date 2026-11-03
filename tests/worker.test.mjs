@@ -16,12 +16,6 @@ const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
 const argv = process.argv.slice(2);
 fs.appendFileSync(cfg.log, JSON.stringify(argv) + '\\n');
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
-if (argv[0] === 'read-screen' && fs.existsSync(__dirname + '/screen')) process.stdout.write(fs.readFileSync(__dirname + '/screen', 'utf8'));
-const rename = argv[0] === 'send' && /^\\/rename (\\S+)$/.exec(argv.at(-1));
-if (rename) for (const f of fs.readdirSync(cfg.sessions)) {
-  const j = JSON.parse(fs.readFileSync(cfg.sessions + '/' + f, 'utf8'));
-  if (j.surface === argv[argv.indexOf('--surface') + 1]) fs.writeFileSync(cfg.sessions + '/' + f, JSON.stringify({ ...j, name: rename[1] }));
-}
 const command = argv[argv.indexOf('--command') + 1];
 const name = command && / --name ([a-z0-9-]+)/.exec(command)?.[1];
 if (name && !mode.includes('silent')) {
@@ -82,76 +76,16 @@ test('master settings: bypass, no sandbox, fullscreen, the master env', () => {
   assert.equal(m.env.ONSCOPE_MASTER, realpathSync(s.data));
 });
 
-test('reuses an idle session already open in the repo folder: registered, marked, and the master is told to SendMessage it', () => {
+test('an idle session already open in the repo folder is never taken; a new session opens in a worktree', () => {
   const s = setup();
   s.session(process.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle' });
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /idle session "demo-api-1a"/);
-  assert.match(res.stdout, /SendMessage to "demo-api-1a": Read your onscope worker brief at .*briefs\/refund\.md/);
-  assert.deepEqual(s.calls().filter((c) => c[0] === 'new-workspace'), [], 'no terminal opened');
-  const [w] = workers(s);
-  assert.equal(w.session, 'idle-sid');
-  assert.equal(w.worktree, s.repo);
-  assert.ok(existsSync(join(s.data, 'sessions', 'idle-sid')), 'the broker marker');
-});
-
-test('a reused idle session with an empty prompt is renamed to the worker, and the master is told that name', async () => {
-  const s = setup();
-  const surface = '11111111-2222-3333-4444-555555555555';
-  const { spawn } = await import('node:child_process');
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { ...process.env, CMUX_SURFACE_ID: surface } });
-  try {
-    s.session(child.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle', surface });
-    writeFileSync(join(s.bin, 'screen'), 'hello\n─────\n❯ \n─────\n');
-    const res = await new Promise((done) => {
-      const p = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd });
-      let out = '';
-      p.stdout.on('data', (d) => (out += d));
-      p.on('close', (code) => done({ code, out }));
-    });
-    assert.equal(res.code, 0);
-    assert.match(res.out, /SendMessage to "refund": Read your onscope worker brief/);
-    assert.ok(s.calls().some((c) => c[0] === 'send' && c.at(-1) === '/rename refund'));
-  } finally {
-    child.kill();
-  }
-});
-
-test('a reused idle session holding a draft keeps its name and its draft', async () => {
-  const s = setup();
-  const surface = '11111111-2222-3333-4444-555555555556';
-  const { spawn } = await import('node:child_process');
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { ...process.env, CMUX_SURFACE_ID: surface } });
-  try {
-    s.session(child.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle', surface });
-    writeFileSync(join(s.bin, 'screen'), '─────\n❯ merge PR #19 ให้เลย\n─────\n');
-    const res = await new Promise((done) => {
-      const p = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd });
-      let out = '';
-      p.stdout.on('data', (d) => (out += d));
-      p.on('close', (code) => done({ code, out }));
-    });
-    assert.equal(res.code, 0);
-    assert.match(res.out, /SendMessage to "demo-api-1a"/);
-    assert.ok(!s.calls().some((c) => c[0] === 'send'), 'nothing typed over the draft');
-  } finally {
-    child.kill();
-  }
-});
-
-test('never reuses the master, a busy session, a session that is already a worker, or a dead one', () => {
-  const s = setup();
-  s.session(process.pid, { sessionId: 'master-sid', cwd: s.repo, name: 'm', status: 'idle' });
-  s.session(process.ppid, { sessionId: 'busy-sid', cwd: s.repo, name: 'b', status: 'busy' });
-  s.session(999999, { sessionId: 'dead-sid', cwd: s.repo, name: 'd', status: 'idle' });
-  const res = start(s, 'refund');
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(s.calls().length, 1, 'a new session was opened instead');
+  assert.equal(s.calls().filter((c) => c[0] === 'new-workspace').length, 1);
   assert.equal(workers(s)[0].session, 'new-refund');
 });
 
-test('opens a new bypass session in the repo folder in a cmux workspace, with the brief as its first prompt', () => {
+test('opens a new bypass session in its own worktree of the repo in a cmux workspace, with the brief as its first prompt', () => {
   const s = setup();
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
@@ -161,17 +95,18 @@ test('opens a new bypass session in the repo folder in a cmux workspace, with th
   assert.equal(argv[argv.indexOf('--cwd') + 1], s.repo);
   assert.equal(argv[argv.indexOf('--focus') + 1], 'false', 'the owner stays in the master');
   const command = argv[argv.indexOf('--command') + 1];
-  assert.match(command, /--permission-mode bypassPermissions --name refund '/);
-  assert.doesNotMatch(command, /--worktree|--settings|--bg/);
+  assert.match(command, /--permission-mode bypassPermissions --name refund --worktree refund '/);
+  assert.doesNotMatch(command, /--settings|--bg/);
   assert.match(command, /Read your onscope worker brief at .*briefs\/refund\.md and start/);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
-  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'feat/refund', 'onscope git skill', 'waiting_on_owner', '[อนุมัติ]', s.repo]) assert.ok(brief.includes(want), want);
-  assert.doesNotMatch(brief, /\{\{\w+\}\}/);
+  for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'feat/refund', 'onscope git skill', 'waiting_on_owner', '[อนุมัติ]', `your own git worktree of ${s.repo}`]) assert.ok(brief.includes(want), want);
+  assert.doesNotMatch(brief, /\{\{\w+\}\}|Done-check|Out of scope/);
   const [w] = workers(s);
   assert.equal(w.session, 'new-refund');
   assert.equal(w.master, 'master-sid');
   assert.equal(w.repoPath, s.repo);
-  assert.match(res.stdout, /started refund in a new cmux workspace/);
+  assert.equal(w.worktree, join(s.repo, '.claude', 'worktrees', 'refund'));
+  assert.match(res.stdout, /started refund in a new cmux workspace.*in its own worktree/);
 });
 
 test('--type picks the branch prefix of the git standard; anything else is refused', () => {
@@ -183,15 +118,27 @@ test('--type picks the branch prefix of the git standard; anything else is refus
   assert.match(bad.stderr, /--type must be feat, fix, hotfix, release or chore/);
 });
 
-test('a second worker in the same repo gets its own worktree (claude --worktree)', () => {
+test('two workers in the same repo each get their own worktree', () => {
   const s = setup();
   assert.equal(start(s, 'one').code, 0);
-  const res = start(s, 'two');
-  assert.equal(res.code, 0, res.stderr);
-  const command = s.calls()[1].at(s.calls()[1].indexOf('--command') + 1);
-  assert.match(command, /--name two --worktree two '/);
-  assert.equal(workers(s)[1].worktree, join(s.repo, '.claude', 'worktrees', 'two'));
-  assert.match(readFileSync(join(s.data, 'briefs', 'two.md'), 'utf8'), /your own git worktree/);
+  assert.equal(start(s, 'two').code, 0);
+  assert.deepEqual(workers(s).map((w) => w.worktree), ['one', 'two'].map((n) => join(s.repo, '.claude', 'worktrees', n)));
+});
+
+test('--check and --out-of-scope reach the brief, survive --rebrief, and each is left out when not given', () => {
+  const s = setup();
+  assert.equal(start(s, 'both', ['--check', 'npm test', '--out-of-scope', 'api/payments/**']).code, 0);
+  const line = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8').split('\n').find((l) => /Done-check|Out of scope/.test(l));
+  assert.equal(line('both'), '**Done-check:** npm test. **Out of scope:** api/payments/**.');
+  assert.equal(start(s, 'check-only', ['--check', 'npm test']).code, 0);
+  assert.equal(line('check-only'), '**Done-check:** npm test.');
+  assert.equal(start(s, 'dollar', ['--check', "npm test -- --grep '$$' $& $'"]).code, 0);
+  assert.equal(line('dollar'), "**Done-check:** npm test -- --grep '$$' $& $'.");
+  assert.equal(start(s, 'scope-only', ['--out-of-scope', 'docs/**']).code, 0);
+  assert.equal(line('scope-only'), '**Out of scope:** docs/**.');
+  assert.equal(run(s, ['--rebrief', 'all']).code, 0);
+  assert.equal(line('both'), '**Done-check:** npm test. **Out of scope:** api/payments/**.');
+  assert.equal(line('scope-only'), '**Out of scope:** docs/**.');
 });
 
 test('a session that never shows up rolls the entry back and says so', () => {
@@ -212,6 +159,18 @@ test('a folder neither mapped nor registered is refused', () => {
   assert.deepEqual(s.calls(), []);
 });
 
+test('a repo with no commit yet is refused: its worktree would have nothing to branch from', () => {
+  const s = setup();
+  const empty = join(s.home, 'work', 'empty-repo');
+  mkdirSync(empty, { recursive: true });
+  gitIn(empty, 'init', '-q');
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(empty)] }));
+  const res = run(s, ['--repo', empty, '--name', 'refund', ...BASE]);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /has no commit yet/);
+  assert.deepEqual(s.calls(), []);
+});
+
 test('names are checked and unique', () => {
   const s = setup();
   assert.match(start(s, 'Bad_Name').stderr, /--name must be lowercase/);
@@ -227,7 +186,6 @@ test('outside a master session a start is refused (a dry run is not)', () => {
   const dry = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run'], { ONSCOPE_MASTER: '' });
   assert.equal(dry.code, 0, dry.stderr);
   const plan = JSON.parse(dry.stdout);
-  assert.equal(plan.reuse, null);
   assert.match(plan.open.command, /bypassPermissions/);
   assert.deepEqual(workers(s), [], 'a dry run registers nothing');
 });
@@ -278,7 +236,9 @@ test('--bind ties a worker left with session null to the live session of its nam
   reg.workers[0].session = null;
   writeFileSync(s.registry, JSON.stringify(reg));
   assert.match(run(s, ['--bind', 'refund']).stderr, /no live session named refund/);
-  s.session(process.pid, { sessionId: 'live-refund', cwd: s.repo, name: 'refund', status: 'idle' });
+  const wt = join(s.repo, '.claude', 'worktrees', 'refund');
+  mkdirSync(wt, { recursive: true });
+  s.session(process.pid, { sessionId: 'live-refund', cwd: wt, name: 'refund', status: 'idle' });
   const res = run(s, ['--bind', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(workers(s)[0].session, 'live-refund');
@@ -324,6 +284,23 @@ test('the brief names the fixed master name, not the master session’s current 
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
   assert.match(brief, /Your master is the session "onscope-master"/);
   assert.doesNotMatch(brief, /master-session-a6/);
+});
+
+test('a start killed outright while it waits can still be bound to its session in the worktree', async () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'mode'), 'silent');
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
+  for (let i = 0; i < 100 && !workers(s).length; i++) await new Promise((r) => setTimeout(r, 50));
+  child.kill('SIGKILL');
+  await new Promise((r) => child.on('exit', r));
+  assert.equal(workers(s)[0].session, null);
+  const wt = join(s.repo, '.claude', 'worktrees', 'refund');
+  mkdirSync(wt, { recursive: true });
+  s.session(process.pid, { sessionId: 'late-refund', cwd: wt, name: 'refund', status: 'busy' });
+  const res = run(s, ['--bind', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(workers(s)[0].session, 'late-refund');
 });
 
 test('a start stopped while it waits for the session leaves no entry behind', async () => {
