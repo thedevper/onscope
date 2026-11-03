@@ -1,0 +1,4 @@
+# onscope 0.1.31 release notes
+
+- **Running workers get the current brief.** A brief is read once, at start, so brief changes reached only new workers. `worker.mjs --rebrief <name>|all` rewrites each brief from the current template, keeping its destination, domain, where and branch, and prints the line the master sends each live worker. The master runs it after an update that changes the brief, as this one does.
+- **A worker's AskUserQuestion goes to the pane's questions.** It used to reach the master pane as an approval card of raw JSON the owner could not read or answer. The broker now turns it away, unqueued, with how to put each question in the thread's `waiting_on_owner` (whole-sentence choices, the recommended one first), where the pane draws it with its buttons. The brief says not to use it.
