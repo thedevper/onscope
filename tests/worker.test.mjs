@@ -16,8 +16,14 @@ const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
 const argv = process.argv.slice(2);
 fs.appendFileSync(cfg.log, JSON.stringify(argv) + '\\n');
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
+if (argv[0] === 'read-screen' && fs.existsSync(__dirname + '/screen')) process.stdout.write(fs.readFileSync(__dirname + '/screen', 'utf8'));
+const rename = argv[0] === 'send' && /^\\/rename (\\S+)$/.exec(argv.at(-1));
+if (rename) for (const f of fs.readdirSync(cfg.sessions)) {
+  const j = JSON.parse(fs.readFileSync(cfg.sessions + '/' + f, 'utf8'));
+  if (j.surface === argv[argv.indexOf('--surface') + 1]) fs.writeFileSync(cfg.sessions + '/' + f, JSON.stringify({ ...j, name: rename[1] }));
+}
 const command = argv[argv.indexOf('--command') + 1];
-const name = / --name ([a-z0-9-]+)/.exec(command)?.[1];
+const name = command && / --name ([a-z0-9-]+)/.exec(command)?.[1];
 if (name && !mode.includes('silent')) {
   const cwd = argv[argv.indexOf('--cwd') + 1] + (command.includes('--worktree') ? '/.claude/worktrees/' + name : '');
   fs.mkdirSync(cfg.sessions, { recursive: true });
@@ -83,11 +89,55 @@ test('reuses an idle session already open in the repo folder: registered, marked
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /idle session "demo-api-1a"/);
   assert.match(res.stdout, /SendMessage to "demo-api-1a": Read your onscope worker brief at .*briefs\/refund\.md/);
-  assert.deepEqual(s.calls(), [], 'no terminal opened');
+  assert.deepEqual(s.calls().filter((c) => c[0] === 'new-workspace'), [], 'no terminal opened');
   const [w] = workers(s);
   assert.equal(w.session, 'idle-sid');
   assert.equal(w.worktree, s.repo);
   assert.ok(existsSync(join(s.data, 'sessions', 'idle-sid')), 'the broker marker');
+});
+
+test('a reused idle session with an empty prompt is renamed to the worker, and the master is told that name', async () => {
+  const s = setup();
+  const surface = '11111111-2222-3333-4444-555555555555';
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { ...process.env, CMUX_SURFACE_ID: surface } });
+  try {
+    s.session(child.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle', surface });
+    writeFileSync(join(s.bin, 'screen'), 'hello\n─────\n❯ \n─────\n');
+    const res = await new Promise((done) => {
+      const p = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd });
+      let out = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.on('close', (code) => done({ code, out }));
+    });
+    assert.equal(res.code, 0);
+    assert.match(res.out, /SendMessage to "refund": Read your onscope worker brief/);
+    assert.ok(s.calls().some((c) => c[0] === 'send' && c.at(-1) === '/rename refund'));
+  } finally {
+    child.kill();
+  }
+});
+
+test('a reused idle session holding a draft keeps its name and its draft', async () => {
+  const s = setup();
+  const surface = '11111111-2222-3333-4444-555555555556';
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { ...process.env, CMUX_SURFACE_ID: surface } });
+  try {
+    s.session(child.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle', surface });
+    writeFileSync(join(s.bin, 'screen'), '─────\n❯ merge PR #19 ให้เลย\n─────\n');
+    const res = await new Promise((done) => {
+      const p = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd });
+      let out = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.on('close', (code) => done({ code, out }));
+    });
+    assert.equal(res.code, 0);
+    assert.match(res.out, /SendMessage to "demo-api-1a"/);
+    assert.ok(!s.calls().some((c) => c[0] === 'send'), 'nothing typed over the draft');
+  } finally {
+    child.kill();
+  }
 });
 
 test('never reuses the master, a busy session, a session that is already a worker, or a dead one', () => {
@@ -191,4 +241,76 @@ test('--end takes the worker out and removes its marker; the session stays open'
   assert.match(res.stdout, /its session stays open/);
   assert.deepEqual(workers(s), []);
   assert.equal(existsSync(join(s.data, 'sessions', 'new-refund')), false);
+});
+
+test('--reported stamps the worker and keeps it in the registry', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const res = run(s, ['--reported', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /stays a worker/);
+  assert.ok(Date.parse(workers(s)[0].reported));
+  assert.ok(existsSync(join(s.data, 'sessions', 'new-refund')));
+  assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);
+});
+
+test('owns must name files: prose is refused, none means the whole clone, --scope changes it', () => {
+  const s = setup();
+  const prose = start(s, 'refund', ['--owns', 'blog repo']);
+  assert.notEqual(prose.code, 0);
+  assert.match(prose.stderr, /names no files/);
+  assert.deepEqual(workers(s), []);
+  const bare = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE.filter((_, i, a) => a[i] !== '--owns' && a[i - 1] !== '--owns')]);
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.equal(workers(s)[0].owns, '**');
+  assert.equal(workers(s)[0].thread, 'thread:shop-demo/refund-flow');
+  assert.match(run(s, ['--scope', 'refund', '--owns', 'the api']).stderr, /names no files/);
+  const set = run(s, ['--scope', 'refund', '--owns', 'api/refunds/** (refunds only)']);
+  assert.equal(set.code, 0, set.stderr);
+  assert.equal(workers(s)[0].owns, 'api/refunds/** (refunds only)');
+  assert.notEqual(run(s, ['--scope', 'nobody', '--owns', 'api/**']).code, 0);
+});
+
+test('--bind ties a worker left with session null to the live session of its name in its folder', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers[0].session = null;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  assert.match(run(s, ['--bind', 'refund']).stderr, /no live session named refund/);
+  s.session(process.pid, { sessionId: 'live-refund', cwd: s.repo, name: 'refund', status: 'idle' });
+  const res = run(s, ['--bind', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(workers(s)[0].session, 'live-refund');
+  assert.ok(existsSync(join(s.data, 'sessions', 'live-refund')), 'the broker marker');
+});
+
+test('--who prints a worker’s current session name by its id, after a resume renamed it', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  assert.match(run(s, ['--who', 'refund']).stderr, /session new-refund is not running/);
+  s.session(process.pid, { sessionId: 'new-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  assert.equal(run(s, ['--who', 'refund']).stdout, 'demo-api-6f\n');
+  assert.match(run(s, ['--who', 'nobody']).stderr, /no worker named nobody/);
+});
+
+test('the brief names the fixed master name, not the master session’s current name', () => {
+  const s = setup();
+  s.session(process.ppid, { sessionId: 'm-1', cwd: s.cwd, name: 'master-session-a6', status: 'busy' });
+  assert.equal(start(s, 'refund', ['--master', 'm-1']).code, 0);
+  const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
+  assert.match(brief, /Your master is the session "onscope-master"/);
+  assert.doesNotMatch(brief, /master-session-a6/);
+});
+
+test('a start stopped while it waits for the session leaves no entry behind', async () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'mode'), 'silent');
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
+  for (let i = 0; i < 100 && !workers(s).length; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(workers(s).length, 1, 'reserved');
+  child.kill('SIGTERM');
+  await new Promise((r) => child.on('exit', r));
+  assert.deepEqual(workers(s), []);
 });

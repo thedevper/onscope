@@ -401,6 +401,16 @@ test('a yes typed into a master or worker session never confirms a switch', () =
   assert.equal(setAs(env, 'owner', args).code, 0, 'a session that is neither still confirms');
 });
 
+test('a preview in a master or worker session says at once that a yes there never confirms, and proposes nothing', () => {
+  const { env } = sandbox();
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+  const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' }, ['rm-trash', 'off'], 'worker-1');
+  assert.equal(pre.code, 0, pre.stderr);
+  assert.match(pre.stdout, /a yes typed here never confirms a switch/);
+  assert.doesNotMatch(pre.stdout, /Show the owner this line exactly/);
+  assert.doesNotMatch(arm({ ...env, CLAUDE_CODE_SESSION_ID: 'owner' }, ['rm-trash', 'off'], 'owner').stdout, /never confirms/);
+});
+
 test('an unreadable or malformed workers.json counts as listing every session', () => {
   const args = ['rm-trash', 'off'];
   for (const text of ['{ not json', JSON.stringify({ version: 1, workers: 'worker-1' })]) {

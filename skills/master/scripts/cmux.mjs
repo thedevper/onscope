@@ -1,0 +1,33 @@
+// Reading and typing into a session's own cmux surface, shared by worker.mjs and restart.mjs.
+import { spawnSync } from 'node:child_process';
+
+const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
+
+// The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it again).
+export function surfaceOf(pid) {
+  const ps = spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+  return [...(ps.stdout ?? '').matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
+}
+
+// What sits in the prompt box of a Claude Code screen: '' when empty, the text of a one-line draft, or
+// undefined when it cannot be read or the draft spans lines (nothing is typed over such a draft).
+export function draftOf(screen) {
+  const lines = String(screen ?? '').split('\n').map((l) => l.split(/[│┃]/)[0]);
+  const i = lines.findLastIndex((l) => /^\s*[❯›]/.test(l));
+  if (i < 0) return undefined;
+  const next = (lines[i + 1] ?? '').replace(/\s/g, '');
+  if (next && !/^[─━-]+$/.test(next)) return undefined;
+  return lines[i].replace(/^\s*[❯›]/, '').replace(/^\s+|\s+$/g, '');
+}
+
+export const readScreen = (surface) => {
+  const r = run(['read-screen', '--surface', surface]);
+  return r.status === 0 ? r.stdout : undefined;
+};
+
+// Types `text` into the surface and presses Enter. --paste (the default) refuses when a Claude Code prompt
+// already holds text; a shell prompt takes the text plain.
+export function typeLine(surface, text, { enter = true, paste = true } = {}) {
+  if (run(['send', '--surface', surface, ...(paste ? ['--paste'] : []), '--', text]).status !== 0) return false;
+  return !enter || run(['send-key', '--surface', surface, 'Enter']).status === 0;
+}

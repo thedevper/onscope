@@ -193,6 +193,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: live.transcript, stderr: '' } } as never
+    if (e.argv[0] === 'node' && e.argv.includes('--bind')) return { value: { exitCode: 0, stdout: 'bound', stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
@@ -469,11 +470,11 @@ test('rows: one per worker with state, pending approval, destination and thread'
     expect(rows.map(r => r.key).sort()).toEqual(['row-worker-2', 'row-worker-3'])
     const w2 = rows.find(r => r.key === 'row-worker-2')?.text ?? ''
     expect(w2).toContain('รออนุมัติ: Bash')
-    // The tree draws the destination on the 🎯 line above the row (domain → 🎯 → worker).
-    expect(await texts(ui)).toMatch(/shop-demo[\s\S]*🎯 admin approves a refund in one click[\s\S]*worker-2/)
+    // Each card carries its own destination (owner 2026-11-03: the tree was dropped).
+    expect(w2).toContain('🎯 admin approves a refund in one click')
     const w3 = rows.find(r => r.key === 'row-worker-3')?.text ?? ''
     expect(w3).toContain('ทำงาน · 30m')
-    expect(await texts(ui)).toMatch(/🎯 new checkout page[\s\S]*worker-3/)
+    expect(w3).toContain('🎯 new checkout page')
     await ui.unmount()
   }
 })
@@ -524,23 +525,21 @@ test('a STATUS of a worker that left workers.json is forgotten: the same name re
   await ui.unmount()
 })
 
-test('views: t tree (default), b board, l timeline', async ($, on) => {
-  world(on, { ...workers(), ...threads() })
+test('views: b board (default), l ล่าสุด', async ($, on) => {
+  world(on, { ...workers(), ...threads(), ...journal('sess-w2', ['10:01 prompt  go', '10:05 stop    Wired approve to the endpoint.']) })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
-    expect(await ui.findAll({ key: 'view-t' })).toHaveLength(1)
-    if (surface === 'terminal') {
-      // Before any press: the tree, grouped by destination; no board columns, no timeline lines.
-      expect((await ui.findAll({ type: 'Box' })).filter(b => b.key?.startsWith('dest-')).length).toBe(2)
-      expect((await ui.findAll({ type: 'Box' })).filter(b => /^(col|line)-/.test(b.key ?? ''))).toEqual([])
-    }
-    expect(await texts(ui)).toMatch(/🎯 admin approves a refund in one click/)
-    await ui.press({ key: 'view-b' })
-    expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*รอคุณ 1/)
+    expect(await ui.findAll({ key: 'view-t' })).toHaveLength(0)
+    // Before any press: the board, ว่าง then ทำงาน then รอคุณ, empty columns left out.
+    expect((await ui.findAll({ type: 'Box' })).filter(b => /^col-/.test(b.key ?? '')).map(b => b.key)).toEqual(['col-ทำงาน', 'col-รอคุณ'])
+    expect(await texts(ui)).toMatch(/ทำงาน 1[\s\S]*🎯 new checkout page[\s\S]*รอคุณ 1[\s\S]*🎯 admin approves a refund in one click/)
     await ui.press({ key: 'view-l' })
-    expect(await texts(ui)).toMatch(/━/)
-    await ui.press({ key: 'view-t' })
+    // ล่าสุด: the worker whose journal moved last comes first, with its last turn's summary.
+    const recent = (await ui.findAll({ type: 'Box' })).filter(b => b.key?.startsWith('recent-')).map(b => b.key)
+    expect(recent[0]).toBe('recent-worker-2')
+    expect(await texts(ui)).toMatch(/Wired approve to the endpoint\./)
+    await ui.press({ key: 'view-b' })
     expect(await texts(ui)).toMatch(/🎯 new checkout page/)
     await ui.unmount()
   }
@@ -597,9 +596,8 @@ test('the waiting block and the rows carry the Thai labels of master-pane.md', a
   const all = await texts(ui)
   expect(all).toMatch(/รอคุณ 1/)
   expect(all).toMatch(/Sessions 2/)
-  expect(await label(ui, 'view-t')).toBe('ต้นไม้ตามปลายทาง')
   expect(await label(ui, 'view-b')).toBe('บอร์ด')
-  expect(await label(ui, 'view-l')).toBe('ไทม์ไลน์')
+  expect(await label(ui, 'view-l')).toBe('ล่าสุด')
   await ui.unmount()
 })
 
@@ -661,13 +659,24 @@ test('every open question of a worker shows at once; an answer names its questio
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
   expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other', 'ans-worker-3-1-0', 'ans-worker-3-1-1', 'ans-worker-3-1-no', 'ans-worker-3-1-later', 'ans-worker-3-1-other'])
   expect(await texts(ui)).toContain('รอคุณ 2')
-  // worker-2 asks nothing and does nothing: listed under ว่าง with its Next, a way into its session.
-  expect(await texts(ui)).toMatch(/○ ว่าง 1 ไม่มีคำถาม[\s\S]*worker-2[\s\S]*Wire the approve button\./)
-  expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'open-worker-2')).toBe(true)
+  // worker-2 asks nothing and does nothing: its card is under ว่าง with its Next and its actions.
+  expect(await texts(ui)).toMatch(/ว่าง 1[\s\S]*worker-2[\s\S]*Wire the approve button\./)
+  const w2 = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /-worker-2$/.test(k ?? ''))
+  expect(w2).toEqual(['last-worker-2', 'reply-worker-2', 'open-worker-2'])
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม 2 ข้อ/)
+  // A pick is held until every question has one (owner 2026-11-03: the worker started on the first answer).
   await ui.press({ key: 'ans-worker-3-1-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push branch ขึ้น origin → push'])
-  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other'])
-  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม/)
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other', 'ans-worker-3-1-change'])
+  expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
+  await ui.press({ key: 'ans-worker-3-1-change' })
+  expect(await texts(ui)).toContain('ตอบแล้ว 0/2')
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'คำตอบทุกข้อ (2): 1. merge PR #1 ไหม → merge เลย ;; 2. push branch ขึ้น origin → push'])
+  expect(await keys()).toEqual([])
+  // Kept in the store: a reload of the master does not ask them again.
+  expect((w.store.get('masterPaneAnswered') as unknown[]).length).toBe(2)
   await ui.unmount()
 })
 
@@ -686,12 +695,123 @@ test('a long question and its choices are shown whole, never cut', async ($, on)
   }
 })
 
-test('a question with no options gets only ไม่ทำ, เก็บไว้ทีหลัง and อื่นๆ', async ($, on) => {
-  world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') })
+test('a question written with no choices gets ขอตัวเลือก, which asks the worker to rewrite it; an open [] one does not', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') }, { cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|open)-/.test(k ?? ''))
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
+  expect(await keys()).toEqual(['ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-choices', 'ans-worker-3-other'])
+  await ui.press({ key: 'ans-worker-3-choices' })
+  const sent = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)
+  expect(sent?.at(-1)).toMatch(/^ราคาส่งฟรีเริ่มที่เท่าไร → ขอตัวเลือก: เขียนคำถามนี้ใหม่/)
+  await ui.unmount()
+})
+
+test('a worker whose registry thread lacks the thread: prefix still gets its question with buttons', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.map((w: { thread: string }) => ({ ...w, thread: w.thread.replace(/^thread:/, '') }))
+  world(on, { ...workers(list), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(all).not.toContain('session ของคำถามนี้ปิดอยู่')
+  expect(all).not.toContain('ไม่ได้เป็น worker แล้ว')
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
+  expect(keys).toContain('ans-worker-3-0')
+  await ui.unmount()
+})
+
+test('questions in a thread no worker holds are shown: answered in its session while it runs, without buttons once it is closed', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const core = thread('thread:core', 'push core', 'push main to the new repo? [push now | wait]').replace('session: sess-x', 'session: sess-core')
+  const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
+  const agents = [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono', status: 'idle', state: 'idle' }]
+  const w = world(on, {
+    ...workers(list), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 },
+  }, { cmux: true, agents })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(all).toContain('core-mono ? push main to the new repo?')
+  expect(all).toContain('ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้')
+  expect(all).toContain('thread:old ? keep the old bucket?')
+  expect(all).toContain('session ของคำถามนี้ปิดอยู่')
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
+  expect(keys.some(k => k?.startsWith('ans-core-mono-'))).toBe(true)
+  expect(keys.some(k => k?.includes('thread:old'))).toBe(false)
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
+  await ui.press({ key: 'ans-core-mono-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push now'])
+  await ui.unmount()
+})
+
+test('the same question from two workers is one card; the pick goes to both', async ($, on) => {
+  const q = 'ใช้ Postgres 16 ทั้งสอง repo ไหม? [ใช้ 16 (แนะนำ) | อยู่ 14 ไปก่อน]'
+  const w = world(on, { ...workers(), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'refund', q), mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'checkout', q), mtimeMs: NOW - 60_000 },
+  }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(all).toContain('รอคุณ 1')
+  expect(all).toMatch(/worker-2, worker-3 \? ใช้ Postgres 16/)
+  await ui.press({ key: 'ans-worker-2-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))).toEqual(['ใช้ 16 (แนะนำ)', 'ใช้ 16 (แนะนำ)'])
+  await ui.unmount()
+})
+
+test('haiku suggests two questions are one decision; joined by the owner, one pick answers both', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'refund', 'อัปเกรด Postgres เป็น 16 ไหม? [อัปเกรด | ไม่]'), mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'checkout', 'ใช้ DB เวอร์ชันใหม่ด้วยไหม? [ใช้ | ไม่ใช้]'), mtimeMs: NOW - 60_000 },
+  }, { cmux: true })
+  const asks: string[] = []
+  on('model.complete', (_, e) => { asks.push(String(e.prompt)); return { value: { isAnswered: true, text: '[[0, 1]]', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await texts(ui)
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(asks.length).toBe(1)
+  expect(all).toContain('≈ เรื่องเดียวกับคำถามของ worker-3')
+  expect(all).toContain('รอคุณ 2')
+  await ui.press({ key: 'join-worker-2-0' })
+  expect((await texts(ui)).replace(/\s+/g, ' ')).toContain('รอคุณ 1')
+  await ui.press({ key: 'ans-worker-2-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))).toEqual(['อัปเกรด', 'อัปเกรด Postgres เป็น 16 ไหม? → อัปเกรด'])
+  await ui.unmount()
+})
+
+test('a waiting line of [] alone asks nothing: no card, no รอคุณ', async ($, on) => {
+  world(on, { ...workers(), ...asking('[]') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
+  expect(keys).toEqual([])
+  expect(await texts(ui)).toContain('ไม่มีอะไรรอคุณ')
+  await ui.unmount()
+})
+
+test('an open question ending in [] gets no ขอตัวเลือก', async ($, on) => {
+  world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร []') })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
   expect(keys).toEqual(['ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other'])
+  await ui.unmount()
+})
+
+test('อื่นๆ puts "question → " in the worker prompt with no Enter, then switches there', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร []') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  const cmux = w.runs.filter(r => r[0] === 'cmux')
+  const paste = cmux.findIndex(r => r[1] === 'send' && r.at(-1) === 'ราคาส่งฟรีเริ่มที่เท่าไร → ')
+  expect(paste).toBeGreaterThanOrEqual(0)
+  expect(cmux.slice(paste).some(r => r[1] === 'send-key')).toBe(false)
+  expect(cmux.slice(paste).some(r => r[1] === 'select-workspace')).toBe(true)
   await ui.unmount()
 })
 
@@ -1084,12 +1204,14 @@ test('Allow writes nothing when the request was rewritten with the same nonce an
 })
 
 test('Allow writes nothing when the request expired after it was drawn', async ($, on) => {
-  const w = world(on, { ...request(), ...workers() })
+  // 2 s left, not the fixture's 480 s: advancing 500 s ran 250 polls, about 2 s of work, and timed the
+  // test out on a loaded machine (one failed run in about 30).
+  const w = world(on, { ...request({ expires: new Date(NOW + 2_000).toISOString() }), ...workers() })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const drawn = (await buttons(ui)).find(b => b.key === 'allow-1793471160963-31327')
   expect(drawn).toBeDefined()
-  await w.clock.advance(500_000) // past the 480 s left; the queue did not change, so no redraw
+  await w.clock.advance(3_000) // past the 2 s left; the queue did not change, so no redraw
   expect((await buttons(ui)).some(b => b.key === 'allow-1793471160963-31327')).toBe(true)
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({})
@@ -1251,6 +1373,47 @@ test('a failed queue listing neither stalls a worker waiting on approval nor end
   expect(await rowOf(ui, 'worker-3')).toContain('ค้าง')
   await ui.unmount()
   expect(stallToasts(w)).toHaveLength(1)
+})
+
+test('the quota meters keep the last reading: a measure without rate limits keeps it, and it is stored for the next load', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const resetsAt = new Date(NOW + 3 * 3_600_000).toISOString()
+  await $.session.measure({ context: { window: 200000 }, rateLimits: [{ kind: 'five_hour', percentUsed: 40, resetsAt }], changed: ['rateLimits'] })
+  await $.session.measure({ context: { window: 200000 }, rateLimits: [], changed: [] } as never)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'meter-5h' }))[0]?.text).toContain('40%')
+  expect((await ui.findAll({ key: 'meter-5h' }))[0]?.text).not.toContain('ก่อน')
+  await ui.unmount()
+  expect(w.store.get('masterPaneQuota')).toEqual([{ kind: 'five_hour', percentUsed: 40, resetsAt, seenAt: NOW }])
+})
+
+test('a quota reading kept from an earlier load is drawn before any measure, with its age; one past its reset says รีเซ็ตแล้ว', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  w.store.set('masterPaneQuota', [
+    { kind: 'five_hour', percentUsed: 30, resetsAt: new Date(NOW + 3_600_000).toISOString(), seenAt: NOW - 15 * 60_000 },
+    { kind: 'seven_day', percentUsed: 70, resetsAt: new Date(NOW - 60_000).toISOString(), seenAt: NOW - 86_400_000 },
+  ])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'meter-5h' }))[0]?.text).toContain('30%')
+  expect((await ui.findAll({ key: 'meter-5h' }))[0]?.text).toContain('15 นาทีก่อน')
+  expect((await ui.findAll({ key: 'meter-7d' }))[0]?.text).toContain('รีเซ็ตแล้ว')
+  await ui.unmount()
+})
+
+test('one failed agents listing keeps the last good list for a minute; past that the error shows', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ล้มเหลว')
+  w.live.agents = 'not a list'
+  await w.clock.advance(6_000)
+  expect(await texts(ui)).not.toContain('claude agents --json ล้มเหลว')
+  expect(await texts(ui)).not.toContain('ไม่ได้รัน')
+  await w.clock.advance(60_000)
+  expect(await texts(ui)).toContain('claude agents --json ล้มเหลว')
+  await ui.unmount()
 })
 
 test('an agents listing that fails or a state that flaps does not end a stall episode', async ($, on) => {
@@ -1486,6 +1649,71 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   for (const text of ['@nobody hi', 'hello @worker-2']) await $.prompt.submit({ text })
   expect(passed).toEqual(['@nobody hi', 'hello @worker-2'])
   expect(w.sends).toEqual([])
+})
+
+test('a @worker line sent into the worker is cleared from the master box once the engine puts it back; another draft is left', async ($, on) => {
+  const w = idleDone(on, { draft: '@worker-2 เช็คได้เลย' })
+  await $.session.start(START)
+  expect(await $.prompt.submit({ text: '@worker-2 เช็คได้เลย' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  await w.clock.advance(300)
+  expect(w.fills).toEqual([''])
+  expect(w.fillModes).toEqual(['replace'])
+})
+
+test('a @worker line is not cleared when the box holds something else', async ($, on) => {
+  const w = idleDone(on, { draft: 'my next message' })
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-2 hi' })
+  await w.clock.advance(3_000)
+  expect(w.fills).toEqual([])
+})
+
+test('a worker done in its thread for 10 minutes and still registered is marked: its report did not reach the master', async ($, on) => {
+  const done = thread('thread:refund-flow', 'x').replace('status: in-progress', 'status: done')
+  world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: done, mtimeMs: NOW - 12 * 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน (12 นาที)')
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).not.toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+})
+
+test('a worker whose report the master marked received (worker.mjs --reported) is not marked, until its thread changes again', async ($, on) => {
+  const done = thread('thread:refund-flow', 'x').replace('status: in-progress', 'status: done')
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
+  list[0].reported = new Date(NOW - 11 * 60_000).toISOString()
+  const file = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  world(on, { ...workers(list), ...threads(), [file]: { text: done, mtimeMs: NOW - 12 * 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).not.toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+})
+
+test('the counters and the board count a worker done in its thread as เสร็จ, and every worker in one lane', async ($, on) => {
+  idleDone(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const n = async (label: string) => (await ui.findAll({ key: `count-${label}` }))[0]?.text.replace(label, '').trim()
+  expect([await n('ว่าง'), await n('ทำงาน'), await n('รอคุณ'), await n('เสร็จ')]).toEqual(['0', '1', '0', '1'])
+  await ui.unmount()
+})
+
+test('a worker left with session null while a session of its name runs gets a ผูก session button that runs worker.mjs --bind', async ($, on) => {
+  const list = [
+    { name: 'worker-2', session: null, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+    { name: 'worker-3', session: null, repo: 'shop-demo-web', worktree: '/work/x', owns: null, thread: 'thread:checkout', started: new Date(NOW - 600_000).toISOString() },
+  ]
+  const w = world(on, { ...workers(list as never), ...threads() }, { agents: [{ ...AGENTS[0], name: 'worker-2' }] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^bind-/.test(k ?? ''))
+  expect(keys).toEqual(['bind-worker-2']) // worker-3 has no live session of its name
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('ยังไม่ได้ผูก session')
+  await ui.press({ key: 'bind-worker-2' })
+  expect(w.runs.find(r => r.includes('--bind'))?.slice(-2)).toEqual(['--bind', 'worker-2'])
+  expect(w.toasts.at(-1)).toMatch(/ผูก worker-2 กับ session ที่รันอยู่แล้ว/)
+  await ui.unmount()
 })
 
 test('a @worker reply that cannot be typed into the worker enters the master as typed, with a toast', async ($, on) => {

@@ -129,17 +129,33 @@ test('thread --waiting takes every open question at once, joined by ;; on the on
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: Q1 .* ;; Q11 \[a \| b\]$/m, 'none dropped');
   ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
+  // `[]` alone asks nothing: it clears too (a worker wrote it to mean "nothing left", 2026-11-03).
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'Q1 [a | b]', '--session', 'sess-t']);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '[]', '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
 });
 
 test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
-  const { ok, dom } = setup();
+  const { map, ok, dom } = setup();
   ok(['init', 'shop-demo']);
   const q = `${'ย้าย cron jobs เข้า app หรือไม่ '.repeat(10)}[A: ${'bots อยู่ blog ต่อ '.repeat(5)}| B: ${'ยกเลิกการย้ายทั้งหมด '.repeat(5)}]`;
   assert.ok(q.length > 300 && q.length < 1200);
   ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', q, '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), new RegExp(`^waiting_on_owner: ${q.trim().replace(/[[\]|]/g, '\\$&')}$`, 'm'));
-  ok(['thread', 'shop-demo', 'bots', '--waiting', 'x'.repeat(1500), '--session', 'sess-t']);
-  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: x{1200}$/m);
+  assert.notEqual(map(['thread', 'shop-demo', 'bots', '--waiting', `${'x'.repeat(1500)} [a | b]`, '--session', 'sess-t']).code, 0);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), new RegExp(`^waiting_on_owner: ${q.trim().replace(/[[\]|]/g, '\\$&')}$`, 'm'), 'cut choices are refused; the old line stays');
+});
+
+test('thread --waiting refuses a question with no trailing choices and writes nothing; [] marks an open question', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--session', 'sess-t']);
+  const res = map(['thread', 'shop-demo', 'bots', '--waiting', 'Q10: keep, or fail?', '--waiting', 'Q11 [a | b]', '--session', 'sess-t']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /has no choices: end each question with \[choice 1 \| choice 2\]/);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\]$/m);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'which region should the new bucket use? []', '--session', 'sess-t']);
+  assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: which region should the new bucket use\? \[\]$/m);
 });
 
 test('thread: create, update next/decision/park/check, and a destination change keeps the old one', () => {

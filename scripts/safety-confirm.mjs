@@ -144,7 +144,7 @@ export function lastReply(path) {
 // --end, so it covers the id before a /clear too), and by the worker registry (workers.json, an
 // entry's session or master). A marker or registry that cannot be read, or a registry that is not
 // {workers: [objects]}, counts as listed.
-function orchestrated(sid) {
+export function orchestrated(sid) {
   if (process.env.ONSCOPE_MASTER || process.env.ONSCOPE_CLAIM) return true;
   try {
     // The marker name rule of skills/master/scripts/registry.mjs (markerPath).

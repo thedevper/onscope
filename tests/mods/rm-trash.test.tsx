@@ -79,6 +79,18 @@ test('rm of a user file becomes a move into its own Trash folder', async ($, on)
   expect(ran[0]).toContain('mv -n -- "$1"')
 })
 
+test('a trailing 2>/dev/null on a plain rm is kept on the move; any other redirect is still denied', async ($, on) => {
+  const ran = world(on)
+  await $.tool.call({ tool: 'Bash', command: 'cd q3 && rm -r filt2 2>/dev/null; git clone -q src filt2' })
+  expect(ran.length).toBe(1)
+  expect(ran[0]).toContain('mv -n -- "$1"')
+  expect(ran[0]).toMatch(/^cd q3 && \( .* \) 2>\/dev\/null; git clone -q src filt2$/)
+  for (const command of ['rm a.txt > log', 'rm a.txt 2>&1', 'rm a.txt 2>/dev/null > log']) {
+    expect(text(await $.tool.call({ tool: 'Bash', command }))).toContain('cannot be moved to the Trash')
+  }
+  expect(ran.length).toBe(1)
+})
+
 test('commands that delete nothing pass unchanged, and start no process', async ($, on) => {
   const ran = world(on)
   for (const command of ['ls -la', 'git status', 'npm rm left-pad']) await $.tool.call({ tool: 'Bash', command })

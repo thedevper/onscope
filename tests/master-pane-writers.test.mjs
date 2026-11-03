@@ -65,7 +65,11 @@ test('master pane lint: the timer, the hooks and the command never reach the wri
 });
 
 test('master pane lint: the mod gives the model no tool, agent or model call, and never submits a prompt', () => {
-  for (const src of [SRC, LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
+  // One exception (owner 2026-11-03): suggestMerges asks haiku which questions are one decision; it only
+  // suggests, and nothing is joined without the owner's press.
+  assert.equal((SRC.match(/\$\.model\.complete\(/g) ?? []).length, 1);
+  assert.match(body(SRC, 'suggestMerges'), /\$\.model\.complete\(/);
+  for (const src of [SRC.replace('$.model.complete(', ''), LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
   // No send across sessions: a worker takes it as a peer's word. An answer is typed in the worker's own session.
   assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 0);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.session\./);
@@ -73,13 +77,17 @@ test('master pane lint: the mod gives the model no tool, agent or model call, an
 });
 
 test('master pane lint: a question answer is sent or filled only from a press', () => {
-  assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 1);
-  assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 1);
+  // answer() fills from a press; clearSent() only empties the box of the @worker line it just sent.
+  assert.equal((SRC.match(/\$\.prompt\.fill\(/g) ?? []).length, 2);
+  assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 2);
   assert.match(body(SRC, 'answer'), /\$\.prompt\.read\(\)[\s\S]*\$\.prompt\.fill\(/);
-  for (const name of ['answerIn', 'resend', 'openSession']) {
-    const lines = calls(SRC, name);
+  assert.match(body(SRC, 'clearSent'), /\$\.prompt\.fill\(\{ text: '', mode: 'replace' \}\)/);
+  // otherIn (อื่นๆ) runs only from a press and then opens the worker's session itself.
+  const other = body(SRC, 'otherIn');
+  for (const name of ['answerIn', 'resend', 'openSession', 'otherIn']) {
+    const lines = calls(SRC, name).filter((l) => name !== 'openSession' || !other.includes(l.trim()));
     assert.ok(lines.length >= 1, name);
-    for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, )onPress\\(\\$, \\(\\) => ${name}\\(`), l);
+    for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, |=> )onPress\\(\\$, \\(\\) => ${name}\\(`), l);
     assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
   }
   // answer() runs only from a press.

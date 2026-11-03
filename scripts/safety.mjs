@@ -19,7 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, bindMark, marked, propose, readMarks, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, orchestrated, propose, readMarks, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -343,6 +343,13 @@ function setUnlocked(args, write, key) {
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
     if (!write) {
+      // A master or worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes
+      // that is dropped: say so at once (2026-11-03: blog-mono asked the owner twice, and blamed a
+      // message that came in between).
+      if (loosens && orchestrated(process.env.CLAUDE_CODE_SESSION_ID)) {
+        console.log(`\nNothing written. This session is the onscope master or one of its workers, and a yes typed here never confirms a switch. Ask the owner to say it in a session of their own that is not the master or a worker, for example: "${line} ${value} for ${scope}".\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+        return;
+      }
       if (loosens) {
         let asked;
         try {

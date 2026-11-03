@@ -1,6 +1,43 @@
 # onscope
 
-A Claude Code plugin that keeps Claude on the job you asked for: a short page of working rules injected at every session start, safety lines written into your own settings by `/setup`, and (in later milestones) autosaved session memory, a destination band and a master session for parallel workers. Everything stays small: budgets for rules, hooks, skills and code are checked by `scripts/budget-check.mjs`.
+**Run work across many repos from one Claude Code session, and never lose track of it.**
+
+onscope is a Claude Code plugin for people who keep several sessions busy at once. One **master** session hands work to **worker** sessions, one per repo, and a pane beside the chat shows every worker, every question waiting for you and every approval, with one-key answers. Underneath, every session gets the same short page of working rules, safety lines in your own settings (no spending, no production changes, deletes go to the Trash), autosaved memory per domain, and a review at the end of every change.
+
+Everything stays small: budgets for rules, hooks, skills and code are checked by `scripts/budget-check.mjs`.
+
+## What you get
+
+- **Master and workers.** Say "split this across the repos" in the master; it starts or reuses a session per repo, gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
+- **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
+- **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits run freely, pushes ask until you switch them, money and production need your own words, and `rm` moves files to the Trash instead.
+- **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
+- **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
+
+## Built from real incidents
+
+onscope is used every day to run a dozen repos at once, and each failure in that use becomes a fix with a test. A few from one day (2026-11-03):
+
+| What went wrong | What changed |
+|---|---|
+| The master was restarted under a new name, and a worker's done report went to the old name and was lost. | Briefs name the master by a fixed name, `onscope-master`; a worker that cannot reach it leaves the report in its thread, and the pane flags a done worker whose report never arrived. |
+| Restarting sessions renamed them, so messages to workers went nowhere. | `restart.mjs` resumes each idle session with its id **and** its name, and puts a half-typed draft back. |
+| Workers vanished from the pane one by one: each was removed the moment it reported done. | The master marks the report received; the worker stays in the done lane until you close it. |
+| The "done" counter never went above 0, and the counters did not add up to the workers shown. | One lane function feeds the counters and the board; done comes from the worker's thread. |
+| The quota meters went blank after every reload. | The last reading is kept and shown with its age, or "reset" once the window has rolled over. |
+| A worker asked the owner to confirm a safety switch twice; a worker can never take that yes. | The preview says at once that the yes has to come from the owner's own session. |
+| Eleven questions a worker asked by chat never reached the owner. | Questions go into the worker's thread, so they show in the pane with answer buttons. |
+| `rm -r dir 2>/dev/null` was refused as "shell syntax". | A trailing `2>/dev/null` is kept on the move to the Trash. |
+
+The full history is in the [release notes](docs/).
+
+## In daily use
+
+From the author's own machine, 2026-11-01 to 2026-11-03:
+
+- 26 releases and 357 commits in three days of building onscope with onscope.
+- 14 workers briefed by the master.
+- 234 review findings logged across 12 repos: 191 fixed, 35 dismissed as not real, 8 missed (a bug the review should have caught).
 
 ## Install
 

@@ -34,6 +34,7 @@ import { dataDir } from './lib/paths'
 const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
+const QUIET = /\s+2>\s*\/dev\/null\s*$/
 const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
@@ -203,13 +204,17 @@ export function trashCommand(command: string, trash: string, stamp: string, top?
   for (const c of commands(command)) {
     const found = form(c, command)
     if (!found) continue
-    // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution.
-    const plain = c.depth === 0 && !c.piped && !c.here && !c.out.length && !/^\s*\|(?!\|)/.test(command.slice(c.end))
-    if (!plain || !/^\s*rm\s/.test(c.raw) || SHELL_CHARS.test(c.raw)) return denied(/\$|`/.test(c.raw) ? 'paths built from $ or `...`' : found)
-    const r = rewrite(c.raw, trash, stamp, top)
+    // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
+    // one redirect taken is a trailing 2>/dev/null, kept on the rewritten subshell (2026-11-03: a
+    // worker's `rm -r dir 2>/dev/null` was denied as shell syntax).
+    const quiet = c.out.length === 1 && c.out[0]?.t === '/dev/null' && QUIET.test(c.raw)
+    const raw = quiet ? c.raw.replace(QUIET, '') : c.raw
+    const plain = c.depth === 0 && !c.piped && !c.here && (quiet || !c.out.length) && !/^\s*\|(?!\|)/.test(command.slice(c.end))
+    if (!plain || !/^\s*rm\s/.test(raw) || SHELL_CHARS.test(raw)) return denied(/\$|`/.test(raw) ? 'paths built from $ or `...`' : found)
+    const r = rewrite(raw, trash, stamp, top)
     if (r.deny) return r
     if (!r.command) continue
-    out += command.slice(last, c.start) + r.command
+    out += command.slice(last, c.start) + r.command + (quiet ? ' 2>/dev/null' : '')
     last = c.end
     changed = true
   }
@@ -285,19 +290,6 @@ export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
   return found
 }
 
-// A path as the shell would reach it from `dir`: ~ is home, a relative path needs a known dir.
-// undefined when it cannot be known.
-function reach(dir: string | undefined, p: string, home: string | undefined): string | undefined {
-  const full = /^~(\/|$)/.test(p) ? (home ? home + p.slice(1) : undefined) : p.startsWith('/') ? p : dir ? `${dir}/${p}` : undefined
-  if (!full) return undefined
-  const parts: string[] = []
-  for (const x of full.split('/')) {
-    if (x === '..') parts.pop()
-    else if (x && x !== '.') parts.push(x)
-  }
-  return `/${parts.join('/')}`
-}
-
 // The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
 // fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
 // bare): the forms trashCommand reads as well.
@@ -318,8 +310,13 @@ export function segments(command: string, depth = 0): Cmd[] {
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
 function absPath(value: string | undefined): string | undefined {
-  const p = value?.startsWith('/') ? reach(undefined, value, undefined) : undefined
-  return p === '/' ? undefined : p
+  if (!value?.startsWith('/')) return undefined
+  const parts: string[] = []
+  for (const x of value.split('/')) {
+    if (x === '..') parts.pop()
+    else if (x && x !== '.') parts.push(x)
+  }
+  return parts.length ? `/${parts.join('/')}` : undefined
 }
 
 // The Trash folder: ONSCOPE_TRASH_DIR when set, else ~/.Trash (macOS) or the freedesktop Trash.

@@ -19,12 +19,13 @@ export function ownsMatcher(owns: string): (path: string) => boolean {
   return f => res.some(re => re.test(f))
 }
 
-const cache = new Map<string, { mtimeMs: number; size: number; edits: string[] }>()
+type Read = { name: string; mtimeMs: number; size: number; edits: string[]; stop: string }
+const cache = new Map<string, Read>()
 
-// Every distinct path the session's journal files record as edited.
-export async function editsOf($: Fs, root: string, session: string): Promise<string[]> {
+// The session's journal files, any date, any domain, each read once per change (mtime or size).
+async function journalsOf($: Fs, root: string, session: string): Promise<Read[]> {
   const mine = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${sessionSlug(session)}\\.md$`)
-  const out = new Set<string>()
+  const out: Read[] = []
   for (const domain of await $.fs.list(`${root}/domains`).catch(() => [])) {
     if (domain.kind !== 'dir') continue
     const dir = `${root}/domains/${domain.name}/journal`
@@ -35,13 +36,26 @@ export async function editsOf($: Fs, root: string, session: string): Promise<str
       if (hit?.mtimeMs !== f.mtimeMs || hit.size !== f.size) {
         const text = await $.fs.read(path).catch(() => undefined)
         if (typeof text !== 'string') continue
-        hit = { mtimeMs: f.mtimeMs, size: f.size, edits: [...text.matchAll(/^\d\d:\d\d edit\s+(.+)$/gm)].map(m => (m[1] ?? '').trim()) }
+        const stops = [...text.matchAll(/^\d\d:\d\d stop\s+(.+)$/gm)]
+        hit = { name: f.name, mtimeMs: f.mtimeMs, size: f.size, edits: [...text.matchAll(/^\d\d:\d\d edit\s+(.+)$/gm)].map(m => (m[1] ?? '').trim()), stop: (stops.at(-1)?.[1] ?? '').trim() }
         cache.set(path, hit)
       }
-      for (const e of hit.edits) out.add(e)
+      out.push(hit)
     }
   }
-  return [...out]
+  return out
+}
+
+// Every distinct path the session's journal files record as edited.
+export async function editsOf($: Fs, root: string, session: string): Promise<string[]> {
+  return [...new Set((await journalsOf($, root, session)).flatMap(j => j.edits))]
+}
+
+// When the session last wrote its journal, and the summary of its last finished turn (the newest
+// `stop` line, from the newest file that has one).
+export async function latestOf($: Fs, root: string, session: string): Promise<{ at: number; say: string }> {
+  const js = (await journalsOf($, root, session)).sort((a, b) => b.name.localeCompare(a.name) || b.mtimeMs - a.mtimeMs)
+  return { at: Math.max(0, ...js.map(j => j.mtimeMs)), say: js.find(j => j.stop)?.stop ?? '' }
 }
 
 // The newest modification time of each session's journal files, any date, any domain, keyed by the

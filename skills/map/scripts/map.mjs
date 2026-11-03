@@ -162,7 +162,14 @@ const cmds = {
       // so it is kept whole up to 1200 characters (300 cut a live question's choices off, 2026-11-02).
       // Every open question at once (owner 2026-11-02: all choices in the pane), one --waiting each,
       // kept on the one frontmatter line joined by ` ;; `. --waiting "" clears them.
-      if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', o.waiting.map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter(Boolean).join(' ;; ') || 'null');
+      // Each question ends in its choices, `[choice 1 | choice 2]` (or `[]` for an open one): the pane draws a
+      // button per choice (owner 2026-11-03: four questions came with no choices, so the owner had to type).
+      // A "question" with no words before its brackets (`[]`, 2026-11-03: a worker cleared with it) asks
+      // nothing: it is dropped, so `--waiting "[]"` clears like `--waiting ""`.
+      const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(/^\[อนุมัติ\]/, '').trim());
+      const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
+      if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with [choice 1 | choice 2] (whole sentences), or [] for an open question with none, within 1200 characters. Nothing was written.`);
+      if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null');
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));

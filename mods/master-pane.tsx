@@ -21,7 +21,7 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { editsOf, journalTimes, scopeOf } from './lib/scope'
+import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
@@ -31,6 +31,7 @@ const PANE = 'onscope-master'
 const TITLE = 'onscope master'
 const POLL_MS = 1_000
 const AGENTS_TTL_MS = 5_000
+const AGENTS_STALE_MS = 60_000
 const QUOTA_KEY = 'masterPaneQuotaToasts'
 const THEME_KEY = 'masterPaneTheme'
 const SEEN_KEY = 'masterPaneSeenRequests'
@@ -40,18 +41,19 @@ const CONFIRM_MS = 500 // a destructive confirm sooner than this after arming is
 const MAX_CARDS = 20
 const WINDOWS: Record<string, string> = { five_hour: ' 5 ชั่วโมง', seven_day: 'รายสัปดาห์' } // read after โควตา
 const WORKER_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/ // docs/formats.md, workers.json name
+const UNREPORTED_MS = 10 * 60_000 // a done worker the master has not closed this long: its report was lost
 const STALL_MINUTES = 15 // a worker unchanged this long is stalled; broker.json stallMinutes (1 to 1440) overrides
 const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, transcript) are read at most this often per worker
 
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; repo: string; text: string; options: string[]; approval: boolean; index: number; count: number }
-type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed' }
+type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; domain: string; waitSince?: number; state: string; stalled?: number; pending: string; asking: boolean; destination: string; thread: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number }
-type View = 't' | 'b' | 'l'
+type Row = { name: string; state: string; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number }
+type View = 'b' | 'l'
 type Theme = 'default' | 'amber'
 
 // The colours of each theme. Default: the Mix design's own (owner's pick, artifact KHENe64VkK44QC7Brme2VS):
@@ -66,7 +68,7 @@ const DOCK_FRAME = 2 // the dock's frame and separator, in columns
 
 // Module state: a reload starts it over, which only forgets a view choice, an armed confirm (so a
 // destructive อนุมัติ needs two presses again) and decisions already written (their files remain).
-let view: View = 't'
+let view: View = 'b'
 let help = false // the ? key's help box
 let askedColumns: number | undefined // the dock width last asked for
 let lastDecidedAt = -Infinity // a keyed อนุมัติ pressed this soon (CONFIRM_MS) after a decision is ignored
@@ -80,6 +82,20 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // the worker's prompt (a hook there held the Enter), checked once STUCK_MS after the send.
 type Sent = { text: string; at: number; ws: string; panel: string; stuck?: boolean; checked?: boolean }
 const answered = new Map<string, Sent>()
+// `${worker}\n${question}` -> the choice picked while other questions of that worker are still open:
+// all go in one message once every one has its choice (owner 2026-11-03: a worker started on the first
+// answer and never waited for the rest). Both maps are kept in the store, so a reload of the master
+// neither asks answered questions again nor loses picks.
+const drafts = new Map<string, string>()
+const ANSWERED_KEY = 'masterPaneAnswered'
+const DRAFTS_KEY = 'masterPaneDrafts'
+let answersLoaded = false
+// Questions of different workers that ask one decision in different words: haiku suggests the pairs
+// once per set of open questions; the owner joins them (the first card's pick then goes to both) or
+// says they differ. `${keyA}\n\n${keyB}` -> joined (true) or not (false), kept in the store.
+const MERGES_KEY = 'masterPaneMerges'
+const merges = new Map<string, boolean>()
+let hints: { sig: string; pairs: string[] } | undefined
 const STUCK_MS = 5_000
 const decided = new Map<string, 'อนุมัติแล้ว' | 'ปฏิเสธแล้ว'>()
 const statuses = new Map<string, Status>()
@@ -92,8 +108,18 @@ let seenLoaded = false
 const quotaThisLoad = new Set<string>() // windows with no reset time: toasted once per load, never stored
 let quotaChain: Promise<unknown> = Promise.resolve()
 let ticking = false
-let quota: SessionRateLimit[] = []
-let agents: { at: number; list: Agent[]; error?: string } | undefined
+// The last reading of each quota window, kept across turns, reloads and sessions ($.store): a measure
+// without rate limits, or a fresh load, no longer blanks the meters (owner 2026-11-03: "show it all
+// the time, even if not the latest"). seenAt: when it was read; an old one is labelled with its age.
+type QuotaReading = SessionRateLimit & { seenAt: number }
+const QUOTA_LAST_KEY = 'masterPaneQuota'
+const QUOTA_OLD_MS = 10 * 60_000
+let quota: QuotaReading[] = []
+let quotaLoaded = false
+// Live sessions that are no worker but own a thread with open questions: name → session id, so an
+// answer reaches them as it reaches a worker (locateWorker).
+let loose = new Map<string, string>()
+let agents: { at: number; list: Agent[]; okAt?: number; error?: string } | undefined
 let poll: Timer | undefined
 let shownQueue = ''
 let shownAgents = ''
@@ -104,6 +130,8 @@ let doneSeeded = false
 const NOPE = 'ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก' // the ไม่ทำ chip's answer (brief: drop it for good)
 // The เก็บไว้ทีหลัง chip's answer (brief: park it as a backlog card where the map skill parks: rodu, or the user's own)
 const LATER = 'เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม'
+// The ขอตัวเลือก chip's answer, on a question written with no [choice | choice] (owner 2026-11-03).
+const CHOICES = 'ขอตัวเลือก: เขียนคำถามนี้ใหม่ใน waiting_on_owner ให้จบด้วยตัวเลือก [ตัวเลือก 1 | ตัวเลือก 2] เป็นประโยคเต็ม'
 const finished = (r: { check: string; status: string }) => r.check === '✅' || r.status === 'done'
 
 // The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
@@ -146,7 +174,10 @@ async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | st
   try {
     const reg = JSON.parse(text) as { workers?: unknown }
     if (!Array.isArray(reg.workers)) return 'workers.json เสียรูป'
+    // A thread written without its "thread:" prefix is the same thread (old-host-migration, 2026-11-03:
+    // its question showed as a closed session's, with no buttons).
     return reg.workers.filter((w): w is Worker => Boolean(w) && typeof (w as Worker).name === 'string')
+      .map(w => (typeof w.thread === 'string' && w.thread && !w.thread.startsWith('thread:') ? { ...w, thread: `thread:${w.thread}` } : w))
   } catch {
     return 'workers.json ไม่ใช่ JSON'
   }
@@ -156,24 +187,37 @@ async function readAgents($: EngineInterface, now: number) {
   if (agents && now - agents.at < AGENTS_TTL_MS) return agents
   const configured = absDir(await $.env.get('ONSCOPE_CLAUDE'))
   try {
-    const r = await $.process.run([configured ?? 'claude', 'agents', '--json'], { timeoutMs: 5_000 })
+    // About 3 s on a busy machine (2026-11-03), so 5 s timed out now and then.
+    const r = await $.process.run([configured ?? 'claude', 'agents', '--json'], { timeoutMs: 15_000 })
     const list = r.exitCode === 0 ? (JSON.parse(r.stdout) as unknown) : undefined
-    agents = Array.isArray(list) ? { at: now, list: list as Agent[] } : { at: now, list: [], error: 'claude agents --json ล้มเหลว' }
-  } catch {
-    agents = { at: now, list: [], error: 'claude agents --json ล้มเหลว' }
-  }
+    if (Array.isArray(list)) return (agents = { at: now, list: list as Agent[], okAt: now })
+  } catch {}
+  // A failed listing keeps the last good one for a minute, so one slow call does not flip every worker
+  // to ไม่ได้รัน; past that, the list is empty and the error shows.
+  const okAt = agents?.okAt
+  agents = okAt !== undefined && now - okAt < AGENTS_STALE_MS ? { ...agents!, at: now } : { at: now, list: [], okAt, error: 'claude agents --json ล้มเหลว' }
   return agents
 }
 
 // A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`. A leading
 // `[อนุมัติ]` marks an approval (money, push, production, a permanent delete); the pane labels it so.
 const APPROVAL = /^\s*\[อนุมัติ\]\s*/
-export function parseQuestion(line: string): { text: string; options: string[]; approval: boolean } {
+export function parseQuestion(line: string): { text: string; options: string[]; approval: boolean; bare?: boolean } {
   const approval = APPROVAL.test(line)
   const rest = line.replace(APPROVAL, '')
   const m = /^(.*?)\s*\[([^\]]*)\]\s*$/.exec(rest)
-  if (!m) return { text: rest, options: [], approval }
+  if (!m) return { text: rest, options: [], approval, bare: true } // no [..] at all, not an open []
   return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6), approval }
+}
+
+// Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question).
+// Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
+// or, through an option, the prompt box.
+function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose'>): Question[] {
+  const lines = (line ?? '').split(/\s+;;\s+/).filter(Boolean)
+  // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
+  const qs = lines.map(parseQuestion).filter(q => clean(q.text).trim())
+  return qs.map((q, index) => ({ ...base, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: qs.length, bare: q.bare }))
 }
 
 type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
@@ -185,38 +229,45 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
   const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
-  const questions = list.flatMap((w): Question[] => {
-    const line = threadOf(w)?.waitingOnOwner
-    if (!line) return []
-    // Every open question of a worker, joined by ` ;; ` (map.mjs --waiting, one per question).
-    // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
-    // or, through an option, the prompt box.
-    const lines = line.split(/\s+;;\s+/).filter(Boolean)
-    return lines.map((l, index) => {
-      const q = parseQuestion(l)
-      return { worker: w.name, session: w.session, repo: clean(w.repo ?? ''), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: lines.length }
-    })
-  })
-  const rows = list.map((w): Row => {
+  const questions = list.flatMap(w => questionsOf(threadOf(w)?.waitingOnOwner, { worker: w.name, session: w.session }))
+  // Open questions in threads no worker holds (owner 2026-11-03: workers ended under the old Done rule
+  // left questions the pane never showed). Answered in the thread's own session while it runs; with
+  // that session closed they are shown without buttons.
+  const held = new Set(list.map(w => w.thread).filter(Boolean))
+  const nextLoose = new Map<string, string>()
+  for (const t of threads) {
+    if (!t.waitingOnOwner || held.has(t.id) || t.status === 'done') continue
+    const agent = live.list.find(a => t.session && a.sessionId === t.session)
+    const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
+    if (name) nextLoose.set(name, t.session)
+    questions.push(...questionsOf(t.waitingOnOwner, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed' }))
+  }
+  loose = nextLoose
+  const latest = await Promise.all(list.map(w => (w.session ? latestOf($, D, w.session) : Promise.resolve({ at: 0, say: '' }))))
+  const rows = list.map((w, i): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
     const thread = threadOf(w)
     const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
     return {
       name: w.name,
-      domain: clean(thread?.domain ?? ''),
-      waitSince: pending && 'req' in pending ? pending.req.createdMs : undefined,
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
       asking: Boolean(thread?.waitingOnOwner),
       destination: clean(thread?.destination ?? ''),
-      thread: clean(w.thread ?? ''),
       check: thread ? checkMark(thread.check) : '⏳',
       next: clean(statuses.get(w.name)?.next ?? thread?.next ?? ''),
       parked: thread?.parked ?? 0,
       parkedItems: (thread?.parkedItems ?? []).map(clean),
       status: thread?.status ?? '',
       startedMs: Date.parse(w.started ?? '') || now,
+      lastAt: Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0, latest[i]?.at ?? 0),
+      lastSay: clean(latest[i]?.say ?? ''),
+      // No session in the registry, but a live one of its name: a start that was cut off (ผูก session).
+      unbound: !w.session && live.list.some(a => a.name === w.name),
+      // Done in its thread, still a worker 10 minutes on: its report never reached the master (owner
+      // 2026-11-03: a renamed master lost shop-release's report). Minutes since the thread last changed.
+      unreported: unreportedFor(w, thread, now),
     }
   })
   const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
@@ -224,9 +275,22 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length }
 }
 
+// Minutes a worker's thread has been done without the master marking the report received (worker.mjs
+// --reported, at or after the thread's last change); undefined before 10 minutes or once received.
+function unreportedFor(w: Worker, t: Thread | undefined, now: number): number | undefined {
+  if (t?.status !== 'done') return undefined
+  const at = t.mtimeMs ?? now
+  if (now - at < UNREPORTED_MS || (Date.parse(w.reported ?? '') || 0) >= at) return undefined
+  return Math.floor((now - at) / 60_000)
+}
+
 const isBusy = (s: string) => s === 'working' || s === 'busy' || s === 'running'
 const isWaiting = (s: string) => s === 'waiting' || s === 'blocked'
 const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? 'รอ' : s === 'done' ? 'เสร็จ' : 'ว่าง')
+// The one lane a worker is counted in, for the counters and the board alike. Done comes from its thread
+// (map --status done): a live session is never in a "done" state, so the state alone left เสร็จ at 0.
+const lane = (r: Row) =>
+  r.pending || r.asking || isWaiting(r.state) ? 'รอคุณ' : isBusy(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
@@ -314,7 +378,7 @@ const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
 async function locateWorker($: EngineInterface, worker: string): Promise<{ ws: string; panel?: string } | undefined> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
-  const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
+  const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
   const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
   if (!pid || !Number.isInteger(pid)) return undefined
   const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
@@ -352,15 +416,84 @@ async function typeInto($: EngineInterface, worker: string, text: string) {
   return { at, to, pasted: Boolean(to && pasted?.exitCode === 0), sent: sent?.exitCode === 0 }
 }
 
-async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface) {
-  // With several questions open, the answer names its question, so the worker knows which one it is.
-  // ไม่ทำ and เก็บไว้ทีหลัง always name it: the worker must know what to drop or park.
-  const about = [...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text
-  const text = (q.count > 1 || option === NOPE || option === LATER ? `${about} → ${option}` : option).replace(/[\r\n]+/g, ' ')
+const keyOf = (q: Question) => `${q.worker}\n${q.text}`
+
+async function keepAnswers($: EngineInterface) {
+  await $.store.set(ANSWERED_KEY, [...answered]).catch(() => undefined)
+  await $.store.set(DRAFTS_KEY, [...drafts]).catch(() => undefined)
+  await $.store.set(MERGES_KEY, [...merges]).catch(() => undefined)
+}
+
+async function unpick($: EngineInterface, key: string) {
+  drafts.delete(key)
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
+}
+
+async function loadAnswers($: EngineInterface) {
+  if (answersLoaded) return
+  answersLoaded = true
+  const pairs = async (key: string) => { const raw = await $.store.get(key).catch(() => undefined); return Array.isArray(raw) ? raw.filter((p): p is [string, unknown] => Array.isArray(p) && typeof p[0] === 'string') : [] }
+  for (const [k, v] of await pairs(ANSWERED_KEY)) if (!answered.has(k) && v && typeof (v as Sent).text === 'string') answered.set(k, v as Sent)
+  for (const [k, v] of await pairs(DRAFTS_KEY)) if (!drafts.has(k) && typeof v === 'string') drafts.set(k, v)
+  for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
+}
+
+// One haiku call per new set of open questions from two or more workers; the reply names pairs by
+// number. Runs in the background; the pane redraws when it lands. Nothing is joined without the owner.
+function suggestMerges($: EngineInterface, qs: Question[]) {
+  const sig = qs.map(keyOf).join('\n\n')
+  if (hints?.sig === sig || new Set(qs.map(q => q.worker)).size < 2) return
+  hints = { sig, pairs: [] }
+  const list = qs.map((q, i) => `${i}. [${q.worker}] ${q.text} [${q.options.join(' | ')}]`).join('\n')
+  const prompt = `Questions waiting for the same person, each from a worker:\n${list}\n\nWhich pairs from DIFFERENT workers ask for the same decision, so one answer settles both? Reply with JSON only, an array of [i, j] pairs, i < j, or [] when none.`
+  void $.model.complete({ model: 'haiku', prompt, maxTokens: 200, timeoutMs: 20_000 }).then(r => {
+    if (!r.isAnswered || hints?.sig !== sig) return
+    const found = JSON.parse(/\[[\s\S]*\]/.exec(r.text)?.[0] ?? '[]') as unknown
+    if (!Array.isArray(found)) return
+    hints.pairs = found.filter((p): p is [number, number] => Array.isArray(p) && qs[p[0]] !== undefined && qs[p[1]] !== undefined && qs[p[0]].worker !== qs[p[1]].worker)
+      .map(([i, j]) => `${keyOf(qs[i])}\n\n${keyOf(qs[j])}`)
+    $.ui.invalidate('ui.render')
+  }).catch(() => undefined)
+}
+
+async function decideMerge($: EngineInterface, pair: string, join: boolean) {
+  merges.set(pair, join)
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
+}
+
+// `asked`: every question still waiting in the pane. A worker with one gets its answer at once; one with
+// several gets a pick held here until each has one, then all of them in one line.
+// `twins`: the same question, word for word with the same choices, from other workers (one decision
+// several repos wait on): shown once, and the pick goes to each of them.
+async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], twins: Question[] = []) {
+  for (const x of [q, ...twins]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
+}
+
+async function answerOne($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[]) {
+  const mine = asked.filter(x => x.worker === q.worker)
+  if (mine.length > 1) drafts.set(keyOf(q), option)
+  const left = mine.filter(x => !drafts.has(keyOf(x))).length
+  if (mine.length > 1 && left) {
+    await keepAnswers($)
+    $.ui.invalidate('ui.render')
+    $.ui.toast(`onscope: เลือกแล้ว ${mine.length - left}/${mine.length} ข้อ ส่งให้ ${q.worker} ทีเดียวเมื่อตอบครบ`)
+    return
+  }
+  // Several answers name their questions, so the worker knows which is which. ไม่ทำ and เก็บไว้ทีหลัง
+  // always name it: the worker must know what to drop or park.
+  const one = (x: Question, o: string) => (mine.length > 1 || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
+  const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
   const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
   const sent = { exitCode: entered ? 0 : 1 }
   if (at?.panel && pasted) {
-    answered.set(`${q.worker}\n${q.text}`, { text, at: await $.clock.now(), ws: at.ws, panel: at.panel, stuck: sent?.exitCode !== 0, checked: sent?.exitCode !== 0 })
+    const now = await $.clock.now()
+    for (const x of mine.length > 1 ? mine : [q]) {
+      answered.set(keyOf(x), { text, at: now, ws: at.ws, panel: at.panel, stuck: sent?.exitCode !== 0, checked: sent?.exitCode !== 0 })
+      drafts.delete(keyOf(x))
+    }
+    await keepAnswers($)
     $.ui.invalidate('ui.render')
     $.ui.toast(sent?.exitCode === 0 ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
@@ -380,9 +513,55 @@ async function stillInPrompt($: EngineInterface, s: Sent): Promise<boolean> {
 async function resend($: EngineInterface, key: string, worker: string) {
   const s = answered.get(key)
   const sent = s ? await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  if (s && sent?.exitCode === 0) answered.set(key, { ...s, at: await $.clock.now(), stuck: false, checked: false })
+  if (s && sent?.exitCode === 0) for (const [k, v] of answered) if (v.panel === s.panel && v.text === s.text) answered.set(k, { ...v, at: await $.clock.now(), stuck: false, checked: false })
+  await keepAnswers($)
   $.ui.invalidate('ui.render')
   $.ui.toast(sent?.exitCode === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
+}
+
+// The question an answer names: its first 80 characters.
+const aboutOf = (q: Question) => ([...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text).replace(/[\r\n]+/g, ' ')
+
+// อื่นๆ: the question goes into the worker's prompt box as `question → `, with no Enter, and cmux
+// switches there, so what the owner types is tied to its question (owner 2026-11-03: with several
+// questions open, a bare reply did not say which it answered). A box holding a draft refuses the paste;
+// then the line is copied instead.
+// The choices already picked for that worker's other questions go in first, so nothing picked is lost.
+async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, asked: Question[]) {
+  const picked = asked.filter(x => x.worker === q.worker && x !== q && drafts.has(keyOf(x)))
+  const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
+  const at = await locateWorker($, q.worker)
+  const pasted = at?.panel ? await $.process.run(['cmux', 'send', '--workspace', at.ws, '--surface', at.panel, '--paste', '--', line], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  if (pasted?.exitCode === 0 && picked.length) {
+    for (const x of picked) drafts.delete(keyOf(x))
+    await keepAnswers($)
+  }
+  if (pasted?.exitCode !== 0) {
+    const copied = await $.ui.copy({ text: line, surface })
+    if (copied.isCopied) $.ui.toast(`onscope: ใส่คำถามในช่องพิมพ์ของ ${q.worker} ไม่ได้ คัดลอก "${line}" แล้ว วางก่อนพิมพ์คำตอบ`)
+  }
+  await openSession($, q.worker, surface)
+}
+
+// เปิดกลับมา: a question whose session is closed. The session is resumed in a new cmux workspace in its
+// own folder (the cwd its transcript records), in bypassPermissions like the owner's sessions; once it
+// runs, its question gets its buttons.
+async function reopen($: EngineInterface, D: string, session: string, surface: RenderSurface) {
+  const config = D.slice(0, -'/onscope'.length)
+  let cwd: string | undefined
+  for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
+    const file = `${config}/projects/${d.name}/${session}.jsonl`
+    if (d.kind !== 'dir' || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !(await $.fs.exists(file).catch(() => false))) continue
+    const r = await $.process.run(['grep', '-m', '1', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
+    cwd = r?.exitCode === 0 ? /"cwd":"([^"]*)"/.exec(r.stdout)?.[1] : undefined
+    break
+  }
+  const claude = absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude'
+  const line = `${claude} --permission-mode bypassPermissions --resume ${session}`
+  const r = cwd ? await $.process.run(['cmux', 'new-workspace', '--cwd', cwd, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
+  if (r?.exitCode === 0) return void $.ui.toast(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
+  const copied = await $.ui.copy({ text: cwd ? `cd '${cwd}' && ${line}` : line, surface })
+  $.ui.toast(`onscope: เปิด session กลับมาเองไม่ได้${cwd ? '' : ' (หาโฟลเดอร์ของมันไม่เจอ)'}${copied.isCopied ? ' คัดลอกคำสั่งแล้ว' : ''}`)
 }
 
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
@@ -454,7 +633,41 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   }
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
+  clearSent($, e.text)
   return { drop: sent ? `onscope: ส่งให้ ${worker} แล้ว` : `onscope: ใส่ข้อความในช่องพิมพ์ของ ${worker} แล้ว แต่กด Enter ไม่ได้ ไปกด Enter ที่ worker` }
+}
+
+// A dropped prompt is put back in the box by the engine (owner 2026-11-03: the @worker line sent fine but
+// stayed in the master's box). Once it is back, and only while the box holds that same text, it is
+// emptied; any other draft is left alone. Looked at every 100 ms for 2 s.
+function clearSent($: EngineInterface, sent: string) {
+  let tries = 0
+  let busy = false // one look at a time: a slow read never overlaps the next tick
+  let done = false
+  const timer: Timer = $.clock.every(100, () => {
+    if (busy || done) return
+    busy = true
+    void (async () => {
+      tries++
+      const box = await $.prompt.read().catch(() => undefined)
+      const now = box?.text.trim() ?? ''
+      if (box && now === sent.trim()) await $.prompt.fill({ text: '', mode: 'replace' }).catch(() => undefined)
+      if (!box || now !== '' || tries >= 20) {
+        done = true
+        timer.cancel()
+      }
+      busy = false
+    })()
+  })
+}
+
+// ผูก session: a worker left with session null while a session of its name runs in its folder gets
+// that session (worker.mjs --bind). Pressed by the owner only.
+async function bindWorker($: EngineInterface, worker: string) {
+  if (!WORKER_NAME.test(worker)) return
+  const r = await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/worker.mjs`, '--bind', worker], { timeoutMs: 10_000 }).catch(() => undefined)
+  $.ui.toast(r?.exitCode === 0 ? `onscope: ผูก ${worker} กับ session ที่รันอยู่แล้ว` : `onscope: ผูก ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
+  $.ui.invalidate('ui.render')
 }
 
 // ปิด worker: takes it out of workers.json and removes its marker (worker.mjs --end), then closes its
@@ -504,6 +717,21 @@ function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string
 // A window is known by its reset time to the minute (responses differ by seconds). A window with no
 // reset time is toasted once per load and never stored, so it cannot block a later window forever.
 // Calls run one after another, so two measurements at once toast once.
+async function keepQuota($: EngineInterface, limits: SessionRateLimit[]) {
+  const seenAt = await $.clock.now()
+  quota = [...quota.filter(q => !limits.some(l => l.kind === q.kind)), ...limits.map(l => ({ ...l, seenAt }))]
+  quotaLoaded = true
+  await $.store.set(QUOTA_LAST_KEY, quota)
+}
+
+async function loadQuota($: EngineInterface) {
+  if (quotaLoaded) return
+  quotaLoaded = true
+  const raw = await $.store.get(QUOTA_LAST_KEY).catch(() => undefined)
+  if (!quota.length && Array.isArray(raw))
+    quota = raw.filter((q): q is QuotaReading => Boolean(q) && typeof q.kind === 'string' && typeof q.percentUsed === 'number' && typeof q.seenAt === 'number')
+}
+
 function quotaToasts($: EngineInterface, limits: SessionRateLimit[]) {
   quotaChain = quotaChain.then(() => quotaToastsNow($, limits)).catch(() => undefined)
   return quotaChain
@@ -535,11 +763,11 @@ async function currentTheme($: EngineInterface): Promise<Theme> {
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
-// Pads to n cells: Thai vowel and tone marks take no cell of their own.
-const fit = (t: string, n: number) => t + ' '.repeat(Math.max(0, n - [...t.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '')].length))
 const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
 const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
 const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
+// How long ago, in Thai words, for the ล่าสุด view.
+const ago = (ms: number) => (ms < 60_000 ? 'เมื่อกี้' : ms < 3_600_000 ? `${Math.floor(ms / 60_000)} นาทีก่อน` : ms < 86_400_000 ? `${Math.floor(ms / 3_600_000)} ชม.ก่อน` : `${Math.floor(ms / 86_400_000)} วันก่อน`)
 const left = (ms: number) => `${Math.floor(Math.max(0, ms) / 60_000)}:${pad(Math.floor((Math.max(0, ms) % 60_000) / 1000))}`
 // A thin solid bar, as drawn in the design: the used share and the track, in two colours.
 const bar = (pct: number, w = 10): [string, string] => {
@@ -688,6 +916,8 @@ async function tickNow($: EngineInterface) {
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
   const sentTo = new Set([...answered].filter(([, s]) => !s.stuck).map(([k]) => k.slice(0, k.indexOf('\n'))))
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
+  const clock = await $.clock.now()
+  const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
   const open = [...stems].filter(k => !decided.has(k)).length
   // A worker whose thread turns done or ✅ is toasted once; the workers already done at load are not.
   if (typeof reg !== 'string' && threadsComplete) {
@@ -712,7 +942,7 @@ async function tickNow($: EngineInterface) {
     await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
   }
   // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${[...stalls.keys()].join()}`
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -791,7 +1021,7 @@ export const register: Register = on => {
   })
 
   on('session.measure', ($, e, next) => {
-    quota = e.rateLimits
+    if (e.rateLimits?.length) void keepQuota($, e.rateLimits).catch(() => undefined)
     void quotaToasts($, e.rateLimits).catch(() => undefined) // never awaited: a toast never holds the turn
     $.ui.invalidate('ui.render')
     return next(e)
@@ -816,6 +1046,8 @@ export const register: Register = on => {
     if (!D) return <Text dimColor>onscope: session นี้ไม่ใช่ master จึงไม่แสดงการอนุมัติ</Text>
     startPolling($)
     const now = await $.clock.now()
+    await loadQuota($)
+    await loadAnswers($)
     const snap = await snapshot($, D)
     const P = PALETTES[await currentTheme($)]
     const desktop = e.surface === 'desktop' && Svg !== undefined
@@ -823,16 +1055,27 @@ export const register: Register = on => {
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // unless its answer is still sitting in the worker's prompt. Answers to questions gone are dropped.
-    const live = new Set(snap.questions.map(q => `${q.worker}\n${q.text}`))
-    for (const k of answered.keys()) if (!live.has(k)) answered.delete(k)
+    const live = new Set(snap.questions.map(keyOf))
+    const before = `${answered.size} ${drafts.size}`
+    let checked = false
+    for (const m of [answered, drafts]) for (const k of m.keys()) if (!live.has(k)) m.delete(k)
     for (const [k, s] of answered) {
       if (s.checked || now - s.at < STUCK_MS) continue
       answered.set(k, { ...s, checked: true, stuck: await stillInPrompt($, s) })
+      checked = true
     }
-    const asked = snap.questions.filter(q => answered.get(`${q.worker}\n${q.text}`)?.stuck !== false)
+    if (checked || before !== `${answered.size} ${drafts.size}`) await keepAnswers($)
+    const asked = snap.questions.filter(q => answered.get(keyOf(q))?.stuck !== false)
     const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker)).map(q => q.worker))
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
-    const waiting = snap.cards.length + asked.length
+    const exact = (a: Question, b: Question) => a.worker !== b.worker && a.text === b.text && a.options.join('|') === b.options.join('|')
+    const joined = (a: Question, b: Question) => merges.get(`${keyOf(a)}\n\n${keyOf(b)}`) === true
+    const same = (a: Question, b: Question) => exact(a, b) || joined(a, b)
+    const shown = asked.filter((q, i) => !asked.slice(0, i).some(p => same(p, q)))
+    suggestMerges($, shown)
+    const suggested = (q: Question) => (hints?.sig === shown.map(keyOf).join('\n\n') ? hints.pairs : []).filter(p => p.startsWith(`${keyOf(q)}\n\n`) && !merges.has(p))
+      .map(p => ({ pair: p, other: shown.find(x => p === `${keyOf(q)}\n\n${keyOf(x)}`) })).filter(s => s.other)
+    const waiting = snap.cards.length + shown.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
@@ -868,7 +1111,9 @@ export const register: Register = on => {
       // 7d also names the day it resets (owner 2026-11-02): ↻SUN 21:00.
       const at = Date.parse(r.resetsAt ?? '')
       const day = kind === 'seven_day' && Number.isFinite(at) ? `${DAYS[new Date(at).getDay()]} ` : ''
-      const reset = r.resetsAt ? <Text color={P.dim}> ↻{day}{clock(at)}</Text> : ''
+      // An old reading says how old; one whose window has since reset says so instead of a stale share.
+      const age = at <= now ? ' · รีเซ็ตแล้ว' : now - r.seenAt >= QUOTA_OLD_MS ? ` · ${ago(now - r.seenAt)}` : ''
+      const reset = r.resetsAt || age ? <Text color={P.dim}>{r.resetsAt && at > now ? ` ↻${day}${clock(at)}` : ''}{age}</Text> : ''
       if (desktop && Svg) {
         return (
           <Box key={`meter-${name}`} flexDirection="row" gap={1}>
@@ -888,8 +1133,7 @@ export const register: Register = on => {
         </Box>
       )
     })
-    const asking = snap.rows.filter(r => r.pending || r.asking).length
-    const count = (s: string) => snap.rows.filter(r => column(r.state) === s && !(r.pending || r.asking)).length
+    const count = (s: string) => snap.rows.filter(r => lane(r) === s).length
     const parked = snap.rows.reduce((n, r) => n + r.parked, 0)
     const counter = (label: string, n: number, color: string) => (
       <Box key={`count-${label}`} flexDirection="column">
@@ -904,8 +1148,9 @@ export const register: Register = on => {
     const quotaBox = box('quota', [<Text key="quota-title" color={P.dim}>QUOTA</Text>, ...meters])
     const countersBox = box('counters', (
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
+        {counter('ว่าง', count('ว่าง'), P.dim)}
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
-        {counter('รอคุณ', asking + asked.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+        {counter('รอคุณ', count('รอคุณ') + asked.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
         <Box key="count-parked" flexDirection="column">
           <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
@@ -942,7 +1187,8 @@ export const register: Register = on => {
     type Tone = 'primary' | 'normal' | 'quiet'
     const chip = (key: string, text: string, press: () => void, tone: Tone = 'normal', hotkey?: string) => {
       const fill = tone === 'primary'
-      const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} color={fill ? P.backdrop : tone === 'quiet' ? P.dim : P.text}>{text}</Text></Button>
+      // A quiet one reads as a link (owner 2026-11-03: dim text did not look pressable): accent, underlined.
+      const button = <Button key={key} plain hotkey={hotkey} label={text} onPress={press}><Text wrap="wrap" bold={fill} underline={tone === 'quiet'} color={fill ? P.backdrop : tone === 'quiet' ? P.accent : P.text}>{text}</Text></Button>
       if (tone === 'quiet') return <Box key={`${key}-chip`}>{button}</Box>
       return <Box key={`${key}-chip`} borderStyle="round" borderColor={fill ? P.accent : P.hot} backgroundColor={fill ? P.accent : undefined} paddingX={1} flexShrink={1}>{button}</Box>
     }
@@ -1007,12 +1253,27 @@ export const register: Register = on => {
     // A choice is answered in the worker's own session (answerIn). An approval ([อนุมัติ]: money, push,
     // production) is labelled so; it is sent the same way, so its choices need reading first.
     const question = (q: Question) => {
-      const key = `${q.worker}\n${q.text}`
+      const key = keyOf(q)
       const sent = answered.get(key)?.text
+      const picked = drafts.get(key)
       const id = q.index ? `${q.worker}-${q.index}` : q.worker // Button keys must be unique per question
+      const mine = asked.filter(x => x.worker === q.worker)
+      const twins = asked.filter(x => same(q, x))
+      const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins))
+      const like = suggested(q)
       return (
       <Box key={`q-${id}`} flexDirection="column">
-        <Text wrap="wrap"><Text bold>{q.worker}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
+        {mine.length > 1 && mine[0] === q && <Text color={P.accent}>{q.worker} ถาม {mine.length} ข้อ: ตอบครบแล้วส่งให้ทีเดียว (ตอบแล้ว {mine.filter(x => drafts.has(keyOf(x))).length}/{mine.length})</Text>}
+        {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้'}</Text>}
+        {like.map(({ pair, other }, k) => (
+          <Box key={`like-${id}-${k}`} flexDirection="row" flexWrap="wrap" columnGap={2}>
+            <Text color={P.accent} wrap="wrap">≈ เรื่องเดียวกับคำถามของ {other!.worker}: "{aboutOf(other!)}"?</Text>
+            {chip(`join-${id}-${k}`, 'รวมเป็นข้อเดียว', onPress($, () => decideMerge($, pair, true)), 'normal', nextKey())}
+            {chip(`apart-${id}-${k}`, 'ไม่ใช่', onPress($, () => decideMerge($, pair, false)), 'quiet')}
+          </Box>
+        ))}
+        {q.loose === 'closed' && q.session && D && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
+        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
             <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ค้างอยู่ในช่องพิมพ์ของ {q.worker} ยังไม่ถูกส่ง</Text>
@@ -1020,16 +1281,23 @@ export const register: Register = on => {
             {chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
           </Box>
         )}
-        {sent === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
-          <Box flexDirection="row" flexWrap="wrap" gap={1} paddingLeft={2}>
-            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, onPress($, () => answerIn($, q, o, e.surface)), k === 0 ? 'primary' : 'normal', nextKey()))}
+        {sent === undefined && picked !== undefined && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
+            <Text color={P.ok} wrap="wrap">✓ {picked === NOPE ? 'ไม่ทำ' : picked === LATER ? 'เก็บไว้ทีหลัง' : picked === CHOICES ? 'ขอตัวเลือก' : picked}</Text>
+            {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key)), 'quiet')}
           </Box>
         )}
-        {sent === undefined && WORKER_NAME.test(q.worker) && (
-          <Box flexDirection="row" gap={2} paddingLeft={2}>
-            {chip(`ans-${id}-no`, 'ไม่ทำ', onPress($, () => answerIn($, q, NOPE, e.surface)))}
-            {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', onPress($, () => answerIn($, q, LATER, e.surface)))}
-            {chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
+        {sent === undefined && picked === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
+          <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
+            {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}
+          </Box>
+        )}
+        {sent === undefined && picked === undefined && WORKER_NAME.test(q.worker) && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
+            {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
+            {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}
+            {q.bare && chip(`ans-${id}-choices`, 'ขอตัวเลือก', pick(CHOICES), 'normal', nextKey())}
+            {chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => otherIn($, q, e.surface, asked)), 'quiet')}
           </Box>
         )}
       </Box>
@@ -1043,41 +1311,11 @@ export const register: Register = on => {
           <Text color={P.dim}>1-8 กดตอบ</Text>
         </Box>
         {/* A hairline between requests and questions, so each one reads on its own. */}
-        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...asked.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
+        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...shown.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
         {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
       </Box>
     ) : (
       <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1}>{empty}</Box>
-    )
-
-    // Workers that wait on nothing and do nothing (owner 2026-11-02: idle workers were hard to follow):
-    // one line each, with its Next and its check, and a way into the session.
-    const idle = snap.rows.filter(r => !r.asking && !r.pending && ['ว่าง', 'เสร็จ'].includes(column(r.state)))
-    const idleBox = idle.length > 0 && (
-      <Box key="idle" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1}>
-        <Text bold color={P.idle}>○ ว่าง {idle.length} ไม่มีคำถาม</Text>
-        {idle.map(r => {
-          const last = lastMessages.get(r.name)
-          const ok = WORKER_NAME.test(r.name)
-          return (
-            <Box key={`idle-${r.name}`} flexDirection="column">
-              <Box flexDirection="row" gap={1} flexWrap="wrap">
-                <Text wrap="wrap"><Text color={P.text}>{r.name}</Text> <Text color={P.dim}>{r.check} {r.next || 'ไม่มีถัดไป'}</Text></Text>
-                {ok && chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
-                {ok && chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
-                {ok && finished(r) && chip(`end-${r.name}`, 'ปิด worker', onPress($, () => endWorker($, r.name)), 'quiet')}
-                {openButton(r.name)}
-              </Box>
-              {last !== undefined && (
-                <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
-                  {last.split('\n').map((l, i) => <Text key={`last-${r.name}-${i}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
-                  <Text color={P.dim}>ตอบ: กด ตอบ แล้วพิมพ์ต่อจาก @{r.name} ในช่องพิมพ์ของ master</Text>
-                </Box>
-              )}
-            </Box>
-          )
-        })}
-      </Box>
     )
 
     // The parked ideas of every worker's thread, opened from the พักไว้ counter (p). Each is also a
@@ -1097,105 +1335,104 @@ export const register: Register = on => {
 
     const glyphOf = (r: Row): [string, string] =>
       r.pending ? ['◐', P.accent] : r.asking ? ['?', P.accent] : isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
-    const nameWidth = Math.min(16, Math.max(8, ...snap.rows.map(r => r.name.length + 1)))
-    const nextWidth = Math.max(8, Math.min(28, width - nameWidth - 22)) // lead 6, gap 2, status about 14
-    const rowText = (r: Row, lead = '') => {
-      const [g, c] = glyphOf(r)
-      const status = r.stalled !== undefined
+    const statusOf = (r: Row) =>
+      r.unbound
+        ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
+        : r.unreported !== undefined
+        ? <Text color={P.warn}>⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน ({r.unreported} นาที)</Text>
+        : r.stalled !== undefined
         ? <Text color={P.warn}>⚠ ค้าง {r.stalled} นาที</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
-        : r.asking ? <Text color={P.accent}>? คำถาม รอคำตอบ</Text>
+        : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name).length)} ข้อ รอคำตอบ</Text>
         : <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
+    // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,
+    // what it waits on, and its actions right on it. Workers that wait on nothing used to sit in a
+    // separate ว่าง box; their actions are on their cards now.
+    const workerCard = (r: Row) => {
+      const [g, c] = glyphOf(r)
+      const last = lastMessages.get(r.name)
+      const ok = WORKER_NAME.test(r.name)
       return (
-        <Box key={`row-${r.name}`}>
-          <Text wrap="truncate-end">
-            <Text color={P.idle}>{lead}</Text><Text color={c}>{g}</Text> <Text color={P.text}>{r.name.padEnd(nameWidth)}</Text><Text color={P.dim}>{fit(cut(r.next, nextWidth), nextWidth + 2)}</Text>{status}
-          </Text>
+        <Box key={`row-${r.name}`} flexDirection="column">
+          <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={P.text}>{r.name}</Text>  <Text color={P.dim}>ขยับ {ago(now - r.lastAt)}</Text></Text>
+          {r.destination ? <Text wrap="truncate-end" color={P.text}>🎯 {r.destination}</Text> : null}
+          {r.next ? <Text wrap="wrap" color={P.dim}>ถัดไป: {cut(r.next, 160)}</Text> : null}
+          <Text wrap="wrap">{statusOf(r)}{r.check === '⏳' ? '' : ` ${r.check}`}</Text>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+            {ok && chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
+            {ok && chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
+            {ok && r.unbound && chip(`bind-${r.name}`, 'ผูก session', onPress($, () => bindWorker($, r.name)), 'quiet')}
+            {ok && finished(r) && chip(`end-${r.name}`, 'ปิด worker', onPress($, () => endWorker($, r.name)), 'quiet')}
+            {openButton(r.name)}
+          </Box>
+          {last !== undefined && (
+            <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
+              {last.split('\n').map((l, i) => <Text key={`last-${r.name}-${i}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
+              <Text color={P.dim}>ตอบ: กด ตอบ แล้วพิมพ์ต่อจาก @{r.name} ในช่องพิมพ์ของ master</Text>
+            </Box>
+          )}
         </Box>
       )
     }
 
     let body
     if (view === 'b') {
-      const cols4: [string, (r: Row) => boolean][] = [
-        ['ทำงาน', r => !(r.pending || r.asking) && column(r.state) === 'ทำงาน'],
-        ['รอคุณ', r => Boolean(r.pending || r.asking) || column(r.state) === 'รอ'],
-        ['ว่าง', r => !(r.pending || r.asking) && column(r.state) === 'ว่าง'],
-        ['เสร็จ', r => !(r.pending || r.asking) && column(r.state) === 'เสร็จ'],
-      ]
+      // Columns: ว่าง first, then ทำงาน (owner 2026-11-03); questions are already in the รอคุณ box above.
+      // An empty column is not drawn.
+      const cols4: [string, (r: Row) => boolean][] = ['ว่าง', 'ทำงาน', 'รอคุณ', 'เสร็จ'].map(col => [col, (r: Row) => lane(r) === col])
       body = (
         <Box flexDirection="row" gap={1} flexWrap="wrap">
           {cols4.map(([col, test]) => {
             const in_ = snap.rows.filter(test)
+            if (!in_.length) return null
             return (
-              <Box key={`col-${col}`} flexDirection="column" flexGrow={1} minWidth={14} borderStyle="round" borderColor={col === 'รอคุณ' && in_.length ? P.accent : P.dim} paddingX={1}>
+              <Box key={`col-${col}`} flexDirection="column" flexGrow={1} minWidth={28} borderStyle="round" borderColor={col === 'รอคุณ' ? P.accent : P.dim} paddingX={1} gap={1}>
                 <Text bold color={col === 'รอคุณ' ? P.accent : undefined}>{col} {in_.length}</Text>
-                {in_.map(r => {
-                  const [g, c] = glyphOf(r)
-                  return (
-                    <Box key={`card-${col}-${r.name}`} flexDirection="column">
-                      <Text wrap="truncate-end"><Text color={c}>{g}</Text> {r.name}</Text>
-                      {r.next ? <Text color={P.dim} wrap="truncate-end">  {r.next}</Text> : null}
-                    </Box>
-                  )
-                })}
+                {in_.map(workerCard)}
               </Box>
-            )
-          })}
-        </Box>
-      )
-    } else if (view === 'l') {
-      // One lane per worker over the same span: ━ working, ┅ waiting for the owner (from the request's time).
-      const first = Math.min(now, ...snap.rows.map(r => r.startedMs))
-      const span = Math.max(60_000, now - first)
-      const lane = Math.max(10, Math.min(40, width - nameWidth - 12))
-      const at = (ms: number) => Math.round(((ms - first) / span) * lane)
-      body = (
-        <Box flexDirection="column">
-          <Text color={P.dim}>{''.padEnd(nameWidth + 2)}{clock(first)}{''.padEnd(Math.max(1, lane - 9))}{clock(now)}</Text>
-          {snap.rows.map(r => {
-            const [g, c] = glyphOf(r)
-            const s = at(r.startedMs)
-            const w = r.waitSince !== undefined ? Math.max(s, at(r.waitSince)) : lane
-            return (
-              <Text key={`lane-${r.name}`} wrap="truncate-end">
-                <Text color={c}>{g}</Text> {r.name.padEnd(nameWidth)}<Text color={P.dim}>{'·'.repeat(s)}</Text><Text color={c}>{'━'.repeat(Math.max(0, w - s))}</Text><Text color={P.accent}>{'┅'.repeat(Math.max(0, lane - w))}</Text>
-              </Text>
             )
           })}
         </Box>
       )
     } else {
-      // ต้นไม้ตามปลายทาง: domain → 🎯 destination → worker.
-      const domains = new Map<string, Map<string, Row[]>>()
-      for (const r of snap.rows) {
-        const d = r.domain || '(ไม่มี domain)'
-        const dests = domains.get(d) ?? new Map<string, Row[]>()
-        const dest = r.destination || '(ไม่มีเป้าหมาย)'
-        dests.set(dest, [...(dests.get(dest) ?? []), r])
-        domains.set(d, dests)
-      }
+      // ล่าสุด (owner 2026-11-03, in place of the timeline): who moved last first, how long ago, its
+      // state, and what it said at the end of its last turn (the journal's last `stop` line), else Next.
+      // Owner 2026-11-03: a wrapped line ran back to the left edge and the workers ran together. Now each
+      // worker is a header line (name, state, how long ago on the right), then an indented block that
+      // stays indented when it wraps: the first sentence of its last turn (two lines at most) and Next.
+      // Workers are split by a hairline; อ่านล่าสุด opens the whole last message.
+      const recent = [...snap.rows].sort((a, b) => b.lastAt - a.lastAt)
+      const room = 2 * Math.max(20, width - 6)
       body = (
         <Box flexDirection="column" gap={1}>
-          {[...domains].map(([d, dests]) => {
-            const n = [...dests.values()].reduce((k, rs) => k + rs.length, 0)
-            const list = [...dests]
-            return (
-              <Box key={`dom-${d}`} flexDirection="column">
-                <Text><Text bold color={P.accent}>{d}</Text> <Text color={P.dim}>{n} sessions</Text></Text>
-                {list.map(([dest, rows], i) => {
-                  const lastDest = i === list.length - 1
-                  const check = rows.every(r => r.check === '✅') ? '✅' : rows.some(r => r.check === '⚠️') ? '⚠️' : '⏳'
-                  const parkedHere = Math.max(0, ...rows.map(r => r.parked))
-                  return (
-                    <Box key={`dest-${d}-${dest}`} flexDirection="column">
-                      <Text wrap="truncate-end"><Text color={P.idle}>{lastDest ? '└─ ' : '├─ '}</Text>🎯 <Text bold color={P.text}>{dest}</Text> {check}{parkedHere ? <Text color={P.dim}> พัก {parkedHere}</Text> : ''}</Text>
-                      {rows.map((r, j) => rowText(r, `${lastDest ? '   ' : '│  '}${j === rows.length - 1 ? '└─ ' : '├─ '}`))}
+          {recent.flatMap((r, i) => {
+            const [g, c] = glyphOf(r)
+            const say = (r.lastSay.split(' ⏎ ')[0] ?? '').trim()
+            const last = lastMessages.get(r.name)
+            const item = (
+              <Box key={`recent-${r.name}`} flexDirection="column">
+                <Box flexDirection="row" justifyContent="space-between">
+                  <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={P.text}>{r.name}</Text>  {statusOf(r)}</Text>
+                  <Text color={P.dim}>{ago(now - r.lastAt)}</Text>
+                </Box>
+                <Box flexDirection="column" paddingLeft={2}>
+                  {say ? <Text wrap="wrap" color={P.text}>{cut(say, room)}</Text> : null}
+                  {r.next ? <Text wrap="wrap" color={P.dim}>ถัดไป: {cut(r.next, room)}</Text> : null}
+                  {WORKER_NAME.test(r.name) && (
+                    <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+                      {chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
+                      {chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
                     </Box>
-                  )
-                })}
+                  )}
+                  {last !== undefined && (
+                    <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
+                      {last.split('\n').map((l, k) => <Text key={`last-${r.name}-${k}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
+                    </Box>
+                  )}
+                </Box>
               </Box>
             )
+            return i === 0 ? [item] : [<Text key={`recent-sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 2))}</Text>, item]
           })}
         </Box>
       )
@@ -1214,13 +1451,11 @@ export const register: Register = on => {
         {cockpit}
         {parkedBox}
         {waitBox}
-        {idleBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>
-            {tab('t', 'ต้นไม้ตามปลายทาง')}
             {tab('b', 'บอร์ด')}
-            {tab('l', 'ไทม์ไลน์')}
+            {tab('l', 'ล่าสุด')}
             <Text color={P.dim}>Sessions {snap.rows.length}</Text>
           </Box>
           <Text color={P.line}>{'─'.repeat(Math.max(1, width))}</Text>
@@ -1234,7 +1469,7 @@ export const register: Register = on => {
         {help && (
           <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
             <Text>1-8  ตอบปุ่มในกล่องรอคุณตามลำดับ (คำขออันตรายไม่มีเลข ต้องกดอนุมัติสองครั้ง)</Text>
-            <Text>t b l  สลับต้นไม้ / บอร์ด / ไทม์ไลน์ · p  รายการพักไว้</Text>
+            <Text>b l  สลับ บอร์ด / ล่าสุด · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>Tab  เดินไปตามปุ่ม · Esc  คืนคีย์บอร์ดให้ช่องพิมพ์</Text>
