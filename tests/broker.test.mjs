@@ -86,6 +86,17 @@ test('deny, a bare allow, a partial or wrong nonce, or any other content denies'
   }
 });
 
+test('a worker’s AskUserQuestion is turned away, unqueued, toward the thread’s questions', async () => {
+  const s = setup({ config: FAST });
+  const ask = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: '/w', tool_name: 'AskUserQuestion', tool_input: { questions: [] } });
+  const out = await start(s.env, ask).done;
+  assert.equal(out.code, 0, out.stderr);
+  const { decision } = JSON.parse(out.stdout).hookSpecificOutput;
+  assert.equal(decision.behavior, 'deny');
+  assert.match(decision.message, /--waiting/);
+  assert.ok(!existsSync(s.queue) || readdirSync(s.queue).length === 0, 'nothing queued');
+});
+
 test('an empty decision file is a write in progress: the broker keeps waiting for the real one', async () => {
   const s = setup({ config: FAST });
   const { done } = start(s.env);

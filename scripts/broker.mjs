@@ -89,7 +89,12 @@ function sweep(queue, now) {
   }
 }
 
+// A worker's AskUserQuestion reached the pane as a raw JSON approval card the owner could not read or
+// answer (owner 2026-11-03). Questions belong in the thread, where the pane draws each with its choices.
+export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: the owner answers from the master pane, which shows only your thread\'s questions. Put every question there now, one --waiting each, with the choices at the end in brackets, each a whole sentence (your recommended one first, ending in (แนะนำ)), and its description folded into the sentence: map.mjs thread <domain> <thread> --waiting "<question> [<choice 1 (แนะนำ)> | <choice 2>]" --status waiting. Then wait for the answer typed in your session.';
+
 async function serve(input, worker, D) {
+  if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
   const pollMs = Number(cfg.pollMs ?? 200);
