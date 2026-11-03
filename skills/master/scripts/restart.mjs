@@ -5,7 +5,9 @@
 // worker name, any other session its current one (owner 2026-11-03: a resume without --name renamed
 // sessions, and messages to the old names were lost). Never restarted: the master, this session, a session
 // that is busy or waiting, one outside cmux, and one whose prompt holds a draft that spans lines. A
-// one-line draft is pasted back after the restart.
+// one-line draft is not typed back: the screen cannot tell the owner's draft from Claude Code's dim
+// prompt suggestion, and typing a suggestion back turns it into text one Enter sends (a restart once
+// left "merge PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -92,9 +94,7 @@ async function restart(s) {
     back = liveSessions().find((x) => x.sessionId === s.sessionId);
   }
   if (!back) return `failed: it did not come back; type in that tab: ${line}`;
-  if (!draft) return `restarted as "${s.name}"`;
-  await sleep(5000); // the prompt box is drawn a moment after the session file appears
-  return typeLine(surface, draft, { enter: false }) ? `restarted as "${s.name}", draft put back` : `restarted as "${s.name}"; its draft could not be put back: ${draft}`;
+  return draft ? `restarted as "${s.name}"; its prompt showed (a draft or a suggestion, not typed back): ${draft}` : `restarted as "${s.name}"`;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

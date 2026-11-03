@@ -21,7 +21,7 @@ onscope is used every day to run a dozen repos at once, and each failure in that
 | What went wrong | What changed |
 |---|---|
 | The master was restarted under a new name, and a worker's done report went to the old name and was lost. | Briefs name the master by a fixed name, `onscope-master`; a worker that cannot reach it leaves the report in its thread, and the pane flags a done worker whose report never arrived. |
-| Restarting sessions renamed them, so messages to workers went nowhere. | `restart.mjs` resumes each idle session with its id **and** its name, and puts a half-typed draft back. |
+| Restarting sessions renamed them, so messages to workers went nowhere. | `restart.mjs` resumes each idle session with its id **and** its name, and prints a half-typed draft rather than typing it back, since a dim prompt suggestion looks the same on screen. |
 | Workers vanished from the pane one by one: each was removed the moment it reported done. | The master marks the report received; the worker stays in the done lane until you close it. |
 | The "done" counter never went above 0, and the counters did not add up to the workers shown. | One lane function feeds the counters and the board; done comes from the worker's thread. |
 | The quota meters went blank after every reload. | The last reading is kept and shown with its age, or "reset" once the window has rolled over. |
