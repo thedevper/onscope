@@ -1,12 +1,16 @@
 // Reading and typing into a session's own cmux surface, shared by worker.mjs and restart.mjs.
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
 // The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it again).
+// macOS lists it with `ps -E`; Linux, which has no -E, keeps it in /proc/<pid>/environ (NUL-separated).
 export function surfaceOf(pid) {
-  const ps = spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-  return [...(ps.stdout ?? '').matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
+  let env;
+  try { env = readFileSync(`/proc/${Number(pid)}/environ`, 'utf8').replaceAll('\0', ' '); } catch {}
+  env ??= spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+  return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
 }
 
 // What sits in the prompt box of a Claude Code screen: '' when empty, the text of a one-line draft, or
