@@ -1,0 +1,3 @@
+# onscope 0.1.30 release notes
+
+- **A worker's destination follows the talk.** Each message decides it, not only a "new task". A question or a chat leaves the destination as it is. Anything that asks for more or different work, a follow-up in the same talk included, sets a new destination in the owner's words: the old one moves to Decisions, status goes in-progress and Check ⏳, so a done worker leaves the เสร็จ lane and the pane's 🎯 line shows the new aim at once, for the owner to correct. The worker updates it mid-work too. The master tells workers briefed before this release when it forwards such work.
