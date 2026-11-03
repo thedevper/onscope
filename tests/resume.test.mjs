@@ -24,14 +24,16 @@ function world() {
   mkdirSync(dom('journal'), { recursive: true });
   mkdirSync(dom('nodes'), { recursive: true });
   writeFileSync(dom('domain.md'), `---\nname: shop-demo\nkind: tech\nfolders:\n  - ${repo}\n---\n# Shop Demo\n`);
+  // A loaded full parallel run can pass the 2 s default memory deadline, and then the memory part is skipped
+  // by design; the deadline test below sets its own.
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MEMORY_MS: '60000' };
   const start = (input = {}) => {
-    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'new', cwd: repo, ...input }) });
+    const res = run('scripts/session-start.mjs', { env, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'new', cwd: repo, ...input }) });
     assert.equal(res.code, 0, res.stderr);
     const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
     assert.ok(ctx.includes(rules), 'the rules are still injected');
     return ctx.slice(ctx.indexOf(rules) + rules.length);
   };
-  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT };
   const map = (...args) => {
     const res = run('skills/map/scripts/map.mjs', { args, env });
     assert.equal(res.code, 0, res.stderr);

@@ -40,8 +40,9 @@ const day = (offset) => {
 function twoDomains() {
   const home = tempDir();
   const cfg = join(home, 'config');
+  // The folder is bound but never made: for a folder that exists, the start spawns a detached scan that
+  // writes into the temp home while the test's cleanup removes it (ENOTEMPTY under load), as resume.test.mjs avoids too.
   const repo = join(home, 'work', 'app');
-  mkdirSync(repo, { recursive: true });
   for (const [d, folders, facts] of [
     ['here', `folders:\n  - ${repo}\n`, [`- [2026-10-28 → ${day(3)}] bound fact b\n`, `- [2026-10-28 → ${day(3)}] bound fact a\n`, `- [2026-10-28 → ${day(2)}] bound fact first\n`]],
     ['elsewhere', '', [`- [2026-10-28 → ${day(3)}] unbound fact\n`]],
@@ -52,7 +53,8 @@ function twoDomains() {
     writeFileSync(join(dir, 'nodes', 'x.md'), `---\nid: thing:x\ntype: thing\n---\n# x\n\n## Facts\n${facts.join('')}`);
   }
   const start = () => {
-    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: ROOT }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 's1', cwd: repo }) });
+    // A loaded full parallel run can pass the 2 s default deadline, and then the memory part is skipped by design.
+    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MEMORY_MS: '60000' }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 's1', cwd: repo }) });
     assert.equal(res.code, 0, res.stderr);
     return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
   };
