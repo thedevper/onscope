@@ -11,7 +11,8 @@
 // that sends it in Claude Code (one alone left the text in the box; both checked by hand on a real worker tab,
 // 2026-11-04). The box is read, then typed into, in two calls: a draft started in between is typed after.
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { draftOf } from './cmux.mjs';
 
 // osascript, shared with worker.mjs's Terminal window; none off macOS. ONSCOPE_OSASCRIPT and ONSCOPE_PS are
@@ -84,7 +85,9 @@ export function run(cmd, tty, text) {
   return osa('enter', tty).code ? 4 : 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Through the real path: run by a symlinked path (a plugin dir under /tmp), the plain compare never matched
+// and the script exited 0 without typing, which the pane took for a sent answer.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [cmd, tty, text] = process.argv.slice(2);
   process.exit(run(cmd, tty, text));
 }

@@ -406,9 +406,11 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
 }
 
 // A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs): 0 done, 3 the box holds a draft, 4 Enter
-// failed, anything else not reached.
+// failed, 5 a control character in the text, anything else not reached. The wait is longer than terminal.mjs's
+// own worst case (four osascript and ps calls, 35 s): cut short after the text was typed, the answer would
+// be copied as not sent and could reach the worker twice.
 const inTerminal = async ($: EngineInterface, cmd: 'send' | 'enter' | 'focus', tty: string, text?: string) =>
-  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 35_000 }).catch(() => undefined))?.exitCode
+  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 45_000 }).catch(() => undefined))?.exitCode
 
 // cmux is on PATH: the master itself runs in cmux.
 async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
@@ -436,12 +438,12 @@ async function typeInto($: EngineInterface, worker: string, text: string) {
     const code = await inTerminal($, 'send', at.tty, text)
     // 1 and 2 (and no answer at all) mean the tab was not reached; any other code reached it.
     const reached = code !== undefined && code !== 1 && code !== 2
-    return { at, to: reached ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0 }
+    return { at, to: reached ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0, control: code === 5 }
   }
   const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
   const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
   const sent = to && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', ...to, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  return { at, to, pasted: Boolean(to && pasted?.exitCode === 0), sent: sent?.exitCode === 0 }
+  return { at, to, pasted: Boolean(to && pasted?.exitCode === 0), sent: sent?.exitCode === 0, control: false }
 }
 
 const keyOf = (q: Question) => `${q.worker}\n${q.text}`
@@ -514,7 +516,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const one = (x: Question, o: string) => (mine.length > 1 || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
   const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
+  const { at, to, pasted, sent: entered, control } = await typeInto($, q.worker, text)
   if (at && pasted) {
     for (const x of mine.length > 1 ? mine : [q]) {
       answered.set(keyOf(x), { text, at: now, ...at, ...(entered ? {} : { seen: false }) })
@@ -526,7 +528,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  $.ui.toast(`onscope: ${to ? `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างอยู่?'})` : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+  $.ui.toast(`onscope: ${to ? `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${control ? 'คำตอบมีอักขระควบคุม เช่น Tab ซึ่ง Terminal ส่งเป็นปุ่มกด' : at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างอยู่?'})` : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or

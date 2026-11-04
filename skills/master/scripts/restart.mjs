@@ -9,9 +9,9 @@
 // prompt suggestion, and typing a suggestion back turns it into text one Enter sends (a restart once
 // left "merge PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
 import { MASTER_NAME } from '../../../scripts/lib/master.mjs';
@@ -97,7 +97,7 @@ async function restart(s) {
   return draft ? `restarted as "${s.name}"; its prompt showed (a draft or a suggestion, not typed back): ${draft}` : `restarted as "${s.name}"`;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const { values: o, positionals } = parseArgs({ options: { 'dry-run': { type: 'boolean' } }, allowPositionals: true });
   const workers = readJson(join(dataDir(), 'workers.json'))?.workers ?? [];
   const masterSid = process.env.ONSCOPE_MASTER ? (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID) : undefined;
