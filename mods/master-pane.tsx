@@ -408,7 +408,7 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
 // A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs): 0 done, 3 the box holds a draft, 4 Enter
 // failed, anything else not reached.
 const inTerminal = async ($: EngineInterface, cmd: 'send' | 'enter' | 'focus', tty: string, text?: string) =>
-  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 15_000 }).catch(() => undefined))?.exitCode
+  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 35_000 }).catch(() => undefined))?.exitCode
 
 // cmux is on PATH: the master itself runs in cmux.
 async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {

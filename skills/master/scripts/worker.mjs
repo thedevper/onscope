@@ -124,7 +124,7 @@ function openTerminal(name, cwd, line, focus) {
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
     return { where: `a new Terminal window (${cwd})`, note: `${why}The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.` };
   }
-  return { where: '', note: '' };
+  return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
 
 const { values: o } = parseArgs({
@@ -368,8 +368,12 @@ if (o['dry-run']) {
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
 // window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
 // 2026-11-04: onscope never accepts it for them).
-const projects = readJson(join(dirname(CFG) === HOME && basename(CFG) === '.claude' ? HOME : CFG, '.claude.json'))?.projects ?? {};
-if (!Object.entries(projects).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, p))) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
+// Claude Code keeps it in ~/.claude.json, or in the config folder when CLAUDE_CONFIG_DIR moves it; both are
+// read, and the keys are compared by their real paths (a dotfiles symlink must not read as untrusted).
+const trusted = [join(HOME, '.claude.json'), join(CFG, '.claude.json'), join(configDir(), '.claude.json')]
+  .flatMap((f) => Object.entries(readJson(f)?.projects ?? {}))
+  .some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
+if (!trusted) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
 
 let reserved = false;
 let bound = false;
@@ -397,7 +401,7 @@ try {
   writeFileSync(briefFile, brief, { mode: 0o600 });
   const runStart = Date.now();
   const { where, note } = openTerminal(o.name, repo, line, false);
-  if (!where) throw new Error(`could not open a terminal (no cmux, no Terminal). The owner can start it in ${repo} with: ${line}`);
+  if (!where) throw new Error(`could not open a terminal (${note || 'no cmux, no Terminal'}). The owner can start it in ${repo} with: ${line}`);
   let found;
   const tries = Number(process.env.ONSCOPE_LOOKUP_TRIES || 60);
   for (let i = 0; i < tries && !found; i++) {

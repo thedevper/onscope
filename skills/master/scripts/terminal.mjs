@@ -4,8 +4,8 @@
 //   node terminal.mjs send <tty> <text>   type a one-line text and press Enter, only into an empty prompt box
 //   node terminal.mjs enter <tty>         press Enter again
 //   node terminal.mjs focus <tty>         bring that tab to the front
-// Exit codes: 0 done, 2 no Terminal tab has that tty, 3 the prompt box holds a draft (or cannot be read),
-// 4 typed but Enter failed, 5 the text spans lines (Terminal would send each line), 1 anything else.
+// Exit codes: 0 done, 2 no Terminal tab has that tty, 3 the prompt box holds a draft (or is not Claude Code's),
+// 4 typed (or maybe typed) but not sent, 5 the text spans lines (Terminal would send each line), 1 anything else.
 // `do script <text> in <tab>` types the text into what runs there; a second, empty `do script` is the Enter
 // that sends it in Claude Code (one alone left the text in the box; both checked by hand on a real worker tab,
 // 2026-11-04). The box is read, then typed into, in two calls: a draft started in between is typed after.
@@ -39,10 +39,10 @@ function osa(action, tty, text = '') {
 }
 
 const RULE = /^\s*[─━]{3,}/;
-function boxed(screen) {
+function boxed(screen, below = true) {
   const lines = screen.split('\n');
   const i = lines.findLastIndex((l) => /^\s*[❯›]/.test(l));
-  return i > 0 && RULE.test(lines[i - 1]) && RULE.test(lines[i + 1] ?? '');
+  return i > 0 && RULE.test(lines[i - 1]) && (!below || RULE.test(lines[i + 1] ?? ''));
 }
 
 export function run(cmd, tty, text) {
@@ -56,11 +56,16 @@ export function run(cmd, tty, text) {
   // Typed (or Enter pressed) only in Claude Code's own prompt box: claude runs in the tab, and the prompt line
   // sits between two rules. A shell prompt drawn as ❯ (claude gone, the tty reused) would run it as a command.
   const screen = rest.join('\n');
-  if (!procs.split(',').some((p) => /^claude\b/.test(p.trim())) || !boxed(screen)) return 3;
+  // Claude Code's process name is `claude`, or its version (a native install's binary is named after it), or
+  // `node` (an npm install).
+  if (!procs.split(',').some((p) => /^(claude\b|node\b|\d+\.\d+\.\d+)/.test(p.trim()))) return 3;
+  // An answer left in the box may wrap below the prompt line, so Enter needs only the rule above it.
+  if (!boxed(screen, cmd === 'send')) return 3;
   if (cmd === 'enter') return osa('enter', tty).code;
   // A message already queued while the worker is busy leaves this hint in the box, not a draft.
   if (!['', 'Press up to edit queued messages'].includes(draftOf(screen))) return 3;
-  if (osa('type', tty, text).code) return 1;
+  // A failed or timed-out type may still have typed the text: said as 4 (typed, not sent), never as not found.
+  if (osa('type', tty, text).code) return 4;
   return osa('enter', tty).code ? 4 : 0;
 }
 

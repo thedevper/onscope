@@ -52,6 +52,7 @@ test('a draft in the box, a screen with no prompt or a text on several lines is 
 });
 
 test('a shell prompt is never typed into: claude gone from the tab, or a ❯ line not inside the box', () => {
+  assert.equal(setup(box(''), 'login, -fish, 2.1.318').run('send', '/dev/ttys023', 'push'), 0, 'a native install runs under its version');
   const gone = setup(box(''), 'login, -fish');
   assert.equal(gone.run('send', '/dev/ttys023', 'rm -rf build'), 3);
   const shell = setup('~/code/demo-api main\n❯ ');
@@ -75,4 +76,6 @@ test('enter presses only inside a Claude Code box, whatever it holds; focus acts
   const shell = setup('~/code/demo-api main\n❯ git push --force', 'login, -fish');
   assert.equal(shell.run('enter', '/dev/ttys023'), 3);
   assert.deepEqual(shell.typed(), []);
+  const wrapped = setup(['─'.repeat(40), '❯ ถ่ายใหม่', '', '─'.repeat(40)].join('\n'));
+  assert.equal(wrapped.run('enter', '/dev/ttys023'), 0, 'an answer left on two lines still gets its Enter');
 });
