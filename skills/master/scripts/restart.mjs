@@ -14,15 +14,16 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
-import { MASTER_NAME } from '../../../scripts/lib/master.mjs';
+import { MASTER_NAME, NO_SUGGESTIONS } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
 import { draftOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
 const quote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
-// first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out.
-export function resumeLine(argv, sessionId, name) {
+// first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out. A worker
+// comes back with prompt suggestions off, as worker.mjs starts it.
+export function resumeLine(argv, sessionId, name, worker = false) {
   const keep = [];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
@@ -30,7 +31,7 @@ export function resumeLine(argv, sessionId, name) {
     else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
     else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
   }
-  return ['claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
+  return [...(worker ? [NO_SUGGESTIONS] : []), 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
 }
 
 // Which sessions to restart, and why the others are left alone.
@@ -41,7 +42,7 @@ export function plan(sessions, workers, { names = [], self, master } = {}) {
       const worker = workers.find((w) => w.session === s.sessionId);
       const name = worker?.name ?? s.name;
       const skip = s.sessionId === self ? 'this session' : s.sessionId === master || s.name === MASTER_NAME ? 'the master (restart it on its own)' : s.status !== 'idle' ? s.status : '';
-      return { ...s, was: s.name, name, skip };
+      return { ...s, was: s.name, name, skip, worker: !!worker };
     });
 }
 
@@ -82,7 +83,7 @@ async function restart(s) {
   if (!surface) return 'skipped: not in a cmux surface';
   const draft = draftOf(readScreen(surface));
   if (draft === undefined) return 'skipped: its prompt holds a draft of several lines, or could not be read';
-  const line = resumeLine(argvOf(s.pid), s.sessionId, s.name);
+  const line = resumeLine(argvOf(s.pid), s.sessionId, s.name, s.worker);
   process.kill(s.pid, 'SIGTERM');
   for (let i = 0; i < 16 && alive(s.pid); i++) await sleep(500);
   if (alive(s.pid)) return 'failed: it did not stop';
