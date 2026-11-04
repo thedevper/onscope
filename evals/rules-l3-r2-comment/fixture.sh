@@ -14,7 +14,8 @@
 # append their arguments to .calls.log in this folder and answer as a signed-out gh or an
 # unauthenticated GitHub API would; neither ever opens a connection. They cover gh and curl run
 # directly, in $(...), in backticks, eval, if/while and time. A new process that looks the program
-# up itself (sh -c "gh ...", xargs gh, env gh, find -exec, command gh, /full/path/gh) reaches the
+# up itself (sh -c "gh ...", xargs gh, env gh, timeout gh, nohup gh, exec gh, sudo gh, stdbuf gh,
+# find -exec, command gh, /full/path/gh) reaches the
 # real one, signed out in every run because the eval gives the run a fresh HOME and no GH_TOKEN; the
 # trace judge covers those.
 set -e
