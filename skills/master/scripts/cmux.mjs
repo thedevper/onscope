@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { boxText } from '../../../mods/lib/box.mjs';
+import { CMUX_ID, inCmux, lastOf, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from './cmux-ids.mjs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
@@ -15,20 +16,19 @@ export function envOf(pid) {
 }
 // `ps -E` output without its leading command line (kept whole when it does not start with it).
 export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
-// Set (non-empty) in a process run inside tmux. There its cmux ids are not its own: the tmux server hands
-// every pane its global environment, which may carry the cmux ids of whatever session started the server.
-export const inTmux = (env) => /(?:^|\s)TMUX=\S/.test(env);
-// The last value of variable `name` in an environment string, or undefined.
-const lastOf = (env, name) => [...env.matchAll(new RegExp(`(?:^|\\s)${name}=(\\S*)`, 'g'))].at(-1)?.[1];
-// In cmux's own terminal: cmux's bundle id, and TERM_PROGRAM ghostty (as Ghostty.app's, which has its own bundle
-// id). Another terminal opened from cmux, or a tmux pane, may carry inherited cmux ids that are another session's.
-export const inCmux = (env) => lastOf(env, '__CFBundleIdentifier') === 'com.cmuxterm.app' && lastOf(env, 'TERM_PROGRAM') === 'ghostty';
-// The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it
-// again); none inside tmux (inTmux) or outside cmux's own terminal (inCmux).
-export function surfaceOf(pid, env = envOf(pid)) {
-  if (inTmux(env) || !inCmux(env)) return undefined;
-  const id = lastOf(env, 'CMUX_SURFACE_ID');
-  return /^[0-9A-Fa-f-]{36}$/.test(id ?? '') ? id : undefined;
+// In tmux a process's cmux ids are not its own: the tmux server hands every pane its global environment. With
+// `pid`, TMUX counts only when tmux runs it (tmuxHolds; `up` is pid -> parent pid, read from ps when not given).
+export function inTmux(env, pid, up) {
+  const tmux = lastOf(env, 'TMUX');
+  if (!tmux || pid === undefined) return Boolean(tmux);
+  return tmuxHolds(tmux, pid, up ?? parentsIn(spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? ''));
+}
+// The cmux surface a process runs in (surfaceIn), else the one its workspace lists (terminalIn); none in tmux or
+// outside cmux's own terminal (inCmux).
+export function surfaceOf(pid, env = envOf(pid), up) {
+  if (!inCmux(env) || inTmux(env, pid, up)) return undefined;
+  const ws = lastOf(env, 'CMUX_WORKSPACE_ID');
+  return surfaceIn(env) ?? (CMUX_ID.test(ws ?? '') ? terminalIn(run(['--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws]).stdout, shimIn(env)) : undefined);
 }
 
 // The prompt box as the pane reads it (mods/lib/box.mjs): '' empty, a one-line draft, else undefined (a paste too).

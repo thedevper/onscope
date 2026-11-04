@@ -19,6 +19,7 @@
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { claudeNoSuggestions, quote } from '../scripts/lib/master.mjs'
+import { CMUX_ID, inCmux, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from '../skills/master/scripts/cmux-ids.mjs'
 import { boxHolds } from './lib/box.mjs'
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
@@ -425,8 +426,6 @@ async function answer($: EngineInterface, line: string) {
 // found by its tty instead. A terminal started inside cmux inherits cmux's ids, the master's own (owner 2026-11-04),
 // so they count only in cmux's own: TERM_PROGRAM ghostty and __CFBundleIdentifier cmux's (checked live 2026-11-04).
 // Otherwise, or when that fails, the worker's name is copied instead.
-const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
-const CMUX_APP = 'com.cmuxterm.app'
 type Where = { ws?: string; panel?: string; tty?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
   const D = await masterData($)
@@ -444,13 +443,19 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
   // make it tmux (2026-11-04: a live Terminal worker carried one, and the pane never reached it).
   const term = last('TERM_PROGRAM')
   if (term === 'Apple_Terminal') return words[0] && /^ttys?\d+$/.test(words[0]) ? { tty: `/dev/${words[0]}` } : undefined
-  // A tmux before 3.2 sets no TERM_PROGRAM, so a TMUX still rules the cmux ids out (a Terminal tty is looked up
-  // among Terminal's own tabs, so it needs no such check).
-  if (term !== 'ghostty' || last('__CFBundleIdentifier') !== CMUX_APP || last('TMUX')) return undefined
+  const env = words.slice(1).join(' ')
+  if (!inCmux(env)) return undefined
+  // A tmux before 3.2 sets no TERM_PROGRAM, so a TMUX rules the cmux ids out, but only when that tmux server runs
+  // it (tmuxHolds): a worker started by `cmux new-workspace` from a master in tmux inherits TMUX.
+  const tmux = last('TMUX')
+  const up = tmux && await $.process.run(['/bin/ps', '-A', '-o', 'pid=,ppid='], { timeoutMs: 3_000 }).catch(() => undefined)
+  if (tmux && tmuxHolds(tmux, pid, parentsIn(up && up.exitCode === 0 ? up.stdout : ''))) return undefined
   const ws = last('CMUX_WORKSPACE_ID')
-  const panel = last('CMUX_SURFACE_ID')
   if (!ws || !CMUX_ID.test(ws)) return undefined
-  return panel && CMUX_ID.test(panel) ? { ws, panel } : { ws }
+  // No CMUX_SURFACE_ID when `cmux new-workspace --command` started it: the shim root's surface when its workspace
+  // lists it, else the workspace's one terminal (terminalIn).
+  const panel = surfaceIn(env) ?? terminalIn((await $.process.run(['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined))?.stdout, shimIn(env))
+  return panel ? { ws, panel } : { ws }
 }
 
 // A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs; its exit codes are read by TERMINAL_OUTCOME).
