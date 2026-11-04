@@ -185,6 +185,13 @@ test('a folder whose trust dialog the owner has not accepted is refused before a
   assert.ok(!existsSync(join(s.cfg, '.claude.json')), 'onscope never accepts it for the owner');
 });
 
+test('a dry run reports an untrusted folder too', () => {
+  const s = setup({ trust: false });
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /is not trusted yet/);
+});
+
 test('cmux refusing this process opens a Terminal window and says so, with how answers reach it', () => {
   const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'denied');
