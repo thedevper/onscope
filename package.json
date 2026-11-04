@@ -9,6 +9,6 @@
     "budgets": "node scripts/budget-check.mjs --b1",
     "test": "node tests/lib/isolated.mjs",
     "test:mods": "claude plugin test .",
-    "test:node": "node --test tests/*.test.mjs"
+    "test:node": "node --import ./tests/lib/preload.mjs --test tests/*.test.mjs"
   }
 }

@@ -105,6 +105,6 @@ onscope ships only its own skills. These skills and plugins by other authors are
 
 ## Development
 
-`npm test` runs the tests (Node 22 or newer) under a throwaway HOME and config dir, and fails if any test wrote the onscope data folder. `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table; `npm run budgets` also measures B1 (startup tokens) with three haiku calls, which costs about $0.01-0.02 per run and needs a logged-in `claude`. File formats are in [docs/formats.md](docs/formats.md).
+`npm test` runs the tests (Node 22 or newer) under a throwaway HOME and config dir, and fails if any test wrote the onscope data folder. `npm run test:node` runs only the node tests under the same isolation; for one file, run `node --import ./tests/lib/preload.mjs --test tests/<name>.test.mjs`. `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table; `npm run budgets` also measures B1 (startup tokens) with three haiku calls, which costs about $0.01-0.02 per run and needs a logged-in `claude`. File formats are in [docs/formats.md](docs/formats.md).
 
 MIT licensed. Borrowed ideas are credited in [CREDITS.md](CREDITS.md).

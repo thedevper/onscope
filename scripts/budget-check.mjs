@@ -114,12 +114,17 @@ function startupTokens(extra) {
     const total = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'].reduce((sum, k) => sum + (reply?.usage?.[k] ?? NaN), 0);
     if (!Number.isFinite(total)) throw new Error('reply has no usage');
     if (total <= 0) throw new Error('reply counts no tokens');
+    // A Claude Code that stops applying --settings env CLAUDE_CONFIG_DIR would write this call's session (and the
+    // plugin's journals) into the real config dir: no session file here means the isolation above no longer holds.
+    const sessions = existsSync(join(config, 'projects')) ? readdirSync(join(config, 'projects'), { recursive: true }).filter((f) => String(f).endsWith('.jsonl')) : [];
+    if (!sessions.length) throw new Error('the temp config dir got no session file: Claude Code did not apply --settings env CLAUDE_CONFIG_DIR (or saved no session), so this call may have written the real config dir');
     return total;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 // B1 raised from 4,000 by the owner on 2026-11-04: the 0.2.0 rules page with a full Thai resume measured +4,270.
+// Kept at 4,500 by the owner on 2026-11-04 after the 0.2.2 rules cut: +3,167 (worst +4,110), and the next 500 up is 4,500.
 let b1Failed = false;
 let b1Note = '';
 if (!wantB1) {

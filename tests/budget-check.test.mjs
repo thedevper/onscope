@@ -9,7 +9,7 @@ test('prints the B1-B7 table for this repo and exits 0', () => {
   assert.equal(res.code, 0, res.stderr);
   for (const id of ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7']) assert.match(res.stdout, new RegExp(`^${id} `, 'm'));
   assert.match(res.stdout, /^B4 .*✅/m); // not the real count: a hook change must not break this test (rule 10)
-  // Raised from 3,000 on 2026-11-02 (a full Thai resume costs about 1,400 tokens) and to 4,500 on 2026-11-04 (the 0.2.0 rules page).
+  // Raised from 3,000 on 2026-11-02 (a full Thai resume costs about 1,400 tokens) and to 4,500 on 2026-11-04 (the 0.2.0 rules page); kept there after the 0.2.2 cut (worst +4,110).
   assert.match(res.stdout, /^B1 +startup context +≤ 4,500 tokens/m);
 });
 
@@ -66,6 +66,11 @@ if (mode === 'hook' && a.includes('--plugin-dir')) {
   const root = a[a.indexOf('--plugin-dir') + 1];
   const r = require('node:child_process').spawnSync(process.execPath, [root + '/scripts/session-start.mjs'], { env: { ...process.env, ...set, CLAUDE_PLUGIN_ROOT: root }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'b1', cwd: process.cwd() }) });
   if (r.status !== 0) process.exit(4);
+}
+// Claude Code writes the session under the config dir --settings env names; \`nosession\` acts like one that ignores it.
+if (mode !== 'nosession') {
+  const set = a.includes('--settings') ? JSON.parse(a[a.indexOf('--settings') + 1]).env ?? {} : {};
+  if (set.CLAUDE_CONFIG_DIR) { fs.mkdirSync(set.CLAUDE_CONFIG_DIR + '/projects/p', { recursive: true }); fs.writeFileSync(set.CLAUDE_CONFIG_DIR + '/projects/p/s.jsonl', '{}\\n'); }
 }
 const extra = { over: 5000, bigbare: -100, noplugin: 0 }[mode] ?? 2000;
 const total = mode === 'zero' ? 0 : 20000 + (a.includes('--plugin-dir') ? extra : 0) + (i < 0 ? 0 : mode === 'worstlow' ? -500 : 1500);
@@ -157,6 +162,7 @@ for (const [mode, reason] of [
   ['noplugin', /onscope added nothing/],
   ['slow', /claude timed out/],
   ['worstlow', /worst case below plain/],
+  ['nosession', /the temp config dir got no session file/],
 ]) {
   test(`--b1 with a ${mode} reply says not measured and exits 1`, () => {
     const fake = fakeClaude();
