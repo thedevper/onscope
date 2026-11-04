@@ -19,6 +19,7 @@
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { claudeNoSuggestions, quote } from '../scripts/lib/master.mjs'
+import { CMUX_ID, envPart, inTerminalApp, lastOf, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from '../skills/master/scripts/cmux-ids.mjs'
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
@@ -400,7 +401,6 @@ async function answer($: EngineInterface, line: string) {
 // found by its tty instead: a Terminal started from inside cmux carries cmux's ids in its environment,
 // and those name the master's own surface, not the worker's (owner 2026-11-04). Otherwise, or when that
 // fails, the worker's name is copied instead.
-const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
 type Where = { ws?: string; panel?: string; tty?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
   const D = await masterData($)
@@ -408,22 +408,29 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
   const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
   const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
   if (!pid || !Number.isInteger(pid)) return undefined
-  const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
-  // The environment follows the arguments, so the last match is the terminal's own, not an argument's.
-  const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
+  // `ps -E` puts the environment after the command line, which envPart cuts off: a word in it is not the environment.
+  const [cmd, ps] = await Promise.all([[], ['-E']].map(a => $.process.run(['/bin/ps', ...a, '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)))
+  const env = envPart(cmd?.stdout.trim() ?? '', ps?.stdout.trim() ?? '')
+  const last = (name: string) => lastOf(env, name)
   // Inside tmux neither the cmux ids nor the tty are the worker's own: the tmux server hands every pane its
-  // global environment, which may carry another session's ids (skills/master/scripts/cmux.mjs inTmux), and
-  // the tty is tmux's, not a Terminal tab's.
-  if (last('TMUX')) return undefined
-  if (last('TERM_PROGRAM') === 'Apple_Terminal') {
+  // global environment, which may carry another session's ids, and the tty is tmux's, not a Terminal tab's.
+  // TMUX alone is no proof: a worker a master in tmux started with `cmux new-workspace` inherits it (tmuxHolds).
+  const tmux = last('TMUX')
+  if (tmux) {
+    const up = await $.process.run(['/bin/ps', '-A', '-o', 'pid=,ppid='], { timeoutMs: 3_000 }).catch(() => undefined)
+    if (tmuxHolds(tmux, pid, parentsIn(up?.exitCode === 0 ? up.stdout : ''))) return undefined
+  }
+  if (inTerminalApp(env)) {
     const t = await $.process.run(['/bin/ps', '-o', 'tty=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
     const tty = t?.stdout.trim()
     return tty && /^ttys?\d+$/.test(tty) ? { tty: `/dev/${tty}` } : undefined
   }
   const ws = last('CMUX_WORKSPACE_ID')
-  const panel = last('CMUX_SURFACE_ID')
   if (!ws || !CMUX_ID.test(ws)) return undefined
-  return panel && CMUX_ID.test(panel) ? { ws, panel } : { ws }
+  // No CMUX_SURFACE_ID in a session `cmux new-workspace --command` started (worker starts, เปิดกลับมา, resumes
+  // after a cmux restart): its shim root names it when its workspace lists it (terminalIn), else the one terminal.
+  const panel = surfaceIn(env) ?? terminalIn((await $.process.run(['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws], { timeoutMs: 3_000 }).catch(() => undefined))?.stdout, shimIn(env))
+  return panel ? { ws, panel } : { ws }
 }
 
 // A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs): 0 done, 3 the box holds a draft, 4 Enter

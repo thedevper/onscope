@@ -1,6 +1,7 @@
 // Reading and typing into a session's own cmux surface, shared by worker.mjs and restart.mjs.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { CMUX_ID, envPart, inTerminalApp, lastOf, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from './cmux-ids.mjs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
@@ -12,16 +13,20 @@ export function envOf(pid) {
   const ps = (more) => (spawnSync('ps', [...more, '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
   return envPart(ps([]), ps(['-E']));
 }
-// `ps -E` output without its leading command line (kept whole when it does not start with it).
-export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
-// Set (non-empty) in a process run inside tmux. There its cmux ids are not its own: the tmux server hands
-// every pane its global environment, which may carry the cmux ids of whatever session started the server.
-export const inTmux = (env) => /(?:^|\s)TMUX=\S/.test(env);
-// The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it
-// again); none inside tmux (inTmux).
-export function surfaceOf(pid, env = envOf(pid)) {
-  if (inTmux(env)) return undefined;
-  return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
+export { envPart };
+// In tmux a process's cmux ids are not its own: the tmux server hands every pane its global environment. With
+// `pid`, TMUX counts only when tmux runs it (tmuxHolds; `up` is pid -> parent pid, read from ps when not given).
+export function inTmux(env, pid, up) {
+  const tmux = lastOf(env, 'TMUX');
+  if (!tmux || pid === undefined) return Boolean(tmux);
+  return tmuxHolds(tmux, pid, up ?? parentsIn(spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? ''));
+}
+// The cmux surface a process runs in (surfaceIn), else the one its workspace lists (terminalIn); none in tmux
+// or a Terminal.app tab.
+export function surfaceOf(pid, env = envOf(pid), up) {
+  if (inTerminalApp(env) || inTmux(env, pid, up)) return undefined;
+  const ws = lastOf(env, 'CMUX_WORKSPACE_ID');
+  return surfaceIn(env) ?? (CMUX_ID.test(ws ?? '') ? terminalIn(run(['--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws]).stdout, shimIn(env)) : undefined);
 }
 
 // What sits in the prompt box of a Claude Code screen: '' when empty, the text of a one-line draft, or

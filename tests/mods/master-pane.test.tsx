@@ -70,7 +70,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean; cmuxEnv?: string; panels?: string; parents?: string; cmdWords?: string } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -196,8 +196,12 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : 0, stdout: '', stderr: '' } } as never
     // A worker in tmux: the cmux ids in its environment came from the tmux server's global environment.
     if (e.argv[0] === '/bin/ps' && o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: e.argv[1] !== '-E' ? 'ttys031\n' : `claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3\n`, stderr: '' } } as never
-    // A worker running in cmux: its process environment names its workspace and surface.
-    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
+    // A worker running in cmux: its process environment, after its command line, names its workspace and surface.
+    const cmdLine = `claude --name CMUX_WORKSPACE_ID=fake${o.cmdWords ? ` ${o.cmdWords}` : ''}`
+    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-ww' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${cmdLine}\n`, stderr: '' } } as never
+    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${cmdLine} PATH=/bin CMUX_WORKSPACE_ID=${WS} ${o.cmuxEnv ?? `CMUX_SURFACE_ID=${SURF}`}\n`, stderr: '' } } as never
+    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && o.parents !== undefined) return { value: { exitCode: 0, stdout: o.parents, stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && e.argv.includes('list-panels') && o.cmux) return { value: { exitCode: o.panels === undefined ? 1 : 0, stdout: o.panels ?? '', stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
@@ -1070,12 +1074,114 @@ test('เปิด session switches cmux to the worker workspace and surface, re
   expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
   await ui.press({ key: 'open-worker-2' })
   expect(w.runs.filter(r => r[0] === '/bin/ps' || r[0] === 'cmux')).toEqual([
+    ['/bin/ps', '-ww', '-o', 'command=', '-p', '11'],
     ['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', '11'],
     ['cmux', 'select-workspace', '--workspace', WS],
     ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
   ])
   expect(w.copies).toEqual([])
   expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+// A session started by `cmux new-workspace --command` (a worker start, เปิดกลับมา, a resume after a cmux
+// restart) carries its workspace and the wrapper shim root, but no CMUX_SURFACE_ID.
+const SHIM = '2B2B2B2B-0000-0000-0000-000000000000'
+const SHIM_ENV = `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${SHIM}`
+const LIST = ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS]
+const TWO = JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: SHIM, type: 'terminal' }] })
+test('a worker with no CMUX_SURFACE_ID is reached by the surface its shim root names, once its workspace lists it', async ($, on) => {
+  const at = ['--workspace', WS, '--surface', SHIM]
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV, panels: TWO })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ['cmux', 'send', ...at, '--paste', '--', 'รอก่อน'], ['cmux', 'send-key', ...at, 'Enter']])
+  expect(w.copies).toEqual([])
+  await ui.unmount()
+})
+
+test('a cmux id written in a worker\'s command line is not read as its environment', async ($, on) => {
+  const at = ['--workspace', WS, '--surface', SHIM]
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV, panels: TWO, cmdWords: `CMUX_SURFACE_ID=${SURF}` })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ['cmux', 'send', ...at, '--paste', '--', 'รอก่อน'], ['cmux', 'send-key', ...at, 'Enter']])
+  await ui.unmount()
+})
+
+test('a shim root its workspace does not list (inherited from elsewhere) reaches nothing: the choice is copied', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV,
+    panels: JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal' }] }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+test('a worker with no surface id at all: the workspace\'s one terminal, by cmux list-panels', async ($, on) => {
+  const panels = (...s: object[]) => JSON.stringify({ surfaces: s })
+  const one = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'PATH=/bin',
+    panels: panels({ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal', dock_scope: 'global' }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(one.runs.filter(r => r[0] === 'cmux')).toEqual([
+    ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS],
+    ['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'รอก่อน'],
+    ['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter'],
+  ])
+  await ui.unmount()
+})
+
+test('a worker whose workspace has two terminals and no surface id gets nothing typed: the choice is copied', async ($, on) => {
+  const two = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'PATH=/bin',
+    panels: JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal' }] }) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(two.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([])
+  expect(two.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+// A master in tmux starts a worker with `cmux new-workspace --command`: the worker inherits TMUX, but cmux
+// runs it (12 -> 41 fish -> 30 login -> 20 cmux), not the tmux server 99.
+test('a worker that inherited TMUX but runs in cmux is reached by its own surface', async ($, on) => {
+  const env = `${SHIM_ENV} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%0`
+  const cmuxRun = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: env, panels: TWO, parents: '   12    41\n   41    30\n   30    20\n   20     1\n   99     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(cmuxRun.runs.filter(r => r[0] === 'cmux')).toEqual([
+    LIST,
+    ['cmux', 'send', '--workspace', WS, '--surface', SHIM, '--paste', '--', 'รอก่อน'],
+    ['cmux', 'send-key', '--workspace', WS, '--surface', SHIM, 'Enter'],
+  ])
+  await ui.unmount()
+})
+
+const IN_TMUX = `CMUX_SURFACE_ID=${SURF} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3`
+test('a worker whose ancestor is the tmux server named in TMUX gets nothing typed: the choice is copied', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: IN_TMUX, parents: '   12    40\n   40    99\n   99     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+test('a worker with TMUX whose ancestry ps cannot tell counts as in tmux: nothing typed', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: IN_TMUX, parents: '   11     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
   await ui.unmount()
 })
 

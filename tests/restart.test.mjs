@@ -3,7 +3,8 @@ import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
-import { draftOf, envPart, surfaceOf } from '../skills/master/scripts/cmux.mjs';
+import { parentsIn, terminalIn } from '../skills/master/scripts/cmux-ids.mjs';
+import { draftOf, envPart, inTmux, surfaceOf } from '../skills/master/scripts/cmux.mjs';
 import { lineFor, paneHolds, plan, resumeLine, selfRespawn } from '../skills/master/scripts/restart.mjs';
 import { run, tempDir } from './helpers.mjs';
 
@@ -81,12 +82,77 @@ test('a draft is read from the prompt box: empty, one line, or unreadable when i
 });
 
 const SURF = '0F0F0F0F-0000-0000-0000-000000000000';
+// Process 50 runs in a tmux pane of server 99 (50 -> 40 shell -> 99 tmux); process 60 runs in cmux (60 -> 41
+// fish -> 30 login -> 20 cmux), started from inside that tmux, so it inherited TMUX.
+const TREE = parentsIn('   50    40\n   40    99\n   99     1\n   60    41\n   41    30\n   30    20\n   20     1\n');
+const TMUX = 'TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3';
 test('inside tmux the cmux ids a process carries are not its own, so it has no surface', () => {
-  assert.equal(surfaceOf(1, `PATH=/bin CMUX_SURFACE_ID=${SURF}`), SURF);
+  assert.equal(surfaceOf(50, `PATH=/bin CMUX_SURFACE_ID=${SURF}`, TREE), SURF);
   // The tmux server's global environment carried another session's ids into this pane.
-  assert.equal(surfaceOf(1, `CMUX_SURFACE_ID=${SURF} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3`), undefined);
-  assert.equal(surfaceOf(1, `TMUX= CMUX_SURFACE_ID=${SURF}`), SURF, 'an empty TMUX is not tmux');
-  assert.equal(surfaceOf(1, `TMUX_PANE=%3 CMUX_SURFACE_ID=${SURF}`), SURF, 'only TMUX itself counts');
+  assert.equal(surfaceOf(50, `CMUX_SURFACE_ID=${SURF} ${TMUX}`, TREE), undefined);
+  assert.equal(surfaceOf(50, `TMUX= CMUX_SURFACE_ID=${SURF}`, TREE), SURF, 'an empty TMUX is not tmux');
+  assert.equal(surfaceOf(50, `TMUX_PANE=%3 CMUX_SURFACE_ID=${SURF}`, TREE), SURF, 'only TMUX itself counts');
+});
+
+test('TMUX inherited by a session cmux runs is not tmux: only a tmux server among its ancestors counts', () => {
+  assert.equal(inTmux(TMUX, 60, TREE), false);
+  assert.equal(surfaceOf(60, `CMUX_SURFACE_ID=${SURF} ${TMUX}`, TREE), SURF);
+  assert.equal(inTmux(TMUX, 50, TREE), true);
+  // When the ancestry cannot be told, it still counts as tmux: nothing is typed into a surface that may not be its own.
+  assert.equal(inTmux(TMUX, 70, TREE), true, 'a process ps does not list');
+  assert.equal(inTmux(TMUX, 60, new Map()), true, 'ps failed');
+  assert.equal(inTmux('TMUX=/tmp/tmux-501/default', 60, TREE), true, 'no server pid in TMUX');
+  assert.equal(inTmux(TMUX), true, 'no pid: TMUX alone');
+  assert.equal(inTmux('TMUX=', 50, TREE), false);
+  assert.deepEqual(parentsIn('garbage\n 5 1\n\n 7\n'), new Map([[5, 1]]));
+});
+
+// A session started by `cmux new-workspace --command` has CMUX_WORKSPACE_ID and the wrapper shim root, but
+// no CMUX_SURFACE_ID: its surface is the shim root's last segment, else the workspace's only terminal.
+const WS = '1A1A1A1A-0000-0000-0000-000000000000';
+const SHIM = '2B2B2B2B-0000-0000-0000-000000000000';
+const OTHER = '3C3C3C3C-0000-0000-0000-000000000000';
+const shim = (id) => `CMUX_WORKSPACE_ID=${WS} CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${id}`;
+test('with no CMUX_SURFACE_ID the surface is the shim root\'s when its workspace lists it, else the workspace\'s one terminal', () => {
+  const cmux = join(tempDir(), 'cmux');
+  // The workspace has one terminal (SHIM); the dock's terminal (SURF) is not the workspace's.
+  const panels = JSON.stringify({ surfaces: [{ id: SHIM, type: 'terminal' }, { id: SURF, type: 'terminal', dock_scope: 'global' }] });
+  writeFileSync(cmux, `#!/bin/sh\necho "$@" >> '${cmux}.log'\nprintf '%s\\n' '${panels}'\n`);
+  chmodSync(cmux, 0o755);
+  const was = process.env.ONSCOPE_CMUX;
+  process.env.ONSCOPE_CMUX = cmux;
+  try {
+    assert.equal(surfaceOf(1, `CMUX_SURFACE_ID=${SURF} CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/cmux-cli-shims/${SHIM}`), SURF, 'its own id wins');
+    assert.equal(existsSync(`${cmux}.log`), false, 'cmux is not asked when the environment names the surface');
+    assert.equal(surfaceOf(1, shim(SHIM)), SHIM);
+    assert.equal(readFileSync(`${cmux}.log`, 'utf8').trim(), `--json --id-format uuids list-panels --workspace ${WS}`);
+    assert.equal(surfaceOf(1, shim('not-an-id')), SHIM, 'the workspace\'s one terminal');
+    assert.equal(surfaceOf(50, `${shim(SHIM)} ${TMUX}`, TREE), undefined, 'still none inside tmux');
+    assert.equal(surfaceOf(60, `${shim(SHIM)} ${TMUX}`, TREE), SHIM, 'TMUX inherited, not tmux');
+    // A Terminal.app tab carries the ids of where it was opened: another session's surface.
+    assert.equal(surfaceOf(60, `${shim(SHIM)} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal ${TMUX}`, TREE), undefined, 'a Terminal.app tab');
+    assert.equal(surfaceOf(1, `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/cmux-cli-shims/${SHIM}`), undefined, 'no workspace to check the shim against');
+    assert.equal(readFileSync(`${cmux}.log`, 'utf8').trim().split('\n').length, 3, 'cmux was asked only for the shim cases outside tmux');
+  } finally {
+    if (was === undefined) delete process.env.ONSCOPE_CMUX;
+    else process.env.ONSCOPE_CMUX = was;
+  }
+});
+
+test('a workspace\'s terminal: the shim\'s when listed, else its only one; none when several or on output that is not cmux\'s JSON', () => {
+  const list = (...s) => JSON.stringify({ surfaces: s });
+  const two = list({ id: SURF, type: 'terminal' }, { id: SHIM, type: 'terminal' });
+  assert.equal(terminalIn(two, SHIM), SHIM);
+  assert.equal(terminalIn(two, OTHER), undefined, 'an inherited shim root names another workspace\'s surface');
+  assert.equal(terminalIn(two), undefined);
+  assert.equal(terminalIn(list({ id: SURF, type: 'terminal' }, { id: SHIM, type: 'browser' })), SURF, 'a browser is not a terminal');
+  assert.equal(terminalIn(list({ id: SURF, type: 'terminal' }, { id: SHIM, type: 'browser' }), SHIM), undefined, 'a shim that is not a terminal');
+  assert.equal(terminalIn(list({ id: SURF, type: 'terminal' }, { id: OTHER, type: 'terminal', dock_scope: 'global' })), SURF, 'the global dock is not the workspace\'s');
+  assert.equal(terminalIn(list({ id: SURF, type: 'terminal' }, { id: OTHER, type: 'terminal', dock_scope: 'global' }), OTHER), undefined, 'an unlisted shim: not even the one terminal');
+  assert.equal(terminalIn(list({ id: 'surface:3', type: 'terminal' })), undefined, 'a ref, not an id');
+  assert.equal(terminalIn('Error: no such workspace', SHIM), undefined);
+  assert.equal(terminalIn('{"surfaces":null}'), undefined);
+  assert.equal(terminalIn(undefined), undefined);
 });
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
