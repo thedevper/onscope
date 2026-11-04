@@ -1,6 +1,6 @@
 ---
 name: master
-description: Run work across repos from one master session - hand work to worker sessions in each repo's folder, pass the owner's answers, show who does what. Use when the user asks to start, split or hand off work, check on or answer workers, and in a master session for any change to a registered repo.
+description: Run work across repos from one master session - open the master, hand work to worker sessions, pass the owner's answers. Use when the user asks to open the master (เปิด master), to start, split or hand off work, check on or answer workers, and in a master session for any change to a registered repo.
 ---
 
 # onscope master
@@ -14,12 +14,14 @@ In a master session (started with the master settings) the SessionStart hook add
 - **Approvals:** a worker's permission request (only rules that still ask in bypass, such as a push) goes to the master pane; only the owner's press there decides. Each request carries a random nonce, and a decision without it counts as deny. The master never approves one.
 - **Not enforced:** what a worker does in its folder is what any of the owner's bypass sessions could do. Its worktree shares the repo's `.git` (branches, stash stack) with the owner's checkout; the brief tells it never to stash, reset or `add -A` over others' work, which is a rule it follows, not a wall.
 
-## Become the master
-If this session is not a master yet (`worker.mjs` refuses with "not an onscope master session"), run once, from the folder the master will work in (not the home folder):
+## Open the master
+When the owner asks for the master ("open the master", "เปิด master", `/onscope:master`), or `worker.mjs` refuses with "not an onscope master session", run this at once, never a plain `claude`:
 ```
 node ${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/worker.mjs --master-settings --open
 ```
-It writes the master settings and starts the master for the owner in a new cmux workspace (else a Terminal window). Tell the owner in one line where it opened; this session stays a normal one. Only when it says it could not open one, show the printed start line and ask the owner to run it in that folder.
+- Run it from the master's folder: the folder the master settings record (the session start names it when this session is in it), else the folder the owner names. Never the home folder.
+- It writes the master settings and starts the master in a new cmux workspace (else a Terminal window), named `onscope-master`, in this session's permission mode (bypass when this session started in bypass).
+- Tell the owner in one line where it opened; this session stays a normal one. Only when it says it could not open one, show the printed start line and ask the owner to run it in that folder.
 To add a repo for workers, bind it to a map domain (map skill), or add its real path to `"repos"` in onscope's `broker.json`.
 
 ## Start workers

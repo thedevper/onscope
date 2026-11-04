@@ -15,7 +15,22 @@ export function noBackslash(paths) {
 const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
-export function masterStartLine(file) {
+// `mode`: permission flags to pass on, from modeFlags (plain words only, so they need no quoting).
+export function masterStartLine(file, mode = []) {
   noBackslash([file]);
-  return `claude ${MCP[0]} ${MCP[1]} ${quote(MCP[2])} --setting-sources user --settings ${quote(file)} --name ${MASTER_NAME}`;
+  return ['claude', ...mode, MCP[0], MCP[1], quote(MCP[2]), '--setting-sources user --settings', quote(file), '--name', MASTER_NAME].join(' ');
+}
+
+// The permission flags on a Claude Code command line (argv[0] is the program), so a master opened from a
+// session starts in that session's mode (owner 2026-11-04: asked from a bypass session, it opened in auto).
+// Only the mode given at start is seen: one switched later with Shift+Tab is not on the command line.
+export function modeFlags(argv) {
+  const keep = [];
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--dangerously-skip-permissions') keep.push(a);
+    else if (a === '--permission-mode' && /^[A-Za-z]+$/.test(argv[i + 1] ?? '')) keep.push(a, argv[++i]);
+    else if (/^--permission-mode=[A-Za-z]+$/.test(a)) keep.push(a);
+  }
+  return keep;
 }

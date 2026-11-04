@@ -25,9 +25,10 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
-import { MASTER_NAME, masterStartLine, noBackslash } from '../../../scripts/lib/master.mjs';
+import { MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { OSA, osascript } from './terminal.mjs';
+import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -100,6 +101,10 @@ function masterSettings(rec) {
     permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
   };
 }
+
+// The permission flags of the Claude Code session this script runs under. None found: [] (the master
+// settings' defaultMode, bypassPermissions, applies).
+const callerMode = () => modeFlags(claudeArgv());
 
 // Runs `line` in a new terminal in `cwd`: a new cmux workspace inside cmux (focus stays where it is, unless
 // asked), else a new Terminal window on macOS. Returns where it opened, plus a note to pass on (`note`), or
@@ -237,7 +242,7 @@ const sameDir = (a, b) => {
 try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(rec));
-    const opened = o.open ? openTerminal('onscope master', CWD, startLine(), true).where : '';
+    const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()), true).where : '';
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }

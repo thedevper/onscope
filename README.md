@@ -55,6 +55,14 @@ A plugin cannot ship permission rules, so `/setup` writes them into your own `se
 
 It also adds auto-mode rules: no spending money (a hard line), no production changes unless your own message says `FULL CONTROL <project>`, no permanent deletes of your files (move them to the Trash instead), and nobody else's uncommitted work is swept up. Claude shows the exact diff first and writes only after your yes. The write is atomic and validated, keeps every key it does not manage (including `"$defaults"`), removes only entries it added itself, and on its first run keeps your original file, if you had one, as `settings.json.onscope-backup` in the config dir. These rules stay in your settings if you remove the plugin; delete them by hand or restore the backup. onscope's own data (memory, journals, safety switches) lives in `onscope/` in the config dir and is also kept when you uninstall; delete that folder to remove it. It also asks before every `claude plugin install`, `claude plugin marketplace add` and the `git clone -q --` that onscope's recommend command prints, so a skill or plugin by another author is installed only through Claude Code's own permission dialog.
 
+## Start the master
+
+1. Open Claude Code in the folder the master will work from: a project folder of its own, not your home folder (for example `~/work/master-session`).
+2. Say "open the master" (or type `/onscope:master`).
+3. A new cmux workspace (else a Terminal window) opens with a session named `onscope-master`, in the same permission mode as the session you asked from. Work from there; the session you asked from stays a normal one.
+
+Next time, a session opened in that folder already knows it is the master's folder and opens the master when you ask. After an onscope update the master rewrites its own settings for the new version at its next start; restart it when convenient to load them.
+
 ## Review
 
 At the end of a code change the `review` skill picks a depth from the diff (0 self-check, 1 quick, 2 deep), runs the bundled reviewers and onscope's review-lens, fixes real findings in your own change, only reports on someone else's, and logs outcomes so the checks tune themselves. It never blocks.
