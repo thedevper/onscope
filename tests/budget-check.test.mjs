@@ -29,14 +29,14 @@ test('B3 is measured and leaves no fixture folder behind, not even one a late sc
 test('over-budget numbers warn and still exit 0', () => {
   const repo = tempDir();
   mkdirSync(join(repo, 'rules'));
-  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(6501));
+  writeFileSync(join(repo, 'rules', 'rules.md'), 'x'.repeat(6001));
   mkdirSync(join(repo, 'skills', 'long'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'long', 'SKILL.md'), `---\nname: long\ndescription: >\n  ${'word '.repeat(70)}\n---\n# Long\n`);
   mkdirSync(join(repo, 'skills', 'short'), { recursive: true });
   writeFileSync(join(repo, 'skills', 'short', 'SKILL.md'), '---\nname: short\ndescription: "Use when testing."\n---\n');
   const res = run('scripts/budget-check.mjs', { args: [repo], env: { HOME: tempDir() } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^B2 .*6501 +⚠️/m);
+  assert.match(res.stdout, /^B2 .*6001 +⚠️/m);
   assert.match(res.stdout, /^B6 .*2 \/ 1 +⚠️/m);
   assert.match(res.stdout, /skills\/long\/SKILL\.md: description is 349 chars/);
   assert.match(res.stdout, /2 budget\(s\) over: warn only/);

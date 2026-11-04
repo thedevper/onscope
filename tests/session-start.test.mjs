@@ -87,6 +87,6 @@ test('--subagent prints only the six-line subagent block: no rules page, no memo
   assert.match(lines[1], /^- Report truthfully: .*\(rule 3\)$/);
   assert.match(lines[2], /^- Don't touch others' work: .*`add -A`.*\(rule 4\)$/);
   assert.match(lines[3], /^- Least code, with its floor: .*\(rule 6a\)$/);
-  assert.match(lines[4], /^- Never weaken a check to make it pass, and never special-case the test's input; .*say so\.$/);
+  assert.match(lines[4], /^- Green from a changed test .*fails: .*leave the test and report the conflict\.$/);
   assert.equal(lines[5], '- Your last message is your result.');
 });

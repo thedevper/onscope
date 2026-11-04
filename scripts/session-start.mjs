@@ -16,7 +16,7 @@ const SUBAGENT = `You are a subagent; you report to the session that started you
 - Report truthfully: say what failed, was skipped or is unchecked. "Done" only after it ran. (rule 3)
 - Don't touch others' work: no reset or stash over it, no \`add -A\`, no force push. (rule 4)
 - Least code, with its floor: where input crosses a boundary, check it is validated and add the check if missing; never cut data-loss handling or anything asked for. (rule 6a)
-- Never weaken a check to make it pass, and never special-case the test's input; if it cannot pass honestly, say so.
+- Green from a changed test argument, expected value or skip fails: it is a weakened check. If a test conflicts with the code and the task asked for no test change, leave the test and report the conflict.
 - Your last message is your result.`;
 if (process.argv.includes('--subagent')) {
   await readStdin(); // drained, so the hook's writer never meets a closed pipe

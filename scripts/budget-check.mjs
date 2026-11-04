@@ -48,8 +48,8 @@ const rows = [];
 const row = (id, what, budget, now, ok) => rows.push([id, what, budget, now, ok === null ? '–' : ok ? '✅' : '⚠️']);
 
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
-// B2 raised from 4,000 and B4 from 8 by the owner on 2026-11-03: the 0.2.0 rules ship every clause until the eval cuts some; one hook more for SubagentStart.
-row('B2', 'rules page', '≤ 6,500 chars', String(rulesChars), rulesChars <= 6500);
+// B2 raised from 4,000 and B4 from 8 by the owner on 2026-11-03 (one hook more for SubagentStart); B2 lowered to 6,000 in 0.2.2 after the Level 3 rules cut (5,918 chars, rounded up to the next 500).
+row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
 // items) and return the memory part it injects after the rules.
