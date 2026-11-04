@@ -19,6 +19,7 @@
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { claudeNoSuggestions, quote } from '../scripts/lib/master.mjs'
+import { boxHolds } from './lib/box.mjs'
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
@@ -52,7 +53,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed' }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string } // spike S7's fields we read
 type Status = { state?: string; next?: string }
@@ -88,10 +89,24 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // seen: true found there (never looked for again), false not found or its Enter failed (shown with
 // ส่งซ้ำ), unset not looked for yet.
 // Where an answer went: a cmux surface (ws, panel) or a Terminal.app tab (tty).
-type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean }
-// answered key -> when its transcript was last read; kept out of the store, which it would rewrite every 5 s
-const lookedAt = new Map<string, number>()
+// landed: the transcript time of the entry that held it. auto: the one automatic Enter (AUTO_MS) was tried.
+// from: the transcript's size just before the send, where it is looked for (transcriptTail).
+type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number }
+// answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
+// which it would rewrite at every read
+type Looks = Map<string, { at: number; misses: number }>
+const lookedAt: Looks = new Map()
 const answered = new Map<string, Sent>()
+// `${worker}\n${text}` -> an @worker reply typed into that worker (forwardReply), looked for in its transcript
+// as an answer is. One not found shows in the รอคุณ box with ส่งซ้ำ, ไปดูที่ worker and ทิ้ง, and counts in
+// the status line, until it is found or dropped (owner 2026-11-04). Kept in the store.
+const replies = new Map<string, Sent>()
+const REPLIES_KEY = 'masterPaneReplies'
+// What was sent, with when each was last looked for: answers and @worker replies, kept apart.
+type Track = { sent: Map<string, Sent>; looks: Looks }
+const ANSWERS: Track = { sent: answered, looks: lookedAt }
+const REPLIES: Track = { sent: replies, looks: new Map() }
+const forget = (t: Track, k: string) => (t.looks.delete(k), t.sent.delete(k))
 // `${worker}\n${question}` -> the choice picked while other questions of that worker are still open:
 // all go in one message once every one has its choice (owner 2026-11-03: a worker started on the first
 // answer and never waited for the rest). Both maps are kept in the store, so a reload of the master
@@ -223,7 +238,7 @@ export function parseQuestion(line: string): { text: string; options: string[]; 
 // Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question).
 // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
 // or, through an option, the prompt box.
-function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose'>): Question[] {
+function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt'>): Question[] {
   const lines = (line ?? '').split(/\s+;;\s+/).filter(Boolean)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
   const qs = lines.map(parseQuestion).filter(q => clean(q.text).trim())
@@ -242,6 +257,28 @@ const askingLine = (ts: Thread[] | undefined) => (ts ?? []).map(t => t.waitingOn
 // A `[]` line means nothing is left to ask: only a real question counts.
 const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { worker: '', session: null }).length > 0
 
+// Every open question: each worker's, numbered together across the threads it holds, each stamped with its
+// own thread's waiting_at; then those in threads no worker holds (owner 2026-11-03: workers ended under the
+// old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
+// with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
+function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string> } {
+  const holds = heldThreads(list, threads)
+  const questions = list.flatMap(w => {
+    const qs = (holds.get(w.name) ?? []).flatMap(t => questionsOf(t.waitingOnOwner, { worker: w.name, session: w.session, askedAt: t.waitingAt }))
+    return qs.map((q, index) => ({ ...q, index, count: qs.length }))
+  })
+  const held = new Set([...holds.values()].flat().map(t => t.id))
+  const found = new Map<string, string>()
+  for (const t of threads) {
+    if (!t.waitingOnOwner || held.has(t.id) || t.status === 'done') continue
+    const agent = agentsList.find(a => t.session && a.sessionId === t.session)
+    const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
+    if (name) found.set(name, t.session)
+    questions.push(...questionsOf(t.waitingOnOwner, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt }))
+  }
+  return { questions, loose: found }
+}
+
 type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
 
 async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
@@ -252,19 +289,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
   const holds = heldThreads(list, threads)
-  const questions = list.flatMap(w => questionsOf(askingLine(holds.get(w.name)), { worker: w.name, session: w.session }))
-  // Open questions in threads no worker holds (owner 2026-11-03: workers ended under the old Done rule
-  // left questions the pane never showed). Answered in the thread's own session while it runs; with
-  // that session closed they are shown without buttons.
-  const held = new Set([...holds.values()].flat().map(t => t.id))
-  const nextLoose = new Map<string, string>()
-  for (const t of threads) {
-    if (!t.waitingOnOwner || held.has(t.id) || t.status === 'done') continue
-    const agent = live.list.find(a => t.session && a.sessionId === t.session)
-    const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
-    if (name) nextLoose.set(name, t.session)
-    questions.push(...questionsOf(t.waitingOnOwner, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed' }))
-  }
+  const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
   const latest = await Promise.all(list.map(w => (w.session ? latestOf($, D, w.session) : Promise.resolve({ at: 0, say: '' }))))
   const rows = list.map((w, i): Row => {
@@ -397,10 +422,11 @@ async function answer($: EngineInterface, line: string) {
 // workspace is not always named after it. cmux puts CMUX_WORKSPACE_ID and CMUX_SURFACE_ID in the
 // environment of what runs in it: read them off the worker's process and switch there. A worker in a
 // macOS Terminal.app tab (TERM_PROGRAM=Apple_Terminal; worker.mjs opens one when cmux refuses it) is
-// found by its tty instead: a Terminal started from inside cmux carries cmux's ids in its environment,
-// and those name the master's own surface, not the worker's (owner 2026-11-04). Otherwise, or when that
-// fails, the worker's name is copied instead.
+// found by its tty instead. A terminal started inside cmux inherits cmux's ids, the master's own (owner 2026-11-04),
+// so they count only in cmux's own: TERM_PROGRAM ghostty and __CFBundleIdentifier cmux's (checked live 2026-11-04).
+// Otherwise, or when that fails, the worker's name is copied instead.
 const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
+const CMUX_APP = 'com.cmuxterm.app'
 type Where = { ws?: string; panel?: string; tty?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
   const D = await masterData($)
@@ -408,71 +434,128 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
   const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
   const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
   if (!pid || !Number.isInteger(pid)) return undefined
-  const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
+  // One ps: the tty, then the command line and its environment.
+  const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'tty=,command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
+  const words = ps?.exitCode === 0 ? ps.stdout.trim().split(/\s+/) : []
   // The environment follows the arguments, so the last match is the terminal's own, not an argument's.
-  const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
-  // Inside tmux neither the cmux ids nor the tty are the worker's own: the tmux server hands every pane its
-  // global environment, which may carry another session's ids (skills/master/scripts/cmux.mjs inTmux), and
-  // the tty is tmux's, not a Terminal tab's.
-  if (last('TMUX')) return undefined
-  if (last('TERM_PROGRAM') === 'Apple_Terminal') {
-    const t = await $.process.run(['/bin/ps', '-o', 'tty=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
-    const tty = t?.stdout.trim()
-    return tty && /^ttys?\d+$/.test(tty) ? { tty: `/dev/${tty}` } : undefined
-  }
+  const last = (name: string) => words.filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
+  // Decided by its terminal, the last TERM_PROGRAM. In tmux (tmux) the cmux ids and tty are not its own (the server
+  // hands every pane its global environment). A TMUX leaked from the shell that opened a Terminal window does not
+  // make it tmux (2026-11-04: a live Terminal worker carried one, and the pane never reached it).
+  const term = last('TERM_PROGRAM')
+  if (term === 'Apple_Terminal') return words[0] && /^ttys?\d+$/.test(words[0]) ? { tty: `/dev/${words[0]}` } : undefined
+  // A tmux before 3.2 sets no TERM_PROGRAM, so a TMUX still rules the cmux ids out (a Terminal tty is looked up
+  // among Terminal's own tabs, so it needs no such check).
+  if (term !== 'ghostty' || last('__CFBundleIdentifier') !== CMUX_APP || last('TMUX')) return undefined
   const ws = last('CMUX_WORKSPACE_ID')
   const panel = last('CMUX_SURFACE_ID')
   if (!ws || !CMUX_ID.test(ws)) return undefined
   return panel && CMUX_ID.test(panel) ? { ws, panel } : { ws }
 }
 
-// A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs): 0 done, 3 the box holds a draft, 4 Enter
-// failed, 5 a control character in the text, anything else not reached. The wait is longer than terminal.mjs's
-// own worst case (four osascript and ps calls, 35 s): cut short after the text was typed, the answer would
+// A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs; its exit codes are read by TERMINAL_OUTCOME).
+// The wait is longer than terminal.mjs's own worst case (four osascript and ps calls, 35 s): cut short after the text was typed, the answer would
 // be copied as not sent and could reach the worker twice.
-const inTerminal = async ($: EngineInterface, cmd: 'send' | 'enter' | 'focus', tty: string, text?: string) =>
-  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 45_000 }).catch(() => undefined))?.exitCode
+const inTerminal = async ($: EngineInterface, args: string[]) =>
+  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, ...args], { timeoutMs: 45_000 }).catch(() => undefined))?.exitCode
 
-// cmux is on PATH: the master itself runs in cmux.
-async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
-  const at = await locateWorker($, worker)
-  if (at?.tty) return (await inTerminal($, 'focus', at.tty)) === 0
-  if (!at?.ws) return false
-  const selected = await $.process.run(['cmux', 'select-workspace', '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  if (selected?.exitCode !== 0) return false
-  if (at.panel) await $.process.run(['cmux', 'focus-panel', '--panel', at.panel, '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
-  return true
+// How a send ended: sent (typed and Enter pressed), typed (in the box, Enter failed), or not delivered:
+// draft (the box holds other text, or is not Claude Code's), control (a character Terminal would press as a
+// key), unreached (no worker found there).
+type Outcome = 'sent' | 'typed' | 'draft' | 'control' | 'unreached'
+const TERMINAL_OUTCOME: Record<number, Outcome> = { 0: 'sent', 3: 'draft', 4: 'typed', 5: 'control' }
+// Why a send was not delivered, for every caller's toast.
+function whyNot(o: Outcome, worker: string, at: Where | undefined): string {
+  if (o === 'control') return 'ข้อความมีอักขระควบคุม เช่น Tab หรือขึ้นบรรทัดใหม่ ซึ่ง Terminal ส่งเป็นปุ่มกด'
+  if (o === 'draft') return at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างในช่องพิมพ์?'
+  return `หา session ของ ${worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`
 }
 
-// An answer is the owner's own message in the worker's own session: Claude Code labels a message
-// sent across sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So a
-// pressed choice is pasted into the worker's prompt box and Enter pressed there, in the background:
-// the owner stays in the master (owner decisions 2026-11-02: the press is the owner's answer,
-// approvals too; no jump to the worker). `cmux send --paste` keeps the text as is (no \n becomes
-// Enter) and refuses a prompt holding a draft; then nothing is sent and the choice is copied.
-// Pastes text into a worker's prompt box and presses Enter there. `pasted` is false when the worker
-// was not found in cmux or its prompt holds a draft (cmux send --paste refuses one). A worker in a
-// Terminal tab gets the text only into an empty box, on one line (terminal.mjs).
-async function typeInto($: EngineInterface, worker: string, text: string) {
-  const at = await locateWorker($, worker)
+// One delivery target per backend, cmux or a Terminal tab. send types and presses Enter, only into a box with no
+// draft; paste (cmux only: `do script` always sends) types without Enter. fit: what the backend can type; a Terminal
+// tab takes one line, so lines are joined with ` ⏎ ` and a Tab becomes a space (owner 2026-11-04).
+type Target = {
+  fit: (text: string) => string
+  send: (text: string) => Promise<Outcome>
+  paste?: (text: string) => Promise<boolean>
+  enter: () => Promise<boolean>
+  // Enter only while the prompt box holds `text` and nothing else (lib/box.mjs): never a second submit.
+  enterIf: (text: string) => Promise<boolean>
+  focus: () => Promise<boolean>
+  close?: () => Promise<boolean>
+}
+function targetAt($: EngineInterface, at: Where | undefined): Target | undefined {
   if (at?.tty) {
-    const code = await inTerminal($, 'send', at.tty, text)
-    // 1 and 2 (and no answer at all) mean the tab was not reached; any other code reached it.
-    const reached = code !== undefined && code !== 1 && code !== 2
-    return { at, to: reached ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0, control: code === 5 }
+    const tty = at.tty
+    return {
+      fit: text => text.trim().split(/\r\n?|[\n\u0085\u2028\u2029]/).map(l => l.replace(/\t/g, ' ').trim()).filter(Boolean).join(' ⏎ '),
+      send: async text => TERMINAL_OUTCOME[(await inTerminal($, ['send', tty, text])) ?? -1] ?? 'unreached',
+      enter: async () => (await inTerminal($, ['enter', tty])) === 0,
+      enterIf: async text => (await inTerminal($, ['enter', tty, text])) === 0,
+      focus: async () => (await inTerminal($, ['focus', tty])) === 0,
+    }
   }
-  const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
-  const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  const sent = to && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', ...to, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  return { at, to, pasted: Boolean(to && pasted?.exitCode === 0), sent: sent?.exitCode === 0, control: false }
+  if (!at?.ws) return undefined
+  const { ws, panel } = at
+  // cmux is on PATH: the master itself runs in cmux.
+  const cmux = async (args: string[], timeoutMs = 3_000) => (await $.process.run(['cmux', ...args], { timeoutMs }).catch(() => undefined))?.exitCode === 0
+  const to = panel ? ['--workspace', ws, '--surface', panel] : undefined
+  return {
+    fit: text => text.trim(),
+    send: async text => (!to ? 'unreached' : !(await cmux(['send', ...to, '--paste', '--', text])) ? 'draft' : (await cmux(['send-key', ...to, 'Enter'])) ? 'sent' : 'typed'),
+    paste: to ? text => cmux(['send', ...to, '--paste', '--', text]) : undefined,
+    enter: async () => Boolean(to) && cmux(['send-key', ...to!, 'Enter']),
+    enterIf: async text => {
+      if (!to) return false
+      const screen = await $.process.run(['cmux', 'read-screen', ...to], { timeoutMs: 3_000 }).catch(() => undefined)
+      return screen?.exitCode === 0 && boxHolds(screen.stdout, text) && cmux(['send-key', ...to, 'Enter'])
+    },
+    focus: async () => {
+      if (!(await cmux(['select-workspace', '--workspace', ws]))) return false
+      if (panel) await cmux(['focus-panel', '--panel', panel, '--workspace', ws])
+      return true
+    },
+    close: panel ? () => cmux(['close-surface', '--surface', panel, '--workspace', ws], 5_000) : undefined,
+  }
 }
+
+async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
+  return (await targetAt($, await locateWorker($, worker))?.focus()) ?? false
+}
+
+const pastedIn = (o: Outcome) => o === 'sent' || o === 'typed'
 
 const keyOf = (q: Question) => `${q.worker}\n${q.text}`
 
+// Answers to questions gone are dropped, and so are picks. An answered question whose thread wrote its
+// questions again (waiting_at) after the answer landed in the transcript is asked again: the same words
+// written anew are a new ask (owner 2026-11-04). One a worker rewrites before it reads a queued answer is
+// asked again too; an answer stored by an older pane (no landed time) never is. True when one went.
+function pruneAnswers(questions: Question[]): boolean {
+  const live = new Map(questions.map(q => [keyOf(q), q]))
+  let gone = false
+  for (const [k, s] of answered) {
+    const q = live.get(k)
+    if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed)) continue
+    forget(ANSWERS, k)
+    gone = true
+  }
+  for (const k of drafts.keys()) if (!live.has(k)) {
+    drafts.delete(k)
+    gone = true
+  }
+  return gone
+}
+
+async function dropReply($: EngineInterface, key: string) {
+  forget(REPLIES, key)
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
+}
+
 async function keepAnswers($: EngineInterface) {
-  await $.store.set(ANSWERED_KEY, [...answered]).catch(() => undefined)
-  await $.store.set(DRAFTS_KEY, [...drafts]).catch(() => undefined)
-  await $.store.set(MERGES_KEY, [...merges]).catch(() => undefined)
+  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [REPLIES_KEY, replies]] as const)
+    .map(([key, m]) => $.store.set(key, [...m]).catch(() => undefined)))
 }
 
 async function unpick($: EngineInterface, key: string) {
@@ -488,6 +571,7 @@ async function loadAnswers($: EngineInterface) {
   for (const [k, v] of await pairs(ANSWERED_KEY)) if (!answered.has(k) && v && typeof (v as Sent).text === 'string') answered.set(k, v as Sent)
   for (const [k, v] of await pairs(DRAFTS_KEY)) if (!drafts.has(k) && typeof v === 'string') drafts.set(k, v)
   for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
+  for (const [k, v] of await pairs(REPLIES_KEY)) if (!replies.has(k) && v && typeof (v as Sent).text === 'string') replies.set(k, v as Sent)
 }
 
 // One haiku call per new set of open questions from two or more workers; the reply names pairs by
@@ -535,62 +619,109 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // Several answers name their questions, so the worker knows which is which. ไม่ทำ and เก็บไว้ทีหลัง
   // always name it: the worker must know what to drop or park.
   const one = (x: Question, o: string) => (mine.length > 1 || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
-  const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
+  // An answer is the owner's own message in the worker's own session: Claude Code labels a message sent across
+  // sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So it is typed into the
+  // worker's prompt box and Enter pressed there, in the background: the owner stays in the master (owner
+  // decisions 2026-11-02: the press is the owner's answer, approvals too). A box holding a draft is never typed
+  // over; then nothing is sent and the choice is copied.
+  const at = await locateWorker($, q.worker)
+  const target = targetAt($, at)
+  const said = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
+  const text = target ? target.fit(said) : said
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const { at, to, pasted, sent: entered, control } = await typeInto($, q.worker, text)
-  if (at && pasted) {
+  const from = target ? await transcriptSize($, q.worker) : undefined
+  const outcome = target ? await target.send(text) : 'unreached'
+  if (at && pastedIn(outcome)) {
     for (const x of mine.length > 1 ? mine : [q]) {
-      answered.set(keyOf(x), { text, at: now, ...at, ...(entered ? {} : { seen: false }) })
+      answered.set(keyOf(x), { text, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
       drafts.delete(keyOf(x))
     }
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    $.ui.toast(entered ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
+    $.ui.toast(outcome === 'sent' ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  $.ui.toast(`onscope: ${to ? `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${control ? 'คำตอบมีอักขระควบคุม เช่น Tab ซึ่ง Terminal ส่งเป็นปุ่มกด' : at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างอยู่?'})` : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+  const why = whyNot(outcome, q.worker, at)
+  $.ui.toast(`onscope: ${outcome === 'unreached' ? why : `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${why})`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
 // queued while the worker was busy (a queued one is written at once as an enqueue), as the whole message
 // stamped since `at` (read before the paste). A tool result that
 // quotes it (the worker reading its thread, whose choices hold the same words) does not count.
-async function delivered($: EngineInterface, worker: string, s: Sent): Promise<boolean> {
-  const tail = await transcriptTail($, worker)
-  if (!tail) return false
+// The time of the entry that holds it, or undefined.
+function delivered(tail: string | null | undefined, s: Sent): number | undefined {
+  if (!tail) return undefined
   const raw = JSON.stringify(s.text.trim()).slice(1, -1) // as the transcript's JSON writes it
-  return tail.split('\n').some(line => {
-    if (!line.includes(raw)) return false
+  for (const line of tail.split('\n')) {
+    if (!line.includes(raw)) continue
     let e: { type?: string; operation?: string; timestamp?: string; content?: unknown; message?: { content?: unknown } }
     try {
       e = JSON.parse(line)
     } catch {
-      return false
+      continue
     }
-    if (!(Date.parse(e.timestamp ?? '') >= s.at)) return false
+    const stamped = Date.parse(e.timestamp ?? '')
+    if (!(stamped >= s.at)) continue
     const c = e.type === 'queue-operation' && e.operation === 'enqueue' ? e.content : e.type === 'user' ? e.message?.content : undefined
     const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
     // A long paste is kept wrapped: `<pasted_content id="…">\n…\n</pasted_content id="…">` (a queued one is not).
     const unwrapped = text.trim().replace(/^<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">$/, '$1')
-    return unwrapped.trim() === s.text.trim() // the whole message: a bare `push` is not `ไม่ push`
-  })
+    if (unwrapped.trim() === s.text.trim()) return stamped // the whole message: a bare `push` is not `ไม่ push`
+  }
+  return undefined
 }
 
-// Each answer not yet seen in its worker's transcript is looked for every STUCK_MS from the send, by the
-// poll as well as a draw: a pane left open and unchanged, or closed, still brings its question back
-// (and the status line counts it). True when one changed.
-async function lookForAnswers($: EngineInterface): Promise<boolean> {
+// An answer not yet seen in its worker's transcript is looked for STUCK_MS after the send, by the poll too (a closed
+// pane still brings its question back), each miss doubling the wait up to LOOK_MAX_MS, one read per worker a pass.
+// At AUTO_MS it gets one Enter by itself (owner 2026-11-04), only while the worker's box holds that text and nothing
+// else (lib/box.mjs): a sent or queued one has left the box, so it is never a second submit. True when one changed.
+const LOOK_MAX_MS = 60_000
+const AUTO_MS = 2_000
+const lookGap = (misses: number) => Math.min(LOOK_MAX_MS, STUCK_MS * 2 ** misses)
+// One pass at a time: the poll and a draw both call it, and two passes would each press the automatic Enter.
+let looking: Promise<boolean> | undefined
+const lookForAnswers = ($: EngineInterface): Promise<boolean> => (looking ??= lookNow($).finally(() => (looking = undefined)))
+async function lookNow($: EngineInterface): Promise<boolean> {
   const now = await $.clock.now()
   let changed = false
-  for (const [k, s] of answered) {
-    if (s.seen || now - Math.max(s.at, lookedAt.get(k) ?? 0) < STUCK_MS) continue
-    lookedAt.set(k, now)
-    const seen = await delivered($, k.slice(0, k.indexOf('\n')), s)
-    if (seen === s.seen) continue
-    answered.set(k, { ...s, seen })
+  // What is due: the early look (none yet, from AUTO_MS on, however late a slow send finished) or a regular
+  // one. Each worker's tail is read once, all at the same time.
+  const due = [ANSWERS, REPLIES].flatMap(t => [...t.sent].flatMap(([k, s]) => {
+    const last = t.looks.get(k)
+    const early = !s.auto && !last && now - s.at >= AUTO_MS
+    const regular = now - (last?.at ?? s.at) >= (last ? lookGap(last.misses) : STUCK_MS)
+    return !s.seen && (early || regular) ? [{ t, k, s, last, early, worker: k.slice(0, k.indexOf('\n')) }] : []
+  }))
+  const workers = [...new Set(due.map(d => d.worker))]
+  const tails = new Map(workers.map((w, i) => [w, i]))
+  // From the earliest send due for that worker; any send without an offset (stored by an older pane) reads the tail.
+  const fromOf = (w: string) => {
+    const froms = due.filter(d => d.worker === w).map(d => d.s.from)
+    return froms.every(f => f !== undefined) ? Math.min(...(froms as number[])) : undefined
+  }
+  const read = await Promise.all(workers.map(w => transcriptTail($, w, fromOf(w))))
+  const pressed = new Set<string>() // a combined answer is one message under several keys: one Enter for it
+  for (const { t, k, s, last, early, worker } of due) {
+    const landed = delivered(read[tails.get(worker)!], s)
+    const seen = landed !== undefined
+    // The early look never shows the question again, and its Enter is not waited for: a Terminal tab can take
+    // 35 s, which would hold the poll.
+    const box = `${s.tty ?? s.panel}\n${s.text}`
+    if (early && !seen && !pressed.has(box)) {
+      pressed.add(box)
+      void targetAt($, s)?.enterIf(s.text).catch(() => false)
+    }
+    if (!early) t.looks.set(k, { at: now, misses: seen ? 0 : (last?.misses ?? 0) + 1 })
+    if (!early && seen === s.seen) continue
+    // Written over what is there now: a send or ส่งซ้ำ during the read changed it, and that wins.
+    const cur = t.sent.get(k)
+    if (cur?.at !== s.at || cur.text !== s.text) continue
+    t.sent.set(k, { ...cur, ...(early ? { auto: true } : {}), ...(seen ? { seen, landed } : early ? {} : { seen }) })
     changed = true
   }
+  for (const [k, r] of replies) if (r.seen) forget(REPLIES, k)
   if (changed) {
     await keepAnswers($)
     $.ui.invalidate('ui.render')
@@ -599,22 +730,19 @@ async function lookForAnswers($: EngineInterface): Promise<boolean> {
 }
 
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
-async function resend($: EngineInterface, key: string, worker: string) {
-  const s = answered.get(key)
+async function resend($: EngineInterface, key: string, worker: string, t: Track = ANSWERS) {
+  const s = t.sent.get(key)
   // A tty is reused once its session ends: Enter goes only to the tty the worker's live session holds now.
   const still = s?.tty ? (await locateWorker($, worker))?.tty === s.tty : true
-  const code = !s || !still ? undefined
-    : s.tty ? await inTerminal($, 'enter', s.tty)
-    : s.ws && s.panel ? (await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined))?.exitCode
-    : undefined
+  const pressed = Boolean(s && still && (await targetAt($, s)?.enter()))
   // `at` stays the first send's time: an answer that landed late, before this press, still counts.
-  if (s && code === 0) for (const [k, v] of answered) if ((s.tty ? v.tty === s.tty : v.panel === s.panel) && v.text === s.text) {
-    answered.set(k, { ...v, seen: undefined })
-    lookedAt.set(k, await $.clock.now())
+  if (s && pressed) for (const [k, v] of t.sent) if ((s.tty ? v.tty === s.tty : v.panel === s.panel) && v.text === s.text) {
+    t.sent.set(k, { ...v, seen: undefined })
+    t.looks.set(k, { at: await $.clock.now(), misses: 0 })
   }
   await keepAnswers($)
   $.ui.invalidate('ui.render')
-  $.ui.toast(code === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
+  $.ui.toast(pressed ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
 }
 
 // The question an answer names: its first 80 characters.
@@ -628,14 +756,13 @@ const aboutOf = (q: Question) => ([...q.text].length > 80 ? `${[...q.text].slice
 async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, asked: Question[]) {
   const picked = asked.filter(x => x.worker === q.worker && x !== q && drafts.has(keyOf(x)))
   const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
-  const at = await locateWorker($, q.worker)
   // A Terminal tab cannot take text without Enter (do script sends the line), so the line is copied there.
-  const pasted = at?.ws && at.panel ? await $.process.run(['cmux', 'send', '--workspace', at.ws, '--surface', at.panel, '--paste', '--', line], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
-  if (pasted?.exitCode === 0 && picked.length) {
+  const pasted = (await targetAt($, await locateWorker($, q.worker))?.paste?.(line)) ?? false
+  if (pasted && picked.length) {
     for (const x of picked) drafts.delete(keyOf(x))
     await keepAnswers($)
   }
-  if (pasted?.exitCode !== 0) {
+  if (!pasted) {
     const copied = await $.ui.copy({ text: line, surface })
     if (copied.isCopied) $.ui.toast(`onscope: ใส่คำถามในช่องพิมพ์ของ ${q.worker} ไม่ได้ คัดลอก "${line}" แล้ว วางก่อนพิมพ์คำตอบ`)
   }
@@ -688,6 +815,15 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
     reopened.set(session, now)
     return void $.ui.toast(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
   }
+  // cmux takes commands only from processes it started, so a master in cmux's local-tmux is refused (as
+  // worker.mjs's openTerminal finds): a new Terminal window then, said so, and the pane types into its tab.
+  // Only when cmux answered and refused: a run cut off by its timeout may still open the workspace, and a
+  // second process on the session would write the same transcript.
+  if (cwd && r !== undefined && (await inTerminal($, ['open', cwd, line])) === 0) {
+    reopened.set(session, now)
+    const why = clean(r?.stderr || r?.stdout || '').trim().split('\n')[0]?.slice(0, 120)
+    return void $.ui.toast(`onscope: cmux ไม่ยอมเปิด${why ? ` (${why})` : ''} จึงเปิด session ${session.slice(0, 8)} กลับมาในหน้าต่าง Terminal ใหม่ (${cwd})`)
+  }
   const copied = await $.ui.copy({ text: cwd ? `cd ${quote(cwd)} && ${line}` : line, surface })
   $.ui.toast(`onscope: เปิด session กลับมาเองไม่ได้${cwd ? '' : ' (หาโฟลเดอร์ของมันไม่เจอ)'}${copied.isCopied ? ' คัดลอกคำสั่งแล้ว' : ''}`)
 }
@@ -703,15 +839,33 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
 // transcript runs to many MB and $.fs.read stops at 4 MiB. A message is the text blocks of the last
 // assistant entry that has text, joined with the earlier blocks of that same message.
 const TAIL_BYTES = 3_000_000
-// The tail of a running worker's transcript: null with no running session, undefined with no transcript.
-async function transcriptTail($: EngineInterface, worker: string): Promise<string | null | undefined> {
+// An answer is looked for from the transcript's size at the send, at most SINCE_BYTES on, with dd from the block holding
+// it (a cut first line does not parse): a busy worker adds 1.2 MB in 10 minutes, past a 3 MB tail (2026-11-04).
+const SINCE_BYTES = 8_000_000
+const BLOCK = 65_536
+// A running worker's transcript: null with no running session.
+async function transcriptPath($: EngineInterface, worker: string): Promise<string | null> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
-  const session = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
+  const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
   const agent = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session) : undefined
   if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return null
-  const path = `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
-  const r = await $.process.run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], { timeoutMs: 5_000 }).catch(() => undefined)
+  return `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
+}
+// Its size now, to look for what is sent next from there; undefined when it cannot be read.
+async function transcriptSize($: EngineInterface, worker: string): Promise<number | undefined> {
+  const path = await transcriptPath($, worker)
+  return path ? (await $.fs.stat(path).catch(() => undefined))?.size : undefined
+}
+// The transcript from byte `from` on (SINCE_BYTES at most), or its last TAIL_BYTES: null with no running
+// session, undefined with no transcript.
+async function transcriptTail($: EngineInterface, worker: string, from?: number): Promise<string | null | undefined> {
+  const path = await transcriptPath($, worker)
+  if (path === null) return null
+  const argv = from === undefined || !Number.isInteger(from) || from < 0
+    ? ['/usr/bin/tail', '-c', String(TAIL_BYTES), path]
+    : ['/bin/dd', `if=${path}`, `bs=${BLOCK}`, `skip=${Math.floor(from / BLOCK)}`, `count=${Math.ceil(SINCE_BYTES / BLOCK) + 1}`]
+  const r = await $.process.run(argv, { timeoutMs: 5_000 }).catch(() => undefined)
   return r?.exitCode === 0 ? r.stdout : undefined
 }
 
@@ -755,21 +909,30 @@ const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
 async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
   const m = REPLY.exec(e.text.trim())
   // The engine stamps every origin; one left unstamped (the test kit) is read as the owner's own.
-  const from = (e.origin as { kind?: string } | undefined)?.kind
-  if (!m || e.command || e.isMeta || (from !== undefined && from !== 'composer' && from !== 'bridge')) return next(e)
+  const origin = (e.origin as { kind?: string } | undefined)?.kind
+  if (!m || e.command || e.isMeta || (origin !== undefined && origin !== 'composer' && origin !== 'bridge')) return next(e)
   const [, worker = '', text = ''] = m
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   if (typeof reg === 'string' || !reg.some(w => w.name === worker)) return next(e)
-  const { pasted, sent } = await typeInto($, worker, text.trim())
-  if (!pasted) {
-    $.ui.toast(`onscope: ส่งตรงเข้า ${worker} ไม่ได้ (หาไม่เจอ หรือมีข้อความค้างในช่องพิมพ์) ให้ master ส่งต่อแทน`)
+  const at = await locateWorker($, worker)
+  const target = targetAt($, at)
+  const body = target ? target.fit(text) : text.trim()
+  const joined = body !== text.trim()
+  const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
+  const from = target ? await transcriptSize($, worker) : undefined
+  const outcome = target ? await target.send(body) : 'unreached'
+  if (!pastedIn(outcome)) {
+    $.ui.toast(`onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
     return next(e)
   }
+  replies.set(`${worker}\n${body}`, { text: body, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
+  await keepAnswers($)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   clearSent($, e.text)
-  return { drop: sent ? `onscope: ส่งให้ ${worker} แล้ว` : `onscope: ใส่ข้อความในช่องพิมพ์ของ ${worker} แล้ว แต่กด Enter ไม่ได้ ไปกด Enter ที่ worker` }
+  const note = joined ? ' (Terminal รับได้บรรทัดเดียว จึงรวมบรรทัดด้วย ⏎)' : ''
+  return { drop: outcome === 'sent' ? `onscope: ส่งให้ ${worker} แล้ว${note}` : `onscope: ใส่ข้อความในช่องพิมพ์ของ ${worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ ใน master pane${note}` }
 }
 
 // A dropped prompt is put back in the box by the engine (owner 2026-11-03: the @worker line sent fine but
@@ -815,8 +978,8 @@ async function endWorker($: EngineInterface, worker: string) {
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return $.ui.toast(`onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
-  const closed = at?.ws && at.panel ? await $.process.run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', at.ws], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
-  $.ui.toast(closed?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ ${at?.tty ? 'Terminal' : 'cmux'}`)
+  const closed = (await targetAt($, at)?.close?.()) ?? false
+  $.ui.toast(closed ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ ${at?.tty ? 'Terminal' : 'cmux'}`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight
@@ -1050,7 +1213,16 @@ async function tickNow($: EngineInterface) {
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
+  // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
+  // a full read (registry, threads, agents), which alone says what is gone.
+  if (typeof reg !== 'string' && threadsComplete && !live.error) {
+    const names = new Set(reg.map(w => w.name))
+    let gone = pruneAnswers(openQuestions(reg, threads, live.list).questions)
+    for (const k of replies.keys()) if (!names.has(k.slice(0, k.indexOf('\n')))) gone = forget(REPLIES, k)
+    if (gone) await keepAnswers($)
+  }
   await lookForAnswers($)
+  const lost = [...replies.values()].filter(r => r.seen === false).length
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => k.slice(0, k.indexOf('\n'))))
   const holds = heldThreads(typeof reg === 'string' ? [] : reg, threads)
   const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && asksOwner(holds.get(w.name))).length
@@ -1067,7 +1239,7 @@ async function tickNow($: EngineInterface) {
     }
     doneSeeded = true
   }
-  setStatus($, 'master', open + asking ? `🔔 ${open + asking} รอคุณ` : undefined)
+  setStatus($, 'master', open + asking + lost ? `🔔 ${open + asking + lost} รอคุณ` : undefined)
   if (!seenLoaded) {
     const raw = await $.store.get(SEEN_KEY).catch(() => undefined)
     for (const k of Array.isArray(raw) ? raw : []) if (typeof k === 'string' && stems.has(k)) toastedRequests.add(k)
@@ -1080,7 +1252,7 @@ async function tickNow($: EngineInterface) {
     await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
   }
   // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}`
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${lost}#${unreported}#${[...stalls.keys()].join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -1193,10 +1365,8 @@ export const register: Register = on => {
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
-    const live = new Set(snap.questions.map(keyOf))
-    const before = `${answered.size} ${drafts.size}`
-    for (const m of [answered, drafts, lookedAt]) for (const k of m.keys()) if (!live.has(k)) m.delete(k)
-    if (!(await lookForAnswers($)) && before !== `${answered.size} ${drafts.size}`) await keepAnswers($)
+    // Pruned in the poll alone, from a full read: a draw's snapshot hides questions it could not read.
+    await lookForAnswers($)
     const asked = snap.questions.filter(q => answered.get(keyOf(q))?.seen === false || !answered.has(keyOf(q)))
     const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker)).map(q => q.worker))
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
@@ -1207,7 +1377,8 @@ export const register: Register = on => {
     suggestMerges($, shown)
     const suggested = (q: Question) => (hints?.sig === shown.map(keyOf).join('\n\n') ? hints.pairs : []).filter(p => p.startsWith(`${keyOf(q)}\n\n`) && !merges.has(p))
       .map(p => ({ pair: p, other: shown.find(x => p === `${keyOf(q)}\n\n${keyOf(x)}`) })).filter(s => s.other)
-    const waiting = snap.cards.length + shown.length
+    const lost = [...replies].filter(([, r]) => r.seen === false)
+    const waiting = snap.cards.length + shown.length + lost.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
@@ -1384,6 +1555,18 @@ export const register: Register = on => {
     // One choice per row, so a long one wraps under its own key.
     // A choice is answered in the worker's own session (answerIn). An approval ([อนุมัติ]: money, push,
     // production) is labelled so; it is sent the same way, so its choices need reading first.
+    // An @worker reply not found in the worker's transcript (forwardReply).
+    const reply = (k: string, r: Sent, i: number) => {
+      const worker = k.slice(0, k.indexOf('\n'))
+      return (
+        <Box key={`lost-${i}`} flexDirection="row" flexWrap="wrap" gap={2}>
+          <Text color={P.warn} wrap="wrap">⚠ ข้อความ "{clean(r.text)}" ยังไม่ถึง {worker} (อาจค้างอยู่ในช่องพิมพ์)</Text>
+          {chip(`lost-resend-${i}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, k, worker, REPLIES)), 'normal', nextKey())}
+          {chip(`lost-open-${i}`, 'ไปดูที่ worker', onPress($, () => openSession($, worker, e.surface)), 'quiet')}
+          {chip(`lost-drop-${i}`, 'ทิ้ง', onPress($, () => dropReply($, k)), 'quiet')}
+        </Box>
+      )
+    }
     const question = (q: Question) => {
       const key = keyOf(q)
       const sent = answered.get(key)?.text
@@ -1443,7 +1626,7 @@ export const register: Register = on => {
           <Text color={P.dim}>1-8 กดตอบ</Text>
         </Box>
         {/* A hairline between requests and questions, so each one reads on its own. */}
-        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...shown.map(question)].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
+        {[...snap.cards.slice(0, MAX_CARDS).map(c => card(c)), ...shown.map(question), ...lost.map(([k, r], i) => reply(k, r, i))].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
         {snap.cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {snap.cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
       </Box>
     ) : (

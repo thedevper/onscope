@@ -169,7 +169,7 @@ const cmds = {
       const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(/^\[อนุมัติ\]/, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
       if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with [choice 1 | choice 2] (whole sentences), or [] for an open question with none, within 1200 characters. Nothing was written.`);
-      if (o.waiting !== undefined) t = S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null');
+      if (o.waiting !== undefined) t = S.setFrontmatter(S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null'), 'waiting_at', new Date().toISOString());
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));
