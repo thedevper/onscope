@@ -27,9 +27,11 @@ export const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/'
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
 // `mode`: permission flags to pass on, from modeFlags (plain words only, so they need no quoting).
-export function masterStartLine(file, mode = []) {
-  noBackslash([file]);
-  return ['claude', ...mode, MCP[0], MCP[1], quote(MCP[2]), '--setting-sources user --settings', quote(file), '--name', MASTER_NAME].join(' ');
+// `claude`: the program, bare or an absolute path; `resume`: a session id to resume (restart.mjs --self).
+export function masterStartLine(file, mode = [], { claude = 'claude', resume } = {}) {
+  noBackslash([file, claude]);
+  const program = claude === 'claude' ? claude : quote(claude);
+  return [program, ...mode, MCP[0], MCP[1], quote(MCP[2]), '--setting-sources user --settings', quote(file), ...(resume ? ['--resume', quote(resume)] : []), '--name', MASTER_NAME].join(' ');
 }
 
 // The permission flags on a Claude Code command line (argv[0] is the program), so a master opened from a

@@ -14,8 +14,13 @@ export function envOf(pid) {
 }
 // `ps -E` output without its leading command line (kept whole when it does not start with it).
 export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
-// The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it again).
+// Set (non-empty) in a process run inside tmux. There its cmux ids are not its own: the tmux server hands
+// every pane its global environment, which may carry the cmux ids of whatever session started the server.
+export const inTmux = (env) => /(?:^|\s)TMUX=\S/.test(env);
+// The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it
+// again); none inside tmux (inTmux).
 export function surfaceOf(pid, env = envOf(pid)) {
+  if (inTmux(env)) return undefined;
   return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
 }
 

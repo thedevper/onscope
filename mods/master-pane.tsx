@@ -411,6 +411,10 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
   const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
   // The environment follows the arguments, so the last match is the terminal's own, not an argument's.
   const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
+  // Inside tmux neither the cmux ids nor the tty are the worker's own: the tmux server hands every pane its
+  // global environment, which may carry another session's ids (skills/master/scripts/cmux.mjs inTmux), and
+  // the tty is tmux's, not a Terminal tab's.
+  if (last('TMUX')) return undefined
   if (last('TERM_PROGRAM') === 'Apple_Terminal') {
     const t = await $.process.run(['/bin/ps', '-o', 'tty=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
     const tty = t?.stdout.trim()

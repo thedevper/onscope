@@ -22,3 +22,4 @@
 - [ ] 2026-11-04 Lower budget B1 (startup context, 4,500 tokens, raised for the 0.2.0 rules page) now that 0.2.2 cut the page; measured +3116 (worst +4059) (from: Release onscope 0.2.2 rules cut)
 - [ ] 2026-11-04 budget-check B1: fail loudly if the temp config dir got no session files (catches a future Claude Code that stops applying --settings env CLAUDE_CONFIG_DIR, which would send B1 journals back to the real data folder) (from: test-isolation)
 - [ ] 2026-11-04 test isolation for test:node / single-file runs: a --import preload (temp HOME + config dir, ONSCOPE_* dropped) shared by npm test and test:node (from: test-isolation)
+- [ ] 2026-11-04 claudeArgv (scripts/lib/caller.mjs) splits ps output on spaces: a claude installed under a path with a space is not found, so modeFlags gives [] and a restarted master falls back to the master settings' defaultMode instead of the mode it was started in (from: master tmux self-restart)

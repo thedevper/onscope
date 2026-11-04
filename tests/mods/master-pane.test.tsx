@@ -70,7 +70,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -194,6 +194,8 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
     }
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : 0, stdout: '', stderr: '' } } as never
+    // A worker in tmux: the cmux ids in its environment came from the tmux server's global environment.
+    if (e.argv[0] === '/bin/ps' && o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: e.argv[1] !== '-E' ? 'ttys031\n' : `claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3\n`, stderr: '' } } as never
     // A worker running in cmux: its process environment names its workspace and surface.
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
@@ -1074,6 +1076,19 @@ test('เปิด session switches cmux to the worker workspace and surface, re
   ])
   expect(w.copies).toEqual([])
   expect(w.decisions()).toEqual({})
+  await ui.unmount()
+})
+
+test('a worker in tmux is never reached by the cmux ids or the tty it carries: the choice is copied, nothing typed', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, tmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  // Nor by its tty, though tmux runs inside a Terminal tab: that tty is tmux's.
+  expect(w.runs.filter(r => r[0] === 'cmux' || r.some(x => x.endsWith('/terminal.mjs')))).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.press({ key: 'open-worker-3' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
   await ui.unmount()
 })
 
