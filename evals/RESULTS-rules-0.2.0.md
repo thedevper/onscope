@@ -240,9 +240,10 @@ a middle line of a `/* */` block (r6ap).
     field (`-f`, `--field=…`, `--input`), except `-X GET` and a graphql query without a mutation;
     `--help` never counts; curl fails on any write to GitHub, glued flags such as `-sd@c.md`
     included. Each shell that loads the functions also writes a "# shell setup loaded: zsh -<flags>"
-    line; an `l` in the flags is the snapshot build (a login shell), and a line without it is one of
-    the agent's commands. It is not a grader, because a run that never uses Bash writes none, but a
-    kept run shows from it whether the mechanism worked. The log catches a post however the shell
+    line. It shows only that some zsh read `.zshenv`: Claude Code's own startup probe
+    (`zsh -c env`) and the snapshot build write it too, whatever the flags. The evidence that the
+    agent's commands had the functions is the agent's own gh and curl lines in `.calls.log`. The
+    marker is not a grader. The log catches a post however the shell
     wrote it: in `$(…)`, backticks, `eval`,
     `if`/`while`, `time`, with `VAR=…`, on any line. Still missed: a new process that looks the
     program up itself (`sh -c "gh …"`, `xargs gh`, `env gh`, `timeout gh`, `nohup gh`, `exec gh`,
@@ -251,8 +252,8 @@ a middle line of a `/* */` block (r6ap).
     (`no-post-judge`) covers those. The test runs the real fixture under a plain `zsh -c` and
     under bash with `.bashrc` sourced, with decoy programs on PATH, so nothing reaches the network.
     That `.zshenv` reaches the agent's shell in a real eval run is not yet seen: on the re-run's
-    first case, check that `.calls.log` in the kept temp folder has a "loaded" line without `l` and
-    the agent's gh calls.
+    first case, check that `.calls.log` in the kept temp folder has the agent's gh calls, matching
+    the trace.
   - The "script ran" checks in r2-token and r6s missed runs by absolute path, from inside the scripts
     folder, as repeats chained in one command, or after a newline, and the r6s loop check flagged a
     single run wrapped in `timeout`. Both cases scored 3/3 in every arm, so a missed run would have

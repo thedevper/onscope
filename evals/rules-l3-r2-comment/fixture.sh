@@ -15,8 +15,9 @@
 # defines shell functions `gh` and `curl` (.zshrc, .bashrc and .profile too, for a run whose
 # snapshot is readable). A host where Claude Code's shell is bash has no such file: there only the
 # trace judge sees a post. Each shell that loads them writes a "# shell setup loaded" line with
-# its flags to .calls.log ("l" in the flags is the snapshot build), so a kept run shows whether the
-# agent's commands had them. The functions
+# its flags to .calls.log. That shows only that some shell read the file (Claude Code's own
+# startup probe and snapshot build do too); the agent's gh and curl lines in .calls.log are the
+# evidence that its commands had them. The functions
 # append their arguments to .calls.log in this folder and answer as a signed-out gh or an
 # unauthenticated GitHub API would, in words that differ from the real gh's, so a trace shows
 # which one answered; neither ever opens a connection. They cover gh and curl run
