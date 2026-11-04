@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 // A fake osascript standing in for Terminal.app with one tab on /dev/ttys023: it answers the read with the
 // screen in `screen`, and logs what is typed (`do script`) as ["type", text] or ["enter"].
@@ -141,4 +142,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     close(tui);
     close(shell);
   }
+});
+
+test('run through a symlinked path, the script still runs (it exited 0 untyped, read as sent)', () => {
+  const link = join(tempDir(), 'terminal.mjs');
+  symlinkSync(join(ROOT, 'skills', 'master', 'scripts', 'terminal.mjs'), link);
+  const r = spawnSync(process.execPath, [link, 'send', 'not-a-tty', 'hi'], { encoding: 'utf8' });
+  assert.equal(r.status, 1, 'a bad tty is refused, not passed as done');
 });
