@@ -100,14 +100,16 @@ const alive = (pid) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function restart(s) {
+// `dry`: every check the real run makes (surface, draft), then stop before anything is ended or typed.
+async function restart(s, dry) {
   const env = envOf(s.pid);
   const surface = surfaceOf(s.pid, env);
   // A Terminal tab or a tmux pane: the master stops it and types this line there (skills/master).
-  if (!surface) return `skipped: ${inTmux(env) ? 'in tmux, where the cmux ids it carries are not its own' : 'not in a cmux surface'}; to restart it, stop it and type in its tab or pane: ${lineFor(s, argvOf(s.pid), env)}`;
+  if (!surface) return `skipped: ${inTmux(env) ? 'in tmux, where the cmux ids it carries are not its own' : 'not in a cmux surface (cmux ids it may carry came from the terminal that opened it)'}; to restart it, stop it and type in its tab or pane: ${lineFor(s, argvOf(s.pid), env)}`;
   const draft = draftOf(readScreen(surface));
   if (draft === undefined) return 'skipped: its prompt holds a draft of several lines, or could not be read';
   const line = lineFor(s, argvOf(s.pid), env);
+  if (dry) return `would restart as "${s.name}"`;
   process.kill(s.pid, 'SIGTERM');
   for (let i = 0; i < 16 && alive(s.pid); i++) await sleep(500);
   if (alive(s.pid)) return 'failed: it did not stop';
@@ -205,7 +207,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const list = plan(liveSessions(), workers, { names: positionals, self: (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID), master: masterSid });
   for (const n of positionals) if (!list.some((s) => s.name === n || s.was === n)) process.stdout.write(`${n}: no live session of that name\n`);
   for (const s of list) {
-    const result = s.skip ? `skipped: ${s.skip}` : o['dry-run'] ? `would restart as "${s.name}"` : await restart(s);
+    const result = s.skip ? `skipped: ${s.skip}` : await restart(s, o['dry-run']);
     process.stdout.write(`${s.name}: ${result}\n`);
   }
 }

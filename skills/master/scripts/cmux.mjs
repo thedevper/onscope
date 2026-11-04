@@ -17,11 +17,17 @@ export const envPart = (command, withEnv) => (command && withEnv.startsWith(comm
 // Set (non-empty) in a process run inside tmux. There its cmux ids are not its own: the tmux server hands
 // every pane its global environment, which may carry the cmux ids of whatever session started the server.
 export const inTmux = (env) => /(?:^|\s)TMUX=\S/.test(env);
+// The last value of variable `name` in an environment string, or undefined.
+const lastOf = (env, name) => [...env.matchAll(new RegExp(`(?:^|\\s)${name}=(\\S*)`, 'g'))].at(-1)?.[1];
+// In cmux's own terminal: cmux's bundle id, and TERM_PROGRAM ghostty (as Ghostty.app's, which has its own bundle
+// id). Another terminal opened from cmux, or a tmux pane, may carry inherited cmux ids that are another session's.
+export const inCmux = (env) => lastOf(env, '__CFBundleIdentifier') === 'com.cmuxterm.app' && lastOf(env, 'TERM_PROGRAM') === 'ghostty';
 // The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it
-// again); none inside tmux (inTmux).
+// again); none inside tmux (inTmux) or outside cmux's own terminal (inCmux).
 export function surfaceOf(pid, env = envOf(pid)) {
-  if (inTmux(env)) return undefined;
-  return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
+  if (inTmux(env) || !inCmux(env)) return undefined;
+  const id = lastOf(env, 'CMUX_SURFACE_ID');
+  return /^[0-9A-Fa-f-]{36}$/.test(id ?? '') ? id : undefined;
 }
 
 // What sits in the prompt box of a Claude Code screen: '' when empty, the text of a one-line draft, or

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
@@ -81,12 +82,28 @@ test('a draft is read from the prompt box: empty, one line, or unreadable when i
 });
 
 const SURF = '0F0F0F0F-0000-0000-0000-000000000000';
+// What a shell in a cmux surface carries (read from live cmux sessions on macOS).
+const CMUX = '__CFBundleIdentifier=com.cmuxterm.app TERM_PROGRAM=ghostty';
 test('inside tmux the cmux ids a process carries are not its own, so it has no surface', () => {
-  assert.equal(surfaceOf(1, `PATH=/bin CMUX_SURFACE_ID=${SURF}`), SURF);
+  assert.equal(surfaceOf(1, `PATH=/bin ${CMUX} CMUX_SURFACE_ID=${SURF}`), SURF);
   // The tmux server's global environment carried another session's ids into this pane.
-  assert.equal(surfaceOf(1, `CMUX_SURFACE_ID=${SURF} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3`), undefined);
-  assert.equal(surfaceOf(1, `TMUX= CMUX_SURFACE_ID=${SURF}`), SURF, 'an empty TMUX is not tmux');
-  assert.equal(surfaceOf(1, `TMUX_PANE=%3 CMUX_SURFACE_ID=${SURF}`), SURF, 'only TMUX itself counts');
+  assert.equal(surfaceOf(1, `${CMUX} CMUX_SURFACE_ID=${SURF} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3`), undefined);
+  assert.equal(surfaceOf(1, `TMUX= ${CMUX} CMUX_SURFACE_ID=${SURF}`), SURF, 'an empty TMUX is not tmux');
+  assert.equal(surfaceOf(1, `TMUX_PANE=%3 ${CMUX} CMUX_SURFACE_ID=${SURF}`), SURF, 'only TMUX itself counts');
+});
+
+test('a window of another terminal opened from inside cmux has no surface: its cmux ids are inherited', () => {
+  const ids = `CMUX_SURFACE_ID=${SURF} CMUX_WORKSPACE_ID=${SURF}`;
+  for (const [app, program] of [['com.apple.Terminal', 'Apple_Terminal'], ['com.googlecode.iterm2', 'iTerm.app'], ['com.github.wez.wezterm', 'WezTerm'], ['com.mitchellh.ghostty', 'ghostty']]) {
+    assert.equal(surfaceOf(1, `${ids} __CFBundleIdentifier=${app} TERM_PROGRAM=${program}`), undefined, app);
+    // The values set later (by the other terminal) win over the inherited cmux ones.
+    assert.equal(surfaceOf(1, `${CMUX} ${ids} __CFBundleIdentifier=${app} TERM_PROGRAM=${program}`), undefined, `${app} after cmux`);
+  }
+  assert.equal(surfaceOf(1, ids), undefined, 'no bundle id or TERM_PROGRAM at all');
+  // Each half of the check on its own: cmux's bundle id with another TERM_PROGRAM, and ghostty under another app.
+  assert.equal(surfaceOf(1, `${ids} __CFBundleIdentifier=com.cmuxterm.app TERM_PROGRAM=iTerm.app`), undefined);
+  assert.equal(surfaceOf(1, `${ids} __CFBundleIdentifier=com.mitchellh.ghostty TERM_PROGRAM=ghostty`), undefined);
+  assert.equal(surfaceOf(1, `${CMUX} CMUX_SURFACE_ID=not-an-id`), undefined, 'a surface id that is not one');
 });
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -178,4 +195,21 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   assert.equal(leaked.code, 1);
   assert.match(leaked.stdout, /^onscope-master: skipped: tmux pane %4 does not run this master/);
   assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
+});
+
+test('a dry run makes the real run checks: a session outside cmux is reported skipped, not "would restart"', () => {
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  // A live process whose environment has no cmux markers (a Terminal tab, say), registered as an idle session.
+  const child = spawn('sleep', ['30'], { env: { PATH: '/usr/bin:/bin' }, stdio: 'ignore' });
+  try {
+    mkdirSync(join(cfg, 'sessions'), { recursive: true });
+    writeFileSync(join(cfg, 'sessions', `${child.pid}.json`), JSON.stringify({ pid: child.pid, sessionId: 'tab-1', name: 'tab', kind: 'interactive', status: 'idle', cwd: home }));
+    const res = run('skills/master/scripts/restart.mjs', { args: ['--dry-run'], env: { HOME: home, CLAUDE_CONFIG_DIR: cfg } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /^tab: skipped: not in a cmux surface/m);
+    assert.doesNotMatch(res.stdout, /would restart/);
+  } finally {
+    child.kill();
+  }
 });
