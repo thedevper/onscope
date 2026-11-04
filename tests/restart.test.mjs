@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -79,6 +79,17 @@ test('a draft is read from the prompt box: empty, one line, or unreadable when i
   assert.equal(draftOf(box('❯ merge PR #19 ให้เลย')), 'merge PR #19 ให้เลย');
   assert.equal(draftOf(box('❯ line one', '  line two')), undefined);
   assert.equal(draftOf('no prompt here'), undefined);
+  // The shapes the pane's box reader (mods/lib/box.mjs) was built from: an answer wrapped inside a Thai word,
+  // a pasted line break, side borders, a paste placeholder, a blank line left under a one-line answer.
+  assert.equal(draftOf(box('❯ ถ่ายใหม่ทั้งหมดแล้วส่งให้ดูอีกรอบก่อนจะ', '  merge')), undefined, 'wrapped: several lines');
+  assert.equal(draftOf(box('❯ merge ก่อน', '  แล้วลบ branch')), undefined, 'a pasted line break');
+  assert.equal(draftOf(box('❯ hi   │')), 'hi', 'a right-side border');
+  // A paste shows as a placeholder: what it holds is not on screen, so it is never typed back or lost to a restart.
+  assert.equal(draftOf(box('❯ [Pasted text #1 +3 lines]')), undefined);
+  assert.equal(draftOf(box('❯ [Pasted text #2]')), undefined);
+  assert.equal(draftOf(box('❯ ถ่ายใหม่', '')), 'ถ่ายใหม่');
+  assert.equal(draftOf('─────\n❯ merge'), undefined, 'no rule closes the box: unreadable');
+  assert.equal(draftOf(undefined), undefined, 'a screen that could not be read');
 });
 
 const SURF = '0F0F0F0F-0000-0000-0000-000000000000';
@@ -205,10 +216,17 @@ test('a dry run makes the real run checks: a session outside cmux is reported sk
   try {
     mkdirSync(join(cfg, 'sessions'), { recursive: true });
     writeFileSync(join(cfg, 'sessions', `${child.pid}.json`), JSON.stringify({ pid: child.pid, sessionId: 'tab-1', name: 'tab', kind: 'interactive', status: 'idle', cwd: home }));
+    // Skipped, never a crash: a file half-written as it is read, and one whose process is gone.
+    writeFileSync(join(cfg, 'sessions', '1.json'), '{"pid": 1, "sessionId": "half');
+    const gone = spawnSync('true').pid;
+    writeFileSync(join(cfg, 'sessions', `${gone}.json`), JSON.stringify({ pid: gone, sessionId: 'gone', name: 'gone', kind: 'interactive', status: 'idle' }));
+    // pid 0 is this process group, never a session.
+    writeFileSync(join(cfg, 'sessions', '0.json'), JSON.stringify({ pid: 0, sessionId: 'group', name: 'group', kind: 'interactive', status: 'idle' }));
     const res = run('skills/master/scripts/restart.mjs', { args: ['--dry-run'], env: { HOME: home, CLAUDE_CONFIG_DIR: cfg } });
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, /^tab: skipped: not in a cmux surface/m);
     assert.doesNotMatch(res.stdout, /would restart/);
+    assert.doesNotMatch(res.stdout, /^(gone|group):/m, 'a session whose process is gone, or pid 0, is not listed');
   } finally {
     child.kill();
   }

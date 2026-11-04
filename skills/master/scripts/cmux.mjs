@@ -1,6 +1,7 @@
 // Reading and typing into a session's own cmux surface, shared by worker.mjs and restart.mjs.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { boxText } from '../../../mods/lib/box.mjs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
@@ -30,15 +31,10 @@ export function surfaceOf(pid, env = envOf(pid)) {
   return /^[0-9A-Fa-f-]{36}$/.test(id ?? '') ? id : undefined;
 }
 
-// What sits in the prompt box of a Claude Code screen: '' when empty, the text of a one-line draft, or
-// undefined when it cannot be read or the draft spans lines (nothing is typed over such a draft).
+// The prompt box as the pane reads it (mods/lib/box.mjs): '' empty, a one-line draft, else undefined (a paste too).
 export function draftOf(screen) {
-  const lines = String(screen ?? '').split('\n').map((l) => l.split(/[│┃]/)[0]);
-  const i = lines.findLastIndex((l) => /^\s*[❯›]/.test(l));
-  if (i < 0) return undefined;
-  const next = (lines[i + 1] ?? '').replace(/\s/g, '');
-  if (next && !/^[─━-]+$/.test(next)) return undefined;
-  return lines[i].replace(/^\s*[❯›]/, '').replace(/^\s+|\s+$/g, '');
+  const text = boxText(screen);
+  return text?.includes('\n') || /^\[Pasted text #\d+/.test(text ?? '') ? undefined : text;
 }
 
 export const readScreen = (surface) => {
