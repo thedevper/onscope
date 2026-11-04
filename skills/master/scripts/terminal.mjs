@@ -7,7 +7,8 @@
 // Exit codes: 0 done, 2 no Terminal tab has that tty, 3 the prompt box holds a draft (or cannot be read),
 // 4 typed but Enter failed, 5 the text spans lines (Terminal would send each line), 1 anything else.
 // `do script <text> in <tab>` types the text into what runs there; a second, empty `do script` is the Enter
-// that sends it in Claude Code (one alone left the text in the box).
+// that sends it in Claude Code (one alone left the text in the box; both checked by hand on a real worker tab,
+// 2026-11-04). The box is read, then typed into, in two calls: a draft started in between is typed after.
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { draftOf } from './cmux.mjs';
@@ -46,16 +47,17 @@ function boxed(screen) {
 
 export function run(cmd, tty, text) {
   if (!/^\/dev\/ttys?\d+$/.test(tty ?? '')) return 1;
-  if (cmd === 'enter' || cmd === 'focus') return osa(cmd, tty).code;
-  if (cmd !== 'send' || !text?.trim()) return 1;
-  if (/[\r\n]/.test(text)) return 5;
+  if (cmd === 'focus') return osa(cmd, tty).code;
+  if (cmd === 'send' && (!text?.trim() || /[\r\n]/.test(text))) return text?.trim() ? 5 : 1;
+  if (cmd !== 'send' && cmd !== 'enter') return 1;
   const read = osa('read', tty);
   if (read.code) return read.code;
   const [procs, ...rest] = read.out.split('\n');
-  // Typed only into Claude Code's own prompt box: claude runs in the tab, and the prompt line sits between
-  // two rules. A shell prompt drawn as ❯ (claude gone) would run the text as a command.
+  // Typed (or Enter pressed) only in Claude Code's own prompt box: claude runs in the tab, and the prompt line
+  // sits between two rules. A shell prompt drawn as ❯ (claude gone, the tty reused) would run it as a command.
   const screen = rest.join('\n');
   if (!procs.split(',').some((p) => /^claude\b/.test(p.trim())) || !boxed(screen)) return 3;
+  if (cmd === 'enter') return osa('enter', tty).code;
   // A message already queued while the worker is busy leaves this hint in the box, not a draft.
   if (!['', 'Press up to edit queued messages'].includes(draftOf(screen))) return 3;
   if (osa('type', tty, text).code) return 1;

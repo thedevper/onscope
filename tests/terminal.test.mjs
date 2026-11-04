@@ -67,9 +67,12 @@ test('no tab on that tty, or a tty that is not one, reaches nothing', () => {
   assert.deepEqual(t.typed(), []);
 });
 
-test('enter and focus act on the tab alone', () => {
-  const t = setup(box('anything'));
+test('enter presses only inside a Claude Code box, whatever it holds; focus acts on the tab alone', () => {
+  const t = setup(box('the answer typed before'));
   assert.equal(t.run('enter', '/dev/ttys023'), 0);
   assert.equal(t.run('focus', '/dev/ttys023'), 0);
   assert.deepEqual(t.typed(), [['enter'], ['focus']]);
+  const shell = setup('~/code/demo-api main\n❯ git push --force', 'login, -fish');
+  assert.equal(shell.run('enter', '/dev/ttys023'), 3);
+  assert.deepEqual(shell.typed(), []);
 });

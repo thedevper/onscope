@@ -641,7 +641,7 @@ test('a Terminal tab whose prompt holds a draft is not typed over: the answer is
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.copies).toEqual(['ถ่ายใหม่'])
-  expect(w.toasts.at(-1)).toMatch(/ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ \(มีข้อความค้างอยู่\?\) คัดลอกคำตอบแล้ว/)
+  expect(w.toasts.at(-1)).toMatch(/ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ \(มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code\) คัดลอกคำตอบแล้ว/)
   // Still open: the owner can press again once the box is empty.
   expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'ans-worker-3-1')).toBe(true)
   await ui.unmount()

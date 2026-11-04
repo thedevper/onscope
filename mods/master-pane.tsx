@@ -526,7 +526,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  $.ui.toast(`onscope: ${to ? 'ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (มีข้อความค้างอยู่?)' : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+  $.ui.toast(`onscope: ${to ? `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างอยู่?'})` : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
