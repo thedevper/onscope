@@ -302,10 +302,10 @@ claude --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources us
 - **ONSCOPE_MASTER**: the data folder `D`. A start needs it to equal `D` and the settings file to hold exactly the JSON onscope generates now. `--master-settings` refuses to run when it is set. The safety switches treat any non-empty `ONSCOPE_MASTER` as a master session (safety.json, the yes step 3).
 
 ## Workers (owner's model, 2026-11-02)
-A worker is an ordinary interactive Claude Code session in the repo's own folder: a folder a map domain binds, or one in `broker.json` `repos`. A start (`worker.mjs --repo --name --domain --thread --destination [--owns] --master`; `--owns` must hold at least one glob, a token with a slash, a wildcard or a file extension, and defaults to `**`; a bare `--thread name` is stored as `thread:name`; `worker.mjs --scope <name> --owns <files>` changes an existing worker's owns):
+A worker is a new interactive Claude Code session in its own git worktree of a repo: a folder a map domain binds, or one in `broker.json` `repos`. An existing session is never taken over (owner 2026-11-04): an idle one in the repo folder is likely the owner's own, with uncommitted work. A start (`worker.mjs --repo --name --domain --thread --destination [--owns] [--check] [--out-of-scope] --master`; `--owns` must hold at least one glob, a token with a slash, a wildcard or a file extension, and defaults to `**`; a bare `--thread name` is stored as `thread:name`; `--check <command>` and `--out-of-scope <text>` fill the brief's Done-check and Out of scope parts, left out when not given; `worker.mjs --scope <name> --owns <files>` changes an existing worker's owns):
 - writes the brief (`skills/master/brief.md`, filled) to `D/briefs/<name>.md` (0600);
-- **reuses** the newest live, idle interactive session whose real cwd is the repo (from `<config dir>/sessions/<pid>.json`, the pid alive), unless it is the master, the master's folder, or already a worker. The master then sends it `Read your onscope worker brief at <file> and start.` with SendMessage;
-- else **opens** a new session: `<claude> --permission-mode bypassPermissions --name <name> [--worktree <name>] '<that line>'` in a new cmux workspace named `<name>` (focus stays on the master), else a new Terminal window. `--worktree` (Claude Code's own, `<repo>/.claude/worktrees/<name>`) is added when the repo already has a worker. It then waits for `<config dir>/sessions/*.json` to show a session with that name started after the run (`ONSCOPE_LOOKUP_TRIES`, default 60, 500 ms apart). None: the entry is removed and the error says whether the folder is still untrusted (`.claude.json` `hasTrustDialogAccepted`).
+- refuses a repo with no commit, since its worktree would have nothing to branch from;
+- **opens** a new session: `<claude> --permission-mode bypassPermissions --name <name> --worktree <name> 'Read your onscope worker brief at <file> and start.'` in a new cmux workspace named `<name>` (focus stays on the master), else a new Terminal window. `--worktree` is Claude Code's own: `<repo>/.claude/worktrees/<name>`, branched from the default branch on `origin`. It then waits for `<config dir>/sessions/*.json` to show a session with that name started after the run (`ONSCOPE_LOOKUP_TRIES`, default 60, 500 ms apart). None: the entry is removed and the error says whether the folder is still untrusted (`.claude.json` `hasTrustDialogAccepted`).
 - The worker commits on `<type>/<name>` (`--type`, default `feat`; skills/git), pushes the branch and opens a PR itself (push follows the owner's switch). Every open question goes to its thread's `waiting_on_owner` as `question [a | b]` (`[อนุมัติ] question [a | b]` for an approval), all at once, and none is left only in the chat; the pane types the pressed answer in the worker's own session, and the worker carries on.
 
 ## Worker registry: workers.json
@@ -321,7 +321,7 @@ A worker is an ordinary interactive Claude Code session in the repo's own folder
       "repo": "shop-demo-api",
       "repoPath": "/Users/me/work/shop-demo-api",
       "owns": "handlers/refunds/**",
-      "worktree": "/Users/me/work/shop-demo-api",
+      "worktree": "/Users/me/work/shop-demo-api/.claude/worktrees/refund",
       "thread": "thread:refund-flow",
       "brief": "<D>/briefs/refund.md",
       "started": "2026-11-02T10:00:00+07:00"
@@ -329,7 +329,7 @@ A worker is an ordinary interactive Claude Code session in the repo's own folder
   ]
 }
 ```
-- **name**: `^[a-z0-9][a-z0-9-]{0,39}$`, unique; also the session name and the cmux workspace name. **session**: null only between the reservation and the session's lookup. **worktree**: the session's real cwd (the repo, or its `--worktree` folder). **repoPath**: the main working tree's real path.
+- **name**: `^[a-z0-9][a-z0-9-]{0,39}$`, unique; also the session name and the cmux workspace name. **session**: null only between the reservation and the session's lookup. **worktree**: the session's real cwd, its `--worktree` folder. **check**, **outOfScope**: present only when the start gave `--check` / `--out-of-scope`; `--rebrief` keeps them. **repoPath**: the main working tree's real path.
 - The safety switches never take a yes from a session that is an entry's `session` or `master`, or that has a marker (safety.json, the yes step 3).
 
 ### Session markers: `D/sessions/<session id>`

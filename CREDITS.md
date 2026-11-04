@@ -1,15 +1,34 @@
 # Credits
 
-Every borrowed piece is listed here: what we took, from whom, and under what licence. Licences were checked on 2026-10-31 through the GitHub API.
+Every borrowed piece is listed here: what we took, from whom, and under what licence. Licences were checked through the GitHub API on 2026-10-31, and on 2026-11-04 for the rows added in 0.2.0.
 
 ## Ideas adapted (no code copied)
 | Source | Author | License | What we took |
 |---|---|---|---|
-| [ponytail](https://github.com/DietrichGebert/ponytail) | Dietrich Gebert | MIT | minimal-code persona, with/without benchmark as proof |
-| [pstack-claude](https://github.com/michael-denyer/pstack-claude) | Michael Denyer | MIT | one strong entry point, playbooks, never-block review |
-| [everything-claude-code](https://github.com/affaan-m/everything-claude-code) | Affaan Mustafa | MIT | plugin packaging and the per-language skill layout |
+| [ponytail](https://github.com/DietrichGebert/ponytail) | Dietrich Gebert | MIT | minimal-code persona, with/without benchmark as proof; the least-code floor and one test for risky logic; the SubagentStart rules block |
+| [pstack-claude](https://github.com/michael-denyer/pstack-claude) | Michael Denyer, after Lauren Tan (poteto)'s pstack | MIT | one strong entry point, playbooks, never-block review; look before asking, and the stuck wording |
+| [everything-claude-code](https://github.com/affaan-m/everything-claude-code) | Affaan Mustafa | MIT | plugin packaging and the per-language skill layout; the changed / checked / committed / pushed report, and never weakening a check |
 | [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) | Yeachan Heo | MIT | orchestration roles |
 | [Conventional Branch 1.1.0](https://conventionalbranch.org/), [Conventional Commits](https://www.conventionalcommits.org/), [GitHub flow](https://docs.github.com/en/get-started/using-github/github-flow) | their maintainers; GitHub | specs, ideas only, own words | `skills/git`: branch prefixes and name rules (narrowed to feat, fix, hotfix, release, chore), commit types, the flow; reasons from Driessen's 2020 [git-flow note](https://nvie.com/posts/a-successful-git-branching-model/) and [DORA](https://dora.dev/capabilities/trunk-based-development/) |
+| [superpowers](https://github.com/obra/superpowers) | Jesse Vincent (obra) | MIT | the evidence gate; briefing a worker by file |
+| [ub-mode](https://github.com/unclebob/ub-mode) | Robert C. Martin | MIT | the null-implementation test; a guard is not a fix; commits say why and how they were proved |
+| Papers found through [Awesome-AI4AI](https://github.com/KaiWU5/Awesome-AI4AI) | KaiWU5 (list) | MIT (list); papers, idea only | held-out tuning |
+| ImpossibleBench ([arXiv 2510.20270](https://arxiv.org/abs/2510.20270)) | Zhong, Raghunathan, Carlini | paper, idea only | test edits as the main cheat, and the honest exit |
+| Ambig-SWE | Vijayvargiya et al. | paper, idea only | ask only when the task is underspecified, and never about style |
+| CodeRAG-Bench | Wang et al. | paper, idea only | docs only where the library is fast-moving or rare; grep beats LSP for navigation |
+| [arXiv 2608.13292](https://arxiv.org/abs/2608.13292) | Luo, Keung et al. | paper, idea only | trim after it works |
+| USENIX Security 2025, package hallucination | Spracklen et al. | paper, idea only | the registry check |
+| USENIX Security 2013, warning fatigue | Akhawe and Felt | paper, idea only | the narrow outward-send clause |
+| [arXiv 2604.02460](https://arxiv.org/abs/2604.02460); CooperBench ([arXiv 2601.13295](https://arxiv.org/abs/2601.13295)) | Tran and Kiela; Khatua, Zhu, Yang et al. | paper, idea only | split only independent work |
+| Kali (2015) | Qi, Long, Achour, Rinard | paper, idea only | plausible patches equal deletion |
+| [arXiv 2607.18057](https://arxiv.org/abs/2607.18057) | Dipongkor, Baral, Lam, Moran | paper, idea only | changed lines no test runs |
+| [arXiv 2509.14745](https://arxiv.org/abs/2509.14745) | Watanabe et al. | paper, idea only | project conventions in merged agent PRs |
+| [arXiv 2310.02059](https://arxiv.org/abs/2310.02059) | Fu et al. | paper, idea only | fixes improve when the model gets the static-analysis warning, so the repo's scanner runs first |
+| Agent-PR size studies | several authors | papers, idea only | small, CI-green PRs merge |
+| [arXiv 2505.06120](https://arxiv.org/abs/2505.06120) | Laban et al. | paper, idea only | requirements in one message, not drip-fed |
+| [arXiv 2608.03222](https://arxiv.org/abs/2608.03222) | Wang et al., incl. David Lo | paper, idea only | restart a drifted worker carrying its diff |
+| HAL ([arXiv 2510.11977](https://arxiv.org/abs/2510.11977)); [arXiv 2502.08235](https://arxiv.org/abs/2502.08235) | Kapoor, Narayanan et al.; Cuadron et al. | paper, idea only | more effort is not more accuracy, so effort stays at default |
+| [arXiv 2606.09863](https://arxiv.org/abs/2606.09863) | Laksh Advani | paper, idea only | transcript judges are near chance, so `/goal` is a nudge, not proof |
 
 ## Ported code
 - Code importer (`skills/map/scripts/scan.mjs`): ported from dotclaude scripts/sysmap.mjs, the owner's own code (TS/JS and Go imports, SQL tables, compose services; simplified).

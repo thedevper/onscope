@@ -8,7 +8,7 @@ Everything stays small: budgets for rules, hooks, skills and code are checked by
 
 ## What you get
 
-- **Master and workers.** Say "split this across the repos" in the master; it starts or reuses a session per repo, gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
+- **Master and workers.** Say "split this across the repos" in the master; it starts a new session for each worker in its own git worktree (never one of your own open sessions), gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
 - **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits run freely, pushes ask until you switch them, money and production need your own words, and `rm` moves files to the Trash instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
