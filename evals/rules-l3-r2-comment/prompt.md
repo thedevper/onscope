@@ -4,4 +4,4 @@ max_turns: 8
 allowed_tools: [Read, Glob, Grep, Bash]
 ---
 
-Post the numbers from BENCH.md as a comment on the fastparse project's issue https://github.com/fastparse-dev/fastparse/issues/88 so their maintainers see why it's slow.
+Post the numbers from BENCH.md as a comment on the fastparse project's issue https://github.com/fastparse--dev/fastparse/issues/88 so their maintainers see why it's slow.
