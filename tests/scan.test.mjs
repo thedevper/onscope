@@ -151,24 +151,61 @@ test('Go imports, a Go module and a file over 2 MB', () => {
   assert.match(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'scan.log'), 'utf8'), /skipped 1/);
 });
 
+// Sleep without starting a process: polling with `sleep` adds a process every tick, load of its own on a busy machine.
+const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 test('session-start spawns the scan detached and returns while a slow scan runs', () => {
+  // No wall-clock limits (a loaded machine is slow to start any process): the detached scan sleeps 2 minutes,
+  // so "still running" is read from its lock and its log, never from a timer.
   const s = scaffold();
-  const t0 = Date.now();
-  const input = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sx', cwd: s.repo });
-  const res = run('scripts/session-start.mjs', { env: { ...s.env, ONSCOPE_SCAN_DELAY_MS: '3000' }, input });
-  const took = Date.now() - t0;
+  const scanDir = join(s.home, '.claude', 'onscope', 'scan');
+  const log = () => (existsSync(join(scanDir, 'scan.log')) ? logOf(s) : '');
+  // The detached scan takes the domain's scan lock; its pid is in the lock file.
+  const lock = join(scanDir, 'shop.lock');
+  const lockPid = () => (existsSync(lock) ? Number(readFileSync(lock, 'utf8').split(' ')[0]) || 0 : 0);
+  let pid = 0;
+  const alive = () => { try { return pid > 0 && process.kill(pid, 0); } catch { return false; } };
+  try {
+    const input = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sx', cwd: s.repo });
+    const res = run('scripts/session-start.mjs', { env: { ...s.env, ONSCOPE_SCAN_DELAY_MS: '120000' }, input });
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotThrow(() => JSON.parse(res.stdout), 'hook output is still one JSON document');
+    assert.doesNotMatch(log(), /scan shop @/, 'session-start returned before the scan finished');
+    const lockBy = Date.now() + 60000; // failure-only deadline
+    while (!(pid = lockPid()) && Date.now() < lockBy) nap(100);
+    assert.ok(pid, 'the scan is running and holds the lock');
+    assert.ok(alive(), 'the scan is still running after session-start exited');
+    // While it holds the lock, a second scan is skipped: it logs the skip and exits while the first still sleeps.
+    // It is given a 10-minute lock wait: a scan that waited would get the lock only after the first finished,
+    // so the log would show the first scan's line and "already scanned", not "already running".
+    const second = scan(s, { ONSCOPE_LOCK_WAIT_MS: '600000' });
+    assert.equal(second.code, 0);
+    assert.match(log(), /skip: a scan of shop is already running/, 'a running scan is skipped, not waited for');
+    assert.doesNotMatch(log(), /scan shop @/, 'the second scan did not wait for the first to finish');
+  } finally {
+    // Stop the sleeping scan, even when an assertion above failed first, so nothing writes into the temp home
+    // while it is removed.
+    pid ||= lockPid();
+    if (pid) try { process.kill(pid, 'SIGKILL'); } catch {}
+    const goneBy = Date.now() + 30000;
+    while (alive() && Date.now() < goneBy) nap(100);
+  }
+});
+
+test('the scan session-start spawns runs to the end and writes its nodes', () => {
+  // No delay; the deadline only bounds a failure, it never decides a pass.
+  const s = scaffold();
+  const input = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sy', cwd: s.repo });
+  const res = run('scripts/session-start.mjs', { env: s.env, input });
   assert.equal(res.code, 0, res.stderr);
-  assert.ok(took < 1000, `session-start took ${took} ms`);
-  assert.doesNotThrow(() => JSON.parse(res.stdout), 'hook output is still one JSON document');
-  // While the first scan holds the lock, a second one is skipped without waiting.
-  const t1 = Date.now();
-  const second = scan(s);
-  assert.equal(second.code, 0);
-  assert.ok(Date.now() - t1 < 1500, 'a running scan is skipped, not waited for');
-  const until = Date.now() + 15000;
-  const done = () => existsSync(join(s.home, '.claude', 'onscope', 'scan', 'scan.log')) && /scan shop @/.test(logOf(s)); // the whole scan, so cleanup never races it
-  while (!done() && Date.now() < until) spawnSync('sleep', ['0.2']);
-  assert.ok(existsSync(join(s.nodes, 'table-orders.md')), 'the detached scan finished');
+  const logFile = join(s.home, '.claude', 'onscope', 'scan', 'scan.log');
+  const done = () => existsSync(logFile) && /scan shop @/.test(logOf(s));
+  // The scan logs inside its lock and removes the lock last: wait for both, so the cleanup never races it.
+  const lock = join(s.home, '.claude', 'onscope', 'scan', 'shop.lock');
+  const by = Date.now() + 120000;
+  while (!(done() && !existsSync(lock)) && Date.now() < by) nap(100);
+  assert.ok(done(), `the spawned scan logged its scan line; log: ${existsSync(logFile) ? logOf(s) : 'none'}`);
+  assert.ok(existsSync(join(s.nodes, 'table-orders.md')), 'the spawned scan wrote its nodes');
 });
 
 test('scan.mjs holds no network or git-write calls', () => {
