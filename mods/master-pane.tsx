@@ -578,7 +578,9 @@ async function lookForAnswers($: EngineInterface): Promise<boolean> {
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
 async function resend($: EngineInterface, key: string, worker: string) {
   const s = answered.get(key)
-  const code = !s ? undefined
+  // A tty is reused once its session ends: Enter goes only to the tty the worker's live session holds now.
+  const still = s?.tty ? (await locateWorker($, worker))?.tty === s.tty : true
+  const code = !s || !still ? undefined
     : s.tty ? await inTerminal($, 'enter', s.tty)
     : s.ws && s.panel ? (await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined))?.exitCode
     : undefined

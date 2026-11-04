@@ -360,20 +360,20 @@ const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
 const line = `${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
 const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
+// A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
+// window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
+// 2026-11-04: onscope never accepts it for them).
+// Claude Code reads it from $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json; the keys are
+// compared by their real paths (a dotfiles symlink must not read as untrusted).
+const trustFile = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
+const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
+if (!trusted) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
+
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');
   process.exit(0);
 }
 
-// A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
-// window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
-// 2026-11-04: onscope never accepts it for them).
-// Claude Code keeps it in ~/.claude.json, or in the config folder when CLAUDE_CONFIG_DIR moves it; both are
-// read, and the keys are compared by their real paths (a dotfiles symlink must not read as untrusted).
-const trusted = [join(HOME, '.claude.json'), join(CFG, '.claude.json'), join(configDir(), '.claude.json')]
-  .flatMap((f) => Object.entries(readJson(f)?.projects ?? {}))
-  .some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
-if (!trusted) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
 
 let reserved = false;
 let bound = false;
