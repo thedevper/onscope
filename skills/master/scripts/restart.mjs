@@ -3,27 +3,27 @@
 //   node restart.mjs [--dry-run] [<session name>...]      (no names: every idle session)
 // Each one is stopped and resumed with the same session id and the same name (--name): a worker keeps its
 // worker name, any other session its current one (owner 2026-11-03: a resume without --name renamed
-// sessions, and messages to the old names were lost). Never restarted: the master, this session, a session
-// that is busy or waiting, one outside cmux, and one whose prompt holds a draft that spans lines. A
-// one-line draft is not typed back: the screen cannot tell the owner's draft from Claude Code's dim
-// prompt suggestion, and typing a suggestion back turns it into text one Enter sends (a restart once
-// left "merge PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
+// sessions, and messages to the old names were lost). A worker, and any session that ran with prompt
+// suggestions off (one the pane reopened, a worker since ended), comes back with them off. Never restarted:
+// the master, this session, a session that is busy or waiting, one outside cmux (a Terminal tab: the
+// master skill says what to do instead), and one whose prompt holds a draft that spans lines. A one-line
+// draft is not typed back: the screen cannot tell the owner's draft from Claude Code's dim prompt
+// suggestion, and typing a suggestion back turns it into text one Enter sends (a restart once left "merge
+// PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
-import { MASTER_NAME, NO_SUGGESTIONS } from '../../../scripts/lib/master.mjs';
+import { claudeNoSuggestions, MASTER_NAME, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
 import { draftOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
-const quote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
-
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
-// first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out. A worker
-// comes back with prompt suggestions off, as worker.mjs starts it.
-export function resumeLine(argv, sessionId, name, worker = false) {
+// first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out.
+// `suggestionsOff`: resumed with prompt suggestions off.
+export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {}) {
   const keep = [];
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
@@ -31,8 +31,12 @@ export function resumeLine(argv, sessionId, name, worker = false) {
     else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
     else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
   }
-  return [...(worker ? [NO_SUGGESTIONS] : []), 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
+  return [suggestionsOff ? claudeNoSuggestions('claude') : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
 }
+
+// The resume line for a planned session: suggestions stay off for a worker, and for a session whose own
+// environment (`env`, its process's) had them off.
+export const lineFor = (s, argv, env) => resumeLine(argv, s.sessionId, s.name, { suggestionsOff: s.worker || env.includes(SUGGESTIONS_OFF) });
 
 // Which sessions to restart, and why the others are left alone.
 export function plan(sessions, workers, { names = [], self, master } = {}) {
@@ -68,6 +72,14 @@ const argvOf = (pid) => {
   const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
   return (r.stdout ?? '').trim().split(/\s+/);
 };
+// A process's environment as NAME=value words: /proc on Linux; on macOS ps -E prints it after the command.
+const envOf = (pid) => {
+  try {
+    return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+  } catch {}
+  const r = spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+  return (r.stdout ?? '').trim().split(/\s+/);
+};
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -83,7 +95,7 @@ async function restart(s) {
   if (!surface) return 'skipped: not in a cmux surface';
   const draft = draftOf(readScreen(surface));
   if (draft === undefined) return 'skipped: its prompt holds a draft of several lines, or could not be read';
-  const line = resumeLine(argvOf(s.pid), s.sessionId, s.name, s.worker);
+  const line = lineFor(s, argvOf(s.pid), envOf(s.pid));
   process.kill(s.pid, 'SIGTERM');
   for (let i = 0; i < 16 && alive(s.pid); i++) await sleep(500);
   if (alive(s.pid)) return 'failed: it did not stop';
