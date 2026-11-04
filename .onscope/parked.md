@@ -13,3 +13,5 @@
 - [ ] 2026-11-04 pane: a worker in iTerm2/Ghostty/WezTerm started from inside cmux inherits the master's CMUX ids, so answers would paste into the master; trust cmux ids only when TERM_PROGRAM is cmux's own (from: Terminal answer delivery review)
 - [ ] 2026-11-04 pane reopen (เปิดกลับมา) still calls cmux new-workspace directly; with a master in local-tmux it is refused silently: reuse worker.mjs's Terminal fallback and say so (from: Terminal answer delivery review)
 - [ ] 2026-11-04 pane: a multi-line @worker reply to a Terminal worker is refused (terminal.mjs code 5) and goes to the master as a peer message; give it its own toast or join the lines (from: Terminal answer delivery review)
+- [ ] 2026-11-04 one shared builder for the worker claude line: worker.mjs, restart.mjs and the pane's reopen each build it by hand with different quoting (the pane leaves ONSCOPE_CLAUDE unquoted). (from: prompt-suggestion review)
+- [ ] 2026-11-04 restart.mjs treats a session as a worker only by its registry session id; a worker whose entry has a null or stale id comes back with suggestions on. (from: prompt-suggestion review)
