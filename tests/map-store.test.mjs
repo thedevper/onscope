@@ -137,3 +137,19 @@ test('setFrontmatter leaves a text without a closing --- unchanged and replaces 
   assert.equal(run(block, 'nodes', '[c]'), '---\nid: module:x\nnodes: [c]\nupdated: 1\n---\n# x\n');
   assert.equal(run('---\nid: module:x\n---\n# x\n', 'stale', '2026-11-01'), '---\nid: module:x\nstale: 2026-11-01\n---\n# x\n');
 });
+
+test('S.expiringFacts reads only the domains it is given; listFiles gives a fixed order', () => {
+  const home = tempDir();
+  for (const d of ['here', 'elsewhere']) {
+    const dir = join(home, '.claude', 'onscope', 'domains', d, 'nodes');
+    mkdirSync(dir, { recursive: true });
+    for (const n of ['b', 'a']) writeFileSync(join(dir, `${n}.md`), `---\nid: thing:${n}\n---\n# ${n}\n\n## Facts\n- [2026-11-01 → 2026-11-06] ${d} fact ${n}\n`);
+  }
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude') };
+  // One tick per domain read: a list of one reads one domain, not every domain.
+  const facts = (list) => JSON.parse(store(`(() => { let ticks = 0; const f = S.expiringFacts(7, '2026-11-04', () => ticks++${list}); return JSON.stringify({ ticks, domains: [...new Set(f.map((x) => x.domain))].sort() }); })()`, env));
+  assert.deepEqual(facts(", ['here']"), { ticks: 1, domains: ['here'] });
+  assert.deepEqual(facts(', []'), { ticks: 0, domains: [] });
+  assert.deepEqual(facts(''), { ticks: 2, domains: ['elsewhere', 'here'] });
+  assert.equal(store(`S.listFiles(${JSON.stringify(join(home, '.claude', 'onscope', 'domains', 'here', 'nodes'))}).join(',')`, env), 'a.md,b.md');
+});

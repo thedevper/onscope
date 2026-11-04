@@ -188,6 +188,20 @@ test('overview, show and search read the domain', () => {
   assert.match(ok(['search', 'shop-demo', 'PENDING']), /table:orders: .*pending/);
 });
 
+test('overview lists the expiring facts of its own domain only', () => {
+  const { ok } = setup();
+  const s = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 3);
+  const soon = `${s.getFullYear()}-${pad(s.getMonth() + 1)}-${pad(s.getDate())}`;
+  for (const d of ['shop-demo', 'other']) {
+    ok(['init', d]);
+    ok(['propose', d], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: `${d} promo ends`, until: soon, source: 'chat' }]));
+    ok(['answer', d, '--yes', `${today}-1`]);
+  }
+  const ov = ok(['overview', 'shop-demo']);
+  assert.match(ov, new RegExp(`## Expiring within 7 days\\n- table:orders: shop-demo promo ends \\(ends ${soon}\\)\\n## Inbox`));
+  assert.doesNotMatch(ov, /other promo/);
+});
+
 test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   const { home, ok, map } = setup();
   const repo = join(home, 'repo');

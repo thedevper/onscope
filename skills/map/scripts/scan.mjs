@@ -38,9 +38,15 @@ const SQL_DIR = /(^|\/)[^/]*(migrat|quer|schema|sql)[^/]*\//i;
 
 const ID_OK = (id) => typeof id === 'string' && /^[a-z0-9_-]+:[\w./@-]+$/i.test(id);
 const git = (top, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], { cwd: top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, maxBuffer: 64 << 20 }).trim();
+// Log only while the data dir exists: a caller may remove a temp home while a detached scan still runs.
+// No recursive mkdir and no exists check first, so a removal at any moment leaves no folder behind.
 const log = (msg) => {
   try {
-    mkdirSync(join(dataDir(), 'scan'), { recursive: true });
+    try {
+      mkdirSync(join(dataDir(), 'scan'));
+    } catch (err) {
+      if (err.code !== 'EEXIST') return;
+    }
     appendFileSync(join(dataDir(), 'scan', 'scan.log'), `${new Date().toISOString()} ${msg}\n`);
   } catch {}
 };

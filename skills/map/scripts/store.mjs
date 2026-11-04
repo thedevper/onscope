@@ -108,7 +108,7 @@ export const boundDomains = (cwd) => bound(cwd).map((x) => x.d);
 
 export const journalDir = (d) => join(domainDir(d), 'journal');
 
-export const listFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')) : []);
+export const listFiles = (dir) => (existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.md')).sort() : []);
 // A `<name>.md.<pid>.<uuid>.moving` file is a journal file claimed by a mover (mergeJournal). When that
 // mover is gone (or the name has no pid, the old format) it is a leftover of a crash, listed under its own name so the next merge finishes it.
 const MOVING = /^(.+\.md)\.(?:(\d+)\.)?[0-9a-f-]{36}\.moving$/; // the pid is absent in the old format: a gone mover
@@ -213,11 +213,11 @@ export function nodeFile(d, id) {
   return join(domainDir(d), 'nodes', `${m[1].toLowerCase()}-${checkName(name, 'node name')}.md`);
 }
 
-// Facts ending between today and today+days, not struck through, across every domain.
-export function expiringFacts(days = 7, today = stamp().date, tick = () => {}) {
+// Facts ending between today and today+days, not struck through, in the given domains (every domain when none are given).
+export function expiringFacts(days = 7, today = stamp().date, tick = () => {}, domains = listDomains()) {
   const last = addDays(today, days);
   const out = [];
-  for (const d of listDomains()) {
+  for (const d of domains) {
     tick();
     const dir = join(domainDir(d), 'nodes');
     for (const n of listFiles(dir)) {

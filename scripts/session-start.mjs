@@ -63,8 +63,7 @@ function resume({ cwd, session_id }) {
   tick();
   // Only the facts of this folder's and session's domains, in a fixed order, so the same memory prints the same block.
   const key = (f) => [f.until, f.domain, f.node, f.text].join('\0');
-  const exp = (domains.size ? S.expiringFacts(7, undefined, tick) : [])
-    .filter((f) => domains.has(f.domain))
+  const exp = S.expiringFacts(7, undefined, tick, [...domains])
     .sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)); // code units, not the locale
   if (exp.length) out.push('Facts expiring within 7 days (offer: renew / let expire):', ...exp.map((f) => `- [${f.domain}] ${f.node}: ${cut(f.text, 140)} (ends ${f.until})`));
   if (!out.length) return '';

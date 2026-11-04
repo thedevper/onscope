@@ -103,7 +103,7 @@ const cmds = {
     out.push('## Open threads');
     for (const t of threads(d).filter((t) => t.status !== 'done')) out.push(`- ${t.name} (${t.status}, ${t.updated}): ${t.destination}`);
     out.push('## Expiring within 7 days');
-    for (const f of S.expiringFacts().filter((f) => f.domain === d)) out.push(`- ${f.node}: ${f.text} (ends ${f.until})`);
+    for (const f of S.expiringFacts(7, undefined, undefined, [d])) out.push(`- ${f.node}: ${f.text} (ends ${f.until})`);
     out.push(`## Inbox: ${S.readInbox(d).length} waiting`);
     console.log(out.join('\n').slice(0, 4000));
   },

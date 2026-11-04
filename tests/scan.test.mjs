@@ -151,6 +151,14 @@ test('Go imports, a Go module and a file over 2 MB', () => {
   assert.match(readFileSync(join(s.home, '.claude', 'onscope', 'scan', 'scan.log'), 'utf8'), /skipped 1/);
 });
 
+test('a scan whose data dir was removed logs nothing and leaves no folder behind', () => {
+  const s = scaffold();
+  const data = join(s.home, '.claude', 'onscope');
+  rmSync(data, { recursive: true });
+  assert.equal(scan(s).code, 0);
+  assert.ok(!existsSync(data), 'the removed data dir stays removed');
+});
+
 // Sleep without starting a process: polling with `sleep` adds a process every tick, load of its own on a busy machine.
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
