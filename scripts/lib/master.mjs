@@ -13,6 +13,13 @@ export function noBackslash(paths) {
 
 // Shell-quoted, so a $, quote or space in the path stays literal (sh, bash, zsh and fish alike).
 const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+// Put before a worker's claude: Claude Code's prompt suggestion (the dim guess at the next prompt) reads as a
+// draft on a screen with no text attributes (Terminal's `contents`), so the pane refused the owner's answer
+// whenever one showed (2026-11-04). Off, a non-empty prompt box is always a real draft. The env var, not the
+// promptSuggestionEnabled setting: it wins over that setting (code.claude.com/docs/en/env-vars). A shell
+// assignment, not `env`: restart.mjs and the pane's reopen type a bare `claude`, which may be a shell alias
+// or function (sh, bash, zsh, fish 3.1+).
+export const NO_SUGGESTIONS = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
 // `mode`: permission flags to pass on, from modeFlags (plain words only, so they need no quoting).

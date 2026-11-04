@@ -25,7 +25,7 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
-import { MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
+import { MASTER_NAME, masterStartLine, modeFlags, NO_SUGGESTIONS, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { OSA, osascript } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
@@ -362,7 +362,7 @@ const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.tri
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
-const line = `${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
+const line = `${NO_SUGGESTIONS} ${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
 const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a

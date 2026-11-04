@@ -868,6 +868,9 @@ test('questions in a thread no worker holds are shown: answered in its session w
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
   await ui.press({ key: 'ans-core-mono-0' })
   expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push now'])
+  // Reopened with prompt suggestions off: a suggestion would read as a draft and block the next answer.
+  await ui.press({ key: 'reopen-thread:old' })
+  expect(w.copies.at(-1)).toBe('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --permission-mode bypassPermissions --resume sess-gone')
   await ui.unmount()
 })
 
