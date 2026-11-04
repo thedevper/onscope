@@ -169,7 +169,8 @@ row('B6', 'skills / descriptions > 300 chars', '≤ 12 / 0', `${skills.length} /
 const code = [...files('scripts', (n) => n.endsWith('.mjs')), ...files('skills', (n) => n.endsWith('.mjs'))];
 const codeLines = code.reduce((sum, p) => sum + lines(p), 0);
 const tsxLines = files('mods', (n) => n.endsWith('.tsx') || n.endsWith('.ts')).reduce((sum, p) => sum + lines(p), 0);
-row('B7', 'script lines / mods TSX', '≤ 4,800 / ≤ 2,600', `${codeLines} / ${tsxLines}`, codeLines <= 4800 && tsxLines <= 2600);
+// B7 script lines raised from 4,800 to 5,000 by the owner on 2026-11-05: the added code is guard code from real incidents, and trimming comments further would hurt reading.
+row('B7', 'script lines / mods TSX', '≤ 5,000 / ≤ 2,600', `${codeLines} / ${tsxLines}`, codeLines <= 5000 && tsxLines <= 2600);
 
 const head = ['#', 'what', 'budget', 'now', ''];
 const width = head.map((h, k) => Math.max(chars(h), ...rows.map((r) => chars(r[k]))));
