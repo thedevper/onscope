@@ -22,8 +22,10 @@ import { draftOf, envOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
 // first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out.
-// `suggestionsOff`: resumed with prompt suggestions off, through `env` when the session ran claude by an
-// absolute path (any shell runs that), else by the shell assignment (claude may be an alias).
+// `suggestionsOff`: resumed with prompt suggestions off, always by the shell assignment on a bare `claude`:
+// typed into the session's own shell, `claude` there is cmux's shim, which adds cmux's --settings (status and
+// notification hooks); the absolute path the process shows is the real binary behind the shim, a versioned
+// symlink, and resuming by it would drop them.
 export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {}) {
   const keep = [];
   for (let i = 1; i < argv.length; i++) {
@@ -32,8 +34,7 @@ export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {
     else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
     else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
   }
-  const abs = /^\/\S*\/claude$/.test(argv[0] ?? '') ? argv[0] : 'claude';
-  return [suggestionsOff ? claudeNoSuggestions(abs) : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
+  return [suggestionsOff ? claudeNoSuggestions('claude') : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
 }
 
 // The resume line for a planned session: suggestions stay off for a worker, and for a session whose own

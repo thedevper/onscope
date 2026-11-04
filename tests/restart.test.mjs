@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { draftOf } from '../skills/master/scripts/cmux.mjs';
+import { draftOf, envPart } from '../skills/master/scripts/cmux.mjs';
 import { lineFor, plan, resumeLine } from '../skills/master/scripts/restart.mjs';
 
 test('the resume line keeps the permission mode and model, and the session id and name', () => {
@@ -17,8 +17,20 @@ test('a worker, or a session that ran with suggestions off, is resumed with them
   assert.ok(off(lineFor(other, argv, 'PATH=/bin CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false')), 'a reopened session or an ended worker');
   assert.ok(lineFor(other, argv, 'PATH=/bin').startsWith('claude '), 'any other session');
   assert.match(lineFor(other, argv, ''), / --resume b --name 'y'$/);
-  // Run by an absolute path, it comes back through env, which every shell runs.
-  assert.match(lineFor(worker, ['/opt/bin/claude', '--model', 'opus'], ''), /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/bin\/claude' '--model' 'opus' --resume a /);
+  // Run by the real binary behind cmux's shim, it still comes back through the bare `claude` (the shim adds
+  // cmux's --settings), not by that path.
+  assert.ok(off(lineFor(worker, ['/Users/x/.local/bin/claude', '--session-id', 'a', '--settings', '/x/s.json', '--model', 'opus'], '')));
+});
+
+test('a variable named in the command line is not the environment (macOS ps -E prints both)', () => {
+  const command = "/Users/x/.local/bin/claude --name y Quote CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false in the docs";
+  const env = envPart(command, `${command} PATH=/bin CMUX_SURFACE_ID=0F0F0F0F-0000-0000-0000-000000000000`);
+  assert.ok(!env.includes('PROMPT_SUGGESTION'));
+  assert.ok(env.startsWith('PATH=/bin '));
+  const [, other] = plan([{ sessionId: 'a', name: 'x', status: 'idle' }, { sessionId: 'b', name: 'y', status: 'idle' }], [{ name: 'refund', session: 'a' }]);
+  assert.ok(lineFor(other, command.split(' '), env).startsWith('claude '));
+  // A ps line that does not start with the command line is kept whole.
+  assert.equal(envPart('other', 'PATH=/bin'), 'PATH=/bin');
 });
 
 test('a worker comes back under its worker name; the master, this session and busy ones are left alone', () => {

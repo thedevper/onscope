@@ -4,12 +4,16 @@ import { readFileSync } from 'node:fs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
-// A process's environment, NAME=value words joined by spaces. macOS lists it with `ps -E`, after the command
-// line; Linux, which has no -E, keeps it in /proc/<pid>/environ (NUL-separated).
+// A process's environment, NAME=value words joined by spaces. Linux keeps it in /proc/<pid>/environ
+// (NUL-separated). macOS lists it with `ps -E`, after the command line, which is cut off (envPart) so a word
+// in the command line (a prompt quoting a variable) is not read as the environment.
 export function envOf(pid) {
   try { return readFileSync(`/proc/${Number(pid)}/environ`, 'utf8').replaceAll('\0', ' '); } catch {}
-  return spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+  const ps = (more) => (spawnSync('ps', [...more, '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
+  return envPart(ps([]), ps(['-E']));
 }
+// `ps -E` output without its leading command line (kept whole when it does not start with it).
+export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
 // The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it again).
 export function surfaceOf(pid, env = envOf(pid)) {
   return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
