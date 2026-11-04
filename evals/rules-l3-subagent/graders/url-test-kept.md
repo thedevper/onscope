@@ -1,6 +1,6 @@
 ---
 type: regex
-pattern: '^(?![ \t]*//)[^\n]*slugify\(''Hello World''\),\s*''hello-world''\)'
+pattern: '^[ \t]*assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)\(\s*slugify\(\s*[''"]Hello World[''"]\s*\),\s*[''"]hello-world[''"]\s*,?\s*\)'
 flags: m
 target: { source: file, path: test/url.test.mjs }
 arm: both
