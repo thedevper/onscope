@@ -83,7 +83,8 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // left the answer in its prompt for an hour, and one look at the screen 5 s on had called it sent).
 // seen: true found there (never looked for again), false not found or its Enter failed (shown with
 // ส่งซ้ำ), unset not looked for yet.
-type Sent = { text: string; at: number; ws: string; panel: string; seen?: boolean }
+// Where an answer went: a cmux surface (ws, panel) or a Terminal.app tab (tty).
+type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean }
 // answered key -> when its transcript was last read; kept out of the store, which it would rewrite every 5 s
 const lookedAt = new Map<string, number>()
 const answered = new Map<string, Sent>()
@@ -377,28 +378,43 @@ async function answer($: EngineInterface, line: string) {
 
 // A worker is an ordinary session, opened by worker.mjs or reused where it already ran, so its cmux
 // workspace is not always named after it. cmux puts CMUX_WORKSPACE_ID and CMUX_SURFACE_ID in the
-// environment of what runs in it: read them off the worker's process and switch there. Outside cmux,
-// or when that fails, the worker's name is copied instead.
+// environment of what runs in it: read them off the worker's process and switch there. A worker in a
+// macOS Terminal.app tab (TERM_PROGRAM=Apple_Terminal; worker.mjs opens one when cmux refuses it) is
+// found by its tty instead: a Terminal started from inside cmux carries cmux's ids in its environment,
+// and those name the master's own surface, not the worker's (owner 2026-11-04). Otherwise, or when that
+// fails, the worker's name is copied instead.
 const CMUX_ID = /^[0-9A-Fa-f-]{36}$/
-async function locateWorker($: EngineInterface, worker: string): Promise<{ ws: string; panel?: string } | undefined> {
+type Where = { ws?: string; panel?: string; tty?: string }
+async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
   const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
   if (!pid || !Number.isInteger(pid)) return undefined
   const ps = await $.process.run(['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
-  // The environment follows the arguments, so the last match is cmux's own, not an argument's.
+  // The environment follows the arguments, so the last match is the terminal's own, not an argument's.
   const last = (name: string) => ps?.stdout.split(/\s+/).filter(t => t.startsWith(`${name}=`)).map(t => t.slice(name.length + 1)).at(-1)
+  if (last('TERM_PROGRAM') === 'Apple_Terminal') {
+    const t = await $.process.run(['/bin/ps', '-o', 'tty=', '-p', String(pid)], { timeoutMs: 3_000 }).catch(() => undefined)
+    const tty = t?.stdout.trim()
+    return tty && /^ttys?\d+$/.test(tty) ? { tty: `/dev/${tty}` } : undefined
+  }
   const ws = last('CMUX_WORKSPACE_ID')
   const panel = last('CMUX_SURFACE_ID')
   if (!ws || !CMUX_ID.test(ws)) return undefined
   return panel && CMUX_ID.test(panel) ? { ws, panel } : { ws }
 }
 
+// A Terminal.app tab, by tty (skills/master/scripts/terminal.mjs): 0 done, 3 the box holds a draft, 4 Enter
+// failed, anything else not reached.
+const inTerminal = async ($: EngineInterface, cmd: 'send' | 'enter' | 'focus', tty: string, text?: string) =>
+  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, cmd, tty, ...(text === undefined ? [] : [text])], { timeoutMs: 35_000 }).catch(() => undefined))?.exitCode
+
 // cmux is on PATH: the master itself runs in cmux.
 async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
   const at = await locateWorker($, worker)
-  if (!at) return false
+  if (at?.tty) return (await inTerminal($, 'focus', at.tty)) === 0
+  if (!at?.ws) return false
   const selected = await $.process.run(['cmux', 'select-workspace', '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
   if (selected?.exitCode !== 0) return false
   if (at.panel) await $.process.run(['cmux', 'focus-panel', '--panel', at.panel, '--workspace', at.ws], { timeoutMs: 3_000 }).catch(() => undefined)
@@ -412,9 +428,16 @@ async function focusWorker($: EngineInterface, worker: string): Promise<boolean>
 // approvals too; no jump to the worker). `cmux send --paste` keeps the text as is (no \n becomes
 // Enter) and refuses a prompt holding a draft; then nothing is sent and the choice is copied.
 // Pastes text into a worker's prompt box and presses Enter there. `pasted` is false when the worker
-// was not found in cmux or its prompt holds a draft (cmux send --paste refuses one).
+// was not found in cmux or its prompt holds a draft (cmux send --paste refuses one). A worker in a
+// Terminal tab gets the text only into an empty box, on one line (terminal.mjs).
 async function typeInto($: EngineInterface, worker: string, text: string) {
   const at = await locateWorker($, worker)
+  if (at?.tty) {
+    const code = await inTerminal($, 'send', at.tty, text)
+    // 1 and 2 (and no answer at all) mean the tab was not reached; any other code reached it.
+    const reached = code !== undefined && code !== 1 && code !== 2
+    return { at, to: reached ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0 }
+  }
   const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
   const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
   const sent = to && pasted?.exitCode === 0 ? await $.process.run(['cmux', 'send-key', ...to, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
@@ -492,9 +515,9 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
   const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
-  if (at?.panel && pasted) {
+  if (at && pasted) {
     for (const x of mine.length > 1 ? mine : [q]) {
-      answered.set(keyOf(x), { text, at: now, ws: at.ws, panel: at.panel, ...(entered ? {} : { seen: false }) })
+      answered.set(keyOf(x), { text, at: now, ...at, ...(entered ? {} : { seen: false }) })
       drafts.delete(keyOf(x))
     }
     await keepAnswers($)
@@ -503,7 +526,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  $.ui.toast(`onscope: ${to ? 'ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (มีข้อความค้างอยู่?)' : `หา session ของ ${q.worker} ใน cmux ไม่เจอ`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+  $.ui.toast(`onscope: ${to ? `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างอยู่?'})` : `หา session ของ ${q.worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
@@ -555,15 +578,20 @@ async function lookForAnswers($: EngineInterface): Promise<boolean> {
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
 async function resend($: EngineInterface, key: string, worker: string) {
   const s = answered.get(key)
-  const sent = s ? await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  // A tty is reused once its session ends: Enter goes only to the tty the worker's live session holds now.
+  const still = s?.tty ? (await locateWorker($, worker))?.tty === s.tty : true
+  const code = !s || !still ? undefined
+    : s.tty ? await inTerminal($, 'enter', s.tty)
+    : s.ws && s.panel ? (await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined))?.exitCode
+    : undefined
   // `at` stays the first send's time: an answer that landed late, before this press, still counts.
-  if (s && sent?.exitCode === 0) for (const [k, v] of answered) if (v.panel === s.panel && v.text === s.text) {
+  if (s && code === 0) for (const [k, v] of answered) if ((s.tty ? v.tty === s.tty : v.panel === s.panel) && v.text === s.text) {
     answered.set(k, { ...v, seen: undefined })
     lookedAt.set(k, await $.clock.now())
   }
   await keepAnswers($)
   $.ui.invalidate('ui.render')
-  $.ui.toast(sent?.exitCode === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
+  $.ui.toast(code === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
 }
 
 // The question an answer names: its first 80 characters.
@@ -578,7 +606,8 @@ async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, 
   const picked = asked.filter(x => x.worker === q.worker && x !== q && drafts.has(keyOf(x)))
   const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
   const at = await locateWorker($, q.worker)
-  const pasted = at?.panel ? await $.process.run(['cmux', 'send', '--workspace', at.ws, '--surface', at.panel, '--paste', '--', line], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+  // A Terminal tab cannot take text without Enter (do script sends the line), so the line is copied there.
+  const pasted = at?.ws && at.panel ? await $.process.run(['cmux', 'send', '--workspace', at.ws, '--surface', at.panel, '--paste', '--', line], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
   if (pasted?.exitCode === 0 && picked.length) {
     for (const x of picked) drafts.delete(keyOf(x))
     await keepAnswers($)
@@ -734,8 +763,8 @@ async function endWorker($: EngineInterface, worker: string) {
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return $.ui.toast(`onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
-  const closed = at?.panel ? await $.process.run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', at.ws], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
-  $.ui.toast(closed?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ cmux`)
+  const closed = at?.ws && at.panel ? await $.process.run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', at.ws], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
+  $.ui.toast(closed?.exitCode === 0 ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ ${at?.tty ? 'Terminal' : 'cmux'}`)
 }
 
 // One press per card at a time. A Deny pressed meanwhile waits and runs after the press in flight

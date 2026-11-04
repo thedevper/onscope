@@ -27,6 +27,7 @@ import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib
 import { boundDomains } from '../../map/scripts/store.mjs';
 import { MASTER_NAME, masterStartLine, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
+import { OSA, osascript } from './terminal.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -101,17 +102,29 @@ function masterSettings(rec) {
 }
 
 // Runs `line` in a new terminal in `cwd`: a new cmux workspace inside cmux (focus stays where it is, unless
-// asked), else a new Terminal window on macOS. Returns what it did, or '' when it could not.
+// asked), else a new Terminal window on macOS. Returns where it opened, plus a note to pass on (`note`), or
+// { where: '' } when it could not.
+// cmux takes commands only from processes it started (its default socket mode), so a master in cmux's
+// local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: workers went to
+// Terminal unannounced and no answer reached them). The refusal is said, with what follows from it.
 function openTerminal(name, cwd, line, focus) {
-  const ok = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 }).status === 0;
+  const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 });
   let cmux = '';
   try {
     if (process.env.CMUX_SOCKET_PATH) cmux = which('cmux');
   } catch {}
-  if (cmux && ok(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', String(focus)])) return `a new cmux workspace, "${name}" (${cwd})`;
+  let refused = '';
+  if (cmux) {
+    const r = go(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', String(focus)]);
+    if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: '' };
+    refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
+  }
   const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', ...(focus ? ['tell application "Terminal" to activate'] : []), 'end run'];
-  if (process.platform === 'darwin' && ok('/usr/bin/osascript', [...script.flatMap((l) => ['-e', l]), cwd, line])) return `a new Terminal window (${cwd})`;
-  return '';
+  if (OSA && osascript(script, [cwd, line], 15000).status === 0) {
+    const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
+    return { where: `a new Terminal window (${cwd})`, note: `${why}The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.` };
+  }
+  return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
 
 const { values: o } = parseArgs({
@@ -224,7 +237,7 @@ const sameDir = (a, b) => {
 try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(rec));
-    const opened = o.open ? openTerminal('onscope master', CWD, startLine(), true) : '';
+    const opened = o.open ? openTerminal('onscope master', CWD, startLine(), true).where : '';
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: ${rec.node} ${SELF} --repo ...\n`);
     process.exit(0);
   }
@@ -347,16 +360,20 @@ const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
 const line = `${quote(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
 const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
+// A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
+// window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
+// 2026-11-04: onscope never accepts it for them).
+// Claude Code reads it from $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json; the keys are
+// compared by their real paths (a dotfiles symlink must not read as untrusted).
+const trustFile = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
+const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
+if (!trusted) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
+
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');
   process.exit(0);
 }
 
-// A trust dialog the owner has not accepted for this folder would stop a new session at its first screen.
-const trusted = () => {
-  const projects = readJson(join(dirname(CFG) === HOME && basename(CFG) === '.claude' ? HOME : CFG, '.claude.json'))?.projects ?? {};
-  return Object.entries(projects).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, p));
-};
 
 let reserved = false;
 let bound = false;
@@ -383,8 +400,8 @@ try {
   mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
   writeFileSync(briefFile, brief, { mode: 0o600 });
   const runStart = Date.now();
-  const where = openTerminal(o.name, repo, line, false);
-  if (!where) throw new Error(`could not open a terminal (no cmux, no Terminal). The owner can start it in ${repo} with: ${line}`);
+  const { where, note } = openTerminal(o.name, repo, line, false);
+  if (!where) throw new Error(`could not open a terminal (${note || 'no cmux, no Terminal'}). The owner can start it in ${repo} with: ${line}`);
   let found;
   const tries = Number(process.env.ONSCOPE_LOOKUP_TRIES || 60);
   for (let i = 0; i < tries && !found; i++) {
@@ -393,7 +410,7 @@ try {
   }
   if (!found) {
     drop();
-    fail(`opened ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s${trusted() ? '' : ` (${repo} is not trusted yet: the owner accepts the trust dialog there once)`}. Look at that workspace; start again once it runs`);
+    fail(`opened ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s. Look at that window; start again once it runs`);
   }
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
@@ -402,7 +419,7 @@ try {
     mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
     writeJsonAtomic(marker, { worker: o.name });
   }
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.\n`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.${note ? ` ${note}` : ''}\n`);
 } catch (err) {
   try {
     drop();

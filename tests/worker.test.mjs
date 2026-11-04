@@ -16,6 +16,11 @@ const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
 const argv = process.argv.slice(2);
 fs.appendFileSync(cfg.log, JSON.stringify(argv) + '\\n');
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
+// \`denied\`: what cmux answers a process it did not start (a master in cmux's local-tmux).
+if (mode.includes('denied')) {
+  process.stderr.write('Error: ERROR: Access denied - only processes started inside cmux can connect\\n');
+  process.exit(1);
+}
 const command = argv[argv.indexOf('--command') + 1];
 const name = command && / --name ([a-z0-9-]+)/.exec(command)?.[1];
 if (name && !mode.includes('silent')) {
@@ -25,9 +30,24 @@ if (name && !mode.includes('silent')) {
 }
 `;
 
+// A fake osascript: logs its argv and, like a Terminal window running \`cd <cwd> && <line>\`, writes the
+// new session's file (argv ends with cwd, line).
+const FAKE_OSA = `#!/usr/bin/env node
+const fs = require('node:fs');
+const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
+const argv = process.argv.slice(2);
+fs.appendFileSync(cfg.osaLog, JSON.stringify(argv) + '\\n');
+const [cwd0, line] = argv.slice(-2);
+const name = / --name ([a-z0-9-]+)/.exec(line)?.[1];
+if (name) {
+  fs.mkdirSync(cfg.sessions, { recursive: true });
+  fs.writeFileSync(cfg.sessions + '/' + process.ppid + '.json', JSON.stringify({ pid: process.ppid, sessionId: 'new-' + name, cwd: cwd0 + '/.claude/worktrees/' + name, kind: 'interactive', name, status: 'busy', startedAt: Date.now() }));
+}
+`;
+
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-function setup({ register = true } = {}) {
+function setup({ register = true, trust = true } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -36,17 +56,20 @@ function setup({ register = true } = {}) {
   const cwd = join(home, 'work', 'master-desk');
   const tmp = join(home, 'tmp');
   for (const d of [bin, data, repo, cwd, tmp]) mkdirSync(d, { recursive: true });
-  for (const [n, body] of [['cmux', FAKE_CMUX], ['claude', '#!/bin/sh\nexit 0\n']]) {
+  for (const [n, body] of [['cmux', FAKE_CMUX], ['osascript', FAKE_OSA], ['claude', '#!/bin/sh\nexit 0\n']]) {
     writeFileSync(join(bin, n), body);
     chmodSync(join(bin, n), 0o755);
   }
   const log = join(home, 'cmux-calls.jsonl');
-  writeFileSync(join(bin, 'fake.json'), JSON.stringify({ log, sessions: join(cfg, 'sessions') }));
+  const osaLog = join(home, 'osascript-calls.jsonl');
+  writeFileSync(join(bin, 'fake.json'), JSON.stringify({ log, osaLog, sessions: join(cfg, 'sessions') }));
   gitIn(repo, 'init', '-q');
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6' };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
+  // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
+  if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
@@ -56,7 +79,8 @@ function setup({ register = true } = {}) {
     mkdirSync(join(cfg, 'sessions'), { recursive: true });
     writeFileSync(join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ pid, kind: 'interactive', startedAt: Date.now(), ...s }));
   };
-  return { home, bin, cfg, data, repo: realpathSync(repo), cwd, env, calls, session, registry: join(data, 'workers.json') };
+  const osaCalls = () => (existsSync(osaLog) ? readFileSync(osaLog, 'utf8').trim().split('\n').map(JSON.parse) : []);
+  return { home, bin, cfg, data, repo: realpathSync(repo), cwd, env, calls, osaCalls, session, registry: join(data, 'workers.json') };
 }
 
 const BASE = ['--domain', 'shop-demo', '--thread', 'shop-demo/refund-flow', '--destination', 'a customer can request a refund', '--owns', 'api/refunds/**', '--master', 'master-sid'];
@@ -147,8 +171,49 @@ test('a session that never shows up rolls the entry back and says so', () => {
   const res = start(s, 'refund');
   assert.equal(res.code, 1);
   assert.match(res.stderr, /no session named refund showed up/);
-  assert.match(res.stderr, /not trusted yet/);
   assert.deepEqual(workers(s), []);
+});
+
+test('a folder whose trust dialog the owner has not accepted is refused before anything opens', () => {
+  const s = setup({ trust: false });
+  const res = start(s, 'refund');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /is not trusted yet.*opens Claude Code in .* once and accepts it/);
+  assert.deepEqual(s.calls(), []);
+  assert.deepEqual(s.osaCalls(), []);
+  assert.deepEqual(workers(s), []);
+  assert.ok(!existsSync(join(s.cfg, '.claude.json')), 'onscope never accepts it for the owner');
+});
+
+test('a dry run reports an untrusted folder too', () => {
+  const s = setup({ trust: false });
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /is not trusted yet/);
+});
+
+test('cmux refusing this process opens a Terminal window and says so, with how answers reach it', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'mode'), 'denied');
+  const res = start(s, 'refund');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.calls()[0][0], 'new-workspace');
+  const [osa] = s.osaCalls();
+  assert.equal(osa.at(-2), s.repo);
+  assert.match(osa.at(-1), /--name refund --worktree refund/);
+  assert.match(res.stdout, /started refund in a new Terminal window/);
+  assert.match(res.stdout, /cmux refused to open a workspace \(Error: ERROR: Access denied - only processes started inside cmux can connect\)/);
+  assert.match(res.stdout, /The master pane types answers into its Terminal tab/);
+  assert.equal(workers(s)[0].session, 'new-refund');
+});
+
+test('outside cmux a Terminal window opens without a cmux refusal in the message', () => {
+  const s = setup();
+  const t = run(s, ['--repo', s.repo, '--name', 'plain', ...BASE], { CMUX_SOCKET_PATH: '' });
+  assert.equal(t.code, 0, t.stderr);
+  assert.match(t.stdout, /started plain in a new Terminal window/);
+  assert.doesNotMatch(t.stdout, /cmux refused/);
+  assert.match(t.stdout, /The master pane types answers into its Terminal tab/);
 });
 
 test('a folder neither mapped nor registered is refused', () => {

@@ -70,7 +70,7 @@ const AGENTS = [
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -187,6 +187,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       if (target) delete files[target]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
+    // A worker in a Terminal.app tab, opened from inside cmux: it carries cmux's ids (the master's), but
+    // TERM_PROGRAM, last, is Terminal's. terminal.mjs answers with o.terminal for a send.
+    if (e.argv[0] === '/bin/ps' && o.terminal !== undefined && ['11', '12'].includes(e.argv.at(-1) ?? '')) {
+      const out = e.argv[1] === '-E' ? `claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=ghostty TERM_PROGRAM=Apple_Terminal\n` : `${o.tty ?? 'ttys023'}\n`
+      return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
+    }
+    if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : 0, stdout: '', stderr: '' } } as never
     // A worker running in cmux: its process environment names its workspace and surface.
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
@@ -603,6 +610,54 @@ test('the waiting block and the rows carry the Thai labels of master-pane.md', a
 const asking = (waiting: string) => ({
   ...threads(),
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page', waiting), mtimeMs: NOW - 60_000 },
+})
+
+test('a worker in a Terminal.app tab gets the answer typed into its tab by tty, never into the cmux ids it inherited', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { terminal: 0 })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  const term = (cmd: string) => w.runs.filter(r => r[0] === 'node' && r[1]?.endsWith('/skills/master/scripts/terminal.mjs') && r[2] === cmd).map(r => r.slice(2))
+  expect(term('send')).toEqual([['send', '/dev/ttys023', 'ถ่ายใหม่']])
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await ui.unmount()
+  // Not in its transcript 5 s later: ส่งซ้ำ presses Enter in the same tab; ไปดูที่ worker brings the tab up.
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ยังไม่ถึง worker-3 (อาจค้างอยู่ในช่องพิมพ์)')
+  await ui.press({ key: 'ans-worker-3-other' })
+  expect(term('focus')).toEqual([['focus', '/dev/ttys023']])
+  await ui.press({ key: 'resend-worker-3' })
+  expect(term('enter')).toEqual([['enter', '/dev/ttys023']])
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.sends).toEqual([])
+  await ui.unmount()
+})
+
+test('ส่งซ้ำ presses no Enter on a tty the worker no longer holds (a reused tty is another session)', async ($, on) => {
+  const opts: { terminal: number; tty?: string } = { terminal: 4 }
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, opts)
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' }) // typed, Enter not confirmed
+  opts.tty = 'ttys031'
+  await ui.press({ key: 'resend-worker-3' })
+  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'enter')).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/หา session ของ worker-3 ไม่เจอ/)
+  await ui.unmount()
+})
+
+test('a Terminal tab whose prompt holds a draft is not typed over: the answer is copied and the toast says why', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { terminal: 3 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.copies).toEqual(['ถ่ายใหม่'])
+  expect(w.toasts.at(-1)).toMatch(/ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ \(มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code\) คัดลอกคำตอบแล้ว/)
+  // Still open: the owner can press again once the box is empty.
+  expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'ans-worker-3-1')).toBe(true)
+  await ui.unmount()
 })
 
 test('a worker question is a card; a choice is typed and sent in the worker session, อื่นๆ goes there to type', async ($, on) => {
