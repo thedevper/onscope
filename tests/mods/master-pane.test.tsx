@@ -871,6 +871,62 @@ test('questions in a thread no worker holds are shown: answered in its session w
   await ui.unmount()
 })
 
+test('a second thread of a registered worker asks as that worker, numbered with its own thread\'s questions', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const own = list[0].thread.replace(/^thread:/, '')
+  const mine = thread(`thread:${own}`, 'own work', 'run the migration now? [run it | wait]')
+  const extra = thread('thread:extra', 'more work', 'merge both PRs? [merge them | wait]').replace('session: sess-x', `session: ${list[0].session}`)
+  world(on, { ...workers(list), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/${own}.md`]: { text: mine, mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/extra.md`]: { text: extra, mtimeMs: NOW - 60_000 },
+  }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = (await texts(ui)).replace(/\s+/g, ' ')
+  expect(all).toContain('merge both PRs?')
+  expect(all).toContain('run the migration now?')
+  expect(all).not.toContain('session ของคำถามนี้ปิดอยู่')
+  const buttons = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect(buttons.some(k => k.startsWith('reopen-'))).toBe(false)
+  const answers = buttons.filter(k => k.startsWith(`ans-${list[0].name}`))
+  expect(new Set(answers).size).toBe(answers.length)
+  expect(answers.filter(k => /-0$/.test(k)).length).toBe(2)
+  await ui.unmount()
+})
+
+test('reopen never starts a second process on a session that is still running', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-late')
+  const agents = [AGENTS[0]]
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
+  w.live.agents = [...agents, { ...AGENTS[1], sessionId: 'sess-late', name: undefined, status: 'idle', state: 'idle' }]
+  await w.clock.advance(6_000)
+  await ui.press({ key: 'reopen-thread:old' })
+  expect(w.runs.some(r => r[0] === 'cmux' && r[1] === 'new-workspace')).toBe(false)
+  expect(w.toasts.at(-1)).toContain('เปิดอยู่แล้ว')
+  await ui.unmount()
+})
+
+test('reopen opens nothing while the session list cannot be read', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  w.live.agents = 'not a list'
+  // Inside the minute the last good list is kept, and after it the error shows: refused both times.
+  for (const step of [6_000, 61_000]) {
+    await w.clock.advance(step)
+    await ui.press({ key: 'reopen-thread:old' })
+    expect(w.runs.some(r => r[0] === 'cmux' && r[1] === 'new-workspace')).toBe(false)
+    expect(w.toasts.at(-1)).toContain('อ่านรายการ session ไม่ได้')
+  }
+  await ui.unmount()
+})
+
 test('the same question from two workers is one card; the pick goes to both', async ($, on) => {
   const q = 'ใช้ Postgres 16 ทั้งสอง repo ไหม? [ใช้ 16 (แนะนำ) | อยู่ 14 ไปก่อน]'
   const w = world(on, { ...workers(), ...threads(),

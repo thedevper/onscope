@@ -32,6 +32,9 @@ const TITLE = 'onscope master'
 const POLL_MS = 1_000
 const AGENTS_TTL_MS = 5_000
 const AGENTS_STALE_MS = 60_000
+const REOPEN_HOLD_MS = 60_000 // a reopened session takes a few seconds to show in `claude agents`
+const reopened = new Map<string, number>() // session → when its reopen started
+const reopening = new Set<string>() // a reopen in flight: a second press waits for it
 const QUOTA_KEY = 'masterPaneQuotaToasts'
 const THEME_KEY = 'masterPaneTheme'
 const SEEN_KEY = 'masterPaneSeenRequests'
@@ -226,6 +229,18 @@ function questionsOf(line: string | null | undefined, base: Pick<Question, 'work
   return qs.map((q, index) => ({ ...base, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: qs.length, bare: q.bare }))
 }
 
+// The threads each worker holds: its registered one, and any other open thread its session writes that is
+// not another worker's registered one (a worker given new work opens one). Its questions are the worker's,
+// numbered together, so two threads asking at once never share a card id. Before, a second thread's
+// question showed as closed, and its reopen press started a second process on the running session (2026-11-04).
+function heldThreads(list: Worker[], threads: Thread[]): Map<string, Thread[]> {
+  const registered = new Set(list.map(w => w.thread).filter(Boolean))
+  return new Map(list.map(w => [w.name, threads.filter(t => (w.thread && t.id === w.thread) || (w.session && t.session === w.session && t.status !== 'done' && !registered.has(t.id)))]))
+}
+const askingLine = (ts: Thread[] | undefined) => (ts ?? []).map(t => t.waitingOnOwner).filter(Boolean).join(' ;; ')
+// A `[]` line means nothing is left to ask: only a real question counts.
+const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { worker: '', session: null }).length > 0
+
 type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
 
 async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
@@ -235,11 +250,12 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
   const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
-  const questions = list.flatMap(w => questionsOf(threadOf(w)?.waitingOnOwner, { worker: w.name, session: w.session }))
+  const holds = heldThreads(list, threads)
+  const questions = list.flatMap(w => questionsOf(askingLine(holds.get(w.name)), { worker: w.name, session: w.session }))
   // Open questions in threads no worker holds (owner 2026-11-03: workers ended under the old Done rule
   // left questions the pane never showed). Answered in the thread's own session while it runs; with
   // that session closed they are shown without buttons.
-  const held = new Set(list.map(w => w.thread).filter(Boolean))
+  const held = new Set([...holds.values()].flat().map(t => t.id))
   const nextLoose = new Map<string, string>()
   for (const t of threads) {
     if (!t.waitingOnOwner || held.has(t.id) || t.status === 'done') continue
@@ -259,7 +275,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
-      asking: Boolean(thread?.waitingOnOwner),
+      asking: asksOwner(holds.get(w.name)),
       destination: clean(thread?.destination ?? ''),
       check: thread ? checkMark(thread.check) : '⏳',
       next: clean(statuses.get(w.name)?.next ?? thread?.next ?? ''),
@@ -625,6 +641,31 @@ async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, 
 // own folder (the cwd its transcript records), in bypassPermissions like the owner's sessions; once it
 // runs, its question gets its buttons.
 async function reopen($: EngineInterface, D: string, session: string, surface: RenderSurface) {
+  // Never a second process on a session that still runs: both would write the same transcript. The claim
+  // is taken before the first await, so a double press cannot pass it twice.
+  if (reopening.has(session)) return
+  reopening.add(session)
+  try {
+    await reopenOnce($, D, session, surface)
+  } finally {
+    reopening.delete(session)
+  }
+}
+
+async function reopenOnce($: EngineInterface, D: string, session: string, surface: RenderSurface) {
+  const now = await $.clock.now()
+  for (const [k, at] of reopened) if (now - at >= REOPEN_HOLD_MS) reopened.delete(k)
+  // A session reopened in the last minute may not show in `claude agents` yet.
+  if (reopened.has(session)) return void $.ui.toast(`onscope: เพิ่งสั่งเปิด session ${session.slice(0, 8)} ไป รอสักครู่ให้มันขึ้นก่อน`)
+  // A list that could not be read now (an error, or the last good one kept from before) says nothing about
+  // what runs: refuse rather than guess.
+  const agentsNow = await readAgents($, now)
+  if (agentsNow.error || agentsNow.okAt !== agentsNow.at) return void $.ui.toast('onscope: อ่านรายการ session ไม่ได้ เลยยังไม่เปิดซ้ำ ลองใหม่อีกครั้ง')
+  const running = agentsNow.list.find(a => a.sessionId === session)
+  if (running) {
+    if (running.name && (await focusWorker($, running.name))) return
+    return void $.ui.toast(`onscope: session ${session.slice(0, 8)} เปิดอยู่แล้ว${running.name ? ` (${running.name})` : ''} ตอบใน session นั้นได้เลย`)
+  }
   const config = D.slice(0, -'/onscope'.length)
   let cwd: string | undefined
   for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
@@ -637,7 +678,10 @@ async function reopen($: EngineInterface, D: string, session: string, surface: R
   const claude = absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude'
   const line = `${claude} --permission-mode bypassPermissions --resume ${session}`
   const r = cwd ? await $.process.run(['cmux', 'new-workspace', '--cwd', cwd, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
-  if (r?.exitCode === 0) return void $.ui.toast(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
+  if (r?.exitCode === 0) {
+    reopened.set(session, now)
+    return void $.ui.toast(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
+  }
   const copied = await $.ui.copy({ text: cwd ? `cd '${cwd}' && ${line}` : line, surface })
   $.ui.toast(`onscope: เปิด session กลับมาเองไม่ได้${cwd ? '' : ' (หาโฟลเดอร์ของมันไม่เจอ)'}${copied.isCopied ? ' คัดลอกคำสั่งแล้ว' : ''}`)
 }
@@ -921,10 +965,11 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     slow.set(w.name, s)
     return s
   }
+  const holds = heldThreads(list, threads)
   for (const w of list) {
     const thread = threads.find(t => w.thread && t.id === w.thread)
     const session = w.session
-    if (!session || !WORKER_NAME.test(w.name) || thread?.waitingOnOwner || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
+    if (!session || !WORKER_NAME.test(w.name) || asksOwner(holds.get(w.name)) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
       stalls.delete(w.name)
       continue
     }
@@ -1001,7 +1046,8 @@ async function tickNow($: EngineInterface) {
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
   await lookForAnswers($)
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => k.slice(0, k.indexOf('\n'))))
-  const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && threads.some(t => w.thread && t.id === w.thread && t.waitingOnOwner)).length
+  const holds = heldThreads(typeof reg === 'string' ? [] : reg, threads)
+  const asking = (typeof reg === 'string' ? [] : reg).filter(w => !sentTo.has(w.name) && asksOwner(holds.get(w.name))).length
   const clock = await $.clock.now()
   const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
   const open = [...stems].filter(k => !decided.has(k)).length
