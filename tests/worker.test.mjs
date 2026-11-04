@@ -121,7 +121,7 @@ test('opens a new bypass session in its own worktree of the repo in a cmux works
   const command = argv[argv.indexOf('--command') + 1];
   assert.match(command, /--permission-mode bypassPermissions --name refund --worktree refund '/);
   // A prompt suggestion would read as a draft and block the pane's answer.
-  assert.match(command, /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '/);
+  assert.match(command, /^CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '/);
   assert.doesNotMatch(command, /--settings|--bg/);
   assert.match(command, /Read your onscope worker brief at .*briefs\/refund\.md and start/);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
@@ -202,7 +202,7 @@ test('cmux refusing this process opens a Terminal window and says so, with how a
   assert.equal(s.calls()[0][0], 'new-workspace');
   const [osa] = s.osaCalls();
   assert.equal(osa.at(-2), s.repo);
-  assert.match(osa.at(-1), /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .*--name refund --worktree refund/);
+  assert.match(osa.at(-1), /^CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .*--name refund --worktree refund/);
   assert.match(res.stdout, /started refund in a new Terminal window/);
   assert.match(res.stdout, /cmux refused to open a workspace \(Error: ERROR: Access denied - only processes started inside cmux can connect\)/);
   assert.match(res.stdout, /The master pane types answers into its Terminal tab/);

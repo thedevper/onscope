@@ -11,7 +11,7 @@ test('the resume line keeps the permission mode and model, and the session id an
 
 test('a worker is resumed with prompt suggestions off, other sessions as they were', () => {
   const argv = ['claude', '--permission-mode', 'bypassPermissions'];
-  assert.equal(resumeLine(argv, 'sid-1', 'refund', true), "env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude '--permission-mode' 'bypassPermissions' --resume sid-1 --name 'refund'");
+  assert.equal(resumeLine(argv, 'sid-1', 'refund', true), "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude '--permission-mode' 'bypassPermissions' --resume sid-1 --name 'refund'");
   const got = plan([{ sessionId: 'a', name: 'x', status: 'idle' }, { sessionId: 'b', name: 'y', status: 'idle' }], [{ name: 'refund', session: 'a' }]);
   assert.deepEqual(got.map((s) => s.worker), [true, false]);
 });

@@ -18,6 +18,7 @@
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
+import { NO_SUGGESTIONS } from '../scripts/lib/master.mjs'
 import { absDir, dataDir } from './lib/paths'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
@@ -633,8 +634,8 @@ async function reopen($: EngineInterface, D: string, session: string, surface: R
     break
   }
   const claude = absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude'
-  // Prompt suggestions off, as worker.mjs starts a worker (scripts/lib/master.mjs NO_SUGGESTIONS).
-  const line = `env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false ${claude} --permission-mode bypassPermissions --resume ${session}`
+  // Prompt suggestions off, as worker.mjs starts a worker: the pane types into every session it reopens.
+  const line = `${NO_SUGGESTIONS} ${claude} --permission-mode bypassPermissions --resume ${session}`
   const r = cwd ? await $.process.run(['cmux', 'new-workspace', '--cwd', cwd, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
   if (r?.exitCode === 0) return void $.ui.toast(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
   const copied = await $.ui.copy({ text: cwd ? `cd '${cwd}' && ${line}` : line, surface })

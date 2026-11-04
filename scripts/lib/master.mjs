@@ -16,8 +16,9 @@ const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 // Put before a worker's claude: Claude Code's prompt suggestion (the dim guess at the next prompt) reads as a
 // draft on a screen with no text attributes (Terminal's `contents`), so the pane refused the owner's answer
 // whenever one showed (2026-11-04). Off, a non-empty prompt box is always a real draft. The env var, not the
-// promptSuggestionEnabled setting: it wins over that setting (code.claude.com/docs/en/env-vars).
-export const NO_SUGGESTIONS = 'env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
+// promptSuggestionEnabled setting: it wins over that setting (code.claude.com/docs/en/env-vars). A shell
+// assignment, not `env`, so a claude that is a shell alias or function still runs (sh, bash, zsh, fish 3.1+).
+export const NO_SUGGESTIONS = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
 export function masterStartLine(file) {
