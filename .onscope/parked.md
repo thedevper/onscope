@@ -15,3 +15,4 @@
 - [ ] 2026-11-04 pane: a multi-line @worker reply to a Terminal worker is refused (terminal.mjs code 5) and goes to the master as a peer message; give it its own toast or join the lines (from: Terminal answer delivery review)
 - [ ] 2026-11-04 one shared builder for the worker claude line: worker.mjs, restart.mjs and the pane's reopen each build it by hand with different quoting (the pane leaves ONSCOPE_CLAUDE unquoted). (from: prompt-suggestion review)
 - [ ] 2026-11-04 restart.mjs treats a session as a worker only by its registry session id; a worker whose entry has a null or stale id comes back with suggestions on. (from: prompt-suggestion review)
+- [ ] 2026-11-04 one shell quote(): scripts/lib/master.mjs, scripts/install-command.mjs and mods/rm-trash.tsx each have their own (master.mjs keeps no imports, so it needs a home both can import) (from: suggestions-everywhere review)

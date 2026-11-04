@@ -198,6 +198,11 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF}\n`, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
+    if (e.argv[0] === 'grep') {
+      const f = files[e.argv.at(-1) ?? '']
+      const m = f && 'text' in f ? /"cwd":"[^"]*"/.exec(f.text) : null
+      return { value: m ? { exitCode: 0, stdout: `${m[0]}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+    }
     if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: live.transcript, stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--bind')) return { value: { exitCode: 0, stdout: 'bound', stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
@@ -868,9 +873,38 @@ test('questions in a thread no worker holds are shown: answered in its session w
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
   await ui.press({ key: 'ans-core-mono-0' })
   expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push now'])
-  // Reopened with prompt suggestions off: a suggestion would read as a draft and block the next answer.
+  await ui.unmount()
+})
+
+// A closed session whose transcript names its folder; the master's claude is an absolute path with a space.
+function closedSession(cwd: string) {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
+  return { ...workers(list), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 },
+    [`${CONFIG}/projects/-work-old/sess-gone.jsonl`]: { text: `{"type":"user","cwd":"${cwd}"}\n`, mtimeMs: NOW - 60_000 },
+  }
+}
+
+test('reopen resumes the session in cmux with prompt suggestions off, claude quoted', async ($, on) => {
+  const w = world(on, closedSession('/work/old'), { cmux: true, env: { ...MASTER_ENV, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
-  expect(w.copies.at(-1)).toBe('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --permission-mode bypassPermissions --resume sess-gone')
+  const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
+  expect(argv[argv.indexOf('--cwd') + 1]).toBe('/work/old')
+  // A suggestion would read as a draft and block the next answer the pane types.
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/my tools\/claude' .*--resume 'sess-gone'$/)
+  await ui.unmount()
+})
+
+test('reopen outside cmux copies a line whose folder stays one quoted word', async ($, on) => {
+  const w = world(on, closedSession("/work/it's old"), {})
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  // A bare claude (no ONSCOPE_CLAUDE) may be a shell alias: the shell assignment, not env.
+  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
   await ui.unmount()
 })
 

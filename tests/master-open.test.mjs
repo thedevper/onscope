@@ -19,6 +19,8 @@ test('modeFlags keeps only the permission mode from a Claude Code command line',
 test('the master start line carries the mode before the other flags', () => {
   assert.match(masterStartLine('/d/master-settings.json', ['--dangerously-skip-permissions']), /^claude --dangerously-skip-permissions --strict-mcp-config .* --name onscope-master$/);
   assert.match(masterStartLine('/d/master-settings.json'), /^claude --strict-mcp-config /);
+  // The owner talks to the master directly, so its prompt suggestions stay as the owner set them.
+  assert.doesNotMatch(masterStartLine('/d/master-settings.json'), /PROMPT_SUGGESTION/);
 });
 
 // A home with master settings for the folder `desk`, written by worker.mjs itself.
