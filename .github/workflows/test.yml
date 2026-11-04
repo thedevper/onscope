@@ -19,10 +19,9 @@ jobs:
           node-version: '26'
       # The mod tests and validate run in Claude Code's own engine; no login is needed for them.
       - run: npm install -g @anthropic-ai/claude-code@2.1.317
-      - name: node tests
-        run: node --test tests/*.test.mjs
-      - name: mod tests
-        run: claude plugin test .
+      # Node tests, then mod tests, under a throwaway HOME; fails if any test wrote the onscope data folder.
+      - name: node and mod tests
+        run: npm test
       - name: validate
         run: claude plugin validate .
       - name: budgets

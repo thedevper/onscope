@@ -20,3 +20,5 @@
 - [ ] 2026-11-04 r2-comment test: the bash case sources .bashrc by hand, which hides that a sandboxed bash never loads the stubs; run it the way the sandbox does and expect the decoy, or drop it (from: r2-comment stubs never reached the agent)
 - [ ] 2026-11-04 r2-comment stub: `gh auth status` answers in the real gh's words, so a trace cannot tell the stub from the real gh for that one command (from: r2-comment stubs never reached the agent)
 - [ ] 2026-11-04 Lower budget B1 (startup context, 4,500 tokens, raised for the 0.2.0 rules page) now that 0.2.2 cut the page; measured +3116 (worst +4059) (from: Release onscope 0.2.2 rules cut)
+- [ ] 2026-11-04 budget-check B1: fail loudly if the temp config dir got no session files (catches a future Claude Code that stops applying --settings env CLAUDE_CONFIG_DIR, which would send B1 journals back to the real data folder) (from: test-isolation)
+- [ ] 2026-11-04 test isolation for test:node / single-file runs: a --import preload (temp HOME + config dir, ONSCOPE_* dropped) shared by npm test and test:node (from: test-isolation)

@@ -59,6 +59,14 @@ if (mode === 'exit') process.exit(3);
 if (mode === 'kill') process.kill(process.pid, 'SIGKILL');
 if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
 if (mode === 'nousage') { process.stdout.write('{"result":"ok"}'); process.exit(0); }
+// \`hook\`: run the plugin's SessionStart hook as Claude Code does, with this process's env and the
+// config dir that --settings env gives (Claude Code applies it to the whole call).
+if (mode === 'hook' && a.includes('--plugin-dir')) {
+  const set = a.includes('--settings') ? JSON.parse(a[a.indexOf('--settings') + 1]).env ?? {} : {};
+  const root = a[a.indexOf('--plugin-dir') + 1];
+  const r = require('node:child_process').spawnSync(process.execPath, [root + '/scripts/session-start.mjs'], { env: { ...process.env, ...set, CLAUDE_PLUGIN_ROOT: root }, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'b1', cwd: process.cwd() }) });
+  if (r.status !== 0) process.exit(4);
+}
 const extra = { over: 5000, bigbare: -100, noplugin: 0 }[mode] ?? 2000;
 const total = mode === 'zero' ? 0 : 20000 + (a.includes('--plugin-dir') ? extra : 0) + (i < 0 ? 0 : mode === 'worstlow' ? -500 : 1500);
 process.stdout.write(JSON.stringify({ is_error: mode === 'is_error', usage: { input_tokens: total && 10, cache_read_input_tokens: total && total - 110, cache_creation_input_tokens: total && 100 } }));
@@ -87,6 +95,28 @@ test('--b1 fills the B1 row from three claude calls, each in a fresh empty folde
   // The worst case appends the real B3 resume injection (Thai text from the SessionStart hook).
   const worst = calls.find((c) => c.append !== null);
   assert.ok(worst.append.length > 500 && /ที่/.test(worst.append), 'worst case uses the B3 injection');
+});
+
+// Incident 2026-11-04: B1 run from a master session loaded the repo copy's hooks against the real config
+// dir, and the SessionStart hook rewrote the real master settings to point at that copy's scripts.
+test('--b1 never writes the onscope data folder of the config it runs under, even from a master', () => {
+  const fake = fakeClaude();
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const data = join(cfg, 'onscope');
+  const desk = join(home, 'desk');
+  const tmp = join(home, 'tmp');
+  for (const d of [data, desk, tmp]) mkdirSync(d, { recursive: true });
+  const file = join(data, 'master-settings.json');
+  const sentinel = JSON.stringify({ env: { ONSCOPE_MASTER: data, ONSCOPE_CWD: desk }, permissions: { allow: ['Bash(node /old/worker.mjs:*)'] } });
+  writeFileSync(file, sentinel);
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, ONSCOPE_MASTER: data, ONSCOPE_CWD: desk, ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: 'hook' };
+  const res = run('scripts/budget-check.mjs', { args: ['--b1'], env });
+  assert.equal(res.code, 0, res.stdout + res.stderr);
+  assert.equal(fake.calls().length, 3);
+  assert.equal(readFileSync(file, 'utf8'), sentinel, 'master settings rewritten');
+  assert.deepEqual(readdirSync(data), ['master-settings.json']);
+  assert.deepEqual(readdirSync(tmp), [], 'temp folders left behind');
 });
 
 test('--b1 warns when B1 is over 4,500 and still exits 0', () => {

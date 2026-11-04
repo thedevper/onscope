@@ -90,13 +90,20 @@ row('B3', 'resume injection', '≤ 2,000 chars', b3 === null ? 'not measured' : 
 
 // B1: total startup tokens of one haiku turn, each call in its own empty temp folder.
 function startupTokens(extra) {
-  const cwd = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
+  const dir = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
+  const cwd = join(dir, 'cwd');
+  // The plugin's hooks run in these calls and write to the config dir: the session journal, and in a master's env
+  // (ONSCOPE_MASTER) the master settings, rewritten to point at this copy (2026-11-04). --settings env moves the
+  // whole call to a temp config dir (the login still works: checked with Claude Code 2.1.318), and ONSCOPE_* is dropped.
+  const config = join(dir, 'config');
+  for (const d of [cwd, config]) mkdirSync(d);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ONSCOPE_')));
   try {
     // --strict-mcp-config: MCP servers connect at different times per call, which swings totals by thousands; onscope ships none.
     // --setting-sources project: the temp cwd has no project settings, so user plugins (onscope itself, once installed) and
     // user hooks load in neither arm; auth is not a setting.
-    const base = ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', '--setting-sources', 'project'];
-    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', [...base, ...extra], { cwd, encoding: 'utf8', timeout: Number(process.env.ONSCOPE_B1_TIMEOUT_MS) || 120e3 });
+    const base = ['-p', 'Reply with the single word ok.', '--model', 'haiku', '--max-turns', '1', '--output-format', 'json', '--strict-mcp-config', '--setting-sources', 'project', '--settings', JSON.stringify({ env: { CLAUDE_CONFIG_DIR: config } })];
+    const res = spawnSync(process.env.ONSCOPE_CLAUDE_BIN || 'claude', [...base, ...extra], { cwd, env, encoding: 'utf8', timeout: Number(process.env.ONSCOPE_B1_TIMEOUT_MS) || 120e3 });
     if (res.error?.code === 'ETIMEDOUT') throw new Error('claude timed out');
     if (res.error) throw new Error(res.error.code || 'spawn failed');
     if (res.signal) throw new Error(`claude killed by ${res.signal}`);
@@ -109,7 +116,7 @@ function startupTokens(extra) {
     if (total <= 0) throw new Error('reply counts no tokens');
     return total;
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 // B1 raised from 4,000 by the owner on 2026-11-04: the 0.2.0 rules page with a full Thai resume measured +4,270.

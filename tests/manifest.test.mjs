@@ -26,5 +26,6 @@ test('package.json has no dependencies; npm test runs the node tests and the mod
   assert.equal(p.dependencies, undefined);
   assert.equal(p.devDependencies, undefined);
   assert.equal(p.scripts['test:node'], 'node --test tests/*.test.mjs');
-  assert.equal(p.scripts.test, 'node --test tests/*.test.mjs && claude plugin test .');
+  // Both run inside tests/lib/isolated.mjs, under a throwaway HOME and config dir.
+  assert.equal(p.scripts.test, 'node tests/lib/isolated.mjs');
 });

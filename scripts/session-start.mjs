@@ -4,10 +4,10 @@
 // deadline, never stops the rules: the memory part is skipped instead.
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { claudeArgv } from './lib/caller.mjs';
 import { readStdin } from './lib/io.mjs';
-import { dataDir, pluginRoot, real } from './lib/paths.mjs';
+import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
 
@@ -121,6 +121,13 @@ function masterNotes(cwd) {
     } catch {}
     if (!text || text.includes(worker)) return '';
     return `This master was started with settings from another onscope version (${loaded}). Run worker.mjs only as: ${process.execPath} ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once to restart the master (ask for "เปิด master" from a normal session) to load the current settings.`;
+  }
+  // Only the installed plugin rewrites them. A dev copy (claude --plugin-dir, a worktree, an eval) run with a master's
+  // env pointed the real master at that copy's scripts (2026-11-04). The path as given counts, so a linked install does.
+  const plugins = join(configDir(), 'plugins');
+  const dirs = [plugins, real(plugins)].map((d) => d + sep);
+  if (![resolve(pluginRoot()), real(pluginRoot())].some((p) => dirs.some((d) => p.startsWith(d)))) {
+    return `This session runs onscope from ${pluginRoot()}, not the installed plugin, so the master settings were left as they are.`;
   }
   const env = { ...process.env };
   delete env.ONSCOPE_MASTER;

@@ -59,11 +59,27 @@ test('in the master, settings naming another onscope version are rewritten for t
   const fresh = s.settings();
   const old = JSON.parse(JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs'));
   writeFileSync(s.file, JSON.stringify(old));
-  const ctx = start(s, s.desk, { ...fresh.env });
+  // Run as the installed plugin: Claude Code passes a root under CFG/plugins (here a link to this repo).
+  const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
+  mkdirSync(join(installed, '..'), { recursive: true });
+  symlinkSync(ROOT, installed);
+  const ctx = start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed });
   assert.match(ctx, /master settings were rewritten for this version/);
   assert.ok(ctx.includes(`${process.execPath} ${WORKER}`));
   assert.deepEqual(s.settings(), fresh);
-  assert.doesNotMatch(start(s, s.desk, { ...fresh.env }), /rewritten/, 'up to date: nothing said');
+  assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/, 'up to date: nothing said');
+});
+
+// Incident 2026-11-04: a repo copy loaded with --plugin-dir under a master's env rewrote the real master
+// settings to point at the copy's scripts.
+test('in the master, a dev copy of onscope (not under the config dir plugins folder) leaves the master settings alone', () => {
+  const s = setup();
+  const fresh = s.settings();
+  const old = JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs');
+  writeFileSync(s.file, old);
+  const ctx = start(s, s.desk, { ...fresh.env });
+  assert.match(ctx, /not the installed plugin, so the master settings were left as they are/);
+  assert.equal(readFileSync(s.file, 'utf8'), old);
 });
 
 test('a master restored with an older settings copy is told so, though the settings file is current', () => {
