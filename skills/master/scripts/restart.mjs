@@ -5,7 +5,8 @@
 // Each one is stopped and resumed with the same session id and the same name (--name): a worker keeps its
 // worker name, any other session its current one (owner 2026-11-03: a resume without --name renamed
 // sessions, and messages to the old names were lost). A worker, and any session that ran with prompt
-// suggestions off (one the pane reopened, a worker since ended), comes back with them off. Never restarted:
+// suggestions off (one the pane reopened, a worker since ended), comes back with them off; a worker is known by
+// its registry session id, or by its worktree when that id is null or no longer running (workerOf). Never restarted:
 // the master (it uses --self), this session, a session that is busy or waiting, one outside cmux (a Terminal
 // tab or a tmux pane: the master skill says what to do instead), and one whose prompt holds a draft that
 // spans lines. A one-line draft is not typed back: the screen cannot tell the owner's draft from Claude
@@ -17,9 +18,9 @@ import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
-import { claudeArgv } from '../../../scripts/lib/caller.mjs';
-import { claudeNoSuggestions, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
-import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
+import { claudeArgv, splitCommand } from '../../../scripts/lib/caller.mjs';
+import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
+import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
 import { draftOf, envOf, inTmux, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
@@ -36,19 +37,31 @@ export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {
     else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
     else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
   }
-  return [suggestionsOff ? claudeNoSuggestions('claude') : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
+  return claudeLine('claude', [...keep, '--resume', sessionId, '--name', name], { suggestionsOff });
 }
 
 // The resume line for a planned session: suggestions stay off for a worker, and for a session whose own
 // environment (`env`, its process's, as envOf gives it) had them off.
 export const lineFor = (s, argv, env) => resumeLine(argv, s.sessionId, s.name, { suggestionsOff: s.worker || env.split(/\s+/).includes(SUGGESTIONS_OFF) });
 
+// The worker a live session is: the registry entry with its session id, else one whose id is null (its start
+// was cut off) or no longer running (resumed under a new id) and whose worktree is the session's folder
+// and the one live session there (`sessions` is every live one; a resume without --name renames a session, so
+// its name is not asked; two sessions in one worktree, a worker and the owner's own, leave both unmatched).
+export function workerOf(s, sessions, workers) {
+  const byId = workers.find((w) => w.session === s.sessionId);
+  if (byId || !s.cwd) return byId;
+  const cwd = real(s.cwd);
+  if (sessions.filter((x) => x.cwd && real(x.cwd) === cwd).length !== 1) return undefined;
+  return workers.find((w) => w.worktree && real(w.worktree) === cwd && (!w.session || !sessions.some((x) => x.sessionId === w.session)));
+}
+
 // Which sessions to restart, and why the others are left alone.
 export function plan(sessions, workers, { names = [], self, master } = {}) {
   return sessions
-    .filter((s) => !names.length || names.includes(s.name) || workers.some((w) => w.session === s.sessionId && names.includes(w.name)))
-    .map((s) => {
-      const worker = workers.find((w) => w.session === s.sessionId);
+    .map((s) => [s, workerOf(s, sessions, workers)])
+    .filter(([s, worker]) => !names.length || names.includes(s.name) || names.includes(worker?.name))
+    .map(([s, worker]) => {
       const name = worker?.name ?? s.name;
       const skip = s.sessionId === self ? 'this session' : s.sessionId === master || s.name === MASTER_NAME ? 'the master (in tmux it restarts itself with --self)' : s.status !== 'idle' ? s.status : '';
       return { ...s, was: s.name, name, skip, worker: !!worker };
@@ -73,9 +86,9 @@ function liveSessions() {
 }
 
 const argvOf = (pid) => {
-  // ps loses quoting; the flags kept carry no spaces, so splitting on spaces is enough for them.
-  const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-  return (r.stdout ?? '').trim().split(/\s+/);
+  // ps loses quoting: splitCommand keeps a claude path with a space whole; the flags kept carry no spaces.
+  const line = (spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
+  return splitCommand(line) ?? line.split(/\s+/);
 };
 const alive = (pid) => {
   try {
@@ -132,7 +145,7 @@ export function selfRespawn(env, argv, tmuxNames = []) {
   if (!existsSync(file)) return { error: `${file} is missing` };
   const [claude, cwd, shell] = [env.ONSCOPE_CLAUDE, env.ONSCOPE_CWD, isAbsolute(env.SHELL ?? '') ? env.SHELL : '/bin/sh'];
   if (![claude, cwd].every((p) => isAbsolute(p ?? ''))) return { error: `${file} records no absolute claude or folder; open the master again (master skill)` };
-  // claudeArgv finds no command line when the claude path holds a space (ps loses the quoting).
+  // No command line found (ps gave none, or no claude ancestor within its hops): the settings' default mode.
   const note = argv.length ? '' : "its command line was not found, so it comes back in the master settings' default mode";
   const clear = [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...[...Object.keys(env), ...tmuxNames].filter((n) => /^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH').sort()])];
   let line;

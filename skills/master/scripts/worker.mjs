@@ -5,6 +5,7 @@
 //   node worker.mjs --end <name>        take a worker out of the registry (its session stays open)
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
+//   node worker.mjs --trust <folder>    open a session in a registered repo not trusted yet, for its trust dialog
 //   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
 //                                                --open also starts it (a new cmux workspace or Terminal window)
 // Owner's model (2026-11-02): a worker is an ordinary Claude Code session in the repo's own folder, the
@@ -25,7 +26,7 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
-import { claudeNoSuggestions, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { OSA, osascript } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
@@ -124,19 +125,19 @@ function openTerminal(name, cwd, line, focus) {
   const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', ...(focus ? ['tell application "Terminal" to activate'] : []), 'end run'];
   if (OSA && osascript(script, [cwd, line], 15000).status === 0) {
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
-    return { where: `a new Terminal window (${cwd})`, note: `${why}The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.` };
+    return { where: `a new Terminal window (${cwd})`, note: `${why}${focus ? '' : 'The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.'}`.trim() };
   }
   return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'check', 'out-of-scope'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'check', 'out-of-scope', 'trust'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
 const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
-const master = !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o['dry-run'];
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -333,24 +334,51 @@ try {
     process.stdout.write(`bound ${o.bind} to session ${s.sessionId}\n`);
     process.exit(0);
   }
-  for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
-  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
-  if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
-  if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
-  o.owns = ownsOf(o.owns);
-  o.thread = threadId(o.thread.trim());
+  if (o.trust !== undefined && (o.repo !== undefined || o.name !== undefined)) fail('--trust takes only the folder; start the worker without it');
+  if (o.trust === undefined) {
+    for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
+    if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
+    if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
+    if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
+    o.owns = ownsOf(o.owns);
+    o.thread = threadId(o.thread.trim());
+  }
 } catch (err) {
   fail(err.message);
 }
 
 let repo;
 try {
-  repo = resolveRepo(o.repo);
+  repo = resolveRepo(o.trust ?? o.repo);
 } catch (err) {
   fail(err.message);
 }
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
+
+// A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
+// window the owner may not be looking at, so no worker opens until the owner accepts it once (owner
+// 2026-11-04: onscope never accepts it for them, and never edits the file below).
+// Claude Code reads it from $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json; the keys are
+// compared by their real paths (a dotfiles symlink must not read as untrusted).
+const trustFile = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
+const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
+// --trust: a plain session in the repo, in front, where the owner accepts the dialog and then quits it; done
+// once, when the owner registers the repo (skills/master), so no worker start meets the dialog.
+const TRUST_NAME = 'onscope-trust';
+function openTrust() {
+  // One is open already (a second start, or --trust again before the owner answered it): no second window.
+  const open = liveSessions().find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
+  if (open) return `a Claude Code session is open in ${repo} already (${TRUST_NAME}, pid ${open.pid}): the owner accepts its trust dialog there, then quits it (/exit).`;
+  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(rec.claude, ['--name', TRUST_NAME]), true);
+  return where
+    ? `opened a Claude Code session in ${repo} in ${where}: the owner accepts its trust dialog there, then quits it (/exit).${note ? ` ${note}` : ''}`
+    : `could not open a terminal (${note || 'no cmux, no Terminal'}). The owner opens Claude Code in ${repo} once and accepts its trust dialog.`;
+}
+if (o.trust !== undefined) {
+  process.stdout.write(trusted ? `${repo} is trusted already; workers can start there\n` : `${openTrust()}\n`);
+  process.exit(0);
+}
 
 // Every worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it.
@@ -359,17 +387,14 @@ const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.tri
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
-const line = `${claudeNoSuggestions(rec.claude)} --permission-mode bypassPermissions --name ${o.name} --worktree ${o.name} ${quote(prompt)}`;
+const line = claudeLine(rec.claude, ['--permission-mode', 'bypassPermissions', '--name', o.name, '--worktree', o.name, prompt]);
 const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
-// A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
-// window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
-// 2026-11-04: onscope never accepts it for them).
-// Claude Code reads it from $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json; the keys are
-// compared by their real paths (a dotfiles symlink must not read as untrusted).
-const trustFile = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
-const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
-if (!trusted) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
+// Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
+if (!trusted) {
+  const next = o['dry-run'] ? `The owner opens Claude Code in ${repo} once and accepts it.` : openTrust();
+  fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. ${next} Then start the worker again`);
+}
 
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');

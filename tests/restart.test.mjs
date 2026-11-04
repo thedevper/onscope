@@ -9,8 +9,10 @@ import { run, tempDir } from './helpers.mjs';
 
 test('the resume line keeps the permission mode and model, and the session id and name', () => {
   const argv = ['claude', '--permission-mode', 'bypassPermissions', '--name', 'demo-api-6f', '--settings', '/x/s.json', '--model', 'opus', 'Read', 'your', 'brief'];
-  assert.equal(resumeLine(argv, 'sid-1', 'refund'), "claude '--permission-mode' 'bypassPermissions' '--model' 'opus' --resume sid-1 --name 'refund'");
-  assert.equal(resumeLine(['claude', '--dangerously-skip-permissions', '--resume', 'old'], 'sid-2', "it's"), "claude '--dangerously-skip-permissions' --resume sid-2 --name 'it'\\''s'");
+  // Plain words stay bare; a word the shell would change is quoted (claudeLine, scripts/lib/master.mjs).
+  assert.equal(resumeLine(argv, 'sid-1', 'refund'), 'claude --permission-mode bypassPermissions --model opus --resume sid-1 --name refund');
+  assert.equal(resumeLine(['claude', '--dangerously-skip-permissions', '--resume', 'old'], 'sid-2', "it's"), "claude --dangerously-skip-permissions --resume sid-2 --name 'it'\\''s'");
+  assert.equal(resumeLine(['claude', '--model', 'a b'], 'sid-3', '=x'), "claude --model 'a b' --resume sid-3 --name '=x'");
 });
 
 test('a worker, or a session that ran with suggestions off, is resumed with them off; others as they were', () => {
@@ -20,7 +22,7 @@ test('a worker, or a session that ran with suggestions off, is resumed with them
   assert.ok(off(lineFor(worker, argv, 'PATH=/bin')), 'a registered worker');
   assert.ok(off(lineFor(other, argv, 'PATH=/bin CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false')), 'a reopened session or an ended worker');
   assert.ok(lineFor(other, argv, 'PATH=/bin').startsWith('claude '), 'any other session');
-  assert.match(lineFor(other, argv, ''), / --resume b --name 'y'$/);
+  assert.match(lineFor(other, argv, ''), / --resume b --name y$/);
   // Run by the real binary behind cmux's shim, it still comes back through the bare `claude` (the shim adds
   // cmux's --settings), not by that path.
   assert.ok(off(lineFor(worker, ['/Users/x/.local/bin/claude', '--session-id', 'a', '--settings', '/x/s.json', '--model', 'opus'], '')));
@@ -48,6 +50,26 @@ test('a worker comes back under its worker name; the master, this session and bu
   const got = plan(sessions, [{ name: 'refund', session: 'a' }], { self: 'c' });
   assert.deepEqual(got.map((s) => [s.name, s.skip]), [['refund', ''], ['onscope-master', 'the master (in tmux it restarts itself with --self)'], ['me', 'this session'], ['other', 'waiting'], ['plain-1a', '']]);
   assert.deepEqual(plan(sessions, [{ name: 'refund', session: 'a' }], { names: ['refund'] }).map((s) => s.sessionId), ['a']);
+});
+
+test('a worker whose entry has a null or stale session id is still known by its worktree, and comes back with suggestions off', () => {
+  const tree = tempDir();
+  const sessions = [
+    { sessionId: 'n1', name: 'renamed-by-resume', status: 'idle', cwd: tree },
+    { sessionId: 'n2', name: 'plain', status: 'idle', cwd: '/elsewhere' },
+  ];
+  for (const session of [null, 'gone-id']) {
+    const [w, other] = plan(sessions, [{ name: 'refund', session, worktree: tree }]);
+    assert.deepEqual([w.name, w.worker, other.worker], ['refund', true, false], `entry session ${session}`);
+    assert.ok(lineFor(w, ['claude'], '').startsWith('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude '));
+    assert.deepEqual(plan(sessions, [{ name: 'refund', session, worktree: tree }], { names: ['refund'] }).map((s) => s.sessionId), ['n1']);
+  }
+  // An entry whose own session still runs is that session's alone.
+  const [w] = plan([...sessions, { sessionId: 'live', name: 'refund', status: 'busy', cwd: tree }], [{ name: 'refund', session: 'live', worktree: tree }]);
+  assert.equal(w.worker, false);
+  // Two live sessions in the worktree and no live id: neither is taken for the worker.
+  const two = plan([...sessions, { sessionId: 'n3', name: 'mine', status: 'idle', cwd: tree }], [{ name: 'refund', session: null, worktree: tree }]);
+  assert.deepEqual(two.map((x) => x.worker), [false, false, false]);
 });
 
 test('a draft is read from the prompt box: empty, one line, or unreadable when it spans lines', () => {

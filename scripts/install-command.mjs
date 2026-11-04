@@ -1,12 +1,14 @@
-// The shell line that installs catalog skills from a git clone, built from plain strings. No
-// imports: scripts/recommend.mjs prints it, and the rm-trash mod's tests run it through the
-// guard, so what /setup runs "as printed" is what the guard is tested on (issue #1).
+// The shell line that installs catalog skills from a git clone, built from plain strings. Its one
+// import is the shared quote() (scripts/lib/quote.mjs, which has none): scripts/recommend.mjs prints
+// the line, and the rm-trash mod's tests run it through the guard, so what /setup runs "as printed" is
+// what the guard is tested on (issue #1).
+import { quote } from './lib/quote.mjs';
+
+export { quote };
 
 // Written into each skill folder onscope installs, so a same-named folder from elsewhere
 // never counts as this item.
 export const MARK = '.onscope-source';
-
-export const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 // One subshell: the temp clone goes on any exit, a target that exists is skipped and reported,
 // and every value is quoted. Skills are pinned to `ref`. `names` are the folder names under

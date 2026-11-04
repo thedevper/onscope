@@ -177,22 +177,73 @@ test('a session that never shows up rolls the entry back and says so', () => {
   assert.deepEqual(workers(s), []);
 });
 
-test('a folder whose trust dialog the owner has not accepted is refused before anything opens', () => {
+test('a folder whose trust dialog the owner has not accepted opens only the trust session, never the worker', () => {
   const s = setup({ trust: false });
   const res = start(s, 'refund');
   assert.equal(res.code, 1);
-  assert.match(res.stderr, /is not trusted yet.*opens Claude Code in .* once and accepts it/);
-  assert.deepEqual(s.calls(), []);
+  assert.match(res.stderr, /is not trusted yet.*opened a Claude Code session in .* accepts its trust dialog there, then quits it \(\/exit\)\. Then start the worker again/);
+  const calls = s.calls();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][calls[0].indexOf('--command') + 1], / --name onscope-trust$/);
   assert.deepEqual(s.osaCalls(), []);
   assert.deepEqual(workers(s), []);
   assert.ok(!existsSync(join(s.cfg, '.claude.json')), 'onscope never accepts it for the owner');
+});
+
+test('--trust opens a plain session in front in a registered repo not trusted yet, and nothing once it is', () => {
+  const s = setup({ trust: false });
+  const res = run(s, ['--trust', s.repo]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /accepts its trust dialog there, then quits it/);
+  const [argv] = s.calls();
+  assert.equal(argv[argv.indexOf('--cwd') + 1], s.repo);
+  assert.equal(argv[argv.indexOf('--focus') + 1], 'true', 'the owner sees the dialog');
+  const command = argv[argv.indexOf('--command') + 1];
+  assert.match(command, /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/[^']+' --name onscope-trust$/);
+  assert.deepEqual(workers(s), [], 'it is not a worker');
+  assert.ok(!existsSync(join(s.cfg, '.claude.json')), 'onscope never accepts it for the owner');
+  writeFileSync(join(s.cfg, '.claude.json'), JSON.stringify({ projects: { [s.repo]: { hasTrustDialogAccepted: true } } }));
+  const again = run(s, ['--trust', s.repo]);
+  assert.match(again.stdout, /is trusted already/);
+  assert.equal(s.calls().length, 1);
+});
+
+test('a trust session already open in the repo is not opened twice; --trust takes no worker flags', () => {
+  const s = setup({ trust: false });
+  s.session(process.pid, { sessionId: 'trust-sid', cwd: s.repo, name: 'onscope-trust', status: 'idle' });
+  const res = start(s, 'refund');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /is open in .* already \(onscope-trust, pid \d+\)/);
+  assert.match(run(s, ['--trust', s.repo]).stdout, /already/);
+  assert.deepEqual(s.calls(), []);
+  for (const t of [s.repo, '']) {
+    const both = run(s, ['--trust', t, '--repo', s.repo]);
+    assert.equal(both.code, 1);
+    assert.match(both.stderr, /--trust takes only the folder/);
+  }
+});
+
+test('--trust runs from a normal session too (no master needed)', () => {
+  const s = setup({ trust: false });
+  const res = run(s, ['--trust', s.repo], { ONSCOPE_MASTER: '' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.calls().length, 1);
+});
+
+test('--trust refuses a repo that is neither registered nor bound', () => {
+  const s = setup({ trust: false, register: false });
+  const res = run(s, ['--trust', s.repo]);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /neither bound to a map domain nor registered/);
+  assert.deepEqual(s.calls(), []);
 });
 
 test('a dry run reports an untrusted folder too', () => {
   const s = setup({ trust: false });
   const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
   assert.equal(res.code, 1);
-  assert.match(res.stderr, /is not trusted yet/);
+  assert.match(res.stderr, /is not trusted yet.*opens Claude Code in .* once and accepts it/);
+  assert.deepEqual(s.calls(), [], 'a dry run opens nothing');
 });
 
 test('cmux refusing this process opens a Terminal window and says so, with how answers reach it', () => {

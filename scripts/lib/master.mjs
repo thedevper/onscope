@@ -1,5 +1,9 @@
 // The line that starts a master session (skills/master), shared by worker.mjs --master-settings and /setup.
-// No imports: the secret-scan hook loads setup.mjs (through safety.mjs), and its load chain stays out of skills/.
+// Its one import is ./quote.mjs, which has none: the secret-scan hook loads setup.mjs (through
+// safety.mjs), and its load chain stays out of skills/.
+import { quote } from './quote.mjs';
+
+export { quote };
 
 // The MCP flags come first: --mcp-config takes several values and would swallow what follows (spike).
 export const MCP = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
@@ -11,8 +15,6 @@ export function noBackslash(paths) {
   if (bad) throw new Error(`${bad} has a backslash (\\); fish, a shell the owner may type the master start line into, reads it as an escape even inside single quotes, so onscope refuses it. Use a Claude config folder whose path has no backslash`);
 }
 
-// Shell-quoted, so a $, quote or space in the path stays literal (sh, bash, zsh and fish alike).
-export const quote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 // Claude Code's prompt suggestion (the dim guess at the next prompt) reads as a draft on a screen with no
 // text attributes (Terminal's `contents`), so the pane refused the owner's answer whenever one showed
 // (2026-11-04). Every session onscope starts for a worker or reopens runs with it off, so a non-empty prompt
@@ -24,6 +26,14 @@ export const SUGGESTIONS_OFF = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
 // which every shell runs (fish before 3.1, csh and nushell have no `VAR=value cmd`); a bare `claude` may be
 // a shell alias or function, which `env` cannot run, so it gets the shell assignment.
 export const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/') ? `env ${SUGGESTIONS_OFF} ${quote(claude)}` : `${SUGGESTIONS_OFF} ${claude}`);
+// A word as typed: bare when every shell reads it as it is, quoted otherwise. Not bare: a leading = (zsh
+// expands =cmd), ~ or %, and any other shell character.
+const word = (s) => (/^[A-Za-z0-9_.,:/+-][A-Za-z0-9_.,:/+=@-]*$/.test(String(s)) ? String(s) : quote(s));
+// The one builder of the claude line onscope types for a worker session: worker.mjs starts one, restart.mjs
+// resumes one (and, with `suggestionsOff` false, any other session); exported so the pane's reopen can use it
+// too. `claude`: the program, bare or absolute; `args`: claude's arguments as plain strings, each quoted
+// here when it needs it.
+export const claudeLine = (claude, args, { suggestionsOff = true } = {}) => [suggestionsOff ? claudeNoSuggestions(claude) : word(claude), ...args.map(word)].join(' ');
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
 // `mode`: permission flags to pass on, from modeFlags (plain words only, so they need no quoting).

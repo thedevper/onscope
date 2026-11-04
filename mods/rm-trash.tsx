@@ -28,6 +28,7 @@
 // every other call goes ahead, so a broken mod never locks the session out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
+import { quote } from '../scripts/lib/quote.mjs'
 import { shellWords } from '../scripts/shell-words.mjs'
 import { dataDir } from './lib/paths'
 
@@ -45,7 +46,6 @@ const SAFETY_NAME = /^(safety\.(mjs|[\w.]*json)|workers\.json)$/i
 const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
-const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 const unquote = (s: string) => s.replace(/^(["'])(.*)\1$/, '$2')
 const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
