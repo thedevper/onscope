@@ -28,7 +28,7 @@ import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib
 import { boundDomains } from '../../map/scripts/store.mjs';
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
-import { OSA, osascript } from './terminal.mjs';
+import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 
 const fail = (msg) => {
@@ -122,8 +122,7 @@ function openTerminal(name, cwd, line, focus) {
     if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: '' };
     refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
   }
-  const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', ...(focus ? ['tell application "Terminal" to activate'] : []), 'end run'];
-  if (OSA && osascript(script, [cwd, line], 15000).status === 0) {
+  if (openWindow(cwd, line, focus)) {
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
     return { where: `a new Terminal window (${cwd})`, note: `${why}${focus ? '' : 'The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.'}`.trim() };
   }

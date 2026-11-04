@@ -71,14 +71,11 @@ export function plan(sessions, workers, { names = [], self, master } = {}) {
 function liveSessions() {
   const dir = join(configDir(), 'sessions');
   let files = [];
-  try {
-    files = readdirSync(dir).filter((f) => f.endsWith('.json'));
-  } catch {}
-  return files.flatMap((f) => {
+  try { files = readdirSync(dir); } catch {}
+  return files.filter((f) => f.endsWith('.json')).flatMap((f) => {
     try {
       const s = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-      process.kill(s.pid, 0);
-      return s.kind === 'interactive' && s.sessionId ? [s] : [];
+      return s.kind === 'interactive' && s.sessionId && Number.isInteger(s.pid) && s.pid > 1 && alive(s.pid) ? [s] : [];
     } catch {
       return [];
     }
