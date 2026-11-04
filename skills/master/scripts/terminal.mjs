@@ -12,41 +12,54 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { draftOf } from './cmux.mjs';
 
-const OSA = process.env.ONSCOPE_OSASCRIPT || '/usr/bin/osascript';
+// osascript, shared with worker.mjs's Terminal window; none off macOS.
+export const OSA = process.env.ONSCOPE_OSASCRIPT || (process.platform === 'darwin' ? '/usr/bin/osascript' : '');
+export const osascript = (lines, args, timeout = 10000) => spawnSync(OSA, [...lines.flatMap((l) => ['-e', l]), ...args], { encoding: 'utf8', timeout });
 
 // One AppleScript per action; argv: tty, then the text. Prints "none" when no tab has the tty. Tabs are
 // named by index: `contents of t` on a loop variable is AppleScript's own dereference, not the tab's text.
 const TAB = 'tab j of window i';
 const SCRIPT = {
-  read: `return contents of ${TAB}`,
-  type: `do script (item 2 of argv) in ${TAB}`,
-  enter: `do script "" in ${TAB}`,
-  focus: `set selected of ${TAB} to true\nset index of window i to 1\nactivate`,
+  // The tab's processes on the first line, then its screen.
+  read: `set AppleScript's text item delimiters to ","\nreturn ((processes of ${TAB}) as text) & linefeed & contents of ${TAB}`,
+  type: `do script (item 2 of argv) in ${TAB}\nreturn "ok"`,
+  enter: `do script "" in ${TAB}\nreturn "ok"`,
+  focus: `set selected of ${TAB} to true\nset index of window i to 1\nactivate\nreturn "ok"`,
 };
+// { code: 0, out } done, 2 no tab has the tty, 1 osascript failed.
 function osa(action, tty, text = '') {
   const lines = ['on run argv', 'tell application "Terminal"', 'repeat with i from 1 to count windows', 'repeat with j from 1 to count tabs of window i',
-    `if tty of ${TAB} is (item 1 of argv) then`, ...SCRIPT[action].split('\n'), ...(action === 'read' ? [] : ['return "ok"']),
+    `if tty of ${TAB} is (item 1 of argv) then`, ...SCRIPT[action].split('\n'),
     'end if', 'end repeat', 'end repeat', 'end tell', 'return "none"', 'end run'];
-  const r = spawnSync(OSA, [...lines.flatMap((l) => ['-e', l]), tty, text], { encoding: 'utf8', timeout: 10000 });
-  if (r.status !== 0) return { ok: false };
+  const r = OSA ? osascript(lines, [tty, text]) : { status: 1 };
+  if (r.status !== 0) return { code: 1 };
   const out = r.stdout.replace(/\n$/, '');
-  return out === 'none' ? { ok: false, none: true } : { ok: true, out };
+  return out === 'none' ? { code: 2 } : { code: 0, out };
+}
+
+const RULE = /^\s*[─━]{3,}/;
+function boxed(screen) {
+  const lines = screen.split('\n');
+  const i = lines.findLastIndex((l) => /^\s*[❯›]/.test(l));
+  return i > 0 && RULE.test(lines[i - 1]) && RULE.test(lines[i + 1] ?? '');
 }
 
 export function run(cmd, tty, text) {
   if (!/^\/dev\/ttys?\d+$/.test(tty ?? '')) return 1;
-  if (cmd === 'enter' || cmd === 'focus') {
-    const r = osa(cmd, tty);
-    return r.ok ? 0 : r.none ? 2 : 1;
-  }
+  if (cmd === 'enter' || cmd === 'focus') return osa(cmd, tty).code;
   if (cmd !== 'send' || !text?.trim()) return 1;
   if (/[\r\n]/.test(text)) return 5;
-  const screen = osa('read', tty);
-  if (!screen.ok) return screen.none ? 2 : 1;
+  const read = osa('read', tty);
+  if (read.code) return read.code;
+  const [procs, ...rest] = read.out.split('\n');
+  // Typed only into Claude Code's own prompt box: claude runs in the tab, and the prompt line sits between
+  // two rules. A shell prompt drawn as ❯ (claude gone) would run the text as a command.
+  const screen = rest.join('\n');
+  if (!procs.split(',').some((p) => /^claude\b/.test(p.trim())) || !boxed(screen)) return 3;
   // A message already queued while the worker is busy leaves this hint in the box, not a draft.
-  if (!['', 'Press up to edit queued messages'].includes(draftOf(screen.out))) return 3;
-  if (!osa('type', tty, text).ok) return 1;
-  return osa('enter', tty).ok ? 0 : 4;
+  if (!['', 'Press up to edit queued messages'].includes(draftOf(screen))) return 3;
+  if (osa('type', tty, text).code) return 1;
+  return osa('enter', tty).code ? 4 : 0;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

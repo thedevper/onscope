@@ -434,7 +434,9 @@ async function typeInto($: EngineInterface, worker: string, text: string) {
   const at = await locateWorker($, worker)
   if (at?.tty) {
     const code = await inTerminal($, 'send', at.tty, text)
-    return { at, to: code === 0 || code === 3 || code === 4 || code === 5 ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0 }
+    // 1 and 2 (and no answer at all) mean the tab was not reached; any other code reached it.
+    const reached = code !== undefined && code !== 1 && code !== 2
+    return { at, to: reached ? [at.tty] : undefined, pasted: code === 0 || code === 4, sent: code === 0 }
   }
   const to = at?.panel ? ['--workspace', at.ws, '--surface', at.panel] : undefined
   const pasted = to ? await $.process.run(['cmux', 'send', ...to, '--paste', '--', text], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
@@ -513,9 +515,9 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const text = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
   const { at, to, pasted, sent: entered } = await typeInto($, q.worker, text)
-  if ((at?.panel || at?.tty) && pasted) {
+  if (at && pasted) {
     for (const x of mine.length > 1 ? mine : [q]) {
-      answered.set(keyOf(x), { text, at: now, ...(at.tty ? { tty: at.tty } : { ws: at.ws, panel: at.panel }), ...(entered ? {} : { seen: false }) })
+      answered.set(keyOf(x), { text, at: now, ...at, ...(entered ? {} : { seen: false }) })
       drafts.delete(keyOf(x))
     }
     await keepAnswers($)
@@ -580,15 +582,14 @@ async function resend($: EngineInterface, key: string, worker: string) {
     : s.tty ? await inTerminal($, 'enter', s.tty)
     : s.ws && s.panel ? (await $.process.run(['cmux', 'send-key', '--workspace', s.ws, '--surface', s.panel, 'Enter'], { timeoutMs: 3_000 }).catch(() => undefined))?.exitCode
     : undefined
-  const sent = code === undefined ? undefined : { exitCode: code }
   // `at` stays the first send's time: an answer that landed late, before this press, still counts.
-  if (s && sent?.exitCode === 0) for (const [k, v] of answered) if ((s.tty ? v.tty === s.tty : v.panel === s.panel) && v.text === s.text) {
+  if (s && code === 0) for (const [k, v] of answered) if ((s.tty ? v.tty === s.tty : v.panel === s.panel) && v.text === s.text) {
     answered.set(k, { ...v, seen: undefined })
     lookedAt.set(k, await $.clock.now())
   }
   await keepAnswers($)
   $.ui.invalidate('ui.render')
-  $.ui.toast(sent?.exitCode === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
+  $.ui.toast(code === 0 ? `onscope: กด Enter ที่ ${worker} อีกครั้งแล้ว` : `onscope: หา session ของ ${worker} ไม่เจอ`)
 }
 
 // The question an answer names: its first 80 characters.

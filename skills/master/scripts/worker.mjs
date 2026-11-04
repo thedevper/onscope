@@ -27,6 +27,7 @@ import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib
 import { boundDomains } from '../../map/scripts/store.mjs';
 import { MASTER_NAME, masterStartLine, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
+import { OSA, osascript } from './terminal.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -106,7 +107,6 @@ function masterSettings(rec) {
 // cmux takes commands only from processes it started (its default socket mode), so a master in cmux's
 // local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: workers went to
 // Terminal unannounced and no answer reached them). The refusal is said, with what follows from it.
-const OSA = process.env.ONSCOPE_OSASCRIPT || (process.platform === 'darwin' ? '/usr/bin/osascript' : '');
 function openTerminal(name, cwd, line, focus) {
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 });
   let cmux = '';
@@ -120,7 +120,7 @@ function openTerminal(name, cwd, line, focus) {
     refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
   }
   const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', ...(focus ? ['tell application "Terminal" to activate'] : []), 'end run'];
-  if (OSA && go(OSA, [...script.flatMap((l) => ['-e', l]), cwd, line]).status === 0) {
+  if (OSA && osascript(script, [cwd, line], 15000).status === 0) {
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
     return { where: `a new Terminal window (${cwd})`, note: `${why}The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.` };
   }
@@ -368,11 +368,8 @@ if (o['dry-run']) {
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
 // window the owner may not be looking at, so nothing opens until the owner accepts it once (owner
 // 2026-11-04: onscope never accepts it for them).
-const trusted = () => {
-  const projects = readJson(join(dirname(CFG) === HOME && basename(CFG) === '.claude' ? HOME : CFG, '.claude.json'))?.projects ?? {};
-  return Object.entries(projects).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, p));
-};
-if (!trusted()) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
+const projects = readJson(join(dirname(CFG) === HOME && basename(CFG) === '.claude' ? HOME : CFG, '.claude.json'))?.projects ?? {};
+if (!Object.entries(projects).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, p))) fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. The owner opens Claude Code in ${repo} once and accepts it; then start the worker again`);
 
 let reserved = false;
 let bound = false;
