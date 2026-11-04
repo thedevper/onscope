@@ -1,7 +1,7 @@
 // Reading and typing into a session's own cmux surface, shared by worker.mjs and restart.mjs.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { CMUX_ID, envPart, inTerminalApp, lastOf, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from './cmux-ids.mjs';
+import { CMUX_ID, inCmux, lastOf, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } from './cmux-ids.mjs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
@@ -13,7 +13,8 @@ export function envOf(pid) {
   const ps = (more) => (spawnSync('ps', [...more, '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
   return envPart(ps([]), ps(['-E']));
 }
-export { envPart };
+// `ps -E` output without its leading command line (kept whole when it does not start with it).
+export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
 // In tmux a process's cmux ids are not its own: the tmux server hands every pane its global environment. With
 // `pid`, TMUX counts only when tmux runs it (tmuxHolds; `up` is pid -> parent pid, read from ps when not given).
 export function inTmux(env, pid, up) {
@@ -21,10 +22,10 @@ export function inTmux(env, pid, up) {
   if (!tmux || pid === undefined) return Boolean(tmux);
   return tmuxHolds(tmux, pid, up ?? parentsIn(spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).stdout ?? ''));
 }
-// The cmux surface a process runs in (surfaceIn), else the one its workspace lists (terminalIn); none in tmux
-// or a Terminal.app tab.
+// The cmux surface a process runs in (surfaceIn), else the one its workspace lists (terminalIn); none in tmux or
+// outside cmux's own terminal (inCmux).
 export function surfaceOf(pid, env = envOf(pid), up) {
-  if (inTerminalApp(env) || inTmux(env, pid, up)) return undefined;
+  if (!inCmux(env) || inTmux(env, pid, up)) return undefined;
   const ws = lastOf(env, 'CMUX_WORKSPACE_ID');
   return surfaceIn(env) ?? (CMUX_ID.test(ws ?? '') ? terminalIn(run(['--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws]).stdout, shimIn(env)) : undefined);
 }

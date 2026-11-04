@@ -144,6 +144,55 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
   }
 });
 
+test('enter with a text presses only while the box holds exactly that text: sent or queued, it presses nothing', () => {
+  const held = setup(box('ถ่ายใหม่ (แนะนำ)'));
+  assert.equal(held.run('enter', '/dev/ttys023', 'ถ่ายใหม่ (แนะนำ)'), 0);
+  assert.deepEqual(held.typed(), [['enter']]);
+  for (const inside of ['', 'Press up to edit queued messages', 'ถ่ายใหม่ (แนะนำ) and more the owner typed']) {
+    const t = setup(box(inside));
+    assert.equal(t.run('enter', '/dev/ttys023', 'ถ่ายใหม่ (แนะนำ)'), 3, inside);
+    assert.deepEqual(t.typed(), []);
+  }
+});
+
+// Screens as a real Claude Code box drew them in cmux (2026-11-04), cut to 60 columns.
+const RULE60 = '─'.repeat(60);
+const LONG = 'คำตอบทุกข้อ (2): 1. การ์ด คำถามเดิม → ให้ผมแก้ map.mjs ;; 2. การ์ด @worker หลายบรรทัดถึง worker ใน Terminal → รวมบรรทัด';
+test('boxHolds: a wrapped answer (split inside a Thai word), a multi-line paste and a paste placeholder count; anything else does not', async () => {
+  const { boxHolds } = await import('../mods/lib/box.mjs');
+  const screen = (...inside) => ['output', RULE60, ...inside, RULE60, '  ⏸ plan mode on'].join('\n');
+  const cut = 70;
+  assert.equal(boxHolds(screen(`❯ ${LONG.slice(0, cut)}`, `  ${LONG.slice(cut)}`), LONG), true, 'wrapped inside a word');
+  assert.equal(boxHolds(screen('❯ merge ก่อน                    ', '  แล้วลบ branch', '  เสร็จแล้วบอก'), 'merge ก่อน\nแล้วลบ branch\nเสร็จแล้วบอก'), true);
+  assert.equal(boxHolds(screen('❯ [Pasted text #1]'), LONG), true);
+  assert.equal(boxHolds(screen('❯ [Pasted text #2 +3 lines]'), 'a\nb\nc\nd'), true);
+  for (const inside of ['', 'Try "fix lint errors"', 'Press up to edit queued messages', `${LONG} และอีกนิด`, '[Pasted text #1] and more']) {
+    assert.equal(boxHolds(screen(`❯ ${inside}`), LONG), false, inside);
+  }
+  assert.equal(boxHolds(`${RULE60}\n❯ ${LONG}`, LONG), false, 'no rule closes the box');
+  assert.equal(boxHolds(screen(`❯ ${LONG}`), '  '), false);
+});
+
+test('enter with a text presses into a wrapped box that holds that answer', () => {
+  const t = setup(['out', '─'.repeat(40), `❯ ${LONG.slice(0, 50)}`, `  ${LONG.slice(50)}`, '─'.repeat(40), '  ⏵⏵ bypass permissions on'].join('\n'));
+  assert.equal(t.run('enter', '/dev/ttys023', LONG), 0);
+  assert.deepEqual(t.typed(), [['enter']]);
+});
+
+test('open runs the line in a new Terminal window in its folder, in front; a relative folder or an empty line opens nothing', () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\nprintf '%s\\n' "$@" > "$(dirname "$0")/argv"\n`);
+  chmodSync(join(dir, 'osascript'), 0o755);
+  const open = (...args) => run('skills/master/scripts/terminal.mjs', { args: ['open', ...args], env: { HOME: dir, ONSCOPE_OSASCRIPT: join(dir, 'osascript') } }).code;
+  assert.equal(open('/work/my repo', "'claude' --resume 'abc'"), 0);
+  const argv = readFileSync(join(dir, 'argv'), 'utf8').split('\n');
+  assert.ok(argv.some((a) => a.includes('quoted form of (item 1 of argv)')));
+  assert.ok(argv.includes('tell application "Terminal" to activate'));
+  assert.deepEqual(argv.slice(-3, -1), ['/work/my repo', "'claude' --resume 'abc'"]);
+  assert.equal(open('work', 'claude'), 1);
+  assert.equal(open('/work', ' '), 1);
+});
+
 test('run through a symlinked path, the script still runs (it exited 0 untyped, read as sent)', () => {
   const link = join(tempDir(), 'terminal.mjs');
   symlinkSync(join(ROOT, 'skills', 'master', 'scripts', 'terminal.mjs'), link);

@@ -135,6 +135,23 @@ test('thread --waiting takes every open question at once, joined by ;; on the on
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
 });
 
+test('thread --waiting stamps waiting_at to the millisecond each time, the same words too; other edits leave it', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const at = () => /^waiting_at: (.*)$/m.exec(readFileSync(dom('threads', 'bots.md'), 'utf8'))?.[1];
+  const before = Date.now();
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'push? [push | wait]', '--session', 'sess-t']);
+  const first = at();
+  assert.match(first, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.ok(Date.parse(first) >= before - 1);
+  ok(['thread', 'shop-demo', 'bots', '--next', 'pushing', '--session', 'sess-t']);
+  assert.equal(at(), first, 'a Next alone is no new ask');
+  const t0 = Date.now();
+  while (Date.now() === t0);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'push? [push | wait]', '--session', 'sess-t']);
+  assert.ok(Date.parse(at()) > Date.parse(first), 'the same question written again is stamped again');
+});
+
 test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
   const { map, ok, dom } = setup();
   ok(['init', 'shop-demo']);

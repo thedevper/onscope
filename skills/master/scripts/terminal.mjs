@@ -2,7 +2,7 @@
 // Typing into a session that runs in a macOS Terminal.app tab, found by its tty (the master pane's way to a
 // worker outside cmux; owner 2026-11-04):
 //   node terminal.mjs send <tty> <text>   type a one-line text and press Enter, only into an empty prompt box
-//   node terminal.mjs enter <tty>         press Enter again
+//   node terminal.mjs enter <tty> [text]  press Enter again (with text: only while the box holds that text)
 //   node terminal.mjs focus <tty>         bring that tab to the front
 // Exit codes: 0 done, 2 no Terminal tab has that tty, 3 the prompt box holds a draft (or is not Claude Code's),
 // 4 typed (or maybe typed) but not sent, 5 the text holds a line break or another control character (Terminal
@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { draftOf } from './cmux.mjs';
+import { boxHolds } from '../../../mods/lib/box.mjs';
 
 // osascript, shared with worker.mjs's Terminal window; none off macOS. ONSCOPE_OSASCRIPT and ONSCOPE_PS are
 // test-only seams (the tests' fakes); nothing else sets them.
@@ -61,7 +62,14 @@ function boxed(screen, below = true) {
   return i > 0 && RULE.test(lines[i - 1]) && (!below || RULE.test(lines[i + 1] ?? ''));
 }
 
+export function openWindow(cwd, line, focus = true) {
+  if (!OSA || !cwd?.startsWith('/') || !line?.trim()) return false;
+  const script = ['on run argv', 'tell application "Terminal" to do script ("cd " & quoted form of (item 1 of argv) & " && " & (item 2 of argv))', ...(focus ? ['tell application "Terminal" to activate'] : []), 'end run'];
+  return osascript(script, [cwd, line], 15000).status === 0;
+}
+
 export function run(cmd, tty, text) {
+  if (cmd === 'open') return openWindow(tty, text) ? 0 : 1;
   if (!/^\/dev\/ttys?\d+$/.test(tty ?? '')) return 1;
   if (cmd === 'focus') return osa(cmd, tty).code;
   if (cmd === 'send' && (!text?.trim() || CONTROL.test(text))) return text?.trim() ? 5 : 1;
@@ -77,6 +85,7 @@ export function run(cmd, tty, text) {
   if (!claudeInFront(tty)) return 3;
   // An answer left in the box may wrap below the prompt line, so Enter needs only the rule above it.
   if (!boxed(screen, cmd === 'send')) return 3;
+  if (cmd === 'enter' && text !== undefined && !boxHolds(screen, text)) return 3;
   if (cmd === 'enter') return osa('enter', tty).code;
   // A message already queued while the worker is busy leaves this hint in the box, not a draft.
   if (!['', 'Press up to edit queued messages'].includes(draftOf(screen))) return 3;

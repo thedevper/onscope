@@ -1,13 +1,12 @@
 // cmux and tmux ids read off a process, with no I/O: shared by cmux.mjs and the master pane
 // (mods/master-pane.tsx), which each run ps and cmux their own way.
 export const CMUX_ID = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
-// `ps -E` output without its leading command line (kept whole when it does not start with it).
-export const envPart = (command, withEnv) => (command && withEnv.startsWith(command) ? withEnv.slice(command.length).trim() : withEnv);
 // The last NAME=value word of an environment text (in `ps -E` output the environment follows the arguments).
 export const lastOf = (env, name) => [...String(env).matchAll(new RegExp(`(?:^|\\s)${name}=(\\S*)`, 'g'))].at(-1)?.[1];
 const id = (s) => (CMUX_ID.test(s ?? '') ? s : undefined);
-// A macOS Terminal.app tab: whatever cmux ids it carries came from where it was opened, not from its own tab.
-export const inTerminalApp = (env) => lastOf(env, 'TERM_PROGRAM') === 'Apple_Terminal';
+// In cmux's own terminal: cmux's bundle id, and TERM_PROGRAM ghostty (as Ghostty.app's, which has its own bundle
+// id). Another terminal opened from cmux, or a tmux pane, may carry inherited cmux ids that are another session's.
+export const inCmux = (env) => lastOf(env, '__CFBundleIdentifier') === 'com.cmuxterm.app' && lastOf(env, 'TERM_PROGRAM') === 'ghostty';
 // The surface the environment names: its last CMUX_SURFACE_ID (a nested shell sets it again).
 export const surfaceIn = (env) => id(lastOf(env, 'CMUX_SURFACE_ID'));
 // One that `cmux new-workspace --command` started has none, but CMUX_CLAUDE_WRAPPER_SHIM_ROOT ends in it.

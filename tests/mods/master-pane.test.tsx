@@ -61,6 +61,7 @@ const threads = () => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page'), mtimeMs: NOW - 60_000 },
 })
 
+const CMUX_APP = 'com.cmuxterm.app'
 const WS = '9A8ED0B5-0174-4BF9-9EA2-574056C5C164'
 const SURF = '0DF315B9-DD55-4388-8579-18885DED5E65'
 const AGENTS = [
@@ -68,9 +69,11 @@ const AGENTS = [
   { pid: 12, id: 'a2', cwd: '/work/shop-demo-web-workers/worker-3', kind: 'background', startedAt: NOW - 1_800_000, sessionId: 'sess-w3', name: 'worker-3', status: 'busy', state: 'working' },
 ]
 
+const bytes = (t: string) => new TextEncoder().encode(t)
+
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean; cmuxEnv?: string; panels?: string; parents?: string; cmdWords?: string } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean | string; cmuxEnv?: string; termOpen?: number; screen?: string; cmuxHangs?: boolean; surfaceEnv?: string; panels?: string; parents?: string } = {}) {
   const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -148,6 +151,8 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   on('fs.stat', (_, e) => {
     stats.push(e.path)
     const f = files[e.path]
+    // A running worker's transcript (live.transcript): its size in bytes, for the offset an answer is read from.
+    if (!f && /\/projects\/[^/]+\/[^/]+\.jsonl$/.test(e.path) && live.transcript !== undefined) return { value: { kind: 'file', size: bytes(live.transcript).length, mtimeMs: NOW, isLink: false } } as never
     if (!f) throw new Error(`ENOENT ${e.path}`)
     return { value: { kind: 'file', size: 'text' in f ? f.text.length : 1, mtimeMs: f.mtimeMs, isLink: false } } as never
   })
@@ -189,19 +194,20 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     }
     // A worker in a Terminal.app tab, opened from inside cmux: it carries cmux's ids (the master's), but
     // TERM_PROGRAM, last, is Terminal's. terminal.mjs answers with o.terminal for a send.
-    if (e.argv[0] === '/bin/ps' && o.terminal !== undefined && ['11', '12'].includes(e.argv.at(-1) ?? '')) {
-      const out = e.argv[1] === '-E' ? `claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=ghostty TERM_PROGRAM=Apple_Terminal\n` : `${o.tty ?? 'ttys023'}\n`
+    if (e.argv[0] === '/bin/ps' && o.terminal !== undefined && !o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) {
+      const out = `${o.tty ?? 'ttys023'} claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=ghostty __CFBundleIdentifier=${CMUX_APP} TERM_PROGRAM=Apple_Terminal __CFBundleIdentifier=com.apple.Terminal\n`
       return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
     }
-    if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : 0, stdout: '', stderr: '' } } as never
+    if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : e.argv[2] === 'open' ? o.termOpen ?? 1 : 0, stdout: '', stderr: '' } } as never
     // A worker in tmux: the cmux ids in its environment came from the tmux server's global environment.
-    if (e.argv[0] === '/bin/ps' && o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: e.argv[1] !== '-E' ? 'ttys031\n' : `claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3\n`, stderr: '' } } as never
-    // A worker running in cmux: its process environment, after its command line, names its workspace and surface.
-    const cmdLine = `claude --name CMUX_WORKSPACE_ID=fake${o.cmdWords ? ` ${o.cmdWords}` : ''}`
-    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-ww' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${cmdLine}\n`, stderr: '' } } as never
-    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${cmdLine} PATH=/bin CMUX_WORKSPACE_ID=${WS} ${o.cmuxEnv ?? `CMUX_SURFACE_ID=${SURF}`}\n`, stderr: '' } } as never
+    if (e.argv[0] === '/bin/ps' && o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `ttys031 claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal __CFBundleIdentifier=com.apple.Terminal ${o.tmux === true ? 'TERM_PROGRAM=tmux TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3' : o.tmux}\n`, stderr: '' } } as never
+    // A worker running in cmux: its process environment names its workspace and surface.
+    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${o.cmuxEnv ? 'ttys040' : '??'} claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} ${o.surfaceEnv ?? `CMUX_SURFACE_ID=${SURF}`} TERM_PROGRAM=ghostty __CFBundleIdentifier=${CMUX_APP}${o.cmuxEnv ? ` ${o.cmuxEnv}` : ''}\n`, stderr: '' } } as never
+    // `ps -A -o pid=,ppid=` (o.parents) and `cmux list-panels` (o.panels; refused when not given).
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && o.parents !== undefined) return { value: { exitCode: 0, stdout: o.parents, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv.includes('list-panels') && o.cmux) return { value: { exitCode: o.panels === undefined ? 1 : 0, stdout: o.panels ?? '', stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'read-screen' && o.cmux) return { value: { exitCode: 0, stdout: o.screen ?? '', stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
@@ -209,7 +215,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       const m = f && 'text' in f ? /"cwd":"[^"]*"/.exec(f.text) : null
       return { value: m ? { exitCode: 0, stdout: `${m[0]}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
     }
-    if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: live.transcript, stderr: '' } } as never
+    if (e.argv[0] === '/bin/dd') {
+      const arg = (k: string) => e.argv.find(a => a.startsWith(`${k}=`))?.slice(k.length + 1) ?? ''
+      const bs = Number(arg('bs'))
+      const out = live.transcript === undefined ? undefined : bytes(live.transcript).slice(Number(arg('skip')) * bs, (Number(arg('skip')) + Number(arg('count'))) * bs)
+      return { value: out === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(out), stderr: '' } } as never
+    }
+    if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(bytes(live.transcript).slice(-Number(e.argv[2]))), stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--bind')) return { value: { exitCode: 0, stdout: 'bound', stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
     if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
@@ -640,7 +652,9 @@ test('a worker in a Terminal.app tab gets the answer typed into its tab by tty, 
   await ui.press({ key: 'ans-worker-3-other' })
   expect(term('focus')).toEqual([['focus', '/dev/ttys023']])
   await ui.press({ key: 'resend-worker-3' })
-  expect(term('enter')).toEqual([['enter', '/dev/ttys023']])
+  // At 2 s the one automatic Enter, only while the box holds the answer (terminal.mjs enter <tty> <text>);
+  // then ส่งซ้ำ's plain Enter.
+  expect(term('enter')).toEqual([['enter', '/dev/ttys023', 'ถ่ายใหม่'], ['enter', '/dev/ttys023']])
   expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
   expect(w.sends).toEqual([])
   await ui.unmount()
@@ -754,13 +768,152 @@ test('an answered question comes back until the answer is in the worker transcri
   await w.clock.advance(6_000)
   ui = await $.ui.mount(pane('terminal'))
   expect(await shown()).toEqual([])
-  const reads = w.runs.filter(r => r[0] === '/usr/bin/tail').length
+  const reads = w.runs.filter(r => r[0] === '/bin/dd').length
   await ui.unmount()
   await w.clock.advance(60_000)
   ui = await $.ui.mount(pane('terminal'))
   expect(await shown()).toEqual([])
-  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').length).toBe(reads) // seen: never read for it again
+  expect(w.runs.filter(r => r[0] === '/bin/dd').length).toBe(reads) // seen: never read for it again
   await ui.unmount()
+})
+
+test('an answer not found is looked for at 2 s (the automatic Enter), then 5 s, and again after 10, 20, 40 s, then every 60 s: one tail per worker per look, ส่งซ้ำ starts over', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true })
+  w.live.transcript = ''
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-1-0' }) // both answers go in one message, under two keys
+  await ui.unmount()
+  const tails = () => w.runs.filter(r => r[0] === '/bin/dd').length
+  const readsAt: number[] = []
+  for (let s = 1; s <= 200; s++) {
+    const before = tails()
+    await w.clock.advance(1_000)
+    if (tails() > before) readsAt.push(s)
+    expect(tails() - before).toBeLessThanOrEqual(1)
+  }
+  expect(readsAt).toEqual([2, 5, 15, 35, 75, 135, 195])
+  const again = await $.ui.mount(pane('terminal'))
+  await again.press({ key: 'resend-worker-3' })
+  await again.unmount()
+  const before = tails()
+  await w.clock.advance(5_500)
+  expect(tails()).toBe(before + 1)
+})
+
+const BOX = (inside: string) => ['some output', '─'.repeat(40), `❯ ${inside}`, '─'.repeat(40), '  ⏵⏵ bypass permissions on'].join('\n')
+
+test('2 s after a send not yet in the transcript, Enter is pressed once by itself, only while the box still holds the answer', async ($, on) => {
+  const opts: { cmux: boolean; screen?: string } = { cmux: true, screen: BOX('รอก่อน') }
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, opts)
+  w.live.transcript = ''
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  const enters = () => w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key').length
+  expect(enters()).toBe(1) // the send's own
+  await w.clock.advance(1_000)
+  expect(enters()).toBe(1)
+  await w.clock.advance(1_500)
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'read-screen')).toEqual([['cmux', 'read-screen', '--workspace', WS, '--surface', SURF]])
+  expect(enters()).toBe(2)
+  await w.clock.advance(120_000)
+  expect(enters()).toBe(2) // once per answer
+  await ui.unmount()
+})
+
+test('a combined answer, one message under several questions, gets one automatic Enter, not one per question', async ($, on) => {
+  const opts: { cmux: boolean; screen?: string } = { cmux: true }
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; push branch ขึ้น origin [push | ไม่ push]') }, opts)
+  w.live.transcript = ''
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  const sent = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1) ?? ''
+  opts.screen = BOX(sent)
+  await w.clock.advance(3_000)
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key')).toHaveLength(2) // the send's own, then one
+  await ui.unmount()
+})
+
+for (const [why, screen] of [['already sent (empty box)', BOX('')], ['queued', BOX('Press up to edit queued messages')], ['the owner typed more', BOX('รอก่อน แล้วก็')]] as const) {
+  test(`no automatic Enter when the answer has left the box: ${why}`, async ($, on) => {
+    const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, screen })
+    w.live.transcript = ''
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-1' })
+    await w.clock.advance(3_000)
+    expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key')).toHaveLength(1)
+    await ui.unmount()
+  })
+}
+
+test('an answer found at 2 s gets no extra Enter and its question stays away', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, screen: BOX('รอก่อน') })
+  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(70_000)
+  expect(w.runs.filter(r => r[0] === 'cmux' && (r[1] === 'send-key' || r[1] === 'read-screen'))).toHaveLength(1)
+  expect(w.runs.filter(r => r[0] === '/bin/dd')).toHaveLength(1)
+  expect(await texts(ui)).not.toContain('push ได้ไหม')
+  await ui.unmount()
+})
+
+test('a question its thread writes again (waiting_at) after the answer landed is asked again; a later Next alone does not', async ($, on) => {
+  const q = 'push ได้ไหม [push เลย | รอก่อน]'
+  const path = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const write = (askedAt: number, mtimeMs: number, next = 'Wire the approve button.') => {
+    w.files[path] = { text: thread('thread:checkout', 'new checkout page', q).replace('waiting_on_owner:', `waiting_at: ${new Date(askedAt).toISOString()}\nwaiting_on_owner:`).replace('Wire the approve button.', next), mtimeMs }
+  }
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  write(NOW - 60_000, NOW - 60_000)
+  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(3_000)
+  await ui.unmount()
+  // The worker updates its Next: the question line is as it was, so it stays answered.
+  write(NOW - 60_000, NOW + 10_000, 'Pushing now.')
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('push ได้ไหม')
+  await ui.unmount()
+  // It writes the same question again: asked again, with its buttons.
+  write(NOW + 20_000, NOW + 20_000)
+  await w.clock.advance(2_000)
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('ans-worker-3-1')
+  await ui.unmount()
+})
+
+test('an answer is looked for from where the transcript ended at the send: one that a busy worker buried under 4 MB is still found', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true })
+  const line = (o: unknown) => JSON.stringify(o)
+  const at = (ms: number) => new Date(NOW + ms).toISOString()
+  w.live.transcript = `${line({ type: 'user', timestamp: at(-60_000), message: { content: 'x'.repeat(200_000) } })}\n`
+  const size = bytes(w.live.transcript).length
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.unmount()
+  // Queued while the worker was busy, then 4 MB of its work: a 3 MB tail no longer holds the answer.
+  w.live.transcript += `${line({ type: 'queue-operation', operation: 'enqueue', timestamp: at(1_000), content: 'รอก่อน' })}\n`
+  for (let i = 0; i < 40; i++) w.live.transcript += `${line({ type: 'assistant', timestamp: at(2_000 + i), message: { content: [{ type: 'text', text: 'y'.repeat(100_000) }] } })}\n`
+  await w.clock.advance(6_000)
+  const dd = w.runs.filter(r => r[0] === '/bin/dd')
+  expect(dd.length).toBeGreaterThan(0)
+  expect(dd[0]).toContain(`skip=${Math.floor(size / 65_536)}`)
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail')).toEqual([])
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).not.toContain('ยังไม่ถึง')
+  await again.unmount()
 })
 
 // A long paste is kept in the transcript wrapped in <pasted_content id="…">; it still counts as delivered.
@@ -911,6 +1064,33 @@ test('reopen outside cmux copies a line whose folder stays one quoted word', asy
   await ui.press({ key: 'reopen-thread:old' })
   // A bare claude (no ONSCOPE_CLAUDE) may be a shell alias: the shell assignment, not env.
   expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
+  await ui.unmount()
+})
+
+test('reopen refused by cmux (a master in local-tmux) opens a Terminal window instead and says why', async ($, on) => {
+  const w = world(on, closedSession('/work/old'), { termOpen: 0 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  const open = w.runs.filter(r => r[0] === 'node' && r[2] === 'open').map(r => r.slice(2))
+  expect(open).toHaveLength(1)
+  expect(open[0]?.slice(0, 2)).toEqual(['open', '/work/old'])
+  expect(open[0]?.[2]).toMatch(/^CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/cmux ไม่ยอมเปิด \(not found\) จึงเปิด session sess-gon กลับมาในหน้าต่าง Terminal ใหม่ \(\/work\/old\)/)
+  // A second press within the minute opens nothing more.
+  await ui.press({ key: 'reopen-thread:old' })
+  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'open')).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('reopen cut off by its own timeout opens no Terminal window: cmux may still be opening it', async ($, on) => {
+  const w = world(on, closedSession('/work/old'), { cmux: true, cmuxHangs: true, termOpen: 0 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'open')).toEqual([])
+  expect(w.copies.at(-1)).toMatch(/--resume 'sess-gone'$/)
   await ui.unmount()
 })
 
@@ -1074,114 +1254,12 @@ test('เปิด session switches cmux to the worker workspace and surface, re
   expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
   await ui.press({ key: 'open-worker-2' })
   expect(w.runs.filter(r => r[0] === '/bin/ps' || r[0] === 'cmux')).toEqual([
-    ['/bin/ps', '-ww', '-o', 'command=', '-p', '11'],
-    ['/bin/ps', '-E', '-ww', '-o', 'command=', '-p', '11'],
+    ['/bin/ps', '-E', '-ww', '-o', 'tty=,command=', '-p', '11'],
     ['cmux', 'select-workspace', '--workspace', WS],
     ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
   ])
   expect(w.copies).toEqual([])
   expect(w.decisions()).toEqual({})
-  await ui.unmount()
-})
-
-// A session started by `cmux new-workspace --command` (a worker start, เปิดกลับมา, a resume after a cmux
-// restart) carries its workspace and the wrapper shim root, but no CMUX_SURFACE_ID.
-const SHIM = '2B2B2B2B-0000-0000-0000-000000000000'
-const SHIM_ENV = `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${SHIM}`
-const LIST = ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS]
-const TWO = JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: SHIM, type: 'terminal' }] })
-test('a worker with no CMUX_SURFACE_ID is reached by the surface its shim root names, once its workspace lists it', async ($, on) => {
-  const at = ['--workspace', WS, '--surface', SHIM]
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV, panels: TWO })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ['cmux', 'send', ...at, '--paste', '--', 'รอก่อน'], ['cmux', 'send-key', ...at, 'Enter']])
-  expect(w.copies).toEqual([])
-  await ui.unmount()
-})
-
-test('a cmux id written in a worker\'s command line is not read as its environment', async ($, on) => {
-  const at = ['--workspace', WS, '--surface', SHIM]
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV, panels: TWO, cmdWords: `CMUX_SURFACE_ID=${SURF}` })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ['cmux', 'send', ...at, '--paste', '--', 'รอก่อน'], ['cmux', 'send-key', ...at, 'Enter']])
-  await ui.unmount()
-})
-
-test('a shim root its workspace does not list (inherited from elsewhere) reaches nothing: the choice is copied', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: SHIM_ENV,
-    panels: JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal' }] }) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-test('a worker with no surface id at all: the workspace\'s one terminal, by cmux list-panels', async ($, on) => {
-  const panels = (...s: object[]) => JSON.stringify({ surfaces: s })
-  const one = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'PATH=/bin',
-    panels: panels({ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal', dock_scope: 'global' }) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(one.runs.filter(r => r[0] === 'cmux')).toEqual([
-    ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS],
-    ['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'รอก่อน'],
-    ['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter'],
-  ])
-  await ui.unmount()
-})
-
-test('a worker whose workspace has two terminals and no surface id gets nothing typed: the choice is copied', async ($, on) => {
-  const two = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'PATH=/bin',
-    panels: JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: '3C3C3C3C-0000-0000-0000-000000000000', type: 'terminal' }] }) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(two.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([])
-  expect(two.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-// A master in tmux starts a worker with `cmux new-workspace --command`: the worker inherits TMUX, but cmux
-// runs it (12 -> 41 fish -> 30 login -> 20 cmux), not the tmux server 99.
-test('a worker that inherited TMUX but runs in cmux is reached by its own surface', async ($, on) => {
-  const env = `${SHIM_ENV} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%0`
-  const cmuxRun = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: env, panels: TWO, parents: '   12    41\n   41    30\n   30    20\n   20     1\n   99     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(cmuxRun.runs.filter(r => r[0] === 'cmux')).toEqual([
-    LIST,
-    ['cmux', 'send', '--workspace', WS, '--surface', SHIM, '--paste', '--', 'รอก่อน'],
-    ['cmux', 'send-key', '--workspace', WS, '--surface', SHIM, 'Enter'],
-  ])
-  await ui.unmount()
-})
-
-const IN_TMUX = `CMUX_SURFACE_ID=${SURF} TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%3`
-test('a worker whose ancestor is the tmux server named in TMUX gets nothing typed: the choice is copied', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: IN_TMUX, parents: '   12    40\n   40    99\n   99     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-test('a worker with TMUX whose ancestry ps cannot tell counts as in tmux: nothing typed', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: IN_TMUX, parents: '   11     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
   await ui.unmount()
 })
 
@@ -1195,6 +1273,125 @@ test('a worker in tmux is never reached by the cmux ids or the tty it carries: t
   expect(w.copies).toEqual(['รอก่อน'])
   await ui.press({ key: 'open-worker-3' })
   expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  await ui.unmount()
+})
+
+// iTerm2, WezTerm or a Ghostty.app started from a shell inside cmux inherit the master's cmux ids; their own
+// TERM_PROGRAM or app id comes after them in the environment.
+for (const [name, env] of [['iTerm2', 'TERM_PROGRAM=iTerm.app __CFBundleIdentifier=com.googlecode.iterm2'], ['WezTerm', 'TERM_PROGRAM=WezTerm'], ['Ghostty.app', 'TERM_PROGRAM=ghostty __CFBundleIdentifier=com.mitchellh.ghostty']]) {
+  test(`a worker in ${name} started inside cmux is never reached by the cmux ids it inherited: the choice is copied`, async ($, on) => {
+    const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: env })
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-1' })
+    expect(w.runs.filter(r => r[0] === 'cmux' || r.some(x => x.endsWith('/terminal.mjs')))).toEqual([])
+    expect(w.runs.filter(r => r[0] === '/bin/ps')).toHaveLength(1) // one ps per locate
+    expect(w.copies).toEqual(['รอก่อน'])
+    expect(w.toasts.at(-1)).toMatch(/หา session ของ worker-3 ไม่เจอ/)
+    await ui.unmount()
+  })
+}
+
+// The environment of a live Terminal worker (2026-11-04): the shell that opened its window ran in cmux's
+// local-tmux, so TMUX and TMUX_PANE leaked into it; its terminal is still Terminal.app.
+test('a Terminal worker carrying a TMUX leaked from the shell that opened it is still reached by its tty', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, terminal: 0, tmux: 'TMUX=/private/tmp/cmux/local-tmux/server.sock,4242,0 TMUX_PANE=%0' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'send').map(r => r.slice(2))).toEqual([['send', '/dev/ttys031', 'รอก่อน']])
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  await ui.unmount()
+})
+
+// A tmux older than 3.2 sets no TERM_PROGRAM: its pane keeps cmux's, and TMUX alone says it is tmux.
+test('a worker in an old tmux inside cmux (TERM_PROGRAM still ghostty) is never reached by the cmux ids', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+// A session started by `cmux new-workspace --command` (a worker start, เปิดกลับมา, a resume after a cmux
+// restart) carries its workspace and the wrapper shim root, but no CMUX_SURFACE_ID.
+const SHIM = '2B2B2B2B-0000-0000-0000-000000000000'
+const SHIM_ENV = `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${SHIM}`
+const LIST = ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS]
+const panels = (...ids: string[]) => JSON.stringify({ surfaces: [...ids.map(id => ({ id, type: 'terminal' })), { id: '4D4D4D4D-0000-0000-0000-000000000000', type: 'terminal', dock_scope: 'global' }] })
+const sentTo = (panel: string, text: string) => [['cmux', 'send', '--workspace', WS, '--surface', panel, '--paste', '--', text], ['cmux', 'send-key', '--workspace', WS, '--surface', panel, 'Enter']]
+const asked = () => ({ ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
+
+test('a worker with no CMUX_SURFACE_ID is reached by the surface its shim root names, once its workspace lists it', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, panels: panels(SURF, SHIM) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SHIM, 'รอก่อน')])
+  expect(w.copies).toEqual([])
+  await ui.unmount()
+})
+
+test('a shim root its workspace does not list (inherited from elsewhere) reaches nothing, even a workspace\'s one terminal', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, panels: panels(SURF) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+test('a worker with no surface id at all: the workspace\'s one terminal, by cmux list-panels (the dock is not the workspace\'s)', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, surfaceEnv: 'PATH=/bin', panels: panels(SURF) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SURF, 'รอก่อน')])
+  await ui.unmount()
+})
+
+test('a worker with no surface id in a workspace of two terminals gets nothing typed: the choice is copied', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, surfaceEnv: 'PATH=/bin', panels: panels(SURF, SHIM) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+// A master in tmux starts a worker with `cmux new-workspace --command`: the worker inherits TMUX, but cmux
+// runs it (12 -> 41 fish -> 30 login -> 20 cmux), not the tmux server 99.
+const TMUX_99 = 'TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%0'
+test('a worker that inherited TMUX but runs in cmux is reached by its own surface', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, cmuxEnv: TMUX_99, panels: panels(SURF, SHIM), parents: '   12    41\n   41    30\n   30    20\n   20     1\n   99     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SHIM, 'รอก่อน')])
+  await ui.unmount()
+})
+
+test('a worker whose ancestor is the tmux server named in TMUX gets nothing typed: the choice is copied', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, cmuxEnv: TMUX_99, parents: '   12    40\n   40    99\n   99     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
+  await ui.unmount()
+})
+
+test('a worker with TMUX whose ancestry ps cannot tell counts as in tmux: nothing typed', async ($, on) => {
+  const w = world(on, asked(), { cmux: true, cmuxEnv: TMUX_99, parents: '   11     1\n' })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(w.copies).toEqual(['รอก่อน'])
   await ui.unmount()
 })
 
@@ -2053,6 +2250,85 @@ test('a worker left with session null while a session of its name runs gets a �
   expect(w.runs.find(r => r.includes('--bind'))?.slice(-2)).toEqual(['--bind', 'worker-2'])
   expect(w.toasts.at(-1)).toMatch(/ผูก worker-2 กับ session ที่รันอยู่แล้ว/)
   await ui.unmount()
+})
+
+test('a @worker reply not in the worker transcript 5 s on shows in รอคุณ with ส่งซ้ำ, ไปดูที่ worker and ทิ้ง, and counts in 🔔', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  w.live.transcript = ''
+  await $.session.start(START)
+  const r = await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+  expect(JSON.stringify(r)).toMatch(/ส่งให้ worker-3 แล้ว/)
+  await w.clock.advance(6_000)
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('⚠ ข้อความ "ใช้ staging ก่อน" ยังไม่ถึง worker-3')
+  await ui.press({ key: 'lost-resend-0' })
+  expect(w.runs.filter(x => x[0] === 'cmux' && x[1] === 'send-key').at(-1)).toEqual(['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter'])
+  await ui.unmount()
+  // Kept across a reload of the store's view: it is in the store.
+  expect(JSON.stringify(w.store.get('masterPaneReplies'))).toContain('ใช้ staging ก่อน')
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'lost-drop-0' })
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง worker-3')
+  await ui.unmount()
+  await w.clock.advance(2_000)
+  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
+})
+
+test('a lost @worker reply: ไปดูที่ worker switches there; a worker gone from workers.json takes its lost reply with it', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  w.live.transcript = ''
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+  await w.clock.advance(6_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'lost-open-0' })
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'select-workspace')).toEqual([['cmux', 'select-workspace', '--workspace', WS]])
+  await ui.unmount()
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  Object.assign(w.files, workers(list))
+  await w.clock.advance(2_000)
+  expect(w.store.get('masterPaneReplies')).toEqual([])
+  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
+})
+
+test('a @worker reply refused by a draft in the worker box enters the master, and the toast says why', async ($, on) => {
+  const passed: string[] = []
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true, promptDraft: true })
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+  expect(passed).toEqual(['@worker-3 ใช้ staging ก่อน'])
+  expect(w.toasts.at(-1)).toBe('onscope: ส่งตรงเข้า worker-3 ไม่ได้ (มีข้อความค้างในช่องพิมพ์?) ให้ master ส่งต่อแทน')
+  expect(w.store.get('masterPaneReplies')).toBeUndefined()
+})
+
+test('a @worker reply found in the worker transcript leaves no line in รอคุณ', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  w.live.transcript = JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date(NOW + 100).toISOString(), content: 'ใช้ staging ก่อน' })
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+  await w.clock.advance(70_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+  expect(w.store.get('masterPaneReplies')).toEqual([])
+})
+
+test('a multi-line @worker reply to a Terminal worker is joined with ⏎ (a Tab becomes a space) and typed in, with a toast', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { terminal: 0 })
+  await $.session.start(START)
+  const r = await $.prompt.submit({ text: '@worker-3 merge ก่อน\n\tแล้วลบ branch\r\nเสร็จแล้วบอก' })
+  expect(w.runs.filter(x => x[0] === 'node' && x[2] === 'send').map(x => x.slice(2))).toEqual([['send', '/dev/ttys023', 'merge ก่อน ⏎ แล้วลบ branch ⏎ เสร็จแล้วบอก']])
+  expect(JSON.stringify(r)).toMatch(/รวมบรรทัดด้วย ⏎/)
+})
+
+test('a multi-line @worker reply to a cmux worker is pasted as typed', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 merge ก่อน\nแล้วลบ branch' })
+  expect(w.runs.filter(x => x[0] === 'cmux' && x[1] === 'send').at(-1)?.at(-1)).toBe('merge ก่อน\nแล้วลบ branch')
 })
 
 test('a @worker reply that cannot be typed into the worker enters the master as typed, with a toast', async ($, on) => {
