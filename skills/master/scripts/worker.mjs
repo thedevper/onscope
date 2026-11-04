@@ -49,8 +49,6 @@ const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : di
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
 };
-// Shell-quoted for the line a terminal runs (sh, bash, zsh and fish alike).
-
 // A binary this script may run: absolute, executable, and neither it nor its target writable by group or
 // others, nor inside the cwd or TMPDIR.
 function checkTool(name, p) {

@@ -4,12 +4,14 @@ import { readFileSync } from 'node:fs';
 
 const run = (args, input) => spawnSync(process.env.ONSCOPE_CMUX || 'cmux', args, { encoding: 'utf8', timeout: 10000, input, env: { ...process.env, CMUX_QUIET: '1' } });
 
+// A process's environment, NAME=value words joined by spaces. macOS lists it with `ps -E`, after the command
+// line; Linux, which has no -E, keeps it in /proc/<pid>/environ (NUL-separated).
+export function envOf(pid) {
+  try { return readFileSync(`/proc/${Number(pid)}/environ`, 'utf8').replaceAll('\0', ' '); } catch {}
+  return spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+}
 // The cmux surface a process runs in: the last CMUX_SURFACE_ID in its environment (a nested shell sets it again).
-// macOS lists it with `ps -E`; Linux, which has no -E, keeps it in /proc/<pid>/environ (NUL-separated).
-export function surfaceOf(pid) {
-  let env;
-  try { env = readFileSync(`/proc/${Number(pid)}/environ`, 'utf8').replaceAll('\0', ' '); } catch {}
-  env ??= spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '';
+export function surfaceOf(pid, env = envOf(pid)) {
   return [...env.matchAll(/(?:^|\s)CMUX_SURFACE_ID=([0-9A-Fa-f-]{36})(?=\s|$)/g)].at(-1)?.[1];
 }
 

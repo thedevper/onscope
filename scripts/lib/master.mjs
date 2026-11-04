@@ -23,7 +23,7 @@ export const SUGGESTIONS_OFF = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
 // The start of a command line that runs `claude` with suggestions off. An absolute path goes through `env`,
 // which every shell runs (fish before 3.1, csh and nushell have no `VAR=value cmd`); a bare `claude` may be
 // a shell alias or function, which `env` cannot run, so it gets the shell assignment.
-export const claudeNoSuggestions = (claude) => (claude.startsWith('/') ? `env ${SUGGESTIONS_OFF} ${quote(claude)}` : `${SUGGESTIONS_OFF} ${claude}`);
+export const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/') ? `env ${SUGGESTIONS_OFF} ${quote(claude)}` : `${SUGGESTIONS_OFF} ${claude}`);
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).
 export const MASTER_NAME = 'onscope-master';
 // `mode`: permission flags to pass on, from modeFlags (plain words only, so they need no quoting).

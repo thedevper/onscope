@@ -678,7 +678,7 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
   }
   const claude = absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude'
   // Prompt suggestions off, as worker.mjs starts a worker: the pane types into every session it reopens.
-  const line = `${claudeNoSuggestions(claude)} --permission-mode bypassPermissions --resume ${session}`
+  const line = `${claudeNoSuggestions(claude)} --permission-mode bypassPermissions --resume ${quote(session)}`
   const r = cwd ? await $.process.run(['cmux', 'new-workspace', '--cwd', cwd, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
   if (r?.exitCode === 0) {
     reopened.set(session, now)

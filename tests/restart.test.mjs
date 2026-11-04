@@ -13,10 +13,12 @@ test('a worker, or a session that ran with suggestions off, is resumed with them
   const argv = ['claude', '--permission-mode', 'bypassPermissions'];
   const off = (line) => line.startsWith('CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude ');
   const [worker, other] = plan([{ sessionId: 'a', name: 'x', status: 'idle' }, { sessionId: 'b', name: 'y', status: 'idle' }], [{ name: 'refund', session: 'a' }]);
-  assert.ok(off(lineFor(worker, argv, ['PATH=/bin'])), 'a registered worker');
-  assert.ok(off(lineFor(other, argv, ['PATH=/bin', 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false'])), 'a reopened session or an ended worker');
-  assert.ok(lineFor(other, argv, ['PATH=/bin']).startsWith('claude '), 'any other session');
-  assert.match(lineFor(other, argv, []), / --resume b --name 'y'$/);
+  assert.ok(off(lineFor(worker, argv, 'PATH=/bin')), 'a registered worker');
+  assert.ok(off(lineFor(other, argv, 'PATH=/bin CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false')), 'a reopened session or an ended worker');
+  assert.ok(lineFor(other, argv, 'PATH=/bin').startsWith('claude '), 'any other session');
+  assert.match(lineFor(other, argv, ''), / --resume b --name 'y'$/);
+  // Run by an absolute path, it comes back through env, which every shell runs.
+  assert.match(lineFor(worker, ['/opt/bin/claude', '--model', 'opus'], ''), /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/bin\/claude' '--model' 'opus' --resume a /);
 });
 
 test('a worker comes back under its worker name; the master, this session and busy ones are left alone', () => {

@@ -18,11 +18,12 @@ import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
 import { claudeNoSuggestions, MASTER_NAME, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
-import { draftOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
+import { draftOf, envOf, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
 // first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out.
-// `suggestionsOff`: resumed with prompt suggestions off.
+// `suggestionsOff`: resumed with prompt suggestions off, through `env` when the session ran claude by an
+// absolute path (any shell runs that), else by the shell assignment (claude may be an alias).
 export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {}) {
   const keep = [];
   for (let i = 1; i < argv.length; i++) {
@@ -31,12 +32,13 @@ export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {
     else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
     else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
   }
-  return [suggestionsOff ? claudeNoSuggestions('claude') : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
+  const abs = /^\/\S*\/claude$/.test(argv[0] ?? '') ? argv[0] : 'claude';
+  return [suggestionsOff ? claudeNoSuggestions(abs) : 'claude', ...keep.map(quote), '--resume', sessionId, '--name', quote(name)].join(' ');
 }
 
 // The resume line for a planned session: suggestions stay off for a worker, and for a session whose own
-// environment (`env`, its process's) had them off.
-export const lineFor = (s, argv, env) => resumeLine(argv, s.sessionId, s.name, { suggestionsOff: s.worker || env.includes(SUGGESTIONS_OFF) });
+// environment (`env`, its process's, as envOf gives it) had them off.
+export const lineFor = (s, argv, env) => resumeLine(argv, s.sessionId, s.name, { suggestionsOff: s.worker || env.split(/\s+/).includes(SUGGESTIONS_OFF) });
 
 // Which sessions to restart, and why the others are left alone.
 export function plan(sessions, workers, { names = [], self, master } = {}) {
@@ -72,14 +74,6 @@ const argvOf = (pid) => {
   const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
   return (r.stdout ?? '').trim().split(/\s+/);
 };
-// A process's environment as NAME=value words: /proc on Linux; on macOS ps -E prints it after the command.
-const envOf = (pid) => {
-  try {
-    return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
-  } catch {}
-  const r = spawnSync('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-  return (r.stdout ?? '').trim().split(/\s+/);
-};
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -91,11 +85,13 @@ const alive = (pid) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function restart(s) {
-  const surface = surfaceOf(s.pid);
-  if (!surface) return 'skipped: not in a cmux surface';
+  const env = envOf(s.pid);
+  const surface = surfaceOf(s.pid, env);
+  // A Terminal tab: the master stops it and types this line there (skills/master).
+  if (!surface) return `skipped: not in a cmux surface; to restart it, stop it and type in its tab: ${lineFor(s, argvOf(s.pid), env)}`;
   const draft = draftOf(readScreen(surface));
   if (draft === undefined) return 'skipped: its prompt holds a draft of several lines, or could not be read';
-  const line = lineFor(s, argvOf(s.pid), envOf(s.pid));
+  const line = lineFor(s, argvOf(s.pid), env);
   process.kill(s.pid, 'SIGTERM');
   for (let i = 0; i < 16 && alive(s.pid); i++) await sleep(500);
   if (alive(s.pid)) return 'failed: it did not stop';

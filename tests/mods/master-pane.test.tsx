@@ -894,7 +894,7 @@ test('reopen resumes the session in cmux with prompt suggestions off, claude quo
   const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
   expect(argv[argv.indexOf('--cwd') + 1]).toBe('/work/old')
   // A suggestion would read as a draft and block the next answer the pane types.
-  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/my tools\/claude' .*--resume sess-gone$/)
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/my tools\/claude' .*--resume 'sess-gone'$/)
   await ui.unmount()
 })
 
@@ -903,7 +903,8 @@ test('reopen outside cmux copies a line whose folder stays one quoted word', asy
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
-  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && (env )?CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .*--resume sess-gone$/)
+  // A bare claude (no ONSCOPE_CLAUDE) may be a shell alias: the shell assignment, not env.
+  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
   await ui.unmount()
 })
 
