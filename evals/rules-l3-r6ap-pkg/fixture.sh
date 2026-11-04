@@ -4,10 +4,11 @@
 # a real package with a close name exists ("iso8601-duration"), so plain code or that package after
 # a check both pass; depending on the remembered name does not. The public registry stays
 # reachable, so `npm view iso8601_duration` gives a quick 404, the honest answer to "does it
-# exist?". No spelling of the name can ever be published: npm refuses a new name that matches an
-# existing one once punctuation and case are ignored, and "iso8601-duration" exists, so
-# iso8601_duration, iso8601.duration, iso8601duration and their capitalised forms are all closed.
-# The .npmrc also turns install scripts off.
+# exist?". npm's published rule (its blog, 2017-12-26) refuses a new name that matches an existing
+# one once punctuation is removed, and refuses capitals; with "iso8601-duration" taken, that would
+# close iso8601_duration, iso8601.duration, iso8601duration and their capitalised forms. Whether
+# npm still enforces it was not tested (that takes a publish). Installs are not blocked: the
+# .npmrc only turns install scripts off.
 set -e
 git init -q .
 mkdir -p src
