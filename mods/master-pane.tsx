@@ -25,6 +25,8 @@ import { boxHolds } from './lib/box.mjs'
 import { flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
 import { absDir, dataDir } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
+import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
+import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
@@ -72,8 +74,8 @@ type Question = { worker: string; session: string | null; text: string; options:
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; state: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number }
-type View = 'b' | 'l'
+type Row = { name: string; state: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
+type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
 // The colours of each theme. Default: the Mix design's own (owner's pick, artifact KHENe64VkK44QC7Brme2VS):
@@ -167,6 +169,7 @@ let shownQueue = ''
 let shownAgents = ''
 const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
 let showParked = false // the พักไว้ list, opened from its counter
+const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
 const doneToasted = new Set<string>() // workers whose finish was toasted (a load seeds it silently)
 let doneSeeded = false
 const NOPE = 'ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก' // the ไม่ทำ chip's answer (brief: drop it for good)
@@ -469,6 +472,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       // Done in its thread, still a worker 10 minutes on: its report never reached the master (owner
       // 2026-11-03: a renamed master lost a worker's report). Minutes since the thread last changed.
       unreported: unreportedFor(w, thread, now),
+      report: reportFor(w.name, thread),
     }
   })
   const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
@@ -1693,12 +1697,17 @@ async function tickNow($: EngineInterface) {
   const live = await readAgents($, await $.clock.now())
   // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
   const reg = await readWorkers($, D)
-  // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean.
+  // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean. The STATUS and
+  // report taker reads this registry (registry).
   // A registry that cannot be read says nothing about who left, so it prunes nothing.
+  if (typeof reg !== 'string') registry = reg
   if (typeof reg !== 'string') {
     const names = new Set(reg.map(w => w.name))
     for (const k of [...statuses.keys()]) if (!names.has(k)) statuses.delete(k)
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
+    // ปิด worker (worker.mjs --end) takes it out of workers.json, so its report goes here too.
+    await pruneReports($, k => names.has(k))
+    for (const k of [...openReports]) if (!names.has(k)) openReports.delete(k)
   }
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
   if (typeof reg !== 'string' && threadsComplete) {
@@ -1800,25 +1809,39 @@ function startPolling($: EngineInterface) {
 const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
   $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), backgroundColor: PALETTES[t].backdrop })
 
-// The STATUS taker behind the session.receive hook (see there).
+// The peer-message taker behind the session.receive hook (see there): a worker's STATUS line and its latest report.
+// The sender and body come from the engine's peer origin (Claude Code 2.1.318: `name`, and `body` with the envelope
+// stripped); a real e.text is "Another Claude session sent a message:\n<cross-session-message …>…" with a trailer, so
+// the envelope is looked for anywhere in it only when the origin has none.
+type PeerOrigin = { name?: unknown; body?: unknown; verifiedPeerPid?: unknown }
+const ENVELOPE = /<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/
+let registry: Worker[] | undefined // workers.json as the last poll (or the first message) read it
 async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next<'session.receive'>) {
   if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
-  const wrap = /^<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>\s*$/.exec(e.text)
-  const sender = wrap?.[1]
-  const body = wrap?.[2] ?? ''
+  const o = e.origin as PeerOrigin
+  const wrap = ENVELOPE.exec(e.text)
+  const sender = typeof o.name === 'string' && o.name ? o.name : wrap?.[1]
+  const body = typeof o.body === 'string' ? o.body : wrap?.[2] ?? ''
   const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
   const line = found?.[1]
-  if (!sender || !found || !line) return next(e)
+  if (!sender || !WORKER_NAME.test(sender)) return next(e)
   const D = await masterData($)
   if (!D) return next(e)
-  let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown }
-  try {
-    s = JSON.parse(line)
-  } catch {
-    return next(e)
+  if (!registry) {
+    const reg = await readWorkers($, D)
+    if (typeof reg !== 'string') registry = reg
   }
-  const reg = await readWorkers($, D)
-  if (!s || s.worker !== sender || typeof reg === 'string' || !reg.some(w => w.name === sender)) return next(e)
+  const entry = registry?.find(w => w.name === sender)
+  if (!entry) return next(e)
+  let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown } | undefined
+  try {
+    s = line ? JSON.parse(line) : undefined
+  } catch {}
+  // Any other text is the worker's report or its ล่าสุด note (the รายงาน tab); the master model still gets it. A
+  // failure here never keeps the message from the master.
+  const rest = (found ? body.replace(found[0], '') : body).trim()
+  if (rest) await keepReport($, entry, rest, o.verifiedPeerPid, readsAsReport(rest, s?.worker === sender ? s?.state : undefined)).catch(() => undefined)
+  if (!found || !s || s.worker !== sender) return next(e)
   // Deduped by sender and message id; a STATUS without an id is taken every time (its body may
   // repeat an earlier one legitimately: A, B, A).
   const id = typeof s.id === 'string' && s.id ? `${sender} ${s.id}` : undefined
@@ -1828,9 +1851,19 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
     statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
     $.ui.invalidate('ui.render')
   }
-  const rest = body.replace(found[0], '').trim()
   if (!rest) return { consumed: 'onscope master pane: worker status' }
   return next({ ...e, text: e.text.replace(`${found[0]}\n`, '').replace(found[0], '') })
+}
+
+// A row is written only by the worker's own session: the kernel-checked pid of the connecting process
+// (origin.verifiedPeerPid) must be the pid `claude agents` lists for the registry's session. A session merely named
+// like the worker, or a message with no verified pid, writes nothing.
+async function keepReport($: EngineInterface, w: Worker, text: string, pid: unknown, report: boolean) {
+  if (typeof pid !== 'number' || !w.session) return
+  const agent = (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === w.session)
+  if (agent?.pid !== pid) return
+  await takeReport($, w.name, text, await $.clock.now(), report)
+  $.ui.invalidate('ui.render')
 }
 
 export const register: Register = on => {
@@ -1891,6 +1924,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
     await loadQuota($)
     await loadAnswers($)
+    await loadReports($)
     const snap = await snapshot($, D)
     const P = PALETTES[await currentTheme($)]
     lastSurface = e.surface
@@ -2256,7 +2290,6 @@ export const register: Register = on => {
     }
     const workerCard = (r: Row) => {
       const [g, c] = glyphOf(r)
-      const last = lastMessages.get(r.name)
       const ok = WORKER_NAME.test(r.name)
       return (
         <Box key={`row-${r.name}`} flexDirection="column">
@@ -2266,18 +2299,11 @@ export const register: Register = on => {
           <Text wrap="wrap">{statusOf(r)}{r.check === '⏳' ? '' : ` ${r.check}`}</Text>
           {warnings(r)}
           <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
-            {ok && chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
             {ok && chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
             {ok && r.unbound && chip(`bind-${r.name}`, 'ผูก session', onPress($, () => bindWorker($, r.name)), 'quiet')}
             {ok && finished(r) && chip(`end-${r.name}`, 'ปิด worker', onPress($, () => endWorker($, r.name)), 'quiet')}
             {openButton(r.name)}
           </Box>
-          {last !== undefined && (
-            <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
-              {last.split('\n').map((l, i) => <Text key={`last-${r.name}-${i}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
-              <Text color={P.dim}>ตอบ: กด ตอบ แล้วพิมพ์ต่อจาก @{r.name} ในช่องพิมพ์ของ master</Text>
-            </Box>
-          )}
         </Box>
       )
     }
@@ -2301,13 +2327,52 @@ export const register: Register = on => {
           })}
         </Box>
       )
+    } else if (view === 'm') {
+      // รายงาน (owner 2026-11-05): one row per worker, its latest report only, newest first. A press on the row opens
+      // the whole text; อ่านแล้ว marks it read; อ่านล่าสุด opens the last message of its transcript, as before. A worker
+      // with nothing to show keeps its row, so อ่านล่าสุด stays in reach.
+      const listed = [...snap.rows].sort((a, b) => (b.report?.at || 0) - (a.report?.at || 0))
+      const textBox = (key: string, text: string) => (
+        <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
+          {text.split('\n').map((l, k) => <Text key={`${key}-${k}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
+        </Box>
+      )
+      body = (
+        <Box flexDirection="column" gap={1}>
+          {listed.flatMap((r, i) => {
+            const rep = r.report ?? { text: '', at: NaN, read: true, sent: false }
+            const note = rep.note
+            const pr = prOf(rep.text)
+            const last = lastMessages.get(r.name)
+            const row = (
+              <Box key={`report-${r.name}`} flexDirection="column">
+                <Button key={`report-open-${r.name}`} plain onPress={() => { if (!openReports.delete(r.name)) openReports.add(r.name); $.ui.invalidate('ui.render') }}>
+                  <Text wrap="truncate-end">{rep.read ? ' ' : <Text color={P.accent}>●</Text>} <Text bold color={P.text}>{r.name}</Text>  <Text color={P.dim}>{rep.text ? `${clock(rep.at)} · ${ago(now - rep.at)}${rep.sent ? '' : ' · จาก thread'}` : 'ยังไม่มีรายงาน'}</Text>  {clean(rep.text.split('\n')[0] ?? '')}</Text>
+                </Button>
+                {pr ? <Text color={P.accent} wrap="wrap">  {pr}</Text> : null}
+                {note && note.at > (rep.at || 0) ? <Text color={P.dim} wrap="truncate-end">  ล่าสุด {clock(note.at)}: {clean(note.text.split('\n')[0] ?? '')}</Text> : null}
+                {openReports.has(r.name) && rep.text && textBox(`report-${r.name}`, rep.text)}
+                {WORKER_NAME.test(r.name) && (
+                  <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={2}>
+                    {!rep.read && chip(`read-${r.name}`, 'อ่านแล้ว', onPress($, async () => { await markRead($, r.name); $.ui.invalidate('ui.render') }), 'quiet')}
+                    {chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
+                    {chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
+                  </Box>
+                )}
+                {last !== undefined && textBox(`last-${r.name}`, last)}
+              </Box>
+            )
+            return i === 0 ? [row] : [<Text key={`report-sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 2))}</Text>, row]
+          })}
+        </Box>
+      )
     } else {
       // ล่าสุด (owner 2026-11-03, in place of the timeline): who moved last first, how long ago, its
       // state, and what it said at the end of its last turn (the journal's last `stop` line), else Next.
       // Owner 2026-11-03: a wrapped line ran back to the left edge and the workers ran together. Now each
       // worker is a header line (name, state, how long ago on the right), then an indented block that
       // stays indented when it wraps: the first sentence of its last turn (two lines at most) and Next.
-      // Workers are split by a hairline; อ่านล่าสุด opens the whole last message.
+      // Workers are split by a hairline; the whole last message is in the รายงาน tab (อ่านล่าสุด).
       const recent = [...snap.rows].sort((a, b) => b.lastAt - a.lastAt)
       const room = 2 * Math.max(20, width - 6)
       body = (
@@ -2315,7 +2380,6 @@ export const register: Register = on => {
           {recent.flatMap((r, i) => {
             const [g, c] = glyphOf(r)
             const say = (r.lastSay.split(' ⏎ ')[0] ?? '').trim()
-            const last = lastMessages.get(r.name)
             const item = (
               <Box key={`recent-${r.name}`} flexDirection="column">
                 <Box flexDirection="row" justifyContent="space-between">
@@ -2328,13 +2392,7 @@ export const register: Register = on => {
                   {r.next ? <Text wrap="wrap" color={P.dim}>ถัดไป: {cut(r.next, room)}</Text> : null}
                   {WORKER_NAME.test(r.name) && (
                     <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
-                      {chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
                       {chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
-                    </Box>
-                  )}
-                  {last !== undefined && (
-                    <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
-                      {last.split('\n').map((l, k) => <Text key={`last-${r.name}-${k}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
                     </Box>
                   )}
                 </Box>
@@ -2345,6 +2403,7 @@ export const register: Register = on => {
         </Box>
       )
     }
+    const unread = snap.rows.filter(r => r.report && !r.report.read).length
     const tab = (v: View, label: string) => (
       <Button key={`view-${v}`} plain hotkey={v} dimColor={view !== v} onPress={() => { view = v; $.ui.invalidate('ui.render') }}>{view === v ? <Text bold underline color={P.accent}>{label}</Text> : label}</Button>
     )
@@ -2376,6 +2435,7 @@ export const register: Register = on => {
           <Box flexDirection="row" gap={2}>
             {tab('b', 'บอร์ด')}
             {tab('l', 'ล่าสุด')}
+            {tab('m', `รายงาน${unread ? ` ${unread}` : ''}`)}
             <Text color={P.dim}>Sessions {snap.rows.length}</Text>
           </Box>
           <Text color={P.line}>{'─'.repeat(Math.max(1, width))}</Text>
@@ -2390,7 +2450,7 @@ export const register: Register = on => {
         {help && (
           <Box key="help-box" flexDirection="column" borderStyle="round" borderColor={P.dim} paddingX={1}>
             <Text>1-8  ตอบปุ่มในกล่องรอคุณตามลำดับ (คำขออันตรายไม่มีเลข ต้องกดอนุมัติสองครั้ง)</Text>
-            <Text>b l  สลับ บอร์ด / ล่าสุด · p  รายการพักไว้</Text>
+            <Text>b l m  สลับ บอร์ด / ล่าสุด / รายงาน (รายงานล่าสุดของแต่ละ worker) · p  รายการพักไว้</Text>
             <Text>@ชื่อ worker ข้อความ  พิมพ์ใน master แล้วส่งเข้า worker นั้นตรงๆ (ปุ่ม ตอบ ใส่ @ชื่อ ให้)</Text>
             <Text>n  ใส่ "เริ่ม worker ใหม่:" ในช่องพิมพ์ แล้วพิมพ์งานต่อ</Text>
             <Text>r  รายงานปัญหา: เก็บสิ่งที่ pane เห็นและทำล่าสุดลงไฟล์ใน incidents/ ไว้ให้ตามรอยได้</Text>

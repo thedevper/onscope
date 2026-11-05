@@ -43,3 +43,4 @@
 - [ ] 2026-11-05 README.md:40 stat '35 dismissed as not real' predates reported/carded; some may be real. Recount after the master rewrites review-log.jsonl (from: review log outcomes)
 - [ ] 2026-11-05 A question whose text a worker edits takes a new first-seen stamp and moves to the bottom of the รอคุณ box; after a pane reload the order falls back to waiting_at (from master review of #49) (from: C2.1 pane question order)
 - [ ] 2026-11-05 Pane rows, stall checks and the latest-message read match a worker by its registry session only: resolve each worker to its live agent once per poll (id, name, worktree) and use it everywhere, or write a found new session id back to workers.json (from: C1.2 pane session lookup)
+- [ ] 2026-11-05 Pane รายงาน tab: a new worker registered under a just-closed worker's name within one poll inherits its report; key the entry by session id, not name (from: master review of #55)

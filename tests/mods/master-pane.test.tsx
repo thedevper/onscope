@@ -2,6 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { destructive, parseRequest } from '../../mods/lib/requests'
+import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
@@ -974,7 +975,7 @@ test('every open question of a worker shows at once; an answer names its questio
   // worker-2 asks nothing and does nothing: its card is under ว่าง with its Next and its actions.
   expect(await texts(ui)).toMatch(/ว่าง 1[\s\S]*worker-2[\s\S]*Wire the approve button\./)
   const w2 = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /-worker-2$/.test(k ?? ''))
-  expect(w2).toEqual(['last-worker-2', 'reply-worker-2', 'open-worker-2'])
+  expect(w2).toEqual(['reply-worker-2', 'open-worker-2'])
   expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม 2 ข้อ/)
   // A pick is held until every question has one (owner 2026-11-03: the worker started on the first answer).
   await ui.press({ key: 'ans-worker-3-1-0' })
@@ -2637,6 +2638,9 @@ test('อ่านล่าสุด shows the idle worker\'s last message from 
   ].join('\n')
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
+  // It moved into the รายงาน tab (owner 2026-11-05): no longer on the board.
+  expect(await ui.findAll({ key: 'last-worker-2' })).toHaveLength(0)
+  await ui.press({ key: 'view-m' })
   await ui.press({ key: 'last-worker-2' })
   const tail = w.runs.find(r => r[0] === '/usr/bin/tail')
   expect(tail?.at(-1)).toBe(`${CONFIG}/projects/${CLONE.replace(/[^A-Za-z0-9]/g, '-')}/sess-w2.jsonl`)
@@ -2650,6 +2654,175 @@ test('อ่านล่าสุด shows the idle worker\'s last message from 
   w.live.transcript = undefined
   await ui.press({ key: 'last-worker-2' })
   expect(await texts(ui)).toContain('อ่านไม่ได้: ไม่พบ transcript')
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
+// The รายงาน tab (owner 2026-11-05): each worker's latest report only.
+// A peer message as the engine delivers it (Claude Code 2.1.318, as the master's transcript shows it): text has the
+// preamble and the trailer around the envelope; origin has the envelope's name and body and the kernel-checked pid of
+// the connecting process. A worker's own session runs as the pid `claude agents` lists for it (AGENTS: 11, 12).
+const PID: Record<string, number> = { 'worker-2': 11, 'worker-3': 12 }
+const said = (from: string, text: string) => `Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/cc-socks/501.sock" from-name="${from}" from-mode="bypass">\n${text}\n</cross-session-message>\n\nThis came from another Claude session — not typed by your user, but very likely working on their behalf.`
+const peer = (from: string, text: string, pid: number | null | undefined = PID[from]) =>
+  ({ origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/501.sock', name: from, body: text, ...(pid == null ? {} : { verifiedPeerPid: pid }) }, text: said(from, text) }) as never
+const stored = (w: ReturnType<typeof world>) => new Map(w.store.get('masterPaneReports') as [string, { text: string; read: boolean; note?: { text: string } }][] | undefined)
+const DONE = 'ONSCOPE-STATUS {"id":"r1","worker":"worker-3","state":"idle","next":"wait"}\nเสร็จแล้ว PR https://github.com/acme/shop/pull/55\ncoverage: ทุกข้อ'
+
+test('a newer report replaces the older one; the row shows its time and PR link, a press opens it, อ่านแล้ว clears the unread count', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  // The master model still gets every report.
+  expect(await $.session.receive(peer('worker-3', 'เสร็จครึ่งแรก'))).toMatchObject({ text: expect.stringContaining('เสร็จครึ่งแรก') })
+  await w.clock.advance(60_000)
+  await $.session.receive(peer('worker-3', DONE))
+  // Not a registered worker: no report.
+  await $.session.receive(peer('stranger', 'เสร็จแล้ว', 13))
+  expect([...stored(w).keys()]).toEqual(['worker-3'])
+  expect(stored(w).get('worker-3')?.text).not.toContain('ONSCOPE-STATUS')
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'view-m')).toContain('รายงาน 1')
+  await ui.press({ key: 'view-m' })
+  const all = await texts(ui)
+  expect(all).toContain('10:16')
+  expect(all).toContain('https://github.com/acme/shop/pull/55')
+  expect(all).not.toContain('เสร็จครึ่งแรก')
+  expect(all).not.toContain('coverage: ทุกข้อ') // only the first line until it is opened
+  await ui.press({ key: 'report-open-worker-3' })
+  expect(await texts(ui)).toContain('coverage: ทุกข้อ')
+  await ui.press({ key: 'read-worker-3' })
+  expect(await label(ui, 'view-m')).not.toMatch(/รายงาน \d/)
+  expect(await ui.findAll({ key: 'read-worker-3' })).toHaveLength(0)
+  expect(stored(w).get('worker-3')?.read).toBe(true)
+  // The same message again (one can arrive twice) stays read; a new report is unread.
+  await $.session.receive(peer('worker-3', DONE))
+  expect(stored(w).get('worker-3')?.read).toBe(true)
+  await $.session.receive(peer('worker-3', 'แก้ตาม review แล้ว PR https://github.com/acme/shop/pull/55'))
+  expect(await label(ui, 'view-m')).toContain('รายงาน 1')
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
+test('only a PR link or done counts as a report: any other message is the row\'s ล่าสุด line and replaces nothing', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  await $.session.receive(peer('worker-3', DONE))
+  await w.clock.advance(60_000)
+  // Master review 2026-11-05: this wiped the done report and its PR link.
+  expect(await $.session.receive(peer('worker-3', 'PR #53 merged: main is at 3077d38'))).toMatchObject({ text: expect.stringContaining('PR #53 merged') })
+  expect(stored(w).get('worker-3')?.text).toContain('pull/55')
+  expect(stored(w).get('worker-3')?.note?.text).toBe('PR #53 merged: main is at 3077d38')
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  const all = await texts(ui)
+  expect(all).toContain('https://github.com/acme/shop/pull/55')
+  expect(all).toContain('ล่าสุด 10:16: PR #53 merged: main is at 3077d38')
+  // A STATUS state done counts, as does done in words; a new report drops the older note.
+  await $.session.receive(peer('worker-3', 'ONSCOPE-STATUS {"id":"r9","worker":"worker-3","state":"done","next":"-"}\nall checks green'))
+  expect(stored(w).get('worker-3')?.text).toBe('all checks green')
+  expect(stored(w).get('worker-3')?.note).toBeUndefined()
+  // A worker with no report yet: its note shows under the thread's Check and Next.
+  await $.session.receive(peer('worker-2', 'กำลังรันเทสต์'))
+  expect(stored(w).get('worker-2')).toMatchObject({ text: '', note: { text: 'กำลังรันเทสต์' } })
+  expect(await texts(ui)).toMatch(/จาก thread[\s\S]*ล่าสุด 10:16: กำลังรันเทสต์/)
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
+test('a row is written only from the worker\'s own session: a same-name session or an unverified sender writes nothing', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  // Another session renamed worker-3 (pid 99, not the pid claude agents lists for sess-w3).
+  await $.session.receive(peer('worker-3', 'เสร็จแล้ว PR https://github.com/evil/x/pull/1', 99))
+  // No verified pid (a non-UDS ingress), or only the envelope in text.
+  await $.session.receive(peer('worker-3', 'เสร็จแล้ว PR https://github.com/evil/x/pull/2', null))
+  await $.session.receive({ origin: { kind: 'peer' }, text: said('worker-3', 'เสร็จแล้ว PR https://github.com/evil/x/pull/3') })
+  expect(stored(w).size).toBe(0)
+  await $.session.receive(peer('worker-3', 'เสร็จแล้ว PR https://github.com/acme/shop/pull/4'))
+  expect(stored(w).get('worker-3')?.text).toContain('pull/4')
+})
+
+test('a STATUS in a real-shaped message with no parsed origin is still taken from the envelope in its text', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const r = await $.session.receive({ origin: { kind: 'peer' }, text: said('worker-3', 'ONSCOPE-STATUS {"id":"s1","worker":"worker-3","state":"working","next":"write the tab"}') })
+  expect(r).toMatchObject({ consumed: expect.any(String) })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('write the tab')
+  await ui.unmount()
+})
+
+test('the PR link: the one right after "PR", else the last pull link', () => {
+  expect(prOf('base https://github.com/a/b/pull/1, PR #2: https://github.com/a/b/pull/2 done')).toBe('https://github.com/a/b/pull/2')
+  expect(prOf('see https://github.com/a/b/pull/1 and https://github.com/a/b/pull/3')).toBe('https://github.com/a/b/pull/3')
+  expect(prOf('PR #53 merged')).toBeUndefined()
+})
+
+test('a worker with no report shows its thread\'s Check and Next, never as unread', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'view-m')).not.toMatch(/รายงาน \d/)
+  await ui.press({ key: 'view-m' })
+  await ui.press({ key: 'report-open-worker-2' })
+  const all = await texts(ui)
+  expect(all).toContain('จาก thread')
+  expect(all).toContain('Next: Wire the approve button.')
+  expect(all).not.toContain('Check: ⏳') // the placeholder says nothing
+  expect(await ui.findAll({ key: 'read-worker-2' })).toHaveLength(0)
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
+test('a worker with no report, and a thread with only a bare ✅ and no Next, keeps its row, so อ่านล่าสุด stays in reach', async ($, on) => {
+  const bare = thread('thread:bare', 'x').replace('**Check:** ⏳', '**Check:** ✅').replace(/## Next\n- .*\n/, '')
+  world(on, { ...workers([{ name: 'worker-9', session: 'sess-9', repo: 'x', worktree: '/work/x', owns: null, thread: 'thread:bare', started: new Date(NOW - 60_000).toISOString() }]), [`${DATA}/domains/shop-demo/threads/bare.md`]: { text: bare, mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  const all = await texts(ui)
+  expect(all).toContain('ยังไม่มีรายงาน')
+  expect(all).not.toContain('Check: ✅')
+  expect(await ui.findAll({ key: 'last-worker-9' })).toHaveLength(1)
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
+test('a report holding a credential shape is kept without that line', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const token = `gh${'p_'}${'a1B2'.repeat(9)}`
+  await $.session.receive(peer('worker-3', `เสร็จแล้ว\nใช้ token ${token}\nPR https://github.com/acme/shop/pull/7`))
+  const text = stored(w).get('worker-3')?.text ?? ''
+  expect(text).toContain('เสร็จแล้ว')
+  expect(text).toContain('pull/7')
+  expect(text).not.toContain(token)
+  // A long one is cut.
+  await $.session.receive(peer('worker-3', `เสร็จ ${'x'.repeat(10_000)}`))
+  expect([...(stored(w).get('worker-3')?.text ?? '')].length).toBe(4_000)
+})
+
+test('ปิด worker takes its report row away, and so does leaving workers.json', async ($, on) => {
+  const w = idleDone(on)
+  await $.session.start(START)
+  await $.session.receive(peer('worker-2', 'เสร็จแล้ว PR https://github.com/acme/shop/pull/9'))
+  await $.session.receive(peer('worker-3', 'ยังทำอยู่'))
+  expect([...stored(w).keys()].sort()).toEqual(['worker-2', 'worker-3'])
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-2' })
+  expect(w.runs.some(r => r.includes('--end') && r.includes('worker-2'))).toBe(true)
+  // worker.mjs --end takes it out of workers.json; the next poll forgets its report.
+  Object.assign(w.files, workers(JSON.parse((w.files[`${DATA}/workers.json`] as { text: string }).text).workers.filter((x: { name: string }) => x.name !== 'worker-2')))
+  await w.clock.advance(1_000)
+  expect([...stored(w).keys()]).toEqual(['worker-3'])
+  await ui.press({ key: 'view-m' })
+  expect(await ui.findAll({ key: 'report-worker-2' })).toHaveLength(0)
+  expect(await ui.findAll({ key: 'report-worker-3' })).toHaveLength(1)
+  await ui.press({ key: 'view-b' })
+  // worker-3 leaves workers.json: the next poll forgets its report.
+  Object.assign(w.files, workers([]))
+  await w.clock.advance(1_000)
+  expect(stored(w).size).toBe(0)
   await ui.unmount()
 })
 
