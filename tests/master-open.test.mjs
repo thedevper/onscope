@@ -32,13 +32,16 @@ function setup() {
   const desk = join(home, 'work', 'desk');
   for (const d of [bin, data, desk]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 0\n');
+  // A stable node link first on PATH, as a package manager puts one: the settings record it, not the
+  // versioned file process.execPath names.
+  symlinkSync(realpathSync(process.execPath), join(bin, 'node'));
   chmodSync(join(bin, 'claude'), 0o755);
   const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, TMPDIR: join(home, 'tmp') };
   mkdirSync(env.TMPDIR);
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd: desk, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
   const file = join(data, 'master-settings.json');
-  return { env, desk, data, file, settings: () => JSON.parse(readFileSync(file, 'utf8')) };
+  return { env, desk, data, file, node: join(bin, 'node'), settings: () => JSON.parse(readFileSync(file, 'utf8')) };
 }
 const start = (s, cwd, env = {}) => {
   const res = run('scripts/session-start.mjs', { env: { ...s.env, ...env }, cwd, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sid', cwd }) });
@@ -65,7 +68,9 @@ test('in the master, settings naming another onscope version are rewritten for t
   symlinkSync(ROOT, installed);
   const ctx = start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed });
   assert.match(ctx, /master settings were rewritten for this version/);
-  assert.ok(ctx.includes(`${process.execPath} ${WORKER}`));
+  // The recorded node (the one the allow rules name), not the hook's own versioned process.execPath.
+  assert.equal(fresh.env.ONSCOPE_NODE, s.node);
+  assert.ok(ctx.includes(`Run worker.mjs only as: ${s.node} ${WORKER}`), ctx.slice(-400));
   assert.deepEqual(s.settings(), fresh);
   assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/, 'up to date: nothing said');
 });
@@ -105,6 +110,6 @@ test('a master restored with an older settings copy is told so, though the setti
   };
   const ctx = under(copy);
   assert.match(ctx, /started with settings from another onscope version/);
-  assert.ok(ctx.includes(`${process.execPath} ${WORKER}`));
+  assert.ok(ctx.includes(`Run worker.mjs only as: ${s.node} ${WORKER}`), ctx.slice(-400));
   assert.doesNotMatch(under(s.file), /another onscope version/, 'started with the current settings: nothing said');
 });

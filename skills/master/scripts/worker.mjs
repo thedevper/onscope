@@ -80,6 +80,17 @@ function which(name) {
   if (!hit) throw new Error(`${name} was not found on PATH`);
   return hit;
 }
+// The node to record. process.execPath is the real file, often inside a versioned folder (Homebrew's
+// Cellar/node/<version>/bin/node) that a package-manager upgrade removes; the master then cannot start
+// workers. PATH's node, a stable link such as /opt/homebrew/bin/node, is kept when it is this same binary
+// and passes checkTool; otherwise (another node first on PATH, a version manager's own folder) process.execPath.
+function stableNode() {
+  try {
+    const p = which('node');
+    if (real(p) === real(process.execPath)) return checkTool('node', p);
+  } catch {}
+  return checkTool('node', process.execPath);
+}
 
 // The map writes the master runs without a prompt (its own permission mode is bypass; kept for a master
 // the owner switches to another mode).
@@ -163,7 +174,7 @@ try {
     if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
     noBackslash([CFG, D, settingsFile]);
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
-    rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: checkTool('node', process.execPath), cwd: CWD };
+    rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: stableNode(), cwd: CWD };
     noGlob([CWD, D, ROOT, rec.node]);
   } else {
     const file = readJson(settingsFile);
@@ -174,7 +185,13 @@ try {
       const complete = Object.values(rec).every((v) => typeof v === 'string' && isAbsolute(v));
       if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
       if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo()}`);
-      for (const k of ['git', 'claude', 'node']) checkTool(k, rec[k]);
+      for (const k of ['git', 'claude', 'node']) {
+        try {
+          checkTool(k, rec[k]);
+        } catch (err) {
+          throw new Error(`${err.message}${existsSync(rec[k]) ? '' : ' (an upgrade may have moved it)'}. ${redo()}`);
+        }
+      }
     } else {
       rec = { git: which('git'), claude: which('claude'), node: process.execPath, cwd: CWD };
     }
@@ -182,7 +199,9 @@ try {
 } catch (err) {
   fail(err.message);
 }
-const PATH = [...new Set([rec.git, rec.node].map((p) => dirname(p)).concat('/usr/bin', '/bin'))].join(':');
+// node's own folder (its real path), not the folder of its stable link, as before the link was recorded
+// (git's own folder is on it too).
+const PATH = [...new Set([rec.git, real(rec.node)].map((p) => dirname(p)).concat('/usr/bin', '/bin'))].join(':');
 const GIT_ENV = { PATH, HOME, GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) };
 function git(args) {
   const res = spawnSync(rec.git, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env: GIT_ENV });
@@ -360,8 +379,12 @@ if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${rep
 // 2026-11-04: onscope never accepts it for them, and never edits the file below).
 // Claude Code reads it from $CLAUDE_CONFIG_DIR/.claude.json when that is set, else ~/.claude.json; the keys are
 // compared by their real paths (a dotfiles symlink must not read as untrusted).
+// Only the repo's own entry counts. Inside a git repo Claude Code walks up from the session's folder no
+// further than the repo root, so a trusted folder above it (a whole projects folder) does not cover the
+// repo; counting one let a start through to a session stuck at the dialog, found only by the 30s timeout
+// (2026-11-05). A worker's worktree is trusted through its repo's entry.
 const trustFile = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
-const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted && under(repo, real(p)));
+const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]) => v?.hasTrustDialogAccepted === true && real(p) === repo);
 // --trust: a plain session in the repo, in front, where the owner accepts the dialog and then quits it; done
 // once, when the owner registers the repo (skills/master), so no worker start meets the dialog.
 const TRUST_NAME = 'onscope-trust';

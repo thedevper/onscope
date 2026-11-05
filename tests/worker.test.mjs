@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -47,7 +47,7 @@ if (name) {
 
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-function setup({ register = true, trust = true } = {}) {
+function setup({ register = true, trust = true, pathFirst = '' } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -67,7 +67,7 @@ function setup({ register = true, trust = true } = {}) {
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
+  const env = { PATH: [pathFirst, bin, process.env.PATH].filter(Boolean).join(':'), HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
   // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
   if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
@@ -98,6 +98,63 @@ test('master settings: bypass, no sandbox, fullscreen, the master env', () => {
   assert.deepEqual(m.sandbox, { enabled: false });
   assert.equal(m.tui, 'fullscreen');
   assert.equal(m.env.ONSCOPE_MASTER, realpathSync(s.data));
+});
+
+// A package-manager upgrade removes node's versioned folder (Homebrew: Cellar/node/<version>/bin/node) and
+// repoints its stable link (bin/node). The recorded node was the versioned file, so the master could no
+// longer start workers.
+function brewNode() {
+  const brew = join(tempDir(), 'brew');
+  const cellar = (v) => join(brew, 'Cellar', 'node', v);
+  const install = (v) => {
+    mkdirSync(join(cellar(v), 'bin'), { recursive: true });
+    symlinkSync(realpathSync(process.execPath), join(cellar(v), 'bin', 'node'));
+  };
+  const link = join(brew, 'bin', 'node');
+  const point = (v) => {
+    rmSync(link, { force: true });
+    symlinkSync(join('..', 'Cellar', 'node', v, 'bin', 'node'), link);
+  };
+  mkdirSync(join(brew, 'bin'), { recursive: true });
+  install('1.0.0');
+  point('1.0.0');
+  const upgrade = () => {
+    install('2.0.0');
+    point('2.0.0');
+    rmSync(cellar('1.0.0'), { recursive: true });
+  };
+  return { bin: join(brew, 'bin'), link, upgrade };
+}
+
+test("master settings record PATH's stable node link, so workers still start after an upgrade replaces the versioned folder", () => {
+  const brew = brewNode();
+  const s = setup({ pathFirst: brew.bin });
+  const m = JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8'));
+  assert.equal(m.env.ONSCOPE_NODE, brew.link);
+  assert.ok(m.permissions.allow.every((r) => r.startsWith(`Bash(${brew.link} `)), m.permissions.allow.join('\n'));
+  brew.upgrade();
+  // The master runs worker.mjs with the recorded node, as --master-settings prints.
+  const res = spawnSync(m.env.ONSCOPE_NODE, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(workers(s)[0].session, 'new-refund');
+});
+
+test('a node first on PATH that is another binary is not recorded; the running one is', () => {
+  const other = join(tempDir(), 'other');
+  mkdirSync(other);
+  writeFileSync(join(other, 'node'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(other, 'node'), 0o755);
+  const s = setup({ pathFirst: other });
+  assert.equal(s.env.ONSCOPE_NODE, process.execPath);
+});
+
+test('a recorded node that is gone says to redo the master settings', () => {
+  const brew = brewNode();
+  const t = setup({ pathFirst: brew.bin });
+  rmSync(brew.link);
+  const res = run(t, ['--repo', t.repo, '--name', 'refund', ...BASE]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /node .* is not an executable file \(an upgrade may have moved it\)\. Run node .* --master-settings/);
 });
 
 test('an idle session already open in the repo folder is never taken; a new session opens in a worktree', () => {
@@ -188,6 +245,24 @@ test('a folder whose trust dialog the owner has not accepted opens only the trus
   assert.deepEqual(s.osaCalls(), []);
   assert.deepEqual(workers(s), []);
   assert.ok(!existsSync(join(s.cfg, '.claude.json')), 'onscope never accepts it for the owner');
+});
+
+// Claude Code stops its trust walk at the git root: a trusted folder above the repo does not cover it, and a
+// start that counted one opened a session stuck at the dialog until the 30s timeout.
+test('a trusted folder above the repo does not count; a symlinked entry for the repo itself does', () => {
+  const s = setup({ trust: false });
+  const trustFile = join(s.cfg, '.claude.json');
+  const trustOnly = (p) => writeFileSync(trustFile, JSON.stringify({ projects: { [p]: { hasTrustDialogAccepted: true } } }));
+  trustOnly(join(s.home, 'work'));
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /is not trusted yet/);
+  const link = join(s.home, 'link-to-repo');
+  symlinkSync(s.repo, link);
+  trustOnly(link);
+  const ok = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(readFileSync(trustFile, 'utf8'), JSON.stringify({ projects: { [link]: { hasTrustDialogAccepted: true } } }), 'read only, never written');
 });
 
 test('--trust opens a plain session in front in a registered repo not trusted yet, and nothing once it is', () => {

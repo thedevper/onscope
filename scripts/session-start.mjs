@@ -96,13 +96,20 @@ function masterPage(D) {
 // - In the master, settings that name another onscope version are rewritten for this one. They go stale on
 //   every update, and a terminal that restores the master (cmux) resumes it with its old copy; the master
 //   then ran the old version's worker.mjs and briefed workers from it (2026-11-03).
-function masterNotes(cwd) {
-  let m;
+// The node a master runs worker.mjs with is the one its settings record (a stable link that survives a node
+// upgrade, and the one its allow rules name); the running node only when none is recorded.
+const readSettings = (file) => {
   try {
-    m = JSON.parse(readFileSync(join(dataDir(), 'master-settings.json'), 'utf8'));
+    return JSON.parse(readFileSync(file, 'utf8'));
   } catch {
-    return '';
+    return null;
   }
+};
+const nodeIn = (s) => (typeof s?.env?.ONSCOPE_NODE === 'string' && s.env.ONSCOPE_NODE.startsWith('/') ? s.env.ONSCOPE_NODE : process.execPath);
+function masterNotes(cwd) {
+  const file = join(dataDir(), 'master-settings.json');
+  const m = readSettings(file);
+  if (!m) return '';
   const worker = realpathSync.native(join(pluginRoot(), 'skills', 'master', 'scripts', 'worker.mjs'));
   const home = m.env?.ONSCOPE_CWD;
   if (!process.env.ONSCOPE_MASTER) {
@@ -119,7 +126,7 @@ function masterNotes(cwd) {
       if (argv.includes('--settings') && loaded) text = readFileSync(loaded, 'utf8');
     } catch {}
     if (!text || text.includes(worker)) return '';
-    return `This master was started with settings from another onscope version (${loaded}). Run worker.mjs only as: ${process.execPath} ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once to restart the master (ask for "เปิด master" from a normal session) to load the current settings.`;
+    return `This master was started with settings from another onscope version (${loaded}). Run worker.mjs only as: ${nodeIn(m)} ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once to restart the master (ask for "เปิด master" from a normal session) to load the current settings.`;
   }
   // Only the installed plugin rewrites them. A dev copy (claude --plugin-dir, a worktree, an eval) run with a master's
   // env pointed the real master at that copy's scripts (2026-11-04). The path as given counts, so a linked install does.
@@ -132,7 +139,7 @@ function masterNotes(cwd) {
   delete env.ONSCOPE_MASTER;
   const r = spawnSync(process.execPath, [worker, '--master-settings'], { cwd: home, env, encoding: 'utf8', timeout: 5000 });
   if (r.status !== 0) return `onscope was updated, and the master settings still name another onscope version. Tell the owner once: run \`node ${worker} --master-settings\` from a normal session in ${home}, then restart the master. (${(r.stderr || r.error?.message || '').trim()})`;
-  return `onscope was updated, so the master settings were rewritten for this version. Run worker.mjs only as: ${process.execPath} ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once that the master can be restarted when convenient to load the new settings.`;
+  return `onscope was updated, so the master settings were rewritten for this version. Run worker.mjs only as: ${nodeIn(readSettings(file))} ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once that the master can be restarted when convenient to load the new settings.`;
 }
 
 const input = await readStdin();
