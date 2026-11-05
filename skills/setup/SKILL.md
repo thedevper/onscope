@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up onscope on this machine - writes its safety lines (commits run freely, push asks, no spending, no prod changes without FULL CONTROL, deletes go to Trash) into the user's Claude Code settings, as a diff first. Use when the user asks to set up, configure or re-run onscope setup.
+description: Set up onscope on this machine - writes its safety lines into the user's Claude Code settings, shown as a diff first. Use when asked to set up, configure or re-run onscope setup.
 ---
 
 # onscope setup

@@ -1,6 +1,6 @@
 ---
 name: git
-description: "The owner's git standard for every repo - GitHub flow on main, <type>/<short-kebab> branches, Conventional Commits, one short-lived branch and PR per task. Use before branching, committing, opening a PR or releasing, and for ตั้งชื่อ branch or มาตรฐาน git."
+description: "The owner's git standard - GitHub flow, <type>/<short-kebab> branches, Conventional Commits, one PR per task. Use before branching, committing, a PR or a release; ตั้งชื่อ branch, มาตรฐาน git."
 ---
 
 # onscope git standard

@@ -1,6 +1,6 @@
 ---
 name: persona
-description: Set how Claude talks - pick a preset (owner, silent, helper, teacher) or mix one trait per category into a persona output style. Use when the user wants replies shorter, plainer, more teaching, in Thai, or says persona, output style, ตั้งบุคลิก, เปลี่ยนสไตล์การตอบ, ตอบสั้นลง.
+description: Set how Claude talks - a preset (owner, silent, helper, teacher) or a mixed persona output style. Use for shorter, plainer, teaching or Thai replies; persona, output style, ตั้งบุคลิก, เปลี่ยนสไตล์การตอบ, ตอบสั้นลง.
 ---
 
 # persona

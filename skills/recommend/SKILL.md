@@ -1,6 +1,6 @@
 ---
 name: recommend
-description: Suggest well-made skills and plugins by other authors that fit this project, installed from their own source only after a yes. Use when the user asks which skills, plugins or MCPs to add, or work starts on a Go, Next.js, product, slides or design project. แนะนำ skill, ปลั๊กอินที่ควรลง.
+description: Suggest other authors' skills, plugins or MCPs for this project, installed only after a yes. Use when asked what to add, or when work starts on a Go, Next.js, product, slides or design project. แนะนำ skill, ปลั๊กอินที่ควรลง.
 ---
 
 # recommend

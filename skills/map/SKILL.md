@@ -1,6 +1,6 @@
 ---
 name: map
-description: Domain memory (Claude Code only) - what we know about a system or business, its work threads and parked ideas. Use to remember a fact ("จำไว้ว่า…"), resume work ("ต่อ"), save a thread's destination, next step or decision, propose facts at the end of a task, or park an idea for later.
+description: Domain memory - facts about a system or business, work threads, parked ideas. Use to remember ("จำไว้ว่า…"), resume ("ต่อ"), save a thread's destination, next step or decision, propose facts, or park an idea.
 ---
 
 # Domain map

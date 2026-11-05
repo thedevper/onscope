@@ -1,6 +1,6 @@
 ---
 name: safety
-description: Show or change onscope safety switches (commit, push, production, secret-scan, rm-trash, sandbox) per repo, project or globally. Use when the owner says "don't ask about push here", "ไม่ต้องถามเรื่อง push", "FULL CONTROL <project>", "turn the secret scan off", or asks /safety.
+description: Show or change onscope safety switches (commit, push, production, secret-scan, rm-trash, sandbox) per repo, project or globally. Use for "don't ask about push here", "ไม่ต้องถามเรื่อง push", "FULL CONTROL <project>", or /safety.
 ---
 
 # onscope safety switches
