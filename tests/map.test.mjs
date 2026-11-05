@@ -139,6 +139,30 @@ test('thread --waiting takes every open question at once, joined by ;; on the on
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: null$/m);
 });
 
+test('thread never stores done with a question open: --status done is refused, a question into a done thread makes it waiting', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = () => readFileSync(dom('threads', 'bots.md'), 'utf8');
+  const merge = '[อนุมัติ] merge PR #55? [merge | wait]';
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', merge, '--status', 'in-progress', '--session', 'sess-t']);
+  const before = file();
+  const res = map(['thread', 'shop-demo', 'bots', '--status', 'done', '--check', '✅', '--session', 'sess-t']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /a question is still open, so it cannot be done \(set --status waiting while you wait\); clear it with --waiting "" first/);
+  assert.equal(file(), before, 'nothing written, the Check either');
+  assert.notEqual(map(['thread', 'shop-demo', 'bots', '--status', 'done', '--waiting', 'region? [eu | us]', '--session', 'sess-t']).code, 0, 'a new question with done is refused too');
+  ok(['thread', 'shop-demo', 'bots', '--status', 'done', '--waiting', '', '--session', 'sess-t']);
+  assert.match(file(), /^status: done$/m, 'done and a clear in the same call is fine');
+  assert.match(ok(['thread', 'shop-demo', 'bots', '--waiting', merge, '--session', 'sess-t']), /status set to waiting, not done/);
+  assert.match(file(), /^status: waiting$/m);
+  assert.match(file(), /^waiting_on_owner: \[อนุมัติ\] merge PR #55\?/m);
+  assert.doesNotMatch(ok(['thread', 'shop-demo', 'bots', '--next', 'wait for merge', '--session', 'sess-t']), /status set to waiting/, 'no note when nothing changed');
+  // A done thread left with a question (map.mjs 0.3.3 allowed it): another session's --note leaves its status.
+  writeFileSync(dom('threads', 'bots.md'), file().replace(/^status: waiting$/m, 'status: done'));
+  ok(['thread', 'shop-demo', 'bots', '--note', 'fyi', '--session', 'sess-other']);
+  assert.match(file(), /^status: done$/m);
+});
+
 test('thread --waiting stamps waiting_at to the millisecond each time, the same words too; other edits leave it', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);

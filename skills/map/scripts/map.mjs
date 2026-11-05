@@ -134,6 +134,7 @@ const cmds = {
     const file = join(S.domainDir(d), 'threads', `${name}.md`);
     const me = o.session ? S.sessionSlug(o.session) : '';
     const nodes = o.nodes?.split(',').map((n) => n.trim()).filter(Boolean).map((n) => nodeId(d, n));
+    let reopened = false;
     S.withLock(file, () => {
       let t = S.readText(file) || `---\nid: thread:${name}\ndomain: ${d}\nstatus: in-progress\nsession: \nowner: ${me}\nnodes: []\nupdated: \nwaiting_on_owner: null\n---\n# ${o.title ? val(o.title, 'title') : name}\n**Destination:** \n**Check:** ⏳\n\n## Next\n\n## Decisions\n\n## Parked\n\n## Blockers\n- none\n\n## Notes\n`;
       const { date, time } = S.stamp();
@@ -178,10 +179,9 @@ const cmds = {
       // none was open or none of its questions is left (the owner answered them all). No question: no set.
       // An approval ([อนุมัติ], master review 2026-11-05) is in no set: it neither holds one open nor waits for one,
       // so a standing "merge when CI is green?" never holds the next design questions back.
+      // Read raw: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one.
+      const raw = (k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
       if (o.waiting !== undefined) {
-        // Read raw: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one.
-        const fm = /^---\n([\s\S]*?)\n---/.exec(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '';
-        const raw = (k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1].trim() ?? '';
         const was = raw('waiting_on_owner').split(' ;; ');
         const open = raw('waiting_set').replace(/^null$/, '');
         const at = new Date().toISOString();
@@ -191,11 +191,22 @@ const cmds = {
         const set = !qs.length ? 'null' : asks.length && open && asks.some((q) => was.includes(q)) ? open : at;
         t = S.setFrontmatter(S.setFrontmatter(S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null'), 'waiting_at', at), 'waiting_set', set);
       }
+      // A done thread asks nothing (owner 2026-11-05): the pane drops a done thread's questions, and a merge
+      // approval left in a done thread never reached the owner. So a write that leaves a question open never
+      // stores done: an asked --status done is refused (nothing written); a question written into a thread already
+      // done turns it waiting, said below. --status done with --waiting "" in the same call is fine.
+      // Only the owner's write (or a take-over) changes status: another session's --note leaves it.
+      if ((!owner || owner === me || o.take) && !/^(null|\[\])?$/.test(raw('waiting_on_owner')) && S.frontmatter(t).status === 'done') {
+        if (o.status === 'done') fail(`thread ${name}: a question is still open, so it cannot be done (set --status waiting while you wait); clear it with --waiting "" first (or in the same call), then set --status done. Nothing was written.`);
+        t = S.setFrontmatter(t, 'status', 'waiting');
+        reopened = true;
+      }
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));
     });
     console.log(`thread ${name} saved: ${file}`);
+    if (reopened) console.log(`status set to waiting, not done: a question is open in waiting_on_owner. Set --status done once the last answer is in and --waiting "" clears it.`);
   },
 
   async propose() {

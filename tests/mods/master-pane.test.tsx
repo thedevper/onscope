@@ -3337,6 +3337,44 @@ test('a question left in a done thread clears by itself', async ($, on) => {
   await ui.unmount()
 })
 
+// PR #55's merge approval sat in a done thread and never showed (owner 2026-11-05): an approval always shows; another
+// question shows when written after the pane saw the thread turn done; one open before the done stays cleared, logged.
+const doneAsking = (id: string, waiting: string, at?: number) =>
+  thread(id, 'x', waiting).replace('status: in-progress', 'status: done').replace('waiting_on_owner:', `${at ? `waiting_at: ${new Date(at).toISOString()}\n` : ''}waiting_on_owner:`)
+
+test('an approval in a done thread always shows, even one the pane never saw turn done', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...threads(), [file]: { text: doneAsking('thread:checkout', '[อนุมัติ] merge PR #55? [merge | รอก่อน] ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', NOW - 120_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  const shown = await texts(ui)
+  expect(shown).toContain('merge PR #55?')
+  expect(shown).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+})
+
+test('a question in a done thread stays cleared when open before the done, logged as hidden; one asked after the done shows', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  // Done with the old question still in it (the same write, as map.mjs 0.3.3 allowed).
+  w.files[file] = { text: doneAsking('thread:checkout', 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', NOW - 1_000), mtimeMs: NOW }
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+  await w.clock.advance(1_000)
+  expect(eventsOf(w).filter(e => e.kind === 'question.hidden')).toEqual([expect.objectContaining({ worker: 'worker-3', question: 'ใช้คลิปเดิม?', approval: false, why: 'asked before its thread turned done' })])
+  // A new question written into the done thread afterwards shows.
+  w.files[file] = { text: doneAsking('thread:checkout', 'ส่งลูกค้าวันนี้? [ส่ง | รอ]', NOW + 5_000), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('ส่งลูกค้าวันนี้?')
+  await ui.unmount()
+})
+
 // The event log and รายงานปัญหา (owner 2026-11-05: a pane symptom could not be traced afterwards).
 const eventsOf = (w: W) => {
   const f = w.files[`${DATA}/pane-events.jsonl`]

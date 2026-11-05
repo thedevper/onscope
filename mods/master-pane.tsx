@@ -190,6 +190,7 @@ const qId = (q: Question) => `q\n${keyOf(q)}`
 // A thread with no waiting_at (hand-edited, or older than it) stamps by its file's mtime: any write shows it again.
 const qStamp = (q: Question) => q.askedAt || q.writtenAt || 0
 const seenQuestions = new Set<string>() // question keys already logged as seen
+const seenHidden = new Set<string>() // question keys already logged as hidden (question.hidden)
 // Question key -> its stamp and slot when first listed. The รอคุณ box lists questions oldest first by the stamp
 // (owner 2026-11-05): a worker rewriting its waiting_on_owner stamps waiting_at anew for the whole set, so the stamp
 // kept from the first sight keeps a question where the owner is reading it. The slot, the lowest free number among
@@ -389,8 +390,16 @@ function questionsOf(line: string | null | undefined, base: Pick<Question, 'work
 // question showed as closed, and its reopen press started a second process on the running session (2026-11-04).
 function heldThreads(list: Worker[], threads: Thread[]): Map<string, Thread[]> {
   const registered = new Set(list.map(w => w.thread).filter(Boolean))
-  // A done thread asks nothing: a question left in it clears by itself (owner 2026-11-05).
-  return new Map(list.map(w => [w.name, threads.filter(t => t.status !== 'done' && ((w.thread && t.id === w.thread) || (w.session && t.session === w.session && !registered.has(t.id))))]))
+  return new Map(list.map(w => [w.name, threads.filter(t => (w.thread && t.id === w.thread) || (w.session && t.session === w.session && !registered.has(t.id)))]))
+}
+// Why a question of a done thread is not shown, or undefined when it shows. A question left open at the done clears by
+// itself (owner 2026-11-05, #44), but a worker's merge approval in its done thread once never reached the owner (PR
+// #55), so: an approval always shows; another question shows when written (waiting_at) after the poll saw its thread
+// turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show.
+function hiddenBy(q: Question, t: Thread, doneAt: number | undefined): string | undefined {
+  if (t.status !== 'done' || q.approval) return undefined
+  if (doneAt === undefined) return 'done thread; the pane never saw it turn done'
+  return t.waitingAt > doneAt ? undefined : 'asked before its thread turned done'
 }
 // A question's set (map.mjs waiting_set): its worker, its thread and the set's id. A thread written before sets has
 // none: its questions form one set with the worker's other questions that have none, as before.
@@ -404,33 +413,37 @@ const sameSet = (a: Question, b: Question) => a.set === b.set
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
   questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }).map(q => (q.approval && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
 const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
-const askingLine = (ts: Thread[] | undefined) => (ts ?? []).map(t => t.waitingOnOwner).filter(Boolean).join(' ;; ')
-// A `[]` line means nothing is left to ask: only a real question counts.
-const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { worker: '', session: null, set: '' }).length > 0
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped with its
 // own thread's waiting_at; then those in threads no worker holds (owner 2026-11-03: workers ended under the
 // old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
 // with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
-function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string> } {
+function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
   const holds = heldThreads(list, threads)
+  const hidden: { q: Question; why: string }[] = []
+  const shown = (t: Thread, qs: Question[], doneAt: number | undefined) => qs.filter(q => {
+    const why = hiddenBy(q, t, doneAt)
+    if (why) hidden.push({ q, why })
+    return !why
+  })
   const questions = list.flatMap(w => {
-    const qs = (holds.get(w.name) ?? []).flatMap(t => questionsIn(t, { worker: w.name, session: w.session, askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
+    const qs = (holds.get(w.name) ?? []).flatMap(t => shown(t, questionsIn(t, { worker: w.name, session: w.session, askedAt: t.waitingAt, writtenAt: t.mtimeMs }), t.id === w.thread ? doneSince.get(w.name) : undefined))
     return qs.map((q, index) => ({ ...q, index, count: qs.length }))
   })
   const held = new Set([...holds.values()].flat().map(t => t.id))
   const found = new Map<string, string>()
   for (const t of threads) {
-    if (!t.waitingOnOwner || held.has(t.id) || t.status === 'done') continue
+    if (!t.waitingOnOwner || held.has(t.id)) continue
     const agent = agentsList.find(a => t.session && a.sessionId === t.session)
     const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
+    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }), undefined)
     if (name) found.set(name, t.session)
-    questions.push(...questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
+    questions.push(...qs)
   }
   // Oldest first, then each thread's own order (a stable sort): a new question comes in below.
   const order = new Map(questions.map(q => [q, askedOrder(q)])) // each one stamped, even when alone
   questions.sort((a, b) => order.get(a)! - order.get(b)!)
-  return { questions, loose: found }
+  return { questions, loose: found, hidden }
 }
 
 type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
@@ -442,7 +455,6 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
   const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
-  const holds = heldThreads(list, threads)
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
   await markGone($, questions)
@@ -457,7 +469,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       threadMs: thread?.mtimeMs ?? 0,
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
-      asking: asksOwner(holds.get(w.name)),
+      asking: questions.some(q => q.worker === w.name),
       destination: clean(thread?.destination ?? ''),
       check: thread ? checkMark(thread.check) : '⏳',
       next: clean(statuses.get(w.name)?.next ?? thread?.next ?? ''),
@@ -1610,7 +1622,7 @@ async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
 // appears, the thread is done or parked, or the worker leaves the registry, never because the agents
 // state is unknown. The cheap signals (start, thread) are read every tick; the slow ones at most every
 // RECHECK_MS, and always afresh before an episode begins.
-async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, stems: Set<string>, now: number) {
+async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, stems: Set<string>, now: number, asking: Set<string>) {
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
@@ -1627,11 +1639,10 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     slow.set(w.name, s)
     return s
   }
-  const holds = heldThreads(list, threads)
   for (const w of list) {
     const thread = threads.find(t => w.thread && t.id === w.thread)
     const session = w.session
-    if (!session || !WORKER_NAME.test(w.name) || asksOwner(holds.get(w.name)) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
+    if (!session || !WORKER_NAME.test(w.name) || asking.has(w.name) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
       stalls.delete(w.name)
       continue
     }
@@ -1721,12 +1732,12 @@ async function tickNow($: EngineInterface) {
     for (const k of [...doneSince.keys()]) if (!reg.some(w => w.name === k)) turned = doneSince.delete(k) || turned
     if (turned) await keepAnswers($)
   }
+  const list = typeof reg === 'string' ? [] : reg
+  const { questions: qs, hidden } = openQuestions(list, threads, live.list)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.map(q => q.worker)))
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
-  const list = typeof reg === 'string' ? [] : reg
-  const qs = openQuestions(list, threads, live.list).questions
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
     const names = new Set(reg.map(w => w.name))
     let gone = pruneAnswers(qs)
@@ -1751,6 +1762,16 @@ async function tickNow($: EngineInterface) {
       await note($, 'question.gone', { worker: workerOf(k), question: k.slice(k.indexOf('\n') + 1) })
     }
     for (const k of [...firstAsked.keys()]) if (!asked.has(k)) firstAsked.delete(k)
+    // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
+    const hid = new Set<string>()
+    for (const { q, why } of hidden) {
+      const k = keyOf(q)
+      hid.add(k)
+      if (seenHidden.has(k)) continue
+      seenHidden.add(k)
+      await note($, 'question.hidden', { worker: q.worker, session: q.session, question: q.text, approval: q.approval, why, askedAt: q.askedAt ? new Date(q.askedAt).toISOString() : null })
+    }
+    for (const k of [...seenHidden]) if (!hid.has(k)) seenHidden.delete(k)
   }
   await lookForAnswers($)
   // Queued answers: tried once per good listing, only when the worker's session shows in it.
