@@ -992,6 +992,157 @@ test('every open question of a worker shows at once; an answer names its questio
   await ui.unmount()
 })
 
+// Question sets (owner 2026-11-05): a set's picks are held until every question of it is answered, then sent once.
+const CHECKOUT = `${DATA}/domains/shop-demo/threads/checkout.md`
+const inSet = (waiting: string, set: string, at: number, session = 'sess-x') =>
+  thread('thread:checkout', 'new checkout page', waiting).replace('waiting_on_owner:', `waiting_at: ${new Date(at).toISOString()}\nwaiting_set: ${set}\nwaiting_on_owner:`).replace('session: sess-x', `session: ${session}`)
+const SET = '2026-11-05T10:00:00.000Z'
+const sends = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))
+
+test('a question added to an open set joins the held picks and sends nothing; the full set sends once', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
+  await ui.unmount()
+  // The worker adds a question to its open set (map.mjs keeps the set's id): the pick stays held.
+  w.files[CHECKOUT] = { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', SET, NOW + 5_000), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).toContain('ตอบแล้ว 1/3')
+  await again.press({ key: 'ans-worker-3-1-1' })
+  expect(sends(w)).toEqual([])
+  await again.press({ key: 'ans-worker-3-2-0' })
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (3): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → ฟ้า ;; 3. ลงวันไหน? → ศุกร์'])
+  await again.unmount()
+})
+
+test('ส่งเท่าที่ตอบ sends the picks so far, marked partial; the rest of the set stays open and is sent together', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect(await keys()).not.toContain('send-part-worker-3')
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(await label(ui, 'send-part-worker-3')).toBe('ส่งเท่าที่ตอบ (1)')
+  await ui.press({ key: 'send-part-worker-3' })
+  expect(sends(w)).toEqual(['คำตอบบางข้อ (1/3) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: 1. ปุ่มสีไหน? → เขียว'])
+  expect(await keys()).toContain('ans-worker-3-0')
+  expect(await keys()).not.toContain('ans-worker-3-1-0')
+  // The sent one counts as answered: the other two are held for each other, then go together.
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(sends(w)).toHaveLength(1)
+  await ui.press({ key: 'ans-worker-3-2-1' })
+  expect(sends(w).at(-1)).toBe('คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ลงวันไหน? → จันทร์')
+  await ui.unmount()
+})
+
+test('picks left held when the worker takes the set\'s other question out are sent with ส่งคำตอบ, as the whole set', async ($, on) => {
+  const three = 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]'
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(three, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-1-1' })
+  await ui.unmount()
+  // The worker decides the third itself and takes it out: the set keeps its id (two of its questions are left).
+  w.files[CHECKOUT] = { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW + 5_000), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await label(again, 'send-part-worker-3')).toBe('ส่งคำตอบ (2)')
+  await again.press({ key: 'send-part-worker-3' })
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → ฟ้า'])
+  await again.unmount()
+})
+
+test('a question added after a sent answer that has not landed yet is sent at once, not held for it', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(sends(w)).toEqual(['คลิปเดิม'])
+  await ui.unmount()
+  await w.clock.advance(6_000) // not in the transcript: back with ส่งซ้ำ, still unseen
+  w.files[CHECKOUT] = { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW + 7_000), mtimeMs: NOW + 7_000 }
+  await w.clock.advance(2_000)
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).toContain('⚠ คำตอบ "คลิปเดิม" ยังไม่ถึง worker-3')
+  await again.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w).at(-1)).toBe('ปุ่มสีไหน? → เขียว')
+  await again.unmount()
+})
+
+test('an open approval is no part of the set: the design answers go once their set is complete, the approval alone', async ($, on) => {
+  const line = '[อนุมัติ] merge PR #3 เมื่อ CI เขียว? [merge | รอก่อน] ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]'
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(line, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w)).toEqual([])
+  expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
+  await ui.press({ key: 'ans-worker-3-2-1' })
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → ฟ้า'])
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(sends(w).at(-1)).toBe('merge PR #3 เมื่อ CI เขียว? → merge')
+  await ui.unmount()
+})
+
+test('approvals alone (a set id of their own) are each answered at once; ทิ้ง on a set\'s question sends the rest as partial', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('[อนุมัติ] push? [push | รอก่อน] ;; [อนุมัติ] ลบ bucket? [ลบ | เก็บไว้]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(sends(w)).toEqual(['push? → push'])
+  await ui.unmount()
+  w.files[CHECKOUT] = { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', '2026-11-05T10:10:00.000Z', NOW + 5_000), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  const again = await $.ui.mount(pane('terminal'))
+  const keys = (await again.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  const [a, b, c] = ['ใช้คลิปเดิม?', 'ปุ่มสีไหน?', 'ลงวันไหน?'].map(t => keys.filter(k => /^ans-worker-3(-\d+)?-0$/.test(k))[['ใช้คลิปเดิม?', 'ปุ่มสีไหน?', 'ลงวันไหน?'].indexOf(t)]!)
+  await again.press({ key: a })
+  await again.press({ key: b })
+  await again.press({ key: `close-q-${c.replace(/^ans-/, '').replace(/-0$/, '')}` })
+  expect(sends(w).at(-1)).toBe('คำตอบบางข้อ (2/3) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → เขียว')
+  await again.unmount()
+})
+
+test('a twin across sets: the worker asking it alone gets the answer at once, the other holds it until its set is complete', async ($, on) => {
+  const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const ask = 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]'
+  const w = world(on, {
+    ...workers(), ...threads(),
+    [refund]: { text: inSet(ask, '2026-11-05T09:58:00.000Z', NOW - 120_000).replace('id: thread:checkout', 'id: thread:refund-flow'), mtimeMs: NOW - 120_000 },
+    [CHECKOUT]: { text: inSet(`${ask} ;; ปุ่มสีไหน? [เขียว | ฟ้า]`, SET, NOW - 60_000), mtimeMs: NOW - 60_000 },
+  }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-2-0' }) // drawn once, for both workers
+  expect(sends(w)).toEqual(['คลิปเดิม'])
+  expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w).at(-1)).toBe('คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → เขียว')
+  expect(sends(w)).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('two question sets of one worker are answered and sent apart', async ($, on) => {
+  const other = `${DATA}/domains/shop-demo/threads/emails.md`
+  const w = world(on, {
+    ...workers(), ...threads(),
+    [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 },
+    [other]: { text: inSet('ส่งอีเมลยืนยันไหม? [ส่ง | ไม่ส่ง]', '2026-11-05T10:05:00.000Z', NOW - 30_000, 'sess-w3').replace('id: thread:checkout', 'id: thread:emails'), mtimeMs: NOW - 30_000 },
+  }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-2-0' }) // the other set's one question: sent at once, the first set still held
+  expect(sends(w)).toEqual(['ส่งอีเมลยืนยันไหม? → ส่ง'])
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w).at(-1)).toBe('คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → เขียว')
+  await ui.unmount()
+})
+
 test('a long question and its choices are shown whole, never cut', async ($, on) => {
   const long = 'Group 2 (staging) ใช้เงิน OpenAI ไม่เกิน US$5 และสร้าง campaign measurement ใหม่ใน staging ได้ไหม เพื่อวัด cost และ latency ของทุก model'
   const a = 'ยืนยัน รันได้ ใช้งบไม่เกิน US$5 แล้วลบ campaign ทิ้งหลังวัดเสร็จ'
@@ -3102,7 +3253,8 @@ test('ทิ้ง on one question of a set sends the picks held for the others,
   await ui.press({ key: 'ans-worker-3-0' }) // ก for ข้อหนึ่ง, held until ข้อสอง is answered
   expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([])
   await ui.press({ key: 'close-q-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toBe('ข้อหนึ่ง? → ก')
+  // Sent as a partial send: the dropped question is hidden in the pane only, and the worker still waits for it.
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toBe('คำตอบบางข้อ (1/2) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: 1. ข้อหนึ่ง? → ก')
   await ui.unmount()
 })
 

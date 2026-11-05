@@ -16,6 +16,7 @@ export type Thread = {
   nodes: string[]
   waitingOnOwner: string | null
   waitingAt: number // when waiting_on_owner was last written (map.mjs waiting_at), 0 when not recorded
+  waitingSet: string // the open question set's id (map.mjs waiting_set), '' when none or not recorded
   destination: string
   check: string
   next: string
@@ -54,6 +55,7 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
     nodes: field('nodes').replace(/^\[|\]$/g, '').split(',').map(n => unquote(n.trim())).filter(Boolean),
     waitingOnOwner: waiting === '' || waiting === 'null' ? null : waiting,
     waitingAt: Date.parse(field('waiting_at')) || 0,
+    waitingSet: field('waiting_set').replace(/^null$/, ''),
     destination: line('Destination'),
     check: line('Check'),
     next: bullets('Next')[0] ?? '',

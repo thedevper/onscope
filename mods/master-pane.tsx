@@ -68,7 +68,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
@@ -172,6 +172,8 @@ let doneSeeded = false
 const NOPE = 'ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก' // the ไม่ทำ chip's answer (brief: drop it for good)
 // The เก็บไว้ทีหลัง chip's answer (brief: park it as a backlog card where the map skill parks: rodu, or the user's own)
 const LATER = 'เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม'
+// ส่งเท่าที่ตอบ's answer starts so: a partial send the owner chose (brief: the worker may act on it, and only it).
+const PARTIAL = 'คำตอบบางข้อ'
 // The ขอตัวเลือก chip's answer, on a question written with no [choice | choice] (owner 2026-11-03).
 const CHOICES = 'ขอตัวเลือก: เขียนคำถามนี้ใหม่ใน waiting_on_owner ให้จบด้วยตัวเลือก [ตัวเลือก 1 | ตัวเลือก 2] เป็นประโยคเต็ม'
 const finished = (r: { check: string; status: string }) => r.check === '✅' || r.status === 'done'
@@ -371,7 +373,7 @@ export function parseQuestion(line: string): { text: string; options: string[]; 
 // Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question).
 // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
 // or, through an option, the prompt box.
-function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt'>): Question[] {
+function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set'>): Question[] {
   const lines = (line ?? '').split(/\s+;;\s+/).filter(Boolean)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
   const qs = lines.map(parseQuestion).filter(q => clean(q.text).trim())
@@ -387,9 +389,21 @@ function heldThreads(list: Worker[], threads: Thread[]): Map<string, Thread[]> {
   // A done thread asks nothing: a question left in it clears by itself (owner 2026-11-05).
   return new Map(list.map(w => [w.name, threads.filter(t => t.status !== 'done' && ((w.thread && t.id === w.thread) || (w.session && t.session === w.session && !registered.has(t.id))))]))
 }
+// A question's set (map.mjs waiting_set): its worker, its thread and the set's id. A thread written before sets has
+// none: its questions form one set with the worker's other questions that have none, as before.
+const setOf = (worker: string, t: Thread) => (t.waitingSet ? `${worker}\n${t.id}\n${t.waitingSet}` : `${worker}\n`)
+// Two questions of one set are answered together, sent once every one of them is (owner 2026-11-05). Its questions
+// not sent yet: one sent and not yet seen in the transcript counts as answered, so a question added after a send
+// never waits for it (before, that set was held for good).
+const sameSet = (a: Question, b: Question) => a.set === b.set
+// A thread's questions, each in its set. An approval of a thread with sets is a set of its own (master review
+// 2026-11-05, as map.mjs keeps it out of waiting_set): answered alone, it never holds the design questions back.
+const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
+  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }).map(q => (q.approval && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
+const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
 const askingLine = (ts: Thread[] | undefined) => (ts ?? []).map(t => t.waitingOnOwner).filter(Boolean).join(' ;; ')
 // A `[]` line means nothing is left to ask: only a real question counts.
-const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { worker: '', session: null }).length > 0
+const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { worker: '', session: null, set: '' }).length > 0
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped with its
 // own thread's waiting_at; then those in threads no worker holds (owner 2026-11-03: workers ended under the
@@ -398,7 +412,7 @@ const asksOwner = (ts: Thread[] | undefined) => questionsOf(askingLine(ts), { wo
 function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string> } {
   const holds = heldThreads(list, threads)
   const questions = list.flatMap(w => {
-    const qs = (holds.get(w.name) ?? []).flatMap(t => questionsOf(t.waitingOnOwner, { worker: w.name, session: w.session, askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
+    const qs = (holds.get(w.name) ?? []).flatMap(t => questionsIn(t, { worker: w.name, session: w.session, askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
     return qs.map((q, index) => ({ ...q, index, count: qs.length }))
   })
   const held = new Set([...holds.values()].flat().map(t => t.id))
@@ -408,7 +422,7 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
     const agent = agentsList.find(a => t.session && a.sessionId === t.session)
     const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
     if (name) found.set(name, t.session)
-    questions.push(...questionsOf(t.waitingOnOwner, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
+    questions.push(...questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
   }
   // Oldest first, then each thread's own order (a stable sort): a new question comes in below.
   const order = new Map(questions.map(q => [q, askedOrder(q)])) // each one stamped, even when alone
@@ -774,15 +788,16 @@ async function dismiss($: EngineInterface, ids: [string, number][], kind: string
   if (said) toast($, said)
 }
 
-// ทิ้ง on a question (and its twins). A worker's other questions whose picks were held for this one are sent now:
+// ทิ้ง on a question (and its twins). The other questions of its set whose picks were held for this one are sent now:
 // with this one hidden, nothing else would send them.
 async function dropQuestion($: EngineInterface, q: Question, twins: Question[], kind: string, live: boolean, asked: Question[], surface: RenderSurface) {
   const gone = [q, ...twins]
   await dismiss($, gone.map(x => [qId(x), qStamp(x)]), kind,
     live ? `onscope: ซ่อนคำถามแล้ว ${q.worker} ยังรอคำตอบข้อนี้อยู่ (บอกให้เลิกใช้ ไม่ทำ, เอากลับมากด คืนที่ทิ้งไว้)` : 'onscope: ซ่อนคำถามแล้ว จะกลับมาเมื่อ thread ถามใหม่')
-  for (const worker of new Set(gone.map(x => x.worker))) {
-    const rest = asked.filter(x => x.worker === worker && !gone.includes(x))
-    if (rest.length && rest.every(x => drafts.has(keyOf(x)))) await answerOne($, rest[0]!, drafts.get(keyOf(rest[0]!))!, surface, rest)
+  for (const g of new Map(gone.map(x => [x.set, x])).values()) {
+    const rest = unsentOf(g, asked).filter(x => !gone.includes(x))
+    // A partial send: the dropped one is hidden here only, and the worker still waits for it.
+    if (rest.length && rest.every(x => drafts.has(keyOf(x)))) await answerOne($, rest[0]!, '', surface, asked, true)
   }
 }
 
@@ -857,7 +872,8 @@ async function decideMerge($: EngineInterface, pair: string, join: boolean) {
 // several repos wait on): shown once, and the pick goes to each of them.
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], twins: Question[] = []) {
   await note($, 'answer.pressed', { worker: q.worker, question: q.text, option, twins: twins.map(x => x.worker) })
-  for (const x of [q, ...twins]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
+  // A twin whose own answer was already sent (not yet seen) is not answered twice.
+  for (const x of [q, ...twins.filter(t => !answered.has(keyOf(t)))]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
 }
 
 // A question's item id in the pane, by its slot (firstSight): Button keys must be unique per question.
@@ -881,32 +897,42 @@ const focusNext = ($: EngineInterface, q: Question, shown: Question[]) => {
 }
 async function moveFocus($: EngineInterface, q: Question, shown: Question[], ring: string | undefined) {
   const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x))
-  const mine = shown.filter(x => x.worker === q.worker)
+  const mine = shown.filter(x => sameSet(x, q))
   // Landed: sent, or held while others of its set are open. A set whose send failed keeps its picks held: stay.
   if (!answered.has(keyOf(q)) && !(drafts.has(keyOf(q)) && mine.some(pending))) return
   if (focusAt !== undefined && focusAt !== ring) return note($, 'focus.next', { worker: q.worker, skipped: 'owner moved', ring: focusAt })
   const at = mine.indexOf(q)
-  const next = [...mine.slice(at + 1), ...mine.slice(0, at), ...shown.filter(x => x.worker !== q.worker)].find(x => WORKER_NAME.test(x.worker) && pending(x))
+  const next = [...mine.slice(at + 1), ...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x))
   if (!next) return
   const key = next.approval || !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
   const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
   await note($, 'focus.next', { worker: next.worker, key, ...(r?.deny ? { deny: r.deny } : {}) })
 }
 
-async function answerOne($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[]) {
-  const mine = asked.filter(x => x.worker === q.worker)
-  if (mine.length > 1) drafts.set(keyOf(q), option)
-  const left = mine.filter(x => !drafts.has(keyOf(x))).length
-  if (mine.length > 1 && left) {
-    await note($, 'answer.held', { worker: q.worker, question: q.text, picked: mine.length - left, of: mine.length })
+async function answerOne($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], partial = false) {
+  const unsent = unsentOf(q, asked)
+  if (!partial && unsent.length > 1) drafts.set(keyOf(q), option)
+  const picked = unsent.filter(x => drafts.has(keyOf(x)))
+  const left = unsent.length - picked.length
+  if (!partial && unsent.length > 1 && left) {
+    await note($, 'answer.held', { worker: q.worker, question: q.text, picked: picked.length, of: unsent.length })
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, `onscope: เลือกแล้ว ${mine.length - left}/${mine.length} ข้อ ส่งให้ ${q.worker} ทีเดียวเมื่อตอบครบ`)
+    toast($, `onscope: เลือกแล้ว ${picked.length}/${unsent.length} ข้อ ส่งให้ ${q.worker} ทีเดียวเมื่อตอบครบ`)
     return
   }
+  const batch = unsent.length > 1 || partial ? picked : [q]
+  if (!batch.length) return
+  // ส่งเท่าที่ตอบ: the owner chose to send part of a set; the message says so, and that the rest is still open.
+  // Pressed with every one picked (the worker took the rest out), it is the whole set.
+  if (picked.length === unsent.length) partial = false
+  const answerOf = (x: Question) => (x === q && option ? option : drafts.get(keyOf(x)) ?? option)
   // Several answers name their questions, so the worker knows which is which. ไม่ทำ and เก็บไว้ทีหลัง
   // always name it: the worker must know what to drop or park.
-  const one = (x: Question, o: string) => (mine.length > 1 || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
+  const one = (x: Question, o: string) => (batch.length > 1 || partial || x.count > 1 || o === NOPE || o === LATER || o === CHOICES ? `${aboutOf(x)} → ${o}` : o).replace(/[\r\n]+/g, ' ')
+  const lines = batch.map((x, i) => `${i + 1}. ${one(x, answerOf(x))}`).join(' ;; ')
+  const said = partial ? `${PARTIAL} (${batch.length}/${unsent.length}) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: ${lines}` : batch.length > 1 ? `คำตอบทุกข้อ (${batch.length}): ${lines}` : one(batch[0]!, answerOf(batch[0]!))
+  const keys = batch.map(keyOf)
   // An answer is the owner's own message in the worker's own session: Claude Code labels a message sent across
   // sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So it is typed into the
   // worker's prompt box and Enter pressed there, in the background: the owner stays in the master (owner
@@ -914,8 +940,6 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // over; then nothing is sent and the choice is copied.
   const { where: at, found, agent, doubt } = await findWorker($, q.worker)
   const target = targetAt($, at)
-  const said = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
-  const keys = (mine.length > 1 ? mine : [q]).map(keyOf)
   const { outcome, text } = await sendAnswer($, q.worker, keys, said, at, target, agent)
   if (at && pastedIn(outcome)) {
     for (const k of keys) drafts.delete(k)
@@ -1127,9 +1151,9 @@ const aboutOf = (q: Question) => ([...q.text].length > 80 ? `${[...q.text].slice
 // switches there, so what the owner types is tied to its question (owner 2026-11-03: with several
 // questions open, a bare reply did not say which it answered). A box holding a draft refuses the paste;
 // then the line is copied instead.
-// The choices already picked for that worker's other questions go in first, so nothing picked is lost.
+// The choices already picked for the other questions of its set go in first, so nothing picked is lost.
 async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, asked: Question[]) {
-  const picked = asked.filter(x => x.worker === q.worker && x !== q && drafts.has(keyOf(x)))
+  const picked = asked.filter(x => sameSet(x, q) && x !== q && drafts.has(keyOf(x)))
   const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
   // A Terminal tab cannot take text without Enter (do script sends the line), so the line is copied there.
   const at = await locateWorker($, q.worker)
@@ -1435,7 +1459,7 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
     events,
     workers: json(registry),
     agents: listing.exitCode === 0 ? json(listing.stdout) : { error: (listing.stderr || `exit ${listing.exitCode}`).trim().slice(0, 500) },
-    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_on_owner: t.waitingOnOwner })),
+    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_on_owner: t.waitingOnOwner })),
     drawn,
     pane: { answered: [...answered], drafts: [...drafts], replies: [...replies], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] },
   }
@@ -2096,7 +2120,9 @@ export const register: Register = on => {
       const sent = answered.get(key)?.text
       const picked = drafts.get(key)
       const id = itemId(q)
-      const mine = asked.filter(x => x.worker === q.worker)
+      const mine = asked.filter(x => sameSet(x, q))
+      const unsent = unsentOf(q, asked)
+      const held = unsent.filter(x => drafts.has(keyOf(x))).length
       const twins = asked.filter(x => same(q, x))
       const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, shown)))
       const like = suggested(q)
@@ -2109,7 +2135,17 @@ export const register: Register = on => {
       const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface)), 'quiet')
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
-        {mine.length > 1 && mine[0] === q && <Text color={P.accent}>{q.worker} ถาม {mine.length} ข้อ: ตอบครบแล้วส่งให้ทีเดียว (ตอบแล้ว {mine.filter(x => drafts.has(keyOf(x))).length}/{mine.length})</Text>}
+        {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
+          <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+            <Text color={P.accent}>{q.worker} ถาม {mine.length} ข้อ: ตอบครบแล้วส่งให้ทีเดียว (ตอบแล้ว {mine.length - unsent.length + held}/{mine.length})</Text>
+            {/* ส่งเท่าที่ตอบ: a deliberate partial send of the picks held so far; the rest stays open. Also the way out for
+                picks left held when the worker took the set's other questions out: then it sends them as the whole set. */}
+            {held > 0 && WORKER_NAME.test(q.worker) && chip(`send-part-${id}`, held < unsent.length ? `ส่งเท่าที่ตอบ (${held})` : `ส่งคำตอบ (${held})`, onPress($, () => {
+              const first = unsent.find(x => drafts.has(keyOf(x)))!
+              return answerOne($, first, '', e.surface, asked, true).then(focusNext($, first, shown))
+            }), 'quiet')}
+          </Box>
+        )}
         {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : q.gone ? 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้' : q.session && missedPolls(q.session) === 0 ? 'session ของคำถามนี้ยังเปิดอยู่ (ไม่ได้เป็น worker) ตอบใน session นั้นได้เลย' : 'session ของคำถามนี้ไม่ได้อยู่ในรายการ กำลังตรวจว่าปิดไปจริงไหม'}</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>

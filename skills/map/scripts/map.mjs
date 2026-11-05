@@ -6,6 +6,8 @@ import { parseArgs } from 'node:util';
 import { home } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 
+const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (brief.md)
+
 const { values: o, positionals: [cmd, ...pos] } = parseArgs({
   allowPositionals: true,
   options: Object.fromEntries(
@@ -158,18 +160,37 @@ const cmds = {
       if (o.decision !== undefined) t = section(t, 'Decisions', [`- ${date}: ${val(o.decision, 'decision')}`], true);
       if (o.park !== undefined) t = section(t, 'Parked', [`- ${val(o.park, 'parked idea')}`], true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
-      // A question with its choices, each a whole sentence (brief.md): the owner answers from the pane alone,
-      // so it is kept whole up to 1200 characters (300 cut a live question's choices off, 2026-11-02).
+      // A question with its choices (brief.md: the question at most 200 characters, each choice at most 60):
+      // the owner answers from the pane alone, so it is kept whole up to 1200 characters (300 cut a live
+      // question's choices off, 2026-11-02).
       // Every open question at once (owner 2026-11-02: all choices in the pane), one --waiting each,
       // kept on the one frontmatter line joined by ` ;; `. --waiting "" clears them.
       // Each question ends in its choices, `[choice 1 | choice 2]` (or `[]` for an open one): the pane draws a
       // button per choice (owner 2026-11-03: four questions came with no choices, so the owner had to type).
       // A "question" with no words before its brackets (`[]`, 2026-11-03: a worker cleared with it) asks
       // nothing: it is dropped, so `--waiting "[]"` clears like `--waiting ""`.
-      const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(/^\[อนุมัติ\]/, '').trim());
+      const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(APPROVAL, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
-      if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with [choice 1 | choice 2] (whole sentences), or [] for an open question with none, within 1200 characters. Nothing was written.`);
-      if (o.waiting !== undefined) t = S.setFrontmatter(S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null'), 'waiting_at', new Date().toISOString());
+      if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with [choice 1 | choice 2] (the brief asks for a question of at most 200 characters and choices of at most 60), or [] for an open question with none. Nothing was written.`);
+      // One question set at a time (owner 2026-11-05): the pane sends a set's answers together, once every
+      // question of it is answered. A write keeps the open set's id while it still holds one of its questions
+      // (one added, one reworded while another stays, the answered ones taken out after a partial send); a new set starts when
+      // none was open or none of its questions is left (the owner answered them all). No question: no set.
+      // An approval ([อนุมัติ], master review 2026-11-05) is in no set: it neither holds one open nor waits for one,
+      // so a standing "merge when CI is green?" never holds the next design questions back.
+      if (o.waiting !== undefined) {
+        // Read raw: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one.
+        const fm = /^---\n([\s\S]*?)\n---/.exec(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '';
+        const raw = (k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1].trim() ?? '';
+        const was = raw('waiting_on_owner').split(' ;; ');
+        const open = raw('waiting_set').replace(/^null$/, '');
+        const at = new Date().toISOString();
+        const asks = qs.filter((q) => !APPROVAL.test(q));
+        // Approvals alone still get an id (a new one each write), so the pane knows the thread writes sets
+        // and answers each approval alone; with no id it would group them as an older thread's questions.
+        const set = !qs.length ? 'null' : asks.length && open && asks.some((q) => was.includes(q)) ? open : at;
+        t = S.setFrontmatter(S.setFrontmatter(S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null'), 'waiting_at', at), 'waiting_set', set);
+      }
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));

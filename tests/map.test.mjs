@@ -19,6 +19,10 @@ function gitInit(dir) {
   execFileSync('git', ['init', '-q'], { cwd: dir, env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null' } });
 }
 
+// A thread's waiting_set, and a wait for the clock to move on (map.mjs stamps to the millisecond).
+const waitingSet = (dom) => /^waiting_set: (.*)$/m.exec(readFileSync(dom('threads', 'bots.md'), 'utf8'))?.[1];
+const tick = () => { const t0 = Date.now(); while (Date.now() === t0); };
+
 function setup() {
   const home = tempDir();
   const data = join(home, 'config', 'onscope');
@@ -152,6 +156,51 @@ test('thread --waiting stamps waiting_at to the millisecond each time, the same 
   assert.ok(Date.parse(at()) > Date.parse(first), 'the same question written again is stamped again');
 });
 
+test('thread --waiting writes one question set id: kept while one of its questions is left, new once none is', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const set = () => waitingSet(dom);
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'push? [push | wait]', '--session', 'sess-t']);
+  const first = set();
+  assert.match(first, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'push? [push | wait]', '--waiting', 'region? [eu | us]', '--session', 'sess-t']);
+  assert.equal(set(), first, 'a question added to the open set keeps its id');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'region? [eu | us]', '--waiting', 'bucket name? []', '--session', 'sess-t']);
+  assert.equal(set(), first, 'one answered (taken out) and one added: still the open set');
+  ok(['thread', 'shop-demo', 'bots', '--next', 'working', '--session', 'sess-t']);
+  assert.equal(set(), first, 'other edits leave it');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'merge PR #2? [merge | wait]', '--session', 'sess-t']);
+  const second = set();
+  assert.ok(Date.parse(second) > Date.parse(first), 'none of the open set left (all answered): a new set');
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
+  assert.equal(set(), 'null', 'no question, no set');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'merge PR #2? [merge | wait]', '--session', 'sess-t']);
+  assert.ok(Date.parse(set()) > Date.parse(second), 'asked again after a clear: a new set');
+});
+
+test('thread --waiting keeps an approval out of the question set: it neither holds a set open nor makes one', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const set = () => waitingSet(dom);
+  const merge = '[อนุมัติ] merge PR #3 when CI is green? [merge | wait]';
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', merge, '--session', 'sess-t']);
+  const alone = set();
+  assert.match(alone, /^\d{4}-/, 'approvals alone still get an id: the pane then answers each alone');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', merge, '--waiting', 'region? [eu | us]', '--session', 'sess-t']);
+  const first = set();
+  assert.ok(Date.parse(first) > Date.parse(alone), 'the approval opens no set the design question joins');
+  ok(['thread', 'shop-demo', 'bots', '--waiting', merge, '--waiting', 'region? [eu | us]', '--waiting', 'zone? [a | b]', '--session', 'sess-t']);
+  assert.equal(set(), first, 'a line that starts with the approval is read whole: the open set is found');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', merge, '--waiting', 'bucket name? [a | b]', '--session', 'sess-t']);
+  assert.ok(Date.parse(set()) > Date.parse(first), 'the approval left standing does not keep the answered set open');
+});
+
 test('thread --waiting keeps a long question and its whole-sentence choices (up to 1200 characters)', () => {
   const { map, ok, dom } = setup();
   ok(['init', 'shop-demo']);
@@ -169,7 +218,7 @@ test('thread --waiting refuses a question with no trailing choices and writes no
   ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--session', 'sess-t']);
   const res = map(['thread', 'shop-demo', 'bots', '--waiting', 'Q10: keep, or fail?', '--waiting', 'Q11 [a | b]', '--session', 'sess-t']);
   assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /has no choices: end each question with \[choice 1 \| choice 2\]/);
+  assert.match(res.stderr, /has no choices: end each question with \[choice 1 \| choice 2\] \(the brief asks for a question of at most 200 characters and choices of at most 60\)/);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\]$/m);
   ok(['thread', 'shop-demo', 'bots', '--waiting', 'which region should the new bucket use? []', '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: which region should the new bucket use\? \[\]$/m);
