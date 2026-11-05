@@ -41,6 +41,17 @@ const AGENTS_STALE_MS = 60_000
 const REOPEN_HOLD_MS = 60_000 // a reopened session takes a few seconds to show in `claude agents`
 const reopened = new Map<string, number>() // session → when its reopen started
 const reopening = new Set<string>() // a reopen in flight: a second press waits for it
+// เปิดกลับมา only for a session really gone (owner 2026-11-05: "a reopen button appears at random"): absent from
+// GONE_POLLS good `claude agents` listings in a row (one each AGENTS_TTL_MS, about 30 s) and no process running it.
+// A failed listing is no poll: it says nothing about what runs. Counted from the pane's load.
+const GONE_POLLS = 6
+let goodPolls = 0
+let countedAt = -Infinity // when the last counted listing was read: one poll per AGENTS_TTL_MS, however many reads
+const lastListed = new Map<string, { poll: number; pid?: number; cwd?: string; name?: string }>() // session -> the good poll that last listed it
+const missedPolls = (session: string) => goodPolls - (lastListed.get(session)?.poll ?? 0)
+// One `ps` per good poll for every gone check: each claude process's pid and command line, and its cwd (lsof) when
+// asked; undefined when ps could not be read.
+let psRead: { poll: number; claude?: { pid: number; command: string }[]; cwds?: Map<number, string> | null } | undefined
 const QUOTA_KEY = 'masterPaneQuotaToasts'
 const THEME_KEY = 'masterPaneTheme'
 const SEEN_KEY = 'masterPaneSeenRequests'
@@ -57,9 +68,9 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean }
 type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
-type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string } // spike S7's fields we read
+type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 type Row = { name: string; state: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number }
 type View = 'b' | 'l'
@@ -95,7 +106,9 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // Where an answer went: a cmux surface (ws, panel) or a Terminal.app tab (tty).
 // landed: the transcript time of the entry that held it. auto: the one automatic Enter (AUTO_MS) was tried.
 // from: the transcript's size just before the send, where it is looked for (transcriptTail).
-type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number }
+// queued: no session was found at the press; the answer waits here, shown as ยังไม่ถึง, and the poll sends it once
+// the worker shows up again (deliverQueued).
+type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number; queued?: boolean }
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
 type Looks = Map<string, { at: number; misses: number }>
@@ -261,12 +274,22 @@ const runNode = async ($: EngineInterface, args: string[], timeoutMs: number) =>
   }
 }
 
-async function readAgents($: EngineInterface, now: number) {
-  if (agents && now - agents.at < AGENTS_TTL_MS) return agents
+async function readAgents($: EngineInterface, now: number, fresh = false) {
+  if (!fresh && agents && now - agents.at < AGENTS_TTL_MS) return agents
   const r = await listAgents($).catch(() => undefined)
   try {
     const list = r?.exitCode === 0 ? (JSON.parse(r.stdout) as unknown) : undefined
-    if (Array.isArray(list)) return (agents = { at: now, list: list as Agent[], okAt: now })
+    if (Array.isArray(list)) {
+      // A fresh read at a press, or two reads racing for a stale cache, is no extra poll: 6 stay about 30 s.
+      if (now - countedAt >= AGENTS_TTL_MS) {
+        goodPolls++
+        countedAt = now
+      }
+      for (const a of list as Agent[]) if (a && typeof a.sessionId === 'string') lastListed.set(a.sessionId, { poll: goodPolls, pid: a.pid, cwd: a.cwd, name: a.name })
+      // Long gone either way (an entry missing counts as missed since the load): the map holds recent sessions only.
+      for (const [k, v] of lastListed) if (goodPolls - v.poll > 100 * GONE_POLLS) lastListed.delete(k)
+      return (agents = { at: now, list: list as Agent[], okAt: now })
+    }
   } catch {}
   // A failed listing keeps the last good one for a minute, so one slow call does not flip every worker
   // to ไม่ได้รัน; past that, the list is empty and the error shows.
@@ -274,6 +297,64 @@ async function readAgents($: EngineInterface, now: number) {
   if (okAt !== undefined && now - okAt < AGENTS_STALE_MS) agents = { ...agents!, at: now }
   else agents = { at: now, list: [], okAt, error: r === undefined && !(await onPath($, 'claude')) ? missingTool('claude') : 'claude agents --json ล้มเหลว' }
   return agents
+}
+
+// A process may still run the session: a claude whose command line names it (`--resume <id>`) or its name
+// (`--name <name>`, as the last listing gave it), the pid the last listing gave it, or any claude whose working folder
+// is the session's (most command lines name neither: `claude --continue`). A ps or lsof that cannot be read counts as
+// running: then nothing is reopened.
+async function processLive($: EngineInterface, session: string, fresh = false): Promise<boolean> {
+  if (fresh || psRead?.poll !== goodPolls) {
+    const r = await $.process.run(['/bin/ps', '-A', '-ww', '-o', 'pid=,command='], { timeoutMs: 3_000 }).catch(() => undefined)
+    const claude = r?.exitCode !== 0 ? undefined : r.stdout.split('\n').flatMap(line => {
+      const m = /^\s*(\d+)\s+(\S+)(.*)$/.exec(line)
+      return m && /(^|\/)claude$/.test(m[2]!) ? [{ pid: Number(m[1]), command: `${m[2]}${m[3]}` }] : []
+    })
+    psRead = { poll: goodPolls, claude }
+  }
+  const read = psRead
+  if (!read.claude) return true
+  const seen = lastListed.get(session)
+  const named = (c: string, name: string) => c.split(/\s+/).some((t, i, ts) => (t === '--name' && ts[i + 1] === name) || t === `--name=${name}`)
+  if (read.claude.some(p => p.command.includes(session) || p.pid === seen?.pid || (seen?.name && named(p.command, seen.name)))) return true
+  const cwd = absDir(seen?.cwd ?? (await sessionCwd($, session)))
+  if (!cwd || !read.claude.length) return false
+  if (read.cwds === undefined) {
+    const r = await $.process.run(['/usr/sbin/lsof', '-a', '-d', 'cwd', '-Fn', '-p', read.claude.map(p => p.pid).join(',')], { timeoutMs: 3_000 }).catch(() => undefined)
+    // lsof exits 1 when one of the pids is gone; what it printed still holds for the rest.
+    let pid = 0
+    read.cwds = r === undefined ? null : new Map()
+    for (const line of r?.stdout.split('\n') ?? []) {
+      if (line.startsWith('p')) pid = Number(line.slice(1))
+      else if (line.startsWith('n') && pid) read.cwds!.set(pid, line.slice(1))
+    }
+  }
+  if (read.cwds === null) return true
+  return [...read.cwds.values()].some(d => absDir(d) === cwd)
+}
+
+// The folder a session ran in, from the first cwd its transcript records; undefined when not found.
+async function sessionCwd($: EngineInterface, session: string): Promise<string | undefined> {
+  const D = await masterData($)
+  if (!D || !/^[A-Za-z0-9-]{1,100}$/.test(session)) return undefined
+  const config = D.slice(0, -'/onscope'.length)
+  for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
+    const file = `${config}/projects/${d.name}/${session}.jsonl`
+    if (d.kind !== 'dir' || !(await $.fs.exists(file).catch(() => false))) continue
+    const r = await $.process.run(['grep', '-m', '1', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
+    return r?.exitCode === 0 ? /"cwd":"([^"]*)"/.exec(r.stdout)?.[1] : undefined
+  }
+  return undefined
+}
+
+// Gone: not in GONE_POLLS good listings in a row, and no process runs it.
+async function sessionGone($: EngineInterface, session: string, fresh = false): Promise<boolean> {
+  return missedPolls(session) >= GONE_POLLS && !(await processLive($, session, fresh))
+}
+// Marks each closed question whose session is gone (q.gone); the sessions marked.
+async function markGone($: EngineInterface, qs: Question[]): Promise<string[]> {
+  for (const q of qs) if (q.loose === 'closed' && q.session) q.gone = await sessionGone($, q.session)
+  return qs.filter(q => q.gone).map(q => q.session!)
 }
 
 // A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`. A leading
@@ -347,6 +428,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const holds = heldThreads(list, threads)
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
+  await markGone($, questions)
   const latest = await Promise.all(list.map(w => (w.session ? latestOf($, D, w.session) : Promise.resolve({ at: 0, say: '' }))))
   const rows = list.map((w, i): Row => {
     const agent = live.list.find(a => w.session && a.sessionId === w.session)
@@ -381,11 +463,18 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
 }
 
 // Minutes a worker's thread has been done without the master marking the report received (worker.mjs
-// --reported, at or after the thread's last change); undefined before 10 minutes or once received.
+// --reported); undefined before 10 minutes or once received. A mark counts while the thread stays done: a worker
+// writes its thread again after the master's mark (merge, Check, Next), and that brought the warning back
+// (2026-11-05). A mark older than the thread's last turn to done, as the poll saw it (doneSince), counts no more.
+const doneSince = new Map<string, number>() // worker -> its thread's mtime when the poll saw it turn done; kept in the store
+const DONE_SINCE_KEY = 'masterPaneDoneSince'
+const seenUndone = new Set<string>() // workers whose thread the poll last saw not done
 function unreportedFor(w: Worker, t: Thread | undefined, now: number): number | undefined {
   if (t?.status !== 'done') return undefined
   const at = t.mtimeMs ?? now
-  if (now - at < UNREPORTED_MS || (Date.parse(w.reported ?? '') || 0) >= at) return undefined
+  const reported = Date.parse(w.reported ?? '')
+  // workers.json stamps `reported` to the second: a mark in the same second as the turn to done counts.
+  if (now - at < UNREPORTED_MS || reported >= Math.floor((doneSince.get(w.name) ?? 0) / 1000) * 1000) return undefined
   return Math.floor((now - at) / 60_000)
 }
 
@@ -484,17 +573,61 @@ async function answer($: EngineInterface, line: string) {
 // Otherwise, or when that fails, the worker's name is copied instead.
 type Where = { ws?: string; panel?: string; tty?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
-  const D = await masterData($)
-  const reg = D ? await readWorkers($, D) : []
-  const listed = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session
-  await note($, 'lookup.try', { worker, by: 'registry', found: listed ?? (typeof reg === 'string' ? reg : null) })
-  if (!listed) await note($, 'lookup.try', { worker, by: 'loose', found: loose.get(worker) ?? null })
-  const session = listed ?? loose.get(worker)
-  const pid = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session)?.pid : undefined
-  await note($, 'lookup.try', { worker, by: 'agents', session: session ?? null, found: pid ?? null })
+  return (await findWorker($, worker)).where
+}
+// found: a live session of the worker was listed, whether or not it can be typed into.
+async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; doubt?: boolean }> {
+  const found = await liveAgent($, worker, true)
+  const pid = found?.agent?.pid
   const where = pid && Number.isInteger(pid) ? await placeOf($, pid) : undefined
-  await note($, 'lookup.result', { worker, session: session ?? null, pid: pid ?? null, where: where ?? null })
-  return where
+  await note($, 'lookup.result', { worker, session: found?.agent?.sessionId ?? found?.session ?? null, pid: pid ?? null, where: where ?? null })
+  return { where, found: Boolean(found?.agent), agent: found?.agent, doubt: found?.doubt }
+}
+
+// The live session of a worker: by its session id (the registry's, or a loose thread's), then by its registry
+// name, then by its worktree path, each only when one other session matches (owner 2026-11-05: "I answer in the pane and
+// get session not found"; a worker resumed under a new id is found by name or folder). `log`: each try goes to
+// the event log (lookup.try). The session id looked for, and the agent found, if any.
+async function liveAgent($: EngineInterface, worker: string, log = false): Promise<{ session?: string; agent?: Agent; doubt?: boolean } | undefined> {
+  const D = await masterData($)
+  if (!D) return undefined
+  const reg = await readWorkers($, D)
+  const entry = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)
+  const listed = entry?.session
+  const try_ = (fields: Record<string, unknown>) => (log ? note($, 'lookup.try', { worker, ...fields }) : Promise.resolve())
+  await try_({ by: 'registry', found: listed ?? (typeof reg === 'string' ? reg : null) })
+  if (!listed) await try_({ by: 'loose', found: loose.get(worker) ?? null })
+  const session = listed ?? loose.get(worker)
+  const list = (await readAgents($, await $.clock.now())).list
+  let agent = session ? list.find(a => a.sessionId === session) : undefined
+  await try_({ by: 'agents', session: session ?? null, found: agent?.pid ?? null })
+  // By name or folder, a session counts only when exactly one is left once these are set aside: the master itself,
+  // another registered worker's session, and one started before this worker was (the owner's own session in the
+  // worker's folder, or an older one). By folder, a session named other than the worker is set aside too: the owner
+  // opening claude in a dead worker's folder must never get its answer. An answer typed into the wrong session is
+  // worse than one kept; doubt: such a session was there, so the answer is kept and the toast says so.
+  const self = await $.session.id().catch(() => undefined)
+  const others = new Set(typeof reg === 'string' ? [] : reg.filter(w => w.name !== worker && w.session).map(w => w.session!))
+  const since = Date.parse(entry?.started ?? '')
+  let doubt = false
+  const only = (xs: Agent[], named = false) => {
+    const all = xs.filter(a => typeof a.sessionId === 'string' && a.sessionId !== self)
+    const them = all.filter(a => !others.has(a.sessionId!) && !(Number(a.startedAt) < since) && (!named || !a.name || a.name === worker))
+    if (all.length && them.length !== 1) doubt = true
+    return { agent: them.length === 1 ? them[0] : undefined, matches: all.length, kept: them.length }
+  }
+  if (!agent && WORKER_NAME.test(worker)) {
+    const m = only(list.filter(a => a.name === worker))
+    agent = m.agent
+    await try_({ by: 'name', found: agent?.sessionId ?? null, matches: m.matches, kept: m.kept })
+  }
+  const tree = absDir(entry?.worktree)
+  if (!agent && tree) {
+    const m = only(list.filter(a => absDir(a.cwd) === tree), true)
+    agent = m.agent
+    await try_({ by: 'worktree', path: tree, found: agent?.sessionId ?? null, matches: m.matches, kept: m.kept })
+  }
+  return { session, agent, doubt: !agent && doubt }
 }
 
 // Where the process runs: a Terminal tab (tty) or a cmux surface, or undefined.
@@ -553,7 +686,6 @@ type Target = {
   // Enter only while the prompt box holds `text` and nothing else (lib/box.mjs): never a second submit.
   enterIf: (text: string) => Promise<boolean>
   focus: () => Promise<boolean>
-  close?: () => Promise<boolean>
 }
 function targetAt($: EngineInterface, at: Where | undefined): Target | undefined {
   if (at?.tty) {
@@ -586,7 +718,6 @@ function targetAt($: EngineInterface, at: Where | undefined): Target | undefined
       if (panel) await cmux(['focus-panel', '--panel', panel, '--workspace', ws])
       return true
     },
-    close: panel ? () => cmux(['close-surface', '--surface', panel, '--workspace', ws], 5_000) : undefined,
   }
 }
 
@@ -604,6 +735,7 @@ const pastedIn = (o: Outcome) => o === 'sent' || o === 'typed'
 const methodOf = (at: Where | undefined) => (at?.tty ? 'terminal' : at?.panel ? 'cmux' : at?.ws ? 'cmux-no-surface' : 'none')
 
 const keyOf = (q: Question) => `${q.worker}\n${q.text}`
+const workerOf = (key: string) => key.slice(0, key.indexOf('\n')) // the worker of a keyOf key
 
 // Answers to questions gone are dropped, and so are picks. An answered question whose thread wrote its
 // questions again (waiting_at) after the answer landed in the transcript is asked again: the same words
@@ -627,7 +759,7 @@ function pruneAnswers(questions: Question[]): boolean {
 }
 
 async function keepAnswers($: EngineInterface) {
-  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [REPLIES_KEY, replies], [DISMISSED_KEY, dismissed]] as const)
+  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [REPLIES_KEY, replies], [DISMISSED_KEY, dismissed], [DONE_SINCE_KEY, doneSince]] as const)
     .map(([key, m]) => $.store.set(key, [...m]).catch(() => undefined)))
 }
 
@@ -692,6 +824,7 @@ async function loadAnswers($: EngineInterface) {
   for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
   for (const [k, v] of await pairs(REPLIES_KEY)) if (!replies.has(k) && v && typeof (v as Sent).text === 'string') replies.set(k, v as Sent)
   for (const [k, v] of await pairs(DISMISSED_KEY)) if (!dismissed.has(k) && typeof v === 'number') dismissed.set(k, v)
+  for (const [k, v] of await pairs(DONE_SINCE_KEY)) if (!doneSince.has(k) && typeof v === 'number') doneSince.set(k, v)
 }
 
 // One haiku call per new set of open questions from two or more workers; the reply names pairs by
@@ -779,27 +912,53 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // worker's prompt box and Enter pressed there, in the background: the owner stays in the master (owner
   // decisions 2026-11-02: the press is the owner's answer, approvals too). A box holding a draft is never typed
   // over; then nothing is sent and the choice is copied.
-  const at = await locateWorker($, q.worker)
+  const { where: at, found, agent, doubt } = await findWorker($, q.worker)
   const target = targetAt($, at)
   const said = mine.length > 1 ? `คำตอบทุกข้อ (${mine.length}): ${mine.map((x, i) => `${i + 1}. ${one(x, drafts.get(keyOf(x))!)}`).join(' ;; ')}` : one(q, option)
-  const text = target ? target.fit(said) : said
-  const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const from = target ? await transcriptSize($, q.worker) : undefined
-  const outcome = target ? await target.send(text) : 'unreached'
-  await note($, 'delivery', { what: 'answer', worker: q.worker, method: methodOf(at), outcome, text })
+  const keys = (mine.length > 1 ? mine : [q]).map(keyOf)
+  const { outcome, text } = await sendAnswer($, q.worker, keys, said, at, target, agent)
   if (at && pastedIn(outcome)) {
-    for (const x of mine.length > 1 ? mine : [q]) {
-      answered.set(keyOf(x), { text, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
-      drafts.delete(keyOf(x))
-    }
+    for (const k of keys) drafts.delete(k)
     await keepAnswers($)
     $.ui.invalidate('ui.render')
     toast($, outcome === 'sent' ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
+  // No session found: the answer is kept, not lost, and sent by the poll when the worker shows up again.
+  // A loose thread's question is keyed by its session's name only while that runs: it is not kept.
+  if (outcome === 'unreached' && !found && !q.loose) {
+    const now = await $.clock.now()
+    for (const k of keys) {
+      answered.set(k, { text: said, at: now, seen: false, queued: true })
+      drafts.delete(k)
+    }
+    await note($, 'answer.queued', { worker: q.worker, text: said })
+    await keepAnswers($)
+    $.ui.invalidate('ui.render')
+    toast($, `onscope: ยังหา session ของ ${q.worker} ไม่เจอ${doubt ? ' (มี session อื่นอยู่ในชื่อหรือโฟลเดอร์ของมัน แต่ไม่แน่ใจว่าเป็นตัวเดียวกัน จึงไม่ส่งให้)' : ''} เก็บคำตอบไว้แล้ว จะส่งให้เองเมื่อ ${q.worker} กลับมา`)
+    return
+  }
   const copied = await $.ui.copy({ text, surface })
   const why = whyNot(outcome, q.worker, at)
   toast($, `onscope: ${outcome === 'unreached' ? why : `ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ (${why})`}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+}
+
+// Types an answer into the worker found at `at` and presses Enter; once it is in the box it is recorded under each of
+// `keys`, to be looked for in the transcript. A press and a queued answer's later send both go through here.
+// still: for a kept answer, whether a key is still kept (not dropped with ทิ้ง meanwhile): read right before the send,
+// which sends nothing when none is ('dropped'), and again after it, so a dropped key is never written back.
+async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean) {
+  const text = target ? target.fit(said) : said
+  const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
+  const from = target ? await transcriptSize($, worker, agent) : undefined
+  if (still && !keys.some(still)) {
+    await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome: 'dropped', text })
+    return { outcome: 'dropped' as const, text }
+  }
+  const outcome: Outcome = target ? await target.send(text) : 'unreached'
+  await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
+  if (at && pastedIn(outcome)) for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
+  return { outcome, text }
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
@@ -850,7 +1009,7 @@ async function lookNow($: EngineInterface): Promise<boolean> {
     const regular = now - (last?.at ?? s.at) >= (last ? lookGap(last.misses) : STUCK_MS)
     // A dropped @worker reply is not looked for any more (it stays in the store for คืนที่ทิ้งไว้).
     const gaveUp = t === REPLIES && dropped(`reply\n${k}`, s.at)
-    return !s.seen && !gaveUp && (early || regular) ? [{ t, k, s, last, early, worker: k.slice(0, k.indexOf('\n')) }] : []
+    return !s.seen && !s.queued && !gaveUp && (early || regular) ? [{ t, k, s, last, early, worker: workerOf(k) }] : []
   }))
   const workers = [...new Set(due.map(d => d.worker))]
   const tails = new Map(workers.map((w, i) => [w, i]))
@@ -887,6 +1046,61 @@ async function lookNow($: EngineInterface): Promise<boolean> {
     $.ui.invalidate('ui.render')
   }
   return changed
+}
+
+// A queued answer goes out once its worker is found: by the poll after each good agents listing that shows it
+// (the same id, or the worker resumed under a new one), or by ส่งซ้ำ. One send per worker at a time, and an answer
+// dropped (ทิ้ง) or answered anew meanwhile is not sent. True when one went out.
+const delivering = new Set<string>()
+let lastSurface: RenderSurface = 'terminal' // where the pane was last drawn: a copy from the poll goes there
+const queuedTried = new Map<string, number>() // worker -> the good poll its queued answers were last tried at
+async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll' | 'resend'): Promise<boolean> {
+  if (delivering.has(worker)) return false
+  delivering.add(worker)
+  try {
+    queuedTried.set(worker, goodPolls)
+    const waiting = () => [...answered].filter(([k, s]) => s.queued && workerOf(k) === worker)
+    if (!waiting().length) return false
+    const { where: at, found, agent } = await findWorker($, worker)
+    const target = targetAt($, at)
+    let sent = 0
+    for (const text of new Set(waiting().map(([, s]) => s.text))) {
+      const keys = waiting().filter(([, s]) => s.text === text).map(([k]) => k)
+      if (!keys.length) continue
+      const { outcome } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text)
+      if (outcome === 'dropped') continue
+      if (at && pastedIn(outcome)) sent++
+      else if (found) {
+        // Found, but not typed in (tmux or another terminal, a draft in its box): as a press there does, the answer
+        // is copied for the owner to paste, and it is kept no more, so the poll never retries it unseen.
+        for (const k of keys) forget(ANSWERS, k)
+        await keepAnswers($)
+        $.ui.invalidate('ui.render')
+        const copied = await $.ui.copy({ text, surface: lastSurface })
+        const why = whyNot(outcome, worker, at)
+        toast($, `onscope: ${outcome === 'unreached' ? why : `ใส่คำตอบที่ค้างไว้ในช่องพิมพ์ของ ${worker} ไม่ได้ (${why})`}${copied.isCopied ? ' คัดลอกคำตอบที่ค้างไว้แล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
+      }
+    }
+    if (sent) {
+      await keepAnswers($)
+      $.ui.invalidate('ui.render')
+      toast($, `onscope: ส่งคำตอบที่ค้างไว้ให้ ${worker} แล้ว`)
+    } else if (trigger === 'resend' && !found) toast($, `onscope: ยังหา session ของ ${worker} ไม่เจอ คำตอบยังเก็บไว้ จะส่งให้เองเมื่อ ${worker} กลับมา`)
+    return sent > 0
+  } finally {
+    delivering.delete(worker)
+  }
+}
+
+// ทิ้ง on a queued answer: it is not sent, and its question can be answered again.
+async function dropQueued($: EngineInterface, key: string) {
+  const s = answered.get(key)
+  if (!s?.queued) return
+  const worker = workerOf(key)
+  for (const [k, v] of [...answered]) if (v.queued && v.text === s.text && workerOf(k) === worker) forget(ANSWERS, k)
+  await note($, 'answer.unqueued', { worker, text: s.text })
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
 }
 
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
@@ -955,22 +1169,19 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
   if (reopened.has(session)) return void toast($, `onscope: เพิ่งสั่งเปิด session ${session.slice(0, 8)} ไป รอสักครู่ให้มันขึ้นก่อน`)
   // A list that could not be read now (an error, or the last good one kept from before) says nothing about
   // what runs: refuse rather than guess.
-  const agentsNow = await readAgents($, now)
+  const agentsNow = await readAgents($, now, true) // fresh: one cached for 5 s may predate its return
   if (agentsNow.error || agentsNow.okAt !== agentsNow.at) return void toast($, 'onscope: อ่านรายการ session ไม่ได้ เลยยังไม่เปิดซ้ำ ลองใหม่อีกครั้ง')
   const running = agentsNow.list.find(a => a.sessionId === session)
   if (running) {
     if (running.name && (await focusWorker($, running.name))) return
     return void toast($, `onscope: session ${session.slice(0, 8)} เปิดอยู่แล้ว${running.name ? ` (${running.name})` : ''} ตอบใน session นั้นได้เลย`)
   }
-  const config = D.slice(0, -'/onscope'.length)
-  let cwd: string | undefined
-  for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
-    const file = `${config}/projects/${d.name}/${session}.jsonl`
-    if (d.kind !== 'dir' || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !(await $.fs.exists(file).catch(() => false))) continue
-    const r = await $.process.run(['grep', '-m', '1', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
-    cwd = r?.exitCode === 0 ? /"cwd":"([^"]*)"/.exec(r.stdout)?.[1] : undefined
-    break
+  // Gone for GONE_POLLS listings and no process running it, ps read again now: a button drawn earlier may be stale.
+  if (!(await sessionGone($, session, true))) {
+    await note($, 'reopen.refused', { session, missed: missedPolls(session), needed: GONE_POLLS })
+    return void toast($, `onscope: session ${session.slice(0, 8)} อาจยังเปิดอยู่ เลยยังไม่เปิดซ้ำ`)
   }
+  const cwd = await sessionCwd($, session)
   // Prompt suggestions off, as worker.mjs starts a worker: the pane types into every session it reopens. A bare
   // claude found on PATH now, written absolute, not cmux's shim (as worker.mjs starts one); none there, the owner
   // is told what to install instead.
@@ -1011,17 +1222,16 @@ const TAIL_BYTES = 3_000_000
 const SINCE_BYTES = 8_000_000
 const BLOCK = 65_536
 // A running worker's transcript: null with no running session.
-async function transcriptPath($: EngineInterface, worker: string): Promise<string | null> {
+async function transcriptPath($: EngineInterface, worker: string, found?: Agent): Promise<string | null> {
   const D = await masterData($)
-  const reg = D ? await readWorkers($, D) : []
-  const session = (typeof reg === 'string' ? undefined : reg.find(w => w.name === worker)?.session) ?? loose.get(worker)
-  const agent = session ? (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === session) : undefined
+  const agent = found ?? (await liveAgent($, worker))?.agent
+  const session = agent?.sessionId
   if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return null
   return `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
 }
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.
-async function transcriptSize($: EngineInterface, worker: string): Promise<number | undefined> {
-  const path = await transcriptPath($, worker)
+async function transcriptSize($: EngineInterface, worker: string, agent?: Agent): Promise<number | undefined> {
+  const path = await transcriptPath($, worker, agent)
   return path ? (await $.fs.stat(path).catch(() => undefined))?.size : undefined
 }
 // The transcript from byte `from` on (SINCE_BYTES at most), or its last TAIL_BYTES: null with no running
@@ -1141,13 +1351,60 @@ async function bindWorker($: EngineInterface, worker: string) {
 // Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
 async function endWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
-  const at = await locateWorker($, worker)
+  const D = await masterData($)
+  const reg = D ? await readWorkers($, D) : []
+  const entry = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker) // gone from it after --end
+  const tree = absDir(entry?.worktree)
+  await readAgents($, await $.clock.now(), true) // its state now, not up to 5 s old: --force waits on idle
+  const { where: at, agent } = await findWorker($, worker)
   const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return toast($, `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
-  const closed = (await targetAt($, at)?.close?.()) ?? false
-  toast($, closed ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้ ปิดเองที่ ${at?.tty ? 'Terminal' : 'cmux'}`)
+  // Only the registry's own session: one found by name or folder may be another (the owner's own claude there).
+  const why = !at?.ws || at.tty || !agent ? '' : agent.sessionId !== entry?.session ? 'session ที่เจอไม่ใช่ session ของ worker นี้ในรายการ' : await closeCmux($, at, agent, tree)
+  await note($, 'worker.closed', { worker, where: at ?? null, closed: why === undefined, why: why ?? null })
+  toast($, why === undefined ? `onscope: ปิด ${worker} แล้ว (ออกจากรายการและปิดแท็บ)` : `onscope: เอา ${worker} ออกจากรายการแล้ว แต่ปิดแท็บไม่ได้${why ? ` (${why})` : ''} ปิดเองที่ ${at?.tty ? 'Terminal' : 'cmux'}`)
+}
+
+// A worker's cmux tab, which ends its session: only for a worker idle in claude agents whose worktree has nothing
+// uncommitted (an untracked package-lock.json aside) or unpushed. Its surface when the workspace holds others, else the
+// workspace itself, since cmux will not close a workspace's last surface (2026-11-05: "Cannot close the last
+// surface"), with --force, which a workspace whose claude still runs needs. Undefined when closed, else why not
+// ('' when cmux refused).
+async function closeCmux($: EngineInterface, at: Where, agent: Agent, tree: string | undefined): Promise<string | undefined> {
+  const ws = at.ws!
+  const run = async (argv: string[]) => $.process.run(argv, { timeoutMs: 5_000 }).catch(() => undefined)
+  const state = agent.state ?? agent.status ?? 'unknown'
+  const reason = state !== 'idle' ? `worker ยัง${stateLabel(state)}อยู่` : await unsaved(run, tree)
+  if (reason) return reason
+  const panels = await run(['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws])
+  let count: number | undefined
+  try {
+    count = panels?.exitCode === 0 ? (JSON.parse(panels.stdout) as { surfaces: { dock_scope?: unknown }[] }).surfaces.filter(x => !x.dock_scope).length : undefined
+  } catch {}
+  // The checks above take seconds (git, list-panels) after the first read: the session is read again right before the
+  // close, and closed only while that same process is still idle (a queued answer the poll just sent makes it busy).
+  const now = (await readAgents($, await $.clock.now(), true)).list.find(a => a.sessionId === agent.sessionId && a.pid === agent.pid)
+  const stillState = now ? (now.state ?? now.status ?? 'unknown') : 'idle' // gone: nothing left to interrupt
+  if (stillState !== 'idle') return `worker ยัง${stateLabel(stillState)}อยู่`
+  if (count !== 1) {
+    if (!at.panel) return 'หาแท็บของมันไม่เจอ'
+    return (await run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', ws]))?.exitCode === 0 ? undefined : ''
+  }
+  return (await run(['cmux', 'close-workspace', '--workspace', ws, ...(now ? ['--force'] : [])]))?.exitCode === 0 ? undefined : ''
+}
+
+// What a worktree still holds that closing its session would strand: uncommitted or unpushed work, or why that
+// could not be told. Undefined when nothing.
+async function unsaved(run: (argv: string[]) => Promise<{ exitCode: number; stdout: string } | undefined>, tree: string | undefined): Promise<string | undefined> {
+  if (!tree) return 'ไม่รู้ว่า worktree อยู่ไหน'
+  const status = await run(['git', '-C', tree, 'status', '--porcelain'])
+  const unpushed = await run(['git', '-C', tree, 'log', '--oneline', 'HEAD', '--not', '--remotes'])
+  if (status?.exitCode !== 0 || unpushed?.exitCode !== 0) return 'อ่าน git ของ worktree ไม่ได้'
+  if (status.stdout.split('\n').some(l => l.trim() && l !== '?? package-lock.json')) return 'worktree มีงานที่ยังไม่ commit'
+  if (unpushed.stdout.trim()) return 'worktree มี commit ที่ยังไม่ push'
+  return undefined
 }
 
 // รายงานปัญหา (key r): one file, D/incidents/<local time>.json, with what is needed to trace a symptom: the last 200
@@ -1420,6 +1677,17 @@ async function tickNow($: EngineInterface) {
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
   }
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
+  if (typeof reg !== 'string' && threadsComplete) {
+    let turned = false
+    for (const w of reg) {
+      const t = threads.find(t => w.thread && t.id === w.thread)
+      if (!t) continue
+      if (t.status !== 'done') seenUndone.add(w.name)
+      else if (seenUndone.delete(w.name)) turned = Boolean(doneSince.set(w.name, t.mtimeMs))
+    }
+    for (const k of [...doneSince.keys()]) if (!reg.some(w => w.name === k)) turned = doneSince.delete(k) || turned
+    if (turned) await keepAnswers($)
+  }
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now())
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
@@ -1429,7 +1697,7 @@ async function tickNow($: EngineInterface) {
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
     const names = new Set(reg.map(w => w.name))
     let gone = pruneAnswers(qs)
-    for (const k of replies.keys()) if (!names.has(k.slice(0, k.indexOf('\n')))) gone = forget(REPLIES, k)
+    for (const k of replies.keys()) if (!names.has(workerOf(k))) gone = forget(REPLIES, k)
     const now = await $.clock.now()
     const warned = new Map(reg.flatMap(w => {
       const t = threads.find(t => w.thread && t.id === w.thread)
@@ -1447,13 +1715,19 @@ async function tickNow($: EngineInterface) {
     const asked = new Set(qs.map(keyOf))
     for (const k of [...seenQuestions]) if (!asked.has(k)) {
       seenQuestions.delete(k)
-      await note($, 'question.gone', { worker: k.slice(0, k.indexOf('\n')), question: k.slice(k.indexOf('\n') + 1) })
+      await note($, 'question.gone', { worker: workerOf(k), question: k.slice(k.indexOf('\n') + 1) })
     }
     for (const k of [...firstAsked.keys()]) if (!asked.has(k)) firstAsked.delete(k)
   }
   await lookForAnswers($)
+  // Queued answers: tried once per good listing, only when the worker's session shows in it.
+  for (const worker of new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))) {
+    if (queuedTried.get(worker) === goodPolls || delivering.has(worker)) continue
+    queuedTried.set(worker, goodPolls)
+    if ((await liveAgent($, worker))?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
+  }
   const lost = [...replies].filter(([k, r]) => r.seen === false && !dropped(`reply\n${k}`, r.at)).length
-  const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => k.slice(0, k.indexOf('\n'))))
+  const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
   const asking = list.filter(w => !sentTo.has(w.name) && shownQs.some(q => q.worker === w.name)).length
   const clock = await $.clock.now()
@@ -1482,7 +1756,10 @@ async function tickNow($: EngineInterface) {
     await $.store.set(SEEN_KEY, [...toastedRequests].slice(-200)).catch(() => undefined)
   }
   // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${lost}#${unreported}#${[...stalls.keys()].join()}`
+  // A closed question's session turning gone (GONE_POLLS missed, its process ended) redraws too: that is when its
+  // เปิดกลับมา shows. The ps behind it runs once per good listing, and only for such a session.
+  const gone = await markGone($, qs)
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${lost}#${unreported}#${[...stalls.keys()].join()}#${gone}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -1592,6 +1869,7 @@ export const register: Register = on => {
     await loadAnswers($)
     const snap = await snapshot($, D)
     const P = PALETTES[await currentTheme($)]
+    lastSurface = e.surface
     const desktop = e.surface === 'desktop' && Svg !== undefined
     const width = e.props.bodyColumns
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
@@ -1802,7 +2080,7 @@ export const register: Register = on => {
     // production) is labelled so; it is sent the same way, so its choices need reading first.
     // An @worker reply not found in the worker's transcript (forwardReply).
     const reply = (k: string, r: Sent, i: number) => {
-      const worker = k.slice(0, k.indexOf('\n'))
+      const worker = workerOf(k)
       item(`lost-${i}`, 'lost-reply', `${worker}: ${r.text}`)
       return shut(
         <Box key={`item-lost-${i}`} flexDirection="row" flexWrap="wrap" gap={2}>
@@ -1823,22 +2101,24 @@ export const register: Register = on => {
       const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, shown)))
       const like = suggested(q)
       const live = WORKER_NAME.test(q.worker) && !q.loose
-      const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
-      const reopenable = q.loose === 'closed' && Boolean(q.session) && Boolean(D)
+      const queued = answered.get(key)?.queued === true
+      const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : queued ? 'answer-queued' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
+      const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
-      item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in claude agents --json and no worker holds the thread` : undefined)
+      item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in ${missedPolls(q.session!)} good claude agents --json listings in a row (${GONE_POLLS} needed), no process runs it, and no worker holds the thread` : undefined)
       const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface)), 'quiet')
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {mine.length > 1 && mine[0] === q && <Text color={P.accent}>{q.worker} ถาม {mine.length} ข้อ: ตอบครบแล้วส่งให้ทีเดียว (ตอบแล้ว {mine.filter(x => drafts.has(keyOf(x))).length}/{mine.length})</Text>}
-        {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้'}</Text>}
+        {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : q.gone ? 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้' : q.session && missedPolls(q.session) === 0 ? 'session ของคำถามนี้ยังเปิดอยู่ (ไม่ได้เป็น worker) ตอบใน session นั้นได้เลย' : 'session ของคำถามนี้ไม่ได้อยู่ในรายการ กำลังตรวจว่าปิดไปจริงไหม'}</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} (อาจค้างอยู่ในช่องพิมพ์)</Text>
-            {chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey())}
-            {chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')}
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `หา session ไม่เจอ จะส่งให้เองเมื่อ ${q.worker} กลับมา` : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            {queued
+              ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()), chip(`unqueue-${id}`, 'ทิ้ง', onPress($, () => dropQueued($, key)), 'quiet')]
+              : [chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey()), chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
           </Box>
         )}
         {sent === undefined && picked !== undefined && (
