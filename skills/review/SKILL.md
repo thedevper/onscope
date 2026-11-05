@@ -31,12 +31,13 @@ Do every item the depth row lists. One you skip or cannot run is named in the re
 - **Tests:** run what the depth says. A test you could not run is reported as not run.
 
 ## 4. Fix or card
-- A real finding inside the destination of the user's own change: fix it now, without asking, then rerun its tests. On another author's change, report it and change nothing.
-- Anything else (outside the destination, a matter of taste, too big for this task): a backlog card (rodu if installed, else the thread's `## Parked`). Never block on it.
+- A real finding inside the destination of the user's own change: fix it now, without asking, then rerun its tests (outcome `fixed`). On another author's change, report it and change nothing (outcome `reported`).
+- Anything else (outside the destination, a matter of taste, too big for this task): a backlog card (rodu if installed, else the thread's `## Parked`). Never block on it. Outcome `carded` when it is a real problem; a matter of taste is `dismissed`, since `carded` counts as real.
+- One that looked real and was not: outcome `dismissed`, with the reason.
 - Rotted tests the lens flags are deleted in the same change when they are inside the destination, else carded.
 
 ## 5. Report
-After the depth line, one numbered line per finding. Keep the lens's numbers and go on from its last one for your own findings, so the user can answer "fix 2 and 5". Each line names the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. At depth 0 the row lists no reviewers, so the line is `Reviewers: none at depth 0`. Then one coverage line, each part `read in full`, `ran` or `not done`, for example `Coverage: diff read in full; tests ran; real-data assumptions ran (2 checked, 1 unchecked)`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
+After the depth line, one numbered line per finding. Keep the lens's numbers and go on from its last one for your own findings, so the user can answer "fix 2 and 5". Each line names the bug in plain words (for example "off-by-one: the loop reads one past the end", "SQL injection: the query concatenates the user's input"), where it is, and what happened to it (fixed, reported, carded, dismissed with the reason). Then one line naming each reviewer the depth row lists, each with `ran` or `skipped: "<the quoted error>"`, for example `Reviewers: lens ran, simplify ran, code-review medium ran`. At depth 0 the row lists no reviewers, so the line is `Reviewers: none at depth 0`. Then one coverage line, each part `read in full`, `ran` or `not done`, for example `Coverage: diff read in full; tests ran; real-data assumptions ran (2 checked, 1 unchecked)`. Then which tests ran and passed, and anything not run. End with the destination check (✅ or ⚠️ and the gap).
 
 ## 6. Log every finding
 One call per review, so its findings share one date:
@@ -46,14 +47,18 @@ node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" add --repo <repo fold
 JSON
 ```
 - `check` is a short stable name (the lens name or the bug kind), so the tune can count it. Lens 8 (weakened checks) logs as `weakened-checks`, lens 9 (real-data assumptions) as `real-data-assumption`.
-- `outcome` is `fixed`, `dismissed` (looked real, was not) or `missed`.
-- **missed:** when a bug turns up later that a review should have caught, log it with outcome `missed` and the depth that change got.
+- `outcome` says what really happened:
+  - `fixed`: real, fixed in our own change.
+  - `reported`: real, told to the author of a change we do not own (another author's PR; the master's review of a worker's PR).
+  - `carded`: real, outside the destination, made a backlog card.
+  - `dismissed`: looked real, was not.
+  - `missed`: a bug that turned up later that a review should have caught. Log it with the depth that change got. A worker logs each master finding it then fixes as `missed`, at its own review's depth.
 - A review with no findings writes nothing.
 - If the script cannot write (a sandboxed session cannot write the onscope data dir), say so in one line; the review still stands.
 
 ## 7. Self-tune (monthly, or after 30 reviews)
 1. Run `node "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/log.mjs" summary --since <date of the last tune note>`.
-2. Retire a check that only ever produced `dismissed`.
+2. Retire a check only when it has `dismissed` and its `real` (fixed + reported + carded) and `missed` are both 0. Lines before 2026-11-05 had no `reported` or `carded`, so read the text of their `dismissed` findings before counting them as not real.
 3. Add a check for every `missed` pattern, worded from the real incident.
 4. Move a change type down a depth when deeper reviews of it never found anything real; move it up after a `missed`.
 5. Edit this file and add one dated line below: what changed and why.
@@ -62,3 +67,4 @@ JSON
 - 2026-11-01: first version (depths from the v1 design, two lenses plus rules carried by the lens agent).
 - 2026-11-03: from the 8 `missed` in the log, all at depth 2 (so no depth change): the lens gets a guards lens (each guard proven against a bad and a good input; allowlists scoped to the finding), a ci-and-deploy lens (versions checked to exist; triggers scoped), independent evidence in truthful-report, and literal-mirroring tests in test-hygiene.
 - 2026-11-01: beyond the design. Depth 2 also covers deploy config, sessions, passwords, tokens, queries built from input and deletes of user data, and "wide" is ~10 files or ~300 lines. The lens has 5 lenses (destination, test hygiene, least code, truthful report, bugs on the way), not 2. Why: the review-lens needs the rules /code-review cannot see (S9). `/security-review` runs at every depth 2, as the design says.
+- 2026-11-05: outcomes `reported` and `carded` added, so a finding on another author's change or one carded outside the destination counts as real instead of looking `dismissed`; a check is retired only when `real` and `missed` are 0.

@@ -1,6 +1,7 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
-//   summary [--since <date>]            prints {"reviews", "checks": {check: {fixed, dismissed, missed}}}
+//   summary [--since <date>]            prints {"reviews", "checks": {check: {<each outcome>, real}}}
+// Outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -8,7 +9,8 @@ import { parseArgs } from 'node:util';
 import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
 import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
-const OUTCOMES = ['fixed', 'dismissed', 'missed'];
+const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
+const REAL = ['fixed', 'reported', 'carded'];
 const file = join(dataDir(), 'review-log.jsonl');
 let parsed;
 try {
@@ -96,7 +98,7 @@ function summary() {
   // Date rolls 2026-13 or 2026-02-31 over into the next month; a round trip catches it.
   if (ymd && (since.getFullYear() !== y || since.getMonth() !== m - 1 || since.getDate() !== d)) fail(`--since ${values.since} is not a real date`);
   const reviews = new Set();
-  const checks = {};
+  const checks = Object.create(null); // a check named 'constructor' or '__proto__' is a plain key
   const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
   for (const line of text.split('\n')) {
     let r;
@@ -111,8 +113,9 @@ function summary() {
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);
-    checks[r.check] ??= { fixed: 0, dismissed: 0, missed: 0 };
+    checks[r.check] ??= Object.fromEntries([...OUTCOMES, 'real'].map((o) => [o, 0]));
     checks[r.check][r.outcome]++;
+    if (REAL.includes(r.outcome)) checks[r.check].real++;
   }
   console.log(JSON.stringify({ reviews: reviews.size, checks }));
 }

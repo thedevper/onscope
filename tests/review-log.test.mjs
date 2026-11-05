@@ -36,7 +36,7 @@ test('add writes one JSONL line per finding with the fixed schema', () => {
   assert.deepEqual(rows.map((r) => r.outcome), ['fixed', 'dismissed']);
 });
 
-test('an outcome outside fixed / dismissed / missed is refused and nothing is written', () => {
+test('an outcome outside the five is refused and nothing is written', () => {
   const { env, file } = setup();
   const res = add(env, ['--repo', 'r', '--depth', '2'], [
     { check: 'a', finding: 'b', outcome: 'fixed' },
@@ -89,10 +89,43 @@ test('summary counts reviews and outcomes per check, optionally since a date', (
   assert.equal(res.code, 0, res.stderr);
   const s = JSON.parse(res.stdout);
   assert.equal(s.reviews, 2);
-  assert.deepEqual(s.checks.naming, { fixed: 0, dismissed: 2, missed: 0 });
-  assert.deepEqual(s.checks['off-by-one'], { fixed: 1, dismissed: 0, missed: 0 });
+  assert.deepEqual(s.checks.naming, { fixed: 0, reported: 0, carded: 0, dismissed: 2, missed: 0, real: 0 });
+  assert.deepEqual(s.checks['off-by-one'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1 });
   const later = JSON.parse(run(LOG, { args: ['summary', '--since', '2999-01-01'], env }).stdout);
   assert.equal(later.reviews, 0);
+});
+
+test('add accepts all five outcomes; summary counts each and real = fixed + reported + carded', () => {
+  const { env, file } = setup();
+  const outcomes = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
+  const res = add(env, ['--repo', 'r', '--depth', '1'], outcomes.map((outcome) => ({ check: 'bugs', finding: outcome, outcome })));
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(lines(file).map((r) => r.outcome), outcomes);
+  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'bugs', finding: 'again', outcome: 'reported' }]);
+  const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
+  assert.deepEqual(s.checks.bugs, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4 });
+});
+
+test('old log lines (fixed / dismissed / missed only) still read, new outcomes at zero', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  const row = (outcome) => JSON.stringify({ date: '2026-11-01T10:00:00.000+07:00', repo: 'r', depth: 1, check: 'old', finding: 'f', outcome });
+  writeFileSync(file, ['fixed', 'dismissed', 'missed', 'ignored'].map(row).join('\n') + '\n');
+  const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
+  assert.equal(s.reviews, 1);
+  assert.deepEqual(s.checks.old, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1 });
+});
+
+test('a check named like an Object member (constructor, __proto__) is still counted', () => {
+  const { env } = setup();
+  add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'constructor', finding: 'a', outcome: 'fixed' },
+    { check: '__proto__', finding: 'b', outcome: 'carded' },
+  ]);
+  const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
+  assert.deepEqual(Object.keys(s.checks), ['constructor', '__proto__']);
+  assert.equal(s.checks.constructor.fixed, 1);
+  assert.equal(Object.getOwnPropertyDescriptor(s.checks, '__proto__').value.real, 1);
 });
 
 test('summary with no log yet reports zero', () => {
