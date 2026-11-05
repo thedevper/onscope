@@ -24,6 +24,7 @@ import { CMUX_ID, inCmux, parentsIn, shimIn, surfaceIn, terminalIn, tmuxHolds } 
 import { boxHolds } from './lib/box.mjs'
 import { flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
 import { absDir, dataDir } from './lib/paths'
+import { findTool, missingTool, onPath } from './lib/tools'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
@@ -225,20 +226,35 @@ async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | st
   }
 }
 
-// One `claude agents --json`, the master's recorded claude. About 3 s on a busy machine (2026-11-03), so 5 s timed out now and then.
-const listAgents = async ($: EngineInterface) => $.process.run([absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude', 'agents', '--json'], { timeoutMs: 15_000 })
+// One `claude agents --json`, claude found on PATH (cmux's shim passes a subcommand straight through). About 3 s
+// on a busy machine (2026-11-03), so 5 s timed out now and then.
+const listAgents = async ($: EngineInterface) => $.process.run(['claude', 'agents', '--json'], { timeoutMs: 15_000 })
+// A node script of the plugin. A run that cannot start, with no node on PATH, says what to install, once per load.
+let nodeMissingSaid = false
+const runNode = async ($: EngineInterface, args: string[], timeoutMs: number) => {
+  try {
+    return await $.process.run(['node', ...args], { timeoutMs })
+  } catch {
+    if (!nodeMissingSaid && !(await onPath($, 'node'))) {
+      nodeMissingSaid = true
+      toast($, `onscope: ${missingTool('node')}`)
+    }
+    return undefined
+  }
+}
 
 async function readAgents($: EngineInterface, now: number) {
   if (agents && now - agents.at < AGENTS_TTL_MS) return agents
+  const r = await listAgents($).catch(() => undefined)
   try {
-    const r = await listAgents($)
-    const list = r.exitCode === 0 ? (JSON.parse(r.stdout) as unknown) : undefined
+    const list = r?.exitCode === 0 ? (JSON.parse(r.stdout) as unknown) : undefined
     if (Array.isArray(list)) return (agents = { at: now, list: list as Agent[], okAt: now })
   } catch {}
   // A failed listing keeps the last good one for a minute, so one slow call does not flip every worker
   // to ไม่ได้รัน; past that, the list is empty and the error shows.
   const okAt = agents?.okAt
-  agents = okAt !== undefined && now - okAt < AGENTS_STALE_MS ? { ...agents!, at: now } : { at: now, list: [], okAt, error: 'claude agents --json ล้มเหลว' }
+  if (okAt !== undefined && now - okAt < AGENTS_STALE_MS) agents = { ...agents!, at: now }
+  else agents = { at: now, list: [], okAt, error: r === undefined && !(await onPath($, 'claude')) ? missingTool('claude') : 'claude agents --json ล้มเหลว' }
   return agents
 }
 
@@ -491,7 +507,7 @@ async function placeOf($: EngineInterface, pid: number): Promise<Where | undefin
 // The wait is longer than terminal.mjs's own worst case (four osascript and ps calls, 35 s): cut short after the text was typed, the answer would
 // be copied as not sent and could reach the worker twice.
 const inTerminal = async ($: EngineInterface, args: string[]) =>
-  (await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/terminal.mjs`, ...args], { timeoutMs: 45_000 }).catch(() => undefined))?.exitCode
+  (await runNode($, [`${$.plugin.root}/skills/master/scripts/terminal.mjs`, ...args], 45_000))?.exitCode
 
 // How a send ended: sent (typed and Enter pressed), typed (in the box, Enter failed), or not delivered:
 // draft (the box holds other text, or is not Claude Code's), control (a character Terminal would press as a
@@ -900,8 +916,11 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
     cwd = r?.exitCode === 0 ? /"cwd":"([^"]*)"/.exec(r.stdout)?.[1] : undefined
     break
   }
-  const claude = absDir(await $.env.get('ONSCOPE_CLAUDE')) ?? 'claude'
-  // Prompt suggestions off, as worker.mjs starts a worker: the pane types into every session it reopens.
+  // Prompt suggestions off, as worker.mjs starts a worker: the pane types into every session it reopens. A bare
+  // claude found on PATH now, written absolute, not cmux's shim (as worker.mjs starts one); none there, the owner
+  // is told what to install instead.
+  const claude = await findTool($, 'claude')
+  if (!claude) return void toast($, `onscope: ${missingTool('claude')}`)
   const line = `${claudeNoSuggestions(claude)} --permission-mode bypassPermissions --resume ${quote(session)}`
   const r = cwd ? await $.process.run(['cmux', 'new-workspace', '--cwd', cwd, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
   if (r?.exitCode === 0) {
@@ -1057,7 +1076,7 @@ function clearSent($: EngineInterface, sent: string) {
 // that session (worker.mjs --bind). Pressed by the owner only.
 async function bindWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
-  const r = await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/worker.mjs`, '--bind', worker], { timeoutMs: 10_000 }).catch(() => undefined)
+  const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--bind', worker], 10_000)
   toast($, r?.exitCode === 0 ? `onscope: ผูก ${worker} กับ session ที่รันอยู่แล้ว` : `onscope: ผูก ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
   $.ui.invalidate('ui.render')
 }
@@ -1068,7 +1087,7 @@ async function bindWorker($: EngineInterface, worker: string) {
 async function endWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
   const at = await locateWorker($, worker)
-  const r = await $.process.run(['node', `${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], { timeoutMs: 10_000 }).catch(() => undefined)
+  const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return toast($, `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)

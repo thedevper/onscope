@@ -12,7 +12,7 @@ const QUEUE = `${DATA}/queue`
 const NOW = new Date(2026, 10, 1, 10, 15).getTime()
 const NONCE = '0123456789abcdef0123456789abcdef'
 const CLONE = '/work/shop-demo-api-workers/worker-2'
-const MASTER_ENV = { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA }
+const MASTER_ENV = { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA, PATH: '/usr/local/bin' }
 const PANE = 'onscope-master'
 
 type Files = Record<string, { text: string; mtimeMs: number } | { unreadable: true; mtimeMs: number }>
@@ -74,7 +74,8 @@ const bytes = (t: string) => new TextEncoder().encode(t)
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
 function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean | string; cmuxEnv?: string; termOpen?: number; screen?: string; cmuxHangs?: boolean; surfaceEnv?: string; panels?: string; parents?: string } = {}) {
-  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0 }
+  // missing: programs that cannot start (not on PATH); the engine's run then rejects.
+  const live = { agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>() }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -177,6 +178,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   on('process.run', (_, e): never => {
     runs.push([...e.argv])
+    if (live.missing.has(e.argv[0] ?? '')) throw new Error(`spawn ${e.argv[0]} ENOENT`)
     if (e.argv[0] === '/bin/link') {
       // link(2): refuses any existing target, a file or a directory, so a decision is never
       // overwritten or dropped inside a folder (ln would put the link inside a directory, exit 0).
@@ -1048,25 +1050,38 @@ test('questions in a thread no worker holds are shown: answered in its session w
   await ui.unmount()
 })
 
-// A closed session whose transcript names its folder; the master's claude is an absolute path with a space.
+// A closed session whose transcript names its folder.
 function closedSession(cwd: string) {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
   return { ...workers(list), ...threads(),
     [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 },
     [`${CONFIG}/projects/-work-old/sess-gone.jsonl`]: { text: `{"type":"user","cwd":"${cwd}"}\n`, mtimeMs: NOW - 60_000 },
+    '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW },
   }
 }
 
-test('reopen resumes the session in cmux with prompt suggestions off, claude quoted', async ($, on) => {
-  const w = world(on, closedSession('/work/old'), { cmux: true, env: { ...MASTER_ENV, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
+test('reopen resumes the session in cmux with prompt suggestions off, the claude found on PATH past cmux\'s shim', async ($, on) => {
+  // A claude path left in the env by settings from before 0.3.1 is not read; cmux's per-window shim is skipped.
+  const shim = '/Users/x/.cmuxterm/cmux-cli-shims/W1'
+  const w = world(on, { ...closedSession('/work/old'), [`${shim}/claude`]: { text: '#!/bin/sh', mtimeMs: NOW } }, { cmux: true, env: { ...MASTER_ENV, PATH: `${shim}:/usr/local/bin`, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
   const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
   expect(argv[argv.indexOf('--cwd') + 1]).toBe('/work/old')
   // A suggestion would read as a draft and block the next answer the pane types.
-  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/opt\/my tools\/claude' .*--resume 'sess-gone'$/)
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
+  await ui.unmount()
+})
+
+test('reopen with no claude on PATH opens nothing and says what to install', async ($, on) => {
+  const w = world(on, closedSession('/work/old'), { cmux: true, env: { ...MASTER_ENV, PATH: '/nowhere' } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  expect(w.runs.some(r => r[1] === 'new-workspace')).toBe(false)
+  expect(w.toasts.at(-1)).toBe('onscope: ต้องติดตั้ง claude (https://code.claude.com/docs/en/setup)')
   await ui.unmount()
 })
 
@@ -1075,8 +1090,7 @@ test('reopen outside cmux copies a line whose folder stays one quoted word', asy
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
-  // A bare claude (no ONSCOPE_CLAUDE) may be a shell alias: the shell assignment, not env.
-  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
+  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
   await ui.unmount()
 })
 
@@ -1088,7 +1102,7 @@ test('reopen refused by cmux (a master in local-tmux) opens a Terminal window in
   const open = w.runs.filter(r => r[0] === 'node' && r[2] === 'open').map(r => r.slice(2))
   expect(open).toHaveLength(1)
   expect(open[0]?.slice(0, 2)).toEqual(['open', '/work/old'])
-  expect(open[0]?.[2]).toMatch(/^CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude .*--resume 'sess-gone'$/)
+  expect(open[0]?.[2]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
   expect(w.copies).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/cmux ไม่ยอมเปิด \(not found\) จึงเปิด session sess-gon กลับมาในหน้าต่าง Terminal ใหม่ \(\/work\/old\)/)
   // A second press within the minute opens nothing more.
@@ -1962,6 +1976,39 @@ test('one failed agents listing keeps the last good list for a minute; past that
   expect(await texts(ui)).not.toContain('ไม่ได้รัน')
   await w.clock.advance(60_000)
   expect(await texts(ui)).toContain('claude agents --json ล้มเหลว')
+  await ui.unmount()
+})
+
+// Tools are found on PATH; one that is not there is one line naming what to install.
+test('claude not on PATH: the agents listing says to install it', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  w.live.missing.add('claude')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(w.runs.some(r => r[0] === 'claude' && r[1] === 'agents')).toBe(true)
+  expect(await texts(ui)).toContain('ต้องติดตั้ง claude (https://code.claude.com/docs/en/setup)')
+  await ui.unmount()
+})
+
+test('claude on PATH whose run cannot start keeps the usual listing error', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), '/opt/tools/claude': { text: '#!/bin/sh', mtimeMs: NOW } }, { env: { ...MASTER_ENV, PATH: 'relative:/opt/tools' } })
+  w.live.missing.add('claude')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('claude agents --json ล้มเหลว')
+  expect(await texts(ui)).not.toContain('ต้องติดตั้ง')
+  await ui.unmount()
+})
+
+test('node not on PATH: a press that runs a node script toasts what to install', async ($, on) => {
+  const list = [{ name: 'worker-2', session: null, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]
+  const w = world(on, { ...workers(list as never), ...threads() }, { agents: [{ ...AGENTS[0], name: 'worker-2' }] })
+  w.live.missing.add('node')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'bind-worker-2' })
+  expect(w.runs.some(r => r[0] === 'node' && r.includes('--bind'))).toBe(true)
+  expect(w.toasts).toContain('onscope: ต้องติดตั้ง node (brew install node)')
   await ui.unmount()
 })
 

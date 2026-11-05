@@ -184,10 +184,20 @@ test('a window of another terminal opened from inside cmux has no surface: its c
 });
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
+// A folder on PATH holding an executable claude; its name may hold a space or a backslash.
+function claudeIn(name) {
+  const dir = join(tempDir(), name);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'claude'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(dir, 'claude'), 0o755);
+  return dir;
+}
+const CLAUDE_DIR = claudeIn('claude bin');
 function masterEnv(extra = {}) {
   const data = tempDir();
   writeFileSync(join(data, 'master-settings.json'), '{}');
-  return { ONSCOPE_MASTER: data, ONSCOPE_CLAUDE: '/opt/claude bin/claude', ONSCOPE_CWD: '/work/proj', SHELL: '/opt/homebrew/bin/fish', TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: SID, CMUX_SURFACE_ID: SURF, ...extra };
+  // claude is found on the master's own PATH when it restarts, never from a recorded path.
+  return { ONSCOPE_MASTER: data, PATH: `${CLAUDE_DIR}:/usr/bin:/bin`, ONSCOPE_CWD: '/work/proj', SHELL: '/opt/homebrew/bin/fish', TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: SID, CMUX_SURFACE_ID: SURF, ...extra };
 }
 
 test('the master restarts itself by respawning its own tmux pane, with its id, name, mode and model, then a shell', () => {
@@ -199,9 +209,10 @@ test('the master restarts itself by respawning its own tmux pane, with its id, n
   const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
   // The pane gets tmux's environment: another session's id and cmux ids are cleared, cmux's socket is kept.
   const clear = 'env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID';
-  const line = `${clear} ${masterStartLine(file, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude: env.ONSCOPE_CLAUDE, resume: SID })}`;
+  // The master's own PATH goes into the line: the tmux server's may have no node for `node worker.mjs`.
+  const line = `${clear} PATH='${env.PATH}' ${masterStartLine(file, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude: join(CLAUDE_DIR, 'claude'), resume: SID })}`;
   assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${line}; exec '/opt/homebrew/bin/fish' -l`]);
-  assert.match(line, new RegExp(`^${clear} '/opt/claude bin/claude' --dangerously-skip-permissions --model 'opus\\[1m\\]' --strict-mcp-config .* --settings '${file}' --resume '${SID}' --name onscope-master$`));
+  assert.match(line, new RegExp(`^${clear} PATH='[^']*' '${CLAUDE_DIR}/claude' --dangerously-skip-permissions --model 'opus\\[1m\\]' --strict-mcp-config .* --settings '${file}' --resume '${SID}' --name onscope-master$`));
   assert.ok(!args.join(' ').includes(SURF), 'no cmux id is used');
   assert.match(selfRespawn(env, ['claude', '--model=sonnet']).args.at(-1), / '--model=sonnet' --strict-mcp-config /);
   // A SHELL that is not an absolute path: /bin/sh keeps the pane.
@@ -215,14 +226,14 @@ test('the master restarts itself by respawning its own tmux pane, with its id, n
 test('the master does not restart itself outside tmux, outside a master, or without its id or settings', () => {
   const cases = [
     [{ ONSCOPE_MASTER: '' }, /not a master session/],
-    [{ TMUX: '' }, /^the master is not in tmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID .* '\/opt\/claude bin\/claude' .* --resume /],
+    [{ TMUX: '' }, /^the master is not in tmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID .*\/claude bin\/claude' .* --resume /],
     [{ TMUX_PANE: 'a:0' }, /not in tmux/],
     // A bare claude would come from the tmux server's PATH, and no folder would resume in the pane's own.
-    [{ ONSCOPE_CLAUDE: '' }, /records no absolute claude or folder/],
-    [{ ONSCOPE_CWD: 'proj' }, /records no absolute claude or folder/],
+    [{ PATH: '/usr/bin:/bin' }, /^ต้องติดตั้ง claude \(https:\/\/code\.claude\.com\/docs\/en\/setup\)$/],
+    [{ ONSCOPE_CWD: 'proj' }, /records no absolute folder/],
     // fish, a shell tmux may run the line with, reads a backslash as an escape even inside single quotes.
     [{ SHELL: '/opt/a\\b/fish' }, /backslash/],
-    [{ ONSCOPE_CLAUDE: '/opt/a\\b/claude' }, /backslash/],
+    [{ PATH: claudeIn('a\\b') }, /backslash/],
     [{ CLAUDE_CODE_SESSION_ID: '', CLAUDE_SESSION_ID: '' }, /id is unknown/],
     [{ CLAUDE_CODE_SESSION_ID: '$(touch x)' }, /id is unknown/],
     [{ ONSCOPE_MASTER: '/nonexistent' }, /master-settings.json is missing/],
@@ -256,7 +267,7 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
   assert.deepEqual(args.slice(0, 6), ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj']);
   assert.match(args[6], / --resume '6f1c2d3e-0000-4000-8000-00000000abcd' --name onscope-master; exec /);
-  assert.match(args[6], /^env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID -u CMUX_TAB_ID '/);
+  assert.match(args[6], /^env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID -u CMUX_TAB_ID PATH='[^']*' '/);
   const refused = run('skills/master/scripts/restart.mjs', { args: ['--self'], env: { ...env, FAKE_REFUSE: '1' } });
   assert.equal(refused.code, 1);
   assert.match(refused.stdout, /failed: tmux refused: can't find pane: %4/);

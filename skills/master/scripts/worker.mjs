@@ -18,18 +18,19 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
-import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
+import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { boundDomains } from '../../map/scripts/store.mjs';
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
+import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
+import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -46,69 +47,56 @@ const HOME = real(home());
 const CWD = real(process.cwd());
 const settingsFile = join(D, 'master-settings.json');
 const startLine = () => masterStartLine(settingsFile);
-const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
 };
-// A binary this script may run: absolute, executable, and neither it nor its target writable by group or
-// others, nor inside the cwd or TMPDIR.
-function checkTool(name, p) {
+// git and claude, found on PATH when first needed (scripts/lib/tools.mjs); node is the one running this.
+const found = {};
+const which = (name) => (found[name] ??= findOnPath(name, { cwd: CWD }));
+// node: the master's shell runs `node worker.mjs` and `node map.mjs` by bare name (the allow rules name it so),
+// so PATH's node and the one running this must both lie outside the working folder.
+const checkNode = () => {
+  which('node');
+  refuseInside('node', process.execPath, CWD);
+};
+// The same, ending the run with its one line (ต้องติดตั้ง <tool>, or the cwd refusal) when it is not found.
+const need = (name) => {
   try {
-    accessSync(p, constants.X_OK);
-  } catch {
-    throw new Error(`${name} ${p || '(none)'} is not an executable file`);
+    return which(name);
+  } catch (err) {
+    fail(err.message);
   }
-  if (!isAbsolute(p) || !statSync(p).isFile()) throw new Error(`${name} ${p} is not an absolute path to a file`);
-  for (const q of [p, realpathSync.native(p)]) {
-    if (statSync(q).mode & 0o022) throw new Error(`${name} ${q} is writable by others`);
-    if ([CWD, real(process.env.TMPDIR || tmpdir())].some((d) => under(real(q), d) || under(q, d))) throw new Error(`${name} ${q} is inside the cwd or TMPDIR`);
-  }
-  return p;
-}
-// A terminal's per-window wrapper shim (cmux puts <app data>/cmux-cli-shims/<window id> first on PATH) is not
-// the tool: it disappears with its window and adds the terminal's own --settings and hooks to every call.
-const SHIM_DIR = /(^|\/)cmux-cli-shims(\/|$)/;
-function which(name) {
-  const hit = (process.env.PATH || '').split(':').filter((d) => isAbsolute(d) && !SHIM_DIR.test(d)).map((d) => join(d, name)).find((p) => {
-    try {
-      accessSync(p, constants.X_OK);
-      return statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  });
-  if (!hit) throw new Error(`${name} was not found on PATH`);
-  return hit;
-}
-// The node to record. process.execPath is the real file, often inside a versioned folder (Homebrew's
-// Cellar/node/<version>/bin/node) that a package-manager upgrade removes; the master then cannot start
-// workers. PATH's node, a stable link such as /opt/homebrew/bin/node, is kept when it is this same binary
-// and passes checkTool; otherwise (another node first on PATH, a version manager's own folder) process.execPath.
-function stableNode() {
-  try {
-    const p = which('node');
-    if (real(p) === real(process.execPath)) return checkTool('node', p);
-  } catch {}
-  return checkTool('node', process.execPath);
-}
+};
 
 // The map writes the master runs without a prompt (its own permission mode is bypass; kept for a master
 // the owner switches to another mode).
 const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
 
 // The master session's settings, passed with --settings so only that session gets them. Owner decisions
-// (2026-11-02): no sandbox and bypassPermissions, like the owner's own sessions. The env records the git,
-// claude and node this script runs and the cwd the master must run in.
-function masterSettings(rec) {
+// (2026-11-02): no sandbox and bypassPermissions, like the owner's own sessions. The env records the cwd the
+// master must run in; node, git and claude are found on PATH when used, never recorded (since 0.3.1).
+function masterSettings(cwd) {
   return {
-    env: { ONSCOPE_MASTER: D, ONSCOPE_GIT: rec.git, ONSCOPE_CLAUDE: rec.claude, ONSCOPE_NODE: rec.node, ONSCOPE_CWD: rec.cwd },
+    env: { ONSCOPE_MASTER: D, ONSCOPE_CWD: cwd },
     // Off by name, not by leaving the key out: cmux merges --settings onto its earlier copy of this file, so
     // a sandbox block from an older onscope stayed on (2026-11-02).
     sandbox: { enabled: false },
     // The master pane docks beside the transcript only in the fullscreen renderer (owner's design: right side, ~40%).
     tui: 'fullscreen',
-    permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(${rec.node} ${s} *)`) },
+    permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(node ${s} *)`) },
   };
+}
+// Settings from before 0.3.1 recorded the tools' full paths (env ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE)
+// and named that node in the allow rules. Such a file, otherwise as onscope wrote it, is read as the current
+// one: the keys are ignored with a note, and --master-settings writes the file without them.
+function withoutStale(file) {
+  const stale = staleToolKeys(file);
+  if (!stale.length) return { file, stale };
+  const env = Object.fromEntries(Object.entries(file.env).filter(([k]) => !STALE.includes(k)));
+  // Each allow rule's `"Bash(<that node> ` becomes `"Bash(node `; anything else must then match as written.
+  const node = file.env.ONSCOPE_NODE;
+  const text = JSON.stringify({ ...file, env });
+  return { file: typeof node === 'string' && node ? JSON.parse(text.replaceAll(JSON.stringify(`Bash(${node} `).slice(0, -1), '"Bash(node ')) : { ...file, env }, stale };
 }
 
 // The permission flags of the Claude Code session this script runs under. None found: [] (the master
@@ -167,44 +155,33 @@ const render = (template, fill) => template.split('\n').flatMap((l) => {
   return /\{\{(check|outOfScope)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
-// git, claude and node: the recorded ones; a dry run or --end outside a master falls back to PATH.
-let rec;
 try {
   if (o['master-settings']) {
     if (process.env.ONSCOPE_MASTER) throw new Error('this is already a master session; run --master-settings from a normal session');
     noBackslash([CFG, D, settingsFile]);
     if (under(HOME, CWD)) throw new Error('the master must run in a project folder, not your home folder or a folder that holds it');
-    rec = { git: checkTool('git', which('git')), claude: checkTool('claude', which('claude')), node: stableNode(), cwd: CWD };
-    noGlob([CWD, D, ROOT, rec.node]);
-  } else {
-    const file = readJson(settingsFile);
-    const env = file?.env ?? {};
-    rec = { git: env.ONSCOPE_GIT, claude: env.ONSCOPE_CLAUDE, node: env.ONSCOPE_NODE, cwd: env.ONSCOPE_CWD };
-    if (master) {
-      if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
-      const complete = Object.values(rec).every((v) => typeof v === 'string' && isAbsolute(v));
-      if (!complete || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(rec))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
-      if (CWD !== rec.cwd) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${rec.cwd}). ${redo()}`);
-      for (const k of ['git', 'claude', 'node']) {
-        try {
-          checkTool(k, rec[k]);
-        } catch (err) {
-          throw new Error(`${err.message}${existsSync(rec[k]) ? '' : ' (an upgrade may have moved it)'}. ${redo()}`);
-        }
-      }
-    } else {
-      rec = { git: which('git'), claude: which('claude'), node: process.execPath, cwd: CWD };
-    }
+    // The master needs both: said now, not after a master opens that cannot start workers.
+    which('git');
+    which('claude');
+    checkNode();
+    noGlob([CWD, D, ROOT]);
+  } else if (master) {
+    const { file, stale } = withoutStale(readJson(settingsFile));
+    const recorded = file?.env?.ONSCOPE_CWD;
+    if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
+    if (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
+    if (CWD !== recorded) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${recorded}). ${redo()}`);
+    checkNode();
+    if (stale.length) process.stderr.write(`onscope worker: note: ${settingsFile} still records ${stale.join(', ')}; onscope finds these tools on PATH now, so they were ignored. ${redo()}\n`);
   }
 } catch (err) {
   fail(err.message);
 }
-// node's own folder (its real path), not the folder of its stable link, as before the link was recorded
-// (git's own folder is on it too).
-const PATH = [...new Set([rec.git, real(rec.node)].map((p) => dirname(p)).concat('/usr/bin', '/bin'))].join(':');
-const GIT_ENV = { PATH, HOME, GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) };
+// git's own folder and node's (its real path), then the system folders.
+let GIT_ENV;
+const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([which('git'), real(process.execPath)].map((p) => dirname(p)).concat('/usr/bin', '/bin'))].join(':'), HOME, GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) });
 function git(args) {
-  const res = spawnSync(rec.git, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env: GIT_ENV });
+  const res = spawnSync(which('git'), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env: gitEnv() });
   if (res.status !== 0) throw new Error(`git ${args.find((a) => !a.startsWith('-')) ?? ''} failed: ${(res.stderr || res.error?.message || '').trim()}`);
   return res.stdout.trim();
 }
@@ -257,9 +234,9 @@ const sameDir = (a, b) => {
 
 try {
   if (o['master-settings']) {
-    writeJsonAtomic(settingsFile, masterSettings(rec));
+    writeJsonAtomic(settingsFile, masterSettings(CWD));
     const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()), true).where : '';
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: ${rec.node} ${SELF} --repo ...\n`);
+    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${SELF} --repo ...\n`);
     process.exit(0);
   }
   if (o.end) {
@@ -392,7 +369,7 @@ function openTrust() {
   // One is open already (a second start, or --trust again before the owner answered it): no second window.
   const open = liveSessions().find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
   if (open) return `a Claude Code session is open in ${repo} already (${TRUST_NAME}, pid ${open.pid}): the owner accepts its trust dialog there, then quits it (/exit).`;
-  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(rec.claude, ['--name', TRUST_NAME]), true);
+  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]), true);
   return where
     ? `opened a Claude Code session in ${repo} in ${where}: the owner accepts its trust dialog there, then quits it (/exit).${note ? ` ${note}` : ''}`
     : `could not open a terminal (${note || 'no cmux, no Terminal'}). The owner opens Claude Code in ${repo} once and accepts its trust dialog.`;
@@ -409,7 +386,7 @@ const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.tri
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
-const line = claudeLine(rec.claude, ['--permission-mode', 'bypassPermissions', '--name', o.name, '--worktree', o.name, prompt]);
+const line = claudeLine(need('claude'), ['--permission-mode', 'bypassPermissions', '--name', o.name, '--worktree', o.name, prompt]);
 const entry = { name: o.name, session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.

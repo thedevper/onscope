@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -47,7 +47,7 @@ if (name) {
 
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-function setup({ register = true, trust = true, pathFirst = '' } = {}) {
+function setup({ register = true, trust = true } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -67,7 +67,7 @@ function setup({ register = true, trust = true, pathFirst = '' } = {}) {
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
-  const env = { PATH: [pathFirst, bin, process.env.PATH].filter(Boolean).join(':'), HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
   // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
   if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
@@ -100,61 +100,122 @@ test('master settings: bypass, no sandbox, fullscreen, the master env', () => {
   assert.equal(m.env.ONSCOPE_MASTER, realpathSync(s.data));
 });
 
-// A package-manager upgrade removes node's versioned folder (Homebrew: Cellar/node/<version>/bin/node) and
-// repoints its stable link (bin/node). The recorded node was the versioned file, so the master could no
-// longer start workers.
-function brewNode() {
-  const brew = join(tempDir(), 'brew');
-  const cellar = (v) => join(brew, 'Cellar', 'node', v);
-  const install = (v) => {
-    mkdirSync(join(cellar(v), 'bin'), { recursive: true });
-    symlinkSync(realpathSync(process.execPath), join(cellar(v), 'bin', 'node'));
-  };
-  const link = join(brew, 'bin', 'node');
-  const point = (v) => {
-    rmSync(link, { force: true });
-    symlinkSync(join('..', 'Cellar', 'node', v, 'bin', 'node'), link);
-  };
-  mkdirSync(join(brew, 'bin'), { recursive: true });
-  install('1.0.0');
-  point('1.0.0');
-  const upgrade = () => {
-    install('2.0.0');
-    point('2.0.0');
-    rmSync(cellar('1.0.0'), { recursive: true });
-  };
-  return { bin: join(brew, 'bin'), link, upgrade };
+// node, git and claude are found on PATH when used, never recorded. A node upgrade removed a
+// recorded versioned node path and the master could no longer start workers.
+const STALE = ['ONSCOPE_GIT', 'ONSCOPE_CLAUDE', 'ONSCOPE_NODE'];
+const settingsOf = (s) => JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8'));
+
+test('master settings record no tool path: allow lines and the printed worker command use a bare node', () => {
+  const s = setup();
+  const m = settingsOf(s);
+  assert.deepEqual(Object.keys(m.env), ['ONSCOPE_MASTER', 'ONSCOPE_CWD']);
+  assert.ok(m.permissions.allow.length > 1 && m.permissions.allow.every((r) => r.startsWith('Bash(node /')), m.permissions.allow.join('\n'));
+  assert.ok(m.permissions.allow.includes(`Bash(node ${realpathSync(WORKER)} *)`));
+  const res = run(s, ['--master-settings'], { ONSCOPE_MASTER: '' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(res.stdout.includes(`run worker.mjs with this exact command: node ${realpathSync(WORKER)} --repo ...`), res.stdout);
+});
+
+test('a missing git or claude is one line naming what to install', () => {
+  const s = setup();
+  // Only this folder on PATH: no git. Then only git: no claude.
+  const alone = join(tempDir(), 'alone');
+  mkdirSync(alone);
+  symlinkSync(process.execPath, join(alone, 'node'));
+  const msGit = run(s, ['--master-settings'], { ONSCOPE_MASTER: '', PATH: s.bin });
+  assert.equal(msGit.code, 1);
+  assert.equal(msGit.stderr, 'onscope worker: ต้องติดตั้ง git (brew install git)\n');
+  symlinkSync(spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), join(alone, 'git'));
+  const msClaude = run(s, ['--master-settings'], { ONSCOPE_MASTER: '', PATH: alone });
+  assert.equal(msClaude.stderr, 'onscope worker: ต้องติดตั้ง claude (https://code.claude.com/docs/en/setup)\n');
+  // A worker start finds claude when it types the line: none there, nothing opens.
+  const start = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE], { PATH: `${alone}:/usr/bin:/bin` });
+  assert.equal(start.code, 1);
+  assert.match(start.stderr, /^onscope worker: ต้องติดตั้ง claude \(https:\/\/code\.claude\.com\/docs\/en\/setup\)\n$/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test('a tool found on PATH inside the working folder is refused', () => {
+  const s = setup();
+  const planted = join(s.cwd, 'tools');
+  mkdirSync(planted);
+  writeFileSync(join(planted, 'git'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(planted, 'git'), 0o755);
+  const res = run(s, ['--master-settings'], { ONSCOPE_MASTER: '', PATH: `${planted}:${s.env.PATH}` });
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /git on PATH is .*\/master-desk\/tools\/git, inside the working folder .*master-desk; onscope does not run a tool from there/);
+  // A link elsewhere that leads into the folder counts too.
+  const link = join(tempDir(), 'link');
+  mkdirSync(link);
+  symlinkSync(join(planted, 'git'), join(link, 'git'));
+  assert.match(run(s, ['--master-settings'], { ONSCOPE_MASTER: '', PATH: `${link}:${s.env.PATH}` }).stderr, /inside the working folder/);
+});
+
+test('a cwd that is HOME or above is no repo: tools installed under it are found, not refused', async () => {
+  const { which } = await import('../scripts/lib/tools.mjs');
+  const home = realpathSync(tempDir());
+  const bin = join(home, '.local', 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(bin, 'claude'), 0o755);
+  const was = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.equal(which('claude', { path: bin, cwd: home }), join(bin, 'claude'));
+    assert.equal(which('claude', { path: bin, cwd: '/' }), join(bin, 'claude'));
+    // A project folder inside HOME still refuses a tool inside it.
+    assert.throws(() => which('claude', { path: bin, cwd: join(home, '.local') }), /inside the working folder/);
+  } finally {
+    process.env.HOME = was;
+  }
+});
+
+test('a node found on PATH inside the working folder is refused, at --master-settings and at each start from the master', () => {
+  const s = setup();
+  const planted = join(s.cwd, 'node_modules', '.bin');
+  mkdirSync(planted, { recursive: true });
+  symlinkSync(process.execPath, join(planted, 'node'));
+  const PATH = `${planted}:${s.env.PATH}`;
+  const ms = run(s, ['--master-settings'], { ONSCOPE_MASTER: '', PATH });
+  assert.equal(ms.code, 1);
+  assert.match(ms.stderr, /node on PATH is .*\/master-desk\/node_modules\/\.bin\/node, inside the working folder/);
+  const start = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE], { PATH });
+  assert.equal(start.code, 1);
+  assert.match(start.stderr, /node on PATH is .*inside the working folder/);
+  assert.deepEqual(s.calls(), []);
+});
+
+// Settings written before 0.3.1: the recorded tool paths in env, that node in every allow rule.
+function legacy(s) {
+  const m = settingsOf(s);
+  const node = '/opt/homebrew/Cellar/node/1.0.0/bin/node';
+  const old = { ...m, env: { ONSCOPE_MASTER: m.env.ONSCOPE_MASTER, ONSCOPE_GIT: '/usr/bin/git', ONSCOPE_CLAUDE: '/gone/claude', ONSCOPE_NODE: node, ONSCOPE_CWD: m.env.ONSCOPE_CWD }, permissions: { ...m.permissions, allow: m.permissions.allow.map((r) => r.replace('Bash(node ', `Bash(${node} `)) } };
+  writeFileSync(join(s.data, 'master-settings.json'), JSON.stringify(old));
+  return { ...s.env, ...old.env };
 }
 
-test("master settings record PATH's stable node link, so workers still start after an upgrade replaces the versioned folder", () => {
-  const brew = brewNode();
-  const s = setup({ pathFirst: brew.bin });
-  const m = JSON.parse(readFileSync(join(s.data, 'master-settings.json'), 'utf8'));
-  assert.equal(m.env.ONSCOPE_NODE, brew.link);
-  assert.ok(m.permissions.allow.every((r) => r.startsWith(`Bash(${brew.link} `)), m.permissions.allow.join('\n'));
-  brew.upgrade();
-  // The master runs worker.mjs with the recorded node, as --master-settings prints.
-  const res = spawnSync(m.env.ONSCOPE_NODE, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
-  assert.equal(res.status, 0, res.stderr);
+test('old master settings with recorded tool paths: a start ignores them with a note; --master-settings rewrites them', () => {
+  const s = setup();
+  const env = legacy(s);
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE], env);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stderr, /note: .*master-settings\.json still records ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE; onscope finds these tools on PATH now, so they were ignored/);
   assert.equal(workers(s)[0].session, 'new-refund');
-});
-
-test('a node first on PATH that is another binary is not recorded; the running one is', () => {
-  const other = join(tempDir(), 'other');
-  mkdirSync(other);
-  writeFileSync(join(other, 'node'), '#!/bin/sh\nexit 0\n');
-  chmodSync(join(other, 'node'), 0o755);
-  const s = setup({ pathFirst: other });
-  assert.equal(s.env.ONSCOPE_NODE, process.execPath);
-});
-
-test('a recorded node that is gone says to redo the master settings', () => {
-  const brew = brewNode();
-  const t = setup({ pathFirst: brew.bin });
-  rmSync(brew.link);
-  const res = run(t, ['--repo', t.repo, '--name', 'refund', ...BASE]);
-  assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /node .* is not an executable file \(an upgrade may have moved it\)\. Run node .* --master-settings/);
+  // Edited otherwise (one allow rule changed), it is still refused.
+  const m = settingsOf(s);
+  m.permissions.allow.push('Bash(rm *)');
+  writeFileSync(join(s.data, 'master-settings.json'), JSON.stringify(m));
+  assert.match(run(s, ['--repo', s.repo, '--name', 'other', ...BASE], env).stderr, /differs from what onscope generates/);
+  legacy(s);
+  assert.equal(run(s, ['--master-settings'], { ONSCOPE_MASTER: '' }).code, 0);
+  const fresh = settingsOf(s);
+  assert.ok(STALE.every((k) => !(k in fresh.env)), JSON.stringify(fresh.env));
+  assert.ok(fresh.permissions.allow.every((r) => r.startsWith('Bash(node ')));
+  // A stale file without ONSCOPE_NODE (its allow rules already name a bare node) migrates too.
+  writeFileSync(join(s.data, 'master-settings.json'), JSON.stringify({ ...fresh, env: { ONSCOPE_MASTER: fresh.env.ONSCOPE_MASTER, ONSCOPE_GIT: '/usr/bin/git', ONSCOPE_CWD: fresh.env.ONSCOPE_CWD } }));
+  const noNode = run(s, ['--repo', s.repo, '--name', 'third', ...BASE], env);
+  assert.equal(noNode.code, 0, noNode.stderr);
+  assert.match(noNode.stderr, /still records ONSCOPE_GIT; onscope finds these tools on PATH now/);
 });
 
 test('an idle session already open in the repo folder is never taken; a new session opens in a worktree', () => {

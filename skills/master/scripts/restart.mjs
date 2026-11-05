@@ -21,6 +21,7 @@ import { readJson } from '../../../scripts/lib/io.mjs';
 import { claudeArgv, splitCommand } from '../../../scripts/lib/caller.mjs';
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
+import { which } from '../../../scripts/lib/tools.mjs';
 import { draftOf, envOf, inTmux, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
 // The flags a session is resumed with: its permission mode and model, from its own command line. Its
@@ -129,10 +130,11 @@ async function restart(s, dry) {
 // runs under it); `argv` its command line, for its permission mode and model; `tmuxNames` the variable names
 // in the tmux server's global and session environment (show-environment).
 // The respawned pane gets tmux's environment, not the master's: its PATH may be older, and it may carry
-// another session's cmux ids and session id. So claude is the recorded absolute one, and `env -u` clears
+// another session's cmux ids and session id. So claude is the one on the master's own PATH (env.PATH, not
+// cmux's shim), found now and written as an absolute path, and `env -u` clears
 // CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID and every CMUX_* but CMUX_SOCKET_PATH, from the master's
 // environment or tmux's (respawn-pane -e can only set a variable, never unset one; `env -u` is in BSD and
-// GNU env). The trade-off: the recorded claude is not cmux's shim, so cmux's own status and notification
+// GNU env). The trade-off: that claude is not cmux's shim, so cmux's own status and notification
 // hooks are not added in that pane. Returns { args } for tmux, the start line and a `note` for the owner,
 // or { error } (with the line to start it by hand when there is one). The caller still checks that the pane
 // holds this process (paneHolds): TMUX_PANE can leak in from elsewhere too.
@@ -142,15 +144,23 @@ export function selfRespawn(env, argv, tmuxNames = []) {
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown" };
   const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
   if (!existsSync(file)) return { error: `${file} is missing` };
-  const [claude, cwd, shell] = [env.ONSCOPE_CLAUDE, env.ONSCOPE_CWD, isAbsolute(env.SHELL ?? '') ? env.SHELL : '/bin/sh'];
-  if (![claude, cwd].every((p) => isAbsolute(p ?? ''))) return { error: `${file} records no absolute claude or folder; open the master again (master skill)` };
+  const [cwd, shell] = [env.ONSCOPE_CWD, isAbsolute(env.SHELL ?? '') ? env.SHELL : '/bin/sh'];
+  if (!isAbsolute(cwd ?? '')) return { error: `${file} records no absolute folder; open the master again (master skill)` };
+  let claude;
+  try {
+    claude = which('claude', { path: env.PATH ?? '' });
+  } catch (err) {
+    return { error: err.message };
+  }
   // No command line found (ps gave none, or no claude ancestor within its hops): the settings' default mode.
   const note = argv.length ? '' : "its command line was not found, so it comes back in the master settings' default mode";
   const clear = [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...[...Object.keys(env), ...tmuxNames].filter((n) => /^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH').sort()])];
   let line;
   try {
-    noBackslash([cwd, shell]);
-    line = `env ${clear.map((n) => `-u ${n}`).join(' ')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: sid })}`;
+    noBackslash([cwd, shell, env.PATH ?? '']);
+    // The master's own PATH, not the tmux server's (fixed when the server started, maybe without node): the
+    // respawned master runs `node worker.mjs` and `node map.mjs` by bare name.
+    line = `env ${clear.map((n) => `-u ${n}`).join(' ')} PATH=${quote(env.PATH ?? '')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: sid })}`;
   } catch (err) {
     return { error: err.message };
   }

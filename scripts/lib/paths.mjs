@@ -79,6 +79,9 @@ export function real(p) {
   }
 }
 
+// Whether path p is dir or inside it (both as given; no resolving).
+export const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+
 // HOME itself, a folder above it, or the root: never a project folder.
 export function atOrAboveHome(p) {
   const h = real(home());

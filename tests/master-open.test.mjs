@@ -32,16 +32,13 @@ function setup() {
   const desk = join(home, 'work', 'desk');
   for (const d of [bin, data, desk]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, 'claude'), '#!/bin/sh\nexit 0\n');
-  // A stable node link first on PATH, as a package manager puts one: the settings record it, not the
-  // versioned file process.execPath names.
-  symlinkSync(realpathSync(process.execPath), join(bin, 'node'));
   chmodSync(join(bin, 'claude'), 0o755);
   const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, TMPDIR: join(home, 'tmp') };
   mkdirSync(env.TMPDIR);
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd: desk, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
   const file = join(data, 'master-settings.json');
-  return { env, desk, data, file, node: join(bin, 'node'), settings: () => JSON.parse(readFileSync(file, 'utf8')) };
+  return { env, desk, data, file, settings: () => JSON.parse(readFileSync(file, 'utf8')) };
 }
 const start = (s, cwd, env = {}) => {
   const res = run('scripts/session-start.mjs', { env: { ...s.env, ...env }, cwd, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sid', cwd }) });
@@ -68,11 +65,29 @@ test('in the master, settings naming another onscope version are rewritten for t
   symlinkSync(ROOT, installed);
   const ctx = start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed });
   assert.match(ctx, /master settings were rewritten for this version/);
-  // The recorded node (the one the allow rules name), not the hook's own versioned process.execPath.
-  assert.equal(fresh.env.ONSCOPE_NODE, s.node);
-  assert.ok(ctx.includes(`Run worker.mjs only as: ${s.node} ${WORKER}`), ctx.slice(-400));
+  // A bare node, found on PATH (the allow rules name it so), never a recorded path.
+  assert.ok(ctx.includes(`Run worker.mjs only as: node ${WORKER}`), ctx.slice(-400));
   assert.deepEqual(s.settings(), fresh);
   assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/, 'up to date: nothing said');
+});
+
+// Settings from before 0.3.1 record full tool paths, which onscope no longer reads.
+test('in the master, settings that still record tool paths are rewritten without them, and it is said', () => {
+  const s = setup();
+  const fresh = s.settings();
+  const node = '/opt/homebrew/Cellar/node/1.0.0/bin/node';
+  const old = { ...fresh, env: { ...fresh.env, ONSCOPE_GIT: '/usr/bin/git', ONSCOPE_CLAUDE: '/gone/claude', ONSCOPE_NODE: node }, permissions: { ...fresh.permissions, allow: fresh.permissions.allow.map((r) => r.replace('Bash(node ', `Bash(${node} `)) } };
+  writeFileSync(s.file, JSON.stringify(old));
+  const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
+  mkdirSync(join(installed, '..'), { recursive: true });
+  symlinkSync(ROOT, installed);
+  const ctx = start(s, s.desk, { ...old.env, CLAUDE_PLUGIN_ROOT: installed });
+  assert.match(ctx, /still record ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE, full tool paths onscope no longer reads .*; they were ignored\. The master settings were rewritten without them\. Run worker\.mjs only as: node /);
+  assert.deepEqual(s.settings(), fresh);
+  // A dev copy leaves the file as it is, and still says the keys were ignored.
+  writeFileSync(s.file, JSON.stringify(old));
+  assert.match(start(s, s.desk, { ...old.env, CLAUDE_PLUGIN_ROOT: ROOT }), /they were ignored\. This session runs onscope from .*, not the installed plugin/);
+  assert.deepEqual(s.settings(), old);
 });
 
 // Incident 2026-11-04: a repo copy loaded with --plugin-dir under a master's env rewrote the real master
@@ -110,6 +125,6 @@ test('a master restored with an older settings copy is told so, though the setti
   };
   const ctx = under(copy);
   assert.match(ctx, /started with settings from another onscope version/);
-  assert.ok(ctx.includes(`Run worker.mjs only as: ${s.node} ${WORKER}`), ctx.slice(-400));
+  assert.ok(ctx.includes(`Run worker.mjs only as: node ${WORKER}`), ctx.slice(-400));
   assert.doesNotMatch(under(s.file), /another onscope version/, 'started with the current settings: nothing said');
 });
