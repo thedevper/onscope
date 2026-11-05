@@ -1,0 +1,22 @@
+0.2s system/session_state_changed running
+0.2s system/init
+1.5s rate_limit_event
+2.4s assistant tool_use:Bash
+2.4s system/session_state_changed requires_action
+2.4s canUseTool Bash {"command":"echo hi > probe.txt","description":"Write \"hi\" into probe.txt"} toolu_01CFYzGtjbfqKA47hcZKReUD
+2.4s system/session_state_changed running
+2.5s user [{"tool_use_id":"toolu_01CFYzGtjbfqKA47hcZKReUD","type":"tool_result","content":"(Bash completed with no output)","is_er
+4.0s system/thinking_tokens
+5.1s system/thinking_tokens
+5.9s system/thinking_tokens
+5.9s assistant thinking
+6.2s assistant tool_use:AskUserQuestion
+6.2s system/session_state_changed requires_action
+6.2s canUseTool AskUserQuestion {"questions":[{"question":"Pick A or B.","header":"A or B","options":[{"label":"A","description":"Choose option A"},{"label":"B","description":"Choose option B" toolu_01WgDbp4KhRkenVJTN1Povqn
+6.2s system/session_state_changed running
+6.2s user [{"type":"tool_result","content":"Your questions have been answered: \"Pick A or B.\"=\"A\". You can now continue with t
+7.6s assistant text:SECOND
+
+I ran `echo hi > probe.txt`; it completed with no output. You picked **A
+7.6s result/success {"num_turns":3,"total_cost_usd":0.00113926,"result":"SECOND\n\nI ran `echo hi > probe.txt`; it completed with no output. You picked **A","permission_denials":[]}
+8.1s end

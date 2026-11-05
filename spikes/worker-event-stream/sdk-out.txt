@@ -1,0 +1,16 @@
+0.2s system/init
+1.3s rate_limit_event
+2.1s assistant tool_use:Bash
+2.1s canUseTool Bash {"command":"echo hi > probe.txt","description":"Write \"hi\" into probe.txt"} toolu_01QpgYsJ6kFRacHqWZ1MBAhR
+2.2s user [{"tool_use_id":"toolu_01QpgYsJ6kFRacHqWZ1MBAhR","type":"tool_result","content":"(Bash completed with no output)","is_er
+3.8s system/thinking_tokens
+4.8s system/thinking_tokens
+4.8s assistant thinking
+5.1s assistant tool_use:AskUserQuestion
+5.1s canUseTool AskUserQuestion {"questions":[{"question":"Pick A or B.","header":"A or B","options":[{"label":"A","description":"Choose option A"},{"label":"B","description":"Choose option B" toolu_01AqbGWkYBRDm19M2GKsHoMF
+5.2s user [{"type":"tool_result","content":"Your questions have been answered: \"Pick A or B.\"=\"A\". You can now continue with t
+6.6s assistant text:SECOND
+
+I ran `echo hi > probe.txt` (it completed with no output), then asked yo
+6.7s result/success {"num_turns":3,"total_cost_usd":0.004827069999999999,"result":"SECOND\n\nI ran `echo hi > probe.txt` (it completed with no output), then asked yo","permission_denials":[]}
+7.2s end
