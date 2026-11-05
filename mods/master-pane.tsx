@@ -172,6 +172,24 @@ const qId = (q: Question) => `q\n${keyOf(q)}`
 // A thread with no waiting_at (hand-edited, or older than it) stamps by its file's mtime: any write shows it again.
 const qStamp = (q: Question) => q.askedAt || q.writtenAt || 0
 const seenQuestions = new Set<string>() // question keys already logged as seen
+// Question key -> its stamp and slot when first listed. The รอคุณ box lists questions oldest first by the stamp
+// (owner 2026-11-05): a worker rewriting its waiting_on_owner stamps waiting_at anew for the whole set, so the stamp
+// kept from the first sight keeps a question where the owner is reading it. The slot, the lowest free number among
+// its worker's questions, names its item and buttons for as long as it is asked: a set that loses a question keeps
+// the others' keys, so the focus ring stays on them. Pruned with seenQuestions, from a full read.
+const firstAsked = new Map<string, { at: number; slot: number }>()
+const firstSight = (q: Question) => {
+  const k = keyOf(q)
+  let seen = firstAsked.get(k)
+  if (!seen) {
+    const taken = new Set([...firstAsked].filter(([key]) => key.startsWith(`${q.worker}\n`)).map(([, v]) => v.slot))
+    let slot = 0
+    while (taken.has(slot)) slot++
+    firstAsked.set(k, (seen = { at: qStamp(q), slot }))
+  }
+  return seen
+}
+const askedOrder = (q: Question) => firstSight(q).at
 // What the last draw showed, for an incident file: one entry per item, with its actions.
 type Drawn = { id: string; kind: string; text: string; actions: string[]; why?: string }
 let drawn: Drawn[] = []
@@ -311,6 +329,9 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
     if (name) found.set(name, t.session)
     questions.push(...questionsOf(t.waitingOnOwner, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }))
   }
+  // Oldest first, then each thread's own order (a stable sort): a new question comes in below.
+  const order = new Map(questions.map(q => [q, askedOrder(q)])) // each one stamped, even when alone
+  questions.sort((a, b) => order.get(a)! - order.get(b)!)
   return { questions, loose: found }
 }
 
@@ -594,6 +615,7 @@ function pruneAnswers(questions: Question[]): boolean {
   for (const [k, s] of answered) {
     const q = live.get(k)
     if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed)) continue
+    if (q) firstSight(q).at = qStamp(q) // asked again after its answer landed: a new question, so it comes in below
     forget(ANSWERS, k)
     gone = true
   }
@@ -703,6 +725,39 @@ async function decideMerge($: EngineInterface, pair: string, join: boolean) {
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], twins: Question[] = []) {
   await note($, 'answer.pressed', { worker: q.worker, question: q.text, option, twins: twins.map(x => x.worker) })
   for (const x of [q, ...twins]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
+}
+
+// A question's item id in the pane, by its slot (firstSight): Button keys must be unique per question.
+const itemId = (q: Question) => {
+  const { slot } = firstSight(q)
+  return slot ? `${q.worker}-${slot}` : q.worker
+}
+// The pane's focus ring, as ui.focus last moved it (the owner's Tab, arrows or click, or focusNext).
+let focusAt: string | undefined
+
+// After an answer lands (sent or held for its set), the focus goes to the next question still open: the same
+// worker's set first (the ones after it, then before it), then the oldest of the rest
+// (owner 2026-11-05). It lands on the first choice, or on อื่นๆ (which sends nothing) for an approval or a question
+// with no choices, so a habitual Enter never approves or answers ไม่ทำ. `shown`: the questions drawn, oldest first. A pane not holding the keys refuses, and the move
+// is no part of the answer, so neither a refusal nor a failure toasts: both are logged (focus.next) with the key.
+// Called at the press, it keeps where the focus was then and returns the step to run once the answer is done:
+// when the owner moved the focus meanwhile (a send can take seconds), it stays where the owner put it.
+const focusNext = ($: EngineInterface, q: Question, shown: Question[]) => {
+  const ring = focusAt
+  return () => moveFocus($, q, shown, ring)
+}
+async function moveFocus($: EngineInterface, q: Question, shown: Question[], ring: string | undefined) {
+  const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x))
+  const mine = shown.filter(x => x.worker === q.worker)
+  // Landed: sent, or held while others of its set are open. A set whose send failed keeps its picks held: stay.
+  if (!answered.has(keyOf(q)) && !(drafts.has(keyOf(q)) && mine.some(pending))) return
+  if (focusAt !== undefined && focusAt !== ring) return note($, 'focus.next', { worker: q.worker, skipped: 'owner moved', ring: focusAt })
+  const at = mine.indexOf(q)
+  const next = [...mine.slice(at + 1), ...mine.slice(0, at), ...shown.filter(x => x.worker !== q.worker)].find(x => WORKER_NAME.test(x.worker) && pending(x))
+  if (!next) return
+  const key = next.approval || !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
+  const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
+  await note($, 'focus.next', { worker: next.worker, key, ...(r?.deny ? { deny: r.deny } : {}) })
 }
 
 async function answerOne($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[]) {
@@ -1394,6 +1449,7 @@ async function tickNow($: EngineInterface) {
       seenQuestions.delete(k)
       await note($, 'question.gone', { worker: k.slice(0, k.indexOf('\n')), question: k.slice(k.indexOf('\n') + 1) })
     }
+    for (const k of [...firstAsked.keys()]) if (!asked.has(k)) firstAsked.delete(k)
   }
   await lookForAnswers($)
   const lost = [...replies].filter(([k, r]) => r.seen === false && !dropped(`reply\n${k}`, r.at)).length
@@ -1523,6 +1579,7 @@ export const register: Register = on => {
   // `@<worker> <text>` typed in the master goes to that worker (forwardReply); a failure enters it as typed.
   on('prompt.submit', ($, e, next) => forwardReply($, e, next)).catch(($, e, next) => next(e))
 
+  on('ui.focus', { requestId: PANE }, ($, e, next) => ((focusAt = e.element), next(e)))
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button } = elements
@@ -1760,10 +1817,10 @@ export const register: Register = on => {
       const key = keyOf(q)
       const sent = answered.get(key)?.text
       const picked = drafts.get(key)
-      const id = q.index ? `${q.worker}-${q.index}` : q.worker // Button keys must be unique per question
+      const id = itemId(q)
       const mine = asked.filter(x => x.worker === q.worker)
       const twins = asked.filter(x => same(q, x))
-      const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins))
+      const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, shown)))
       const like = suggested(q)
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
@@ -1775,13 +1832,6 @@ export const register: Register = on => {
       <Box key={`item-q-${id}`} flexDirection="column">
         {mine.length > 1 && mine[0] === q && <Text color={P.accent}>{q.worker} ถาม {mine.length} ข้อ: ตอบครบแล้วส่งให้ทีเดียว (ตอบแล้ว {mine.filter(x => drafts.has(keyOf(x))).length}/{mine.length})</Text>}
         {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้'}</Text>}
-        {like.map(({ pair, other }, k) => (
-          <Box key={`like-${id}-${k}`} flexDirection="row" flexWrap="wrap" columnGap={2}>
-            <Text color={P.accent} wrap="wrap">≈ เรื่องเดียวกับคำถามของ {other!.worker}: "{aboutOf(other!)}"?</Text>
-            {chip(`join-${id}-${k}`, 'รวมเป็นข้อเดียว', onPress($, () => decideMerge($, pair, true)), 'normal', nextKey())}
-            {chip(`apart-${id}-${k}`, 'ไม่ใช่', onPress($, () => decideMerge($, pair, false)), 'quiet')}
-          </Box>
-        ))}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
@@ -1810,6 +1860,14 @@ export const register: Register = on => {
             {chip(`ans-${id}-other`, 'อื่นๆ (ไปพิมพ์เองที่ worker)', onPress($, () => otherIn($, q, e.surface, asked)), 'quiet')}
           </Box>
         )}
+        {/* Merge hints arrive later (suggestMerges): drawn last, so they never move the question or its keys. */}
+        {like.map(({ pair, other }, k) => (
+          <Box key={`like-${id}-${k}`} flexDirection="row" flexWrap="wrap" columnGap={2}>
+            <Text color={P.accent} wrap="wrap">≈ เรื่องเดียวกับคำถามของ {other!.worker}: "{aboutOf(other!)}"?</Text>
+            {chip(`join-${id}-${k}`, 'รวมเป็นข้อเดียว', onPress($, () => decideMerge($, pair, true)), 'normal', nextKey())}
+            {chip(`apart-${id}-${k}`, 'ไม่ใช่', onPress($, () => decideMerge($, pair, false)), 'quiet')}
+          </Box>
+        ))}
         <Box paddingLeft={3}>{drop}</Box>
       </Box>
       )
@@ -1817,6 +1875,11 @@ export const register: Register = on => {
 
     // คืนที่ทิ้งไว้: everything dropped comes back (a ทิ้ง pressed by mistake is never final).
     const restore = dismissed.size > 0 && chip('restore-dismissed', `คืนที่ทิ้งไว้ ${dismissed.size}`, onPress($, () => undismissAll($)), 'quiet')
+    // Requests and questions in one list, oldest first by arrival (a request's created, a question's first sight),
+    // so a new one of either comes in below the item being read (owner 2026-11-05). Drawn in this order, so the
+    // number keys (nextKey) of the items above never change.
+    const arrived = (c: Card) => ('req' in c ? c.req.createdMs : Number(c.stem.split('-')[0]) || 0)
+    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...shown.map(q => ({ at: askedOrder(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" justifyContent="space-between">
@@ -1827,7 +1890,7 @@ export const register: Register = on => {
           </Box>
         </Box>
         {/* A hairline between requests and questions, so each one reads on its own. */}
-        {[...cards.slice(0, MAX_CARDS).map(c => card(c)), ...shown.map(question), ...lost.map(([k, r], i) => reply(k, r, i))].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
+        {[...queue.map(x => x.draw()), ...lost.map(([k, r], i) => reply(k, r, i))].flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${item.key}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
         {cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
       </Box>
     ) : (

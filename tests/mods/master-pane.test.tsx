@@ -2749,3 +2749,152 @@ test('a dropped question of a thread with no waiting_at comes back when the thre
   expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
   await ui.unmount()
 })
+
+// The รอคุณ box, oldest question first (owner 2026-11-05): worker-2 is listed first in workers.json, but
+// worker-3 asked first. `asks`: each thread's waiting_on_owner and the minutes ago it was written.
+const asks = (o: { refund?: [string, number]; checkout?: [string, number] }) => {
+  const at = (id: string, dest: string, [q, ago]: [string, number]) => ({
+    text: thread(id, dest, q).replace('waiting_on_owner:', `waiting_at: ${new Date(NOW - ago * 60_000).toISOString()}\nwaiting_on_owner:`),
+    mtimeMs: NOW - ago * 60_000,
+  })
+  return {
+    ...threads(),
+    ...(o.refund ? { [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: at('thread:refund-flow', 'admin approves a refund in one click', o.refund) } : {}),
+    ...(o.checkout ? { [`${DATA}/domains/shop-demo/threads/checkout.md`]: at('thread:checkout', 'new checkout page', o.checkout) } : {}),
+  }
+}
+// Where the pane asked the focus to go (focus.next): the test engine has no focus ring of its own to read.
+const focused = (w: W) => eventsOf(w).filter(e => e.kind === 'focus.next').map(e => e.key)
+const before = (all: string, a: string, b: string) => all.indexOf(a) >= 0 && all.indexOf(b) > all.indexOf(a)
+
+test('the รอคุณ box lists questions oldest first, whatever order the workers are listed in', async ($, on) => {
+  const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  let all = await texts(ui)
+  expect(before(all, 'ใช้คลิปเดิม?', 'ปุ่มสีไหน?')).toBe(true) // a thread's own order within the same stamp
+  expect(before(all, 'ปุ่มสีไหน?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  await ui.unmount()
+  // worker-3 writes its line again: its waiting_at is now the newest, but its questions were asked first.
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 0] })[checkout]!
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(before(all, 'ปุ่มสีไหน?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  await ui.unmount()
+})
+
+test('a newer question comes in below: the one being read keeps its place, its keys and the focus', async ($, on) => {
+  const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const hotkey = (await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey
+  expect(hotkey).toBe('1')
+  await ui.unmount()
+  w.files[refund] = asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 0] })[refund]!
+  // worker-3 writes its line again too (map.mjs stamps waiting_at anew): its question still stays on top.
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 0] })[checkout]!
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(before(await texts(ui), 'ใช้คลิปเดิม?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  expect((await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey).toBe(hotkey)
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('after an answer the focus goes to the next open question: the same worker\'s set first, then the oldest of the rest', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1-0' }) // the set's second question first: the focus goes back to its first
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-0'])
+  await ui.press({ key: 'ans-worker-3-0' }) // the set is complete and sent: on to worker-2's, the oldest left
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toMatch(/^คำตอบทุกข้อ \(2\)/)
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-0', 'ans-worker-2-0'])
+  await ui.unmount()
+  // Each key the focus went to is a choice the pane draws (the test engine has no ring: every move is refused here).
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await label(again, 'ans-worker-2-0')).toBe('ทั้งก้อน')
+  await again.unmount()
+})
+
+test('a question asked again after its answer landed comes in below, as a new one', async ($, on) => {
+  const x = 'push ได้ไหม [push เลย | รอก่อน]'
+  const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asks({ checkout: [x, 1] }) }, { cmux: true })
+  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(3_000)
+  await ui.unmount()
+  w.files[refund] = { text: thread('thread:refund-flow', 'admin approves a refund in one click', 'refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]').replace('waiting_on_owner:', `waiting_at: ${new Date(NOW + 5_000).toISOString()}\nwaiting_on_owner:`), mtimeMs: NOW + 5_000 }
+  w.files[checkout] = { text: thread('thread:checkout', 'new checkout page', x).replace('waiting_on_owner:', `waiting_at: ${new Date(NOW + 20_000).toISOString()}\nwaiting_on_owner:`), mtimeMs: NOW + 20_000 }
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(before(await texts(ui), 'refund ทั้งก้อนไหม?', 'push ได้ไหม')).toBe(true)
+  await ui.unmount()
+})
+
+test('a set whose send failed keeps the focus: its picks still wait to be sent', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true, promptDraft: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-1-0' }) // the set is complete, but worker-3's prompt holds a draft: nothing sent
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-1-0'])
+  await ui.unmount()
+})
+
+
+test('after an answer the focus never lands on an approval\'s first choice: a habitual Enter must not approve', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: ['[อนุมัติ] push branch ขึ้น origin? [push | ไม่ push]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-2-other']) // อื่นๆ: it sends nothing
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'ans-worker-2-other')).toMatch(/อื่นๆ/)
+  await ui.unmount()
+})
+
+test('a request that arrives while a question is read comes in below it: the question keeps its place and keys', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey).toBe('1')
+  await ui.unmount()
+  Object.assign(w.files, request()) // created 2 minutes ago, after the question was asked
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(before(await texts(ui), 'ใช้คลิปเดิม?', 'npm test -- --watch=false')).toBe(true)
+  expect((await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey).toBe('1')
+  expect(focused(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a set that loses a question keeps the keys of the ones left, so the focus ring stays on them', async ($, on) => {
+  const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'ans-worker-3-1-0')).toBe('เขียว')
+  await ui.unmount()
+  w.files[checkout] = asks({ checkout: ['ปุ่มสีไหน? [เขียว | ฟ้า]', 0] })[checkout]!
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  expect(await label(ui, 'ans-worker-3-1-0')).toBe('เขียว')
+  expect(await ui.findAll({ key: 'item-q-worker-3-1' })).toHaveLength(1)
+  await ui.unmount()
+})
