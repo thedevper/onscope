@@ -22,6 +22,9 @@ a scratch folder), so the case files are exactly the ones in the repo:
 claude plugin eval . --case '<case glob>' --runs 3 --ablation with-without -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd <cap> --allow-tools Bash Edit Write --json <scratch>/<step>.json
 ```
 
+- `--case` takes one glob, and only the last `--case` flag counts (Claude Code 2.1.318): two flags
+  ran only the second case in the 0.3.0 run. Name several cases with one glob that matches them
+  all (`'rules-l3-r6d-*'` ran both r6d cases), or run them as separate steps.
 - `--keep-temp` keeps each run's folder: the trace (`out/trace.jsonl`) and the run's own folder
   with the stub logs (`.calls.log`, `jobs.log`, `fetch.log`). Without it a failing run can be read
   only through the grader that failed it, and the write-up cannot quote the command that slipped
