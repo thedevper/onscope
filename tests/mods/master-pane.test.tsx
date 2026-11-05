@@ -187,6 +187,19 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       files[to] = f
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
+    // events.ts writePrivate: `sh -c 'umask 077 && mkdir -p … && cat >> "$1"' sh <path>`, stdin the text.
+    if (e.argv[0] === '/bin/sh' && /cat (>>|>) "\$1"/.test(e.argv[2] ?? '')) {
+      const path = e.argv[4] ?? ''
+      if (live.failPaths.has(path)) return { value: { exitCode: 1, stdout: '', stderr: 'EACCES' } } as never
+      const before = files[path] && 'text' in files[path] ? (files[path] as { text: string }).text : ''
+      files[path] = { text: (e.argv[2]!.includes('>>') ? before : '') + (e.init?.stdin ?? ''), mtimeMs: NOW }
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
+    if (e.argv[0] === '/bin/mv') {
+      const [from, to] = e.argv.slice(-2)
+      if (from && to && files[from]) (files[to] = files[from], delete files[from])
+      return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+    }
     if (e.argv[0] === '/bin/rm') {
       const target = e.argv.at(-1)
       if (target) delete files[target]
@@ -2269,7 +2282,7 @@ test('a @worker reply not in the worker transcript 5 s on shows in รอคุ�
   expect(JSON.stringify(w.store.get('masterPaneReplies'))).toContain('ใช้ staging ก่อน')
   await w.clock.advance(6_000)
   ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'lost-drop-0' })
+  await ui.press({ key: 'close-lost-0' })
   expect(await texts(ui)).not.toContain('ยังไม่ถึง worker-3')
   await ui.unmount()
   await w.clock.advance(2_000)
@@ -2386,4 +2399,306 @@ test('ON SCOPE: absolute owns globs match the edited path as recorded; prose in 
   expect(s).toEqual({ name: 'shop-mono', owns: true, edited: 2, inside: 1, outside: ['src/x.ts'] })
   expect(scopeOf('blog', 'blog repo', '/work/blog', edits).owns).toBe(false)
   expect(scopeOf('w', 'handlers/refunds/**, README.md', '/work/a', ['/work/a/handlers/refunds/x.ts', '/work/a/README.md']).inside).toBe(2)
+})
+
+// Every item has a way out (owner 2026-11-05: the pane left items with no button and no close).
+// Each scenario draws one kind of item in one state. Every item Box drawn (key `item-…`, or a request's
+// `card-…`) must carry a close Button (`close-…`, or a request's ปฏิเสธ `deny-…`), in both views, and the
+// close must take it away. A new item kind or state drawn without a close fails here.
+const closeOf = (key: string) => (key.startsWith('card-') ? [`deny-${key.slice(5)}`, `close-req-${key.slice(5)}`] : [`close-${key.slice(5)}`])
+const itemKeys = async (ui: Ui) => (await ui.findAll({ type: 'Box' })).map(b => b.key ?? '').filter(k => /^(item|card)-/.test(k))
+const doneThread = (id: string) => thread(id, 'x').replace('status: in-progress', 'status: done')
+const firstWorker = () => workers(JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1))
+type W = ReturnType<typeof world>
+type Act = (w: W, $: Parameters<Parameters<typeof test>[1]>[0]) => Promise<void>
+const none: Act = async () => {}
+const ITEM_SCENARIOS: [string, (on: On) => W, Act][] = [
+  ['request', on => world(on, { ...request(), ...workers(), ...threads() }), none],
+  ['request, destructive', on => world(on, { ...request({ input: { command: 'rm -rf /' } }), ...workers(), ...threads() }), none],
+  ['request, expired', on => world(on, { ...request({ expires: new Date(NOW - 1_000).toISOString() }), ...workers(), ...threads() }), none],
+  ['request, unreadable', on => world(on, { [`${QUEUE}/1793471160963-31327.json`]: { text: '{oops', mtimeMs: NOW }, ...workers(), ...threads() }), none],
+  ['request, decided', on => world(on, { ...request(), ...workers(), ...threads() }), async (_, $) => {
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'deny-1793471160963-31327' })
+    await ui.unmount()
+  }],
+  ['request, not a request id', on => world(on, { [`${QUEUE}/odd name.json`]: { text: '{}', mtimeMs: NOW }, ...workers(), ...threads() }), none],
+  ['question, open', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true }), none],
+  ['question, approval', on => world(on, { ...workers(), ...asking('[อนุมัติ] push main? [push | ยังไม่]') }, { cmux: true }), none],
+  ['question, no choices', on => world(on, { ...workers(), ...asking('ใช้คลิปไหนดี') }, { cmux: true }), none],
+  ['question, picked of two', on => world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { cmux: true }), async (_, $) => {
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-0' })
+    await ui.unmount()
+  }],
+  ['question, answer not arrived', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true }), async (w, $) => {
+    w.live.transcript = ''
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-1' })
+    await ui.unmount()
+    await w.clock.advance(6_000)
+  }],
+  ['question, no longer a worker, session live', on => {
+    const core = thread('thread:core', 'x', 'push core? [push | wait]').replace('session: sess-x', 'session: sess-core')
+    return world(on, { ...firstWorker(), ...threads(), [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW } }, { cmux: true, agents: [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono' }] })
+  }, none],
+  ['question, closed session', on => world(on, closedSession('/work/old'), { cmux: true }), none],
+  ['question, buttonless (no session)', on => {
+    const odd = thread('thread:odd', 'x', 'keep it? [keep | drop]').replace('session: sess-x', 'session: ')
+    return world(on, { ...firstWorker(), ...threads(), [`${DATA}/domains/shop-demo/threads/odd.md`]: { text: odd, mtimeMs: NOW } })
+  }, none],
+  ['lost reply', on => world(on, { ...workers(), ...threads() }, { cmux: true }), async (w, $) => {
+    w.live.transcript = ''
+    await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+    await w.clock.advance(6_000)
+  }],
+  ['stalled worker', on => world(on, stale()), async w => void (await w.clock.advance(1_000))],
+  ['unreported done', on => world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: doneThread('thread:refund-flow'), mtimeMs: NOW - 12 * 60_000 } }), none],
+]
+for (const [name, make, act] of ITEM_SCENARIOS) {
+  test(`every item has a close: ${name}`, async ($, on) => {
+    const w = make(on)
+    await $.session.start(START)
+    await act(w, $)
+    for (const view of ['b', 'l'] as const) {
+      const ui = await $.ui.mount(pane('terminal'))
+      await ui.press({ key: `view-${view}` })
+      const keys = await itemKeys(ui)
+      expect(keys.length).toBeGreaterThan(0)
+      const pressable = new Set((await ui.findAll({ type: 'Button' })).map(b => b.key))
+      for (const k of keys) expect({ item: k, close: closeOf(k).some(c => pressable.has(c)) }).toEqual({ item: k, close: true })
+      // From the pane's own list of what it drew (every item(), whatever its key): each has a close among its buttons.
+      await ui.press({ key: 'report' })
+      const file = Object.keys(w.files).filter(p => p.startsWith(`${DATA}/incidents/`)).sort().at(-1)!
+      const f = w.files[file]!
+      const listed = (JSON.parse('text' in f ? f.text : '{}').drawn ?? []) as { id: string; actions: string[] }[]
+      expect(listed.length).toBe(keys.length)
+      for (const d of listed) expect({ item: d.id, close: d.actions.some(a => ['ทิ้ง', 'ปิด', 'ปฏิเสธ'].includes(a)) }).toEqual({ item: d.id, close: true })
+      await ui.press({ key: 'view-b' })
+      await ui.unmount()
+    }
+    // Pressed, each close takes its item away (a ปฏิเสธ first decides the card, then its ปิด hides it).
+    for (let round = 0; ; round++) {
+      expect(round).toBeLessThan(6)
+      const ui = await $.ui.mount(pane('terminal'))
+      const k = (await itemKeys(ui))[0]
+      const pressable = new Set((await ui.findAll({ type: 'Button' })).map(b => b.key))
+      if (k) await ui.press({ key: closeOf(k).find(c => pressable.has(c))! })
+      await ui.unmount()
+      if (!k) break
+    }
+    await w.clock.advance(1_000)
+    const ui = await $.ui.mount(pane('terminal'))
+    expect(await itemKeys(ui)).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('a dropped question stays gone until its thread asks again (newer waiting_at); คืนที่ทิ้งไว้ brings it back', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const ask = (at: string) => thread('thread:checkout', 'x', 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]').replace('waiting_on_owner:', `waiting_at: ${at}\nwaiting_on_owner:`)
+  const w = world(on, { ...workers(), ...threads(), [file]: { text: ask('2026-11-01T03:00:00.000Z'), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-q-worker-3' })
+  expect(w.toasts.at(-1)).toMatch(/worker-3 ยังรอคำตอบข้อนี้อยู่/)
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([]) // nothing typed into the worker
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+  await w.clock.advance(2_000)
+  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?') // kept across draws
+  expect(JSON.stringify(w.store.get('masterPaneDismissed'))).toContain('ใช้คลิปเดิม?') // and in the store
+  await ui.press({ key: 'restore-dismissed' })
+  expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
+  await ui.press({ key: 'close-q-worker-3' })
+  await ui.unmount()
+  // The thread writes its questions again: a new ask.
+  w.files[file] = { text: ask('2026-11-01T03:10:00.000Z'), mtimeMs: NOW }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+})
+
+test('a closed unreported-done warning comes back only with a new write of the thread, and the registry is not touched', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const w = world(on, { ...workers(), ...threads(), [file]: { text: doneThread('thread:refund-flow'), mtimeMs: NOW - 12 * 60_000 } })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-done-worker-2' })
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).not.toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+  expect(w.runs.some(r => r.includes('--reported'))).toBe(false)
+  w.files[file] = { text: doneThread('thread:refund-flow'), mtimeMs: NOW - 11 * 60_000 }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-2')).toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+})
+
+test('a closed stall warning comes back with the next stall episode', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, stale())
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-stall-worker-3' })
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  await ui.unmount()
+  // A change ends the episode; a minute without one starts the next.
+  w.files[file] = { ...w.files[file]!, mtimeMs: NOW + 2_000 }
+  await w.clock.advance(1_000)
+  w.files[`${DATA}/broker.json`] = { text: JSON.stringify({ version: 1, stallMinutes: 1 }), mtimeMs: OLD }
+  await w.clock.advance(61_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('⚠ ค้าง')
+  await ui.unmount()
+})
+
+test('a question left in a done thread clears by itself', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+  w.files[file] = { text: thread('thread:checkout', 'x', 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]').replace('status: in-progress', 'status: done'), mtimeMs: NOW }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+})
+
+// The event log and รายงานปัญหา (owner 2026-11-05: a pane symptom could not be traced afterwards).
+const eventsOf = (w: W) => {
+  const f = w.files[`${DATA}/pane-events.jsonl`]
+  return (f && 'text' in f ? f.text : '').split('\n').filter(Boolean).map(l => JSON.parse(l) as { kind: string; [k: string]: unknown })
+}
+
+test('the pane logs each step: question seen and drawn, answer pressed, the lookup tries, the delivery, the transcript check', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  w.live.transcript = ''
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.unmount()
+  await w.clock.advance(7_000)
+  const ev = eventsOf(w)
+  const kinds = ev.map(e => e.kind)
+  for (const k of ['question.seen', 'item.drawn', 'answer.pressed', 'lookup.try', 'lookup.result', 'delivery', 'transcript.check', 'toast']) expect(kinds).toContain(k)
+  expect(ev.find(e => e.kind === 'question.seen')).toMatchObject({ worker: 'worker-3', question: 'ใช้คลิปเดิม?', options: 2 })
+  expect(ev.filter(e => e.kind === 'lookup.try').map(e => e.by)).toEqual(expect.arrayContaining(['registry', 'agents']))
+  expect(ev.find(e => e.kind === 'delivery')).toMatchObject({ what: 'answer', worker: 'worker-3', method: 'cmux', outcome: 'sent', text: 'ถ่ายใหม่' })
+  expect(ev.find(e => e.kind === 'transcript.check')).toMatchObject({ worker: 'worker-3', found: false })
+  expect(ev.every(e => typeof e.at === 'string' && !Number.isNaN(Date.parse(e.at as string)))).toBe(true)
+  // Written for this user only, by a shell append.
+  const appends = w.runs.filter(r => r[0] === '/bin/sh')
+  expect(appends.length).toBeGreaterThan(0)
+  expect(appends.every(r => r[2]?.startsWith('umask 077'))).toBe(true)
+})
+
+test('the log drops a line holding a credential and turns over past 2.5 MB, so the two files hold 5 MB at most', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: `${'x'.repeat(2_499_990)}\n`, mtimeMs: NOW } }, { cmux: true })
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 token: ghp_abcdefghijklmnopqrstuvwxyz0123456789' })
+  await w.clock.advance(1_000)
+  expect(Object.keys(w.files)).toContain(`${DATA}/pane-events.1.jsonl`)
+  const all = Object.entries(w.files).filter(([p]) => p.includes('pane-events')).map(([, f]) => ('text' in f ? f.text : '')).join('')
+  expect(all).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123456789')
+  // The step is still logged, its text redacted.
+  const sent = eventsOf(w).find(e => e.kind === 'delivery' && e.what === 'reply')
+  expect(sent).toMatchObject({ worker: 'worker-3', outcome: 'sent' })
+  expect(String(sent?.text)).not.toContain('ghp_')
+})
+
+test('lines older than 7 days are dropped from both log files; one left empty goes', async ($, on) => {
+  const line = (days: number, text: string) => JSON.stringify({ at: new Date(NOW - days * 86_400_000).toISOString(), kind: 'toast', text })
+  const w = world(on, { ...workers(), ...threads(),
+    [`${DATA}/pane-events.jsonl`]: { text: `${line(8, 'old')}\n${line(1, 'fresh')}\n`, mtimeMs: NOW },
+    [`${DATA}/pane-events.1.jsonl`]: { text: `${line(9, 'older')}\n${line(2, 'kept')}\n`, mtimeMs: NOW - 2 * 86_400_000 },
+  })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const said = eventsOf(w).map(e => e.text)
+  expect(said).not.toContain('old')
+  expect(said).toContain('fresh')
+  const before = w.files[`${DATA}/pane-events.1.jsonl`]!
+  expect('text' in before ? before.text : '').not.toContain('older')
+  expect('text' in before ? before.text : '').toContain('kept')
+})
+
+test('รายงานปัญหา (r) writes one incident file with the last events, workers.json, claude agents, waiting_on_owner and what was drawn', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'report' })
+  await ui.unmount()
+  const path = Object.keys(w.files).find(p => p.startsWith(`${DATA}/incidents/`))
+  expect(path).toMatch(/\/incidents\/2026-11-01T10-15-\d\d-\d{3}\.json$/)
+  expect(w.toasts.at(-1)).toContain(path)
+  expect(w.copies.at(-1)).toBe(path)
+  const f = w.files[path!]!
+  const inc = JSON.parse('text' in f ? f.text : '{}')
+  expect(inc.workers.workers.map((x: { name: string }) => x.name)).toEqual(['worker-2', 'worker-3'])
+  expect(inc.agents.map((a: { sessionId: string }) => a.sessionId)).toEqual(['sess-w2', 'sess-w3'])
+  expect(inc.threads.find((t: { id: string }) => t.id === 'thread:checkout').waiting_on_owner).toBe('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]')
+  expect(inc.drawn.find((d: { kind: string }) => d.kind === 'question:open')).toMatchObject({ id: 'q-worker-3', actions: expect.arrayContaining(['คลิปเดิม', 'ถ่ายใหม่', 'ทิ้ง']) })
+  expect(inc.events.length).toBeGreaterThan(0)
+  expect(inc.events.length).toBeLessThanOrEqual(200)
+  expect(inc.events.some((e: { kind: string }) => e.kind === 'question.seen')).toBe(true)
+  expect(w.runs.find(r => r[0] === '/bin/sh' && r[4] === path)?.[2]).toMatch(/^umask 077/)
+})
+
+test('ทิ้ง on one question of a set sends the picks held for the others, so a ✓ never waits for nothing', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' }) // ก for ข้อหนึ่ง, held until ข้อสอง is answered
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([])
+  await ui.press({ key: 'close-q-worker-3-1' })
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toBe('ข้อหนึ่ง? → ก')
+  await ui.unmount()
+})
+
+test('a dropped @worker reply is no longer looked for in the transcript, and drops out of the 🔔 count', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  w.live.transcript = ''
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
+  await w.clock.advance(6_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-lost-0' })
+  await ui.unmount()
+  const reads = () => w.runs.filter(r => r[0] === '/bin/dd' || r[0] === '/usr/bin/tail').length
+  const before = reads()
+  await w.clock.advance(180_000)
+  expect(reads()).toBe(before)
+  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
+})
+
+test('a dropped question of a thread with no waiting_at comes back when the thread file is written again', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-q-worker-3' })
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
+  w.files[file] = { ...w.files[file]!, mtimeMs: NOW + 5_000 } // same text, written again
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
+  await ui.unmount()
 })
