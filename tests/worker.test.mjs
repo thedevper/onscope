@@ -429,6 +429,156 @@ test('--check and --out-of-scope reach the brief, survive --rebrief, and each is
   assert.equal(line('scope-only'), '**Out of scope:** docs/**.');
 });
 
+// The skills line of the brief: skills installed for this user (CFG/skills/<name>/SKILL.md) and plugins in CFG's install record.
+const skill = (s, name) => {
+  mkdirSync(join(s.cfg, 'skills', name), { recursive: true });
+  writeFileSync(join(s.cfg, 'skills', name, 'SKILL.md'), `---\nname: ${name}\n---\n`);
+};
+const plugins = (s, list) => {
+  const record = {};
+  for (const [id, skills] of Object.entries(list)) {
+    const path = join(s.home, 'plugin-cache', id);
+    for (const n of skills) {
+      mkdirSync(join(path, 'skills', n), { recursive: true });
+      writeFileSync(join(path, 'skills', n, 'SKILL.md'), `---\nname: ${n}\n---\n`);
+    }
+    mkdirSync(path, { recursive: true });
+    record[id] = [{ scope: 'user', installPath: path }];
+  }
+  mkdirSync(join(s.cfg, 'plugins'), { recursive: true });
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: record }));
+};
+const briefOf = (s, name) => {
+  const res = start(s, name, ['--dry-run']);
+  assert.equal(res.code, 0, res.stderr);
+  return JSON.parse(res.stdout).brief;
+};
+const fitLine = (brief) => brief.split('\n').find((l) => l.startsWith('**Skills that fit this repo:**'));
+
+test('a Go repo: the brief names the installed Go skills and the docs line, never a catalog skill not installed', () => {
+  const s = setup();
+  writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n\ngo 1.23\n');
+  skill(s, 'golang-patterns');
+  skill(s, 'go-error-handling');
+  skill(s, 'react-patterns'); // installed, but nothing in the repo points to it
+  plugins(s, { 'context7@context7-marketplace': [] });
+  const brief = briefOf(s, 'go-one');
+  assert.equal(fitLine(brief), '**Skills that fit this repo:** go-error-handling, golang-patterns. Use each where it fits.');
+  assert.match(brief, /^\*\*An API you are unsure of\*\* is read from the library's docs \(context7 if it is connected\) or looked up with the research skill first \(rule 6b\), never guessed\.$/m);
+  // A Go module with no main.go or cmd/ is a library: no app for run to launch. One with cmd/ has one.
+  mkdirSync(join(s.repo, 'cmd', 'api'), { recursive: true });
+  assert.equal(fitLine(briefOf(s, 'go-two')), '**Skills that fit this repo:** go-error-handling, golang-patterns, run. Use each where it fits.');
+  // golang-concurrency and golang-testing are in the catalog for go.mod but not installed: not named.
+  assert.doesNotMatch(brief, /golang-concurrency|golang-testing|react-patterns/);
+});
+
+test('a Nuxt repo with Playwright: the installed web skill is named, by nuxt standing for vue', () => {
+  const s = setup();
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { nuxt: '^3.15.0' }, devDependencies: { '@playwright/test': '^1.49.0' } }));
+  writeFileSync(join(s.repo, 'playwright.config.ts'), 'export default {};\n');
+  plugins(s, { 'frontend-design@claude-plugins-official': ['frontend-design'] });
+  const brief = briefOf(s, 'nuxt-one');
+  assert.equal(fitLine(brief), '**Skills that fit this repo:** frontend-design, run. Use each where it fits.');
+  // context7 matches package.json but is not installed here: no "(context7)".
+  assert.match(brief, /^\*\*An API you are unsure of\*\* is read from the library's docs or looked up with the research skill first/m);
+});
+
+test('a repo with nothing matching gets neither line; a matching skill not installed here is never named', () => {
+  const s = setup();
+  skill(s, 'golang-patterns');
+  plugins(s, { 'frontend-design@claude-plugins-official': ['frontend-design'] });
+  const plain = briefOf(s, 'plain-one');
+  assert.equal(fitLine(plain), undefined);
+  assert.doesNotMatch(plain, /An API you are unsure of/);
+  assert.doesNotMatch(plain, /\{\{skills\}\}|\n\n\nHow a worker works/);
+  // A Next.js repo: frontend-design is installed only for another project; react-patterns is not installed;
+  // only run, which ships with Claude Code, is named.
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0' } }));
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'frontend-design@claude-plugins-official': [{ scope: 'project', projectPath: join(s.home, 'other'), installPath: join(s.home, 'nowhere') }] } }));
+  assert.equal(fitLine(briefOf(s, 'next-one')), '**Skills that fit this repo:** run. Use each where it fits.');
+});
+
+test('a monorepo with nothing at its root: the stacks one level down are read and merged', () => {
+  const s = setup();
+  // The layout of a real monorepo: a Flutter app, a Next.js web app and a Go service, each in its own folder.
+  for (const d of ['apps/mobile', 'apps/web', 'services/api', 'server', 'node_modules/next']) mkdirSync(join(s.repo, d), { recursive: true });
+  writeFileSync(join(s.repo, 'apps', 'mobile', 'pubspec.yaml'), 'name: mobile\n');
+  writeFileSync(join(s.repo, 'apps', 'web', 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0' } }));
+  writeFileSync(join(s.repo, 'services', 'api', 'go.mod'), 'module example.test/api\n');
+  skill(s, 'react-patterns');
+  skill(s, 'golang-patterns');
+  skill(s, 'api-design'); // ecc-backend: express in node_modules is never read
+  writeFileSync(join(s.repo, 'node_modules', 'next', 'package.json'), JSON.stringify({ dependencies: { express: '5.0.0' } }));
+  assert.equal(fitLine(briefOf(s, 'mono-one')), '**Skills that fit this repo:** golang-patterns, react-patterns, run. Use each where it fits.');
+  // A first-level folder that holds a manifest counts too, outside apps/, packages/ and services/.
+  writeFileSync(join(s.repo, 'server', 'package.json'), JSON.stringify({ dependencies: { express: '5.0.0' } }));
+  assert.equal(fitLine(briefOf(s, 'mono-two')), '**Skills that fit this repo:** golang-patterns, react-patterns, api-design, run. Use each where it fits.');
+});
+
+test('context7 alone gives the docs line only; a folder named like a package matches nothing; a plugin turned off is not named', () => {
+  const s = setup();
+  writeFileSync(join(s.repo, 'pyproject.toml'), '[project]\nname = "x"\n');
+  plugins(s, { 'context7@context7-marketplace': [] });
+  const py = briefOf(s, 'py-one');
+  assert.equal(fitLine(py), undefined);
+  assert.match(py, /^\*\*An API you are unsure of\*\* is read from the library's docs \(context7 if it is connected\)/m);
+  // A root folder named react is no dependency; frontend-design is installed but turned off for the user.
+  mkdirSync(join(s.home, 'work', 'demo-api', 'react'), { recursive: true });
+  plugins(s, { 'frontend-design@claude-plugins-official': ['frontend-design'] });
+  writeFileSync(join(s.cfg, 'settings.json'), JSON.stringify({ enabledPlugins: { 'frontend-design@claude-plugins-official': false } }));
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { vue: '3.5.0' } }));
+  const vue = briefOf(s, 'vue-one');
+  assert.equal(fitLine(vue), '**Skills that fit this repo:** run. Use each where it fits.');
+  writeFileSync(join(s.repo, 'package.json'), '{}');
+  assert.doesNotMatch(briefOf(s, 'folder-one'), /Skills that fit|An API you are unsure of/);
+});
+
+test('each stack name the catalog does not list, and each app sign for run, reaches the line', () => {
+  const s = setup();
+  skill(s, 'react-patterns');
+  skill(s, 'database-migrations');
+  const cases = [
+    [{ deps: { expo: '52.0.0' } }, 'react-patterns, run'],
+    [{ deps: { 'react-native': '0.76.0' } }, 'react-patterns, run'],
+    [{ deps: { '@prisma/client': '6.0.0' } }, 'database-migrations'],
+    [{ deps: { 'drizzle-kit': '0.30.0' } }, 'database-migrations'],
+    [{ deps: { fastify: '5.0.0' } }, 'database-migrations, run'],
+    [{ deps: { express: '5.0.0' } }, 'database-migrations, run'],
+    [{ dir: 'prisma/migrations' }, 'database-migrations'],
+    [{ dir: 'drizzle' }, 'database-migrations'],
+    [{ file: 'Dockerfile' }, 'run'],
+    [{ file: 'pubspec.yaml' }, 'run'],
+    [{ file: 'main.go' }, 'run'],
+  ];
+  cases.forEach(([c, want], i) => {
+    const repo = join(s.home, 'work', `stack-${i}`);
+    mkdirSync(repo, { recursive: true });
+    gitIn(repo, 'init', '-q');
+    if (c.deps) writeFileSync(join(repo, 'package.json'), JSON.stringify({ dependencies: c.deps }));
+    if (c.dir) mkdirSync(join(repo, c.dir), { recursive: true });
+    writeFileSync(join(repo, c.file ?? 'README.md'), 'x\n');
+    gitIn(repo, 'add', '.');
+    gitIn(repo, 'commit', '-qm', 'init');
+    const r = realpathSync(repo);
+    writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [r], workerTerminal: true }));
+    writeFileSync(join(s.cfg, '.claude.json'), JSON.stringify({ projects: { [r]: { hasTrustDialogAccepted: true } } }));
+    const res = run(s, ['--repo', r, '--name', `stack-${i}`, ...BASE, '--dry-run']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(fitLine(JSON.parse(res.stdout).brief), `**Skills that fit this repo:** ${want}. Use each where it fits.`, JSON.stringify(c));
+  });
+});
+
+test('a migrations folder names an installed database-migrations skill; --rebrief keeps the line', () => {
+  const s = setup();
+  mkdirSync(join(s.repo, 'db', 'migrations'), { recursive: true });
+  skill(s, 'database-migrations');
+  assert.equal(start(s, 'db-one').code, 0);
+  const line = () => fitLine(readFileSync(join(s.data, 'briefs', 'db-one.md'), 'utf8'));
+  assert.equal(line(), '**Skills that fit this repo:** database-migrations. Use each where it fits.');
+  assert.equal(run(s, ['--rebrief', 'db-one']).code, 0);
+  assert.equal(line(), '**Skills that fit this repo:** database-migrations. Use each where it fits.');
+});
+
 test('a session that never shows up rolls the entry back and says so', () => {
   const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'silent');

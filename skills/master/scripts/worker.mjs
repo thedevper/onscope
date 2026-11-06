@@ -22,7 +22,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -156,8 +156,70 @@ const threadId = (t) => (t.startsWith('thread:') ? t : `thread:${t}`);
 // only when known.
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
+
+// Workers reached only for the skills the brief made them think of, so the brief names the installed skills
+// that fit the repo's stack, matched as the recommend catalog's triggers are (root files, package.json
+// dependencies), plus the stack names the catalog does not list. Only skills installed for this user or this
+// repo, and not turned off, are named; nothing is installed or offered here (that is the recommend skill's).
+// ALIAS and MIGRATIONS stand in for catalog triggers the catalog does not list yet; they belong there.
+const ALIAS = { nuxt: 'vue', expo: 'react', 'react-native': 'react', '@prisma/client': 'prisma', 'drizzle-kit': 'drizzle-orm' };
+const APP_DEPS = ['next', 'react', 'vue', 'svelte', 'astro', 'electron', 'express', 'fastify'];
+const MONO = ['apps', 'packages', 'services'];
+const MANIFESTS = ['go.mod', 'package.json', 'pubspec.yaml'];
+const MIGRATIONS = ['migrations', 'db/migrations', 'prisma/migrations', 'supabase/migrations', 'drizzle'];
+// A file or folder that cannot be read counts as not there: a brief is never held up by it.
+const quiet = (f, empty) => {
+  try {
+    return f() ?? empty;
+  } catch {
+    return empty;
+  }
+};
+const isDir = (p) => quiet(() => statSync(p).isDirectory(), false);
+const skillDirs = (dir) => quiet(() => readdirSync(dir).filter((n) => existsSync(join(dir, n, 'SKILL.md'))), []);
+function fitSkills(repoDir) {
+  if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
+  // A monorepo keeps its stacks one level down (apps/web/package.json, services/api/go.mod): the root, each
+  // folder in apps/, packages/ and services/, and any first-level folder holding a manifest are read, merged.
+  const list = (d) => quiet(() => readdirSync(d, { withFileTypes: true }), []);
+  const sub = (d) => list(d).filter((e) => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules').map((e) => join(d, e.name));
+  const stacks = [repoDir, ...sub(repoDir).flatMap((d) => (MONO.includes(basename(d)) ? sub(d) : MANIFESTS.some((m) => existsSync(join(d, m))) ? [d] : []))];
+  const files = new Set(stacks.flatMap((d) => list(d).map((e) => e.name.toLowerCase())));
+  const pkgNames = stacks.flatMap((d) => {
+    const pkg = quiet(() => readJson(join(d, 'package.json')), {});
+    return Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
+  });
+  const deps = new Set([...pkgNames, ...pkgNames.map((d) => ALIAS[d]).filter(Boolean)]);
+  const own = new Set([...skillDirs(join(CFG, 'skills')), ...skillDirs(join(repoDir, '.claude', 'skills'))]);
+  const plugins = quiet(() => readJson(join(CFG, 'plugins', 'installed_plugins.json'))?.plugins, {});
+  // Turned off in the user's or the repo's settings (enabledPlugins id: false): its skills do not load.
+  const off = (id) => [join(CFG, 'settings.json'), join(repoDir, '.claude', 'settings.json')].some((f) => quiet(() => readJson(f)?.enabledPlugins?.[id], null) === false);
+  const here = real(repoDir);
+  const pluginOn = (id) => !off(id) && (Array.isArray(plugins[id]) ? plugins[id] : []).find((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === here));
+  const names = new Set();
+  let docs = false;
+  for (const it of quiet(() => readJson(join(ROOT, 'skills', 'recommend', 'catalog.json'))?.items, [])) {
+    const t = it.triggers ?? {};
+    if (!(t.files ?? []).some((f) => files.has(f.toLowerCase())) && !(t.packages ?? []).some((p) => deps.has(p))) continue;
+    if (it.install?.plugin) {
+      const e = pluginOn(it.install.plugin);
+      if (!e) continue;
+      if (it.name === 'context7') docs = true; // library docs over MCP: named in the 6b line
+      for (const s of typeof e.installPath === 'string' ? skillDirs(join(e.installPath, 'skills')) : []) names.add(s);
+    } else {
+      for (const s of (it.install?.skills ?? []).map((p) => (p === '.' ? it.name : basename(p)))) if (own.has(s)) names.add(s);
+    }
+  }
+  if (stacks.some((d) => MIGRATIONS.some((m) => isDir(join(d, m)))) && own.has('database-migrations')) names.add('database-migrations');
+  // run ships with Claude Code: named when the repo has an app to launch and watch (owner 2026-11-06).
+  if (APP_DEPS.some((d) => deps.has(d)) || [...files].some((f) => /^(playwright\.config\.|dockerfile$|pubspec\.yaml$|main\.go$)/.test(f)) || stacks.some((d) => isDir(join(d, 'cmd')))) names.add('run');
+  if (!names.size && !docs) return '';
+  // An installed MCP may still be unusable (signed out), so the line does not promise it.
+  const api = `**An API you are unsure of** is read from the library's docs${docs ? ' (context7 if it is connected)' : ''} or looked up with the research skill first (rule 6b), never guessed.`;
+  return names.size ? `**Skills that fit this repo:** ${[...names].join(', ')}. Use each where it fits.\n${api}` : api;
+}
 
 try {
   if (o['master-settings']) {
@@ -326,7 +388,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope,
+        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -440,7 +502,7 @@ if (o.trust !== undefined) {
 // Every worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it.
 const branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
-const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
+const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
