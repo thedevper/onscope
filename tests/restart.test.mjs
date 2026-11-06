@@ -314,3 +314,28 @@ test('a dry run makes the real run checks: a session outside cmux is reported sk
     child.kill();
   }
 });
+
+// Real session files (tests/fixtures/real, Claude Code 2.1.319): every field as written, but the pid, which must run.
+test('real session files of kind interactive and bg are read: the master and a background worker are both skipped', async () => {
+  const [{ default: interactive }, { default: bg }, { default: workers }] = await Promise.all(
+    ['session-interactive', 'session-bg', 'workers'].map((f) => import(`./fixtures/real/${f}.ts`)),
+  );
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const kids = [0, 1].map(() => spawn('sleep', ['30'], { env: { PATH: '/usr/bin:/bin' }, stdio: 'ignore' }));
+  try {
+    mkdirSync(join(cfg, 'sessions'), { recursive: true });
+    mkdirSync(join(cfg, 'onscope'), { recursive: true });
+    for (const [s, kid] of [[interactive, kids[0]], [bg, kids[1]]]) writeFileSync(join(cfg, 'sessions', `${kid.pid}.json`), JSON.stringify({ ...s, pid: kid.pid }));
+    writeFileSync(join(cfg, 'onscope', 'workers.json'), JSON.stringify(workers));
+    const worker = workers.workers.find((w) => w.session === bg.sessionId);
+    assert.ok(worker, 'the bg session is a registered worker in the real registry');
+    const res = run('skills/master/scripts/restart.mjs', { args: ['--dry-run'], env: { HOME: home, CLAUDE_CONFIG_DIR: cfg } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`^${interactive.name}: skipped: the master`, 'm'));
+    assert.match(res.stdout, new RegExp(`^${worker.name}: skipped: a background session`, 'm'));
+    assert.doesNotMatch(res.stdout, /would restart/);
+  } finally {
+    for (const kid of kids) kid.kill();
+  }
+});

@@ -3,6 +3,7 @@ import type { On } from 'claude-code'
 
 import { dataDir } from '../../mods/lib/paths'
 import { parseThread } from '../../mods/lib/threads'
+import realThread from '../fixtures/real/thread-waiting'
 import { CONFIG, DATA, LONG_DEST, NOW, SAVED, SESSION, YESTERDAY_SAVED, base, thread, threadsIn } from './band-fixtures'
 import type { Files } from './band-fixtures'
 
@@ -493,4 +494,20 @@ test('the reader gives the pane its title, first next step, nodes and waiting qu
   expect(t.nodes).toEqual(['table:orders', 'service:payment'])
   expect(t.waitingOnOwner).toBe('push to main?')
   expect(parseThread(thread({ session: SESSION, dest: 'x', check: '⏳', parked: [] })).waitingOnOwner).toBeNull()
+})
+
+test('the reader on a real thread file (tests/fixtures/real): its open question, waiting_at and waiting_set', async () => {
+  const raw = realThread.split('\n')
+  const front = (key: string) => raw.find(l => l.startsWith(`${key}: `))!.slice(key.length + 2)
+  const t = parseThread(realThread)
+  expect(t.id).toBe(front('id'))
+  expect(t.status).toBe('waiting')
+  expect(t.session).toBe(front('session'))
+  expect(t.waitingOnOwner).toBe(front('waiting_on_owner'))
+  expect(t.waitingOnOwner).toMatch(/\[[^\]]+ \| [^\]]+\]$/)
+  expect(t.waitingAt).toBe(Date.parse(front('waiting_at')))
+  expect(t.waitingSet).toBe(front('waiting_set'))
+  expect(t.destination).not.toBe('')
+  expect(t.check).toBe(raw.find(l => l.startsWith('**Check:** '))!.slice('**Check:** '.length))
+  expect(t.next).toBe(raw[raw.indexOf('## Next') + 1]!.replace(/^- /, ''))
 })

@@ -4,7 +4,15 @@ import type { On } from 'claude-code'
 import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
-import { stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
+import { parseThread } from '../../mods/lib/threads'
+import { holds, stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
+import realAgents from '../fixtures/real/claude-agents'
+import realPanels from '../fixtures/real/cmux-list-panels'
+import realEvents from '../fixtures/real/pane-events'
+import realPeer from '../fixtures/real/peer-message'
+import realPs from '../fixtures/real/ps-pid-command'
+import realThread from '../fixtures/real/thread-waiting'
+import realWorkers from '../fixtures/real/workers'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
 // (the broker queue, workers.json, threads), `claude agents --json`, `/bin/link`, the store, toasts.
@@ -4074,4 +4082,137 @@ test('a wake worded differently whose answer is not in the transcript is copied 
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.wakes).toHaveLength(1)
   await ui.unmount()
+})
+
+// Real samples (tests/fixtures/real, see its README): what Claude Code 2.1.319 and cmux 0.65.2 really wrote on a
+// machine, redacted to placeholders that keep the links between files (a pid, a session id, a name). Twice a parser
+// met real data first in the master's review (ps lines with no session id, #51; a peer message with a header, a
+// trailer and origin fields, #55): each parser above that had only hand-written input gets one case on these.
+type RealWorker = { name: string; kind?: string; session: string; thread: string }
+type RealAgent = { pid: number; id?: string; kind: string; sessionId: string; name: string; status: string; state?: string }
+const REAL_WORKERS = realWorkers.workers as RealWorker[]
+const REAL_AGENTS = realAgents as RealAgent[]
+const REAL_THREAD = parseThread(realThread)
+// The worker whose thread holds the open question; the peer message is from it too.
+const REAL_ASKER = REAL_WORKERS.find(x => x.thread === REAL_THREAD.id)!
+// Optional chaining: a refresh that breaks the links fails the link test below, not the whole file at import.
+const REAL_ASKER_AGENT = REAL_AGENTS.find(a => a.sessionId === REAL_ASKER?.session)!
+const realFiles = (list = REAL_WORKERS) => ({
+  ...workers(list as never),
+  [`${DATA}/domains/${REAL_THREAD.domain}/threads/${REAL_THREAD.id.replace(/^thread:/, '')}.md`]: { text: realThread, mtimeMs: NOW - 60_000 },
+})
+
+test('the real samples still link up: the peer sender is the asker, a registered worker, at the pid the listing gives its session', () => {
+  expect(REAL_ASKER).toBeDefined()
+  expect(REAL_ASKER_AGENT).toBeDefined()
+  expect(REAL_THREAD.waitingOnOwner).toMatch(/\[[^\]]+ \| [^\]]+\]$/)
+  expect(REAL_THREAD.waitingSet).not.toBe('')
+  expect(realPeer.origin.name).toBe(REAL_ASKER.name)
+  expect(REAL_ASKER_AGENT.pid).toBe(realPeer.origin.verifiedPeerPid)
+})
+
+test('stateOf and holds on a real claude agents --json listing: status first; only an idle background session is woken', () => {
+  for (const a of REAL_AGENTS) expect(stateOf(a)).toBe(a.status)
+  const interactive = REAL_AGENTS.filter(a => a.kind === 'interactive')
+  expect(interactive.length).toBeGreaterThan(0)
+  for (const a of interactive) {
+    expect(a.state).toBeUndefined()
+    expect(holds(a)).toBe(true)
+  }
+  // A background worker waiting on its owner's answer: idle, though its state reads blocked.
+  expect(REAL_ASKER_AGENT).toMatchObject({ kind: 'background', status: 'idle', state: 'blocked' })
+  expect(holds(REAL_ASKER_AGENT)).toBe(false)
+  const busy = REAL_AGENTS.filter(a => a.kind === 'background' && a.status === 'busy')
+  expect(busy.length).toBeGreaterThan(0)
+  for (const a of busy) expect(holds(a)).toBe(true)
+})
+
+test('a real peer message: sender, verified pid and body come from its origin, and the whole text still reaches the master', async ($, on) => {
+  const w = world(on, realFiles(), { agents: REAL_AGENTS })
+  await $.session.start(START)
+  expect(await $.session.receive(realPeer as never)).toMatchObject({ text: realPeer.text })
+  // Neither a PR link nor done: the row's ล่าสุด note.
+  expect(stored(w).get(REAL_ASKER.name)).toMatchObject({ text: '', note: { text: realPeer.origin.body.trim() } })
+  // The same message from another real session's pid (the master's) writes nothing, a report included.
+  const other = REAL_AGENTS.find(a => a.name === 'onscope-master')!.pid
+  await $.session.receive({ ...realPeer, origin: { ...realPeer.origin, verifiedPeerPid: other, body: 'PR https://github.com/example/repo/pull/2' } } as never)
+  expect(stored(w).get(REAL_ASKER.name)?.text).toBe('')
+})
+
+test('a STATUS in the real text (its header and trailer) with no parsed origin is taken from the envelope', async ($, on) => {
+  world(on, realFiles(), { agents: REAL_AGENTS })
+  await $.session.start(START)
+  const status = `ONSCOPE-STATUS {"id":"s1","worker":"${REAL_ASKER.name}","state":"working","next":"write the tab"}`
+  const r = await $.session.receive({ origin: { kind: 'peer' }, text: realPeer.text.replace(realPeer.origin.body, status) })
+  expect(r).toMatchObject({ consumed: expect.any(String) })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: `row-${REAL_ASKER.name}` }))[0]?.text).toContain('write the tab')
+  await ui.unmount()
+})
+
+test('a press on the real question of a real background worker: its registered session in the real listing is stopped by job id, then woken', async ($, on) => {
+  const agent = REAL_ASKER_AGENT
+  const w = world(on, { ...realFiles(), ...CLAUDE_BIN }, { agents: REAL_AGENTS })
+  w.live.woken = agent
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const options = /\[([^\]]*)\]\s*$/.exec(REAL_THREAD.waitingOnOwner!)![1]!.split(' | ')
+  await ui.press({ key: `ans-${REAL_ASKER.name}-1` })
+  expect(w.live.stops).toEqual([agent.id])
+  expect(w.live.wakes).toEqual([['--resume', REAL_ASKER.session, '--bg', options[1]]])
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  await ui.unmount()
+})
+
+test('real ps lines: a background session runs as claude bg-spare, no id or name; the pid its last listing gave keeps เปิดกลับมา hidden', async ($, on) => {
+  // A background session no registered worker holds, with a loose thread asking from it.
+  const gone = REAL_AGENTS.find(a => a.kind === 'background' && a.sessionId !== REAL_ASKER.session)!
+  const line = realPs.split('\n').find(l => new RegExp(`^\\s*${gone.pid}\\s`).test(l))!
+  expect(line).toMatch(/\sclaude bg-spare --bg-spare \S+$/)
+  expect(line).not.toContain(gone.sessionId)
+  const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', `session: ${gone.sessionId}`)
+  const w = world(on, { ...realFiles([REAL_ASKER]), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: REAL_AGENTS })
+  await $.session.start(START)
+  await w.clock.advance(5_000)
+  w.live.agents = REAL_AGENTS.filter(a => a !== gone)
+  w.live.procs = realPs
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  const reopenShown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).includes('reopen-thread:old')
+  expect(await reopenShown()).toBe(false)
+  w.live.procs = realPs.split('\n').filter(l => l !== line).join('\n')
+  await missPolls(w, 1)
+  expect(await reopenShown()).toBe(true)
+  await ui.unmount()
+})
+
+// The real sample has two terminal surfaces, so a worker with no surface id cannot be placed by count.
+const REAL_SURFACES = realPanels.surfaces as { id: string; type: string }[]
+for (const [why, surfaceEnv, typed] of [
+  ['a shim root naming one of its two terminals is typed into', `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${REAL_SURFACES[1]!.id}`, true],
+  ['no surface id at all: two terminals, so the choice is copied', 'PATH=/bin', false],
+] as const) {
+  test(`real cmux list-panels output: ${why}`, async ($, on) => {
+    expect(REAL_SURFACES.filter(s => s.type === 'terminal')).toHaveLength(2)
+    const w = world(on, asked(), { cmux: true, surfaceEnv, panels: JSON.stringify(realPanels) })
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-1' })
+    expect(w.runs.filter(r => r[0] === 'cmux')).toEqual(typed ? [LIST, ...sentTo(REAL_SURFACES[1]!.id, 'รอก่อน')] : [LIST])
+    expect(w.copies).toEqual(typed ? [] : ['รอก่อน'])
+    await ui.unmount()
+  })
+}
+
+test('รายงานปัญหา (r) carries real pane-events.jsonl lines into the incident as written', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: realEvents, mtimeMs: NOW } }, { cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'report' })
+  await ui.unmount()
+  const path = Object.keys(w.files).find(p => p.startsWith(`${DATA}/incidents/`))!
+  const f = w.files[path]!
+  const inc = JSON.parse('text' in f ? f.text : '{}')
+  const lines = realEvents.trim().split('\n').map(l => JSON.parse(l))
+  expect(inc.events.slice(0, lines.length)).toEqual(lines)
 })

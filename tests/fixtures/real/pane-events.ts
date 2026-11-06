@@ -1,0 +1,20 @@
+// Real sample, redacted (see README.md). Source: <onscope data>/pane-events.jsonl (newest line of each kind)
+export default [
+  "{\"at\":\"2026-11-06T03:28:04.646Z\",\"kind\":\"report.pressed\"}",
+  "{\"at\":\"2026-11-06T03:28:04.849Z\",\"kind\":\"report.written\",\"path\":\"/Users/owner/.claude/onscope/incidents/2026-11-06T10-28-04-677.json\"}",
+  "{\"at\":\"2026-11-06T06:43:35.210Z\",\"kind\":\"transcript.check\",\"what\":\"answer\",\"worker\":\"worker-hhhhhh\",\"text\":\"oscar papa quebec romeo sierra tango.3.6\",\"found\":true,\"transcript\":\"read\",\"early\":true,\"misses\":0}",
+  "{\"at\":\"2026-11-06T07:24:53.627Z\",\"kind\":\"answer.held\",\"worker\":\"worker-iiiiiiiiiiiii\",\"question\":\"uniform-victor.whiskey xray yankee zulu (alpha bravo charlie.delta echo) foxtrot?\",\"picked\":1,\"of\":2}",
+  "{\"at\":\"2026-11-06T07:24:53.652Z\",\"kind\":\"focus.next\",\"worker\":\"worker-iiiiiiiiiiiii\",\"key\":\"ans-worker-iiiiiiiiiiiii-2-0\"}",
+  "{\"at\":\"2026-11-06T07:48:14.535Z\",\"kind\":\"worker.closed\",\"worker\":\"worker-iiiiiiiiiiiii\",\"where\":{\"bg\":\"a0000059-0000-4000-8000-000000000089\",\"cwd\":\"/Users/owner/work/onscope/.claude/worktrees/worker-iiiiiiiiiiiii\",\"job\":\"a0000059\"},\"closed\":true,\"why\":null}",
+  "{\"at\":\"2026-11-06T07:55:07.948Z\",\"kind\":\"answer.pressed\",\"worker\":\"worker-hhhhhh\",\"question\":\"golf-hotel india juliet kilo lima.mike.november (oscar papa) quebec romeo.sierra.tango (uniform-victor whiskey xray). yankee zulu alpha bravo-charlie delta echo?\",\"option\":\"foxtrot.golf.hotel india; juliet kilo lima.mike.november (oscar)\",\"twins\":[]}",
+  "{\"at\":\"2026-11-06T07:55:08.123Z\",\"kind\":\"answer.queued\",\"worker\":\"worker-hhhhhh\",\"text\":\"papa.quebec.romeo sierra; tango uniform victor.whiskey.xray (yankee)\",\"held\":true}",
+  "{\"at\":\"2026-11-06T07:55:48.928Z\",\"kind\":\"question.seen\",\"worker\":\"worker-gggg\",\"session\":\"a0000005-0000-4000-8000-000000000005\",\"question\":\"zulu #70 (alpha bravo charlie delta echo.foxtrot) golf hotel india juliet kilo?\",\"options\":2,\"approval\":false,\"bare\":false,\"loose\":null,\"askedAt\":\"2026-11-06T07:55:48.554Z\"}",
+  "{\"at\":\"2026-11-06T07:55:48.946Z\",\"kind\":\"item.drawn\",\"id\":\"q-worker-gggg\",\"item\":\"lima:mike\",\"text\":\"november-oscar: papa #70 (quebec romeo sierra tango uniform.victor) whiskey xray yankee zulu alpha?\",\"actions\":[\"bravo\",\"charlie delta echo foxtrot golf hotel (india)\",\"juliet kilo lima\",\"mike\",\"november\",\"oscar (papa quebec)\"]}",
+  "{\"at\":\"2026-11-06T07:59:05.451Z\",\"kind\":\"lookup.try\",\"worker\":\"worker-iiiii\",\"by\":\"agents\",\"session\":\"a0000007-0000-4000-8000-000000000007\",\"found\":10018}",
+  "{\"at\":\"2026-11-06T07:59:05.452Z\",\"kind\":\"lookup.result\",\"worker\":\"worker-iiiii\",\"session\":\"a0000007-0000-4000-8000-000000000007\",\"pid\":10018,\"where\":{\"bg\":\"a0000007-0000-4000-8000-000000000007\",\"cwd\":\"/Users/owner/work/onscope/.claude/worktrees/worker-iiiii\",\"job\":\"a0000007\"}}",
+  "{\"at\":\"2026-11-06T07:59:07.208Z\",\"kind\":\"delivery\",\"what\":\"answer\",\"queued\":true,\"trigger\":\"poll\",\"worker\":\"worker-iiiii\",\"method\":\"background\",\"outcome\":\"sent\",\"text\":\"romeo: sierra tango uniform, victor whiskey xray 6yankee zulu (alpha)\"}",
+  "{\"at\":\"2026-11-06T07:59:07.208Z\",\"kind\":\"wake\",\"session\":\"a0000007-0000-4000-8000-000000000007\",\"outcome\":\"sent\",\"detail\":\"\"}",
+  "{\"at\":\"2026-11-06T07:59:07.215Z\",\"kind\":\"toast\",\"text\":\"bravo: charlie delta-echo foxtrot\"}",
+  "{\"at\":\"2026-11-06T07:59:07.235Z\",\"kind\":\"item.undrawn\",\"id\":\"q-worker-iiiii\"}",
+  "{\"at\":\"2026-11-06T07:59:16.347Z\",\"kind\":\"question.gone\",\"worker\":\"worker-iiiii\",\"question\":\"golf hotel (india juliet kilo, lima mike: november oscar, papa, quebec) romeo sierra (tango, uniform victor 6whiskey xray) yankee, zulu alpha bravo charlie?\"}",
+].join('\n') + '\n'
