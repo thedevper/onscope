@@ -716,7 +716,8 @@ const inTerminal = async ($: EngineInterface, args: string[]) =>
 // key), unreached (no worker found there).
 // A background worker adds busy (not idle: the answer is held until it is), open (the owner has its session open in a
 // terminal: held until it is closed), forked (Claude Code started a copy of the session instead of waking it: the copy
-// is stopped when found by its words or its transcript, a suspect left running is named in the wake event; not retried)
+// is stopped when found by its words or its transcript, a suspect left running is named in the wake event; with every
+// copy stopped the wake is tried once more by itself, and this is what is left when that one fails too; not retried)
 // and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
 type Outcome = 'sent' | 'typed' | 'draft' | 'control' | 'unreached' | 'busy' | 'open' | 'forked' | 'unconfirmed'
 const TERMINAL_OUTCOME: Record<number, Outcome> = { 0: 'sent', 3: 'draft', 4: 'typed', 5: 'control' }
@@ -724,7 +725,7 @@ const TERMINAL_OUTCOME: Record<number, Outcome> = { 0: 'sent', 3: 'draft', 4: 't
 function whyNot(o: Outcome, worker: string, at: Where | undefined): string {
   if (o === 'busy') return `${worker} กำลังทำงานอยู่`
   if (o === 'open') return `${worker} เปิดอยู่ใน terminal`
-  if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก จึงไม่ส่งซ้ำ (session ที่หยุดและที่ปล่อยไว้ ดูใน wake ของ pane-events)'
+  if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก จึงไม่ส่งอีก (ลองปลุกซ้ำได้ไม่เกินครั้งเดียว ดูว่าลองหรือไม่ และ session ที่หยุดและที่ปล่อยไว้ ใน wake ของ pane-events)'
   if (o === 'unconfirmed') return `session ของ ${worker} กลับมาแล้วแต่ไม่พบคำตอบใน transcript จึงไม่ส่งซ้ำ`
   if (at?.bg) return `ปลุก session ของ ${worker} ไม่สำเร็จ`
   if (o === 'control') return 'ข้อความมีอักขระควบคุม เช่น Tab หรือขึ้นบรรทัดใหม่ ซึ่ง Terminal ส่งเป็นปุ่มกด'

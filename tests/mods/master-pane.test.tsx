@@ -12,6 +12,7 @@ import realEvents from '../fixtures/real/pane-events'
 import realPeer from '../fixtures/real/peer-message'
 import realPs from '../fixtures/real/ps-pid-command'
 import realThread from '../fixtures/real/thread-waiting'
+import realWakeFork from '../fixtures/real/wake-fork'
 import realWorkers from '../fixtures/real/workers'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
@@ -88,7 +89,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, woken: undefined as Record<string, unknown> | undefined }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -254,24 +255,36 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       const out = live.transcript === undefined ? undefined : bytes(live.transcript).slice(Number(arg('skip')) * bs, (Number(arg('skip')) + Number(arg('count'))) * bs)
       return { value: out === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(out), stderr: '' } } as never
     }
-    if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(bytes(live.transcript).slice(-Number(e.argv[2]))), stderr: '' } } as never
+    if (e.argv[0] === '/usr/bin/tail') {
+      const t = live.transcriptAt ? live.transcriptAt[e.argv.at(-1) ?? ''] : live.transcript
+      return { value: t === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(bytes(t).slice(-Number(e.argv[2]))), stderr: '' } } as never
+    }
     if (e.argv[0] === 'node' && e.argv.includes('--bind')) return { value: { exitCode: 0, stdout: 'bound', stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
     // A background worker, as Claude Code 2.1.318 did when measured: `claude stop <job>` returns at once and the
     // session leaves the listing only live.stopLag listings later; `claude --resume <id> --bg <text>` wakes a
-    // stopped one (back busy) and starts a copy of one still listed. live.wakeOut overrides what the wake prints.
+    // stopped one (back busy) and starts a copy of one still listed. live.wakeOut overrides what the wake prints
+    // (live.wakeOuts first, one per wake). As 2.1.319 did (2026-11-06): the stopped session's process runs on for
+    // live.dieLag `ps -p` reads after it leaves the listing, and a wake meanwhile starts a copy too.
+    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-p') {
+      const pid = Number(e.argv[2])
+      const d = [...live.dying.values()].find(x => x.pid === pid)
+      const up = (live.agents as { pid?: number }[]).some(x => x.pid === pid) || Boolean(d && d.left-- > 0)
+      return { value: up ? { exitCode: 0, stdout: `${pid}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+    }
     if (e.argv[0] === '/usr/local/bin/claude' && e.argv[1] === 'stop') {
       live.stops.push(e.argv[2] ?? '')
-      const a = (live.agents as { id?: string }[]).find(x => x.id === e.argv[2])
+      const a = (live.agents as { id?: string; pid?: number; sessionId?: string }[]).find(x => x.id === e.argv[2])
       if (a) live.leaving.set(a, live.stopLag)
+      if (a?.pid && a.sessionId) live.dying.set(a.sessionId, { pid: a.pid, left: live.dieLag })
       return { value: { exitCode: 0, stdout: `stopped ${e.argv[2]}\n`, stderr: '' } } as never
     }
     if (e.argv[0] === '/usr/local/bin/claude' && e.argv[1] === '--resume') {
       live.wakes.push(e.argv.slice(1))
       const id = e.argv[2] ?? ''
-      const listed = (live.agents as { sessionId?: string }[]).some(x => x.sessionId === id)
-      const out = live.wakeOut ?? (listed ? `note: session ${id.slice(0, 8)} is already running in the background, so this started a copy as 7af02a54.\n` : `note: woke session ${id.slice(0, 8)} with its saved options (--name, --effort, --permission-mode, --settings, --model).\nbackgrounded · ${id.slice(0, 8)} · x\n`)
-      if (!listed && live.woken) live.agents = [...(live.agents as object[]), { ...live.woken, status: 'busy', state: 'working' }]
+      const listed = (live.agents as { sessionId?: string }[]).some(x => x.sessionId === id) || (live.dying.get(id)?.left ?? 0) > 0
+      const out = live.wakeOuts.shift() ?? live.wakeOut ?? (listed ? `note: session ${id.slice(0, 8)} is already running in the background, so this started a copy as 7af02a54.\n` : `note: woke session ${id.slice(0, 8)} with its saved options (--name, --effort, --permission-mode, --settings, --model).\nbackgrounded · ${id.slice(0, 8)} · x\n`)
+      if (!listed && live.woken && !out.includes('started a copy')) live.agents = [...(live.agents as object[]), { ...live.woken, status: 'busy', state: 'working' }]
       return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
     }
     if (e.argv.includes('agents')) {
@@ -3743,9 +3756,10 @@ test('stopAndWake: busy (a turn or a background job) does nothing; still listed 
   expect((await stopAndWake(logged(listing([{ sessionId: 's', id: 'ab12cd34', kind: 'background', status: 'idle' }])), 'c', 's', 'x', { tries: 3 })).outcome).toBe('unreached')
   expect(calls.filter(c => c.startsWith('--resume'))).toEqual([])
   calls.length = 0
-  // Not listed (stopped already), yet Claude Code says it runs: the copy it started is stopped, nothing retried.
-  expect(await stopAndWake(logged(listing([])), 'c', 'ab12cd34-1', 'x')).toEqual({ outcome: 'forked', detail: '7af02a54' })
-  expect(calls).toEqual(['agents --json', '--resume ab12cd34-1 --bg x', 'stop 7af02a54'])
+  // Not listed (stopped already), yet Claude Code says it runs: the copy it started is stopped and the wake tried once
+  // more by itself; that one forks too, so its copy is stopped and nothing more is tried.
+  expect(await stopAndWake(logged(listing([])), 'c', 'ab12cd34-1', 'x')).toEqual({ outcome: 'forked', detail: 'copy 7af02a54; retried once: forked 7af02a54' })
+  expect(calls).toEqual(['agents --json', '--resume ab12cd34-1 --bg x', 'agents --json', 'stop 7af02a54', 'agents --json', '--resume ab12cd34-1 --bg x', 'agents --json', 'stop 7af02a54'])
   expect((await stopAndWake(async () => undefined, 'c', 's', 'x')).outcome).toBe('unreached')
 })
 
@@ -3916,17 +3930,19 @@ test('a stopped background worker (not listed) is woken with the answer directly
   await ui.unmount()
 })
 
-test('a wake that starts a copy instead: the copy is stopped, the answer copied, and it is not retried', async ($, on) => {
+test('a wake that starts a copy every time: each copy is stopped, the wake is tried once more, then the answer is copied', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
   w.live.wakeOut = 'note: background session sess-w3 keeps its own saved options, so the flags you passed started a copy as 7c8751ef.\n'
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.live.stops).toEqual(['7c8751ef'])
+  const pressed = ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(5_000) // not listed at the start, so no pid to watch: 5 s before the retry
+  await pressed
+  expect(w.live.stops).toEqual(['7c8751ef', '7c8751ef'])
   expect(w.copies).toEqual(['ถ่ายใหม่'])
   expect(w.toasts.at(-1)).toMatch(/เปิดสำเนาของ session/)
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  expect(w.live.wakes).toHaveLength(1)
+  expect(w.live.wakes).toHaveLength(2)
   await ui.unmount()
 })
 
@@ -4092,6 +4108,7 @@ test('a copy that shows in the listing late, or writes the answer late, is still
   }
   const pauses: number[] = []
   const r = await stopAndWake(run, 'c', 's', 'x', { now: async () => 100, pause: async ms => void pauses.push(ms), copied: async () => ++reads >= 2 })
+  // Found by its transcript, so it holds the answer and may have acted on it: stopped, and the wake is not retried.
   expect(r).toEqual({ outcome: 'forked', detail: '0c46a485' })
   expect(calls).toEqual(['agents --json', '--resume s --bg x', 'agents --json', 'agents --json', 'stop 0c46a485'])
   expect(pauses).toEqual([1_000, 1_000])
@@ -4106,15 +4123,151 @@ test('a copy that shows in the listing late, or writes the answer late, is still
   expect(calls).toEqual(['--resume s --bg x'])
 })
 
+// The real fork (tests/fixtures/real/wake-fork.ts): Claude Code dropped the stopped session from `claude agents
+// --json` at its firstTerminalAt, but its process ran on until the service settled it 2.3 s later, and a wake in
+// between started a copy. Replayed on a clock where each call takes the measured 0.16 s.
+const forkReplay = (o: { pid?: boolean } = {}) => {
+  const [orig, copy] = realWakeFork.agents
+  const terminal = Date.parse(realWakeFork.jobs.a0000020.firstTerminalAt)
+  const settled = Date.parse(realWakeFork.daemon.find(l => l.includes('settled a0000020'))!.slice(1, 25))
+  const pid = realWakeFork.events[0]!.pid as number
+  const idle = { ...orig, ...(o.pid === false ? {} : { pid }), status: 'idle', state: 'blocked' }
+  const r = { t: Date.parse(realWakeFork.events[0]!.at), stopped: false, calls: [] as string[], wakesAt: [] as number[], settled }
+  const ok = (stdout = '') => ({ exitCode: 0, stdout, stderr: '' })
+  const run = async (argv: string[]) => {
+    r.t += 160
+    r.calls.push(argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1, 3).join(' '))
+    if (argv[0] === '/bin/ps') return r.t < settled ? ok(`${argv[2]}\n`) : { exitCode: 1, stdout: '', stderr: '' }
+    if (argv[1] === 'agents') return ok(JSON.stringify(r.stopped && r.t >= terminal ? [] : [idle]))
+    if (argv[1] === 'stop') return ((r.stopped ||= argv[2] === orig!.id), ok(`stopped ${argv[2]}\n`))
+    r.wakesAt.push(r.t)
+    return ok(r.t < settled
+      ? `note: session ${orig!.id} is already running in the background, so this started a copy as ${copy!.id}.\n`
+      : `note: woke session ${orig!.id} with its saved options (--settings, --name, --permission-mode).\n`)
+  }
+  return { r, run, session: orig!.sessionId, copy: copy!.id }
+}
+
+test('the real fork replayed: the wake waits past the listing until the stopped process has ended, and wakes once', async () => {
+  const { r, run, session } = forkReplay()
+  const res = await stopAndWake(run, 'c', session, 'alpha', { pause: async ms => void (r.t += ms) })
+  expect(res).toEqual({ outcome: 'sent', detail: '' })
+  expect(r.wakesAt).toHaveLength(1)
+  expect(r.wakesAt[0]!).toBeGreaterThanOrEqual(r.settled)
+  // Not listed right after the stop, yet still running: its pid is read until it has ended.
+  expect(r.calls.slice(0, 5)).toEqual(['agents --json', 'agents --json', 'stop a0000020', 'agents --json', 'ps 20001'])
+  expect(r.calls.filter(c => c === 'ps 20001').length).toBeGreaterThan(1)
+  expect(r.calls.filter(c => c.startsWith('stop'))).toEqual(['stop a0000020'])
+})
+
+test('the real fork with no pid to watch: the copy is stopped and, 5 s later, the wake is tried once more by itself', async () => {
+  const { r, run, session, copy } = forkReplay({ pid: false })
+  const pauses: number[] = []
+  const res = await stopAndWake(run, 'c', session, 'alpha', { pause: async ms => void (pauses.push(ms), (r.t += ms)) })
+  expect(res).toEqual({ outcome: 'sent', detail: `retried once after copy ${realWakeFork.events[1]!.detail}` })
+  expect(r.wakesAt).toHaveLength(2)
+  expect(r.wakesAt[0]!).toBeLessThan(r.settled) // as on 2026-11-06
+  expect(r.wakesAt[1]!).toBeGreaterThanOrEqual(r.settled)
+  expect(r.calls.filter(c => c.startsWith('stop'))).toEqual(['stop a0000020', `stop ${copy}`])
+  expect(pauses).toContain(5_000)
+})
+
+test('after a fork no retry when the copy could not be stopped, when the answer landed, or while the session is back', async () => {
+  const COPY = 'note: session ab12cd34 is already running in the background, so this started a copy as 7af02a54.\n'
+  let calls: string[] = []
+  const resumes = () => calls.filter(c => c.startsWith('--resume')).length
+  const fake = (listing: () => object[], stopExit = 0) => async (argv: string[]) => {
+    calls.push(argv.slice(1).join(' '))
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(listing()), stderr: '' }
+    if (argv[1] === 'stop') return { exitCode: stopExit, stdout: '', stderr: stopExit ? 'no such session' : '' }
+    return { exitCode: 0, stdout: COPY, stderr: '' }
+  }
+  // The copy's stop fails: it may act on the answer, so the worker is never sent it a second time.
+  expect(await stopAndWake(fake(() => [], 1), 'c', 'ab12cd34-1', 'x')).toEqual({ outcome: 'forked', detail: '7af02a54 (claude stop failed)' })
+  expect(resumes()).toBe(1)
+  // The worker's own transcript shows the answer since the wake (it woke after all): sent, not retried.
+  calls = []
+  expect(await stopAndWake(fake(() => []), 'c', 'ab12cd34-1', 'x', { now: async () => 7, landed: async t => t === 7 })).toEqual({ outcome: 'sent', detail: 'copy 7af02a54; the answer in its transcript, not retried' })
+  expect(resumes()).toBe(1)
+  // The named copy's own transcript holds the answer: it started on it, so stopped and not retried.
+  calls = []
+  const named = { sessionId: 'copy-1', id: '7af02a54', kind: 'background', cwd: '/work/master' }
+  let k = 0
+  const read: string[] = []
+  expect(await stopAndWake(fake(() => (k++ ? [named] : [])), 'c', 'ab12cd34-1', 'x', { copied: async c => (read.push(c.sessionId!), true) })).toEqual({ outcome: 'forked', detail: '7af02a54 (the answer in its transcript)' })
+  expect(read).toEqual(['copy-1'])
+  expect(resumes()).toBe(1)
+  // Listed again after the copy (something resumed it): not retried.
+  calls = []
+  let n = 0
+  const back = fake(() => (n++ ? [{ sessionId: 'ab12cd34-1', id: 'ab12cd34', kind: 'background', status: 'busy' }] : []))
+  expect(await stopAndWake(back, 'c', 'ab12cd34-1', 'x', { tries: 3 })).toEqual({ outcome: 'forked', detail: 'copy 7af02a54; not retried: still listed or running' })
+  expect(resumes()).toBe(1)
+})
+
+test('a session gone between the two listings before the stop is woken only once its process has ended', async () => {
+  const calls: string[] = []
+  let n = 0
+  let ps = 2
+  const idle = { pid: 5, sessionId: 'ab12cd34-1', id: 'ab12cd34', kind: 'background', status: 'idle', state: 'done' }
+  const run = async (argv: string[]) => {
+    calls.push(argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1, 3).join(' '))
+    if (argv[0] === '/bin/ps') return ps-- > 0 ? { exitCode: 0, stdout: '5\n', stderr: '' } : { exitCode: 1, stdout: '', stderr: '' }
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(n++ ? [] : [idle]), stderr: '' }
+    return { exitCode: 0, stdout: 'note: woke session ab12cd34 with its saved options.\n', stderr: '' }
+  }
+  expect(await stopAndWake(run, 'c', 'ab12cd34-1', 'x')).toEqual({ outcome: 'sent', detail: '' })
+  expect(calls).toEqual(['agents --json', 'agents --json', 'agents --json', 'ps 5', 'ps 5', 'ps 5', '--resume ab12cd34-1'])
+})
+
+test('a press on a background worker whose process outlives the listing: woken only once it has ended, no copy', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.dieLag = 3
+  w.live.woken = IDLE_W3
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const pressed = ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 4; i++) await w.clock.advance(250)
+  await pressed
+  expect(w.live.stops).toEqual(['a2'])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  const order = w.runs.map(r => (r[0] === '/bin/ps' && r[1] === '-p' ? 'ps' : r[1] === '--resume' ? 'wake' : '')).filter(Boolean)
+  expect(order).toEqual(['ps', 'ps', 'ps', 'ps', 'wake'])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await ui.unmount()
+})
+
+test('a press whose first wake forks: the copy is stopped and the one retry wakes the worker, so nothing is pressed again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.wakeOuts = ['note: session sess-w3 is already running in the background, so this started a copy as 02a01685.\n']
+  w.live.woken = IDLE_W3
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const pressed = ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(5_000) // the wait before the retry
+  await pressed
+  expect(w.live.stops).toEqual(['a2', '02a01685'])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่'], ['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await w.clock.advance(5_000)
+  expect(eventsOf(w).filter(e => e.kind === 'wake').map(e => [e.outcome, e.detail])).toEqual([['sent', 'retried once after copy 02a01685']])
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toHaveLength(2)
+  await ui.unmount()
+})
+
 test('a wake worded differently that starts a copy in the master\'s folder: the copy\'s own transcript is read, and it is stopped', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
   w.live.wakeOut = 'resumed in the background\n'
   w.live.woken = { pid: 9, sessionId: 'copy-1', id: '0c46a485', kind: 'background', name: 'Answer the question', cwd: '/work/master', startedAt: NOW + 3_600_000 }
-  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 3_600_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n`
+  // Only the copy's own transcript holds the answer; the worker's has none.
+  w.live.transcriptAt = { [`${CONFIG}/projects/-work-master/copy-1.jsonl`]: `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 3_600_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n` }
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.runs.some(r => r[0] === '/usr/bin/tail' && r.at(-1)!.endsWith('/projects/-work-master/copy-1.jsonl'))).toBe(true)
+  // The copy holds the answer and may have acted on it: stopped, the answer copied for the owner, never retried.
   expect(w.live.stops).toEqual(['0c46a485'])
   expect(w.copies).toEqual(['ถ่ายใหม่'])
   expect(w.toasts.at(-1)).toMatch(/เปิดสำเนาของ session/)
