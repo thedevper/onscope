@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { runEntry } from './secret-scan-helpers.mjs';
+import { PRESETS } from '../scripts/setup.mjs';
 
 // The owner's way to loosen a line, end to end through the real hooks: the PreToolUse entry sees
 // `preview` run in a session, preview names the request, the owner's next prompt in that session
@@ -533,6 +534,16 @@ test('preview still shows the change and the undo line when settings.json cannot
   } finally {
     chmodSync(settingsFile, 0o600);
   }
+});
+
+// 2026-11-06: settings that already allow push (the owner preset) made the effective value auto, so the
+// preview of push auto said to set it "back to auto", which undoes nothing.
+test('the undo line of a loosening preview never names the value it sets: it goes back to ask', () => {
+  const { safetyCli } = sandbox({ settings: { autoMode: { allow: PRESETS.owner['autoMode.allow'] } } });
+  const res = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Undo .*set push back to ask for global/);
+  assert.doesNotMatch(res.stdout, /back to auto/);
 });
 
 test('show lists the history', () => {

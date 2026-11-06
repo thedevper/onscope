@@ -13,14 +13,14 @@
 // Code's dim prompt suggestion, and typing a suggestion back turns it into text one Enter sends (a restart
 // once left "merge PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { readJson } from '../../../scripts/lib/io.mjs';
+import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { claudeArgv, splitCommand } from '../../../scripts/lib/caller.mjs';
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
-import { configDir, dataDir, real } from '../../../scripts/lib/paths.mjs';
+import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
 import { draftOf, envOf, inTmux, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
@@ -174,6 +174,42 @@ function modelOf(argv) {
   return argv[i] === '--model' ? (argv[i + 1] ? ['--model', quote(argv[i + 1])] : []) : [quote(argv[i])];
 }
 
+// The installed onscope's worker.mjs, by Claude Code's record of installed plugins (CFG/plugins/installed_plugins.json),
+// or undefined. Not this script's own copy: after an update the master that runs this is still the old
+// version, and its worker.mjs would write the old settings again.
+export function installedWorker(cfg = configDir()) {
+  let plugins;
+  try {
+    plugins = readJson(join(cfg, 'plugins', 'installed_plugins.json'))?.plugins;
+  } catch {} // a record that is not JSON: none found, and the restart goes on with a note
+  for (const [key, list] of Object.entries(plugins && typeof plugins === 'object' ? plugins : {})) {
+    if (!key.startsWith('onscope@') || !Array.isArray(list)) continue;
+    // A user install first: the master starts with user settings only (--setting-sources user).
+    for (const p of [...list].sort((a, b) => (b?.scope === 'user') - (a?.scope === 'user'))) {
+      const worker = typeof p?.installPath === 'string' && isAbsolute(p.installPath) ? join(p.installPath, 'skills', 'master', 'scripts', 'worker.mjs') : '';
+      if (worker && existsSync(worker)) return worker;
+    }
+  }
+}
+
+// Writes the master settings for the installed onscope before the master respawns, so one restart loads them
+// (2026-11-06: an update took two, as the first restart's session start rewrote the file only after the
+// master had read the old one). Returns a note for the owner, '' when written. `env` is the master's own.
+const LATER = 'if they are from another version, its session start rewrites them and a second restart loads them';
+export function refreshSettings(env, dry, worker = installedWorker()) {
+  // Only an installed onscope rewrites them, as at session start: a dev copy (--plugin-dir) leaves them alone.
+  const plugins = join(configDir(), 'plugins');
+  const dirs = [plugins, real(plugins)].map((d) => d + sep);
+  if (![resolve(pluginRoot()), real(pluginRoot())].some((p) => dirs.some((d) => p.startsWith(d)))) return `this runs onscope from ${pluginRoot()}, not the installed plugin, so the master settings were left as they are`;
+  if (!worker) return `no installed onscope was found, so the master settings were left as they are; ${LATER}`;
+  if (dry) return `would write the master settings first: node ${worker} --master-settings`;
+  const clean = { ...env };
+  delete clean.ONSCOPE_MASTER; // --master-settings runs only outside a master
+  const r = spawnSync(process.execPath, [worker, '--master-settings'], { cwd: env.ONSCOPE_CWD, env: clean, encoding: 'utf8', timeout: 10000 });
+  if (r.status === 0) return '';
+  return `the master settings could not be written (${(r.stderr || r.error?.message || '').trim().split('\n')[0]}); ${LATER}`;
+}
+
 // Whether tmux pane `pane` runs this process: its first process (#{pane_pid}) is this one or an ancestor.
 // `tmux` runs tmux with the given arguments; `parentOf` gives a pid's parent pid.
 export function paneHolds(tmux, pane, parentOf, pid = process.pid) {
@@ -201,11 +237,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.line}\n`);
       process.exit(1);
     }
-    process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${r.note ? `${MASTER_NAME}: note: ${r.note}\n` : ''}`);
+    // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
+    // Missing or not JSON: nothing to put back.
+    const settings = join(process.env.ONSCOPE_MASTER, 'master-settings.json');
+    let before;
+    try {
+      before = readJson(settings);
+    } catch {}
+    const refreshed = refreshSettings(process.env, o['dry-run']);
+    // What this run wrote, so a put-back never replaces a newer write (session start, another --master-settings).
+    let wrote;
+    try {
+      if (!o['dry-run'] && !refreshed && before !== undefined) wrote = statSync(settings);
+    } catch {}
+    const notes = [r.note, refreshed].filter(Boolean);
+    process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
     if (o['dry-run']) process.exit(0);
     const t = tmux(r.args);
     // Reached only when tmux did not end this session (given a few seconds to).
     if (t.status === 0) await sleep(5000);
+    if (wrote) {
+      try {
+        writeJsonAtomic(settings, before, { unchangedSince: wrote });
+      } catch (err) {
+        process.stdout.write(`${MASTER_NAME}: note: the master settings were not put back (${err.message})\n`);
+      }
+    }
     process.stdout.write(`${MASTER_NAME}: failed: tmux ${t.status === 0 ? 'did not end this session' : `refused: ${(t.stderr || t.error?.message || '').trim()}`}\n`);
     process.exit(1);
   }

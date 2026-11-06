@@ -569,3 +569,57 @@ test('a start stopped while it waits for the session leaves no entry behind', as
   await new Promise((r) => child.on('exit', r));
   assert.deepEqual(workers(s), []);
 });
+
+// 2026-11-05: two workers started on one thread; the first owned it, so the second's questions never reached the pane.
+test('a start on a thread a live worker holds is refused; a worker whose session has ended holds nothing', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  s.session(process.pid, { sessionId: workers(s)[0].session, cwd: s.repo, name: 'refund', status: 'idle' });
+  const twin = start(s, 'refund-two');
+  assert.equal(twin.code, 1);
+  assert.match(twin.stderr, /thread:shop-demo\/refund-flow is held by worker refund \(session new-refund, running\).*Give this one its own --thread, or move refund with --rethread refund --thread <thread>/);
+  assert.deepEqual(workers(s).map((w) => w.name), ['refund'], 'nothing registered');
+  // A bare name and its thread: id are one thread.
+  assert.equal(run(s, ['--repo', s.repo, '--name', 'refund-three', ...BASE.map((a) => a.replace('shop-demo/refund-flow', 'thread:shop-demo/refund-flow'))]).code, 1);
+  assert.equal(start(s, 'other', ['--thread', 'shop-demo/other']).code, 0, 'another thread is free');
+  // A worker whose start was cut off (session null) still holds it.
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  const sessionIs = (id) => ((reg.workers[0].session = id), writeFileSync(s.registry, JSON.stringify(reg)));
+  sessionIs(null);
+  assert.match(start(s, 'refund-two').stderr, /its session not bound yet: --bind or --end it/);
+  // Resumed under a new id: still known by its worktree.
+  sessionIs('gone-session');
+  const wt = join(s.repo, '.claude', 'worktrees', 'refund');
+  mkdirSync(wt, { recursive: true });
+  s.session(process.ppid, { sessionId: 'resumed-refund', cwd: wt, name: 'refund', status: 'idle' });
+  assert.match(start(s, 'refund-two').stderr, /held by worker refund/);
+  s.session(process.ppid, { sessionId: 'resumed-refund', cwd: s.home, name: 'refund', status: 'idle' });
+  assert.equal(start(s, 'refund-two').code, 0, 'its session is gone: the thread is free');
+});
+
+test('--rethread moves a worker to its own thread in the registry and its brief, and prints the line to send it', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  assert.equal(start(s, 'other', ['--thread', 'shop-demo/other']).code, 0);
+  const [, other] = workers(s);
+  for (const w of workers(s)) s.session(w.name === 'refund' ? process.pid : process.ppid, { sessionId: w.session, cwd: s.repo, name: w.name, status: 'idle' });
+  assert.match(run(s, ['--rethread', 'other']).stderr, /--rethread needs --thread/);
+  assert.match(run(s, ['--rethread', 'nobody', '--thread', 'x']).stderr, /no worker named nobody/);
+  assert.match(run(s, ['--rethread', 'other', '--thread', 'shop-demo/other']).stderr, /is on thread:shop-demo\/other already/);
+  assert.match(run(s, ['--rethread', 'other', '--thread', 'shop-demo/refund-flow']).stderr, /held by worker refund/, 'never onto a held thread');
+  // A $ pattern in the id is written as it is, never read as a replacement pattern.
+  assert.equal(run(s, ['--rethread', 'other', '--thread', 'shop-demo/a$&b']).code, 0);
+  assert.match(readFileSync(other.brief, 'utf8'), /^\*\*Thread:\*\* thread:shop-demo\/a\$&b\. Read it first/m);
+  const res = run(s, ['--rethread', 'other', '--thread', 'shop-demo/other-own']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(workers(s)[1].thread, 'thread:shop-demo/other-own');
+  assert.match(readFileSync(other.brief, 'utf8'), /^\*\*Thread:\*\* thread:shop-demo\/other-own\. Read it first/m);
+  // Only the id changes: more said on that line stays.
+  writeFileSync(other.brief, readFileSync(other.brief, 'utf8').replace('other-own. ', 'other-own (part of thread:shop-demo/plan, read that too). '));
+  assert.equal(run(s, ['--rethread', 'other', '--thread', 'shop-demo/fourth']).code, 0);
+  assert.match(readFileSync(other.brief, 'utf8'), /^\*\*Thread:\*\* thread:shop-demo\/fourth \(part of thread:shop-demo\/plan, read that too\)\. Read it first/m);
+  assert.match(res.stdout, /^other moved to thread:shop-demo\/other-own; its brief says so\. Send with SendMessage to "other": Your onscope thread is now thread:shop-demo\/other-own, not thread:shop-demo\/a\$&b: only a thread.s owner reaches the owner.s pane. Read .*other\.md again\./);
+  // It runs from a normal session too, like --scope.
+  const plain = run(s, ['--rethread', 'other', '--thread', 'shop-demo/third'], { ONSCOPE_MASTER: '' });
+  assert.equal(plain.code, 0, plain.stderr);
+});

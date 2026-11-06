@@ -307,6 +307,10 @@ function setUnlocked(args, write, key) {
   const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const from = effective(state, line, [scope, 'global'], defaults(settings)).value;
+  // The undo goes back to what was in force, unless that is already the new value (settings that allow
+  // push make its default auto): then back to ask, never "back to" the value being set.
+  const back = from === value ? 'ask' : from;
+  const undo = `say "set ${line} back to ${back} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
   if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
@@ -347,7 +351,7 @@ function setUnlocked(args, write, key) {
       // that is dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a
       // message that came in between).
       if (loosens && orchestrated(process.env.CLAUDE_CODE_SESSION_ID)) {
-        console.log(`\nNothing written. This session is the onscope master or one of its workers, and a yes typed here never confirms a switch. Ask the owner to say it in a session of their own that is not the master or a worker, for example: "${line} ${value} for ${scope}".\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+        console.log(`\nNothing written. This session is the onscope master or one of its workers, and a yes typed here never confirms a switch. Ask the owner to say it in a session of their own that is not the master or a worker, for example: "${line} ${value} for ${scope}".\nUndo after applying: ${undo}.`);
         return;
       }
       if (loosens) {
@@ -360,15 +364,15 @@ function setUnlocked(args, write, key) {
           // no fs code) passes: run the preview again. Any other failure (EACCES, EPERM: a sandbox) means
           // not from here.
           const outcome = err.locked ? '; run the preview again in a moment' : ': this change cannot be applied from this session';
-          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed${outcome}.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed${outcome}.\nUndo after applying: ${undo}.`);
         }
         if (!asked) {
-          console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: say "set ${line} back to ${from} for ${scope}".`);
+          console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: ${undo}.`);
           return;
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
       }
-      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: ${undo} (${cli(line, back, scope)}).`);
       return;
     }
     before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
@@ -377,7 +381,7 @@ function setUnlocked(args, write, key) {
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
-    console.log(`\nWritten. Undo: say "set ${line} back to ${from} for ${scope}" (${cli(line, from, scope)}).`);
+    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope)}).`);
   } catch (err) {
     if (wrote) {
       try {

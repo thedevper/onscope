@@ -5,6 +5,7 @@
 //   node worker.mjs --end <name>        take a worker out of the registry (its session stays open)
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
+//   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
 //   node worker.mjs --trust <folder>    open a session in a registered repo not trusted yet, for its trust dialog
 //   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
 //                                                --open also starts it (a new cmux workspace or Terminal window)
@@ -130,12 +131,12 @@ function openTerminal(name, cwd, line, focus) {
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'check', 'out-of-scope', 'trust'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
 const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o['dry-run'];
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -224,6 +225,19 @@ function liveSessions() {
     return s?.sessionId && s.kind === 'interactive' && Number.isInteger(s.pid) && alive(s.pid) ? [s] : [];
   }).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
 }
+// The registered worker, other than `except`, that holds `thread` while it lives: its session runs, or is
+// still null (its start is under way or was cut off). One session owns a thread (the map), so a second
+// worker on it could only add notes and its questions never reached the pane (2026-11-05).
+// `workers`: the registry's list (read now when not given); the sessions folder is read only when one is on it.
+function holderOf(thread, except, workers = readRegistry().workers ?? []) {
+  const on = workers.filter((w) => w.name !== except && w.thread && threadId(w.thread) === thread);
+  if (!on.length) return undefined;
+  const live = liveSessions();
+  // A session resumed under a new id is still known by its worktree (as restart.mjs's workerOf does).
+  return on.find((w) => !w.session || live.some((s) => s.sessionId === w.session || (w.worktree && s.cwd && sameDir(s.cwd, real(w.worktree)))));
+}
+const held = (thread, w) => `${thread} is held by worker ${w.name} (${w.session ? `session ${w.session}, running` : 'its session not bound yet: --bind or --end it'}); a second worker there could only add notes, and its questions would never reach the pane. Give this one its own --thread, or move ${w.name} with --rethread ${w.name} --thread <thread>`;
+
 const sameDir = (a, b) => {
   try {
     return realpathSync.native(a) === b;
@@ -312,6 +326,33 @@ try {
     }
     process.exit(0);
   }
+  if (o.rethread) {
+    // A worker started on a thread another worker holds (2026-11-05): it moves to its own, in the registry
+    // (the pane reads its thread there) and in its brief's Thread line; the master tells it to read the brief again.
+    if (!o.thread?.trim()) fail('--rethread needs --thread <thread>');
+    const thread = threadId(o.thread.trim());
+    const w = (readRegistry().workers ?? []).find((x) => x.name === o.rethread);
+    if (!w) fail(`no worker named ${o.rethread}`);
+    const was = w.thread && threadId(w.thread);
+    if (was === thread) fail(`${w.name} is on ${thread} already`);
+    const h = holderOf(thread, w.name);
+    if (h) fail(held(thread, h));
+    updateRegistry((ws) => {
+      const again = holderOf(thread, w.name, ws); // under the lock, as a start checks again
+      if (again) throw new Error(held(thread, again));
+      if (!ws.some((x) => x.name === w.name)) throw new Error(`no worker named ${w.name}`);
+      return ws.map((x) => (x.name === w.name ? { ...x, thread } : x));
+    });
+    const file = w.brief || join(D, 'briefs', `${w.name}.md`);
+    const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    // Only the thread id changes: a brief may say more on that line (a parent thread to read too).
+    const brief = w.thread ? old.replace(`**Thread:** ${w.thread}`, () => `**Thread:** ${thread}`) : old;
+    if (brief !== old) writeFileSync(file, brief, { mode: 0o600 });
+    const s = w.session && liveSessions().find((x) => x.sessionId === w.session);
+    const say = `Your onscope thread is now ${thread}${was ? `, not ${was}` : ''}: only a thread's owner reaches the owner's pane. Read ${file} again. Write your destination, Next, decisions and every open question to ${thread} now, through the onscope map skill, then carry on; your work and destination stay as they are.`;
+    process.stdout.write(`${w.name} moved to ${thread}${brief !== old ? '; its brief says so' : `; its brief (${file}) has no Thread line to change`}. ${s ? `Send with SendMessage to "${s.name}": ${say}` : `It has no live session; when it resumes, send it: ${say}`}\n`);
+    process.exit(0);
+  }
   if (o.bind) {
     // A worker whose start was cut off keeps session null while its session runs (owner 2026-11-03:
     // a worker showed as not running). Bind it to the live session of the same name in its folder.
@@ -337,6 +378,8 @@ try {
     if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
     o.owns = ownsOf(o.owns);
     o.thread = threadId(o.thread.trim());
+    const h = holderOf(o.thread);
+    if (h) fail(held(o.thread, h));
   }
 } catch (err) {
   fail(err.message);
@@ -419,6 +462,9 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 try {
   updateRegistry((ws) => {
     if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
+    // Checked again under the registry lock: two starts on one thread at once both passed the check above.
+    const h = holderOf(o.thread, undefined, ws);
+    if (h) throw new Error(held(o.thread, h));
     return [...ws, entry];
   });
   reserved = true;

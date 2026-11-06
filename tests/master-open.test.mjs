@@ -128,3 +128,104 @@ test('a master restored with an older settings copy is told so, though the setti
   assert.ok(ctx.includes(`Run worker.mjs only as: node ${WORKER}`), ctx.slice(-400));
   assert.doesNotMatch(under(s.file), /another onscope version/, 'started with the current settings: nothing said');
 });
+
+// The master's env inside tmux, with a fake tmux that names this run's restart.mjs as the pane's process
+// and runs `respawn` for respawn-pane.
+function fakeTmux(s, masterEnv, respawn) {
+  const tmux = join(s.env.HOME, 'bin', 'tmux');
+  writeFileSync(tmux, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\n${respawn}\n`);
+  chmodSync(tmux, 0o755);
+  return { ...s.env, ...masterEnv, TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: '6f1c2d3e-0000-4000-8000-00000000abcd', ONSCOPE_TMUX: tmux };
+}
+
+// 2026-11-06: each onscope update took two master restarts: the first one's session start rewrote the settings
+// only after the master had loaded the old file. restart.mjs --self now writes them before the respawn.
+test('one master restart after an update: --self writes the installed version\'s settings first, and the session start then finds nothing to rewrite', () => {
+  const s = setup();
+  const fresh = s.settings();
+  const old = JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs');
+  writeFileSync(s.file, old);
+  const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
+  mkdirSync(join(installed, '..'), { recursive: true });
+  symlinkSync(ROOT, installed);
+  writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'onscope@onscope': [{ scope: 'user', installPath: installed, version: '9.9.9' }] } }));
+  // respawn-pane ends restart.mjs, as -k ends the master; run as the installed plugin.
+  const env = { ...fakeTmux(s, fresh.env, 'kill $PPID'), CLAUDE_PLUGIN_ROOT: installed };
+  const dry = run('skills/master/scripts/restart.mjs', { args: ['--self', '--dry-run'], env });
+  assert.match(dry.stdout, /note: would write the master settings first: node .*9\.9\.9\/skills\/master\/scripts\/worker\.mjs --master-settings/);
+  assert.equal(readFileSync(s.file, 'utf8'), old, 'a dry run writes nothing');
+  const r = run('skills/master/scripts/restart.mjs', { args: ['--self'], env });
+  assert.equal(r.code, null, `ended by tmux: ${r.stdout}${r.stderr}`);
+  assert.doesNotMatch(r.stdout, /note: (no installed onscope|the master settings could not|this runs onscope)/, 'no note about the settings write');
+  assert.deepEqual(s.settings(), fresh, 'written before the respawn');
+  // tmux refuses: the running master keeps the file its own worker.mjs checks against.
+  writeFileSync(s.file, old);
+  fakeTmux(s, fresh.env, 'exit 1');
+  const refused = run('skills/master/scripts/restart.mjs', { args: ['--self'], env });
+  assert.match(refused.stdout, /failed: tmux refused/);
+  assert.deepEqual(s.settings(), JSON.parse(old), 'put back');
+  // A newer write while tmux ran (session start, another --master-settings) is kept, never put back over.
+  writeFileSync(s.file, old);
+  const newer = JSON.stringify({ ...fresh, newer: true });
+  fakeTmux(s, fresh.env, `printf '%s' '${newer}' > '${s.file}'; exit 1`);
+  const raced = run('skills/master/scripts/restart.mjs', { args: ['--self'], env });
+  assert.match(raced.stdout, /note: the master settings were not put back \(.*changed while it was being written/);
+  assert.equal(readFileSync(s.file, 'utf8'), newer);
+  writeFileSync(s.file, old);
+  fakeTmux(s, fresh.env, 'exit 1');
+  // A dev copy (not under the config dir's plugins folder) leaves the settings alone, as session start does.
+  const dev = run('skills/master/scripts/restart.mjs', { args: ['--self'], env: { ...env, CLAUDE_PLUGIN_ROOT: ROOT } });
+  assert.match(dev.stdout, /note: this runs onscope from .*, not the installed plugin, so the master settings were left as they are/);
+  assert.equal(readFileSync(s.file, 'utf8'), old);
+  fakeTmux(s, fresh.env, 'kill $PPID');
+  assert.equal(run('skills/master/scripts/restart.mjs', { args: ['--self'], env }).code, null);
+  assert.deepEqual(s.settings(), fresh);
+  // The respawned master: the installed plugin, started with the settings file just written.
+  const claude = join(s.env.HOME, 'bin', 'claude');
+  rmSync(claude);
+  symlinkSync(process.execPath, claude);
+  const parent = `require('child_process').spawnSync(process.execPath,[process.env.HOOK],{stdio:'inherit'})`;
+  const res = spawnSync(claude, ['-e', parent, '--', '--settings', s.file], {
+    env: { ...s.env, ...fresh.env, HOOK: join(installed, 'scripts', 'session-start.mjs'), CLAUDE_PLUGIN_ROOT: installed },
+    cwd: s.desk,
+    encoding: 'utf8',
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'resume', session_id: 'sid', cwd: s.desk }),
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  assert.doesNotMatch(ctx, /rewritten|another onscope version|master can be restarted/);
+  assert.deepEqual(s.settings(), fresh);
+});
+
+test('restart --self without master settings says so in its one line, never a crash', () => {
+  const s = setup();
+  const env = fakeTmux(s, s.settings().env, 'exit 1');
+  writeFileSync(s.file, '');
+  const r = run('skills/master/scripts/restart.mjs', { args: ['--self', '--dry-run'], env: { ...env, ONSCOPE_MASTER: join(s.env.HOME, 'no-data') } });
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /^onscope-master: skipped: .*master-settings\.json is missing\n$/);
+  assert.equal(r.stderr, '');
+});
+
+test('restart --self with no installed onscope, a record that is not JSON, or a worker.mjs that fails leaves the settings alone and says so', () => {
+  const s = setup();
+  const before = readFileSync(s.file, 'utf8');
+  const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
+  mkdirSync(join(installed, '..'), { recursive: true });
+  symlinkSync(ROOT, installed);
+  const env = { ...fakeTmux(s, s.settings().env, 'exit 1'), CLAUDE_PLUGIN_ROOT: installed };
+  const self = () => run('skills/master/scripts/restart.mjs', { args: ['--self'], env });
+  assert.match(self().stdout, /note: no installed onscope was found, so the master settings were left as they are; if they are from another version/);
+  const record = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'installed_plugins.json');
+  mkdirSync(join(record, '..'), { recursive: true });
+  writeFileSync(record, '{not json');
+  assert.match(self().stdout, /note: no installed onscope was found/);
+  // An install whose worker.mjs fails; a project install listed first is passed over for the user one.
+  const broken = join(s.env.HOME, 'broken');
+  mkdirSync(join(broken, 'skills', 'master', 'scripts'), { recursive: true });
+  writeFileSync(join(broken, 'skills', 'master', 'scripts', 'worker.mjs'), "process.stderr.write('onscope worker: boom\\n'); process.exit(1);\n");
+  writeFileSync(record, JSON.stringify({ version: 2, plugins: { 'onscope@onscope': [{ scope: 'project', installPath: ROOT }, { scope: 'user', installPath: broken }] } }));
+  const r = self();
+  assert.match(r.stdout, /note: the master settings could not be written \(onscope worker: boom\); if they are from another version, its session start rewrites them and a second restart loads them/);
+  assert.equal(readFileSync(s.file, 'utf8'), before);
+});
