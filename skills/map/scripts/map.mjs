@@ -1,9 +1,11 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
 import { execFileSync } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { home } from '../../../scripts/lib/paths.mjs';
+import { readJson } from '../../../scripts/lib/io.mjs';
+import { gone } from '../../../scripts/lib/lock.mjs';
+import { configDir, dataDir, home } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 
 const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (brief.md)
@@ -138,14 +140,20 @@ const cmds = {
     S.withLock(file, () => {
       let t = S.readText(file) || `---\nid: thread:${name}\ndomain: ${d}\nstatus: in-progress\nsession: \nowner: ${me}\nnodes: []\nupdated: \nwaiting_on_owner: null\n---\n# ${o.title ? val(o.title, 'title') : name}\n**Destination:** \n**Check:** ⏳\n\n## Next\n\n## Decisions\n\n## Parked\n\n## Blockers\n- none\n\n## Notes\n`;
       const { date, time } = S.stamp();
-      // One owner session at a time (formats: owner:). Others append notes only, unless they --take it.
+      // One owner session at a time (formats: owner:). Others append notes only, unless they --take it from an
+      // owner that no longer holds it (holderOf below).
       const owner = typeof S.frontmatter(t).owner === 'string' ? S.frontmatter(t).owner : ''; // an empty `owner:` parses as a list
       const edits = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes'].filter((k) => o[k] !== undefined);
+      const way = `add a --note, or start on your own thread (map.mjs thread ${d} <new-name>)`;
       if (owner && owner !== me && !o.take) {
-        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}; add a --note, or pass --take to take it over`);
+        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}; ${way}`);
       } else if (o.take || !owner) {
         if (o.take && !me) fail('--take needs --session');
-        if (owner && owner !== me) t = section(t, 'Decisions', [`- ${date} ${time}: ${me} took the thread over from ${owner}`], true);
+        if (owner && owner !== me) {
+          const h = holderOf(owner, `thread:${name}`, me);
+          if (h) fail(`thread ${name} is held by ${h}, so --take leaves it; ${way}. Nothing was written.`);
+          t = section(t, 'Decisions', [`- ${date} ${time}: ${me} took the thread over from ${owner}`], true);
+        }
         if (me) t = S.setFrontmatter(t, 'owner', me);
       }
       if (o.note !== undefined) t = section(t, 'Notes', [`- ${date} ${time} ${me || 'nosession'}: ${val(o.note, 'note')}`], true);
@@ -357,6 +365,47 @@ function appendPlain(dir, line) {
     writeSync(fd, line);
   } finally {
     closeSync(fd);
+  }
+}
+
+// Who still holds a thread whose map owner is session slug `owner`, read as worker.mjs holderOf reads it, or ''. It reads
+// Claude Code's <config>/sessions/<pid>.json and the master's workers.json (docs/formats.md); it never imports the master.
+// - A worker the registry puts on this thread (other than the taker) holds it: while its start is under way (no session
+//   yet), a background one until it is closed (stopped between answers, its next answer wakes it there), another while
+//   its session runs.
+// - The owner session holds it while it runs (interactive or bg, its pid alive), the master included. One exception:
+//   the taker is the master of every worker the registry has for that session, and has moved them all to other threads
+//   (--rethread): the master takes its thread back.
+// - An ended owner holds nothing. An unreadable registry counts as none, so a live owner still holds.
+function holderOf(owner, id, me) {
+  const tid = (x) => (x.startsWith('thread:') ? x : `thread:${x}`);
+  const slug = (x) => (typeof x === 'string' && x ? S.sessionSlug(x) : '');
+  const label = (x) => S.oneLine(String(x), 80);
+  let live;
+  const liveOf = (sid) => (live ??= liveSessions()).find((x) => slug(x.sessionId) === sid);
+  let ws = quietJson(join(dataDir(), 'workers.json'))?.workers;
+  ws = (Array.isArray(ws) ? ws : []).filter((w) => w && typeof w === 'object');
+  for (const w of ws.filter((x) => typeof x.thread === 'string' && tid(x.thread) === id && slug(x.session) !== me)) {
+    if (!w.session) return `worker ${label(w.name)}, whose session is not bound yet`;
+    if (w.kind === 'bg') return `background worker ${label(w.name)} (session ${slug(w.session)}), which is registered on it until it is closed`;
+    if (liveOf(slug(w.session))) return `worker ${label(w.name)} (session ${slug(w.session)}), which is still running`;
+  }
+  const mine = ws.filter((w) => slug(w.session) === owner);
+  if (mine.length && mine.every((w) => slug(w.master) === me && typeof w.thread === 'string' && tid(w.thread) !== id)) return '';
+  const s = liveOf(owner);
+  return s ? `session ${typeof s.name === 'string' && s.name ? `${label(s.name)} (${owner})` : owner}, which is still running` : '';
+}
+// Claude Code's live sessions: <config>/sessions/<pid>.json of kind interactive or bg whose pid runs.
+function liveSessions() {
+  const dir = join(configDir(), 'sessions');
+  return (existsSync(dir) ? readdirSync(dir) : []).filter((f) => f.endsWith('.json')).map((f) => quietJson(join(dir, f)))
+    .filter((x) => typeof x?.sessionId === 'string' && (x.kind === 'interactive' || x.kind === 'bg') && Number.isInteger(x.pid) && !gone(String(x.pid)));
+}
+function quietJson(file) {
+  try {
+    return readJson(file);
+  } catch {
+    return undefined; // not JSON, or unreadable: as if missing
   }
 }
 

@@ -1012,7 +1012,8 @@ test('--rethread onto a thread the master owns is refused, naming the master; --
   // Its own name's thread held too: the advice is never the command that was just refused.
   map(s, ['thread', 'shop-demo', 'refund', '--session', 'master-sid', '--destination', 'the master\'s']);
   assert.match(run(s, ['--rethread', 'refund', '--thread', 'refund']).stderr, /Give refund another --thread, or end that session first$/m);
-  map(s, ['thread', 'shop-demo', 'refund', '--session', 'gone-sid', '--take', '--destination', 'ended']); // now owned by a session that has ended
+  // Now owned by a session that has ended (--take cannot do it while the master runs, so the file is written as one would read).
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
   assert.equal(run(s, ['--rethread', 'refund', '--thread', 'refund']).code, 0);
   // A master that has ended holds nothing, though the registry still records it as the worker's master.
   s.session(process.pid, { sessionId: 'someone-else', name: 'x' });

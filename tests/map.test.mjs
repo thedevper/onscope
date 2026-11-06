@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -371,6 +371,91 @@ test('a thread has one owner session; others may only add notes unless they --ta
   assert.match(t, /## Next\n- wire it\n/);
   assert.match(t, /## Decisions\n- \d{4}-\d\d-\d\d \d\d:\d\d: worker took the thread over from master\n/);
   ok(['thread', 'shop-demo', 'refund-flow', '--session', 'worker', '--next', 'done soon']);
+});
+
+// --take leaves a thread whose owner still holds it (2026-11-06: a worker took the master's umbrella thread and
+// overwrote its destination). Real session files and registry (tests/fixtures/real, Claude Code 2.1.319): every
+// field as written, but the pid, which must run (a sleep) or have ended (a node that exited).
+test('--take refuses a live owner (the master, a registered bg worker), takes from an ended one and back from a rethreaded worker', async () => {
+  const [{ default: master }, { default: bg }, { default: workers }] = await Promise.all(
+    ['session-interactive', 'session-bg', 'workers'].map((f) => import(`./fixtures/real/${f}.ts`)),
+  );
+  const { map, ok, dom, env } = setup();
+  const cfg = env.CLAUDE_CONFIG_DIR;
+  const sessions = join(cfg, 'sessions');
+  const kids = [];
+  const live = (s) => {
+    const kid = spawn('sleep', ['30'], { stdio: 'ignore' });
+    kids.push(kid);
+    writeFileSync(join(sessions, `${kid.pid}.json`), JSON.stringify({ ...s, pid: kid.pid }));
+  };
+  const ended = (s) => {
+    const pid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
+    writeFileSync(join(sessions, `${pid}.json`), JSON.stringify({ ...s, pid }));
+  };
+  const noSessions = () => {
+    rmSync(sessions, { recursive: true, force: true });
+    mkdirSync(sessions, { recursive: true });
+  };
+  const registry = (list) => writeFileSync(join(cfg, 'onscope', 'workers.json'), JSON.stringify({ ...workers, workers: list }));
+  const worker = workers.workers.find((w) => w.session === bg.sessionId);
+  assert.ok(worker && worker.master === master.sessionId && worker.thread !== 'thread:umbrella', 'the real registry: the bg session is a worker of the master, on its own thread');
+  const file = dom('threads', 'umbrella.md');
+  const refused = (session, why) => {
+    const before = readFileSync(file, 'utf8');
+    const res = map(['thread', 'shop-demo', 'umbrella', '--session', session, '--take', '--destination', 'mine now']);
+    assert.notEqual(res.code, 0, why);
+    assert.equal(res.stderr.trim().split('\n').length, 1, `one line: ${res.stderr}`);
+    assert.match(res.stderr, /add a --note, or start on your own thread/);
+    assert.equal(readFileSync(file, 'utf8'), before, `${why}: nothing written`);
+    return res.stderr;
+  };
+  try {
+    ok(['init', 'shop-demo']);
+    noSessions();
+    registry(workers.workers);
+    ok(['thread', 'shop-demo', 'umbrella', '--session', master.sessionId, '--destination', 'the master umbrella']);
+
+    // The master runs: a worker's --take is refused, naming it; a plain write's refusal no longer offers --take.
+    live(master);
+    assert.match(refused(bg.sessionId, 'live master'), new RegExp(`held by session ${master.name} \\(${master.sessionId}\\), which is still running`));
+    const plain = map(['thread', 'shop-demo', 'umbrella', '--session', bg.sessionId, '--next', 'x']);
+    assert.notEqual(plain.code, 0);
+    assert.doesNotMatch(plain.stderr, /--take/);
+    assert.match(plain.stderr, /owned by session .*; add a --note, or start on your own thread/);
+
+    // The master has ended: --take works as before.
+    noSessions();
+    ended(master);
+    writeFileSync(join(sessions, '0.json'), JSON.stringify({ ...master, pid: 0 })); // pid 0 is no process (kill(0) signals the group)
+    ok(['thread', 'shop-demo', 'umbrella', '--session', bg.sessionId, '--take', '--destination', 'the worker took it']);
+    assert.match(readFileSync(file, 'utf8'), new RegExp(`^owner: ${bg.sessionId}$`, 'm'));
+
+    // The master takes it back while that worker runs: the registry has moved the worker to its own thread (--rethread).
+    live(bg);
+    // Only its master: any other session finds the running worker holding the thread it owns.
+    assert.match(refused('a000000a-0000-4000-8000-000000000010', 'not its master'), new RegExp(`held by session ${bg.name} \\(${bg.sessionId}\\), which is still running`));
+    ok(['thread', 'shop-demo', 'umbrella', '--session', master.sessionId, '--take', '--destination', 'the master umbrella again']);
+    assert.match(readFileSync(file, 'utf8'), new RegExp(`^owner: ${master.sessionId}$`, 'm'));
+
+    // A background worker the registry puts on the thread holds it while it runs, and while stopped between answers.
+    registry(workers.workers.map((w) => (w === worker ? { ...w, thread: 'thread:umbrella' } : w)));
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, `owner: ${bg.sessionId}`));
+    assert.match(refused(master.sessionId, 'live bg worker on the thread'), new RegExp(`background worker ${worker.name} \\(session ${bg.sessionId}\\)`));
+    noSessions();
+    assert.match(refused(master.sessionId, 'stopped bg worker on the thread'), new RegExp(`background worker ${worker.name}`));
+    // It holds it though the map's owner is another session, one that has ended (as worker.mjs holderOf reads it).
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
+    assert.match(refused(master.sessionId, 'bg worker on the thread, not its map owner'), new RegExp(`background worker ${worker.name}`));
+
+    // A live owner the registry does not know (not a worker, not the master) holds it too.
+    registry([]);
+    live({ ...master, sessionId: 'a0000009-0000-4000-8000-000000000009', name: 'some-session' });
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: a0000009-0000-4000-8000-000000000009'));
+    assert.match(refused(master.sessionId, 'live unregistered session'), /held by session some-session/);
+  } finally {
+    for (const kid of kids) kid.kill();
+  }
 });
 
 test('answer --yes checks every item before writing any, so a failure leaves no half-saved facts (review LOW)', () => {
