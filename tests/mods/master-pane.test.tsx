@@ -6,6 +6,7 @@ import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
 import { parseThread } from '../../mods/lib/threads'
 import { holds, stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
+import type { Listed } from '../../mods/lib/wake'
 import realAgents from '../fixtures/real/claude-agents'
 import realPanels from '../fixtures/real/cmux-list-panels'
 import realEvents from '../fixtures/real/pane-events'
@@ -3983,6 +3984,75 @@ test('ปิด worker on a background worker not listed because the listing fai
   await ui.press({ key: 'end-worker-3' })
   expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(อ่านรายการ session ไม่ได้\)/)
+  await ui.unmount()
+})
+
+// A background worker whose process has ended on a question, in the real listing's shape (tests/fixtures/real: the
+// blocked background entry less pid and status, as Claude Code 2.1.319 listed it on 2026-11-06), placed as worker-3.
+const REAL_BLOCKED = (realAgents as Listed[]).find(a => a.kind === 'background' && a.state === 'blocked')!
+const { pid: _endedPid, status: _endedStatus, ...REAL_ENDED } = REAL_BLOCKED
+const asW3 = (a: object) => ({ ...a, sessionId: 'sess-w3', name: 'worker-3', cwd: AGENTS[1]!.cwd })
+const ENDED_W3 = asW3(REAL_ENDED)
+
+test('ปิด worker on a background worker whose process has ended stops nothing, and takes it out of the registry', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], ENDED_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end')).map(r => r.slice(-2))).toEqual([['--end', 'worker-3']])
+  expect(w.toasts.at(-1)).toMatch(/ปิด worker-3 แล้ว \(หยุด session และออกจากรายการ; worktree ยังอยู่\)/)
+  await ui.unmount()
+})
+
+test('ปิด worker on an ended background worker with an unpushed commit keeps it and says why, as for an idle one', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], ENDED_W3] })
+  w.live.git = { status: '', unpushed: 'abc1234 feat: checkout\n' }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(worktree มี commit ที่ยังไม่ push\)/)
+  await ui.unmount()
+})
+
+test('ปิด worker on an ended background worker woken before the close keeps it: the listing is read again first', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], ENDED_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  // The press's own read shows it ended; an answer wakes it (a new pid, busy) before the read right before the close.
+  let reads = 0
+  w.live.agents = { toJSON: () => (reads++ === 0 ? [AGENTS[0], ENDED_W3] : [AGENTS[0], asW3({ ...REAL_BLOCKED, status: 'busy', state: 'working' })]) } as never
+  await ui.press({ key: 'end-worker-3' })
+  expect(reads).toBe(2)
+  expect(w.live.stops).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(worker ยังทำงานอยู่\)/)
+  await ui.unmount()
+})
+
+test('ปิด worker on an ended background worker seen only in a stale listing keeps it in the registry', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], ENDED_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  w.live.agents = 'not json' as never // the press's read fails: the last good listing, still under a minute old, shows it ended
+  await w.clock.advance(5_000)
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(อ่านรายการ session ไม่ได้\)/)
+  await ui.unmount()
+})
+
+test('ปิด worker on a background worker still running in the real blocked shape keeps today\'s checks', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], asW3(REAL_BLOCKED)] })
+  w.live.git = { status: ' M src/x.ts\n', unpushed: '' }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(worktree มีงานที่ยังไม่ commit\)/)
   await ui.unmount()
 })
 

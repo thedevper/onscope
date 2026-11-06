@@ -32,7 +32,7 @@ import type { Request } from './lib/requests'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { holds, stateOf, stopAndWake } from './lib/wake'
+import { ended, holds, stateOf, stopAndWake } from './lib/wake'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
 import type { Thread } from './lib/threads'
 
@@ -1600,9 +1600,10 @@ async function endWorker($: EngineInterface, worker: string) {
   const listing = await readAgents($, await $.clock.now(), true) // its state now, not up to 5 s old: --force waits on idle
   const { where: at, agent } = await findWorker($, worker)
   // A background worker is stopped first and leaves the registry only once it is: one taken out while it runs would
-  // have no row and no tab to close. Not listed counts as stopped only in a listing read just now.
+  // have no row and no tab to close. Not listed, or listed with its process ended, counts as stopped only in a listing
+  // read just now (a failed read keeps the last good one for a minute).
   if (at?.bg) {
-    const why = !agent ? (listing.error || listing.okAt !== listing.at ? 'อ่านรายการ session ไม่ได้' : undefined) : await stopBg($, agent, tree)
+    const why = listing.error || listing.okAt !== listing.at ? 'อ่านรายการ session ไม่ได้' : !agent ? undefined : await stopBg($, agent, tree)
     if (why === undefined) {
       const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
       if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
@@ -1652,16 +1653,19 @@ async function closeCmux($: EngineInterface, at: Where, agent: Agent, tree: stri
 
 // A background worker's session, stopped: only while idle (a fresh listing, read again right before the stop, the
 // same session and pid) and its worktree holds nothing uncommitted or unpushed. Undefined when stopped, else why not.
+// One still listed whose process has ended (lib/wake.ts ended: background, state blocked, no pid, no status; Claude
+// Code 2.1.319, 2026-11-06) is already stopped: nothing to stop, so long as the listing read again still shows it
+// ended or gone (an answer may have woken it meanwhile: a new pid). Its worktree is checked as an idle one's is.
 async function stopBg($: EngineInterface, agent: Agent, tree: string | undefined): Promise<string | undefined> {
   const run = async (argv: string[]) => $.process.run(argv, { timeoutMs: 15_000 }).catch(() => undefined)
   // The same session listed as anything but background is the owner's own terminal (claude --resume): never stopped.
   const opened = 'เปิดอยู่ใน terminal ปิด terminal นั้นก่อน'
   if (agent.kind !== 'background') return opened
-  const state = stateOf(agent)
+  const state = ended(agent) ? 'idle' : stateOf(agent)
   const reason = state !== 'idle' ? `worker ยัง${stateLabel(state)}อยู่` : await unsaved(run, tree)
   if (reason) return reason
   const now = (await readAgents($, await $.clock.now(), true)).list.find(a => a.sessionId === agent.sessionId)
-  if (!now) return undefined
+  if (!now || ended(now)) return undefined
   if (now.kind !== 'background') return opened
   if (now.pid !== agent.pid || stateOf(now) !== 'idle') return `worker ยัง${stateLabel(stateOf(now))}อยู่`
   const claude = await findTool($, 'claude')
