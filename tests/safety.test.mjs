@@ -433,7 +433,7 @@ test("M7's registry: a worker (by registry entry or session marker) and its mast
     mkdirSync(worktree, { recursive: true });
     const entry = { name: 'worker-1', session: null, claim: createHash('sha256').update(token).digest('hex'), master: 'master-sess-1', repo: 'shop-demo-api', repoPath: realpathSync(s.repo), base: 'f'.repeat(40), owns: null, worktree: realpathSync.native(worktree), thread: 'thread:refund-flow', started: '2026-11-01T10:00:00+07:00' };
     writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [entry] }));
-    // The real claim: registry.mjs as the worker's SessionStart hook runs it, with the token in its env.
+    // The real claim: registry.mjs, as the worker's SessionStart hook (master-start.mjs) runs it, with the token in its env.
     const claim = (session, source) => {
       const res = spawnSync(process.execPath, [join(ROOT, 'skills', 'master', 'scripts', 'registry.mjs')], { env: { PATH: process.env.PATH, ...s.env, ONSCOPE_CLAIM: token }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: session, cwd: worktree }), encoding: 'utf8' });
       assert.equal(res.status, 0, res.stderr);

@@ -143,11 +143,12 @@ export function lastReply(path) {
 // by the session marker a worker's claim writes (D/sessions/<id>, kept as a tombstone after
 // --end, so it covers the id before a /clear too), and by the worker registry (workers.json, an
 // entry's session or master). A marker or registry that cannot be read, or a registry that is not
-// {workers: [objects]}, counts as listed.
+// {workers: [objects]}, counts as listed. The files and variables are a contract (docs/formats.md, "The
+// master's data the core reads"): the core imports nothing of the master and honours them without it.
 export function orchestrated(sid) {
   if (process.env.ONSCOPE_MASTER || process.env.ONSCOPE_CLAIM) return true;
   try {
-    // The marker name rule of skills/master/scripts/registry.mjs (markerPath).
+    // The marker name rule of the contract in docs/formats.md ("The master's data the core reads").
     if (/^[A-Za-z0-9-]{1,100}$/.test(sid ?? '') && lstatSync(join(dataDir(), 'sessions', sid), { throwIfNoEntry: false })) return true;
     const file = join(dataDir(), 'workers.json');
     if (!existsSync(file)) return false;

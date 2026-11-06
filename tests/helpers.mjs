@@ -38,3 +38,6 @@ export function run(script, { args = [], env = {}, input = '', cwd } = {}) {
   });
   return { code: res.status, stdout: res.stdout, stderr: res.stderr };
 }
+
+// The additionalContext a hook printed; '' when it printed nothing (a hook with nothing to say).
+export const contextOf = (stdout) => (stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext : '');

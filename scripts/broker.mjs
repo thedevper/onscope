@@ -8,6 +8,10 @@
 // - A bg worker has no one at its native dialog (spike S-b2: no output or exit 1 hangs it), so a session
 //   onscope started (its registry entry, or its D/sessions/<id> marker written by the claim) gets a deny
 //   on every failure. Other sessions get no output. Never allow on a failure, never exit 2.
+// - A master file (tests/core-imports.test.mjs), yet wired for every session while onscope is one plugin: a
+//   plugin has one hooks.json and no switch for one hook. With no master or worker it exits at once: measured
+//   2026-11-06 (node 22, median of 30 runs) 30 ms per permission dialog against 23 ms for bare node, no
+//   output. It moves to the master plugin's hooks.json in card D2 step 2.
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';

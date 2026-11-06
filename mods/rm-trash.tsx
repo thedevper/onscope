@@ -41,7 +41,8 @@ export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osa
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS: Record<string, RegExp | null> = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
 // The files of the safety switches: safety.json, its side files, the script that writes them, and
-// the worker registry (a session listed there never confirms a switch).
+// the worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
+// "The master's data the core reads").
 const SAFETY_NAME = /^(safety\.(mjs|[\w.]*json)|workers\.json)$/i
 const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/

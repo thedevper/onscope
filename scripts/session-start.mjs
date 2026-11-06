@@ -1,14 +1,14 @@
 // SessionStart hook: inject onscope's rules page, then the memory part (resume + expiring facts, ≤2,000 chars).
-// With --subagent (the SubagentStart hook) it prints only the short subagent block: no claim, memory or scan.
+// The master's own start (worker claim, master page, master settings notes) is its own SessionStart entry,
+// skills/master/scripts/master-start.mjs: this core hook imports nothing of the master.
+// With --subagent (the SubagentStart hook) it prints only the short subagent block: no memory or scan.
 // It reads and never writes (domain-map-examples.md). A broken memory file, or a memory scan past its
 // deadline, never stops the rules: the memory part is skipped instead.
-import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync, writeSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
-import { claudeArgv } from './lib/caller.mjs';
+import { spawn } from 'node:child_process';
+import { readFileSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { readStdin } from './lib/io.mjs';
-import { staleToolKeys } from './lib/install.mjs';
-import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
+import { pluginRoot } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
 
@@ -81,90 +81,9 @@ function resume({ cwd, session_id }) {
   return S.memoryBlock(top, body, end, RESUME_MAX);
 }
 
-function masterPage(D) {
-  const page = readFileSync(join(pluginRoot(), 'rules', 'master.md'), 'utf8').trim();
-  let repos = [];
-  try {
-    repos = JSON.parse(readFileSync(join(D, 'broker.json'), 'utf8')).repos ?? [];
-  } catch {}
-  const list = Array.isArray(repos) && repos.length ? repos.map((r) => `- ${r}`).join('\n') : '- none yet';
-  return `${page}\n\nRegistered repos (workers start only here):\n${list}`;
-}
-
-// Two notes about the master, from its settings file (none: no master set up, nothing said).
-// - A session in the master's folder that is not the master is told how to open one (owner 2026-11-04:
-//   asked to open the master, a session opened a plain one).
-// - In the master, settings that name another onscope version are rewritten for this one. They go stale on
-//   every update, and a terminal that restores the master (cmux) resumes it with its old copy; the master
-//   then ran the old version's worker.mjs and briefed workers from it (2026-11-03).
-// - Settings from before 0.3.1 record full paths of node, git and claude (ONSCOPE_NODE, ONSCOPE_GIT,
-//   ONSCOPE_CLAUDE), which onscope no longer reads: they are ignored, said once, and rewritten the same way.
-// The master runs worker.mjs with `node`, found on PATH (a recorded versioned node went with an upgrade).
-const readSettings = (file) => {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-};
-function masterNotes(cwd) {
-  const file = join(dataDir(), 'master-settings.json');
-  const m = readSettings(file);
-  if (!m) return '';
-  const worker = realpathSync.native(join(pluginRoot(), 'skills', 'master', 'scripts', 'worker.mjs'));
-  const home = m.env?.ONSCOPE_CWD;
-  if (!process.env.ONSCOPE_MASTER) {
-    if (!home || !cwd || real(cwd) !== home) return '';
-    return `This folder is the onscope master's folder, but this session is not the master. When the owner asks for the master ("open the master", "เปิด master"), run \`node ${worker} --master-settings --open\` at once and say where it opened; never start a plain session for it.`;
-  }
-  const stale = staleToolKeys(m);
-  const why = stale.length ? `The master settings still record ${stale.join(', ')}, full tool paths onscope no longer reads (it finds node, git and claude on PATH); they were ignored. ` : '';
-  if (!stale.length && JSON.stringify(m.permissions?.allow ?? []).includes(worker)) {
-    // The file is current, but a terminal that restores the master (cmux) passes its own older copy with
-    // --settings: the master then still runs with the old version's rules until it is restarted.
-    const argv = claudeArgv();
-    const loaded = argv[argv.indexOf('--settings') + 1];
-    let text = '';
-    try {
-      if (argv.includes('--settings') && loaded) text = readFileSync(loaded, 'utf8');
-    } catch {}
-    if (!text || text.includes(worker)) return '';
-    return `This master was started with settings from another onscope version (${loaded}). Run worker.mjs only as: node ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once to restart the master (ask for "เปิด master" from a normal session) to load the current settings.`;
-  }
-  // Only the installed plugin rewrites them. A dev copy (claude --plugin-dir, a worktree, an eval) run with a master's
-  // env pointed the real master at that copy's scripts (2026-11-04). The path as given counts, so a linked install does.
-  const plugins = join(configDir(), 'plugins');
-  const dirs = [plugins, real(plugins)].map((d) => d + sep);
-  if (![resolve(pluginRoot()), real(pluginRoot())].some((p) => dirs.some((d) => p.startsWith(d)))) {
-    return `${why}This session runs onscope from ${pluginRoot()}, not the installed plugin, so the master settings were left as they are.`;
-  }
-  const env = { ...process.env };
-  delete env.ONSCOPE_MASTER;
-  const r = spawnSync(process.execPath, [worker, '--master-settings'], { cwd: home, env, encoding: 'utf8', timeout: 5000 });
-  if (r.status !== 0) return `${why}${stale.length ? 'The master settings could not be rewritten.' : 'onscope was updated, and the master settings still name another onscope version.'} Tell the owner once: run \`node ${worker} --master-settings\` from a normal session in ${home}, then restart the master. (${(r.stderr || r.error?.message || '').trim()})`;
-  return `${why}${stale.length ? 'The master settings were rewritten without them.' : 'onscope was updated, so the master settings were rewritten for this version.'} Run worker.mjs only as: node ${worker} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once that the master can be restarted when convenient to load the new settings.`;
-}
-
 const input = await readStdin();
-// A worker started by the master claims its registry entry before its first turn. A claim error never
-// stops the rules injection, so even the module is loaded inside the try.
-try {
-  const { claimWorker } = await import('../skills/master/scripts/registry.mjs');
-  claimWorker(input);
-} catch (err) {
-  process.stderr.write(`onscope claim: ${err.message}\n`);
-}
 const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim();
 let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${rules}`;
-// A master session (ONSCOPE_MASTER, set only by the master settings) also gets the master page and the
-// repos registered for workers, so it hands repo work to workers instead of doing it itself.
-try {
-  if (process.env.ONSCOPE_MASTER) context += `\n\n${masterPage(process.env.ONSCOPE_MASTER)}`;
-} catch {}
-try {
-  const note = masterNotes(input.cwd);
-  if (note) context += `\n\n${note}`;
-} catch {}
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;

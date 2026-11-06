@@ -1,7 +1,7 @@
 // The worker registry (D/workers.json): the map store's lock (withLock) around every read-modify-write, and the
 // SessionStart claim. `claude --bg` picks its own session id (spike S-b1: --session-id is ignored), so
 // worker.mjs registers the entry with session null and the sha256 of a claim token, and starts the worker
-// with the token itself in its --settings env. The worker's SessionStart hook (scripts/session-start.mjs)
+// with the token itself in its --settings env. The worker's SessionStart hook (master-start.mjs, beside this file)
 // fills in the session id only when its env carries the token, so an owner session opened in the same
 // worktree never claims it, and the registry (readable by the master) never holds the token. After /clear
 // the worker gets a new session id, and the same token claims the entry again (source=clear only).

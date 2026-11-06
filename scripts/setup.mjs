@@ -8,9 +8,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rename
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withLock } from './lib/lock.mjs';
-import { isDanglingLink, readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
-import { masterStartLine, noBackslash } from './lib/master.mjs';
-import { configDir, dataDir, settingsPath, setupStatePath } from './lib/paths.mjs';
+import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
+import { settingsPath, setupStatePath } from './lib/paths.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
@@ -144,28 +143,6 @@ function copyAtomic(from, to) {
   }
 }
 
-// The one line that starts a master session (skills/master), as worker.mjs --master-settings prints it.
-// The owner types only this line, so it is printed as it is, with the folder it was set up for if known.
-// Never throws: a path it cannot print safely (a backslash, which fish reads as an escape) gets a refusal.
-function masterLine() {
-  try {
-    let d = dataDir();
-    try {
-      d = realpathSync.native(d);
-    } catch {}
-    const file = join(d, 'master-settings.json');
-    noBackslash([configDir(), d, file]);
-    let cwd;
-    try {
-      cwd = readJson(file)?.env?.ONSCOPE_CWD;
-    } catch {}
-    const where = typeof cwd === 'string' ? `Master session: start it in ${cwd} with this one line:` : 'Master session, to run workers: the master skill writes its settings from the folder it will work in; then start it there with this one line:';
-    return `\n${where}\n  ${masterStartLine(file)}`;
-  } catch (err) {
-    return `\nMaster session: no start line: ${err.message}.`;
-  }
-}
-
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const path = settingsPath();
@@ -238,6 +215,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     console.error(`onscope setup: ${err.message}. Nothing was written.`);
     process.exit(1);
   }
-  // Outside the try: the settings part is finished, so nothing here can be reported as "Nothing was written".
-  console.log(masterLine());
 }

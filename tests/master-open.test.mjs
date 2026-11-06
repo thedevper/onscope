@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine, modeFlags } from '../scripts/lib/master.mjs';
-import { ROOT, run, tempDir } from './helpers.mjs';
+import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
 
 const WORKER = realpathSync(join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'));
 
@@ -21,6 +21,28 @@ test('the master start line carries the mode before the other flags', () => {
   assert.match(masterStartLine('/d/master-settings.json'), /^claude --strict-mcp-config /);
   // The owner talks to the master directly, so its prompt suggestions stay as the owner set them.
   assert.doesNotMatch(masterStartLine('/d/master-settings.json'), /PROMPT_SUGGESTION/);
+});
+
+// The owner's login shell may be fish, which reads \\ and \' as escapes even inside single quotes: the line
+// must split into the same words under sh and under fish. (From setup.test.mjs, which printed the line until card D2 step 1.)
+const FISH = spawnSync('sh', ['-c', 'command -v fish'], { env: { PATH: `${process.env.PATH}:/opt/homebrew/bin:/usr/local/bin` }, encoding: 'utf8' }).stdout.trim();
+const wordsIn = (shell, line) => {
+  const res = spawnSync(shell, ['-c', `printf '%s\\n' ${line.slice('claude '.length)}`], { encoding: 'utf8' });
+  assert.equal(res.status, 0, `${shell}: ${res.stderr}`);
+  return res.stdout.trimEnd().split('\n');
+};
+
+test('the master start line survives a settings path with quotes, $ and spaces, in sh and fish', (t) => {
+  const file = join(tempDir(), `it's $HOME "cfg"`, 'onscope', 'master-settings.json');
+  const line = masterStartLine(file);
+  const want = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', file, '--name', 'onscope-master'];
+  assert.deepEqual(wordsIn('sh', line), want, 'sh');
+  if (!FISH) return t.skip('fish is not installed, so the fish half of this test did not run');
+  assert.deepEqual(wordsIn(FISH, line), want, 'fish');
+});
+
+test('the master start line refuses a settings path with a backslash', () => {
+  assert.throws(() => masterStartLine('/cfg\\x/onscope/master-settings.json'), /backslash/);
 });
 
 // A home with master settings for the folder `desk`, written by worker.mjs itself.
@@ -41,9 +63,9 @@ function setup() {
   return { env, desk, data, file, settings: () => JSON.parse(readFileSync(file, 'utf8')) };
 }
 const start = (s, cwd, env = {}) => {
-  const res = run('scripts/session-start.mjs', { env: { ...s.env, ...env }, cwd, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sid', cwd }) });
+  const res = run('skills/master/scripts/master-start.mjs', { env: { ...s.env, ...env }, cwd, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sid', cwd }) });
   assert.equal(res.code, 0, res.stderr);
-  return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  return contextOf(res.stdout);
 };
 
 test('a plain session in the master folder is told to open the master with --open; elsewhere nothing is said', () => {
@@ -111,7 +133,7 @@ test('a master restored with an older settings copy is told so, though the setti
   const claude = join(s.env.HOME, 'bin', 'claude');
   rmSync(claude);
   symlinkSync(process.execPath, claude);
-  const hook = join(ROOT, 'scripts', 'session-start.mjs');
+  const hook = join(ROOT, 'skills', 'master', 'scripts', 'master-start.mjs');
   const parent = `require('child_process').spawnSync(process.execPath,[process.env.HOOK],{stdio:'inherit'})`;
   const under = (settings) => {
     const res = spawnSync(claude, ['-e', parent, '--', '--settings', settings], {
@@ -121,7 +143,7 @@ test('a master restored with an older settings copy is told so, though the setti
       input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'resume', session_id: 'sid', cwd: s.desk }),
     });
     assert.equal(res.status, 0, res.stderr);
-    return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+    return contextOf(res.stdout);
   };
   const ctx = under(copy);
   assert.match(ctx, /started with settings from another onscope version/);
@@ -186,13 +208,13 @@ test('one master restart after an update: --self writes the installed version\'s
   symlinkSync(process.execPath, claude);
   const parent = `require('child_process').spawnSync(process.execPath,[process.env.HOOK],{stdio:'inherit'})`;
   const res = spawnSync(claude, ['-e', parent, '--', '--settings', s.file], {
-    env: { ...s.env, ...fresh.env, HOOK: join(installed, 'scripts', 'session-start.mjs'), CLAUDE_PLUGIN_ROOT: installed },
+    env: { ...s.env, ...fresh.env, HOOK: join(installed, 'skills', 'master', 'scripts', 'master-start.mjs'), CLAUDE_PLUGIN_ROOT: installed },
     cwd: s.desk,
     encoding: 'utf8',
     input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'resume', session_id: 'sid', cwd: s.desk }),
   });
   assert.equal(res.status, 0, res.stderr);
-  const ctx = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  const ctx = contextOf(res.stdout);
   assert.doesNotMatch(ctx, /rewritten|another onscope version|master can be restarted/);
   assert.deepEqual(s.settings(), fresh);
 });

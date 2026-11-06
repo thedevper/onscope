@@ -1,6 +1,6 @@
-// The line that starts a master session (skills/master), shared by worker.mjs --master-settings and /setup.
-// Its one import is ./quote.mjs, which has none: the secret-scan hook loads setup.mjs (through
-// safety.mjs), and its load chain stays out of skills/.
+// The line that starts a master session (skills/master), shared by worker.mjs --master-settings, restart.mjs and
+// the master pane. A master file: the core never imports it (tests/core-imports.test.mjs). Its one import is
+// ./quote.mjs, which has none, so the pane can load it too.
 import { quote } from './quote.mjs';
 
 export { quote };
