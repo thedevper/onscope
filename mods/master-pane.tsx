@@ -114,8 +114,13 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // queued: no session was found at the press; the answer waits here, shown as ยังไม่ถึง, and the poll sends it once
 // the worker shows up again (deliverQueued).
 // bg: a background worker's session, woken with the answer (seen at once: the wake is the delivery, no transcript
-// is read for it). held: kept (queued) because that worker was busy; the poll sends it once it is idle.
-type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; bg?: string; cwd?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number; queued?: boolean; held?: boolean; open?: boolean }
+// is read for it). held: kept (queued) because that worker was busy; the poll sends it once it is idle. Only an
+// approval is held so: any other answer to a busy background worker goes at once as a cross-session message (peer),
+// looked for in its transcript like a typed one (owner 2026-11-06: a worker busy 17 minutes held its answer).
+// approval: a kept answer carries an [อนุมัติ] one (only a user-role message carries an approval, so it waits for
+// stop-then-wake); false when it carries none. One kept by an older pane has no flag and counts as an approval.
+type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; bg?: string; cwd?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean }
+const keptApproval = (s: Sent | undefined) => s?.approval !== false
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
 type Looks = Map<string, { at: number; misses: number }>
@@ -805,7 +810,8 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         const hasAnswer = async (id: string | undefined, dir: string | undefined, since: number) => {
           const path = transcriptFile(D, id, dir)
           const tail = path ? await run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], 5_000) : undefined
-          return tail?.exitCode === 0 && delivered(tail.stdout, { text, at: since }) !== undefined
+          // A wake is a user message: a cross-session message of the same words never confirms it.
+          return tail?.exitCode === 0 && delivered(tail.stdout, { text, at: since }, false) !== undefined
         }
         const r = await stopAndWake(run, claude, session, text, {
           pause,
@@ -1034,6 +1040,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const lines = batch.map((x, i) => `${i + 1}. ${one(x, answerOf(x))}`).join(' ;; ')
   const said = partial ? `${PARTIAL} (${batch.length}/${unsent.length}) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: ${lines}` : batch.length > 1 ? `คำตอบทุกข้อ (${batch.length}): ${lines}` : one(batch[0]!, answerOf(batch[0]!))
   const keys = batch.map(keyOf)
+  const approval = batch.some(x => Boolean(x.approval))
   // An answer is the owner's own message in the worker's own session: Claude Code labels a message sent across
   // sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So it is typed into the
   // worker's prompt box and Enter pressed there, in the background: the owner stays in the master (owner
@@ -1041,12 +1048,12 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // over; then nothing is sent and the choice is copied.
   const { where: at, found, agent, doubt } = await findWorker($, q.worker)
   const target = targetAt($, at)
-  const { outcome, text } = await sendAnswer($, q.worker, keys, said, at, target, agent)
+  const { outcome, text, peer, peerFailed } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval)
   if (at && pastedIn(outcome)) {
     for (const k of keys) drafts.delete(k)
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, outcome === 'sent' ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
+    toast($, peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : outcome === 'sent' ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
   // No session found, or a background worker busy (or its wake failed and can be tried again): the answer is kept,
@@ -1057,14 +1064,19 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const held = outcome === 'busy' || open
   if ((held || (outcome === 'unreached' && (!found || at?.bg))) && !q.loose) {
     const now = await $.clock.now()
+    // from: where the transcript ended when it was kept, so the dedupe reads on from there however long it waits.
+    const from = await transcriptSize($, q.worker, agent)
     for (const k of keys) {
-      answered.set(k, { text: said, at: now, seen: false, queued: true, ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at?.bg ? { bg: at.bg } : {}) })
+      answered.set(k, { text: said, at: now, seen: false, queued: true, approval, ...(from !== undefined ? { from } : {}), ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at?.bg ? { bg: at.bg } : {}) })
       drafts.delete(k)
     }
-    await note($, 'answer.queued', { worker: q.worker, text: said, ...(held ? { held } : {}), ...(open ? { open } : {}) })
+    if (peerFailed) wakeBackoff.set(q.worker, { at: goodPolls + 1, misses: 1 })
+    await note($, 'answer.queued', { worker: q.worker, text: said, ...(held ? { held } : {}), ...(open ? { open } : {}), approval })
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, held || at?.bg
+    toast($, peerFailed
+      ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ เก็บไว้แล้ว จะลองส่งอีกเอง หรือส่งเมื่อมันว่าง`
+      : held || at?.bg
       ? `onscope: เก็บคำตอบไว้แล้ว ${keptWhy(q.worker, { held, open, bg: at?.bg })}`
       : `onscope: ยังหา session ของ ${q.worker} ไม่เจอ${doubt ? ' (มี session อื่นอยู่ในชื่อหรือโฟลเดอร์ของมัน แต่ไม่แน่ใจว่าเป็นตัวเดียวกัน จึงไม่ส่งให้)' : ''} เก็บคำตอบไว้แล้ว จะส่งให้เองเมื่อ ${q.worker} กลับมา`)
     return
@@ -1078,32 +1090,56 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
 // `keys`, to be looked for in the transcript. A press and a queued answer's later send both go through here.
 // still: for a kept answer, whether a key is still kept (not dropped with ทิ้ง meanwhile): read right before the send,
 // which sends nothing when none is ('dropped'), and again after it, so a dropped key is never written back.
-async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean) {
+// A background worker that is busy gets an answer with no approval in it at once by a cross-session message (peerSend),
+// which reaches a busy session in order (spike 1g): the brief takes the master's message as the owner's instruction.
+// An approval waits for stop-then-wake: only a user-role message carries one, and a peer's never does.
+async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean, approval = true) {
   const text = target ? target.fit(said) : said
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const from = target && !at?.bg ? await transcriptSize($, worker, agent) : undefined
+  let from = target && !at?.bg ? await transcriptSize($, worker, agent) : undefined
   if (still && !keys.some(still)) {
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome: 'dropped', text })
     return { outcome: 'dropped' as const, text }
   }
-  const outcome: Outcome = target ? await target.send(text) : 'unreached'
+  let outcome: Outcome = target ? await target.send(text) : 'unreached'
   await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
+  let peer = false
+  let peerFailed = false
+  // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
+  if (outcome === 'busy' && at?.bg && !approval && !waking.has(at.bg) && (!still || keys.some(still))) {
+    from = await transcriptSize($, worker, agent)
+    const r = await peerSend($, at.bg, text)
+    await note($, 'delivery', { what: 'answer', ...logged, worker, method: 'peer', outcome: r.isDelivered ? 'sent' : 'unreached', text, ...(r.reason ? { reason: r.reason } : {}) })
+    if (r.isDelivered) {
+      outcome = 'sent'
+      peer = true
+    } else peerFailed = true
+  }
   const done = await $.clock.now()
-  if (at && pastedIn(outcome)) for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, ...at, ...(at.bg ? { seen: true, landed: done } : outcome === 'sent' ? {} : { seen: false }) })
-  return { outcome, text }
+  // A peer message is queued at the worker, not yet read: looked for in its transcript (no automatic Enter: no box).
+  const state: Partial<Sent> = peer ? { peer } : at?.bg ? { seen: true, landed: done } : outcome === 'sent' ? {} : { seen: false }
+  if (at && pastedIn(outcome)) for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, ...at, ...state, approval })
+  return { outcome, text, peer, peerFailed }
+}
+
+// The answer as a cross-session message to a background session, from the pane (the master's own session).
+type PeerSent = { isDelivered: boolean; reason?: string }
+async function peerSend($: EngineInterface, session: string, text: string): Promise<PeerSent> {
+  return $.session.send({ to: { sessionId: session }, text }).catch((err: unknown) => ({ isDelivered: false, reason: err instanceof Error ? err.message : String(err) }))
 }
 
 // Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
 // queued while the worker was busy (a queued one is written at once as an enqueue), as the whole message
 // stamped since `at` (read before the paste). A tool result that
 // quotes it (the worker reading its thread, whose choices hold the same words) does not count.
-// The time of the entry that holds it, or undefined.
-function delivered(tail: string | null | undefined, s: Sent): number | undefined {
+// The time of the entry that holds it, or undefined. peers: false leaves cross-session messages out (an approval is
+// never carried by one, so another session's message of the same words must not count as it).
+function delivered(tail: string | null | undefined, s: Pick<Sent, 'text' | 'at'>, peers = true): number | undefined {
   if (!tail) return undefined
   const raw = JSON.stringify(s.text.trim()).slice(1, -1) // as the transcript's JSON writes it
   for (const line of tail.split('\n')) {
     if (!line.includes(raw)) continue
-    let e: { type?: string; operation?: string; timestamp?: string; content?: unknown; message?: { content?: unknown } }
+    let e: { type?: string; operation?: string; timestamp?: string; content?: unknown; message?: { content?: unknown }; origin?: { body?: unknown } }
     try {
       e = JSON.parse(line)
     } catch {
@@ -1112,7 +1148,12 @@ function delivered(tail: string | null | undefined, s: Sent): number | undefined
     const stamped = Date.parse(e.timestamp ?? '')
     if (!(stamped >= s.at)) continue
     const c = e.type === 'queue-operation' && e.operation === 'enqueue' ? e.content : e.type === 'user' ? e.message?.content : undefined
-    const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
+    const whole = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
+    // A cross-session message (peerSend) is the origin's body, or the text inside its envelope (preamble and trailer
+    // around it, tests/fixtures/real/peer-message.ts).
+    const peer = peerBody(e.origin, whole)
+    if (peer !== undefined && !peers) continue
+    const text = peer ?? whole
     // A long paste is kept wrapped: `<pasted_content id="…">\n…\n</pasted_content id="…">` (a queued one is not).
     const unwrapped = text.trim().replace(/^<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">$/, '$1')
     if (unwrapped.trim() === s.text.trim()) return stamped // the whole message: a bare `push` is not `ไม่ push`
@@ -1137,7 +1178,7 @@ async function lookNow($: EngineInterface): Promise<boolean> {
   // one. Each worker's tail is read once, all at the same time.
   const due = [ANSWERS, REPLIES].flatMap(t => [...t.sent].flatMap(([k, s]) => {
     const last = t.looks.get(k)
-    const early = !s.auto && !last && now - s.at >= AUTO_MS
+    const early = !s.auto && !s.peer && !last && now - s.at >= AUTO_MS // a peer message has no box to press Enter in
     const regular = now - (last?.at ?? s.at) >= (last ? lookGap(last.misses) : STUCK_MS)
     // A dropped @worker reply is not looked for any more (it stays in the store for คืนที่ทิ้งไว้).
     const gaveUp = t === REPLIES && dropped(`reply\n${k}`, s.at)
@@ -1154,7 +1195,7 @@ async function lookNow($: EngineInterface): Promise<boolean> {
   const pressed = new Set<string>() // a combined answer is one message under several keys: one Enter for it
   for (const { t, k, s, last, early, worker } of due) {
     const tail = read[tails.get(worker)!]
-    const landed = delivered(tail, s)
+    const landed = delivered(tail, s, s.approval !== true) // an approval only as a user message
     const seen = landed !== undefined
     await note($, 'transcript.check', { what: t === ANSWERS ? 'answer' : 'reply', worker, text: s.text, found: seen, transcript: tail === null ? 'no running session' : tail === undefined ? 'unreadable' : 'read', early, misses: seen ? 0 : (last?.misses ?? 0) + (early ? 0 : 1) })
     // The early look never shows the question again, and its Enter is not waited for: a Terminal tab can take
@@ -1186,6 +1227,7 @@ async function lookNow($: EngineInterface): Promise<boolean> {
 const delivering = new Set<string>()
 let lastSurface: RenderSurface = 'terminal' // where the pane was last drawn: a copy from the poll goes there
 const queuedTried = new Map<string, number>() // worker -> the good poll its queued answers were last tried at
+const dedupeAt = new Map<string, number>() // worker -> its transcript's size when last read for kept answers, none found
 async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll' | 'resend'): Promise<boolean> {
   if (delivering.has(worker)) return false
   delivering.add(worker)
@@ -1195,12 +1237,30 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
     if (!waiting().length) return false
     const { where: at, found, agent } = await findWorker($, worker)
     const target = targetAt($, at)
+    // Dedupe: an answer already in the worker's transcript since it was kept (it reached the worker another way, or a
+    // send whose result was lost) is marked delivered and not sent again. Read again only once the transcript grew.
+    const size = await transcriptSize($, worker, agent)
+    const froms = waiting().map(([, s]) => s.from)
+    const from = froms.every(f => f !== undefined) ? Math.min(...(froms as number[])) : undefined
+    const tail = size !== undefined && dedupeAt.get(worker) === size ? undefined : await transcriptTail($, worker, from, agent)
     let sent = 0
+    let landedHere = false
+    let waits: { why: string; since: number } | undefined
     for (const text of new Set(waiting().map(([, s]) => s.text))) {
       const keys = waiting().filter(([, s]) => s.text === text).map(([k]) => k)
       if (!keys.length) continue
-      const { outcome } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text)
+      const since = Math.min(...keys.map(k => answered.get(k)!.at))
+      const approval = keys.some(k => keptApproval(answered.get(k)))
+      const landed = delivered(tail, { text, at: since }, !approval)
+      if (landed !== undefined) {
+        for (const k of keys) answered.set(k, { ...answered.get(k)!, queued: undefined, held: undefined, open: undefined, seen: true, landed })
+        await note($, 'delivery', { what: 'answer', queued: true, trigger, worker, method: methodOf(at), outcome: 'already there', text })
+        landedHere = true
+        continue
+      }
+      const { outcome, peerFailed } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval)
       if (outcome === 'dropped') continue
+      if ((outcome === 'busy' || outcome === 'open') && !waits) waits = { why: keptWhy(worker, { held: true, open: outcome === 'open' }), since }
       if (at && pastedIn(outcome)) (sent++, wakeBackoff.delete(worker))
       else if (outcome === 'busy' || outcome === 'open' || (at?.bg && outcome === 'unreached')) {
         // A background worker busy again or open in a terminal, or a wake to try again: still kept, tried at a later poll.
@@ -1208,7 +1268,8 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
           const s = answered.get(k)
           if (s?.queued) answered.set(k, { ...s, held: outcome !== 'unreached' || undefined, open: outcome === 'open' || undefined, ...(at?.bg ? { bg: at.bg } : {}) })
         }
-        if (outcome === 'unreached') {
+        // A failed wake, or a cross-session message refused: tried again after fewer and fewer listings.
+        if (outcome === 'unreached' || peerFailed) {
           const misses = (wakeBackoff.get(worker)?.misses ?? 0) + 1
           wakeBackoff.set(worker, { at: goodPolls + Math.min(32, 2 ** (misses - 1)), misses })
         }
@@ -1223,10 +1284,14 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
         toast($, `onscope: ${outcome === 'unreached' ? why : `ใส่คำตอบที่ค้างไว้ในช่องพิมพ์ของ ${worker} ไม่ได้ (${why})`}${copied.isCopied ? ' คัดลอกคำตอบที่ค้างไว้แล้ว วางแล้วกด Enter ที่ worker' : ` พิมพ์เองที่ worker: ${text}`}`)
       }
     }
-    if (sent) {
+    if (size !== undefined && tail !== undefined && !landedHere) dedupeAt.set(worker, size)
+    if (sent || landedHere) {
       await keepAnswers($)
       $.ui.invalidate('ui.render')
-      toast($, `onscope: ส่งคำตอบที่ค้างไว้ให้ ${worker} แล้ว`)
+      toast($, sent ? `onscope: ส่งคำตอบที่ค้างไว้ให้ ${worker} แล้ว` : `onscope: คำตอบที่ค้างไว้ถึง ${worker} แล้ว ไม่ส่งซ้ำ`)
+    } else if (trigger === 'resend' && waits) {
+      // ส่งซ้ำ on a held answer (an approval to a busy worker): it says why it waits, never a silent press.
+      toast($, `onscope: ยังไม่ส่ง เก็บไว้ตั้งแต่ ${clock(waits.since)} เพราะ ${waits.why}${waiting().some(([, s]) => keptApproval(s)) ? ' (คำตอบอนุมัติต้องรอ worker ว่างก่อน)' : ''}`)
     } else if (trigger === 'resend' && !found) toast($, `onscope: ยังหา session ของ ${worker} ไม่เจอ คำตอบยังเก็บไว้ จะส่งให้เองเมื่อ ${worker} กลับมา`)
     return sent > 0
   } finally {
@@ -1237,10 +1302,11 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
 // ทิ้ง on a queued answer: it is not sent, and its question can be answered again.
 async function dropQueued($: EngineInterface, key: string) {
   const s = answered.get(key)
-  if (!s?.queued) return
+  if (!s?.queued && !s?.peer) return
   const worker = workerOf(key)
-  for (const [k, v] of [...answered]) if (v.queued && v.text === s.text && workerOf(k) === worker) forget(ANSWERS, k)
-  await note($, 'answer.unqueued', { worker, text: s.text })
+  for (const [k, v] of [...answered]) if ((v.queued || v.peer) && !v.seen && v.text === s.text && workerOf(k) === worker) forget(ANSWERS, k)
+  await note($, 'answer.unqueued', { worker, text: s.text, ...(s.peer ? { peer: true } : {}) })
+  if (s.peer) toast($, `onscope: ตอบข้อนี้ใหม่ได้แล้ว ข้อความเดิมส่งถึง ${worker} ไปแล้วและถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอกในคำตอบใหม่ว่าใช้แทนข้อเดิม`)
   await keepAnswers($)
   $.ui.invalidate('ui.render')
 }
@@ -1248,6 +1314,12 @@ async function dropQueued($: EngineInterface, key: string) {
 // Enter again in the worker's prompt: a hook there (cache-tax asks for a second send) can hold the first.
 async function resend($: EngineInterface, key: string, worker: string, t: Track = ANSWERS) {
   const s = t.sent.get(key)
+  // A cross-session message is queued at the worker already: a second one would reach it twice.
+  if (s?.peer) {
+    await note($, 'delivery', { what: 'resend', worker, method: 'peer', outcome: 'not sent again', text: s.text })
+    toast($, `onscope: ส่งคำตอบเป็นข้อความถึง ${worker} ไปแล้วเมื่อ ${clock(s.at)} รอมันอ่าน จึงไม่ส่งซ้ำ`)
+    return
+  }
   // A tty is reused once its session ends: Enter goes only to the tty the worker's live session holds now.
   const still = s?.tty ? (await locateWorker($, worker))?.tty === s.tty : true
   const pressed = Boolean(s && still && (await targetAt($, s)?.enter()))
@@ -1399,8 +1471,8 @@ async function transcriptSize($: EngineInterface, worker: string, agent?: Agent)
 }
 // The transcript from byte `from` on (SINCE_BYTES at most), or its last TAIL_BYTES: null with no running
 // session, undefined with no transcript.
-async function transcriptTail($: EngineInterface, worker: string, from?: number): Promise<string | null | undefined> {
-  const path = await transcriptPath($, worker)
+async function transcriptTail($: EngineInterface, worker: string, from?: number, agent?: Agent): Promise<string | null | undefined> {
+  const path = await transcriptPath($, worker, agent)
   if (path === null) return null
   const argv = from === undefined || !Number.isInteger(from) || from < 0
     ? ['/usr/bin/tail', '-c', String(TAIL_BYTES), path]
@@ -1936,13 +2008,15 @@ async function tickNow($: EngineInterface) {
   }
   await lookForAnswers($)
   // Queued answers: tried once per good listing, only when the worker's session shows in it; a background worker's
-  // when it shows idle, or not at all (stopped: the answer wakes it).
+  // when it shows idle, or not at all (stopped: the answer wakes it), or busy with an answer that is no approval (a
+  // cross-session message reaches it now).
   for (const worker of new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))) {
     if (queuedTried.get(worker) === goodPolls || delivering.has(worker) || (wakeBackoff.get(worker)?.at ?? 0) > goodPolls) continue
     queuedTried.set(worker, goodPolls)
     const f = await liveAgent($, worker)
     const own = f?.agent?.sessionId === f?.entry?.session ? f?.agent : undefined // a background worker's own session only
-    if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own)) : f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
+    const peerable = [...answered].some(([k, v]) => v.queued && workerOf(k) === worker && !keptApproval(v))
+    if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
   const lost = [...replies].filter(([k, r]) => r.seen === false && !dropped(`reply\n${k}`, r.at)).length
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
@@ -2000,13 +2074,15 @@ const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
 // the envelope is looked for anywhere in it only when the origin has none.
 type PeerOrigin = { name?: unknown; body?: unknown; verifiedPeerPid?: unknown }
 const ENVELOPE = /<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/
+// A peer message's body: the origin's, else the text inside its envelope; undefined when it is no peer message.
+const peerBody = (origin: { body?: unknown } | undefined, text: string) => (typeof origin?.body === 'string' ? origin.body : ENVELOPE.exec(text)?.[2])
 let registry: Worker[] | undefined // workers.json as the last poll (or the first message) read it
 async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next<'session.receive'>) {
   if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
   const o = e.origin as PeerOrigin
   const wrap = ENVELOPE.exec(e.text)
   const sender = typeof o.name === 'string' && o.name ? o.name : wrap?.[1]
-  const body = typeof o.body === 'string' ? o.body : wrap?.[2] ?? ''
+  const body = peerBody(o, e.text) ?? ''
   const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
   const line = found?.[1]
   if (!sender || !WORKER_NAME.test(sender)) return next(e)
@@ -2347,6 +2423,7 @@ export const register: Register = on => {
       const like = suggested(q)
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
+      const peered = answered.get(key)?.peer === true
       const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : queued ? 'answer-queued' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
@@ -2370,10 +2447,16 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? (keptWhy(q.worker, answered.get(key) ?? {})) : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? (keptWhy(q.worker, answered.get(key) ?? {})) : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            {/* One ทิ้ง per item (the question's, below): a kept answer's own discard is ยกเลิกคำตอบ, which drops the
+                answer and lets the question be answered again (owner 2026-11-06: two ทิ้ง read as the same). */}
             {queued
-              ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()), chip(`unqueue-${id}`, 'ทิ้ง', onPress($, () => dropQueued($, key)), 'quiet')]
-              : [chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey()), chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
+              ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()), chip(`unqueue-${id}`, 'ยกเลิกคำตอบ', onPress($, () => dropQueued($, key)), 'quiet')]
+              : peered
+                // Sent as a message, not read yet: no second send. ตอบใหม่ lets the question be answered again; the message
+                // already sent cannot be taken back, so the label says so and the worker may get both.
+                ? [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet'), chip(`unqueue-${id}`, 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
+                : [chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey()), chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
           </Box>
         )}
         {sent === undefined && picked !== undefined && (

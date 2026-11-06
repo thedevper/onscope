@@ -3698,6 +3698,7 @@ const BG_WORKERS = () => workers([
   { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
   { name: 'worker-3', kind: 'bg', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
 ] as never)
+const REAL_EVENTS = realEvents.trim().split('\n').map(l => JSON.parse(l))
 const CLAUDE_BIN = { '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW } }
 const IDLE_W3 = { ...AGENTS[1]!, status: 'idle', state: 'done' }
 const bgRuns = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === '/usr/local/bin/claude').map(r => r.slice(1).join(' '))
@@ -3771,25 +3772,137 @@ test('a press answers an idle background worker by stop then wake, never by cmux
   await again.unmount()
 })
 
-test('a busy background worker gets nothing at the press; the answer is held and sent once it is idle', async ($, on) => {
-  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'busy', state: 'done' }] })
+// Held answers (owner 2026-11-06: a worker busy 17 minutes held its answer, and six ส่งซ้ำ did nothing).
+const ASK_PUSH = '[อนุมัติ] push branch ขึ้น origin? [push | ไม่ push]'
+const BUSY_W3 = { ...AGENTS[1]!, status: 'busy', state: 'done' }
+const eventsOfKind = (w: W, kind: string) => eventsOf(w).filter(e => e.kind === kind)
+const realOf = (kind: string) => REAL_EVENTS.find((e: { kind: string }) => e.kind === kind)
+// A cross-session message as a worker's transcript keeps it: a user entry with the peer origin (tests/fixtures/real).
+const peerEntry = (body: string, at: number) => JSON.stringify({ type: 'user', timestamp: new Date(at).toISOString(), origin: { ...realPeer.origin, name: 'onscope-master', body }, message: { role: 'user', content: realPeer.text.replace(realPeer.origin.body, body) } })
+
+test('a busy background worker gets a non-approval answer at once, by a cross-session message, looked for in its transcript', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  // Never stopped mid-job: the answer goes as a message to its session, now.
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.sends.map(x => x.text)).toEqual(['ถ่ายใหม่'])
+  expect(JSON.stringify(w.sends[0]!.to)).toContain('sess-w3')
+  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว.*ถ่ายใหม่/)
+  expect(eventsOfKind(w, 'answer.queued')).toEqual([])
+  // In its transcript (the peer entry): delivered, the question stays away, nothing sent again.
+  w.live.transcript = `${peerEntry('ถ่ายใหม่', NOW + 1)}\n`
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).not.toContain('ยังไม่ถึง')
+  expect(w.sends).toHaveLength(1)
+  expect(eventsOfKind(w, 'transcript.check').at(-1)).toMatchObject({ worker: 'worker-3', found: true })
+  await again.unmount()
+})
+
+test('a peer-sent answer not yet read shows why and offers no ส่งซ้ำ: a second message would reach the worker twice', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  w.live.transcript = ''
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).toContain('ส่งเป็นข้อความไปแล้ว รอ worker อ่าน')
+  expect(await again.findAll({ key: 'resend-worker-3' })).toHaveLength(0)
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.sends).toHaveLength(1)
+  // Never read (the worker died, say): ยกเลิกคำตอบ drops it, and the question can be answered again.
+  await again.press({ key: 'unqueue-worker-3' })
+  expect(await again.findAll({ key: 'ans-worker-3-1' })).toHaveLength(1)
+  await again.unmount()
+})
+
+test('a refused cross-session message keeps the answer held, to be tried again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3], undelivered: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.sends).toHaveLength(1)
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง worker-3 ไม่สำเร็จ เก็บไว้แล้ว/)
+  await w.clock.advance(1_000) // the event log is written by the poll
+  expect(eventsOfKind(w, 'delivery').find(e => e.method === 'peer')).toMatchObject({ outcome: 'unreached', reason: 'gone' })
+  // Idle later: stop-then-wake sends it, once.
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 6; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  await ui.unmount()
+})
+
+test('an approval to a busy background worker waits for stop-then-wake; ส่งซ้ำ says why it waits; one ทิ้ง per item', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.live.stops).toEqual([])
   expect(w.live.wakes).toEqual([])
+  expect(w.sends).toEqual([]) // a peer's message never carries an approval
   expect(w.toasts.at(-1)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)
   await ui.unmount()
   ui = await $.ui.mount(pane('terminal'))
   expect(await texts(ui)).toContain('worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง')
+  // The item draws one ทิ้ง (the question's); the held answer's own discard reads ยกเลิกคำตอบ.
+  const labels = (await ui.findAll({ type: 'Button' })).map(b => b.props.label)
+  expect(labels.filter(l => l === 'ทิ้ง')).toHaveLength(1)
+  expect(labels).toContain('ยกเลิกคำตอบ')
+  // ส่งซ้ำ while held: a toast says since when and why, every press.
+  for (let i = 0; i < 2; i++) {
+    const before = w.toasts.length
+    await ui.press({ key: 'resend-worker-3' })
+    expect(w.toasts.length).toBe(before + 1)
+    expect(w.toasts.at(-1)).toMatch(/ยังไม่ส่ง เก็บไว้ตั้งแต่ 10:15 เพราะ worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง \(คำตอบอนุมัติต้องรอ worker ว่างก่อน\)/)
+  }
   await ui.unmount()
-  // Still busy for a few polls: nothing stopped, nothing woken.
+  // Still busy for a few polls: nothing stopped, woken or messaged.
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.stops).toEqual([])
+  expect(w.sends).toEqual([])
   w.live.agents = [AGENTS[0], IDLE_W3]
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
   expect(w.toasts.some(t => /ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/.test(t))).toBe(true)
+  // The event lines keep the shape the real log has (tests/fixtures/real/pane-events.ts): answer.queued, delivery busy.
+  const keys = (o: object | undefined) => Object.keys(o ?? {}).sort()
+  expect(keys(eventsOfKind(w, 'answer.queued')[0])).toEqual(keys({ ...(realOf('answer.queued') as object), approval: true }))
+  const busy = eventsOfKind(w, 'delivery').find(e => e.outcome === 'busy' && e.trigger === 'resend')
+  expect(keys(busy)).toEqual(keys(realOf('delivery')))
+})
+
+test('dedupe: a held approval is never counted as delivered by a cross-session message of the same words', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  w.live.transcript = `${peerEntry('ไม่ push', NOW + 1_000)}\n`
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
+  await ui.unmount()
+})
+
+test('dedupe: a held answer already in the worker transcript is marked delivered and never sent again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  // It reached the worker another way (the master passed it on) before the worker went idle.
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 1_000).toISOString(), message: { role: 'user', content: 'ไม่ push' } })}\n`
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'delivery').some(e => e.outcome === 'already there')).toBe(true)
+  expect(w.toasts.some(t => /คำตอบที่ค้างไว้ถึง worker-3 แล้ว ไม่ส่งซ้ำ/.test(t))).toBe(true)
+  await ui.unmount()
 })
 
 test('a stopped background worker (not listed) is woken with the answer directly, nothing to stop', async ($, on) => {
@@ -3869,8 +3982,19 @@ test('a stopped background worker is never answered through another session foun
   await ui.unmount()
 })
 
-test('a background worker waiting for input is woken with the answer; one waiting on a permission prompt holds it', async ($, on) => {
+test('a background worker waiting on a permission prompt is never stopped: a non-approval answer goes as a message, no wake', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'waiting', waitingFor: 'permission prompt' }] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.sends.map(x => x.text)).toEqual(['ถ่ายใหม่'])
+  await ui.unmount()
+})
+
+test('a background worker waiting for input is woken with the answer; one waiting on a permission prompt holds an approval', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'waiting', waitingFor: 'permission prompt' }] })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
@@ -3878,7 +4002,7 @@ test('a background worker waiting for input is woken with the answer; one waitin
   w.live.agents = [AGENTS[0], { ...AGENTS[1]!, status: 'waiting', waitingFor: 'input needed' }]
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.stops).toEqual(['a2'])
-  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
   await ui.unmount()
 })
 
@@ -4213,6 +4337,6 @@ test('รายงานปัญหา (r) carries real pane-events.jsonl lines
   const path = Object.keys(w.files).find(p => p.startsWith(`${DATA}/incidents/`))!
   const f = w.files[path]!
   const inc = JSON.parse('text' in f ? f.text : '{}')
-  const lines = realEvents.trim().split('\n').map(l => JSON.parse(l))
+  const lines = REAL_EVENTS
   expect(inc.events.slice(0, lines.length)).toEqual(lines)
 })

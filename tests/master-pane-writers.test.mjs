@@ -70,8 +70,13 @@ test('master pane lint: the mod gives the model no tool, agent or model call, an
   assert.equal((SRC.match(/\$\.model\.complete\(/g) ?? []).length, 1);
   assert.match(body(SRC, 'suggestMerges'), /\$\.model\.complete\(/);
   for (const src of [SRC.replace('$.model.complete(', ''), LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
-  // No send across sessions: a worker takes it as a peer's word. An answer is typed in the worker's own session.
-  assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 0);
+  // One send across sessions (owner 2026-11-06): peerSend, an answer to a busy background worker, never an approval
+  // (a peer's word never carries one: sendAnswer sends it only when the answer holds no approval). Any other answer is
+  // typed, or woken, in the worker's own session.
+  assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 1);
+  assert.match(body(SRC, 'peerSend'), /\$\.session\.send\(/);
+  assert.equal((SRC.match(/\bpeerSend\(/g) ?? []).length, 2); // its definition and the one call, in sendAnswer
+  assert.match(body(SRC, 'sendAnswer'), /&& !approval &&[\s\S]*peerSend\(/);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.session\./);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.prompt\./);
 });
