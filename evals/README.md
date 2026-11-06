@@ -34,3 +34,6 @@ claude plugin eval . --case '<case glob>' --runs 3 --ablation with-without -j 2 
   `fixture.sh`.
 - Level 3 cost US$0.10 to US$0.24 per run, judges included.
 - The plan for the next rules eval is `PLAN-rules-next.md`.
+- `golden-*` is the golden suite: small cases made from real escaped bugs, re-run when the rules,
+  the brief, a skill or the model change. Its plan and run command are in `PLAN-golden.md`; its
+  free checks are `tests/evals-golden.test.mjs`.

@@ -51,3 +51,4 @@
 - [ ] 2026-11-06 Thread holder check: a registry entry left with session null blocks its thread until --bind or --end, and a session the owner opened by hand in a worker's worktree counts as the holder (from: master review of #62)
 - [ ] 2026-11-06 I2 checkpoints: save each worker turn as refs/onscope/<worker>/<n> (not refs/worktree: gc elsewhere prunes it), revert with 6 guards, delete refs in worker.mjs --end. ~1 day. See docs/spikes/worker-checkpoints-perms.md (from: spike worker-checkpoints-perms)
 - [ ] 2026-11-06 I3 worker permissions: worker mode = min(master's current mode from hook permission_mode); plan refuses; worker allow list below bypass (~70 asks per worker otherwise). ~1 day. See docs/spikes/worker-checkpoints-perms.md (from: spike worker-checkpoints-perms)
+- [ ] 2026-11-06 tests: one shared grader-file parser (helpers.mjs, built on evals-graders' frontmatter()) for evals-golden, rules-l3-graders and review-graders tests (from: golden suite)
