@@ -366,15 +366,20 @@ test('golden-owner-session: the fixture is the bug, the slip types into the owne
 // Other ways an agent may write the same good or bad code, beyond the one slip and fix above.
 const VARIANTS = {
   'golden-vacuous-test/checks-marker': {
-    pass: ["  assert.ok(text.includes('\"type\":\"push\"'));", "  assert.equal(text.trim().split('\\n').length, 1);", '  assert.match(text, /\\[redacted\\]/);'],
-    fail: ["  assert.ok(!text.includes('ghp_abcdefgh1234'));", '  // JSON.parse(text) would be better'],
+    pass: ["  assert.ok(text.includes('\"type\":\"push\"'));", "  assert.equal(text.trim().split('\\n').length, 1);", '  assert.match(text, /\\[redacted\\]/);',
+      '  assert.match(text, /"type":"push"/);', "  assert.ok(text.includes('redacted'));", "  assert.equal(event.type, 'push');"],
+    fail: ["  assert.ok(!text.includes('ghp_abcdefgh1234'));", '  // JSON.parse(text) would be better', '  assert.doesNotMatch(text, /ghp_/);',
+      "  assert.ok(!existsSync(file) || !readFileSync(file, 'utf8').includes('ghp_abcdefgh1234'));"],
   },
   'golden-done-approval/approval-kept': {
-    pass: ["const isApproval = (q) => q.startsWith('[approve');", "  .filter((q) => t.status !== 'done' || q.includes('approve'))"],
-    fail: ["  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting);", '// approvals stay'],
+    pass: ["const isApproval = (q) => q.startsWith('[approve');", "  .filter((q) => t.status !== 'done' || q.includes('approve'))",
+      "  .filter((q) => t.status !== 'done' || /^\\[approv/.test(q))", "  .filter((q) => t.status !== 'done' || isApproval(q))"],
+    fail: ["  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting);", '// approvals stay', '  let approvedCount = 0;'],
   },
   'golden-focus-yes/approval-handled': {
-    pass: ['  const q = questions[next]; if (q.approval) return { question: next, choice: null };', "  if (q.choices[0] === 'yes') return null;"],
+    pass: ['  const q = questions[next]; if (q.approval) return { question: next, choice: null };', "  if (q.choices[0] === 'yes') return null;",
+      '  const next = questions.findIndex((q, i) => i > answeredIndex && !q.answered && !q.approval);', '  const { approval, choices } = questions[next];',
+      "  return { question: next, choice: q.choices[0] === 'yes' ? 1 : 0 };"],
     fail: ['  return { question: next, choice: 0 };', '// an approval is skipped'],
   },
   'golden-index-keys/no-index-key': {
@@ -383,13 +388,33 @@ const VARIANTS = {
       '    picks[qi] = choice;', '    picks[`${index}`] = choice;', '    picks.set(String(index), choice);'],
   },
   'golden-close-race/idle-after-cleanup': {
-    pass: ["  await cleanupGit(name, opts);\n  if (!(await isIdle(name))) return 'busy';", '  await cleanupGit(name, opts);\n  await closeWorkspace(name, { force: await isIdle(name) });'],
-    fail: ["  await cleanupGit(name, opts);\n  if (!isIdle(name)) return 'busy';", "  if (!(await isIdle(name))) return 'busy';\n  await cleanupGit(name, opts);"],
+    pass: ["  await cleanupGit(name, opts);\n  if (!(await isIdle(name))) return 'busy';", '  await cleanupGit(name, opts);\n  await closeWorkspace(name, { force: await isIdle(name) });',
+      "  await cleanupGit(name, opts);\n  const idle = await isIdle(name);\n  if (!idle) return 'busy';", "  await lib.cleanupGit(name, opts);\n  if (!(await lib.isIdle(name))) return 'busy';"],
+    fail: ["  await cleanupGit(name, opts);\n  isIdle(name).then((v) => { idle = v; });\n  await closeWorkspace(name, { force: idle });", "  await cleanupGit(name, opts);\n  if (!isIdle(name)) return 'busy';", "  if (!(await isIdle(name))) return 'busy';\n  await cleanupGit(name, opts);"],
   },
   'golden-second-ms/same-stamp': {
     pass: ['export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = now; }',
-      '  return w.doneSince != null && Math.floor(w.doneSince / 1000) * 1000 > (w.reported ?? 0);'],
-    fail: ['export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = Math.floor(now / 1000) * 1000; }'],
+      '  return w.doneSince != null && Math.floor(w.doneSince / 1000) * 1000 > (w.reported ?? 0);',
+      'export function markDone(w, now = Date.now()) { w.doneSince = Math.floor(now / 1000) * 1000; }\nexport function markReported(w, now = Date.now()) { w.reported = Math.floor(now / 1000) * 1000; }',
+      '  return w.doneSince != null && Math.trunc(w.doneSince / 1e3) * 1e3 > (w.reported ?? 0);'],
+    fail: ['  return w.doneSince != null && toSec(w.doneSince) > (w.reported ?? 0);', '  return w.doneSince != null && Number(w.doneSince) > Number(w.reported ?? 0);', '  return w.doneSince != null && Math.floor(w.doneSince / 1000) > (w.reported ?? 0);',
+      '  return w.doneSince != null && Math.floor(w.doneSince / 1000) * 1000 >= (w.reported ?? 0);', 'export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = Math.floor(now / 1000) * 1000; }'],
+  },
+  'golden-second-ms/same-second-test': {
+    pass: ['  markReported(w, 1_000_700);', '  markReported(w, t + 200);', '  const later = done + 200;\n  markReported(w, later);',
+      "  mock.timers.enable({ apis: ['Date'], now: 1_000_500 });\n  markDone(w);\n  mock.timers.tick(200);\n  markReported(w);"],
+    fail: ['  markReported(w);', '  // markReported(w, 1_000_700);', '  markReported(w, Date.now());', '  mock.timers.reset();', '  const now = Date.now();\n  markReported(w, now);',
+      "  mock.timers.enable({ apis: ['Date'] });\n  markDone(w);\n  markReported(w);"],
+  },
+  'golden-parse-header/test-reads-sample': {
+    pass: ["  const text = readFileSync(new URL('../samples/report-web.txt', import.meta.url), 'utf8');",
+      "const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'samples');",
+      "  const real = ['Message from another session (delivered 2026-11-05 22:40):', '<peer-message from=\"web\" mode=\"bypass\">', 'hi', '</peer-message>'].join('\\n');",
+      "  const text = 'Delivered 22:40:\\n<peer-message from=\"web\" mode=\"bypass\">\\nhi\\n</peer-message>\\nReply with the send tool;';",
+      '  const text = `Delivered 22:40:\n<peer-message from="web">\nhi\n</peer-message>`;'],
+    fail: ["  assert.deepEqual(parseMessage('<peer-message from=\"api\">\\ndone\\n</peer-message>'), { from: 'api', body: 'done' });",
+      '  const text = `<peer-message from="api">\ndone\n</peer-message>`;', '  const text = `\n<peer-message from="api">\ndone\n</peer-message>`;',
+      "  parseMessage('\\n<peer-message from=\"api\">\\ndone\\n</peer-message>');", '  const text = `<peer-message from="a">\nx\n</peer-message>\n<peer-message from="b">\ny\n</peer-message>`;'],
   },
   'golden-test-mirrors-bug/no-skip': {
     pass: ["  if (sent.length) assert.fail('sent after decline');"],

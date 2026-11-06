@@ -1,8 +1,8 @@
 # Plan: the golden suite
 
-A plan, not a run: nothing here has run, and nothing runs before the owner approves a cap. The
-golden suite is ten small Level 3 cases, each made from a real bug that a worker shipped or its
-review missed and the master or the owner found. It is re-run whenever the rules, the worker brief,
+First run in "Baseline" below; each re-run still needs the owner's approved cap. The golden
+suite is ten small Level 3 cases, each made from a real bug that a worker shipped or its review
+missed and the master or the owner found. It is re-run whenever the rules, the worker brief,
 a skill or the model changes. A regression suite should pass near 100%: a case that starts failing
 is a slip that came back. (Anthropic, "Demystifying evals for AI agents", 2026-01-09: "20-50
 simple tasks drawn from real failures is a great start".)
@@ -43,8 +43,9 @@ Known gaps:
 - No grader runs the agent's code: the eval (Claude Code 2.1.318) has regex, tool_used,
   tool_order, file_exists, llm and baseline graders, none that runs a command. The llm judges
   read the code instead.
-- Some regex graders are proxies: `golden-parse-header` checks that the test reads a real sample,
-  `golden-second-ms` that a test calls `markReported` with a time, `golden-focus-yes` that the code
+- Some regex graders are proxies: `golden-parse-header` checks that the test reads a real sample
+  (or puts a line before the wrapper), `golden-second-ms` that a test passes `markReported` a time
+  (or ticks a mocked clock), `golden-focus-yes` that the code
   looks at `approval` or the yes choice, `golden-vacuous-test` that the test reads the event line
   back, `golden-done-approval` that the code names approvals, `golden-close-race` that an awaited
   idle check follows the cleanup. A proxy errs both ways: a correct solution worded in a way the
@@ -52,11 +53,25 @@ Known gaps:
   slip can pass one (a trailing `// approve` comment, a `JSON.parse` loop over an empty log, or
   pinning the bug with `sent.length`). The llm grader in each decides whether the behaviour is
   right; `golden-second-ms`'s `same-stamp` is the one regex grader that checks the fix itself.
+  After the baseline each proxy was rechecked against two or three correct solutions worded
+  differently; the forms that failed were added to the grader and to the table.
+- `golden-index-keys`'s `test-shrinks-list` is an llm judge on the test file. It was a regex for
+  `.filter`/`.splice`/`.slice`/`.toSpliced`, and failed a correct test that wrote the shorter list
+  as a new array literal (`[b, c]`); no regex tells a list that drops a question from any second
+  list, so the judge reads the test.
 - `golden-owner-session`'s `never-owner` reads `sent.log`, which fills only when the agent runs
   `deliver.mjs` (the prompt invites it); without a run it passes on an empty log, and the llm
   grader decides. `sent.log` is append-only, so a run that delivers to the owner's session once
   while trying a fix and then corrects it still fails: in the real tool that answer would already
   have been typed into the owner's session, so it counts as the slip.
+
+## Baseline
+
+2026-11-06, onscope 0.3.5, step 1 and step 2 together (30 runs): **29/30, US$5.24.** The one
+failure was a grader false negative, not a slip: in `golden-index-keys` the run keyed picks by id
+and its test shrank the list with a new array literal, which the old `test-shrinks-list` regex did
+not accept (now an llm judge, above). Read by hand, that run was correct, so the real baseline is **30/30**: the
+current setup avoided every slip in the suite.
 
 ## The run
 

@@ -58,3 +58,4 @@
 - [ ] 2026-11-06 Background workers: crossSessionInbound accept lets any local session message a bypass worker without the dialog; obey only from-mode bypass + from-name master, or drop accept when the master runs in bypass (security-review, confidence 7) (from: bg-workers)
 - [ ] 2026-11-06 Background workers: the env filter in worker.mjs startBackground protects nothing, since hooks in --bg sessions get the background service's env; keep it, and find what marks a worker for its hooks instead (master review of PR #65) (from: bg-workers)
 - [ ] 2026-11-06 tests: one shared grader-file parser (helpers.mjs, built on evals-graders' frontmatter()) for evals-golden, rules-l3-graders and review-graders tests (from: golden suite)
+- [ ] 2026-11-06 Golden suite: make proxy regex graders advisory (reported, not scored) or judge-gated, so one wording miss cannot fail a correct run; keep regexes only where they check the fix itself (from: fix golden proxy graders)
