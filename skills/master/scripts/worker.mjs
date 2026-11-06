@@ -1,6 +1,6 @@
 // Start one onscope worker from a master session, and end it:
-//   node worker.mjs --repo <folder> --name <n> --domain <d> --thread <thread> --destination <text>
-//                   [--type feat|fix|hotfix|release|chore] [--owns <files>] [--check <command>]
+//   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
+//                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--check <command>]
 //                   [--out-of-scope <text>] [--master <session id>] [--dry-run]
 //   node worker.mjs --end <name>        take a worker out of the registry (a background worker's session is
 //                                       stopped first; a terminal worker's stays open)
@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
-import { boundDomains } from '../../map/scripts/store.mjs';
+import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
@@ -134,7 +134,7 @@ function openTerminal(name, cwd, line, focus) {
 
 const { values: o } = parseArgs({
   options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust'].map((k) => [k, { type: 'string' }])
+    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent'].map((k) => [k, { type: 'string' }])
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
   ),
 });
@@ -290,20 +290,49 @@ function liveSessions() {
     return s?.sessionId && (s.kind === 'interactive' || s.kind === 'bg') && Number.isInteger(s.pid) && alive(s.pid) ? [s] : [];
   }).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
 }
-// The registered worker, other than `except`, that holds `thread` while it lives: its session runs, or is
-// still null (its start is under way or was cut off). One session owns a thread (the map), so a second
-// worker on it could only add notes and its questions never reached the pane (2026-11-05).
-// `workers`: the registry's list (read now when not given); the sessions folder is read only when one is on it.
+// Who holds `thread`, other than worker `except` ({ who, worker? }): a registered worker on it while it lives (its
+// session runs, or is still null: its start is under way or was cut off), else the map's owner of the thread when that
+// is the master or any live session. A second worker on a held thread could only add notes and its questions never
+// reached the pane (2026-11-05); one on the master's umbrella thread took it over, and the master's Next was lost (2026-11-06).
 function holderOf(thread, except, workers = readRegistry().workers ?? []) {
   const on = workers.filter((w) => w.name !== except && w.thread && threadId(w.thread) === thread);
-  if (!on.length) return undefined;
-  const live = liveSessions();
+  let live;
+  const sessions = () => (live ??= liveSessions()); // read only when a worker or a map owner is on the thread
+  const w = on.length ? workerHolder(on, sessions()) : undefined;
+  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet: --bind or --end it'})` };
+  const owner = mapOwner(thread);
+  const mine = workers.find((x) => x.name === except)?.session;
+  if (!owner || (mine && sessionSlug(mine) === owner)) return undefined;
+  const s = sessions().find((x) => sessionSlug(x.sessionId) === owner);
+  // The master: the --master session (it runs this start), or a live one a worker records as its master or named as
+  // the master is (--rethread has no --master). An ended master holds nothing.
+  if ((o.master && sessionSlug(o.master) === owner) || (s && (s.name === MASTER_NAME || workers.some((x) => x.master && sessionSlug(x.master) === owner)))) return { who: `the master (session ${owner}${s?.name ? `, ${s.name}` : ''})` };
+  if (s) return { who: `session ${s.name ? `${s.name} (${s.sessionId})` : s.sessionId}, which owns it in the map` };
+  return undefined;
+}
+// The map's owner session of a thread (its file's `owner:`), '' when no thread file has that id. Thread ids are
+// one namespace across domains (the pane matches `id:`), so every domain's threads/<name>.md is read.
+function mapOwner(thread) {
+  const name = quiet(() => checkName(thread.slice('thread:'.length)), ''); // '': no map thread can have this id
+  for (const d of name ? quiet(() => listDomains(), []) : []) {
+    const fm = frontmatter(readText(join(domainDir(d), 'threads', `${name}.md`)));
+    if (fm.id === thread && typeof fm.owner === 'string' && fm.owner) return fm.owner;
+  }
+  return '';
+}
+function workerHolder(on, live) {
   // A session resumed under a new id is still known by its worktree (as restart.mjs's workerOf does).
   // A background worker with its session holds it while stopped too: it is stopped between answers by design, and its
   // next answer wakes it on that same thread.
   return on.find((w) => !w.session || (w.kind === 'bg' && w.session) || live.some((s) => s.sessionId === w.session || (w.worktree && s.cwd && sameDir(s.cwd, real(w.worktree)))));
 }
-const held = (thread, w) => `${thread} is held by worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet: --bind or --end it'}); a second worker there could only add notes, and its questions would never reach the pane. Give this one its own --thread, or move ${w.name} with --rethread ${w.name} --thread <thread>`;
+// One line: the holder, and the way out (`way`).
+const held = (thread, h, way) => `${thread} is held by ${h.who}; a second session there could only add notes, and its questions would never reach the pane. ${way}${h.worker ? `, or move ${h.worker.name} with --rethread ${h.worker.name} --thread <thread>` : ''}`;
+
+const startWay = (thread, name) => (thread === threadId(name) ? `Give ${name} another --thread, or end that session first` : `Start ${name} on its own thread: --thread ${name} --parent ${thread}`);
+const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} another --thread, or end that session first` : `Move ${name} to its own thread instead: --rethread ${name} --thread ${name}`);
+// The brief's Thread line: the id, then its parent when it has one (--rethread keeps what follows the id).
+const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, read that too)` : thread);
 
 const sameDir = (a, b) => {
   try {
@@ -388,7 +417,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        name: w.name, master: MASTER_NAME, thread: w.thread, owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
+        name: w.name, master: MASTER_NAME, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -413,10 +442,10 @@ try {
     const was = w.thread && threadId(w.thread);
     if (was === thread) fail(`${w.name} is on ${thread} already`);
     const h = holderOf(thread, w.name);
-    if (h) fail(held(thread, h));
+    if (h) fail(held(thread, h, moveWay(thread, w.name)));
     updateRegistry((ws) => {
       const again = holderOf(thread, w.name, ws); // under the lock, as a start checks again
-      if (again) throw new Error(held(thread, again));
+      if (again) throw new Error(held(thread, again, moveWay(thread, w.name)));
       if (!ws.some((x) => x.name === w.name)) throw new Error(`no worker named ${w.name}`);
       return ws.map((x) => (x.name === w.name ? { ...x, thread } : x));
     });
@@ -449,14 +478,20 @@ try {
   }
   if (o.trust !== undefined && (o.repo !== undefined || o.name !== undefined)) fail('--trust takes only the folder; start the worker without it');
   if (o.trust === undefined) {
-    for (const k of ['repo', 'name', 'domain', 'thread', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
+    for (const k of ['repo', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
     if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
     if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
     o.owns = ownsOf(o.owns);
-    o.thread = threadId(o.thread.trim());
+    // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
+    o.thread = threadId(o.thread?.trim() || o.name);
+    if (o.parent !== undefined) {
+      o.parent = threadId(o.parent.trim());
+      if (!quiet(() => checkName(o.parent.slice('thread:'.length)), '')) fail('--parent must be a map thread id, such as thread:umbrella (letters, digits, . _ - only)');
+      if (o.parent === o.thread) fail(`--parent is the worker's own thread (${o.thread})`);
+    }
     const h = holderOf(o.thread);
-    if (h) fail(held(o.thread, h));
+    if (h) fail(held(o.thread, h, startWay(o.thread, o.name)));
   }
 } catch (err) {
   fail(err.message);
@@ -502,7 +537,7 @@ if (o.trust !== undefined) {
 // Every worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it.
 const branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
-const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: o.thread, repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
+const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
@@ -518,7 +553,7 @@ const bgArgs = ['--bg', ...args.slice(0, 2), '--settings', workerSettings, ...ar
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = terminal ? claudeLine(need('claude'), args) : claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, ...(terminal ? {} : { kind: 'bg' }), session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
+const entry = { name: o.name, ...(terminal ? {} : { kind: 'bg' }), session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -550,6 +585,14 @@ function startBackground() {
   throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
 }
 
+// The parent link in the worker's thread, once the worker is bound: a map.mjs note, which leaves the thread's owner
+// unset for the worker's first write. Not written: the start stands and says so (its brief names the parent too).
+function linkParent() {
+  const name = o.thread.slice('thread:'.length);
+  const r = spawnSync(process.execPath, [MAP, 'thread', o.domain, name, '--note', `parent: ${o.parent} (this worker's part of it; the parent's destination and Next stay its owner's)`], { encoding: 'utf8', timeout: 15000 });
+  return r.status === 0 ? ` Its thread ${o.thread} notes its parent, ${o.parent}.` : ` Note: ${o.thread} could not note its parent (${(r.stderr || r.error?.message || '').trim().split('\n')[0].slice(0, 200)}); its brief names it.`;
+}
+
 let reserved = false;
 let bound = false;
 const drop = () => {
@@ -570,7 +613,7 @@ try {
     if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
     // Checked again under the registry lock: two starts on one thread at once both passed the check above.
     const h = holderOf(o.thread, undefined, ws);
-    if (h) throw new Error(held(o.thread, h));
+    if (h) throw new Error(held(o.thread, h, startWay(o.thread, o.name)));
     return [...ws, entry];
   });
   reserved = true;
@@ -600,7 +643,8 @@ try {
     mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
     writeJsonAtomic(marker, { worker: o.name });
   }
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.${job ? " The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch." : ''}${note ? ` ${note}` : ''}\n`);
+  const linked = o.parent ? linkParent() : '';
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.${job ? " The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch." : ''}${note ? ` ${note}` : ''}${linked}\n`);
 } catch (err) {
   try {
     drop();

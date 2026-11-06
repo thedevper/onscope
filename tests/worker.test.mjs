@@ -870,7 +870,7 @@ test('a start on a thread a live worker holds is refused; a worker whose session
   s.session(process.pid, { sessionId: workers(s)[0].session, cwd: s.repo, name: 'refund', status: 'idle' });
   const twin = start(s, 'refund-two');
   assert.equal(twin.code, 1);
-  assert.match(twin.stderr, /thread:shop-demo\/refund-flow is held by worker refund \(session new-refund, running\).*Give this one its own --thread, or move refund with --rethread refund --thread <thread>/);
+  assert.match(twin.stderr, /thread:shop-demo\/refund-flow is held by worker refund \(session new-refund, running\);.*Start refund-two on its own thread: --thread refund-two --parent thread:shop-demo\/refund-flow, or move refund with --rethread refund --thread <thread>/);
   assert.deepEqual(workers(s).map((w) => w.name), ['refund'], 'nothing registered');
   // A bare name and its thread: id are one thread.
   assert.equal(run(s, ['--repo', s.repo, '--name', 'refund-three', ...BASE.map((a) => a.replace('shop-demo/refund-flow', 'thread:shop-demo/refund-flow'))]).code, 1);
@@ -915,4 +915,106 @@ test('--rethread moves a worker to its own thread in the registry and its brief,
   // It runs from a normal session too, like --scope.
   const plain = run(s, ['--rethread', 'other', '--thread', 'shop-demo/third'], { ONSCOPE_MASTER: '' });
   assert.equal(plain.code, 0, plain.stderr);
+});
+
+// 2026-11-06: a worker started with --thread of the master's umbrella thread took it over and overwrote its
+// destination, so the master's Next was lost. The map's owner of a thread holds it as a worker does.
+const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
+const map = (s, args) => {
+  const res = spawnSync(process.execPath, [MAP, ...args], { env: s.env, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+};
+const threadFile = (s, name) => join(s.data, 'domains', 'shop-demo', 'threads', `${name}.md`);
+const NO_THREAD = BASE.filter((a, i) => a !== '--thread' && BASE[i - 1] !== '--thread');
+// A session file as Claude Code writes it (CFG/sessions/<pid>.json, 2.1.319), the source claude agents --json lists.
+const realSession = (s, pid, over) => s.session(pid, { cwd: s.cwd, startedAt: Date.now(), procStart: 'Fri Nov  6 13:54:09 2026', version: '2.1.319', peerProtocol: 1, kind: 'interactive', entrypoint: 'cli', messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, nameSource: 'user', status: 'idle', ...over });
+
+test('a start on a thread the master owns in the map is refused in one line naming it; its destination stays', () => {
+  const s = setup({ terminal: false });
+  map(s, ['init', 'shop-demo']);
+  map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan', '--next', 'card two']);
+  realSession(s, process.pid, { sessionId: 'master-sid', name: 'onscope-master' });
+  const before = readFileSync(threadFile(s, 'umbrella'), 'utf8');
+  const res = start(s, 'refund', ['--thread', 'umbrella']);
+  assert.equal(res.code, 1);
+  assert.equal(res.stderr.trim().split('\n').length, 1, 'one line');
+  assert.match(res.stderr, /thread:umbrella is held by the master \(session master-sid, onscope-master\);.*Start refund on its own thread: --thread refund --parent thread:umbrella$/m);
+  assert.deepEqual(workers(s), []);
+  assert.equal(readFileSync(threadFile(s, 'umbrella'), 'utf8'), before);
+  // The --master session holds it even when its session file is not found.
+  s.session(process.pid, { sessionId: 'someone-else', name: 'x' });
+  assert.match(start(s, 'refund', ['--thread', 'umbrella']).stderr, /held by the master \(session master-sid\)/);
+});
+
+test('a thread another live session owns in the map is held; one whose owner has ended is free', () => {
+  const s = setup({ terminal: false });
+  map(s, ['init', 'shop-demo']);
+  map(s, ['thread', 'shop-demo', 'mine', '--session', 'aaaa1111-0000-4000-8000-owner', '--destination', "the owner's own work"]);
+  realSession(s, process.ppid, { sessionId: 'aaaa1111-0000-4000-8000-owner', name: 'owner-own' });
+  assert.match(start(s, 'refund', ['--thread', 'mine']).stderr, /thread:mine is held by session owner-own \(aaaa1111-0000-4000-8000-owner\), which owns it in the map/);
+  // Its own name's thread held: never suggested back to it.
+  map(s, ['thread', 'shop-demo', 'solo', '--session', 'aaaa1111-0000-4000-8000-owner', '--destination', 'an old solo']);
+  assert.match(run(s, ['--repo', s.repo, '--name', 'solo', ...NO_THREAD]).stderr, /thread:solo is held by session owner-own .*Give solo another --thread, or end that session first$/m);
+  s.session(process.ppid, { sessionId: 'another', name: 'owner-own' });
+  const res = start(s, 'refund', ['--thread', 'mine']);
+  assert.equal(res.code, 0, res.stderr);
+});
+
+test('a registered worker in the real workers.json shape holds its thread while its background session lives', () => {
+  const s = setup({ terminal: false });
+  const wt = join(s.repo, '.claude', 'worktrees', 'other-work');
+  mkdirSync(wt, { recursive: true });
+  writeFileSync(s.registry, JSON.stringify({ version: 1, workers: [{ name: 'other-work', kind: 'bg', session: 'cdcd5678-0000-4000-8000-other', master: 'master-sid', repo: 'demo-api', repoPath: s.repo, owns: 'api/other/**', worktree: wt, thread: 'thread:other-work', brief: join(s.data, 'briefs', 'other-work.md'), started: '2026-11-06T20:48:06+07:00' }] }, null, 2));
+  realSession(s, process.ppid, { sessionId: 'cdcd5678-0000-4000-8000-other', cwd: wt, kind: 'bg', jobId: 'cdcd5678', name: 'other-work', status: 'busy', nameSource: 'peer' });
+  const res = start(s, 'refund', ['--thread', 'other-work']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /thread:other-work is held by worker other-work \(session cdcd5678-.*Start refund on its own thread: --thread refund --parent thread:other-work, or move other-work with --rethread other-work --thread <thread>$/m);
+});
+
+test('no --thread: the worker gets its own thread, named after it, with --parent noted there and in its brief', () => {
+  const s = setup({ terminal: false });
+  map(s, ['init', 'shop-demo']);
+  map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan']);
+  const before = readFileSync(threadFile(s, 'umbrella'), 'utf8');
+  const res = run(s, ['--repo', s.repo, '--name', 'refund', ...NO_THREAD, '--parent', 'umbrella']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Its thread thread:refund notes its parent, thread:umbrella\./);
+  const w = workers(s).find((x) => x.name === 'refund');
+  assert.equal(w.thread, 'thread:refund');
+  assert.equal(w.parent, 'thread:umbrella');
+  assert.match(readFileSync(w.brief, 'utf8'), /^\*\*Thread:\*\* thread:refund \(part of thread:umbrella, read that too\)\. Read it first/m);
+  const own = readFileSync(threadFile(s, 'refund'), 'utf8');
+  assert.match(own, /^id: thread:refund$/m);
+  assert.match(own, /^owner: ?$/m, 'the worker takes it with its first write');
+  assert.match(own, /parent: thread:umbrella/);
+  assert.equal(readFileSync(threadFile(s, 'umbrella'), 'utf8'), before, 'the parent is untouched');
+  // A rebrief keeps the parent on the Thread line.
+  assert.equal(run(s, ['--rebrief', 'refund']).code, 0);
+  assert.match(readFileSync(w.brief, 'utf8'), /^\*\*Thread:\*\* thread:refund \(part of thread:umbrella, read that too\)\./m);
+  // Without --parent: its own thread, nothing written to the map.
+  const plain = run(s, ['--repo', s.repo, '--name', 'solo', ...NO_THREAD]);
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.equal(workers(s).find((x) => x.name === 'solo').thread, 'thread:solo');
+  assert.equal(existsSync(threadFile(s, 'solo')), false);
+  assert.match(run(s, ['--repo', s.repo, '--name', 'bad', ...NO_THREAD, '--parent', 'bad']).stderr, /--parent is the worker's own thread/);
+  assert.match(run(s, ['--repo', s.repo, '--name', 'bad', ...NO_THREAD, '--parent', 'shop-demo/refund-flow']).stderr, /--parent must be a map thread id/);
+});
+
+test('--rethread onto a thread the master owns is refused, naming the master; --rethread to its own still works', () => {
+  const s = setup({ terminal: false });
+  map(s, ['init', 'shop-demo']);
+  map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan']);
+  realSession(s, process.pid, { sessionId: 'master-sid', name: 'onscope-master' });
+  assert.equal(start(s, 'refund').code, 0);
+  const res = run(s, ['--rethread', 'refund', '--thread', 'umbrella']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /thread:umbrella is held by the master .*Move refund to its own thread instead: --rethread refund --thread refund$/m);
+  // Its own name's thread held too: the advice is never the command that was just refused.
+  map(s, ['thread', 'shop-demo', 'refund', '--session', 'master-sid', '--destination', 'the master\'s']);
+  assert.match(run(s, ['--rethread', 'refund', '--thread', 'refund']).stderr, /Give refund another --thread, or end that session first$/m);
+  map(s, ['thread', 'shop-demo', 'refund', '--session', 'gone-sid', '--take', '--destination', 'ended']); // now owned by a session that has ended
+  assert.equal(run(s, ['--rethread', 'refund', '--thread', 'refund']).code, 0);
+  // A master that has ended holds nothing, though the registry still records it as the worker's master.
+  s.session(process.pid, { sessionId: 'someone-else', name: 'x' });
+  assert.equal(run(s, ['--rethread', 'refund', '--thread', 'umbrella']).code, 0);
 });
