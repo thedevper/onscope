@@ -3912,20 +3912,83 @@ test('stopAndWake never stops the session open in the owner\'s terminal, nor one
   expect(calls.filter(c => c.startsWith('stop') || c.startsWith('--resume'))).toEqual([])
 })
 
-test('a wake worded differently that starts a copy of the worker is caught by the listing: the copy is stopped, not retried', async () => {
+test('a wake worded differently: a background session new since it is a suspect whatever its folder or name; only one holding the answer is stopped', async () => {
   const calls: string[] = []
+  const checked: [string | undefined, number][] = []
   let woke = false
   const original = { pid: 5, sessionId: 's', id: 'ab12cd34', kind: 'background', name: 'worker-3', cwd: '/w/worker-3', status: 'idle' }
-  const unrelated = { pid: 8, sessionId: 'other', id: 'cc00cc00', kind: 'background', name: 'worker-4', cwd: '/w/worker-4', status: 'busy' }
-  const copy = { pid: 9, sessionId: 'copy-1', id: '7c8751ef', kind: 'background', name: 'worker-3', cwd: '/w/worker-3', status: 'busy' }
+  const older = { pid: 8, sessionId: 'other', id: 'cc00cc00', kind: 'background', name: 'worker-4', cwd: '/w/worker-4', status: 'busy', startedAt: 10 }
+  // As spike 1d measured: the copy runs in the caller's folder (the master's) under a new, AI-titled name.
+  const copy = { pid: 9, sessionId: 'copy-1', id: '0c46a485', kind: 'background', name: 'Fix the wake', cwd: '/work/master', status: 'busy', startedAt: 101 }
+  // The owner's own background session, started just then, with other text.
+  const theirs = { pid: 10, sessionId: 'mine-1', id: 'dd11dd11', kind: 'background', name: 'notes', cwd: '/work/master', status: 'busy', startedAt: 102 }
+  // New in the listing but started before the wake: not a suspect.
+  const early = { pid: 11, sessionId: 'early-1', id: 'ee22ee22', kind: 'background', cwd: '/work/master', status: 'busy', startedAt: 99 }
+  let extra: object[] = [copy, theirs, early]
   const run = async (argv: string[]) => {
     calls.push(argv.slice(1).join(' '))
-    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(woke ? [original, unrelated, copy] : [unrelated]), stderr: '' }
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(woke ? [original, older, ...extra] : [older]), stderr: '' }
     if (argv[1] === '--resume') woke = true
     return { exitCode: 0, stdout: argv[1] === 'stop' ? '' : 'session s is running; continued as a new session\n', stderr: '' }
   }
-  expect(await stopAndWake(run, 'c', 's', 'x', { cwd: '/w/worker-3', landed: async () => true })).toEqual({ outcome: 'forked', detail: '7c8751ef' })
-  expect(calls).toEqual(['agents --json', '--resume s --bg x', 'agents --json', 'stop 7c8751ef'])
+  const copied = async (a: { sessionId?: string }, since: number) => (checked.push([a.sessionId, since]), a.sessionId === 'copy-1')
+  expect(await stopAndWake(run, 'c', 's', 'x', { now: async () => 100, copied, landed: async () => true })).toEqual({ outcome: 'forked', detail: '0c46a485; left running: dd11dd11 (notes)' })
+  // The owner's session is read three times (a copy may write the answer late), never stopped.
+  expect(checked).toEqual([['copy-1', 100], ['mine-1', 100], ['mine-1', 100], ['mine-1', 100]])
+  expect(calls).toEqual(['agents --json', '--resume s --bg x', 'agents --json', 'stop 0c46a485'])
+  // Only the owner's session is new: never stopped. The worker's own transcript shows the answer, so it is sent.
+  woke = false
+  calls.length = 0
+  extra = [theirs]
+  expect(await stopAndWake(run, 'c', 's', 'x', { now: async () => 100, copied, landed: async () => true })).toEqual({ outcome: 'sent', detail: 'listed after the wake, the answer in its transcript; left running: dd11dd11 (notes)' })
+  // Nor shown there: forked, the suspect named and left running, and not retried.
+  woke = false
+  expect(await stopAndWake(run, 'c', 's', 'x', { now: async () => 100, copied, landed: async () => false })).toEqual({ outcome: 'forked', detail: 'suspected copy not stopped (the answer not in its transcript); left running: dd11dd11 (notes)' })
+  expect(calls.filter(c => c.startsWith('stop'))).toEqual([])
+})
+
+test('a copy that shows in the listing late, or writes the answer late, is still caught and stopped', async () => {
+  const calls: string[] = []
+  const copy = { pid: 9, sessionId: 'copy-1', id: '0c46a485', kind: 'background', name: 'Fix the wake', cwd: '/work/master', status: 'busy', startedAt: 101 }
+  let listings = 0
+  let reads = 0
+  const run = async (argv: string[]) => {
+    calls.push(argv.slice(1).join(' '))
+    // Stopped before the wake (not listed); the copy shows only at the second listing after it.
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(listings++ >= 2 ? [copy] : []), stderr: '' }
+    return { exitCode: 0, stdout: '', stderr: '' }
+  }
+  const pauses: number[] = []
+  const r = await stopAndWake(run, 'c', 's', 'x', { now: async () => 100, pause: async ms => void pauses.push(ms), copied: async () => ++reads >= 2 })
+  expect(r).toEqual({ outcome: 'forked', detail: '0c46a485' })
+  expect(calls).toEqual(['agents --json', '--resume s --bg x', 'agents --json', 'agents --json', 'stop 0c46a485'])
+  expect(pauses).toEqual([1_000, 1_000])
+  // Another registered worker woken just then with the same answer is never a suspect, so never read nor stopped.
+  listings = 0
+  calls.length = 0
+  const read: (string | undefined)[] = []
+  const sibling = { ...copy, sessionId: 'w2-sess', id: 'b2b2b2b2', name: 'worker-2' }
+  const run2 = async (argv: string[]) => (argv[1] === 'agents' ? { exitCode: 0, stdout: JSON.stringify(listings++ ? [sibling] : []), stderr: '' } : (calls.push(argv.slice(1).join(' ')), { exitCode: 0, stdout: '', stderr: '' }))
+  expect((await stopAndWake(run2, 'c', 's', 'x', { now: async () => 100, others: new Set(['w2-sess']), copied: async a => (read.push(a.sessionId), true) })).outcome).toBe('unreached')
+  expect(read).toEqual([])
+  expect(calls).toEqual(['--resume s --bg x'])
+})
+
+test('a wake worded differently that starts a copy in the master\'s folder: the copy\'s own transcript is read, and it is stopped', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'resumed in the background\n'
+  w.live.woken = { pid: 9, sessionId: 'copy-1', id: '0c46a485', kind: 'background', name: 'Answer the question', cwd: '/work/master', startedAt: NOW + 3_600_000 }
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 3_600_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.runs.some(r => r[0] === '/usr/bin/tail' && r.at(-1)!.endsWith('/projects/-work-master/copy-1.jsonl'))).toBe(true)
+  expect(w.live.stops).toEqual(['0c46a485'])
+  expect(w.copies).toEqual(['ถ่ายใหม่'])
+  expect(w.toasts.at(-1)).toMatch(/เปิดสำเนาของ session/)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toHaveLength(1)
+  await ui.unmount()
 })
 
 test('a @worker reply whose wake fails stays in the master box; it never goes to the master model', async ($, on) => {
@@ -3934,7 +3997,10 @@ test('a @worker reply whose wake fails stays in the master box; it never goes to
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
-  const r = await $.prompt.submit({ text: '@worker-3 ลองอีกที' })
+  // Nothing new shows after the failed wake: the listing is read again twice, a second apart, before it counts as unreached.
+  const submitted = $.prompt.submit({ text: '@worker-3 ลองอีกที' })
+  for (let i = 0; i < 3; i++) await w.clock.advance(1_000)
+  const r = await submitted
   expect(JSON.stringify(r)).toMatch(/ส่งให้ worker-3 ไม่ได้ .*ข้อความยังอยู่ในช่องพิมพ์/)
   expect(passed).toEqual([])
 })

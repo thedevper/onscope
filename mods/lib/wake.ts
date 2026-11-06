@@ -9,7 +9,7 @@
 // stop would lose. The caller holds the answer meanwhile. No imports: the pane runs in the engine, which loads no
 // node modules.
 
-export type Listed = { pid?: number; sessionId?: string; id?: string; kind?: string; name?: string; cwd?: string; status?: string; state?: string; waitingFor?: string }
+export type Listed = { pid?: number; sessionId?: string; id?: string; kind?: string; name?: string; cwd?: string; status?: string; state?: string; waitingFor?: string; startedAt?: number }
 // sent: woken with the text. busy: not idle, nothing done. open: the session is open in a terminal (not background),
 // nothing done. unreached: not sent (a listing, the stop or the wake failed); safe to try again. forked: Claude Code
 // started a copy instead (stopped again here); not retried. unconfirmed: the session is up again but its transcript
@@ -20,12 +20,13 @@ export type WakeOptions = {
   tries?: number
   // waits between the listings after the first three (the session usually leaves at the first, measured)
   pause?: (ms: number) => Promise<void>
-  // the worker's name and worktree: a background session of either that shows up with the wake is a copy
-  name?: string
-  cwd?: string
   now?: () => Promise<number>
   // whether the session's transcript holds the text as a user message stamped since `since`
   landed?: (since: number) => Promise<boolean>
+  // the same for a background session new since the wake: true makes it a copy of this wake, which is stopped
+  copied?: (a: Listed, since: number) => Promise<boolean>
+  // sessions that are never a copy: other registered workers (one may wake at the same time with the same answer)
+  others?: ReadonlySet<string>
 }
 
 // A session's state for the pane: `status` first. A background session's `state` reads done from its turn's end
@@ -93,19 +94,33 @@ export async function stopAndWake(run: Run, claude: string, session: string, tex
     return { outcome: 'forked', detail: copy }
   }
   if (r?.exitCode === 0 && out.includes(`woke session ${session.slice(0, 8)}`)) return { outcome: 'sent', detail: '' }
-  // Not the words looked for, or no answer in time. A background session of this worker new since the wake is a copy
-  // however it was worded: stopped, and not retried (a retry would send the answer twice).
-  const after = await list()
-  const copies = (after ?? []).filter(x => x.kind === 'background' && x.sessionId !== session && !before.has(x.sessionId) && ((o.name && x.name === o.name) || (o.cwd && x.cwd === o.cwd)))
-  if (copies.length) {
-    for (const c of copies) await run([claude, 'stop', c.id || (c.sessionId ?? '').slice(0, 8)], 15_000)
-    return { outcome: 'forked', detail: copies.map(c => c.id ?? c.sessionId).join(' ') }
+  // Not the words looked for, or no answer in time. A copy runs in the caller's folder under a new name (spike 1d), so
+  // every background session new since the wake is a suspect, whatever its folder or name. One whose transcript holds
+  // the answer is a copy and is stopped; any other (the owner may have started one just then) is left running and
+  // named. Either way not retried: a retry would send the answer twice. Read up to three times, a second apart, until
+  // the session or a suspect shows: one not listed yet would read as unreached, and that is retried.
+  const isSuspect = (x: Listed) => x.kind === 'background' && x.sessionId !== session && !before.has(x.sessionId) && !o.others?.has(x.sessionId ?? '') && !(Number(x.startedAt) < since)
+  let after: Listed[] | undefined
+  for (let i = 0; i < 3 && !(after && (of(after) || after.some(isSuspect))); i++) {
+    if (i) await pause?.(1_000)
+    after = (await list()) ?? after
   }
+  // A copy may not have written the answer yet: its transcript is read up to three times too.
+  const copies: Listed[] = []
+  let left = (after ?? []).filter(isSuspect)
+  for (let i = 0; i < 3 && left.length; i++) {
+    if (i) await pause?.(1_000)
+    const held = await Promise.all(left.map(x => o.copied?.(x, since).catch(() => false)))
+    copies.push(...left.filter((_, j) => held[j]))
+    left = left.filter((_, j) => !held[j])
+  }
+  const stops = await Promise.all(copies.map(c => run([claude, 'stop', c.id || (c.sessionId ?? '').slice(0, 8)], 15_000)))
+  const running = left.length ? `left running: ${left.map(x => `${x.id ?? x.sessionId}${x.name ? ` (${x.name})` : ''}`).join(', ')}` : ''
+  if (copies.length) return { outcome: 'forked', detail: [copies.map((c, i) => `${c.id ?? c.sessionId}${stops[i]?.exitCode === 0 ? '' : ' (claude stop failed)'}`).join(' '), running].filter(Boolean).join('; ') }
   // Listed again: it woke, or something else (the owner) resumed it. Sent only when its transcript shows the text.
-  if (after && of(after)) {
-    return (await o.landed?.(since).catch(() => false))
-      ? { outcome: 'sent', detail: 'listed after the wake, the answer in its transcript' }
-      : { outcome: 'unconfirmed', detail: 'listed after the wake, the answer not in its transcript' }
-  }
+  const listed = Boolean(after && of(after))
+  if (listed && (await o.landed?.(since).catch(() => false))) return { outcome: 'sent', detail: `listed after the wake, the answer in its transcript${running && `; ${running}`}` }
+  if (running) return { outcome: 'forked', detail: `suspected copy not stopped (the answer not in its transcript); ${running}` }
+  if (listed) return { outcome: 'unconfirmed', detail: 'listed after the wake, the answer not in its transcript' }
   return { outcome: 'unreached', detail: out.trim().split('\n').find(Boolean)?.slice(0, 200) ?? 'claude --resume failed' }
 }

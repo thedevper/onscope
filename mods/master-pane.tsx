@@ -710,15 +710,16 @@ const inTerminal = async ($: EngineInterface, args: string[]) =>
 // draft (the box holds other text, or is not Claude Code's), control (a character Terminal would press as a
 // key), unreached (no worker found there).
 // A background worker adds busy (not idle: the answer is held until it is), open (the owner has its session open in a
-// terminal: held until it is closed), forked (Claude Code started a copy of the session instead of waking it; the copy
-// was stopped) and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
+// terminal: held until it is closed), forked (Claude Code started a copy of the session instead of waking it: the copy
+// is stopped when found by its words or its transcript, a suspect left running is named in the wake event; not retried)
+// and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
 type Outcome = 'sent' | 'typed' | 'draft' | 'control' | 'unreached' | 'busy' | 'open' | 'forked' | 'unconfirmed'
 const TERMINAL_OUTCOME: Record<number, Outcome> = { 0: 'sent', 3: 'draft', 4: 'typed', 5: 'control' }
 // Why a send was not delivered, for every caller's toast.
 function whyNot(o: Outcome, worker: string, at: Where | undefined): string {
   if (o === 'busy') return `${worker} กำลังทำงานอยู่`
   if (o === 'open') return `${worker} เปิดอยู่ใน terminal`
-  if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก (หยุดสำเนาแล้ว)'
+  if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก จึงไม่ส่งซ้ำ (session ที่หยุดและที่ปล่อยไว้ ดูใน wake ของ pane-events)'
   if (o === 'unconfirmed') return `session ของ ${worker} กลับมาแล้วแต่ไม่พบคำตอบใน transcript จึงไม่ส่งซ้ำ`
   if (at?.bg) return `ปลุก session ของ ${worker} ไม่สำเร็จ`
   if (o === 'control') return 'ข้อความมีอักขระควบคุม เช่น Tab หรือขึ้นบรรทัดใหม่ ซึ่ง Terminal ส่งเป็นปุ่มกด'
@@ -797,13 +798,22 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         const pause = (ms: number) => new Promise<void>(resolve => {
           const t: Timer = $.clock.every(ms, () => (t.cancel(), resolve()))
         })
-        // Sent, when the wake's own words are missing, only if its transcript shows the answer since the wake.
-        const landed = async (since: number) => {
-          const path = transcriptFile(await masterData($), session, cwd)
+        // When the wake's own words are missing: sent only if its transcript shows the answer since the wake, and a
+        // background session new since the wake is a copy only if its own transcript (in its own folder) does.
+        const D = await masterData($)
+        const reg = D ? await readWorkers($, D) : []
+        const hasAnswer = async (id: string | undefined, dir: string | undefined, since: number) => {
+          const path = transcriptFile(D, id, dir)
           const tail = path ? await run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], 5_000) : undefined
           return tail?.exitCode === 0 && delivered(tail.stdout, { text, at: since }) !== undefined
         }
-        const r = await stopAndWake(run, claude, session, text, { pause, cwd, now: () => $.clock.now(), landed })
+        const r = await stopAndWake(run, claude, session, text, {
+          pause,
+          now: () => $.clock.now(),
+          landed: since => hasAnswer(session, cwd, since),
+          copied: (a, since) => hasAnswer(a.sessionId, a.cwd, since),
+          others: new Set([...waking, ...(typeof reg === 'string' ? [] : reg.flatMap(w => (w.session && w.session !== session ? [w.session] : [])))]),
+        })
         await note($, 'wake', { session, outcome: r.outcome, detail: r.detail })
         return r.outcome
       } finally {
