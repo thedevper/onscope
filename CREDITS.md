@@ -29,6 +29,8 @@ Every borrowed piece is listed here: what we took, from whom, and under what lic
 | [arXiv 2608.03222](https://arxiv.org/abs/2608.03222) | Wang et al., incl. David Lo | paper, idea only | restart a drifted worker carrying its diff |
 | HAL ([arXiv 2510.11977](https://arxiv.org/abs/2510.11977)); [arXiv 2502.08235](https://arxiv.org/abs/2502.08235) | Kapoor, Narayanan et al.; Cuadron et al. | paper, idea only | more effort is not more accuracy, so effort stays at default |
 | [arXiv 2606.09863](https://arxiv.org/abs/2606.09863) | Laksh Advani | paper, idea only | transcript judges are near chance, so `/goal` is a nudge, not proof |
+| [Pi](https://github.com/earendil-works/pi) (RPC mode, `docs/rpc.md`) | Mario Zechner and contributors | MIT (checked 2026-11-06) | one structured event stream per agent, not a terminal to read and type into; a prompt to a busy agent waits for it to settle. Behind background workers (`claude --bg`), state from `claude agents --json` and answers held while a worker is busy ([spike](docs/spikes/worker-event-stream.md)) |
+| [T3 Code](https://github.com/pingdotgg/t3code) (orchestrator) | Ping Labs (pingdotgg) and contributors | MIT (checked 2026-11-06) | normalise each provider's own events into one per-agent view instead of reading the provider's internals; the same background-worker change |
 
 ## Ported code
 - Code importer (`skills/map/scripts/scan.mjs`): ported from dotclaude scripts/sysmap.mjs, the owner's own code (TS/JS and Go imports, SQL tables, compose services; simplified).

@@ -64,7 +64,9 @@ export function plan(sessions, workers, { names = [], self, master } = {}) {
     .filter(([s, worker]) => !names.length || names.includes(s.name) || names.includes(worker?.name))
     .map(([s, worker]) => {
       const name = worker?.name ?? s.name;
-      const skip = s.sessionId === self ? 'this session' : s.sessionId === master || s.name === MASTER_NAME ? 'the master (in tmux it restarts itself with --self)' : s.status !== 'idle' ? s.status : '';
+      // A background session has no surface to type into. The pane stops and wakes it for every answer, a new
+      // process each time, so its next answer loads the new settings and plugins.
+      const skip = s.sessionId === self ? 'this session' : s.sessionId === master || s.name === MASTER_NAME ? 'the master (in tmux it restarts itself with --self)' : s.kind === 'bg' ? 'a background session: it starts afresh, with the new settings and plugins, at its next answer from the pane' : s.status !== 'idle' ? s.status : '';
       return { ...s, was: s.name, name, skip, worker: !!worker };
     });
 }
@@ -76,7 +78,7 @@ function liveSessions() {
   return files.filter((f) => f.endsWith('.json')).flatMap((f) => {
     try {
       const s = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-      return s.kind === 'interactive' && s.sessionId && Number.isInteger(s.pid) && s.pid > 1 && alive(s.pid) ? [s] : [];
+      return (s.kind === 'interactive' || s.kind === 'bg') && s.sessionId && Number.isInteger(s.pid) && s.pid > 1 && alive(s.pid) ? [s] : [];
     } catch {
       return [];
     }

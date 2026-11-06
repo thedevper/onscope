@@ -32,6 +32,7 @@ import type { Request } from './lib/requests'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
+import { holds, stateOf, stopAndWake } from './lib/wake'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
 import type { Thread } from './lib/threads'
 
@@ -71,10 +72,12 @@ type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
 type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
-type Worker = { name: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
-type Agent = { sessionId?: string; name?: string; status?: string; state?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
+// kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
+type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
+type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
-type Row = { name: string; state: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
+// waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
+type Row = { name: string; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -110,7 +113,9 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // from: the transcript's size just before the send, where it is looked for (transcriptTail).
 // queued: no session was found at the press; the answer waits here, shown as ยังไม่ถึง, and the poll sends it once
 // the worker shows up again (deliverQueued).
-type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number; queued?: boolean }
+// bg: a background worker's session, woken with the answer (seen at once: the wake is the delivery, no transcript
+// is read for it). held: kept (queued) because that worker was busy; the poll sends it once it is idle.
+type Sent = { text: string; at: number; ws?: string; panel?: string; tty?: string; bg?: string; cwd?: string; seen?: boolean; landed?: number; auto?: boolean; from?: number; queued?: boolean; held?: boolean; open?: boolean }
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
 type Looks = Map<string, { at: number; misses: number }>
@@ -465,7 +470,9 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
     return {
       name: w.name,
-      state: agent ? (agent.state ?? agent.status ?? 'unknown') : (statuses.get(w.name)?.state ?? 'not running'),
+      // A background worker not listed is stopped: its next answer wakes it (lib/wake.ts).
+      state: agent ? stateOf(agent) : w.kind === 'bg' && w.session ? 'stopped' : (statuses.get(w.name)?.state ?? 'not running'),
+      waitingFor: agent && isWaiting(stateOf(agent)) && typeof agent.waitingFor === 'string' ? clean(agent.waitingFor).slice(0, 40) : undefined,
       threadMs: thread?.mtimeMs ?? 0,
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
       pending: pending && 'req' in pending ? pending.req.tool : '',
@@ -515,7 +522,7 @@ const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? '�
 // (map --status done): a live session is never in a "done" state, so the state alone left เสร็จ at 0.
 const lane = (r: Row) =>
   r.pending || r.asking || isWaiting(r.state) ? 'รอคุณ' : isBusy(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
-const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : column(s))
+const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : s === 'stopped' ? 'หยุดพัก' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
 // the queue folder, then link(2) puts it at the decision path whole, so the broker never reads half
@@ -601,24 +608,30 @@ async function answer($: EngineInterface, line: string) {
 // found by its tty instead. A terminal started inside cmux inherits cmux's ids, the master's own (owner 2026-11-04),
 // so they count only in cmux's own: TERM_PROGRAM ghostty and __CFBundleIdentifier cmux's (checked live 2026-11-04).
 // Otherwise, or when that fails, the worker's name is copied instead.
-type Where = { ws?: string; panel?: string; tty?: string }
+// A background worker (registry kind "bg") is reached by its session id (bg), listed or stopped, never by a terminal.
+// job: its short id while listed (claude attach needs it; a stopped one has none).
+type Where = { ws?: string; panel?: string; tty?: string; bg?: string; cwd?: string; job?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
   return (await findWorker($, worker)).where
 }
 // found: a live session of the worker was listed, whether or not it can be typed into.
 async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; doubt?: boolean }> {
   const found = await liveAgent($, worker, true)
-  const pid = found?.agent?.pid
-  const where = pid && Number.isInteger(pid) ? await placeOf($, pid) : undefined
-  await note($, 'lookup.result', { worker, session: found?.agent?.sessionId ?? found?.session ?? null, pid: pid ?? null, where: where ?? null })
-  return { where, found: Boolean(found?.agent), agent: found?.agent, doubt: found?.doubt }
+  // A background worker keeps its id across every wake (measured), and one not listed is simply stopped: only the
+  // registry's own session is it. A session found by name or folder may be the owner's own claude in its worktree.
+  const bg = found?.entry?.kind === 'bg' ? found.entry.session ?? undefined : undefined
+  const agent = bg ? (found?.agent?.sessionId === bg ? found.agent : undefined) : found?.agent
+  const pid = agent?.pid
+  const where = bg ? { bg, cwd: agent?.cwd ?? found?.entry?.worktree, job: agent?.id } : pid && Number.isInteger(pid) ? await placeOf($, pid) : undefined
+  await note($, 'lookup.result', { worker, session: agent?.sessionId ?? found?.session ?? null, pid: pid ?? null, where: where ?? null })
+  return { where, found: Boolean(agent), agent, doubt: found?.doubt }
 }
 
 // The live session of a worker: by its session id (the registry's, or a loose thread's), then by its registry
 // name, then by its worktree path, each only when one other session matches (owner 2026-11-05: "I answer in the pane and
 // get session not found"; a worker resumed under a new id is found by name or folder). `log`: each try goes to
 // the event log (lookup.try). The session id looked for, and the agent found, if any.
-async function liveAgent($: EngineInterface, worker: string, log = false): Promise<{ session?: string; agent?: Agent; doubt?: boolean } | undefined> {
+async function liveAgent($: EngineInterface, worker: string, log = false): Promise<{ session?: string; agent?: Agent; doubt?: boolean; entry?: Worker } | undefined> {
   const D = await masterData($)
   if (!D) return undefined
   const reg = await readWorkers($, D)
@@ -657,7 +670,7 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
     agent = m.agent
     await try_({ by: 'worktree', path: tree, found: agent?.sessionId ?? null, matches: m.matches, kept: m.kept })
   }
-  return { session, agent, doubt: !agent && doubt }
+  return { session, agent, doubt: !agent && doubt, entry }
 }
 
 // Where the process runs: a Terminal tab (tty) or a cmux surface, or undefined.
@@ -696,10 +709,18 @@ const inTerminal = async ($: EngineInterface, args: string[]) =>
 // How a send ended: sent (typed and Enter pressed), typed (in the box, Enter failed), or not delivered:
 // draft (the box holds other text, or is not Claude Code's), control (a character Terminal would press as a
 // key), unreached (no worker found there).
-type Outcome = 'sent' | 'typed' | 'draft' | 'control' | 'unreached'
+// A background worker adds busy (not idle: the answer is held until it is), open (the owner has its session open in a
+// terminal: held until it is closed), forked (Claude Code started a copy of the session instead of waking it; the copy
+// was stopped) and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
+type Outcome = 'sent' | 'typed' | 'draft' | 'control' | 'unreached' | 'busy' | 'open' | 'forked' | 'unconfirmed'
 const TERMINAL_OUTCOME: Record<number, Outcome> = { 0: 'sent', 3: 'draft', 4: 'typed', 5: 'control' }
 // Why a send was not delivered, for every caller's toast.
 function whyNot(o: Outcome, worker: string, at: Where | undefined): string {
+  if (o === 'busy') return `${worker} กำลังทำงานอยู่`
+  if (o === 'open') return `${worker} เปิดอยู่ใน terminal`
+  if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก (หยุดสำเนาแล้ว)'
+  if (o === 'unconfirmed') return `session ของ ${worker} กลับมาแล้วแต่ไม่พบคำตอบใน transcript จึงไม่ส่งซ้ำ`
+  if (at?.bg) return `ปลุก session ของ ${worker} ไม่สำเร็จ`
   if (o === 'control') return 'ข้อความมีอักขระควบคุม เช่น Tab หรือขึ้นบรรทัดใหม่ ซึ่ง Terminal ส่งเป็นปุ่มกด'
   if (o === 'draft') return at?.tty ? 'มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code' : 'มีข้อความค้างในช่องพิมพ์?'
   return `หา session ของ ${worker} ไม่เจอ (ทั้งใน cmux และ Terminal)`
@@ -718,6 +739,7 @@ type Target = {
   focus: () => Promise<boolean>
 }
 function targetAt($: EngineInterface, at: Where | undefined): Target | undefined {
+  if (at?.bg) return bgTarget($, at.bg, at.cwd, at.job)
   if (at?.tty) {
     const tty = at.tty
     return {
@@ -751,6 +773,59 @@ function targetAt($: EngineInterface, at: Where | undefined): Target | undefined
   }
 }
 
+// A background worker: send is stop-then-wake (lib/wake.ts), with claude found on PATH, never cmux's shim (its
+// --session-id and --settings make every wake fork a copy, spike). One wake per session at a time: a second press
+// meanwhile is held as busy. No prompt box, so nothing is pasted or Entered. focus opens `claude attach <job>` in a
+// new cmux workspace, else a Terminal window, for the owner to watch; a stopped worker has nothing to attach to.
+const waking = new Set<string>()
+// Why an answer is kept (queued), in the toast at the press and on its question alike.
+const keptWhy = (worker: string, s: Pick<Sent, 'held' | 'open' | 'bg'>) =>
+  s.open ? `${worker} เปิดอยู่ใน terminal จะส่งให้เองเมื่อปิด` : s.held ?`${worker} กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง` : s.bg ? 'ยังปลุก session ไม่สำเร็จ จะลองส่งให้อีกเอง' : `หา session ไม่เจอ จะส่งให้เองเมื่อ ${worker} กลับมา`
+// A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
+// 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
+const wakeBackoff = new Map<string, { at: number; misses: number }>()
+function bgTarget($: EngineInterface, session: string, cwd: string | undefined, job: string | undefined): Target {
+  const run = (argv: string[], timeoutMs: number) => $.process.run(argv, { timeoutMs }).catch(() => undefined)
+  return {
+    fit: text => text.trim(),
+    send: async text => {
+      if (waking.has(session)) return 'busy'
+      const claude = await findTool($, 'claude')
+      if (!claude) return 'unreached'
+      waking.add(session)
+      try {
+        const pause = (ms: number) => new Promise<void>(resolve => {
+          const t: Timer = $.clock.every(ms, () => (t.cancel(), resolve()))
+        })
+        // Sent, when the wake's own words are missing, only if its transcript shows the answer since the wake.
+        const landed = async (since: number) => {
+          const path = transcriptFile(await masterData($), session, cwd)
+          const tail = path ? await run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], 5_000) : undefined
+          return tail?.exitCode === 0 && delivered(tail.stdout, { text, at: since }) !== undefined
+        }
+        const r = await stopAndWake(run, claude, session, text, { pause, cwd, now: () => $.clock.now(), landed })
+        await note($, 'wake', { session, outcome: r.outcome, detail: r.detail })
+        return r.outcome
+      } finally {
+        waking.delete(session)
+      }
+    },
+    enter: async () => false,
+    enterIf: async () => false,
+    focus: async () => {
+      const claude = await findTool($, 'claude')
+      if (!claude || !job) return false
+      const line = `${quote(claude)} attach ${quote(job)}`
+      const dir = absDir(cwd) ?? '/'
+      const r = await run(['cmux', 'new-workspace', '--cwd', dir, '--command', line, '--focus', 'true'], 5_000)
+      if (r?.exitCode === 0) return true
+      // A Terminal window only when cmux answered and refused (as reopen does): one cut off by its timeout may still
+      // open the workspace, and a second window would attach twice.
+      return r !== undefined && (await inTerminal($, ['open', dir, line])) === 0
+    },
+  }
+}
+
 async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
   return (await targetAt($, await locateWorker($, worker))?.focus()) ?? false
 }
@@ -762,7 +837,7 @@ function toast($: EngineInterface, text: string) {
 }
 
 const pastedIn = (o: Outcome) => o === 'sent' || o === 'typed'
-const methodOf = (at: Where | undefined) => (at?.tty ? 'terminal' : at?.panel ? 'cmux' : at?.ws ? 'cmux-no-surface' : 'none')
+const methodOf = (at: Where | undefined) => (at?.bg ? 'background' : at?.tty ? 'terminal' : at?.panel ? 'cmux' : at?.ws ? 'cmux-no-surface' : 'none')
 
 const keyOf = (q: Question) => `${q.worker}\n${q.text}`
 const workerOf = (key: string) => key.slice(0, key.indexOf('\n')) // the worker of a keyOf key
@@ -964,18 +1039,24 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     toast($, outcome === 'sent' ? `onscope: ตอบ ${q.worker} แล้ว: ${text}` : `onscope: ใส่คำตอบในช่องพิมพ์ของ ${q.worker} แล้ว แต่กด Enter ไม่ได้ กด ส่งซ้ำ`)
     return
   }
-  // No session found: the answer is kept, not lost, and sent by the poll when the worker shows up again.
-  // A loose thread's question is keyed by its session's name only while that runs: it is not kept.
-  if (outcome === 'unreached' && !found && !q.loose) {
+  // No session found, or a background worker busy (or its wake failed and can be tried again): the answer is kept,
+  // not lost, and sent by the poll when the worker shows up again or is idle. A background worker is never stopped
+  // mid-turn, nor while a background job runs (lib/wake.ts). A loose thread's question is keyed by its session's
+  // name only while that runs: it is not kept.
+  const open = outcome === 'open'
+  const held = outcome === 'busy' || open
+  if ((held || (outcome === 'unreached' && (!found || at?.bg))) && !q.loose) {
     const now = await $.clock.now()
     for (const k of keys) {
-      answered.set(k, { text: said, at: now, seen: false, queued: true })
+      answered.set(k, { text: said, at: now, seen: false, queued: true, ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at?.bg ? { bg: at.bg } : {}) })
       drafts.delete(k)
     }
-    await note($, 'answer.queued', { worker: q.worker, text: said })
+    await note($, 'answer.queued', { worker: q.worker, text: said, ...(held ? { held } : {}), ...(open ? { open } : {}) })
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, `onscope: ยังหา session ของ ${q.worker} ไม่เจอ${doubt ? ' (มี session อื่นอยู่ในชื่อหรือโฟลเดอร์ของมัน แต่ไม่แน่ใจว่าเป็นตัวเดียวกัน จึงไม่ส่งให้)' : ''} เก็บคำตอบไว้แล้ว จะส่งให้เองเมื่อ ${q.worker} กลับมา`)
+    toast($, held || at?.bg
+      ? `onscope: เก็บคำตอบไว้แล้ว ${keptWhy(q.worker, { held, open, bg: at?.bg })}`
+      : `onscope: ยังหา session ของ ${q.worker} ไม่เจอ${doubt ? ' (มี session อื่นอยู่ในชื่อหรือโฟลเดอร์ของมัน แต่ไม่แน่ใจว่าเป็นตัวเดียวกัน จึงไม่ส่งให้)' : ''} เก็บคำตอบไว้แล้ว จะส่งให้เองเมื่อ ${q.worker} กลับมา`)
     return
   }
   const copied = await $.ui.copy({ text, surface })
@@ -990,14 +1071,15 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
 async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean) {
   const text = target ? target.fit(said) : said
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const from = target ? await transcriptSize($, worker, agent) : undefined
+  const from = target && !at?.bg ? await transcriptSize($, worker, agent) : undefined
   if (still && !keys.some(still)) {
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome: 'dropped', text })
     return { outcome: 'dropped' as const, text }
   }
   const outcome: Outcome = target ? await target.send(text) : 'unreached'
   await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
-  if (at && pastedIn(outcome)) for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
+  const done = await $.clock.now()
+  if (at && pastedIn(outcome)) for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, ...at, ...(at.bg ? { seen: true, landed: done } : outcome === 'sent' ? {} : { seen: false }) })
   return { outcome, text }
 }
 
@@ -1109,8 +1191,18 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       if (!keys.length) continue
       const { outcome } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text)
       if (outcome === 'dropped') continue
-      if (at && pastedIn(outcome)) sent++
-      else if (found) {
+      if (at && pastedIn(outcome)) (sent++, wakeBackoff.delete(worker))
+      else if (outcome === 'busy' || outcome === 'open' || (at?.bg && outcome === 'unreached')) {
+        // A background worker busy again or open in a terminal, or a wake to try again: still kept, tried at a later poll.
+        for (const k of keys) {
+          const s = answered.get(k)
+          if (s?.queued) answered.set(k, { ...s, held: outcome !== 'unreached' || undefined, open: outcome === 'open' || undefined, ...(at?.bg ? { bg: at.bg } : {}) })
+        }
+        if (outcome === 'unreached') {
+          const misses = (wakeBackoff.get(worker)?.misses ?? 0) + 1
+          wakeBackoff.set(worker, { at: goodPolls + Math.min(32, 2 ** (misses - 1)), misses })
+        }
+      } else if (found || at?.bg) {
         // Found, but not typed in (tmux or another terminal, a draft in its box): as a press there does, the answer
         // is copied for the owner to paste, and it is kept no more, so the poll never retries it unseen.
         for (const k of keys) forget(ANSWERS, k)
@@ -1173,6 +1265,17 @@ async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, 
   const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
   // A Terminal tab cannot take text without Enter (do script sends the line), so the line is copied there.
   const at = await locateWorker($, q.worker)
+  // A background worker has no prompt box: the line goes into the master's own, as `@<worker> question → `, so what
+  // the owner types after it is sent as a reply (forwardReply: stop-then-wake).
+  if (at?.bg) {
+    await answer($, `@${q.worker} ${line}`)
+    await note($, 'delivery', { what: 'other', worker: q.worker, method: methodOf(at), outcome: 'master-box', text: line })
+    if (picked.length) {
+      for (const x of picked) drafts.delete(keyOf(x))
+      await keepAnswers($)
+    }
+    return
+  }
   const pasted = (await targetAt($, at)?.paste?.(line)) ?? false
   await note($, 'delivery', { what: 'other', worker: q.worker, method: methodOf(at), outcome: pasted ? 'pasted' : 'copied', text: line })
   if (pasted && picked.length) {
@@ -1247,7 +1350,12 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
 }
 
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
-  if (await focusWorker($, worker)) return
+  const at = await locateWorker($, worker)
+  if (at?.bg) {
+    if (await targetAt($, at)!.focus()) return
+    return void toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach) ${worker} อาจหยุดพักอยู่: จะตื่นเองเมื่อมีคำตอบ`)
+  }
+  if (await targetAt($, at)?.focus()) return
   const copied = await $.ui.copy({ text: worker, surface })
   toast($, `onscope: สลับไป ${worker} ไม่ได้ หา workspace ของ ${worker} เอง${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
 }
@@ -1264,10 +1372,15 @@ const BLOCK = 65_536
 // A running worker's transcript: null with no running session.
 async function transcriptPath($: EngineInterface, worker: string, found?: Agent): Promise<string | null> {
   const D = await masterData($)
-  const agent = found ?? (await liveAgent($, worker))?.agent
-  const session = agent?.sessionId
-  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !agent?.cwd?.startsWith('/')) return null
-  return `${D.slice(0, -'/onscope'.length)}/projects/${agent.cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
+  const live = found ? undefined : await liveAgent($, worker)
+  const agent = found ?? live?.agent
+  // A background worker that is stopped still has its transcript: the registry's session in its worktree.
+  const stopped = !agent && live?.entry?.kind === 'bg' ? live.entry : undefined
+  return transcriptFile(D, agent?.sessionId ?? stopped?.session ?? undefined, agent?.cwd ?? stopped?.worktree)
+}
+function transcriptFile(D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null {
+  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !cwd?.startsWith('/')) return null
+  return `${D.slice(0, -'/onscope'.length)}/projects/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
 }
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.
 async function transcriptSize($: EngineInterface, worker: string, agent?: Agent): Promise<number | undefined> {
@@ -1337,14 +1450,20 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   const body = target ? target.fit(text) : text.trim()
   const joined = body !== text.trim()
   const now = await $.clock.now() // before the paste: the worker's entry for it is stamped after
-  const from = target ? await transcriptSize($, worker) : undefined
+  const from = target && !at?.bg ? await transcriptSize($, worker) : undefined
   const outcome = target ? await target.send(body) : 'unreached'
   await note($, 'delivery', { what: 'reply', worker, method: methodOf(at), outcome, text: body })
+  // A background worker that is busy enters the master too: the master forwards it with SendMessage, which reaches a
+  // busy worker in order (spike 1g), as it does for a reply a draft refused.
+  // One whose wake failed is not: the master's SendMessage cannot reach a stopped session. It is dropped from the
+  // master and the engine puts it back in the box (clearSent's reason), for the owner to send again.
+  if (at?.bg && !pastedIn(outcome) && outcome !== 'busy') return { drop: `onscope: ส่งให้ ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ข้อความยังอยู่ในช่องพิมพ์ ส่งใหม่อีกครั้ง` }
   if (!pastedIn(outcome)) {
     toast($, `onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
     return next(e)
   }
-  replies.set(`${worker}\n${body}`, { text: body, at: now, from, ...at, ...(outcome === 'sent' ? {} : { seen: false }) })
+  // A woken background worker has it (seen): it is not looked for in a transcript.
+  replies.set(`${worker}\n${body}`, { text: body, at: now, from, ...at, ...(at?.bg ? { seen: true } : outcome === 'sent' ? {} : { seen: false }) })
   await keepAnswers($)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
@@ -1395,8 +1514,21 @@ async function endWorker($: EngineInterface, worker: string) {
   const reg = D ? await readWorkers($, D) : []
   const entry = typeof reg === 'string' ? undefined : reg.find(w => w.name === worker) // gone from it after --end
   const tree = absDir(entry?.worktree)
-  await readAgents($, await $.clock.now(), true) // its state now, not up to 5 s old: --force waits on idle
+  const listing = await readAgents($, await $.clock.now(), true) // its state now, not up to 5 s old: --force waits on idle
   const { where: at, agent } = await findWorker($, worker)
+  // A background worker is stopped first and leaves the registry only once it is: one taken out while it runs would
+  // have no row and no tab to close. Not listed counts as stopped only in a listing read just now.
+  if (at?.bg) {
+    const why = !agent ? (listing.error || listing.okAt !== listing.at ? 'อ่านรายการ session ไม่ได้' : undefined) : await stopBg($, agent, tree)
+    if (why === undefined) {
+      const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
+      if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
+    }
+    lastMessages.delete(worker)
+    $.ui.invalidate('ui.render')
+    await note($, 'worker.closed', { worker, where: at, closed: why === undefined, why: why ?? null })
+    return toast($, why === undefined ? `onscope: ปิด ${worker} แล้ว (หยุด session และออกจากรายการ; worktree ยังอยู่)` : `onscope: ยังไม่ปิด ${worker} (${why}) ยังอยู่ในรายการ`)
+  }
   const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
@@ -1415,7 +1547,7 @@ async function endWorker($: EngineInterface, worker: string) {
 async function closeCmux($: EngineInterface, at: Where, agent: Agent, tree: string | undefined): Promise<string | undefined> {
   const ws = at.ws!
   const run = async (argv: string[]) => $.process.run(argv, { timeoutMs: 5_000 }).catch(() => undefined)
-  const state = agent.state ?? agent.status ?? 'unknown'
+  const state = stateOf(agent)
   const reason = state !== 'idle' ? `worker ยัง${stateLabel(state)}อยู่` : await unsaved(run, tree)
   if (reason) return reason
   const panels = await run(['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', ws])
@@ -1426,13 +1558,32 @@ async function closeCmux($: EngineInterface, at: Where, agent: Agent, tree: stri
   // The checks above take seconds (git, list-panels) after the first read: the session is read again right before the
   // close, and closed only while that same process is still idle (a queued answer the poll just sent makes it busy).
   const now = (await readAgents($, await $.clock.now(), true)).list.find(a => a.sessionId === agent.sessionId && a.pid === agent.pid)
-  const stillState = now ? (now.state ?? now.status ?? 'unknown') : 'idle' // gone: nothing left to interrupt
+  const stillState = now ? stateOf(now) : 'idle' // gone: nothing left to interrupt
   if (stillState !== 'idle') return `worker ยัง${stateLabel(stillState)}อยู่`
   if (count !== 1) {
     if (!at.panel) return 'หาแท็บของมันไม่เจอ'
     return (await run(['cmux', 'close-surface', '--surface', at.panel, '--workspace', ws]))?.exitCode === 0 ? undefined : ''
   }
   return (await run(['cmux', 'close-workspace', '--workspace', ws, ...(now ? ['--force'] : [])]))?.exitCode === 0 ? undefined : ''
+}
+
+// A background worker's session, stopped: only while idle (a fresh listing, read again right before the stop, the
+// same session and pid) and its worktree holds nothing uncommitted or unpushed. Undefined when stopped, else why not.
+async function stopBg($: EngineInterface, agent: Agent, tree: string | undefined): Promise<string | undefined> {
+  const run = async (argv: string[]) => $.process.run(argv, { timeoutMs: 15_000 }).catch(() => undefined)
+  // The same session listed as anything but background is the owner's own terminal (claude --resume): never stopped.
+  const opened = 'เปิดอยู่ใน terminal ปิด terminal นั้นก่อน'
+  if (agent.kind !== 'background') return opened
+  const state = stateOf(agent)
+  const reason = state !== 'idle' ? `worker ยัง${stateLabel(state)}อยู่` : await unsaved(run, tree)
+  if (reason) return reason
+  const now = (await readAgents($, await $.clock.now(), true)).list.find(a => a.sessionId === agent.sessionId)
+  if (!now) return undefined
+  if (now.kind !== 'background') return opened
+  if (now.pid !== agent.pid || stateOf(now) !== 'idle') return `worker ยัง${stateLabel(stateOf(now))}อยู่`
+  const claude = await findTool($, 'claude')
+  if (!claude) return missingTool('claude')
+  return (await run([claude, 'stop', now.id || agent.sessionId!.slice(0, 8)]))?.exitCode === 0 ? undefined : 'claude stop ไม่สำเร็จ'
 }
 
 // What a worktree still holds that closing its session would strand: uncommitted or unpushed work, or why that
@@ -1651,7 +1802,7 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     const agent = live.list.find(a => a.sessionId === session)
     // A known waiting or finished state, or a worker missing from a listing that worked, ends an
     // episode; an unknown or empty state, or a failed listing, keeps it (no flapping).
-    const state = agent?.state ?? agent?.status ?? ''
+    const state = agent ? stateOf(agent) : ''
     const over = live.error === undefined && (!agent || isWaiting(state) || state === 'done')
     if (began !== undefined && over) {
       stalls.delete(w.name)
@@ -1774,11 +1925,14 @@ async function tickNow($: EngineInterface) {
     for (const k of [...seenHidden]) if (!hid.has(k)) seenHidden.delete(k)
   }
   await lookForAnswers($)
-  // Queued answers: tried once per good listing, only when the worker's session shows in it.
+  // Queued answers: tried once per good listing, only when the worker's session shows in it; a background worker's
+  // when it shows idle, or not at all (stopped: the answer wakes it).
   for (const worker of new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))) {
-    if (queuedTried.get(worker) === goodPolls || delivering.has(worker)) continue
+    if (queuedTried.get(worker) === goodPolls || delivering.has(worker) || (wakeBackoff.get(worker)?.at ?? 0) > goodPolls) continue
     queuedTried.set(worker, goodPolls)
-    if ((await liveAgent($, worker))?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
+    const f = await liveAgent($, worker)
+    const own = f?.agent?.sessionId === f?.entry?.session ? f?.agent : undefined // a background worker's own session only
+    if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own)) : f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
   const lost = [...replies].filter(([k, r]) => r.seen === false && !dropped(`reply\n${k}`, r.at)).length
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
@@ -2206,7 +2360,7 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `หา session ไม่เจอ จะส่งให้เองเมื่อ ${q.worker} กลับมา` : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? (keptWhy(q.worker, answered.get(key) ?? {})) : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
             {queued
               ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()), chip(`unqueue-${id}`, 'ทิ้ง', onPress($, () => dropQueued($, key)), 'quiet')]
               : [chip(`resend-${id}`, 'ส่งซ้ำ (Enter)', onPress($, () => resend($, key, q.worker)), 'normal', nextKey()), chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
@@ -2290,7 +2444,7 @@ export const register: Register = on => {
         ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
         : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name).length)} ข้อ รอคำตอบ</Text>
-        : <Text color={P.dim}>{stateLabel(r.state)} · {age(now - r.startedMs)}</Text>
+        : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>
     // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,
     // what it waits on, and its actions right on it. Workers that wait on nothing used to sit in a
     // separate ว่าง box; their actions are on their cards now.

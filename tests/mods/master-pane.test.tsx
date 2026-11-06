@@ -4,6 +4,7 @@ import type { On } from 'claude-code'
 import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
+import { stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
 // (the broker queue, workers.json, threads), `claude agents --json`, `/bin/link`, the store, toasts.
@@ -79,7 +80,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>() }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, woken: undefined as Record<string, unknown> | undefined }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -248,7 +249,30 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === '/usr/bin/tail') return { value: live.transcript === undefined ? { exitCode: 1, stdout: '', stderr: 'No such file' } : { exitCode: 0, stdout: new TextDecoder().decode(bytes(live.transcript).slice(-Number(e.argv[2]))), stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--bind')) return { value: { exitCode: 0, stdout: 'bound', stderr: '' } } as never
     if (e.argv[0] === 'node' && e.argv.includes('--end')) return { value: { exitCode: live.endExit, stdout: '', stderr: live.endExit ? 'no worker named x' : '' } } as never
-    if (e.argv.includes('agents')) return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
+    // A background worker, as Claude Code 2.1.318 did when measured: `claude stop <job>` returns at once and the
+    // session leaves the listing only live.stopLag listings later; `claude --resume <id> --bg <text>` wakes a
+    // stopped one (back busy) and starts a copy of one still listed. live.wakeOut overrides what the wake prints.
+    if (e.argv[0] === '/usr/local/bin/claude' && e.argv[1] === 'stop') {
+      live.stops.push(e.argv[2] ?? '')
+      const a = (live.agents as { id?: string }[]).find(x => x.id === e.argv[2])
+      if (a) live.leaving.set(a, live.stopLag)
+      return { value: { exitCode: 0, stdout: `stopped ${e.argv[2]}\n`, stderr: '' } } as never
+    }
+    if (e.argv[0] === '/usr/local/bin/claude' && e.argv[1] === '--resume') {
+      live.wakes.push(e.argv.slice(1))
+      const id = e.argv[2] ?? ''
+      const listed = (live.agents as { sessionId?: string }[]).some(x => x.sessionId === id)
+      const out = live.wakeOut ?? (listed ? `note: session ${id.slice(0, 8)} is already running in the background, so this started a copy as 7af02a54.\n` : `note: woke session ${id.slice(0, 8)} with its saved options (--name, --effort, --permission-mode, --settings, --model).\nbackgrounded · ${id.slice(0, 8)} · x\n`)
+      if (!listed && live.woken) live.agents = [...(live.agents as object[]), { ...live.woken, status: 'busy', state: 'working' }]
+      return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
+    }
+    if (e.argv.includes('agents')) {
+      for (const [a, n] of live.leaving) {
+        if (n > 0) live.leaving.set(a, n - 1)
+        else (live.leaving.delete(a), (live.agents = (live.agents as object[]).filter(x => x !== a)))
+      }
+      return { value: { exitCode: 0, stdout: JSON.stringify(live.agents), stderr: '' } } as never
+    }
     return { value: { exitCode: 127, stdout: '', stderr: 'not found' } } as never
   })
   // What landed in the queue as a decision, by file name.
@@ -2207,11 +2231,16 @@ test('Allow writes nothing when the request expired after it was drawn', async (
   await ui.unmount()
 })
 
-test('a waitingFor field in claude agents --json is not drawn (S7 lists none); waiting comes from the queue', async ($, on) => {
-  world(on, { ...workers(), ...threads() }, { agents: AGENTS.map(a => ({ ...a, waitingFor: 'INVENTED-FIELD' })) })
+// The spike measured waitingFor ("permission prompt", "input needed") on a waiting session (S7 had none): the row
+// shows it, cleaned, only while that worker waits; waiting itself still comes from status and the queue.
+test('waitingFor from claude agents --json is drawn on a waiting worker row only, cleaned', async ($, on) => {
+  world(on, { ...workers(), ...threads() }, { agents: [{ ...AGENTS[0]!, status: 'waiting', waitingFor: 'permission‮ prompt' }, { ...AGENTS[1]!, status: 'busy', waitingFor: 'NOT-WAITING' }] })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).not.toContain('INVENTED-FIELD')
+  const all = await texts(ui)
+  expect(all).toContain('รอ (permission prompt)')
+  expect(all).not.toContain('NOT-WAITING')
+  expect(all).not.toContain('‮')
   await ui.unmount()
 })
 
@@ -2533,8 +2562,10 @@ test('a queue folder named like a request is not a request; an unreadable reques
   expect(stallToasts(w)).toHaveLength(2)
 })
 
-test('the stall start and end read one state: state, else status', async ($, on) => {
-  const w = world(on, stale(), { agents: AGENTS.map(a => (a.name === 'worker-3' ? { ...a, state: 'idle', status: 'waiting' } : a)) })
+// status first (lib/wake.ts stateOf): a background session's state stays done after its turn, idle or busy alike
+// (measured 2026-11-06), so state first never let an idle background worker stall.
+test('the stall start and end read one state: status, else state', async ($, on) => {
+  const w = world(on, stale(), { agents: AGENTS.map(a => (a.name === 'worker-3' ? { ...a, state: 'done', status: 'idle' } : a)) })
   await $.session.start(START)
   for (let i = 0; i < 4; i++) await w.clock.advance(6_000)
   expect(stallToasts(w)).toHaveLength(1)
@@ -3650,5 +3681,331 @@ test('a set that loses a question keeps the keys of the ones left, so the focus 
   expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
   expect(await label(ui, 'ans-worker-3-1-0')).toBe('เขียว')
   expect(await ui.findAll({ key: 'item-q-worker-3-1' })).toHaveLength(1)
+  await ui.unmount()
+})
+
+// Background workers (card D1-A, docs/spikes/worker-event-stream.md): an answer is stop, wait until the listing
+// drops the session, then a wake with the text alone (lib/wake.ts).
+const BG_WORKERS = () => workers([
+  { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+  { name: 'worker-3', kind: 'bg', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+] as never)
+const CLAUDE_BIN = { '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW } }
+const IDLE_W3 = { ...AGENTS[1]!, status: 'idle', state: 'done' }
+const bgRuns = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === '/usr/local/bin/claude').map(r => r.slice(1).join(' '))
+const ASK_CLIP = 'ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]'
+
+test('stateOf reads status first: a background session busy with a job after its turn is busy, not done', () => {
+  expect(stateOf({ status: 'busy', state: 'done' })).toBe('busy')
+  expect(stateOf({ status: 'idle', state: 'done' })).toBe('idle')
+  expect(stateOf({ status: 'waiting', state: 'blocked' })).toBe('waiting')
+  expect(stateOf({ state: 'working' })).toBe('working')
+  expect(stateOf(undefined)).toBe('unknown')
+  expect(wakeText('--force')).toBe(' --force')
+  expect(wakeText('  ถ่ายใหม่ ')).toBe('ถ่ายใหม่')
+})
+
+test('stopAndWake: stop, wait until the listing drops it (stop returns first), then wake with the text and no flag', async () => {
+  const calls: string[] = []
+  let listed = 3 // still listed for 3 listings after the stop
+  let stopped = false
+  const run = async (argv: string[]) => {
+    calls.push(argv.slice(1).join(' '))
+    if (argv[1] === 'agents') {
+      if (stopped && listed > 0) listed--
+      return { exitCode: 0, stdout: JSON.stringify(stopped && listed === 0 ? [] : [{ sessionId: 'ab12cd34-1', id: 'ab12cd34', kind: 'background', status: 'idle', state: 'done' }]), stderr: '' }
+    }
+    if (argv[1] === 'stop') return ((stopped = true), { exitCode: 0, stdout: '', stderr: '' })
+    return { exitCode: 0, stdout: 'note: woke session ab12cd34 with its saved options (--name).\n', stderr: '' }
+  }
+  expect(await stopAndWake(run, '/c/claude', 'ab12cd34-1', 'ถ่ายใหม่')).toEqual({ outcome: 'sent', detail: '' })
+  // Listed twice before the stop: idle at the first, and still idle (the same process) right before the stop.
+  expect(calls).toEqual(['agents --json', 'agents --json', 'stop ab12cd34', 'agents --json', 'agents --json', 'agents --json', '--resume ab12cd34-1 --bg ถ่ายใหม่'])
+})
+
+test('stopAndWake: busy (a turn or a background job) does nothing; still listed after the stop never wakes; a copy is stopped', async () => {
+  const COPY = 'note: session ab12cd34 is already running in the background, so this started a copy as 7af02a54.'
+  const listing = (a: object[]) => async (argv: string[]) => (argv[1] === 'agents' ? { exitCode: 0, stdout: JSON.stringify(a), stderr: '' } : argv[1] === 'stop' ? { exitCode: 0, stdout: '', stderr: '' } : { exitCode: 0, stdout: COPY, stderr: '' })
+  const calls: string[] = []
+  const logged = (f: (argv: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>) => async (argv: string[]) => (calls.push(argv.slice(1).join(' ')), f(argv))
+  expect(await stopAndWake(logged(listing([{ sessionId: 's', id: 'ab12cd34', kind: 'background', status: 'busy', state: 'done' }])), 'c', 's', 'x')).toEqual({ outcome: 'busy', detail: 'busy' })
+  expect(calls).toEqual(['agents --json'])
+  calls.length = 0
+  expect((await stopAndWake(logged(listing([{ sessionId: 's', id: 'ab12cd34', kind: 'background', status: 'idle' }])), 'c', 's', 'x', { tries: 3 })).outcome).toBe('unreached')
+  expect(calls.filter(c => c.startsWith('--resume'))).toEqual([])
+  calls.length = 0
+  // Not listed (stopped already), yet Claude Code says it runs: the copy it started is stopped, nothing retried.
+  expect(await stopAndWake(logged(listing([])), 'c', 'ab12cd34-1', 'x')).toEqual({ outcome: 'forked', detail: '7af02a54' })
+  expect(calls).toEqual(['agents --json', '--resume ab12cd34-1 --bg x', 'stop 7af02a54'])
+  expect((await stopAndWake(async () => undefined, 'c', 's', 'x')).outcome).toBe('unreached')
+})
+
+test('a press answers an idle background worker by stop then wake, never by cmux or a terminal, and reads no transcript', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { cmux: true, agents: [AGENTS[0], IDLE_W3] })
+  w.live.stopLag = 2
+  w.live.woken = IDLE_W3
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual(['a2'])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  // The wake came only once the listing no longer held the session (stopLag listings after the stop).
+  const runs = bgRuns(w)
+  const stopAt = runs.indexOf('stop a2')
+  expect(runs.slice(stopAt + 1, runs.indexOf('--resume sess-w3 --bg ถ่ายใหม่'))).toEqual(['agents --json', 'agents --json', 'agents --json'])
+  expect(w.runs.filter(r => r[0] === 'cmux' || (r[0] === 'node' && r[1]?.endsWith('/terminal.mjs')))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await ui.unmount()
+  await w.clock.advance(70_000)
+  const again = await $.ui.mount(pane('terminal'))
+  expect(await texts(again)).not.toContain('ยังไม่ถึง')
+  expect(w.runs.filter(r => r[0] === '/bin/dd' || r[0] === '/usr/bin/tail')).toEqual([])
+  await again.unmount()
+})
+
+test('a busy background worker gets nothing at the press; the answer is held and sent once it is idle', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'busy', state: 'done' }] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง')
+  await ui.unmount()
+  // Still busy for a few polls: nothing stopped, nothing woken.
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.toasts.some(t => /ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/.test(t))).toBe(true)
+})
+
+test('a stopped background worker (not listed) is woken with the answer directly, nothing to stop', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'คลิปเดิม']])
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: คลิปเดิม/)
+  await ui.unmount()
+})
+
+test('a wake that starts a copy instead: the copy is stopped, the answer copied, and it is not retried', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'note: background session sess-w3 keeps its own saved options, so the flags you passed started a copy as 7c8751ef.\n'
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual(['7c8751ef'])
+  expect(w.copies).toEqual(['ถ่ายใหม่'])
+  expect(w.toasts.at(-1)).toMatch(/เปิดสำเนาของ session/)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('อื่นๆ on a background worker puts @worker question → in the master box; the typed reply wakes the worker', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  expect(w.fills.at(-1)).toBe('@worker-3 ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ')
+  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  await ui.unmount()
+  expect(await $.prompt.submit({ text: '@worker-3 ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่' })).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่']])
+})
+
+test('ปิด worker on a background worker stops its session after the checks, and never removes its worktree', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual(['a2'])
+  expect(bgRuns(w).filter(r => r.startsWith('rm'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ปิด worker-3 แล้ว \(หยุด session และออกจากรายการ; worktree ยังอยู่\)/)
+  // Stopped first, then taken out of the registry.
+  const ends = w.runs.map((r, i) => [r, i] as const).filter(([r]) => r[0] === 'node' && r.includes('--end')).map(([, i]) => i)
+  const stop = w.runs.findIndex(r => r[0] === '/usr/local/bin/claude' && r[1] === 'stop')
+  expect(ends).toHaveLength(1)
+  expect(stop).toBeLessThan(ends[0]!)
+  await ui.unmount()
+})
+
+test('ปิด worker on a background worker not listed because the listing failed keeps it in the registry', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  w.live.agents = 'not json' as never // the listing fails from here on
+  await w.clock.advance(61_000)
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(อ่านรายการ session ไม่ได้\)/)
+  await ui.unmount()
+})
+
+test('a stopped background worker is never answered through another session found in its worktree', async ($, on) => {
+  // The owner's own claude, no name, opened in the worker's worktree after it started: the registry's session only.
+  const owners = { pid: 77, id: 'ff00ff00', cwd: '/work/shop-demo-web-workers/worker-3', kind: 'interactive', startedAt: NOW - 60_000, sessionId: 'sess-owner', status: 'idle' }
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], owners] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  await ui.unmount()
+})
+
+test('a background worker waiting for input is woken with the answer; one waiting on a permission prompt holds it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'waiting', waitingFor: 'permission prompt' }] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.wakes).toEqual([])
+  w.live.agents = [AGENTS[0], { ...AGENTS[1]!, status: 'waiting', waitingFor: 'input needed' }]
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual(['a2'])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  await ui.unmount()
+})
+
+test('a wake whose words differ: listed again is sent only when its transcript shows the answer, else unconfirmed', async () => {
+  let calls = 0
+  const run = async (argv: string[]) => {
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(calls++ ? [{ sessionId: 's1', kind: 'background', status: 'busy' }] : []), stderr: '' }
+    return { exitCode: 0, stdout: 'resumed in the background\n', stderr: '' }
+  }
+  const since: number[] = []
+  expect(await stopAndWake(run, 'c', 's1', 'x', { now: async () => 42, landed: async t => (since.push(t), true) })).toEqual({ outcome: 'sent', detail: 'listed after the wake, the answer in its transcript' })
+  expect(since).toEqual([42])
+  calls = 0
+  // Something else resumed it (the owner), or the transcript cannot tell: never counted as sent.
+  expect((await stopAndWake(run, 'c', 's1', 'x', { landed: async () => false })).outcome).toBe('unconfirmed')
+  calls = 0
+  expect((await stopAndWake(run, 'c', 's1', 'x')).outcome).toBe('unconfirmed')
+})
+
+test('stopAndWake never stops the session open in the owner\'s terminal, nor one that turned busy since its first listing', async () => {
+  const calls: string[] = []
+  const lists = (...ls: object[][]) => async (argv: string[]) => {
+    calls.push(argv.slice(1).join(' '))
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(ls.length > 1 ? ls.shift() : ls[0]), stderr: '' }
+    return { exitCode: 0, stdout: argv[1] === 'stop' ? '' : 'note: woke session s0000000 with its saved options.\n', stderr: '' }
+  }
+  const idle = { pid: 5, sessionId: 's', id: 'ab12cd34', kind: 'background', status: 'idle', state: 'done' }
+  // `claude --resume <id>` in a terminal: the same session, listed interactive and idle.
+  expect(await stopAndWake(lists([{ ...idle, kind: 'interactive' }]), 'c', 's', 'x')).toEqual({ outcome: 'open', detail: 'listed as interactive' })
+  expect(calls).toEqual(['agents --json'])
+  calls.length = 0
+  // Idle at the first listing, busy (a press, a job) right before the stop.
+  expect(await stopAndWake(lists([idle], [{ ...idle, status: 'busy' }]), 'c', 's', 'x')).toEqual({ outcome: 'busy', detail: 'busy' })
+  expect(calls).toEqual(['agents --json', 'agents --json'])
+  calls.length = 0
+  // Opened in a terminal between the two listings, or another process under the same session.
+  expect((await stopAndWake(lists([idle], [{ ...idle, kind: 'interactive' }]), 'c', 's', 'x')).outcome).toBe('open')
+  expect((await stopAndWake(lists([idle], [{ ...idle, pid: 6 }]), 'c', 's', 'x')).outcome).toBe('busy')
+  expect(calls.filter(c => c.startsWith('stop') || c.startsWith('--resume'))).toEqual([])
+})
+
+test('a wake worded differently that starts a copy of the worker is caught by the listing: the copy is stopped, not retried', async () => {
+  const calls: string[] = []
+  let woke = false
+  const original = { pid: 5, sessionId: 's', id: 'ab12cd34', kind: 'background', name: 'worker-3', cwd: '/w/worker-3', status: 'idle' }
+  const unrelated = { pid: 8, sessionId: 'other', id: 'cc00cc00', kind: 'background', name: 'worker-4', cwd: '/w/worker-4', status: 'busy' }
+  const copy = { pid: 9, sessionId: 'copy-1', id: '7c8751ef', kind: 'background', name: 'worker-3', cwd: '/w/worker-3', status: 'busy' }
+  const run = async (argv: string[]) => {
+    calls.push(argv.slice(1).join(' '))
+    if (argv[1] === 'agents') return { exitCode: 0, stdout: JSON.stringify(woke ? [original, unrelated, copy] : [unrelated]), stderr: '' }
+    if (argv[1] === '--resume') woke = true
+    return { exitCode: 0, stdout: argv[1] === 'stop' ? '' : 'session s is running; continued as a new session\n', stderr: '' }
+  }
+  expect(await stopAndWake(run, 'c', 's', 'x', { cwd: '/w/worker-3', landed: async () => true })).toEqual({ outcome: 'forked', detail: '7c8751ef' })
+  expect(calls).toEqual(['agents --json', '--resume s --bg x', 'agents --json', 'stop 7c8751ef'])
+})
+
+test('a @worker reply whose wake fails stays in the master box; it never goes to the master model', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'error: could not reach the background service\n'
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const r = await $.prompt.submit({ text: '@worker-3 ลองอีกที' })
+  expect(JSON.stringify(r)).toMatch(/ส่งให้ worker-3 ไม่ได้ .*ข้อความยังอยู่ในช่องพิมพ์/)
+  expect(passed).toEqual([])
+})
+
+test('ปิด worker on a busy background worker leaves it running and says why', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], { ...AGENTS[1]!, status: 'busy', state: 'done' }] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(worker ยังทำงานอยู่\) ยังอยู่ในรายการ/)
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  await ui.unmount()
+})
+
+// The owner reopened the worker with plain `claude --resume <id>`: the same session, listed interactive.
+const OPEN_W3 = { ...AGENTS[1]!, kind: 'interactive', status: 'idle', state: undefined }
+
+test('a background worker open in the owner\'s terminal is never stopped: the answer is held until it is closed', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], OPEN_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 เปิดอยู่ใน terminal จะส่งให้เองเมื่อปิด/)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  // Closed: no longer listed, so it is woken with the answer.
+  w.live.agents = [AGENTS[0]]
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  await ui.unmount()
+})
+
+test('ปิด worker on a background worker open in the owner\'s terminal stops nothing and keeps it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], OPEN_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'end-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'node' && r.includes('--end'))).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3 \(เปิดอยู่ใน terminal/)
+  await ui.unmount()
+})
+
+test('a wake worded differently: sent when the transcript shows the answer since the wake', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'resumed in the background\n'
+  w.live.woken = IDLE_W3
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 3_600_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await ui.unmount()
+})
+
+test('a wake worded differently whose answer is not in the transcript is copied for the owner and not sent again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'resumed in the background\n'
+  w.live.woken = IDLE_W3
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW - 60_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n` // from before the wake
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.copies).toEqual(['ถ่ายใหม่'])
+  expect(w.toasts.at(-1)).toMatch(/ไม่พบคำตอบใน transcript จึงไม่ส่งซ้ำ/)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toHaveLength(1)
   await ui.unmount()
 })

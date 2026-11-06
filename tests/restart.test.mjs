@@ -54,6 +54,12 @@ test('a worker comes back under its worker name; the master, this session and bu
   assert.deepEqual(plan(sessions, [{ name: 'refund', session: 'a' }], { names: ['refund'] }).map((s) => s.sessionId), ['a']);
 });
 
+test('a background session is skipped, idle or not: its next answer from the pane starts it afresh', () => {
+  const got = plan([{ sessionId: 'a', name: 'refund', status: 'idle', kind: 'bg' }, { sessionId: 'b', name: 'x', status: 'idle', kind: 'interactive' }], [{ name: 'refund', session: 'a', kind: 'bg' }]);
+  assert.match(got[0].skip, /^a background session: it starts afresh/);
+  assert.equal(got[1].skip, '');
+});
+
 test('a worker whose entry has a null or stale session id is still known by its worktree, and comes back with suggestions off', () => {
   const tree = tempDir();
   const sessions = [
