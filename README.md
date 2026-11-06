@@ -33,11 +33,11 @@ The full history is in the [release notes](docs/).
 
 ## In daily use
 
-From the author's own machine, 2026-11-01 to 2026-11-03:
+From the author's own machine:
 
-- 26 releases and 357 commits in three days of building onscope with onscope.
-- 14 workers briefed by the master.
-- 234 review findings logged across 12 repos: 191 fixed, 35 dismissed as not real, 8 missed (a bug the review should have caught).
+- 26 releases and 357 commits in three days (2026-11-01 to 2026-11-03) of building onscope with onscope.
+- 14 workers briefed by the master in those three days.
+- 526 review findings logged across 3 repos from 2026-11-02 to 2026-11-06: 382 real (314 fixed, 32 reported to another change's author, 36 carded), 87 dismissed, 57 missed (a bug the review should have caught).
 
 ## Install
 

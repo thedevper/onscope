@@ -1,5 +1,7 @@
 # M5 integration: changes to shared files
 
+> **Historical.** This plan was applied in M5 and is kept as a record. Its quoted text is as it stood then: for example, it lists three review outcomes, and there are five now. The current review log format is in [formats.md](formats.md#review-log-review-logjsonl).
+
 M5 (review skill, review-lens agent, review log) needs these changes in files it does not own. Each item names the file, where the text goes, and the exact text. Apply them in one integrator commit; `npm test` stays green before and after (tests/review-lens.test.mjs reads either form of rules.md).
 
 ## 1. rules/rules.md: mark the rules the review-lens carries
