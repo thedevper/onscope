@@ -264,6 +264,42 @@ test('thread: create, update next/decision/park/check, and a destination change 
   assert.doesNotMatch(t, /Add the approve button/);
 });
 
+test('thread keeps every repeated --decision/--blocker/--note/--park/--waiting in order, and refuses a repeated one-value flag', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = dom('threads', 'refund-flow.md');
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'sess-t', '--decision', 'd one', '--decision', 'd two', '--decision', 'd three', '--blocker', 'b one', '--blocker', 'b two', '--note', 'n one', '--note', 'n two', '--park', 'p one', '--park', 'p two', '--waiting', 'q1? [a | b]', '--waiting', 'q2? [c | d]']);
+  let t = readFileSync(file, 'utf8');
+  assert.match(t, /## Decisions\n- \d{4}-\d\d-\d\d: d one\n- \d{4}-\d\d-\d\d: d two\n- \d{4}-\d\d-\d\d: d three\n/);
+  assert.match(t, /## Blockers\n- b one\n- b two\n/);
+  assert.match(t, /## Notes\n- [\d-]+ [\d:]+ sess-t: n one\n- [\d-]+ [\d:]+ sess-t: n two\n/);
+  assert.match(t, /## Parked\n- p one\n- p two\n/);
+  assert.match(t, /^waiting_on_owner: q1\? \[a \| b\] ;; q2\? \[c \| d\]$/m);
+  // A later write appends decisions after the earlier ones; blockers are replaced as a whole.
+  ok(['thread', 'shop-demo', 'refund-flow', '--session', 'sess-t', '--decision', 'd four', '--decision', 'd five', '--blocker', 'none']);
+  t = readFileSync(file, 'utf8');
+  assert.match(t, /: d three\n- \d{4}-\d\d-\d\d: d four\n- \d{4}-\d\d-\d\d: d five\n/);
+  assert.match(t, /## Blockers\n- none\n/);
+  // A one-value flag given twice is refused in one line, and nothing is written.
+  for (const flag of ['--next', '--destination', '--status', '--check']) {
+    const value = flag === '--status' ? 'done' : 'x';
+    const res = map(['thread', 'shop-demo', 'refund-flow', '--session', 'sess-t', flag, value, '--decision', 'not kept', flag, value]);
+    assert.equal(res.code, 1);
+    assert.equal(res.stderr.trim().split('\n').length, 1);
+    assert.match(res.stderr, new RegExp(`${flag} was given more than once`));
+    assert.equal(readFileSync(file, 'utf8'), t);
+  }
+  // The refusal covers every command, not only thread.
+  assert.match(map(['propose', 'shop-demo', '--session', 'a', '--session', 'b'], '[]').stderr, /^map: --session was given more than once/);
+  // A repeated switch is no lost value; an unknown flag or a flag with no value is refused in one line.
+  assert.equal(map(['domains', '--yes', '--yes']).code, 0);
+  for (const args of [['domains', '--bogus'], ['thread', 'shop-demo', 'refund-flow', '--decision']]) {
+    const res = map(args);
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /^map: .+\n$/);
+  }
+});
+
 test('overview, show and search read the domain', () => {
   const { ok } = setup();
   ok(['init', 'shop-demo']);

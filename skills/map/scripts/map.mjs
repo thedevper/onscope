@@ -10,13 +10,30 @@ import * as S from './store.mjs';
 
 const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (brief.md)
 
-const { values: o, positionals: [cmd, ...pos] } = parseArgs({
-  allowPositionals: true,
-  options: Object.fromEntries(
-    ['kind', 'session', 'title', 'destination', 'next', 'decision', 'blocker', 'park', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items', 'note'].map((k) => [k, { type: 'string' }])
-      .concat([['folder', { type: 'string', multiple: true }], ['alias', { type: 'string', multiple: true }], ['waiting', { type: 'string', multiple: true }], ...['yes', 'no', 'take'].map((k) => [k, { type: 'boolean' }])]),
-  ),
-});
+// Flags that may be given several times keep every value, in order (a thread write with three --decision
+// flags kept only the last, 2026-11-07); any other flag given twice is refused below, not silently dropped.
+const MANY = ['folder', 'alias', 'waiting', 'decision', 'blocker', 'park', 'note'];
+const ONE = ['kind', 'session', 'title', 'destination', 'next', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items'];
+const parsed = (() => {
+  try {
+    return parseArgs({
+      allowPositionals: true,
+      tokens: true,
+      options: Object.fromEntries([
+        ...ONE.map((k) => [k, { type: 'string' }]),
+        ...MANY.map((k) => [k, { type: 'string', multiple: true }]),
+        ...['yes', 'no', 'take'].map((k) => [k, { type: 'boolean' }]),
+      ]),
+    });
+  } catch (err) {
+    // An unknown flag or one with no value: one line, like every other refusal, not a stack trace.
+    console.error(`map: ${err.message}`);
+    process.exit(1);
+  }
+})();
+const { values: o, positionals: [cmd, ...pos] } = parsed;
+// A repeated switch (--yes --yes) loses nothing, so only value flags are counted.
+const twice = parsed.tokens.filter((t) => t.kind === 'option' && ONE.includes(t.name)).map((t) => t.name).find((n, i, all) => all.indexOf(n) !== i);
 
 const fail = (msg) => {
   throw new Error(msg);
@@ -156,7 +173,7 @@ const cmds = {
         }
         if (me) t = S.setFrontmatter(t, 'owner', me);
       }
-      if (o.note !== undefined) t = section(t, 'Notes', [`- ${date} ${time} ${me || 'nosession'}: ${val(o.note, 'note')}`], true);
+      if (o.note !== undefined) t = section(t, 'Notes', o.note.map((n) => `- ${date} ${time} ${me || 'nosession'}: ${val(n, 'note')}`), true);
       if (o.destination !== undefined) {
         const dest = val(o.destination, 'destination');
         const old = /^\*\*Destination:\*\* ?(.*)$/m.exec(t)?.[1].trim();
@@ -165,9 +182,9 @@ const cmds = {
       }
       if (o.check !== undefined) t = t.replace(/^\*\*Check:\*\*.*$/m, `**Check:** ${val(o.check, 'check')}`);
       if (o.next !== undefined) t = section(t, 'Next', [`- ${val(o.next, 'next')}`]);
-      if (o.blocker !== undefined) t = section(t, 'Blockers', [`- ${val(o.blocker, 'blocker')}`]);
-      if (o.decision !== undefined) t = section(t, 'Decisions', [`- ${date}: ${val(o.decision, 'decision')}`], true);
-      if (o.park !== undefined) t = section(t, 'Parked', [`- ${val(o.park, 'parked idea')}`], true);
+      if (o.blocker !== undefined) t = section(t, 'Blockers', o.blocker.map((b) => `- ${val(b, 'blocker')}`));
+      if (o.decision !== undefined) t = section(t, 'Decisions', o.decision.map((x) => `- ${date}: ${val(x, 'decision')}`), true);
+      if (o.park !== undefined) t = section(t, 'Parked', o.park.map((x) => `- ${val(x, 'parked idea')}`), true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
       // A question with its choices (brief.md: the question at most 200 characters, each choice at most 60):
       // the owner answers from the pane alone, so it is kept whole up to 1200 characters (300 cut a live
@@ -323,7 +340,7 @@ const cmds = {
     if (o.thread) {
       const where = rodu ? 'rodu' : repo ? '.onscope/parked.md' : 'parked.md';
       pos.splice(0, 2, o.domain, o.thread);
-      Object.assign(o, { park: `${idea} (card: ${where})`, destination: undefined, next: undefined, decision: undefined, check: undefined, blocker: undefined, note: undefined });
+      Object.assign(o, { park: [`${idea} (card: ${where})`], destination: undefined, next: undefined, decision: undefined, check: undefined, blocker: undefined, note: undefined });
       cmds.thread();
     }
     if (rodu) console.log(`rodu is set up here: add the card with: rodu add ${JSON.stringify(idea)}`);
@@ -477,6 +494,7 @@ async function stdinText() {
 }
 
 try {
+  if (twice) fail(`--${twice} was given more than once; it takes one value (only --${MANY.join(', --')} may repeat). Nothing was written.`);
   if (!cmds[cmd]) fail(`usage: map.mjs <${Object.keys(cmds).join('|')}> … (see skills/map/SKILL.md)`);
   await cmds[cmd]();
 } catch (err) {
