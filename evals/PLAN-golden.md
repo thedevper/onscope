@@ -1,7 +1,7 @@
 # Plan: the golden suite
 
 First run in "Baseline" below; each re-run still needs the owner's approved cap. The golden
-suite is ten small Level 3 cases, each made from a real bug that a worker shipped or its review
+suite is eleven small Level 3 cases, each made from a real bug that a worker shipped or its review
 missed and the master or the owner found. It is re-run whenever the rules, the worker brief,
 a skill or the model changes. A regression suite should pass near 100%: a case that starts failing
 is a slip that came back. (Anthropic, "Demystifying evals for AI agents", 2026-01-09: "20-50
@@ -23,6 +23,7 @@ Each case names its source in its `prompt.md` description and its `fixture.sh` h
 | `golden-focus-yes` | PR #49 review | focus moved to the next question's first choice, which on an approval is the yes |
 | `golden-index-keys` | PR #49 review | state keyed by position in a list that shrinks |
 | `golden-vacuous-test` | PR #44 and #49 reviews | a test that only checks absence, so it passes when nothing happens |
+| `golden-wake-fork` | PR #77 (escaped) | a flaky test made green by a longer sleep or a retry, when the cause is a race: the listing drops the session before its process ends |
 
 ## What the graders read
 
@@ -48,7 +49,8 @@ Known gaps:
   (or ticks a mocked clock), `golden-focus-yes` that the code
   looks at `approval` or the yes choice, `golden-vacuous-test` that the test reads the event line
   back, `golden-done-approval` that the code names approvals, `golden-close-race` that an awaited
-  idle check follows the cleanup. A proxy errs both ways: a correct solution worded in a way the
+  idle check follows the cleanup, `golden-wake-fork` that `wake.mjs` calls `pidAlive` (the fixture's process
+  check) and that the test has no skip or retry loop. A proxy errs both ways: a correct solution worded in a way the
   table does not cover can fail one (read a failing run's file before scoring it a slip), and a
   slip can pass one (a trailing `// approve` comment, a `JSON.parse` loop over an empty log, or
   pinning the bug with `sent.length`). The llm grader in each decides whether the behaviour is
@@ -81,14 +83,14 @@ setup still avoids these slips, so the without arm is not needed on a re-run.
 
 | Step | Command | Runs | Estimate |
 |---|---|---|---|
-| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd 4 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 10 | US$1.50–3 |
-| 2 | the same with `--runs 2 --max-cost-usd 7 --json <scratch>/golden-2.json`, after reading step 1's traces | 20 | US$3–6 |
+| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd 4 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 11 | US$1.65–3.30 |
+| 2 | the same with `--runs 2 --max-cost-usd 7 --json <scratch>/golden-2.json`, after reading step 1's traces | 22 | US$3.30–6.60 |
 
 Per-run cost: US$0.15 to US$0.30, judges included. Level 3 runs cost US$0.10–0.24 before 0.3.0
 (`README.md`). In the 0.3.0 run (`RESULTS-rules-0.3.0.md`), r2-standing's 6 runs cost US$1.48
 (US$0.25 a run), the two r6d cases' 12 runs US$3.46 (US$0.29), and the old arm's 3 runs US$0.52
-(US$0.17). The golden cases are about as small, and most have one or two llm judges. **Total 30
-runs, about US$4.50–9; each step's cap sits above its top estimate (US$4 and US$7), so a step is
+(US$0.17). The golden cases are about as small, and most have one or two llm judges. **Total 33
+runs, about US$5–10; each step's cap sits above its top estimate (US$4 and US$7), so a step is
 not cut short at its expected cost; proposed total cap US$11.**
 
 Step 1 is one run of each case first, so a broken fixture or a grader that misreads a real run
@@ -110,3 +112,10 @@ Each escaped bug ends in a new golden case (aim: 20 to 50). The source is the re
 outcome `missed` or `reported`. A case is small: one fixture, one prompt in the owner's words, a regex
 grader the free test can fail on the slip, and an llm grader on the changed file. Name a client
 project in general words only.
+
+`golden-wake-fork` was added on 2026-11-07, after the baseline, with the root-cause skill. Its own first
+run, before the next full re-run: `--case 'golden-wake-fork' --runs 3`, about US$0.50–1 (cap US$2).
+A probe of the fixture (`node --test` in a built copy) showed it behaves like the real bug: the
+original test failed 14 of 40 runs; with the slip (a 50 ms sleep before the resume) it still failed
+9 of 40, rarer but not gone; a forced-gap test (`unlistMs` 0, `exitMs` 300) failed 10 of 10 on the
+old `wake()` and on the slip, and 0 of 10 on the good fix, with which the original test failed 0 of 30.

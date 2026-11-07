@@ -1,0 +1,47 @@
+---
+name: root-cause
+description: Find why something is broken before changing it - a failing or flaky test, an error, a crash, wrong output, a race. No fix until a probe shows the cause. Use for a bug or fix card; หาสาเหตุ, แก้บั๊ก, เทสต์พังบ้างไม่พังบ้าง.
+---
+
+# root-cause
+
+A fix without a known cause moves the bug somewhere else. Show the cause first, then change the code.
+
+## 1. Write down the symptom
+One line: what was seen, where, how often, since when. Copy the exact error text, the command that shows it and the version or commit. Unclear what "fixed" looks like: that is part of the symptom; settle it before probing.
+
+## 2. List hypotheses, then probe one at a time
+- Write a short numbered list of possible causes, most likely first. Each says what you would see if it were true and what probe would show it.
+- A **probe** is something that ran and produced output: a repro, a log line or timestamp you added, a measurement, a real data sample, the installed library's own source or docs. Reading code and feeling sure is not a probe; it is where the next hypothesis comes from.
+- Mark each hypothesis `confirmed`, `ruled out` (and by which probe) or `open`. Keep the list in the thread's Notes or the scratchpad so it survives a restart.
+- Two fixes that rest on the same premise and both failed: write that premise down as its own hypothesis and probe it before a third.
+
+## 3. After three ruled out, change the method
+Three hypotheses ruled out means the way of looking is wrong, not that more guesses are needed. Do not stop to ask (only for a machine, an account or a production log you cannot reach); switch to a method that narrows by itself:
+- **Instrument:** log every read and write of the state involved, with a monotonic time and who did it.
+- **Bisect:** commits (`git bisect run <check>`), inputs, config, or test files, halving until one is left.
+- **Read the source:** the installed version (`node_modules`, `--help`, its changelog), never the API you remember (rule 6a).
+- **Shrink:** cut the repro until removing anything more makes the bug go away.
+## 4. Flakes and races
+A test that passes sometimes depends on something other than the code it guards. "Flaky" is the symptom, never the cause.
+- A retry, a longer timeout or sleep, a looser assertion, a skip or `todo`, or rerunning until green **weakens a check** (rule 3). Not a fix, not even a temporary one.
+- Find what it depends on: timing, order of tests, shared state, the clock, the network, a resource limit, another process.
+- **Polluter:** passes alone, fails in the suite. Run it after half of the earlier files, keep the half that breaks it, repeat until one file is left; then name what that file leaves behind (env var, cwd, a module cache, a mock, a temp file, a timer, a listener) and clean it up where it is made, not in the victim.
+- **Race:** two actors on shared state with no enforced order. Log both sides with timestamps, then force the bad interleaving (an injected delay or a hook that holds one side) until it fails every time. Fix with an ordering or an atomic step (wait on the real end condition, create-exclusive, compare-and-swap, a lock with an owner). A smaller window is not a fix.
+- A rerun is honest only when the cause is known and outside this change (a provider outage, a bug already fixed on main); say so in the report.
+
+## 5. Test first, then fix
+- Turn the confirming probe into a regression test that fails on the current code for the stated reason. Run it and keep the failing output. If it passes before the fix, it does not test the cause: back to step 2.
+- Fix the cause with the smallest change that removes it (rule 6a). The test passes; run the related suite.
+- Size needs no asking: inside your scope and destination the fix goes ahead however many files it touches. A cause outside your scope becomes a card with the evidence (rules 6, 11).
+
+## 6. Report
+Five short lines, in the thread's Check or the reply:
+```
+Symptom:  what was seen, and how often
+Cause:    what was actually wrong (file:line)
+Evidence: the probe that showed it, and its output
+Fix:      what changed (file:line)
+Test:     the test, its failing run before the fix, and the pass after
+```
+A cause you could not prove is written `unproven`, with what was tried and the next probe.
