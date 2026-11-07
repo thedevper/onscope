@@ -21,14 +21,14 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash } from '../../../scripts/lib/master.mjs';
+import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
@@ -550,10 +550,19 @@ const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
 // is no longer read: each start says so, so an owner who set it knows.
 // Said in the start's last line only: a start that fails names its own error.
 const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? ' broker.json "workerTerminal" is no longer read (since 0.3.11, every worker is a background session); remove it.' : '';
-// crossSessionInbound accept: a master's SendMessage from another permission class is delivered, not held behind
-// a dialog nobody sees in a background session until it expires (spike 1h).
+// crossSessionInbound picks no sender: unset (mode parity) holds a prompting session's message, so a master in bypass
+// leaves it unset; one in another mode needs 'accept', or its messages expire unseen (spike 1h). The peer-guard hook
+// then lets only the master through: scripts/peer-guard.mjs, copied to D at each start and run by bare node, so no
+// recorded plugin or node path dies at an upgrade. With no node on the session's PATH (a version manager set up only
+// in interactive shells) or no copy, a small sh step blocks any prompt naming a cross-session message and passes the
+// rest, so the owner's answers still arrive; a guard that crashes blocks the prompt (onFailure).
 const workerSettings = join(D, 'worker-settings.json');
-const WORKER_SETTINGS = { crossSessionInbound: 'accept' };
+// No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
+const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
+const peerGuard = join(D, 'peer-guard.mjs');
+const GUARD_SH = `if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; case $(cat) in *cross-session-message*) printf '%s\\n' '{"decision":"block","reason":"onscope: no node on this session PATH (or no peer guard), so a cross-session message was kept from this worker; typed prompts still reach it"}' ;; esac; exit 0`;
+const INBOUND_HOOK = { UserPromptSubmit: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(GUARD_SH)} onscope-peer-guard ${quote(peerGuard)}`, timeout: 10, onFailure: 'block' }] }] };
+const WORKER_SETTINGS = { ...(masterBypass ? {} : { crossSessionInbound: 'accept' }), hooks: INBOUND_HOOK };
 const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
@@ -567,7 +576,7 @@ if (!trusted) {
 }
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, brief, entry }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, brief, entry }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -578,6 +587,8 @@ if (o['dry-run']) {
 // once (the trust check above runs first). The master's own variables are left out of its environment: a worker
 // must never read as a master (ONSCOPE_MASTER) or as inside the master's cmux surface.
 function startBackground() {
+  copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), `${peerGuard}.${process.pid}`);
+  renameSync(`${peerGuard}.${process.pid}`, peerGuard); // a running worker's hook never reads it half-written
   writeJsonAtomic(workerSettings, WORKER_SETTINGS);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
   const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env, encoding: 'utf8', timeout: 60000 });
@@ -588,6 +599,21 @@ function startBackground() {
   if (r.status === 0 || r.error?.code === 'ETIMEDOUT') return { where: 'a background session', job: '' };
   const why = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n').find((l) => l && !/^Starting background service/.test(l)) ?? `exit ${r.status}`;
   throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
+}
+
+// No job line read: jobs of this name started since, from claude agents --json (it reads Claude Code's jobs, not only session
+// files), are stopped as the job-id path does. Returns the rest of the start's last line.
+function stopLate(runStart) {
+  const r = spawnSync(which('claude'), ['agents', '--json'], { encoding: 'utf8', timeout: 15000 });
+  let list;
+  try {
+    list = JSON.parse(r.stdout);
+  } catch {}
+  if (!Array.isArray(list)) return `claude agents --json could not be read (${(r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0].slice(0, 200)}), so a late session may still run: check claude agents and stop any named ${o.name}`;
+  const jobs = list.filter((a) => a?.kind === 'background' && a.name === o.name && typeof a.id === 'string' && /^[0-9a-f]{8,}$/.test(a.id) && (a.startedAt ?? 0) >= runStart - 2000).map((a) => a.id);
+  if (!jobs.length) return 'claude agents lists no job of it either. Start again';
+  const failed = jobs.filter((id) => spawnSync(which('claude'), ['stop', id], { encoding: 'utf8', timeout: 15000 }).status !== 0);
+  return failed.length ? `its job ${failed.join(', ')} could not be stopped: stop it in claude agents, then start again` : `its job ${jobs.join(', ')} was stopped. Start again`;
 }
 
 // The parent link in the worker's thread, once the worker is bound: a map.mjs note, which leaves the thread's owner
@@ -638,7 +664,7 @@ try {
     drop();
     // A background session that never showed is stopped, so no worker runs unregistered (its worktree stays).
     if (job) spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
-    fail(job ? `started background job ${job}, but no session of it showed up in ${Math.round((tries * 500) / 1000)}s, so it was stopped. Start again` : `started ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s. Check claude agents; start again once it is gone`);
+    fail(job ? `started background job ${job}, but no session of it showed up in ${Math.round((tries * 500) / 1000)}s, so it was stopped. Start again` : `started ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s; ${stopLate(runStart)}`);
   }
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
