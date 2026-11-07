@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { runEntry } from './secret-scan-helpers.mjs';
 import { PRESETS } from '../scripts/setup.mjs';
+import { PUSH_ALLOW } from '../scripts/safety.mjs';
 
 // The owner's way to loosen a line, end to end through the real hooks: the PreToolUse entry sees
 // `preview` run in a session, preview names the request, the owner's next prompt in that session
@@ -304,6 +305,27 @@ test('the mirror: global production auto removes the production soft_deny line /
   assert.equal(hasProd(), false);
   assert.equal(run('scripts/safety.mjs', { args: ['set', 'production', 'ask', '--yes'], env }).code, 0);
   assert.equal(hasProd(), true);
+});
+
+test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mode allow rule', () => {
+  // Settings as /setup writes them, then a safety.json edited by hand: a repo push auto whose log line has
+  // no owner-yes mark, and a global push auto and a project production off with no log line at all.
+  // show ignores all three.
+  const { repo, key, env, safetyFile, settingsFile, safetyCli, owner } = sandbox();
+  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
+  const [unmarked] = confirmedLog({ [key]: { push: 'auto' } }); // its mark is never written
+  const folders = [realpathSync(repo)];
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' }, [key]: { push: 'auto' }, 'domain:shop-demo': { production: 'off' } }, domains: { 'shop-demo': folders }, log: [unmarked] }));
+  assert.equal(safetyCli('show', '--cwd', repo).stdout.match(/ignored: the owner did not confirm it/g)?.length, 3);
+  const prose = () => (load(settingsFile).autoMode?.allow ?? []).filter((r) => r.startsWith('onscope switch:'));
+  // The owner confirms push auto for the project: that switch is mirrored, the hand-written repo one is not.
+  assert.equal(owner('push', 'auto', '--scope', 'domain:shop-demo').code, 0);
+  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), 'the hand-written global push auto must not add the push allow rule');
+  assert.deepEqual(prose(), [`onscope switch: push in project shop-demo (folders ${folders[0]}): plain git push of the current branch runs without asking (never force push); the owner said so.`]);
+  // A set on the production line must not turn the hand-written production off into FULL CONTROL prose.
+  assert.equal(safetyCli('set', 'production', 'ask', '--scope', 'global', '--yes').code, 0);
+  assert.ok(!prose().some((r) => /FULL CONTROL/.test(r)), JSON.stringify(prose()));
+  assert.ok(load(settingsFile).autoMode.soft_deny.some((r) => /production/.test(r)));
 });
 
 test('a settings file it cannot write leaves safety.json untouched', () => {

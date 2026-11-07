@@ -30,7 +30,7 @@ export { LINES, VALUES };
 const UNSET = 'unset';
 const PUSH_ASK = 'Bash(git push *)';
 const COMMIT_ALLOW = PRESETS.default['autoMode.allow'][0];
-const PUSH_ALLOW = PRESETS.owner['autoMode.allow'].find((r) => r !== COMMIT_ALLOW);
+export const PUSH_ALLOW = PRESETS.owner['autoMode.allow'].find((r) => r !== COMMIT_ALLOW);
 const PROD_SOFT_DENY = PRESETS.default['autoMode.soft_deny'].find((r) => /production/.test(r));
 
 export const safetyPath = () => join(dataDir(), 'safety.json');
@@ -147,12 +147,18 @@ export function confirmed(state, scope, line, value, marks) {
   return Boolean(last && last.to === value && marked(last, state.log, marks));
 }
 
+// Whether the switch set for a line in a scope counts: a known value, confirmed. effective() and
+// mirror() both use this one test. marks: read when omitted.
+export function counts(state, scope, line, marks) {
+  const value = state.switches?.[scope]?.[line];
+  return VALUES.includes(value) && confirmed(state, scope, line, value, marks ?? readMarks());
+}
+
 // The value of a line in the first scope that sets it (confirmed), else the default.
 // marks: read once by the caller (read lazily here, on the first switch that is set, when omitted).
 export function effective(state, line, scopes, defs = defaults(), marks) {
   for (const scope of scopes) {
-    const value = state.switches?.[scope]?.[line];
-    if (VALUES.includes(value) && confirmed(state, scope, line, value, (marks ??= readMarks()))) return { value, scope };
+    if (state.switches?.[scope]?.[line] !== undefined && counts(state, scope, line, (marks ??= readMarks()))) return { value: state.switches[scope][line], scope };
   }
   return { value: defs[line], scope: 'default' };
 }
@@ -171,9 +177,13 @@ const PROSE = {
 };
 
 // The settings for one line's switches. Only that line's entries change: its own
-// "onscope switch:" prose, and for global values the matching /setup rules.
-export function mirror(settings, state, line) {
+// "onscope switch:" prose, and for global values the matching /setup rules. A switch counts only
+// when confirmed() accepts it, the test show uses, so a hand-written or unconfirmed one never
+// becomes an allow rule. `trusted` is the scope a preview shows: no yes is taken yet, and the diff
+// shows what the yes would write. set passes the marks with its own taken one instead.
+export function mirror(settings, state, line, { marks, trusted } = {}) {
   const { switches } = state;
+  const ok = (scope) => (scope === trusted && VALUES.includes(switches[scope]?.[line])) || counts(state, scope, line, (marks ??= readMarks()));
   const out = structuredClone(settings);
   if (!PROSE[line]) return out;
   const list = (section, name) => {
@@ -189,9 +199,9 @@ export function mirror(settings, state, line) {
   const prefix = `onscope switch: ${line} in `;
   const allow = list('autoMode', 'allow').filter((r) => !r.startsWith(prefix));
   out.autoMode.allow = allow;
-  const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && (v[line] === 'auto' || v[line] === 'off'));
+  const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && v[line] !== 'ask' && ok(s));
   for (const [scope] of narrower) allow.push(`${prefix}${describe(scope, state)}: ${PROSE[line]}`);
-  const global = switches.global?.[line] ?? defaults(settings)[line];
+  const global = ok('global') ? switches.global[line] : defaults(settings)[line];
   if (line === 'commit') toggle('autoMode', 'allow', COMMIT_ALLOW, global === 'auto');
   if (line === 'production') toggle('autoMode', 'soft_deny', PROD_SOFT_DENY, global === 'ask');
   if (line === 'push') {
@@ -367,7 +377,9 @@ function setUnlocked(args, write, key) {
   let wrote = false;
   try {
     next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
-    const after = mirror(settings, next, line);
+    // Writing, the taken yes is bound to this entry (bindMark above), so this scope passes confirmed()
+    // like any other; a preview has no yes yet and shows what it would write.
+    const after = mirror(settings, next, line, write ? { marks: taken ? [...marks, { ...taken, used: true, usedAt: at }] : marks } : { marks, trusted: scope });
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
