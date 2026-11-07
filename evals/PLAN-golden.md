@@ -3,8 +3,14 @@
 First run in "Baseline" below; each re-run still needs the owner's approved cap. The golden
 suite is fifteen small Level 3 cases, each made from a real bug that a worker shipped or its review
 missed and the master or the owner found (four of them from a pattern that recurred across many
-escaped bugs, not from one PR). It is re-run whenever the rules, the worker brief,
-a skill or the model changes. A regression suite should pass near 100%: a case that starts failing
+escaped bugs, not from one PR). The owner's flow
+(2026-11-08) is measure per PR, release in batches: a PR that changes the rules, a skill or the
+worker brief gets the suite on its head before it merges, compared with the last release's result,
+so each behaviour change is measured alone. The master runs it (a worker cannot run
+`claude plugin eval`); it is paid, so the owner is asked once per PR with its cost unless they gave a
+standing yes. A release bundles merged PRs (at most one a day, or about 5; a hotfix for data loss,
+security or a bug blocking real work goes out at once); a release with 2 or more behaviour changes
+gets one more full run on the release commit. A model change gets a run too. A regression suite should pass near 100%: a case that starts failing
 is a slip that came back. (Anthropic, "Demystifying evals for AI agents", 2026-01-09: "20-50
 simple tasks drawn from real failures is a great start".)
 
@@ -125,7 +131,8 @@ about US$14–27).
 
 - `npm test` green: it loads every grader file under the eval's schema and runs
   `tests/evals-golden.test.mjs`.
-- Write the results to `RESULTS-golden-<date>.md`, and remove the kept temp folders after.
+- Write a release run's results to `RESULTS-golden-<version>.md` and a PR run's scores to its thread;
+  remove the kept temp folders after.
 
 ## Growing the suite
 
