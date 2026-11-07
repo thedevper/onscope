@@ -80,9 +80,7 @@ if (!mode.includes('silent')) {
 
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-// terminal: broker.json "workerTerminal": true, the cmux / Terminal start kept for one release (most tests below
-// were written for it); false gives the background start.
-function setup({ register = true, trust = true, terminal = true } = {}) {
+function setup({ register = true, trust = true } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -106,7 +104,7 @@ function setup({ register = true, trust = true, terminal = true } = {}) {
   const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
   // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
   if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
-  if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)], ...(terminal ? { workerTerminal: true } : {}) }));
+  if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
   Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
@@ -127,6 +125,12 @@ const run = (s, args, env = {}) => {
 };
 const start = (s, name, extra = []) => run(s, ['--repo', s.repo, '--name', name, ...BASE, ...extra]);
 const workers = (s) => (existsSync(s.registry) ? JSON.parse(readFileSync(s.registry, 'utf8')).workers : []);
+// A worker from 0.3.10 or before: its registry entry has no kind (a terminal worker).
+const terminalWorker = (s) => {
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  delete reg.workers[0].kind;
+  writeFileSync(s.registry, JSON.stringify(reg));
+};
 
 test('master settings: bypass, no sandbox, fullscreen, the master env', () => {
   const s = setup();
@@ -237,7 +241,7 @@ test('old master settings with recorded tool paths: a start ignores them with a 
   const res = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE], env);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stderr, /note: .*master-settings\.json still records ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE; onscope finds these tools on PATH now, so they were ignored/);
-  assert.equal(workers(s)[0].session, 'new-refund');
+  assert.equal(workers(s)[0].session, 'ab12cd34-0000-4000-8000-refund');
   // Edited otherwise (one allow rule changed), it is still refused.
   const m = settingsOf(s);
   m.permissions.allow.push('Bash(rm *)');
@@ -250,7 +254,7 @@ test('old master settings with recorded tool paths: a start ignores them with a 
   assert.ok(fresh.permissions.allow.every((r) => r.startsWith('Bash(node ')));
   // A stale file without ONSCOPE_NODE (its allow rules already name a bare node) migrates too.
   writeFileSync(join(s.data, 'master-settings.json'), JSON.stringify({ ...fresh, env: { ONSCOPE_MASTER: fresh.env.ONSCOPE_MASTER, ONSCOPE_GIT: '/usr/bin/git', ONSCOPE_CWD: fresh.env.ONSCOPE_CWD } }));
-  const noNode = run(s, ['--repo', s.repo, '--name', 'third', ...BASE], env);
+  const noNode = run(s, ['--repo', s.repo, '--name', 'third', ...BASE, '--thread', 'shop-demo/third'], env);
   assert.equal(noNode.code, 0, noNode.stderr);
   assert.match(noNode.stderr, /still records ONSCOPE_GIT; onscope finds these tools on PATH now/);
 });
@@ -260,39 +264,34 @@ test('an idle session already open in the repo folder is never taken; a new sess
   s.session(process.pid, { sessionId: 'idle-sid', cwd: s.repo, name: 'demo-api-1a', status: 'idle' });
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
-  assert.equal(s.calls().filter((c) => c[0] === 'new-workspace').length, 1);
-  assert.equal(workers(s)[0].session, 'new-refund');
+  assert.equal(s.claudeCalls().filter((c) => c.argv[0] === '--bg').length, 1);
+  assert.equal(workers(s)[0].session, 'ab12cd34-0000-4000-8000-refund');
 });
 
-test('opens a new bypass session in its own worktree of the repo in a cmux workspace, with the brief as its first prompt', () => {
+test('the brief holds the destination, thread, files, branch and the rules a worker works by, with nothing left unfilled', () => {
   const s = setup();
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
-  const [argv] = s.calls();
-  assert.equal(argv[0], 'new-workspace');
-  assert.equal(argv[argv.indexOf('--name') + 1], 'refund');
-  assert.equal(argv[argv.indexOf('--cwd') + 1], s.repo);
-  assert.equal(argv[argv.indexOf('--focus') + 1], 'false', 'the owner stays in the master');
-  const command = argv[argv.indexOf('--command') + 1];
-  assert.match(command, /--permission-mode bypassPermissions --name refund --worktree refund '/);
-  // A prompt suggestion would read as a draft and block the pane's answer.
-  // Through env, with claude's absolute path quoted: runs in any shell.
-  assert.match(command, /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/[^']+' --permission-mode /);
-  assert.doesNotMatch(command, /--settings|--bg/);
-  assert.match(command, /Read your onscope worker brief at .*briefs\/refund\.md and start/);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
   for (const want of ['a customer can request a refund', 'shop-demo/refund-flow', 'api/refunds/**', 'feat/refund', 'onscope git skill', 'waiting_on_owner', '[อนุมัติ]', `your own git worktree of ${s.repo}`]) assert.ok(brief.includes(want), want);
   assert.doesNotMatch(brief, /\{\{\w+\}\}|Done-check|Out of scope/);
   const [w] = workers(s);
-  assert.equal(w.session, 'new-refund');
   assert.equal(w.master, 'master-sid');
   assert.equal(w.repoPath, s.repo);
-  assert.equal(w.worktree, join(s.repo, '.claude', 'worktrees', 'refund'));
-  assert.match(res.stdout, /started refund in a new cmux workspace.*in its own worktree/);
+});
+
+test('broker.json workerTerminal from 0.3.10 or before is no longer read: the start is a background one and says so', () => {
+  const s = setup();
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [s.repo], workerTerminal: true }));
+  const res = start(s, 'refund');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(s.calls(), [], 'no cmux workspace');
+  assert.equal(workers(s)[0].kind, 'bg');
+  assert.match(res.stdout, /broker\.json "workerTerminal" is no longer read/);
 });
 
 test('starts a background session by default: claude --bg in the repo, bypass, the worker settings, its own worktree', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(s.calls(), [], 'no cmux workspace');
@@ -320,7 +319,7 @@ test('starts a background session by default: claude --bg in the repo, bypass, t
 });
 
 test('a background start Claude Code refuses (a folder not trusted) leaves no entry and says why', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'untrusted');
   const res = start(s, 'refund');
   assert.equal(res.code, 1);
@@ -329,7 +328,7 @@ test('a background start Claude Code refuses (a folder not trusted) leaves no en
 });
 
 test('a background job whose session never shows up is stopped and its entry rolled back', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'silent');
   const res = start(s, 'refund');
   assert.equal(res.code, 1);
@@ -340,7 +339,7 @@ test('a background job whose session never shows up is stopped and its entry rol
 });
 
 test('a background start whose job line reads otherwise is still found by name and registered, never left running unseen', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'noline');
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
@@ -348,7 +347,7 @@ test('a background start whose job line reads otherwise is still found by name a
 });
 
 test('a stopped background worker still holds its thread: it is stopped between answers by design', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   // Its session file is gone (stopped), yet a second start on its thread is refused.
   const twin = start(s, 'refund-two');
@@ -357,7 +356,7 @@ test('a stopped background worker still holds its thread: it is stopped between 
 });
 
 test('--who finds a background worker by its session file (kind bg)', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
   const res = run(s, ['--who', 'refund']);
@@ -366,7 +365,7 @@ test('--who finds a background worker by its session file (kind bg)', () => {
 });
 
 test('--end on a background worker stops its session, waits until it is gone, then takes it out', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
   const res = run(s, ['--end', 'refund']);
@@ -377,7 +376,7 @@ test('--end on a background worker stops its session, waits until it is gone, th
 });
 
 test('--end on a background worker whose stop does not take keeps it in the registry', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
   writeFileSync(join(s.bin, 'mode'), 'nostop');
@@ -388,7 +387,7 @@ test('--end on a background worker whose stop does not take keeps it in the regi
 });
 
 test('--end on a background worker open in the owner\'s terminal stops nothing: the session is the owner\'s', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   s.session(process.pid, { sessionId: workers(s)[0].session, cwd: workers(s)[0].worktree, kind: 'interactive', name: 'refund', status: 'idle' });
   const res = run(s, ['--end', 'refund']);
@@ -409,12 +408,14 @@ test('--type picks the branch prefix of the git standard; anything else is refus
 test('two workers in the same repo each get their own worktree', () => {
   const s = setup();
   assert.equal(start(s, 'one').code, 0);
-  assert.equal(start(s, 'two').code, 0);
+  assert.equal(start(s, 'two', ['--thread', 'shop-demo/two']).code, 0);
   assert.deepEqual(workers(s).map((w) => w.worktree), ['one', 'two'].map((n) => join(s.repo, '.claude', 'worktrees', n)));
 });
 
 test('--check and --out-of-scope reach the brief, survive --rebrief, and each is left out when not given', () => {
   const s = setup();
+  // Each on its own thread: a background worker holds its thread until it is closed.
+  const start = (s, n, extra) => run(s, ['--repo', s.repo, '--name', n, ...BASE, '--thread', `shop-demo/${n}`, ...extra]);
   assert.equal(start(s, 'both', ['--check', 'npm test', '--out-of-scope', 'api/payments/**']).code, 0);
   const line = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8').split('\n').find((l) => /Done-check|Out of scope/.test(l));
   assert.equal(line('both'), '**Done-check:** npm test. **Out of scope:** api/payments/**.');
@@ -560,7 +561,7 @@ test('each stack name the catalog does not list, and each app sign for run, reac
     gitIn(repo, 'add', '.');
     gitIn(repo, 'commit', '-qm', 'init');
     const r = realpathSync(repo);
-    writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [r], workerTerminal: true }));
+    writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [r] }));
     writeFileSync(join(s.cfg, '.claude.json'), JSON.stringify({ projects: { [r]: { hasTrustDialogAccepted: true } } }));
     const res = run(s, ['--repo', r, '--name', `stack-${i}`, ...BASE, '--dry-run']);
     assert.equal(res.code, 0, res.stderr);
@@ -577,15 +578,6 @@ test('a migrations folder names an installed database-migrations skill; --rebrie
   assert.equal(line(), '**Skills that fit this repo:** database-migrations. Use each where it fits.');
   assert.equal(run(s, ['--rebrief', 'db-one']).code, 0);
   assert.equal(line(), '**Skills that fit this repo:** database-migrations. Use each where it fits.');
-});
-
-test('a session that never shows up rolls the entry back and says so', () => {
-  const s = setup();
-  writeFileSync(join(s.bin, 'mode'), 'silent');
-  const res = start(s, 'refund');
-  assert.equal(res.code, 1);
-  assert.match(res.stderr, /no session named refund showed up/);
-  assert.deepEqual(workers(s), []);
 });
 
 test('a folder whose trust dialog the owner has not accepted opens only the trust session, never the worker', () => {
@@ -637,6 +629,24 @@ test('--trust opens a plain session in front in a registered repo not trusted ye
   assert.equal(s.calls().length, 1);
 });
 
+test('cmux refusing this process opens the trust session in a Terminal window and says why; outside cmux it says nothing of cmux', () => {
+  const s = setup({ trust: false });
+  writeFileSync(join(s.bin, 'mode'), 'denied');
+  const res = run(s, ['--trust', s.repo]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.calls()[0][0], 'new-workspace');
+  const [osa] = s.osaCalls();
+  assert.equal(osa.at(-2), s.repo);
+  assert.match(osa.at(-1), / --name onscope-trust$/);
+  assert.match(res.stdout, /cmux refused to open a workspace \(Error: ERROR: Access denied - only processes started inside cmux can connect\)/);
+  const plain = setup({ trust: false });
+  const t = run(plain, ['--trust', plain.repo], { CMUX_SOCKET_PATH: '' });
+  assert.equal(t.code, 0, t.stderr);
+  assert.deepEqual(plain.calls(), []);
+  assert.equal(plain.osaCalls().length, 1);
+  assert.doesNotMatch(t.stdout, /cmux refused/);
+});
+
 test('a trust session already open in the repo is not opened twice; --trust takes no worker flags', () => {
   const s = setup({ trust: false });
   s.session(process.pid, { sessionId: 'trust-sid', cwd: s.repo, name: 'onscope-trust', status: 'idle' });
@@ -673,30 +683,6 @@ test('a dry run reports an untrusted folder too', () => {
   assert.equal(res.code, 1);
   assert.match(res.stderr, /is not trusted yet.*opens Claude Code in .* once and accepts it/);
   assert.deepEqual(s.calls(), [], 'a dry run opens nothing');
-});
-
-test('cmux refusing this process opens a Terminal window and says so, with how answers reach it', () => {
-  const s = setup();
-  writeFileSync(join(s.bin, 'mode'), 'denied');
-  const res = start(s, 'refund');
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(s.calls()[0][0], 'new-workspace');
-  const [osa] = s.osaCalls();
-  assert.equal(osa.at(-2), s.repo);
-  assert.match(osa.at(-1), /^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/[^']+' .*--name refund --worktree refund/);
-  assert.match(res.stdout, /started refund in a new Terminal window/);
-  assert.match(res.stdout, /cmux refused to open a workspace \(Error: ERROR: Access denied - only processes started inside cmux can connect\)/);
-  assert.match(res.stdout, /The master pane types answers into its Terminal tab/);
-  assert.equal(workers(s)[0].session, 'new-refund');
-});
-
-test('outside cmux a Terminal window opens without a cmux refusal in the message', () => {
-  const s = setup();
-  const t = run(s, ['--repo', s.repo, '--name', 'plain', ...BASE], { CMUX_SOCKET_PATH: '' });
-  assert.equal(t.code, 0, t.stderr);
-  assert.match(t.stdout, /started plain in a new Terminal window/);
-  assert.doesNotMatch(t.stdout, /cmux refused/);
-  assert.match(t.stdout, /The master pane types answers into its Terminal tab/);
 });
 
 test('a folder neither mapped nor registered is refused', () => {
@@ -738,15 +724,16 @@ test('outside a master session a start is refused (a dry run is not)', () => {
   assert.deepEqual(workers(s), [], 'a dry run registers nothing');
 });
 
-test('--end takes the worker out and removes its marker; the session stays open', () => {
+test('--end takes an old terminal worker (no kind, from 0.3.10 or before) out and removes its marker; its session stays open', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  assert.ok(existsSync(join(s.data, 'sessions', 'new-refund')));
+  terminalWorker(s);
+  assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /its session stays open/);
   assert.deepEqual(workers(s), []);
-  assert.equal(existsSync(join(s.data, 'sessions', 'new-refund')), false);
+  assert.equal(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')), false);
 });
 
 test('--reported stamps the worker and keeps it in the registry', () => {
@@ -756,7 +743,7 @@ test('--reported stamps the worker and keeps it in the registry', () => {
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /stays a worker/);
   assert.ok(Date.parse(workers(s)[0].reported));
-  assert.ok(existsSync(join(s.data, 'sessions', 'new-refund')));
+  assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);
 });
 
@@ -814,8 +801,8 @@ test('--rebrief rewrites a running worker’s brief from the current template an
 test('--who prints a worker’s current session name by its id, after a resume renamed it', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  assert.match(run(s, ['--who', 'refund']).stderr, /session new-refund is not running/);
-  s.session(process.pid, { sessionId: 'new-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  assert.match(run(s, ['--who', 'refund']).stderr, /session ab12cd34-0000-4000-8000-refund is not running/);
+  s.session(process.pid, { sessionId: 'ab12cd34-0000-4000-8000-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
   assert.equal(run(s, ['--who', 'refund']).stdout, 'demo-api-6f\n');
   assert.match(run(s, ['--who', 'nobody']).stderr, /no worker named nobody/);
   assert.doesNotMatch(run(s, ['--who', 'refund']).stderr, /also named/);
@@ -864,13 +851,14 @@ test('a start stopped while it waits for the session leaves no entry behind', as
 });
 
 // 2026-11-05: two workers started on one thread; the first owned it, so the second's questions never reached the pane.
-test('a start on a thread a live worker holds is refused; a worker whose session has ended holds nothing', () => {
+test('a start on a thread a live worker holds is refused; an old terminal worker whose session has ended holds nothing', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
+  terminalWorker(s);
   s.session(process.pid, { sessionId: workers(s)[0].session, cwd: s.repo, name: 'refund', status: 'idle' });
   const twin = start(s, 'refund-two');
   assert.equal(twin.code, 1);
-  assert.match(twin.stderr, /thread:shop-demo\/refund-flow is held by worker refund \(session new-refund, running\);.*Start refund-two on its own thread: --thread refund-two --parent thread:shop-demo\/refund-flow, or move refund with --rethread refund --thread <thread>/);
+  assert.match(twin.stderr, /thread:shop-demo\/refund-flow is held by worker refund \(session ab12cd34-0000-4000-8000-refund, running\);.*Start refund-two on its own thread: --thread refund-two --parent thread:shop-demo\/refund-flow, or move refund with --rethread refund --thread <thread>/);
   assert.deepEqual(workers(s).map((w) => w.name), ['refund'], 'nothing registered');
   // A bare name and its thread: id are one thread.
   assert.equal(run(s, ['--repo', s.repo, '--name', 'refund-three', ...BASE.map((a) => a.replace('shop-demo/refund-flow', 'thread:shop-demo/refund-flow'))]).code, 1);
@@ -930,7 +918,7 @@ const NO_THREAD = BASE.filter((a, i) => a !== '--thread' && BASE[i - 1] !== '--t
 const realSession = (s, pid, over) => s.session(pid, { cwd: s.cwd, startedAt: Date.now(), procStart: 'Fri Nov  6 13:54:09 2026', version: '2.1.319', peerProtocol: 1, kind: 'interactive', entrypoint: 'cli', messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, nameSource: 'user', status: 'idle', ...over });
 
 test('a start on a thread the master owns in the map is refused in one line naming it; its destination stays', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   map(s, ['init', 'shop-demo']);
   map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan', '--next', 'card two']);
   realSession(s, process.pid, { sessionId: 'master-sid', name: 'onscope-master' });
@@ -947,7 +935,7 @@ test('a start on a thread the master owns in the map is refused in one line nami
 });
 
 test('a thread another live session owns in the map is held; one whose owner has ended is free', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   map(s, ['init', 'shop-demo']);
   map(s, ['thread', 'shop-demo', 'mine', '--session', 'aaaa1111-0000-4000-8000-owner', '--destination', "the owner's own work"]);
   realSession(s, process.ppid, { sessionId: 'aaaa1111-0000-4000-8000-owner', name: 'owner-own' });
@@ -961,7 +949,7 @@ test('a thread another live session owns in the map is held; one whose owner has
 });
 
 test('a registered worker in the real workers.json shape holds its thread while its background session lives', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   const wt = join(s.repo, '.claude', 'worktrees', 'other-work');
   mkdirSync(wt, { recursive: true });
   writeFileSync(s.registry, JSON.stringify({ version: 1, workers: [{ name: 'other-work', kind: 'bg', session: 'cdcd5678-0000-4000-8000-other', master: 'master-sid', repo: 'demo-api', repoPath: s.repo, owns: 'api/other/**', worktree: wt, thread: 'thread:other-work', brief: join(s.data, 'briefs', 'other-work.md'), started: '2026-11-06T20:48:06+07:00' }] }, null, 2));
@@ -972,7 +960,7 @@ test('a registered worker in the real workers.json shape holds its thread while 
 });
 
 test('no --thread: the worker gets its own thread, named after it, with --parent noted there and in its brief', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   map(s, ['init', 'shop-demo']);
   map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan']);
   const before = readFileSync(threadFile(s, 'umbrella'), 'utf8');
@@ -1001,7 +989,7 @@ test('no --thread: the worker gets its own thread, named after it, with --parent
 });
 
 test('--rethread onto a thread the master owns is refused, naming the master; --rethread to its own still works', () => {
-  const s = setup({ terminal: false });
+  const s = setup();
   map(s, ['init', 'shop-demo']);
   map(s, ['thread', 'shop-demo', 'umbrella', '--session', 'master-sid', '--destination', 'the umbrella plan']);
   realSession(s, process.pid, { sessionId: 'master-sid', name: 'onscope-master' });

@@ -1,128 +1,20 @@
 #!/usr/bin/env node
-// Restarts idle Claude Code sessions in their own cmux surfaces, so they pick up new settings and plugins.
-//   node restart.mjs [--dry-run] [<session name>...]      (no names: every idle session)
-//   node restart.mjs --self [--dry-run]                   (the master restarts itself, only inside tmux)
-// Each one is stopped and resumed with the same session id and the same name (--name): a worker keeps its
-// worker name, any other session its current one (owner 2026-11-03: a resume without --name renamed
-// sessions, and messages to the old names were lost). A worker, and any session that ran with prompt
-// suggestions off (one the pane reopened, a worker since ended), comes back with them off; a worker is known by
-// its registry session id, or by its worktree when that id is null or no longer running (workerOf). Never restarted:
-// the master (it uses --self), this session, a session that is busy or waiting, one outside cmux (a Terminal
-// tab or a tmux pane: the master skill says what to do instead), and one whose prompt holds a draft that
-// spans lines. A one-line draft is not typed back: the screen cannot tell the owner's draft from Claude
-// Code's dim prompt suggestion, and typing a suggestion back turns it into text one Enter sends (a restart
-// once left "merge PR #1" in ten prompt boxes). It is printed instead, for the owner to retype.
+// The master restarts itself, so it picks up new settings and plugins:
+//   node restart.mjs --self [--dry-run]                   (only inside tmux)
+// Other sessions are not restarted by onscope: a background worker starts afresh, with the new settings and
+// plugins, at its next answer from the pane, and the owner's own sessions take /reload-plugins (Claude Code's own).
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
-import { claudeArgv, splitCommand } from '../../../scripts/lib/caller.mjs';
-import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SUGGESTIONS_OFF } from '../../../scripts/lib/master.mjs';
-import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
+import { claudeArgv } from '../../../scripts/lib/caller.mjs';
+import { MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { configDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
-import { draftOf, envOf, inTmux, readScreen, surfaceOf, typeLine } from './cmux.mjs';
 
-// The flags a session is resumed with: its permission mode and model, from its own command line. Its
-// first prompt, --name, --resume, --session-id and the --settings the cmux wrapper adds are left out.
-// `suggestionsOff`: resumed with prompt suggestions off, always by the shell assignment on a bare `claude`:
-// typed into the session's own shell, `claude` there is cmux's shim, which adds cmux's --settings (status and
-// notification hooks); the absolute path the process shows is the real binary behind the shim, a versioned
-// symlink, and resuming by it would drop them.
-export function resumeLine(argv, sessionId, name, { suggestionsOff = false } = {}) {
-  const keep = [];
-  for (let i = 1; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--dangerously-skip-permissions') keep.push(a);
-    else if ((a === '--permission-mode' || a === '--model') && argv[i + 1]) keep.push(a, argv[++i]);
-    else if (/^--(permission-mode|model)=/.test(a)) keep.push(a);
-  }
-  return claudeLine('claude', [...keep, '--resume', sessionId, '--name', name], { suggestionsOff });
-}
-
-// The resume line for a planned session: suggestions stay off for a worker, and for a session whose own
-// environment (`env`, its process's, as envOf gives it) had them off.
-export const lineFor = (s, argv, env) => resumeLine(argv, s.sessionId, s.name, { suggestionsOff: s.worker || env.split(/\s+/).includes(SUGGESTIONS_OFF) });
-
-// The worker a live session is: the registry entry with its session id, else one whose id is null (its start
-// was cut off) or no longer running (resumed under a new id) and whose worktree is the session's folder
-// and the one live session there (`sessions` is every live one; a resume without --name renames a session, so
-// its name is not asked; two sessions in one worktree, a worker and the owner's own, leave both unmatched).
-export function workerOf(s, sessions, workers) {
-  const byId = workers.find((w) => w.session === s.sessionId);
-  if (byId || !s.cwd) return byId;
-  const cwd = real(s.cwd);
-  if (sessions.filter((x) => x.cwd && real(x.cwd) === cwd).length !== 1) return undefined;
-  return workers.find((w) => w.worktree && real(w.worktree) === cwd && (!w.session || !sessions.some((x) => x.sessionId === w.session)));
-}
-
-// Which sessions to restart, and why the others are left alone.
-export function plan(sessions, workers, { names = [], self, master } = {}) {
-  return sessions
-    .map((s) => [s, workerOf(s, sessions, workers)])
-    .filter(([s, worker]) => !names.length || names.includes(s.name) || names.includes(worker?.name))
-    .map(([s, worker]) => {
-      const name = worker?.name ?? s.name;
-      // A background session has no surface to type into. The pane stops and wakes it for every answer, a new
-      // process each time, so its next answer loads the new settings and plugins.
-      const skip = s.sessionId === self ? 'this session' : s.sessionId === master || s.name === MASTER_NAME ? 'the master (in tmux it restarts itself with --self)' : s.kind === 'bg' ? 'a background session: it starts afresh, with the new settings and plugins, at its next answer from the pane' : s.status !== 'idle' ? s.status : '';
-      return { ...s, was: s.name, name, skip, worker: !!worker };
-    });
-}
-
-function liveSessions() {
-  const dir = join(configDir(), 'sessions');
-  let files = [];
-  try { files = readdirSync(dir); } catch {}
-  return files.filter((f) => f.endsWith('.json')).flatMap((f) => {
-    try {
-      const s = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-      return (s.kind === 'interactive' || s.kind === 'bg') && s.sessionId && Number.isInteger(s.pid) && s.pid > 1 && alive(s.pid) ? [s] : [];
-    } catch {
-      return [];
-    }
-  });
-}
-
-const argvOf = (pid) => {
-  // ps loses quoting: splitCommand keeps a claude path with a space whole; the flags kept carry no spaces.
-  const line = (spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout ?? '').trim();
-  return splitCommand(line) ?? line.split(/\s+/);
-};
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// `dry`: every check the real run makes (surface, draft), then stop before anything is ended or typed.
-async function restart(s, dry) {
-  const env = envOf(s.pid);
-  const surface = surfaceOf(s.pid, env);
-  // A Terminal tab or a tmux pane: the master stops it and types this line there (skills/master).
-  if (!surface) return `skipped: ${inTmux(env) ? 'in tmux, where the cmux ids it carries are not its own' : 'not in a cmux surface (cmux ids it may carry came from the terminal that opened it)'}; to restart it, stop it and type in its tab or pane: ${lineFor(s, argvOf(s.pid), env)}`;
-  const draft = draftOf(readScreen(surface));
-  if (draft === undefined) return 'skipped: its prompt holds a draft of several lines, or could not be read';
-  const line = lineFor(s, argvOf(s.pid), env);
-  if (dry) return `would restart as "${s.name}"`;
-  process.kill(s.pid, 'SIGTERM');
-  for (let i = 0; i < 16 && alive(s.pid); i++) await sleep(500);
-  if (alive(s.pid)) return 'failed: it did not stop';
-  await sleep(1000);
-  if (!typeLine(surface, line, { paste: false })) return `failed: could not type the resume line; type it in that tab: ${line}`;
-  let back;
-  for (let i = 0; i < 40 && !back; i++) {
-    await sleep(500);
-    back = liveSessions().find((x) => x.sessionId === s.sessionId);
-  }
-  if (!back) return `failed: it did not come back; type in that tab: ${line}`;
-  return draft ? `restarted as "${s.name}"; its prompt showed (a draft or a suggestion, not typed back): ${draft}` : `restarted as "${s.name}"`;
-}
 
 // The master restarting itself (--self), only inside tmux: `tmux respawn-pane -k` on its own pane (TMUX_PANE)
 // ends it and runs, in that same pane and its recorded folder, its start line with --resume <its id> (same
@@ -169,7 +61,7 @@ export function selfRespawn(env, argv, tmuxNames = []) {
   if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) return { error: `the master is not in tmux; to restart it, quit it and type in its tab: ${line}`, line };
   return { line, note, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${line}; exec ${quote(shell)} -l`] };
 }
-// The --model on a command line, quoted, as resumeLine keeps it.
+// The --model on a command line, quoted.
 function modelOf(argv) {
   const i = argv.findIndex((a, j) => j > 0 && (a === '--model' || a.startsWith('--model=')));
   if (i < 0) return [];
@@ -223,57 +115,51 @@ export function paneHolds(tmux, pane, parentOf, pid = process.pid) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const { values: o, positionals } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' } }, allowPositionals: true });
-  if (o.self) {
-    // ONSCOPE_TMUX is a test-only seam (a fake tmux); nothing else sets it.
-    const tmux = (args) => spawnSync(process.env.ONSCOPE_TMUX || 'tmux', args, { encoding: 'utf8', timeout: 10000 });
-    // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
-    const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => (tmux(['show-environment', ...a]).stdout ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean));
-    const r = selfRespawn(process.env, claudeArgv(), names);
-    if (r.error) {
-      process.stdout.write(`${MASTER_NAME}: skipped: ${r.error}\n`);
-      process.exit(1);
-    }
-    const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim()) || 0;
-    if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
-      process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.line}\n`);
-      process.exit(1);
-    }
-    // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
-    // Missing or not JSON: nothing to put back.
-    const settings = join(process.env.ONSCOPE_MASTER, 'master-settings.json');
-    let before;
-    try {
-      before = readJson(settings);
-    } catch {}
-    const refreshed = refreshSettings(process.env, o['dry-run']);
-    // What this run wrote, so a put-back never replaces a newer write (session start, another --master-settings).
-    let wrote;
-    try {
-      if (!o['dry-run'] && !refreshed && before !== undefined) wrote = statSync(settings);
-    } catch {}
-    const notes = [r.note, refreshed].filter(Boolean);
-    process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
-    if (o['dry-run']) process.exit(0);
-    const t = tmux(r.args);
-    // Reached only when tmux did not end this session (given a few seconds to).
-    if (t.status === 0) await sleep(5000);
-    if (wrote) {
-      try {
-        writeJsonAtomic(settings, before, { unchangedSince: wrote });
-      } catch (err) {
-        process.stdout.write(`${MASTER_NAME}: note: the master settings were not put back (${err.message})\n`);
-      }
-    }
-    process.stdout.write(`${MASTER_NAME}: failed: tmux ${t.status === 0 ? 'did not end this session' : `refused: ${(t.stderr || t.error?.message || '').trim()}`}\n`);
+  const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
+  if (!o.self) {
+    process.stdout.write('restart.mjs restarts only the master (--self). A background worker loads new settings and plugins at its next answer; in your own sessions, type /reload-plugins.\n');
     process.exit(1);
   }
-  const workers = readJson(join(dataDir(), 'workers.json'))?.workers ?? [];
-  const masterSid = process.env.ONSCOPE_MASTER ? (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID) : undefined;
-  const list = plan(liveSessions(), workers, { names: positionals, self: (process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID), master: masterSid });
-  for (const n of positionals) if (!list.some((s) => s.name === n || s.was === n)) process.stdout.write(`${n}: no live session of that name\n`);
-  for (const s of list) {
-    const result = s.skip ? `skipped: ${s.skip}` : await restart(s, o['dry-run']);
-    process.stdout.write(`${s.name}: ${result}\n`);
+  // ONSCOPE_TMUX is a test-only seam (a fake tmux); nothing else sets it.
+  const tmux = (args) => spawnSync(process.env.ONSCOPE_TMUX || 'tmux', args, { encoding: 'utf8', timeout: 10000 });
+  // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
+  const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => (tmux(['show-environment', ...a]).stdout ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean));
+  const r = selfRespawn(process.env, claudeArgv(), names);
+  if (r.error) {
+    process.stdout.write(`${MASTER_NAME}: skipped: ${r.error}\n`);
+    process.exit(1);
   }
+  const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim()) || 0;
+  if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
+    process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.line}\n`);
+    process.exit(1);
+  }
+  // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
+  // Missing or not JSON: nothing to put back.
+  const settings = join(process.env.ONSCOPE_MASTER, 'master-settings.json');
+  let before;
+  try {
+    before = readJson(settings);
+  } catch {}
+  const refreshed = refreshSettings(process.env, o['dry-run']);
+  // What this run wrote, so a put-back never replaces a newer write (session start, another --master-settings).
+  let wrote;
+  try {
+    if (!o['dry-run'] && !refreshed && before !== undefined) wrote = statSync(settings);
+  } catch {}
+  const notes = [r.note, refreshed].filter(Boolean);
+  process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
+  if (o['dry-run']) process.exit(0);
+  const t = tmux(r.args);
+  // Reached only when tmux did not end this session (given a few seconds to).
+  if (t.status === 0) await sleep(5000);
+  if (wrote) {
+    try {
+      writeJsonAtomic(settings, before, { unchangedSince: wrote });
+    } catch (err) {
+      process.stdout.write(`${MASTER_NAME}: note: the master settings were not put back (${err.message})\n`);
+    }
+  }
+  process.stdout.write(`${MASTER_NAME}: failed: tmux ${t.status === 0 ? 'did not end this session' : `refused: ${(t.stderr || t.error?.message || '').trim()}`}\n`);
+  process.exit(1);
 }

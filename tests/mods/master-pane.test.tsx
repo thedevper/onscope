@@ -8,7 +8,6 @@ import { parseThread } from '../../mods/lib/threads'
 import { holds, stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
 import type { Listed } from '../../mods/lib/wake'
 import realAgents from '../fixtures/real/claude-agents'
-import realPanels from '../fixtures/real/cmux-list-panels'
 import realEvents from '../fixtures/real/pane-events'
 import realPeer from '../fixtures/real/peer-message'
 import realPs from '../fixtures/real/ps-pid-command'
@@ -48,9 +47,18 @@ const request = (o: Partial<Record<string, unknown>> = {}, stem = '1793471160963
 })
 
 const workers = (list = [
-  { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
-  { name: 'worker-3', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
-]) => ({ [`${DATA}/workers.json`]: { text: JSON.stringify({ version: 1, workers: list }), mtimeMs: NOW - 600_000 } })
+  { name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+  { name: 'worker-3', kind: 'bg', session: 'sess-w3', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+] as { name: string; kind?: string; session: string | null; [k: string]: unknown }[]) => ({ [`${DATA}/workers.json`]: { text: JSON.stringify({ version: 1, workers: list }), mtimeMs: NOW - 600_000 } })
+
+// Workers registered by onscope 0.3.10 or before: no kind (terminal workers), so a worker not listed is not running.
+const oldWorkers = () => {
+  const f = workers()
+  const path = `${DATA}/workers.json`
+  const reg = JSON.parse(f[path]!.text) as { workers: Record<string, unknown>[] }
+  for (const x of reg.workers) delete x.kind
+  return { [path]: { ...f[path]!, text: JSON.stringify(reg) } }
+}
 
 const thread = (id: string, dest: string, waiting = 'null') => `---
 id: ${id}
@@ -73,9 +81,6 @@ const threads = () => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page'), mtimeMs: NOW - 60_000 },
 })
 
-const CMUX_APP = 'com.cmuxterm.app'
-const WS = '9A8ED0B5-0174-4BF9-9EA2-574056C5C164'
-const SURF = '0DF315B9-DD55-4388-8579-18885DED5E65'
 const AGENTS = [
   { pid: 11, id: 'a1', cwd: CLONE, kind: 'background', startedAt: NOW - 600_000, sessionId: 'sess-w2', name: 'worker-2', status: 'blocked', state: 'waiting' },
   { pid: 12, id: 'a2', cwd: '/work/shop-demo-web-workers/worker-3', kind: 'background', startedAt: NOW - 1_800_000, sessionId: 'sess-w3', name: 'worker-3', status: 'busy', state: 'working' },
@@ -85,12 +90,13 @@ const bytes = (t: string) => new TextEncoder().encode(t)
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; cmux?: boolean; promptDraft?: boolean; terminal?: number; tty?: string; tmux?: boolean | string; cmuxEnv?: string; termOpen?: number; screen?: string; cmuxHangs?: boolean; surfaceEnv?: string; panels?: string; parents?: string } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; idle?: boolean; termOpen?: number; cmuxHangs?: boolean; cmux?: boolean } = {}) {
   // missing: programs that cannot start (not on PATH); the engine's run then rejects.
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? AGENTS, listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined }
+  if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
   const env: Record<string, string> = o.env ?? MASTER_ENV
@@ -104,6 +110,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const statuses: (string | undefined)[] = []
   const fills: string[] = []
   const sends: { to: unknown; text: string }[] = []
+  const delivered: string[] = [] // what reached a worker, in order: each wake's text and each cross-session message
   const copies: string[] = []
   const store = new Map<string, unknown>()
   const clock = mock.clock(on, { now: NOW })
@@ -131,6 +138,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   on('session.send', (_, e) => {
     sends.push({ to: e.to, text: e.text })
+    if (!o.undelivered) delivered.push(e.text)
     return o.undelivered ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('prompt.read', () => ({ value: { text: o.draft ?? '', cursor: (o.draft ?? '').length } }) as never)
@@ -223,27 +231,12 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       if (target) delete files[target]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
-    // A worker in a Terminal.app tab, opened from inside cmux: it carries cmux's ids (the master's), but
-    // TERM_PROGRAM, last, is Terminal's. terminal.mjs answers with o.terminal for a send.
-    if (e.argv[0] === '/bin/ps' && o.terminal !== undefined && !o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) {
-      const out = `${o.tty ?? 'ttys023'} claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=ghostty __CFBundleIdentifier=${CMUX_APP} TERM_PROGRAM=Apple_Terminal __CFBundleIdentifier=com.apple.Terminal\n`
-      return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
-    }
-    if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: e.argv[2] === 'send' ? o.terminal ?? 1 : e.argv[2] === 'open' ? o.termOpen ?? 1 : 0, stdout: '', stderr: '' } } as never
-    // A worker in tmux: the cmux ids in its environment came from the tmux server's global environment.
-    if (e.argv[0] === '/bin/ps' && o.tmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `ttys031 claude --name CMUX_WORKSPACE_ID=${WS} CMUX_SURFACE_ID=${SURF} TERM_PROGRAM=Apple_Terminal __CFBundleIdentifier=com.apple.Terminal ${o.tmux === true ? 'TERM_PROGRAM=tmux TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3' : o.tmux}\n`, stderr: '' } } as never
-    // A worker running in cmux: its process environment names its workspace and surface.
-    if (e.argv[0] === '/bin/ps' && o.cmux && ['11', '12'].includes(e.argv.at(-1) ?? '')) return { value: { exitCode: 0, stdout: `${o.cmuxEnv ? 'ttys040' : '??'} claude --name CMUX_WORKSPACE_ID=fake PATH=/bin CMUX_WORKSPACE_ID=${WS} ${o.surfaceEnv ?? `CMUX_SURFACE_ID=${SURF}`} TERM_PROGRAM=ghostty __CFBundleIdentifier=${CMUX_APP}${o.cmuxEnv ? ` ${o.cmuxEnv}` : ''}\n`, stderr: '' } } as never
-    // `ps -A -o pid=,ppid=` (o.parents) and `cmux list-panels` (o.panels; refused when not given).
+    if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: o.termOpen ?? 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/usr/sbin/lsof') return { value: { exitCode: 0, stdout: Object.entries(live.cwds).map(([pid, d]) => `p${pid}\nfcwd\nn${d}\n`).join(''), stderr: '' } } as never
     if (e.argv[0] === 'git') live.onGit?.()
     if (e.argv[0] === 'git') return { value: !live.git ? { exitCode: 128, stdout: '', stderr: 'not a repository' } : { exitCode: 0, stdout: e.argv[3] === 'status' ? live.git.status : live.git.unpushed, stderr: '' } } as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
-    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && o.parents !== undefined) return { value: { exitCode: 0, stdout: o.parents, stderr: '' } } as never
-    if (e.argv[0] === 'cmux' && e.argv.includes('list-panels') && o.cmux) return { value: { exitCode: o.panels === undefined ? 1 : 0, stdout: o.panels ?? '', stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
-    if (e.argv[0] === 'cmux' && e.argv[1] === 'read-screen' && o.cmux) return { value: { exitCode: 0, stdout: o.screen ?? '', stderr: '' } } as never
-    if (e.argv[0] === 'cmux' && e.argv[1] === 'send' && o.promptDraft) return { value: { exitCode: 1, stdout: '', stderr: 'prompt holds a draft' } } as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
       const f = files[e.argv.at(-1) ?? '']
@@ -285,6 +278,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       const id = e.argv[2] ?? ''
       const listed = (live.agents as { sessionId?: string }[]).some(x => x.sessionId === id) || (live.dying.get(id)?.left ?? 0) > 0
       const out = live.wakeOuts.shift() ?? live.wakeOut ?? (listed ? `note: session ${id.slice(0, 8)} is already running in the background, so this started a copy as 7af02a54.\n` : `note: woke session ${id.slice(0, 8)} with its saved options (--name, --effort, --permission-mode, --settings, --model).\nbackgrounded · ${id.slice(0, 8)} · x\n`)
+      if (out.includes('woke session')) delivered.push(e.argv.at(-1) ?? '')
       if (!listed && live.woken && !out.includes('started a copy')) live.agents = [...(live.agents as object[]), { ...live.woken, status: 'busy', state: 'working' }]
       return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
     }
@@ -299,8 +293,11 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, copies, fillModes, live, invalidates: () => invalidates }
+  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, copies, fillModes, live, invalidates: () => invalidates }
 }
+
+// The answers that reached a background worker: each wake's text, in order.
+const woke = (w: { live: { wakes: string[][] } }) => w.live.wakes.map(x => x.at(-1))
 
 const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
   ({
@@ -610,11 +607,11 @@ test('STATUS dedupe is per sender and message id: another worker\'s same id, and
 })
 
 test('a STATUS of a worker that left workers.json is forgotten: the same name registered again starts clean', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { agents: [] })
+  const w = world(on, { ...oldWorkers(), ...threads() }, { agents: [] })
   await $.session.start(START)
   await $.session.receive({ origin: { kind: 'peer' }, text: `<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"p1","worker":"worker-3","state":"working","next":"old work"}\n</cross-session-message>` })
   const full = w.files[`${DATA}/workers.json`]
-  Object.assign(w.files, workers(JSON.parse('text' in full! ? full.text : '{}').workers.slice(0, 1)))
+  Object.assign(w.files, workers(JSON.parse('text' in full! ? full.text : '{}').workers.slice(0, 1).map((x: { kind?: string }) => ({ ...x, kind: undefined }))))
   await w.clock.advance(1_000)
   Object.assign(w.files, { [`${DATA}/workers.json`]: full! })
   const ui = await $.ui.mount(pane('terminal'))
@@ -705,58 +702,8 @@ const asking = (waiting: string) => ({
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page', waiting), mtimeMs: NOW - 60_000 },
 })
 
-test('a worker in a Terminal.app tab gets the answer typed into its tab by tty, never into the cmux ids it inherited', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { terminal: 0 })
-  await $.session.start(START)
-  let ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  const term = (cmd: string) => w.runs.filter(r => r[0] === 'node' && r[1]?.endsWith('/skills/master/scripts/terminal.mjs') && r[2] === cmd).map(r => r.slice(2))
-  expect(term('send')).toEqual([['send', '/dev/ttys023', 'ถ่ายใหม่']])
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
-  await ui.unmount()
-  // Not in its transcript 5 s later: ส่งซ้ำ presses Enter in the same tab; ไปดูที่ worker brings the tab up.
-  await w.clock.advance(6_000)
-  ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ยังไม่ถึง worker-3 (อาจค้างอยู่ในช่องพิมพ์)')
-  await ui.press({ key: 'ans-worker-3-other' })
-  expect(term('focus')).toEqual([['focus', '/dev/ttys023']])
-  await ui.press({ key: 'resend-worker-3' })
-  // At 2 s the one automatic Enter, only while the box holds the answer (terminal.mjs enter <tty> <text>);
-  // then ส่งซ้ำ's plain Enter.
-  expect(term('enter')).toEqual([['enter', '/dev/ttys023', 'ถ่ายใหม่'], ['enter', '/dev/ttys023']])
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.sends).toEqual([])
-  await ui.unmount()
-})
-
-test('ส่งซ้ำ presses no Enter on a tty the worker no longer holds (a reused tty is another session)', async ($, on) => {
-  const opts: { terminal: number; tty?: string } = { terminal: 4 }
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, opts)
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' }) // typed, Enter not confirmed
-  opts.tty = 'ttys031'
-  await ui.press({ key: 'resend-worker-3' })
-  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'enter')).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/หา session ของ worker-3 ไม่เจอ/)
-  await ui.unmount()
-})
-
-test('a Terminal tab whose prompt holds a draft is not typed over: the answer is copied and the toast says why', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { terminal: 3 })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.copies).toEqual(['ถ่ายใหม่'])
-  expect(w.toasts.at(-1)).toMatch(/ใส่คำตอบในช่องพิมพ์ของ worker ไม่ได้ \(มีข้อความค้าง หรือ tab นั้นไม่ได้อยู่ที่ช่องพิมพ์ของ Claude Code\) คัดลอกคำตอบแล้ว/)
-  // Still open: the owner can press again once the box is empty.
-  expect((await ui.findAll({ type: 'Button' })).some(b => b.key === 'ans-worker-3-1')).toBe(true)
-  await ui.unmount()
-})
-
-test('a worker question is a card; a choice is typed and sent in the worker session, อื่นๆ goes there to type', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+test('a worker question is a card; a choice wakes the worker with it, as a user message', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
@@ -765,7 +712,7 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
     expect(all).toContain('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่?')
     expect(all).not.toContain('[คลิปเดิม')
     const opts = (await ui.findAll({ type: 'Button' })).filter(b => (b.key ?? '').startsWith('ans-worker-3-'))
-    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'ไม่ทำ', 'เก็บไว้ทีหลัง', 'อื่นๆ (ไปพิมพ์เองที่ worker)'])
+    expect(opts.map(b => b.text)).toEqual(['คลิปเดิม', 'ถ่ายใหม่', 'ไม่ทำ', 'เก็บไว้ทีหลัง', 'อื่นๆ (พิมพ์คำตอบเอง)'])
     expect(opts.map(b => b.props.hotkey ?? null)).toEqual(['1', '2', null, null, null]) // a plain Button draws its key as `1: `
     expect(await Promise.all(opts.map(b => filled(ui, b.key ?? '')))).toEqual([true, false, false, false, false])
     // The row carries the badge too.
@@ -775,38 +722,28 @@ test('a worker question is a card; a choice is typed and sent in the worker sess
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   // In the background: the owner stays in the master.
-  const at = ['--workspace', WS, '--surface', SURF]
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([['cmux', 'send', ...at, '--paste', '--', 'ถ่ายใหม่'], ['cmux', 'send-key', ...at, 'Enter']])
+  expect(woke(w)).toEqual(['ถ่ายใหม่'])
   expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
-  // Answered: gone from the master at once.
+  // Answered: gone from the master at once, and still gone later (the wake is the delivery).
   const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
   expect(await shown()).toEqual([])
   expect(await texts(ui)).toContain('ไม่มีอะไรรอคุณ')
   await ui.unmount()
-  // Not in the worker's transcript 5 s later (a hook held the Enter): back, with ส่งซ้ำ.
   await w.clock.advance(6_000)
   ui = await $.ui.mount(pane('terminal'))
-  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').at(-1)?.at(-1)).toBe(`${CONFIG}/projects/-work-shop-demo-web-workers-worker-3/sess-w3.jsonl`)
-  expect(await texts(ui)).toContain('⚠ คำตอบ "ถ่ายใหม่" ยังไม่ถึง worker-3 (อาจค้างอยู่ในช่องพิมพ์)')
-  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
-  await ui.press({ key: 'ans-worker-3-other' }) // ไปดูที่ worker: the one press that leaves the master
-  expect(w.runs.filter(r => r[0] === 'cmux').slice(-2)).toEqual([['cmux', 'select-workspace', '--workspace', WS], ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS]])
-  await ui.press({ key: 'resend-worker-3' })
-  expect(w.runs.filter(r => r[0] === 'cmux').at(-1)).toEqual(['cmux', 'send-key', ...at, 'Enter'])
-  expect(await shown()).toEqual([]) // sent again: gone again
-  expect(w.sends).toEqual([]) // never across sessions: a worker takes that as a peer's word
+  expect(await shown()).toEqual([])
+  expect(w.sends).toEqual([]) // never across sessions while it is idle: a worker takes that as a peer's word
   expect(w.fills).toEqual([])
   expect(w.decisions()).toEqual({})
   await ui.unmount()
 })
 
-// 2026-11-04: an answer pasted while the worker was mid-turn never left its prompt box, the one look
-// at the screen 5 s on called it sent, and the question stayed out of the pane while the thread still
-// asked it. The pane now keeps looking until the worker's transcript holds the answer.
-test('an answered question comes back until the answer is in the worker transcript, typed or queued; a tool result quoting it does not count', async ($, on) => {
+// A busy worker gets an answer as a cross-session message, which it reads when it gets to it: the pane keeps
+// looking until the worker's transcript holds the answer.
+test('an answer sent as a message comes back until it is in the worker transcript; a tool result quoting it does not count', async ($, on) => {
   const q = 'แผนให้ทุก worker มี worktree ของตัวเอง แต่ยังมีทางใช้ session ว่างในโฟลเดอร์หลัก ซึ่งไม่ใช่ worktree ควรทำอย่างไร'
   const a = 'เลิกทางใช้ session ว่าง: ทุก worker เปิด session ใหม่ด้วย claude --worktree <name> เสมอ (แนะนำ)'
-  const w = world(on, { ...workers(), ...asking(`${q} [${a} | เก็บทางนี้ไว้แต่ให้ session นั้นเข้า worktree ก่อนเริ่มงาน | เก็บทางนี้ไว้เป็นข้อยกเว้นเดียว]`) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking(`${q} [${a} | เก็บทางนี้ไว้แต่ให้ session นั้นเข้า worktree ก่อนเริ่มงาน | เก็บทางนี้ไว้เป็นข้อยกเว้นเดียว]`) })
   const line = (o: unknown) => JSON.stringify(o)
   const at = (ms: number) => new Date(NOW + ms).toISOString()
   // Before the send; after it, a tool result that quotes the choice (the worker reading its thread) and a
@@ -820,22 +757,21 @@ test('an answered question comes back until the answer is in the worker transcri
   let ui = await $.ui.mount(pane('terminal'))
   const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
   await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.sends.map(x => x.text)).toEqual([a])
   expect(await shown()).toEqual([])
   // The pane stays open and nothing else changes: the poll looks, and the question comes back.
   await w.clock.advance(6_000)
   expect(await texts(ui)).toContain(`⚠ คำตอบ "${a}" ยังไม่ถึง worker-3`)
-  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
+  expect(await shown()).toEqual(['ans-worker-3-other'])
   await ui.unmount()
   // Still not there a minute on: still shown (a single look no longer decides it).
   await w.clock.advance(60_000)
   ui = await $.ui.mount(pane('terminal'))
-  expect(await shown()).toEqual(['resend-worker-3', 'ans-worker-3-other'])
-  await ui.press({ key: 'resend-worker-3' })
+  expect(await shown()).toEqual(['ans-worker-3-other'])
   await ui.unmount()
-  // It had gone through before ส่งซ้ำ, queued while the worker was busy (an enqueue is written at once):
-  // the press does not move the window, so it still counts.
+  // It had gone through, queued while the worker was busy (an enqueue is written at once).
   w.live.transcript += `\n${line({ type: 'queue-operation', operation: 'enqueue', timestamp: at(30_000), content: a })}`
-  await w.clock.advance(6_000)
+  await w.clock.advance(10_000) // the next look, 40 s after the last
   ui = await $.ui.mount(pane('terminal'))
   expect(await shown()).toEqual([])
   const reads = w.runs.filter(r => r[0] === '/bin/dd').length
@@ -847,8 +783,8 @@ test('an answered question comes back until the answer is in the worker transcri
   await ui.unmount()
 })
 
-test('an answer not found is looked for at 2 s (the automatic Enter), then 5 s, and again after 10, 20, 40 s, then every 60 s: one tail per worker per look, ส่งซ้ำ starts over', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true })
+test('an answer sent as a message and not found is looked for at 5 s, and again after 10, 20, 40 s, then every 60 s: one read per worker per look', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; push branch ขึ้น origin [push | ไม่ push]') })
   w.live.transcript = ''
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
@@ -863,75 +799,8 @@ test('an answer not found is looked for at 2 s (the automatic Enter), then 5 s, 
     if (tails() > before) readsAt.push(s)
     expect(tails() - before).toBeLessThanOrEqual(1)
   }
-  expect(readsAt).toEqual([2, 5, 15, 35, 75, 135, 195])
-  const again = await $.ui.mount(pane('terminal'))
-  await again.press({ key: 'resend-worker-3' })
-  await again.unmount()
-  const before = tails()
-  await w.clock.advance(5_500)
-  expect(tails()).toBe(before + 1)
-})
-
-const BOX = (inside: string) => ['some output', '─'.repeat(40), `❯ ${inside}`, '─'.repeat(40), '  ⏵⏵ bypass permissions on'].join('\n')
-
-test('2 s after a send not yet in the transcript, Enter is pressed once by itself, only while the box still holds the answer', async ($, on) => {
-  const opts: { cmux: boolean; screen?: string } = { cmux: true, screen: BOX('รอก่อน') }
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, opts)
-  w.live.transcript = ''
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  const enters = () => w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key').length
-  expect(enters()).toBe(1) // the send's own
-  await w.clock.advance(1_000)
-  expect(enters()).toBe(1)
-  await w.clock.advance(1_500)
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'read-screen')).toEqual([['cmux', 'read-screen', '--workspace', WS, '--surface', SURF]])
-  expect(enters()).toBe(2)
-  await w.clock.advance(120_000)
-  expect(enters()).toBe(2) // once per answer
-  await ui.unmount()
-})
-
-test('a combined answer, one message under several questions, gets one automatic Enter, not one per question', async ($, on) => {
-  const opts: { cmux: boolean; screen?: string } = { cmux: true }
-  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; push branch ขึ้น origin [push | ไม่ push]') }, opts)
-  w.live.transcript = ''
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-0' })
-  await ui.press({ key: 'ans-worker-3-1-0' })
-  const sent = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1) ?? ''
-  opts.screen = BOX(sent)
-  await w.clock.advance(3_000)
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key')).toHaveLength(2) // the send's own, then one
-  await ui.unmount()
-})
-
-for (const [why, screen] of [['already sent (empty box)', BOX('')], ['queued', BOX('Press up to edit queued messages')], ['the owner typed more', BOX('รอก่อน แล้วก็')]] as const) {
-  test(`no automatic Enter when the answer has left the box: ${why}`, async ($, on) => {
-    const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, screen })
-    w.live.transcript = ''
-    await $.session.start(START)
-    const ui = await $.ui.mount(pane('terminal'))
-    await ui.press({ key: 'ans-worker-3-1' })
-    await w.clock.advance(3_000)
-    expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send-key')).toHaveLength(1)
-    await ui.unmount()
-  })
-}
-
-test('an answer found at 2 s gets no extra Enter and its question stays away', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, screen: BOX('รอก่อน') })
-  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  await w.clock.advance(70_000)
-  expect(w.runs.filter(r => r[0] === 'cmux' && (r[1] === 'send-key' || r[1] === 'read-screen'))).toHaveLength(1)
-  expect(w.runs.filter(r => r[0] === '/bin/dd')).toHaveLength(1)
-  expect(await texts(ui)).not.toContain('push ได้ไหม')
-  await ui.unmount()
+  expect(w.sends).toHaveLength(1)
+  expect(readsAt).toEqual([5, 15, 35, 75, 135, 195])
 })
 
 test('a question its thread writes again (waiting_at) after the answer landed is asked again; a later Next alone does not', async ($, on) => {
@@ -940,7 +809,7 @@ test('a question its thread writes again (waiting_at) after the answer landed is
   const write = (askedAt: number, mtimeMs: number, next = 'Wire the approve button.') => {
     w.files[path] = { text: thread('thread:checkout', 'new checkout page', q).replace('waiting_on_owner:', `waiting_at: ${new Date(askedAt).toISOString()}\nwaiting_on_owner:`).replace('Wire the approve button.', next), mtimeMs }
   }
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads() }, { idle: true, cmux: true })
   write(NOW - 60_000, NOW - 60_000)
   w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
   await $.session.start(START)
@@ -964,7 +833,7 @@ test('a question its thread writes again (waiting_at) after the answer landed is
 })
 
 test('an answer is looked for from where the transcript ended at the send: one that a busy worker buried under 4 MB is still found', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
   const line = (o: unknown) => JSON.stringify(o)
   const at = (ms: number) => new Date(NOW + ms).toISOString()
   w.live.transcript = `${line({ type: 'user', timestamp: at(-60_000), message: { content: 'x'.repeat(200_000) } })}\n`
@@ -986,25 +855,10 @@ test('an answer is looked for from where the transcript ended at the send: one t
   await again.unmount()
 })
 
-// A long paste is kept in the transcript wrapped in <pasted_content id="…">; it still counts as delivered.
-test('a combined answer that lands as a wrapped paste counts as delivered; the questions stay out of the pane', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; [อนุมัติ] push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1-0' })
-  await ui.press({ key: 'ans-worker-3-0' })
-  const sent = 'คำตอบทุกข้อ (2): 1. merge PR #1 ไหม → merge เลย ;; 2. push branch ขึ้น origin → push'
-  w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 1_000).toISOString(), message: { content: `\n\n<pasted_content id="d9bf">\n${sent}\n</pasted_content id="d9bf">\n` } })
-  await w.clock.advance(6_000)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))).toEqual([])
-  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
-  await ui.unmount()
-})
-
 // The incident's own state: an answer kept in the store by the old one-look check, never delivered.
 test('an answer stored as sent by an older pane is looked for again, and its question comes back', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
-  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text: 'คลิปเดิม', at: NOW - 3_600_000, ws: WS, panel: SURF, stuck: false, checked: true }]])
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
+  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text: 'คลิปเดิม', at: NOW - 3_600_000, ws: '9A8ED0B5-0174-4BF9-9EA2-574056C5C164', panel: '0DF315B9-DD55-4388-8579-18885DED5E65', stuck: false, checked: true }]])
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect(await texts(ui)).toContain('⚠ คำตอบ "คลิปเดิม" ยังไม่ถึง worker-3')
@@ -1012,7 +866,7 @@ test('an answer stored as sent by an older pane is looked for again, and its que
 })
 
 test('every open question of a worker shows at once; an answer names its question and leaves the others', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; [อนุมัติ] push branch ขึ้น origin [push | ไม่ push]') }, { cmux: true, agents: AGENTS.map(a => a.sessionId === 'sess-w2' ? { ...a, status: 'idle', state: undefined } : a) })
+  const w = world(on, { ...workers(), ...asking('merge PR #1 ไหม [merge เลย | รอก่อน] ;; [อนุมัติ] push branch ขึ้น origin [push | ไม่ push]') }, { idle: true, cmux: true, agents: AGENTS.map(a => ({ ...a, status: 'idle', state: undefined })) })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
@@ -1025,14 +879,14 @@ test('every open question of a worker shows at once; an answer names its questio
   expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toMatch(/\? คำถาม 2 ข้อ/)
   // A pick is held until every question has one (owner 2026-11-03: the worker started on the first answer).
   await ui.press({ key: 'ans-worker-3-1-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
+  expect(sends(w)).toEqual([])
   expect(await keys()).toEqual(['ans-worker-3-0', 'ans-worker-3-1', 'ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-other', 'ans-worker-3-1-change'])
   expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
   await ui.press({ key: 'ans-worker-3-1-change' })
   expect(await texts(ui)).toContain('ตอบแล้ว 0/2')
   await ui.press({ key: 'ans-worker-3-1-0' })
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux')[0]).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'คำตอบทุกข้อ (2): 1. merge PR #1 ไหม → merge เลย ;; 2. push branch ขึ้น origin → push'])
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. merge PR #1 ไหม → merge เลย ;; 2. push branch ขึ้น origin → push'])
   expect(await keys()).toEqual([])
   // Kept in the store: a reload of the master does not ask them again.
   expect((w.store.get('masterPaneAnswered') as unknown[]).length).toBe(2)
@@ -1044,10 +898,10 @@ const CHECKOUT = `${DATA}/domains/shop-demo/threads/checkout.md`
 const inSet = (waiting: string, set: string, at: number, session = 'sess-x') =>
   thread('thread:checkout', 'new checkout page', waiting).replace('waiting_on_owner:', `waiting_at: ${new Date(at).toISOString()}\nwaiting_set: ${set}\nwaiting_on_owner:`).replace('session: sess-x', `session: ${session}`)
 const SET = '2026-11-05T10:00:00.000Z'
-const sends = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))
+const sends = (w: { delivered: string[] }) => w.delivered
 
 test('a question added to an open set joins the held picks and sends nothing; the full set sends once', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -1066,7 +920,7 @@ test('a question added to an open set joins the held picks and sends nothing; th
 })
 
 test('ส่งเท่าที่ตอบ sends the picks so far, marked partial; the rest of the set stays open and is sent together', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
@@ -1087,7 +941,7 @@ test('ส่งเท่าที่ตอบ sends the picks so far, marked par
 
 test('picks left held when the worker takes the set\'s other question out are sent with ส่งคำตอบ, as the whole set', async ($, on) => {
   const three = 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]'
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(three, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(three, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -1104,13 +958,14 @@ test('picks left held when the worker takes the set\'s other question out are se
 })
 
 test('a question added after a sent answer that has not landed yet is sent at once, not held for it', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  // Busy: the answer goes as a cross-session message, not yet read.
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
   expect(sends(w)).toEqual(['คลิปเดิม'])
   await ui.unmount()
-  await w.clock.advance(6_000) // not in the transcript: back with ส่งซ้ำ, still unseen
+  await w.clock.advance(6_000) // not in the transcript: back, still unseen
   w.files[CHECKOUT] = { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW + 7_000), mtimeMs: NOW + 7_000 }
   await w.clock.advance(2_000)
   const again = await $.ui.mount(pane('terminal'))
@@ -1122,7 +977,7 @@ test('a question added after a sent answer that has not landed yet is sent at on
 
 test('an open approval is no part of the set: the design answers go once their set is complete, the approval alone', async ($, on) => {
   const line = '[อนุมัติ] merge PR #3 เมื่อ CI เขียว? [merge | รอก่อน] ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]'
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(line, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(line, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1-0' })
@@ -1136,7 +991,7 @@ test('an open approval is no part of the set: the design answers go once their s
 })
 
 test('approvals alone (a set id of their own) are each answered at once; ทิ้ง on a set\'s question sends the rest as partial', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('[อนุมัติ] push? [push | รอก่อน] ;; [อนุมัติ] ลบ bucket? [ลบ | เก็บไว้]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('[อนุมัติ] push? [push | รอก่อน] ;; [อนุมัติ] ลบ bucket? [ลบ | เก็บไว้]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -1161,7 +1016,7 @@ test('a twin across sets: the worker asking it alone gets the answer at once, th
     ...workers(), ...threads(),
     [refund]: { text: inSet(ask, '2026-11-05T09:58:00.000Z', NOW - 120_000).replace('id: thread:checkout', 'id: thread:refund-flow'), mtimeMs: NOW - 120_000 },
     [CHECKOUT]: { text: inSet(`${ask} ;; ปุ่มสีไหน? [เขียว | ฟ้า]`, SET, NOW - 60_000), mtimeMs: NOW - 60_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-2-0' }) // drawn once, for both workers
@@ -1179,7 +1034,7 @@ test('two question sets of one worker are answered and sent apart', async ($, on
     ...workers(), ...threads(),
     [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 },
     [other]: { text: inSet('ส่งอีเมลยืนยันไหม? [ส่ง | ไม่ส่ง]', '2026-11-05T10:05:00.000Z', NOW - 30_000, 'sess-w3').replace('id: thread:checkout', 'id: thread:emails'), mtimeMs: NOW - 30_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -1206,20 +1061,19 @@ test('a long question and its choices are shown whole, never cut', async ($, on)
 })
 
 test('a question written with no choices gets ขอตัวเลือก, which asks the worker to rewrite it; an open [] one does not', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
   expect(await keys()).toEqual(['ans-worker-3-no', 'ans-worker-3-later', 'ans-worker-3-choices', 'ans-worker-3-other'])
   await ui.press({ key: 'ans-worker-3-choices' })
-  const sent = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)
-  expect(sent?.at(-1)).toMatch(/^ราคาส่งฟรีเริ่มที่เท่าไร → ขอตัวเลือก: เขียนคำถามนี้ใหม่/)
+  expect(sends(w).at(-1)).toMatch(/^ราคาส่งฟรีเริ่มที่เท่าไร → ขอตัวเลือก: เขียนคำถามนี้ใหม่/)
   await ui.unmount()
 })
 
 test('a worker whose registry thread lacks the thread: prefix still gets its question with buttons', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.map((w: { thread: string }) => ({ ...w, thread: w.thread.replace(/^thread:/, '') }))
-  world(on, { ...workers(list), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  world(on, { ...workers(list), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const all = (await texts(ui)).replace(/\s+/g, ' ')
@@ -1230,7 +1084,7 @@ test('a worker whose registry thread lacks the thread: prefix still gets its que
   await ui.unmount()
 })
 
-test('questions in a thread no worker holds are shown: answered in its session while it runs, without buttons once it is closed', async ($, on) => {
+test('questions in a thread no worker holds are shown: copied for its session while it runs, without buttons once it is closed', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const core = thread('thread:core', 'push core', 'push main to the new repo? [push now | wait]').replace('session: sess-x', 'session: sess-core')
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
@@ -1239,7 +1093,7 @@ test('questions in a thread no worker holds are shown: answered in its session w
     ...workers(list), ...threads(),
     [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW - 60_000 },
     [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 },
-  }, { cmux: true, agents })
+  }, { idle: true, cmux: true, agents })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1252,8 +1106,11 @@ test('questions in a thread no worker holds are shown: answered in its session w
   expect(keys.some(k => k?.startsWith('ans-core-mono-'))).toBe(true)
   expect(keys.some(k => k?.includes('thread:old'))).toBe(false)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
+  // No background worker: nothing is sent; the answer is copied, to give in that session.
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)).toEqual(['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push now'])
+  expect(sends(w)).toEqual([])
+  expect(w.copies).toEqual(['push now'])
+  expect(w.toasts.at(-1)).toMatch(/core-mono ไม่ใช่ background worker .*ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
   await ui.unmount()
 })
 
@@ -1276,7 +1133,7 @@ const missPolls = async (w: { clock: { advance: (ms: number) => Promise<unknown>
 test('reopen resumes the session in cmux with prompt suggestions off, the claude found on PATH past cmux\'s shim', async ($, on) => {
   // A claude path left in the env by settings from before 0.3.1 is not read; cmux's per-window shim is skipped.
   const shim = '/Users/x/.cmuxterm/cmux-cli-shims/W1'
-  const w = world(on, { ...closedSession('/work/old'), [`${shim}/claude`]: { text: '#!/bin/sh', mtimeMs: NOW } }, { cmux: true, env: { ...MASTER_ENV, PATH: `${shim}:/usr/local/bin`, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
+  const w = world(on, { ...closedSession('/work/old'), [`${shim}/claude`]: { text: '#!/bin/sh', mtimeMs: NOW } }, { idle: true, cmux: true, env: { ...MASTER_ENV, PATH: `${shim}:/usr/local/bin`, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1289,7 +1146,7 @@ test('reopen resumes the session in cmux with prompt suggestions off, the claude
 })
 
 test('reopen with no claude on PATH opens nothing and says what to install', async ($, on) => {
-  const w = world(on, closedSession('/work/old'), { cmux: true, env: { ...MASTER_ENV, PATH: '/nowhere' } })
+  const w = world(on, closedSession('/work/old'), { idle: true, cmux: true, env: { ...MASTER_ENV, PATH: '/nowhere' } })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1328,7 +1185,7 @@ test('reopen refused by cmux (a master in local-tmux) opens a Terminal window in
 })
 
 test('reopen cut off by its own timeout opens no Terminal window: cmux may still be opening it', async ($, on) => {
-  const w = world(on, closedSession('/work/old'), { cmux: true, cmuxHangs: true, termOpen: 0 })
+  const w = world(on, closedSession('/work/old'), { idle: true, cmux: true, cmuxHangs: true, termOpen: 0 })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1346,7 +1203,7 @@ test('a second thread of a registered worker asks as that worker, numbered with 
   world(on, { ...workers(list), ...threads(),
     [`${DATA}/domains/shop-demo/threads/${own}.md`]: { text: mine, mtimeMs: NOW - 60_000 },
     [`${DATA}/domains/shop-demo/threads/extra.md`]: { text: extra, mtimeMs: NOW - 60_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const all = (await texts(ui)).replace(/\s+/g, ' ')
@@ -1365,7 +1222,7 @@ test('reopen never starts a second process on a session that is still running', 
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-late')
   const agents = [AGENTS[0]]
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1388,7 +1245,7 @@ test('reopen pressed just after the session is listed again reads a fresh listin
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-late')
   const agents = [AGENTS[0]]
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1405,7 +1262,7 @@ test('one missed claude agents listing never offers เปิดกลับม�
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-late')
   const listed = [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-late', name: undefined, status: 'idle', state: 'idle' }]
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: listed })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents: listed })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1440,7 +1297,7 @@ test('a claude still running in the session\'s folder, or under its name, keeps 
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-late')
   const listed = [AGENTS[0], { ...AGENTS[1], pid: 77, cwd: '/work/old', sessionId: 'sess-late', name: 'old-job', status: 'idle', state: 'idle' }]
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: listed })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents: listed })
   await $.session.start(START)
   await w.clock.advance(5_000)
   w.live.agents = [AGENTS[0]]
@@ -1469,7 +1326,7 @@ test('a claude still running in the session\'s folder, or under its name, keeps 
 test('a failed claude agents listing is no missed poll: reopen waits for good listings', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   w.live.agents = 'not a list'
   await missPolls(w, 20)
@@ -1481,7 +1338,7 @@ test('a failed claude agents listing is no missed poll: reopen waits for good li
 test('reopen opens nothing while the session list cannot be read', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
-  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
@@ -1501,14 +1358,14 @@ test('the same question from two workers is one card; the pick goes to both', as
   const w = world(on, { ...workers(), ...threads(),
     [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'refund', q), mtimeMs: NOW - 60_000 },
     [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'checkout', q), mtimeMs: NOW - 60_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const all = (await texts(ui)).replace(/\s+/g, ' ')
   expect(all).toContain('รอคุณ 1')
   expect(all).toMatch(/worker-2, worker-3 \? ใช้ Postgres 16/)
   await ui.press({ key: 'ans-worker-2-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))).toEqual(['ใช้ 16 (แนะนำ)', 'ใช้ 16 (แนะนำ)'])
+  expect(sends(w)).toEqual(['ใช้ 16 (แนะนำ)', 'ใช้ 16 (แนะนำ)'])
   await ui.unmount()
 })
 
@@ -1516,7 +1373,7 @@ test('haiku suggests two questions are one decision; joined by the owner, one pi
   const w = world(on, { ...workers(), ...threads(),
     [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'refund', 'อัปเกรด Postgres เป็น 16 ไหม? [อัปเกรด | ไม่]'), mtimeMs: NOW - 60_000 },
     [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'checkout', 'ใช้ DB เวอร์ชันใหม่ด้วยไหม? [ใช้ | ไม่ใช้]'), mtimeMs: NOW - 60_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   const asks: string[] = []
   on('model.complete', (_, e) => { asks.push(String(e.prompt)); return { value: { isAnswered: true, text: '[[0, 1]]', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } } })
   await $.session.start(START)
@@ -1529,12 +1386,12 @@ test('haiku suggests two questions are one decision; joined by the owner, one pi
   await ui.press({ key: 'join-worker-2-0' })
   expect((await texts(ui)).replace(/\s+/g, ' ')).toContain('รอคุณ 1')
   await ui.press({ key: 'ans-worker-2-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').map(r => r.at(-1))).toEqual(['อัปเกรด', 'อัปเกรด Postgres เป็น 16 ไหม? → อัปเกรด'])
+  expect(sends(w)).toEqual(['อัปเกรด', 'อัปเกรด Postgres เป็น 16 ไหม? → อัปเกรด'])
   await ui.unmount()
 })
 
 test('a waiting line of [] alone asks nothing: no card, no รอคุณ', async ($, on) => {
-  world(on, { ...workers(), ...asking('[]') }, { cmux: true })
+  world(on, { ...workers(), ...asking('[]') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-/.test(k ?? ''))
@@ -1552,120 +1409,32 @@ test('an open question ending in [] gets no ขอตัวเลือก', asy
   await ui.unmount()
 })
 
-test('อื่นๆ puts "question → " in the worker prompt with no Enter, then switches there', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ราคาส่งฟรีเริ่มที่เท่าไร []') }, { cmux: true })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-other' })
-  const cmux = w.runs.filter(r => r[0] === 'cmux')
-  const paste = cmux.findIndex(r => r[1] === 'send' && r.at(-1) === 'ราคาส่งฟรีเริ่มที่เท่าไร → ')
-  expect(paste).toBeGreaterThanOrEqual(0)
-  expect(cmux.slice(paste).some(r => r[1] === 'send-key')).toBe(false)
-  expect(cmux.slice(paste).some(r => r[1] === 'select-workspace')).toBe(true)
-  await ui.unmount()
-})
-
-// C1.2 (owner 2026-11-05: "I answer in the pane and get session not found"): an answer whose worker cannot be found
-// is kept, shown as ยังไม่ถึง with ส่งซ้ำ and ทิ้ง, and sent once by itself when the worker shows up again.
-const sendsOf = (w: { runs: string[][] }, text: string) => w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send' && r.at(-1) === text)
-for (const [how, back] of [
-  ['the same id', { ...AGENTS[1] }],
-  ['a new id (resumed), found by its registry name', { ...AGENTS[1], sessionId: 'sess-w3-new', pid: 12 }],
-  ['a new id with no name, found by its worktree path', { ...AGENTS[1], sessionId: 'sess-w3-new', name: undefined, pid: 12 }],
-] as const) test(`a lookup that fails then succeeds (${how}) delivers the queued answer once`, async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, agents: [AGENTS[0]] })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  expect(w.copies).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/เก็บคำตอบไว้แล้ว จะส่งให้เองเมื่อ worker-3 กลับมา/)
-  expect(w.toasts.join('\n')).not.toMatch(/ทั้งใน cmux และ Terminal/)
-  const all = (await texts(ui)).replace(/\s+/g, ' ')
-  expect(all).toContain('⚠ คำตอบ "ถ่ายใหม่" ยังไม่ถึง worker-3')
-  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
-  expect(keys).toEqual(expect.arrayContaining(['resend-worker-3', 'unqueue-worker-3']))
-  expect(keys).not.toContain('ans-worker-3-0')
-  // Still gone a few polls on: nothing sent, still kept.
-  await w.clock.advance(15_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  w.live.agents = [AGENTS[0], back]
-  for (let i = 0; i < 6; i++) await w.clock.advance(5_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toHaveLength(1)
-  expect(w.toasts.some(t => /ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/.test(t))).toBe(true)
-  const ev = w.files[`${DATA}/pane-events.jsonl`]
-  const tries = (ev && 'text' in ev ? ev.text : '').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(e => e.kind === 'lookup.try').map(e => e.by)
-  expect(tries).toEqual(expect.arrayContaining(['registry', 'agents', 'name', 'worktree']))
-  await ui.unmount()
-})
-
-test('a queued set of answers goes out as its one message, once, when the worker is back', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม? [คลิปเดิม | ถ่ายใหม่] ;; ลงวันไหน? [จันทร์ | ศุกร์]') }, { cmux: true, agents: [AGENTS[0]] })
+// C1.2 (owner 2026-11-05: "I answer in the pane and get session not found"): an answer whose wake fails is kept,
+// shown as ยังไม่ถึง with ส่งซ้ำ and ยกเลิกคำตอบ, and sent once by itself at a later poll.
+const sendsOf = (w: { delivered: string[] }, text: string) => w.delivered.filter(t => t === text)
+const WAKE_FAILS = 'error: could not resume\n'
+test('a queued set of answers goes out as its one message, once, when the wake works again', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม? [คลิปเดิม | ถ่ายใหม่] ;; ลงวันไหน? [จันทร์ | ศุกร์]') }, { agents: [AGENTS[0]] })
+  w.live.wakeOuts = [WAKE_FAILS]
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
   await ui.press({ key: 'ans-worker-3-1-1' })
+  await w.clock.advance(2_000) // a failed wake reads the listing again, a second apart
   expect(await texts(ui)).toContain('ยังไม่ถึง worker-3')
-  w.live.agents = AGENTS
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  const sent = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')
-  expect(sent).toHaveLength(1)
-  expect(sent[0]?.at(-1)).toBe('คำตอบทุกข้อ (2): 1. ใช้คลิปเดิมไหม? → คลิปเดิม ;; 2. ลงวันไหน? → ศุกร์')
-  await ui.unmount()
-})
-
-test('a queued answer whose worker comes back where the pane cannot type is copied, said, and kept no more', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, tmux: true, agents: [AGENTS[0]] })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  w.live.agents = AGENTS
-  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  expect(w.copies).toEqual(['ถ่ายใหม่'])
-  expect(w.toasts.some(t => /คัดลอกคำตอบที่ค้างไว้แล้ว/.test(t))).toBe(true)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('ans-worker-3-0')
-  await ui.unmount()
-})
-
-test('a queued answer whose worker comes back with a draft in its box is copied once, said, and never retried unseen', async ($, on) => {
-  const opts: { cmux: true; agents: unknown; promptDraft?: boolean } = { cmux: true, agents: [AGENTS[0]] }
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, opts)
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  opts.promptDraft = true
-  w.live.agents = AGENTS
-  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toHaveLength(1)
-  expect(w.copies).toEqual(['ถ่ายใหม่'])
-  expect(w.toasts.some(t => /ใส่คำตอบที่ค้างไว้ในช่องพิมพ์ของ worker-3 ไม่ได้ \(มีข้อความค้างในช่องพิมพ์\?\)/.test(t))).toBe(true)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('ans-worker-3-0')
-  await ui.unmount()
-})
-
-for (const [who, stranger] of [
-  ['the owner\'s own claude alone in its folder', { pid: 31, cwd: '/work/shop-demo-web-workers/worker-3', kind: 'interactive', startedAt: NOW, sessionId: 'sess-owner', name: 'claude-f0', status: 'idle' }],
-  ['another worker\'s session in its folder', { pid: 32, cwd: '/work/shop-demo-web-workers/worker-3', kind: 'interactive', startedAt: NOW, sessionId: 'sess-w2', name: undefined, status: 'idle' }],
-  ['a session in its folder started before the worker', { pid: 33, cwd: '/work/shop-demo-web-workers/worker-3', kind: 'interactive', startedAt: NOW - 3_600_000, sessionId: 'sess-older', name: undefined, status: 'idle' }],
-] as const) test(`${who} never gets a worker's answer: it is kept, and the toast says why`, async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, agents: [stranger] })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  expect(w.toasts.some(t => /ไม่แน่ใจว่าเป็นตัวเดียวกัน จึงไม่ส่งให้/.test(t))).toBe(true)
-  expect(await texts(ui)).toContain('ยังไม่ถึง worker-3')
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิมไหม? → คลิปเดิม ;; 2. ลงวันไหน? → ศุกร์'])
   await ui.unmount()
 })
 
 test('ทิ้ง while a kept answer\'s send is under way: nothing is sent, nothing comes back as unseen', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, agents: [AGENTS[0]] })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { agents: [AGENTS[0]] })
+  w.live.wakeOuts = [WAKE_FAILS]
   w.live.transcript = ''
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(2_000)
   // The owner presses ทิ้ง while the poll reads the transcript size, between the lookup and the send.
   let pressed = false
   w.live.onStat = async path => {
@@ -1673,7 +1442,6 @@ test('ทิ้ง while a kept answer\'s send is under way: nothing is sent, no
     pressed = true
     await ui.press({ key: 'unqueue-worker-3' })
   }
-  w.live.agents = AGENTS
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(pressed).toBe(true)
   expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
@@ -1682,27 +1450,16 @@ test('ทิ้ง while a kept answer\'s send is under way: nothing is sent, no
   await ui.unmount()
 })
 
-test('a name or folder two sessions share, or the master itself, is no match: the answer is kept, typed nowhere', async ($, on) => {
-  const twin = (id: string, pid: number) => ({ ...AGENTS[1], sessionId: id, pid })
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, agents: [AGENTS[0], twin('sess-a', 12), twin('sess-b', 12)] })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  expect(await texts(ui)).toContain('ยังไม่ถึง worker-3')
-  // Only the master's own session left with that name: still no match.
-  w.live.agents = [AGENTS[0], twin('sess-master', 12)]
-  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
-  expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
-  await ui.unmount()
-})
-
 test('ส่งซ้ำ on a queued answer tries again and keeps it; ทิ้ง drops it and the question can be answered again', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true, agents: [AGENTS[0]] })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { agents: [AGENTS[0]] })
+  w.live.wakeOuts = [WAKE_FAILS, WAKE_FAILS]
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(2_000)
   await ui.press({ key: 'resend-worker-3' })
+  await w.clock.advance(2_000)
+  expect(w.live.wakes).toHaveLength(2)
   expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/คำตอบยังเก็บไว้/)
   // Kept across a reload of the pane (the store).
@@ -1711,15 +1468,14 @@ test('ส่งซ้ำ on a queued answer tries again and keeps it; ทิ้�
   expect(await texts(ui)).toContain('ยังไม่ถึง worker-3')
   await ui.press({ key: 'unqueue-worker-3' })
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('ans-worker-3-0')
-  // Dropped: the worker coming back gets nothing.
-  w.live.agents = AGENTS
+  // Dropped: the poll sends it nothing.
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(sendsOf(w, 'ถ่ายใหม่')).toEqual([])
   await ui.unmount()
 })
 
-test('an [อนุมัติ] question is labelled so, and its choice is sent the same way, in the worker session', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]') }, { cmux: true })
+test('an [อนุมัติ] question is labelled so, and its choice wakes the worker the same way, as a user message', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('[อนุมัติ] push main ไป repo ใหม่ได้ไหม [push เลย ทั้ง main และ branch | รอก่อน ยังไม่ push]') }, { idle: true, cmux: true })
   await $.session.start(START)
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
@@ -1730,177 +1486,34 @@ test('an [อนุมัติ] question is labelled so, and its choice is sent
   }
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([['cmux', 'send', '--workspace', WS, '--surface', SURF, '--paste', '--', 'push เลย ทั้ง main และ branch'], ['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter']])
+  expect(woke(w)).toEqual(['push เลย ทั้ง main และ branch'])
   expect(w.sends).toEqual([])
   await ui.unmount()
 })
 
-test('a choice outside cmux is copied, and nothing is sent', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
+test('an answer an older pane kept for a terminal worker from 0.3.10 or before is copied once by the poll, said, and kept no more', async ($, on) => {
+  const w = world(on, { ...oldWorkers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { agents: [AGENTS[0]] })
+  w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'รอก่อน', at: NOW - 60_000, seen: false, queued: true }]])
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.copies).toEqual(['รอก่อน'])
+  expect(w.toasts.some(t => /worker-3 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0\.3\.11.*คัดลอกคำตอบที่ค้างไว้แล้ว/.test(t))).toBe(true)
+  expect(w.live.wakes).toEqual([])
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+test('a choice for a terminal worker from 0.3.10 or before is copied with one line saying why; nothing is sent or kept', async ($, on) => {
+  const w = world(on, { ...oldWorkers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.copies).toEqual(['รอก่อน'])
   expect(w.sends).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/คัดลอกคำตอบแล้ว/)
-  await ui.unmount()
-})
-
-test('เปิด session switches cmux to the worker workspace and surface, read off its process', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), ...threads() }, { cmux: true })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  expect(await label(ui, 'open-worker-2')).toBe('เปิด session')
-  await ui.press({ key: 'open-worker-2' })
-  expect(w.runs.filter(r => r[0] === '/bin/ps' || r[0] === 'cmux')).toEqual([
-    ['/bin/ps', '-E', '-ww', '-o', 'tty=,command=', '-p', '11'],
-    ['cmux', 'select-workspace', '--workspace', WS],
-    ['cmux', 'focus-panel', '--panel', SURF, '--workspace', WS],
-  ])
-  expect(w.copies).toEqual([])
-  expect(w.decisions()).toEqual({})
-  await ui.unmount()
-})
-
-test('a worker in tmux is never reached by the cmux ids or the tty it carries: the choice is copied, nothing typed', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, tmux: true })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  // Nor by its tty, though tmux runs inside a Terminal tab: that tty is tmux's.
-  expect(w.runs.filter(r => r[0] === 'cmux' || r.some(x => x.endsWith('/terminal.mjs')))).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.press({ key: 'open-worker-3' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  await ui.unmount()
-})
-
-// iTerm2, WezTerm or a Ghostty.app started from a shell inside cmux inherit the master's cmux ids; their own
-// TERM_PROGRAM or app id comes after them in the environment.
-for (const [name, env] of [['iTerm2', 'TERM_PROGRAM=iTerm.app __CFBundleIdentifier=com.googlecode.iterm2'], ['WezTerm', 'TERM_PROGRAM=WezTerm'], ['Ghostty.app', 'TERM_PROGRAM=ghostty __CFBundleIdentifier=com.mitchellh.ghostty']]) {
-  test(`a worker in ${name} started inside cmux is never reached by the cmux ids it inherited: the choice is copied`, async ($, on) => {
-    const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: env })
-    await $.session.start(START)
-    const ui = await $.ui.mount(pane('terminal'))
-    await ui.press({ key: 'ans-worker-3-1' })
-    expect(w.runs.filter(r => r[0] === 'cmux' || r.some(x => x.endsWith('/terminal.mjs')))).toEqual([])
-    expect(w.runs.filter(r => r[0] === '/bin/ps')).toHaveLength(1) // one ps per locate
-    expect(w.copies).toEqual(['รอก่อน'])
-    expect(w.toasts.at(-1)).toMatch(/หา session ของ worker-3 ไม่เจอ/)
-    await ui.unmount()
-  })
-}
-
-// The environment of a live Terminal worker (2026-11-04): the shell that opened its window ran in cmux's
-// local-tmux, so TMUX and TMUX_PANE leaked into it; its terminal is still Terminal.app.
-test('a Terminal worker carrying a TMUX leaked from the shell that opened it is still reached by its tty', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, terminal: 0, tmux: 'TMUX=/private/tmp/cmux/local-tmux/server.sock,4242,0 TMUX_PANE=%0' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'send').map(r => r.slice(2))).toEqual([['send', '/dev/ttys031', 'รอก่อน']])
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  await ui.unmount()
-})
-
-// A tmux older than 3.2 sets no TERM_PROGRAM: its pane keeps cmux's, and TMUX alone says it is tmux.
-test('a worker in an old tmux inside cmux (TERM_PROGRAM still ghostty) is never reached by the cmux ids', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { cmux: true, cmuxEnv: 'TMUX=/tmp/tmux-501/default,1,0 TMUX_PANE=%3' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-// A session started by `cmux new-workspace --command` (a worker start, เปิดกลับมา, a resume after a cmux
-// restart) carries its workspace and the wrapper shim root, but no CMUX_SURFACE_ID.
-const SHIM = '2B2B2B2B-0000-0000-0000-000000000000'
-const SHIM_ENV = `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${SHIM}`
-const LIST = ['cmux', '--json', '--id-format', 'uuids', 'list-panels', '--workspace', WS]
-const panels = (...ids: string[]) => JSON.stringify({ surfaces: [...ids.map(id => ({ id, type: 'terminal' })), { id: '4D4D4D4D-0000-0000-0000-000000000000', type: 'terminal', dock_scope: 'global' }] })
-const sentTo = (panel: string, text: string) => [['cmux', 'send', '--workspace', WS, '--surface', panel, '--paste', '--', text], ['cmux', 'send-key', '--workspace', WS, '--surface', panel, 'Enter']]
-const asked = () => ({ ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
-
-test('a worker with no CMUX_SURFACE_ID is reached by the surface its shim root names, once its workspace lists it', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, panels: panels(SURF, SHIM) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SHIM, 'รอก่อน')])
-  expect(w.copies).toEqual([])
-  await ui.unmount()
-})
-
-test('a shim root its workspace does not list (inherited from elsewhere) reaches nothing, even a workspace\'s one terminal', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, panels: panels(SURF) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-test('a worker with no surface id at all: the workspace\'s one terminal, by cmux list-panels (the dock is not the workspace\'s)', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, surfaceEnv: 'PATH=/bin', panels: panels(SURF) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SURF, 'รอก่อน')])
-  await ui.unmount()
-})
-
-test('a worker with no surface id in a workspace of two terminals gets nothing typed: the choice is copied', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, surfaceEnv: 'PATH=/bin', panels: panels(SURF, SHIM) })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-// A master in tmux starts a worker with `cmux new-workspace --command`: the worker inherits TMUX, but cmux
-// runs it (12 -> 41 fish -> 30 login -> 20 cmux), not the tmux server 99.
-const TMUX_99 = 'TMUX=/tmp/tmux-501/default,99,0 TMUX_PANE=%0'
-test('a worker that inherited TMUX but runs in cmux is reached by its own surface', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, surfaceEnv: SHIM_ENV, cmuxEnv: TMUX_99, panels: panels(SURF, SHIM), parents: '   12    41\n   41    30\n   30    20\n   20     1\n   99     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([LIST, ...sentTo(SHIM, 'รอก่อน')])
-  await ui.unmount()
-})
-
-test('a worker whose ancestor is the tmux server named in TMUX gets nothing typed: the choice is copied', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, cmuxEnv: TMUX_99, parents: '   12    40\n   40    99\n   99     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-test('a worker with TMUX whose ancestry ps cannot tell counts as in tmux: nothing typed', async ($, on) => {
-  const w = world(on, asked(), { cmux: true, cmuxEnv: TMUX_99, parents: '   11     1\n' })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-1' })
-  expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
-  expect(w.copies).toEqual(['รอก่อน'])
-  await ui.unmount()
-})
-
-test('เปิด session outside cmux copies the worker name and says so', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), ...threads() })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'open-worker-2' })
-  expect(w.copies).toEqual(['worker-2'])
-  expect(w.toasts.at(-1)).toMatch(/สลับไป worker-2 ไม่ได้/)
+  expect(w.live.wakes).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/^onscope: worker-3 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0\.3\.11.*แล้วกด ปิด worker คัดลอกคำตอบแล้ว/)
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
   await ui.unmount()
 })
 
@@ -2052,8 +1665,8 @@ test('a STATUS line naming another worker than its sender, or no registered work
   await ui.unmount()
 })
 
-test('a STATUS state stands in when claude agents does not list the worker', async ($, on) => {
-  world(on, { ...workers(), ...threads() }, { agents: [] })
+test('a STATUS state stands in when claude agents does not list an old terminal worker', async ($, on) => {
+  world(on, { ...oldWorkers(), ...threads() }, { agents: [] })
   await $.session.start(START)
   await $.session.receive({ origin: { kind: 'peer' }, text: `<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"s9","worker":"worker-3","state":"working","next":"x"}\n</cross-session-message>` })
   const ui = await $.ui.mount(pane('terminal'))
@@ -2076,17 +1689,6 @@ test('quota toasts: reset times within one minute are one window, concurrent mea
   await w.clock.settle()
   expect(w.toasts.length).toBe(2)
   expect([...w.store.values()].flat().some(k => String(k).endsWith(' '))).toBe(false) // no key without a window
-})
-
-test('a worker prompt holding a draft refuses the paste: no Enter is pressed, the choice is copied', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิมไหม [ใช่ | ไม่]') }, { cmux: true, promptDraft: true })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.runs.some(r => r.includes('send-key'))).toBe(false)
-  expect(w.copies).toEqual(['ใช่'])
-  expect(w.toasts.at(-1)).toMatch(/ข้อความค้าง/)
-  await ui.unmount()
 })
 
 test('the poll redraws only when the queue or the agents listing changed', async ($, on) => {
@@ -2270,14 +1872,14 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
   // Hidden characters in every field drawn: the question, its options, the thread's destination
   // and worker-3's repo (the question header), and STATUS next.
   const list = [
-    { name: 'worker-2', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
-    { name: 'worker-3', session: 'sess-w3', repo: 'shop\u202e-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+    { name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+    { name: 'worker-3', kind: 'bg', session: 'sess-w3', repo: 'shop\u202e-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
   ]
   const w = world(on, {
     ...workers(list),
     ...threads(),
     [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new\u202e checkout page', 'ok\u202e? [y\u0007es | n\u2066o]'), mtimeMs: NOW - 60_000 },
-  }, { cmux: true })
+  }, { idle: true, cmux: true })
   await $.session.start(START)
   await $.session.receive({ origin: { kind: 'peer' }, text: '<cross-session-message from-name="worker-3">\nONSCOPE-STATUS {"id":"c1","worker":"worker-3","state":"working","next":"ship\u202e it"}\n</cross-session-message>' })
   const ui = await $.ui.mount(pane('terminal'))
@@ -2285,9 +1887,8 @@ test('question text, option labels and row fields are cleaned: no bidi or contro
   const hidden = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
   expect(await texts(ui)).not.toMatch(hidden)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.text).join(' ')).not.toMatch(hidden)
-  const typed = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')
-  expect(typed.flat().join(' ')).not.toMatch(hidden)
-  expect(typed[0]?.at(-1)).toBe('yes')
+  expect(sends(w).join(' ')).not.toMatch(hidden)
+  expect(sends(w)).toEqual(['yes'])
   await ui.unmount()
 })
 
@@ -2460,6 +2061,7 @@ test('one failed agents listing keeps the last good list for a minute; past that
 test('claude not on PATH: the agents listing says to install it', async ($, on) => {
   const w = world(on, { ...workers(), ...threads() })
   w.live.missing.add('claude')
+  delete w.files['/usr/local/bin/claude']
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   expect(w.runs.some(r => r[0] === 'claude' && r[1] === 'agents')).toBe(true)
@@ -2655,28 +2257,28 @@ test('with no domains folder at all, a worker whose thread is missing can still 
 })
 
 test('ไม่ทำ answers in the worker session with the question named, and the question leaves the master', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('rotate Stripe key แล้วหรือยัง [rotate แล้ว | ยัง เตือนอีกที] ') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('rotate Stripe key แล้วหรือยัง [rotate แล้ว | ยัง เตือนอีกที] ') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-no' })
-  expect(w.runs.filter(r => r[0] === 'cmux')[0]?.at(-1)).toBe('rotate Stripe key แล้วหรือยัง → ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก')
+  expect(sends(w)[0]).toBe('rotate Stripe key แล้วหรือยัง → ไม่ทำ: ปิดเรื่องนี้ ไม่ต้องเสนอหรือเตือนอีก')
   expect((await ui.findAll({ type: 'Button' })).some(b => (b.key ?? '').startsWith('ans-'))).toBe(false)
   await ui.unmount()
 })
 
 test('เก็บไว้ทีหลัง asks the worker to park the question as a backlog card, naming it', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ทำ dark mode ไหม [ทำเลย | ยังก่อน]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ทำ dark mode ไหม [ทำเลย | ยังก่อน]') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-later' })
-  expect(w.runs.filter(r => r[0] === 'cmux')[0]?.at(-1)).toBe('ทำ dark mode ไหม → เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม')
+  expect(sends(w)[0]).toBe('ทำ dark mode ไหม → เก็บไว้ทำทีหลัง: สร้างการ์ด backlog (map park) แล้วเอาออกจากคำถาม')
   await ui.unmount()
 })
 
 // worker-2 idle and its thread done: the ว่าง box offers อ่านล่าสุด, ตอบ and ปิด worker.
 const idleDone = (on: On, extra: Parameters<typeof world>[2] = {}) => {
   const done = thread('thread:refund-flow', 'admin approves a refund in one click').replace('**Check:** ⏳', '**Check:** ✅ refund approved in one click').replace('status: in-progress', 'status: done')
-  return world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: done, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: AGENTS.map(a => (a.sessionId === 'sess-w2' ? { ...a, status: 'idle', state: undefined } : a)), ...extra })
+  return world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: done, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents: AGENTS.map(a => (a.sessionId === 'sess-w2' ? { ...a, status: 'idle', state: undefined } : a)), ...extra })
 }
 
 test('อ่านล่าสุด shows the idle worker\'s last message from the tail of its transcript; pressed again it hides', async ($, on) => {
@@ -2889,8 +2491,7 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   expect(w.fills).toEqual(['@worker-2 '])
   await ui.unmount()
   expect(await $.prompt.submit({ text: '@worker-2 merge ได้เลย\nแล้วลบ branch' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
-  const at = ['--workspace', WS, '--surface', SURF]
-  expect(w.runs.filter(r => r[0] === 'cmux').slice(-2)).toEqual([['cmux', 'send', ...at, '--paste', '--', 'merge ได้เลย\nแล้วลบ branch'], ['cmux', 'send-key', ...at, 'Enter']])
+  expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
   expect(passed).toEqual([])
   // Not a worker, or no @ at the start: the master gets it as typed.
   for (const text of ['@nobody hi', 'hello @worker-2']) await $.prompt.submit({ text })
@@ -2963,96 +2564,18 @@ test('a worker left with session null while a session of its name runs gets a �
   await ui.unmount()
 })
 
-test('a @worker reply not in the worker transcript 5 s on shows in รอคุณ with ส่งซ้ำ, ไปดูที่ worker and ทิ้ง, and counts in 🔔', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
-  w.live.transcript = ''
-  await $.session.start(START)
-  const r = await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-  expect(JSON.stringify(r)).toMatch(/ส่งให้ worker-3 แล้ว/)
-  await w.clock.advance(6_000)
-  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
-  let ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toContain('⚠ ข้อความ "ใช้ staging ก่อน" ยังไม่ถึง worker-3')
-  await ui.press({ key: 'lost-resend-0' })
-  expect(w.runs.filter(x => x[0] === 'cmux' && x[1] === 'send-key').at(-1)).toEqual(['cmux', 'send-key', '--workspace', WS, '--surface', SURF, 'Enter'])
-  await ui.unmount()
-  // Kept across a reload of the store's view: it is in the store.
-  expect(JSON.stringify(w.store.get('masterPaneReplies'))).toContain('ใช้ staging ก่อน')
-  await w.clock.advance(6_000)
-  ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'close-lost-0' })
-  expect(await texts(ui)).not.toContain('ยังไม่ถึง worker-3')
-  await ui.unmount()
-  await w.clock.advance(2_000)
-  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
-})
-
-test('a lost @worker reply: ไปดูที่ worker switches there; a worker gone from workers.json takes its lost reply with it', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
-  w.live.transcript = ''
-  await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-  await w.clock.advance(6_000)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'lost-open-0' })
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'select-workspace')).toEqual([['cmux', 'select-workspace', '--workspace', WS]])
-  await ui.unmount()
-  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
-  Object.assign(w.files, workers(list))
-  await w.clock.advance(2_000)
-  expect(w.store.get('masterPaneReplies')).toEqual([])
-  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
-})
-
-test('a @worker reply refused by a draft in the worker box enters the master, and the toast says why', async ($, on) => {
-  const passed: string[] = []
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true, promptDraft: true })
-  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
-  await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-  expect(passed).toEqual(['@worker-3 ใช้ staging ก่อน'])
-  expect(w.toasts.at(-1)).toBe('onscope: ส่งตรงเข้า worker-3 ไม่ได้ (มีข้อความค้างในช่องพิมพ์?) ให้ master ส่งต่อแทน')
-  expect(w.store.get('masterPaneReplies')).toBeUndefined()
-})
-
-test('a @worker reply found in the worker transcript leaves no line in รอคุณ', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
-  w.live.transcript = JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date(NOW + 100).toISOString(), content: 'ใช้ staging ก่อน' })
-  await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-  await w.clock.advance(70_000)
-  const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
-  await ui.unmount()
-  expect(w.store.get('masterPaneReplies')).toEqual([])
-})
-
-test('a multi-line @worker reply to a Terminal worker is joined with ⏎ (a Tab becomes a space) and typed in, with a toast', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { terminal: 0 })
-  await $.session.start(START)
-  const r = await $.prompt.submit({ text: '@worker-3 merge ก่อน\n\tแล้วลบ branch\r\nเสร็จแล้วบอก' })
-  expect(w.runs.filter(x => x[0] === 'node' && x[2] === 'send').map(x => x.slice(2))).toEqual([['send', '/dev/ttys023', 'merge ก่อน ⏎ แล้วลบ branch ⏎ เสร็จแล้วบอก']])
-  expect(JSON.stringify(r)).toMatch(/รวมบรรทัดด้วย ⏎/)
-})
-
-test('a multi-line @worker reply to a cmux worker is pasted as typed', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
-  await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 merge ก่อน\nแล้วลบ branch' })
-  expect(w.runs.filter(x => x[0] === 'cmux' && x[1] === 'send').at(-1)?.at(-1)).toBe('merge ก่อน\nแล้วลบ branch')
-})
-
-test('a @worker reply that cannot be typed into the worker enters the master as typed, with a toast', async ($, on) => {
-  const w = idleDone(on, { promptDraft: true })
+test('a @worker reply to a terminal worker from 0.3.10 or before enters the master as typed, with a toast saying why', async ($, on) => {
+  const w = world(on, { ...oldWorkers(), ...threads() })
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
   await $.prompt.submit({ text: '@worker-2 hi' })
   expect(passed).toEqual(['@worker-2 hi'])
-  expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-2 ไม่ได้/)
+  expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-2 ไม่ได้ \(worker-2 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0\.3\.11/)
+  expect(w.live.wakes).toEqual([])
 })
 
-test('ปิด worker shows only for a finished worker, runs worker.mjs --end and closes its cmux tab; a finish is toasted once, not at load', async ($, on) => {
+test('ปิด worker shows only for a finished worker, stops its session, then runs worker.mjs --end; a finish is toasted once, not at load', async ($, on) => {
   const w = idleDone(on)
   await $.session.start(START)
   await w.clock.advance(1_000)
@@ -3063,9 +2586,9 @@ test('ปิด worker shows only for a finished worker, runs worker.mjs --end a
   const end = w.runs.find(r => r[0] === 'node')
   expect(end?.slice(-2)).toEqual(['--end', 'worker-2'])
   expect(end?.[1]).toMatch(/\/skills\/master\/scripts\/worker\.mjs$/)
-  expect(w.runs.filter(r => r[0] === 'cmux').at(-1)).toEqual(['cmux', 'close-surface', '--surface', SURF, '--workspace', WS])
-  expect(w.runs.findIndex(r => r[0] === 'node')).toBeLessThan(w.runs.findIndex(r => r[1] === 'close-surface'))
-  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว \(ออกจากรายการและปิดแท็บ\)/)
+  expect(w.live.stops).toEqual(['a1'])
+  expect(w.runs.findIndex(r => r[1] === 'stop')).toBeLessThan(w.runs.findIndex(r => r[0] === 'node'))
+  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว \(หยุด session และออกจากรายการ; worktree ยังอยู่\)/)
   await ui.unmount()
   // worker-3 finishes later: one toast.
   const done3 = thread('thread:checkout', 'new checkout page').replace('**Check:** ⏳', '**Check:** ✅ shipped')
@@ -3073,81 +2596,6 @@ test('ปิด worker shows only for a finished worker, runs worker.mjs --end a
   await w.clock.advance(1_000)
   await w.clock.advance(1_000)
   expect(w.toasts.filter(t => /worker-3 เสร็จแล้ว/.test(t)).length).toBe(1)
-})
-
-// 2026-11-05: each worker has its own cmux workspace holding one surface; cmux will not close a workspace's last surface,
-// and a workspace whose claude still runs closes only with --force.
-const oneSurface = JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }] })
-const closes = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === 'cmux' && /^close-/.test(r[1] ?? ''))
-test('ปิด worker on a workspace\'s last surface closes the workspace, forced only for an idle worker with nothing unsaved', async ($, on) => {
-  const w = idleDone(on, { panels: oneSurface })
-  w.live.git = { status: '?? package-lock.json\n', unpushed: '' } // an untracked package-lock.json alone is nothing unsaved
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([['cmux', 'close-workspace', '--workspace', WS, '--force']])
-  expect(w.runs.filter(r => r[0] === 'git').map(r => r.slice(0, 3))).toEqual([['git', '-C', CLONE], ['git', '-C', CLONE]])
-  expect(w.toasts.at(-1)).toMatch(/ปิด worker-2 แล้ว \(ออกจากรายการและปิดแท็บ\)/)
-  await ui.unmount()
-})
-
-for (const [why, set, said] of [
-  ['busy', (w: ReturnType<typeof world>) => { w.live.agents = AGENTS.map(a => (a.sessionId === 'sess-w2' ? { ...a, status: 'busy', state: 'working' } : a)) }, 'worker ยังทำงานอยู่'],
-  ['uncommitted', (w: ReturnType<typeof world>) => { w.live.git = { status: ' M handlers/refunds/approve.ts\n?? package-lock.json\n', unpushed: '' } }, 'worktree มีงานที่ยังไม่ commit'],
-  ['unpushed', (w: ReturnType<typeof world>) => { w.live.git = { status: '', unpushed: 'abc1234 feat: approve\n' } }, 'worktree มี commit ที่ยังไม่ push'],
-  ['git unreadable', (w: ReturnType<typeof world>) => { w.live.git = null }, 'อ่าน git ของ worktree ไม่ได้'],
-] as const) test(`ปิด worker never forces the last surface's workspace closed when ${why}, and says why`, async ($, on) => {
-  const w = idleDone(on, { panels: oneSurface })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  set(w) // after the draw: the press reads the worker's state again
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([])
-  expect(w.toasts.at(-1)).toContain(`แต่ปิดแท็บไม่ได้ (${said}) ปิดเองที่ cmux`)
-  await ui.unmount()
-})
-
-const twoSurfaces = JSON.stringify({ surfaces: [{ id: SURF, type: 'terminal' }, { id: 'B1C2D3E4-0000-4000-8000-000000000001', type: 'terminal' }] })
-test('ปิด worker never forces the workspace closed when the worker turns busy between the checks and the close', async ($, on) => {
-  const w = idleDone(on, { panels: oneSurface })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  // A queued answer lands while git is read: the worker is busy by the close.
-  w.live.onGit = () => { w.live.agents = AGENTS.map(a => (a.sessionId === 'sess-w2' ? { ...a, status: 'busy', state: 'working' } : a)) }
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([])
-  expect(w.toasts.at(-1)).toContain('worker ยังทำงานอยู่')
-  await ui.unmount()
-})
-
-test('ปิด worker closes nothing for a session found by name or folder, not the one the registry names', async ($, on) => {
-  const w = idleDone(on, { panels: oneSurface, agents: [{ ...AGENTS[0], sessionId: 'sess-w2-new', status: 'idle', state: undefined }, AGENTS[1]] })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([])
-  expect(w.toasts.at(-1)).toContain('ไม่ใช่ session ของ worker นี้ในรายการ')
-  await ui.unmount()
-})
-
-test('ปิด worker in a workspace of several surfaces closes only its own surface, as before', async ($, on) => {
-  const w = idleDone(on, { panels: twoSurfaces })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([['cmux', 'close-surface', '--surface', SURF, '--workspace', WS]])
-  await ui.unmount()
-})
-
-test('ปิด worker closes no surface of a worker with unsaved work either: closing its tab ends its session', async ($, on) => {
-  const w = idleDone(on, { panels: twoSurfaces })
-  w.live.git = { status: '', unpushed: 'abc1234 feat: approve\n' }
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'end-worker-2' })
-  expect(closes(w)).toEqual([])
-  expect(w.toasts.at(-1)).toContain('worktree มี commit ที่ยังไม่ push')
-  await ui.unmount()
 })
 
 test('a done worker the master marked reported stays unmarked when it writes its thread again, still done; reopened and done again, it counts anew', async ($, on) => {
@@ -3238,15 +2686,15 @@ const ITEM_SCENARIOS: [string, (on: On) => W, Act][] = [
     await ui.unmount()
   }],
   ['request, not a request id', on => world(on, { [`${QUEUE}/odd name.json`]: { text: '{}', mtimeMs: NOW }, ...workers(), ...threads() }), none],
-  ['question, open', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true }), none],
-  ['question, approval', on => world(on, { ...workers(), ...asking('[อนุมัติ] push main? [push | ยังไม่]') }, { cmux: true }), none],
-  ['question, no choices', on => world(on, { ...workers(), ...asking('ใช้คลิปไหนดี') }, { cmux: true }), none],
-  ['question, picked of two', on => world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { cmux: true }), async (_, $) => {
+  ['question, open', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true }), none],
+  ['question, approval', on => world(on, { ...workers(), ...asking('[อนุมัติ] push main? [push | ยังไม่]') }, { idle: true, cmux: true }), none],
+  ['question, no choices', on => world(on, { ...workers(), ...asking('ใช้คลิปไหนดี') }, { idle: true, cmux: true }), none],
+  ['question, picked of two', on => world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { idle: true, cmux: true }), async (_, $) => {
     const ui = await $.ui.mount(pane('terminal'))
     await ui.press({ key: 'ans-worker-3-0' })
     await ui.unmount()
   }],
-  ['question, answer not arrived', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true }), async (w, $) => {
+  ['question, answer not arrived', on => world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }), async (w, $) => {
     w.live.transcript = ''
     const ui = await $.ui.mount(pane('terminal'))
     await ui.press({ key: 'ans-worker-3-1' })
@@ -3255,18 +2703,13 @@ const ITEM_SCENARIOS: [string, (on: On) => W, Act][] = [
   }],
   ['question, no longer a worker, session live', on => {
     const core = thread('thread:core', 'x', 'push core? [push | wait]').replace('session: sess-x', 'session: sess-core')
-    return world(on, { ...firstWorker(), ...threads(), [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW } }, { cmux: true, agents: [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono' }] })
+    return world(on, { ...firstWorker(), ...threads(), [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW } }, { idle: true, cmux: true, agents: [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono' }] })
   }, none],
-  ['question, closed session', on => world(on, closedSession('/work/old'), { cmux: true }), none],
+  ['question, closed session', on => world(on, closedSession('/work/old'), { idle: true, cmux: true }), none],
   ['question, buttonless (no session)', on => {
     const odd = thread('thread:odd', 'x', 'keep it? [keep | drop]').replace('session: sess-x', 'session: ')
     return world(on, { ...firstWorker(), ...threads(), [`${DATA}/domains/shop-demo/threads/odd.md`]: { text: odd, mtimeMs: NOW } })
   }, none],
-  ['lost reply', on => world(on, { ...workers(), ...threads() }, { cmux: true }), async (w, $) => {
-    w.live.transcript = ''
-    await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-    await w.clock.advance(6_000)
-  }],
   ['stalled worker', on => world(on, stale()), async w => void (await w.clock.advance(1_000))],
   ['unreported done', on => world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: doneThread('thread:refund-flow'), mtimeMs: NOW - 12 * 60_000 } }), none],
 ]
@@ -3312,12 +2755,12 @@ for (const [name, make, act] of ITEM_SCENARIOS) {
 test('a dropped question stays gone until its thread asks again (newer waiting_at); คืนที่ทิ้งไว้ brings it back', async ($, on) => {
   const file = `${DATA}/domains/shop-demo/threads/checkout.md`
   const ask = (at: string) => thread('thread:checkout', 'x', 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]').replace('waiting_on_owner:', `waiting_at: ${at}\nwaiting_on_owner:`)
-  const w = world(on, { ...workers(), ...threads(), [file]: { text: ask('2026-11-01T03:00:00.000Z'), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [file]: { text: ask('2026-11-01T03:00:00.000Z'), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'close-q-worker-3' })
   expect(w.toasts.at(-1)).toMatch(/worker-3 ยังรอคำตอบข้อนี้อยู่/)
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([]) // nothing typed into the worker
+  expect(w.live.wakes).toEqual([]) // nothing sent to the worker
   expect(await texts(ui)).not.toContain('ใช้คลิปเดิม?')
   await ui.unmount()
   await w.clock.advance(2_000)
@@ -3378,7 +2821,7 @@ test('a closed stall warning comes back with the next stall episode', async ($, 
 
 test('a question left in a done thread clears by itself', async ($, on) => {
   const file = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   expect(await texts(ui)).toContain('ใช้คลิปเดิม?')
@@ -3397,7 +2840,7 @@ const doneAsking = (id: string, waiting: string, at?: number) =>
 
 test('an approval in a done thread always shows, even one the pane never saw turn done', async ($, on) => {
   const file = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...threads(), [file]: { text: doneAsking('thread:checkout', '[อนุมัติ] merge PR #55? [merge | รอก่อน] ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', NOW - 120_000), mtimeMs: NOW - 60_000 } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [file]: { text: doneAsking('thread:checkout', '[อนุมัติ] merge PR #55? [merge | รอก่อน] ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', NOW - 120_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   await w.clock.advance(1_000)
   const ui = await $.ui.mount(pane('terminal'))
@@ -3409,7 +2852,7 @@ test('an approval in a done thread always shows, even one the pane never saw tur
 
 test('a question in a done thread stays cleared when open before the done, logged as hidden; one asked after the done shows', async ($, on) => {
   const file = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   await w.clock.advance(1_000)
   // Done with the old question still in it (the same write, as map.mjs 0.3.3 allowed).
@@ -3435,7 +2878,8 @@ const eventsOf = (w: W) => {
 }
 
 test('the pane logs each step: question seen and drawn, answer pressed, the lookup tries, the delivery, the transcript check', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  // Busy: the answer goes as a cross-session message, then is looked for in the transcript.
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') })
   w.live.transcript = ''
   await $.session.start(START)
   await w.clock.advance(1_000)
@@ -3448,7 +2892,7 @@ test('the pane logs each step: question seen and drawn, answer pressed, the look
   for (const k of ['question.seen', 'item.drawn', 'answer.pressed', 'lookup.try', 'lookup.result', 'delivery', 'transcript.check', 'toast']) expect(kinds).toContain(k)
   expect(ev.find(e => e.kind === 'question.seen')).toMatchObject({ worker: 'worker-3', question: 'ใช้คลิปเดิม?', options: 2 })
   expect(ev.filter(e => e.kind === 'lookup.try').map(e => e.by)).toEqual(expect.arrayContaining(['registry', 'agents']))
-  expect(ev.find(e => e.kind === 'delivery')).toMatchObject({ what: 'answer', worker: 'worker-3', method: 'cmux', outcome: 'sent', text: 'ถ่ายใหม่' })
+  expect(ev.filter(e => e.kind === 'delivery')).toMatchObject([{ what: 'answer', worker: 'worker-3', method: 'background', outcome: 'busy', text: 'ถ่ายใหม่' }, { what: 'answer', worker: 'worker-3', method: 'peer', outcome: 'sent', text: 'ถ่ายใหม่' }])
   expect(ev.find(e => e.kind === 'transcript.check')).toMatchObject({ worker: 'worker-3', found: false })
   expect(ev.every(e => typeof e.at === 'string' && !Number.isNaN(Date.parse(e.at as string)))).toBe(true)
   // Written for this user only, by a shell append.
@@ -3458,7 +2902,7 @@ test('the pane logs each step: question seen and drawn, answer pressed, the look
 })
 
 test('the log drops a line holding a credential and turns over past 2.5 MB, so the two files hold 5 MB at most', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: `${'x'.repeat(2_499_990)}\n`, mtimeMs: NOW } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: `${'x'.repeat(2_499_990)}\n`, mtimeMs: NOW } }, { idle: true, cmux: true })
   await $.session.start(START)
   await $.prompt.submit({ text: '@worker-3 token: ghp_abcdefghijklmnopqrstuvwxyz0123456789' })
   await w.clock.advance(1_000)
@@ -3488,7 +2932,7 @@ test('lines older than 7 days are dropped from both log files; one left empty go
 })
 
 test('รายงานปัญหา (r) writes one incident file with the last events, workers.json, claude agents, waiting_on_owner and what was drawn', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   await w.clock.advance(1_000)
   const ui = await $.ui.mount(pane('terminal'))
@@ -3511,36 +2955,20 @@ test('รายงานปัญหา (r) writes one incident file with the la
 })
 
 test('ทิ้ง on one question of a set sends the picks held for the others, so a ✓ never waits for nothing', async ($, on) => {
-  const w = world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ข้อหนึ่ง? [ก | ข] ;; ข้อสอง? [ค | ง]') }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' }) // ก for ข้อหนึ่ง, held until ข้อสอง is answered
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send')).toEqual([])
+  expect(sends(w)).toEqual([])
   await ui.press({ key: 'close-q-worker-3-1' })
   // Sent as a partial send: the dropped question is hidden in the pane only, and the worker still waits for it.
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toBe('คำตอบบางข้อ (1/2) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: 1. ข้อหนึ่ง? → ก')
+  expect(sends(w).at(-1)).toBe('คำตอบบางข้อ (1/2) คุณเลือกส่งเท่าที่ตอบ ข้อที่เหลือยังเปิดอยู่: 1. ข้อหนึ่ง? → ก')
   await ui.unmount()
-})
-
-test('a dropped @worker reply is no longer looked for in the transcript, and drops out of the 🔔 count', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads() }, { cmux: true })
-  w.live.transcript = ''
-  await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 ใช้ staging ก่อน' })
-  await w.clock.advance(6_000)
-  const ui = await $.ui.mount(pane('terminal'))
-  await ui.press({ key: 'close-lost-0' })
-  await ui.unmount()
-  const reads = () => w.runs.filter(r => r[0] === '/bin/dd' || r[0] === '/usr/bin/tail').length
-  const before = reads()
-  await w.clock.advance(180_000)
-  expect(reads()).toBe(before)
-  expect(w.statuses.at(-1) ?? '').not.toMatch(/รอคุณ/)
 })
 
 test('a dropped question of a thread with no waiting_at comes back when the thread file is written again', async ($, on) => {
   const file = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { cmux: true })
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'close-q-worker-3' })
@@ -3576,7 +3004,7 @@ const before = (all: string, a: string, b: string) => all.indexOf(a) >= 0 && all
 
 test('the รอคุณ box lists questions oldest first, whatever order the workers are listed in', async ($, on) => {
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   let all = await texts(ui)
@@ -3595,7 +3023,7 @@ test('the รอคุณ box lists questions oldest first, whatever order the w
 test('a newer question comes in below: the one being read keeps its place, its keys and the focus', async ($, on) => {
   const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   const hotkey = (await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey
@@ -3614,14 +3042,14 @@ test('a newer question comes in below: the one being read keeps its place, its k
 })
 
 test('after an answer the focus goes to the next open question: the same worker\'s set first, then the oldest of the rest', async ($, on) => {
-  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1-0' }) // the set's second question first: the focus goes back to its first
   await w.clock.advance(1_000)
   expect(focused(w)).toEqual(['ans-worker-3-0'])
   await ui.press({ key: 'ans-worker-3-0' }) // the set is complete and sent: on to worker-2's, the oldest left
-  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'send').at(-1)?.at(-1)).toMatch(/^คำตอบทุกข้อ \(2\)/)
+  expect(sends(w).at(-1)).toMatch(/^คำตอบทุกข้อ \(2\)/)
   await w.clock.advance(1_000)
   expect(focused(w)).toEqual(['ans-worker-3-0', 'ans-worker-2-0'])
   await ui.unmount()
@@ -3635,7 +3063,7 @@ test('a question asked again after its answer landed comes in below, as a new on
   const x = 'push ได้ไหม [push เลย | รอก่อน]'
   const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ checkout: [x, 1] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ checkout: [x, 1] }) }, { idle: true, cmux: true })
   w.live.transcript = JSON.stringify({ type: 'user', timestamp: new Date(NOW + 500).toISOString(), message: { content: 'รอก่อน' } })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
@@ -3651,11 +3079,12 @@ test('a question asked again after its answer landed comes in below, as a new on
 })
 
 test('a set whose send failed keeps the focus: its picks still wait to be sent', async ($, on) => {
-  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true, promptDraft: true })
+  // An old terminal worker: the set's answer is copied, not sent, so its picks stay held.
+  const w = world(on, { ...oldWorkers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  await ui.press({ key: 'ans-worker-3-1-0' }) // the set is complete, but worker-3's prompt holds a draft: nothing sent
+  await ui.press({ key: 'ans-worker-3-1-0' }) // the set is complete, but nothing reaches worker-3: nothing sent
   await w.clock.advance(1_000)
   expect(focused(w)).toEqual(['ans-worker-3-1-0'])
   await ui.unmount()
@@ -3663,7 +3092,7 @@ test('a set whose send failed keeps the focus: its picks still wait to be sent',
 
 
 test('after an answer the focus never lands on an approval\'s first choice: a habitual Enter must not approve', async ($, on) => {
-  const w = world(on, { ...workers(), ...asks({ refund: ['[อนุมัติ] push branch ขึ้น origin? [push | ไม่ push]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ refund: ['[อนุมัติ] push branch ขึ้น origin? [push | ไม่ push]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
@@ -3676,7 +3105,7 @@ test('after an answer the focus never lands on an approval\'s first choice: a ha
 })
 
 test('a request that arrives while a question is read comes in below it: the question keeps its place and keys', async ($, on) => {
-  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   expect((await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey).toBe('1')
@@ -3692,7 +3121,7 @@ test('a request that arrives while a question is read comes in below it: the que
 
 test('a set that loses a question keeps the keys of the ones left, so the focus ring stays on them', async ($, on) => {
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { cmux: true })
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   expect(await label(ui, 'ans-worker-3-1-0')).toBe('เขียว')
@@ -3765,7 +3194,7 @@ test('stopAndWake: busy (a turn or a background job) does nothing; still listed 
 })
 
 test('a press answers an idle background worker by stop then wake, never by cmux or a terminal, and reads no transcript', async ($, on) => {
-  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { cmux: true, agents: [AGENTS[0], IDLE_W3] })
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { idle: true, cmux: true, agents: [AGENTS[0], IDLE_W3] })
   w.live.stopLag = 2
   w.live.woken = IDLE_W3
   await $.session.start(START)
@@ -4518,7 +3947,7 @@ test('real ps lines: a background session runs as claude bg-spare, no id or name
   expect(line).toMatch(/\sclaude bg-spare --bg-spare \S+$/)
   expect(line).not.toContain(gone.sessionId)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', `session: ${gone.sessionId}`)
-  const w = world(on, { ...realFiles([REAL_ASKER]), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { cmux: true, agents: REAL_AGENTS })
+  const w = world(on, { ...realFiles([REAL_ASKER]), [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents: REAL_AGENTS })
   await $.session.start(START)
   await w.clock.advance(5_000)
   w.live.agents = REAL_AGENTS.filter(a => a !== gone)
@@ -4533,26 +3962,8 @@ test('real ps lines: a background session runs as claude bg-spare, no id or name
   await ui.unmount()
 })
 
-// The real sample has two terminal surfaces, so a worker with no surface id cannot be placed by count.
-const REAL_SURFACES = realPanels.surfaces as { id: string; type: string }[]
-for (const [why, surfaceEnv, typed] of [
-  ['a shim root naming one of its two terminals is typed into', `CMUX_CLAUDE_WRAPPER_SHIM_ROOT=/u/.cmuxterm/cmux-cli-shims/${REAL_SURFACES[1]!.id}`, true],
-  ['no surface id at all: two terminals, so the choice is copied', 'PATH=/bin', false],
-] as const) {
-  test(`real cmux list-panels output: ${why}`, async ($, on) => {
-    expect(REAL_SURFACES.filter(s => s.type === 'terminal')).toHaveLength(2)
-    const w = world(on, asked(), { cmux: true, surfaceEnv, panels: JSON.stringify(realPanels) })
-    await $.session.start(START)
-    const ui = await $.ui.mount(pane('terminal'))
-    await ui.press({ key: 'ans-worker-3-1' })
-    expect(w.runs.filter(r => r[0] === 'cmux')).toEqual(typed ? [LIST, ...sentTo(REAL_SURFACES[1]!.id, 'รอก่อน')] : [LIST])
-    expect(w.copies).toEqual(typed ? [] : ['รอก่อน'])
-    await ui.unmount()
-  })
-}
-
 test('รายงานปัญหา (r) carries real pane-events.jsonl lines into the incident as written', async ($, on) => {
-  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: realEvents, mtimeMs: NOW } }, { cmux: true })
+  const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: realEvents, mtimeMs: NOW } }, { idle: true, cmux: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'report' })

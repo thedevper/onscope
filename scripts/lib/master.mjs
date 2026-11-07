@@ -1,4 +1,4 @@
-// The line that starts a master session (skills/master), shared by worker.mjs --master-settings, restart.mjs and
+// The line that starts a master session (skills/master), shared by worker.mjs --master-settings, restart.mjs --self and
 // the master pane. A master file: the core never imports it (tests/core-imports.test.mjs). Its one import is
 // ./quote.mjs, which has none, so the pane can load it too.
 import { quote } from './quote.mjs';
@@ -29,9 +29,8 @@ export const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/'
 // A word as typed: bare when every shell reads it as it is, quoted otherwise. Not bare: a leading = (zsh
 // expands =cmd), ~ or %, and any other shell character.
 const word = (s) => (/^[A-Za-z0-9_.,:/+-][A-Za-z0-9_.,:/+=@-]*$/.test(String(s)) ? String(s) : quote(s));
-// The one builder of the claude line onscope types for a worker session: worker.mjs starts one, restart.mjs
-// resumes one (and, with `suggestionsOff` false, any other session); exported so the pane's reopen can use it
-// too. `claude`: the program, bare or absolute; `args`: claude's arguments as plain strings, each quoted
+// The one builder of a claude line: worker.mjs starts a worker (`suggestionsOff` false) and a trust session with
+// it. `claude`: the program, bare or absolute; `args`: claude's arguments as plain strings, each quoted
 // here when it needs it.
 export const claudeLine = (claude, args, { suggestionsOff = true } = {}) => [suggestionsOff ? claudeNoSuggestions(claude) : word(claude), ...args.map(word)].join(' ');
 // A fixed name, so workers reach the master by it after a restart too (a default name changes each start).

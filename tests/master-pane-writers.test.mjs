@@ -87,17 +87,17 @@ test('master pane lint: a question answer is sent or filled only from a press', 
   assert.equal((SRC.match(/\$\.prompt\.read\(/g) ?? []).length, 2);
   assert.match(body(SRC, 'answer'), /\$\.prompt\.read\(\)[\s\S]*\$\.prompt\.fill\(/);
   assert.match(body(SRC, 'clearSent'), /\$\.prompt\.fill\(\{ text: '', mode: 'replace' \}\)/);
-  // otherIn (อื่นๆ) runs only from a press and then opens the worker's session itself.
+  // otherIn (อื่นๆ) runs only from a press.
   const other = body(SRC, 'otherIn');
-  for (const name of ['answerIn', 'resend', 'openSession', 'otherIn']) {
-    const lines = calls(SRC, name).filter((l) => name !== 'openSession' || !other.includes(l.trim()));
+  for (const name of ['answerIn', 'openSession', 'otherIn']) {
+    const lines = calls(SRC, name);
     assert.ok(lines.length >= 1, name);
     for (const l of lines) assert.match(l, new RegExp(`(onPress=\\{|, |=> )onPress\\(\\$, \\(\\) => ${name}\\(`), l);
     assert.doesNotMatch(body(SRC, name), /decide\(|pressAllow\(|\$\.fs\.write/, name);
   }
   // answer() runs only from a press: directly, or from otherIn (อื่นๆ on a background worker, which has no prompt box
   // of its own), which the loop above holds to presses only.
-  for (const l of calls(SRC, 'answer')) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => answer\(/.test(l) || (other.includes(l.trim()) && /^\s*await answer\(\$, `@\$\{q\.worker\} \$\{line\}`\)$/.test(l)), l);
+  for (const l of calls(SRC, 'answer')) assert.ok(/(onPress=\{|, )onPress\(\$, \(\) => answer\(/.test(l) || (other.includes(l.trim()) && /^\s*if \(at\) await answer\(\$, `@\$\{q\.worker\} \$\{line\}`\)$/.test(l)), l);
 });
 
 // A press reaches its work through onPress, given to a Button directly or through chip() (the Mix

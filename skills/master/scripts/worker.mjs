@@ -2,8 +2,8 @@
 //   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--check <command>]
 //                   [--out-of-scope <text>] [--master <session id>] [--dry-run]
-//   node worker.mjs --end <name>        take a worker out of the registry (a background worker's session is
-//                                       stopped first; a terminal worker's stays open)
+//   node worker.mjs --end <name>        stop a worker's background session, then take it out of the registry
+//                                       (an old terminal worker, from 0.3.10 or before, is only taken out)
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -15,8 +15,7 @@
 // starts a new session there as a Claude Code background session (claude --bg, card D1-A, measured in
 // docs/spikes/worker-event-stream.md), in bypassPermissions like the owner's own sessions, with the brief as
 // its first prompt, in its own git worktree (claude --worktree <name>, native, branched from origin's default
-// branch). broker.json "workerTerminal": true opens it in a new cmux workspace (else a Terminal window)
-// instead, as before 0.3.6, for one release. An idle session already open in the folder is never taken
+// branch). An idle session already open in the folder is never taken
 // (owner 2026-11-04): it is likely the owner's own, with uncommitted work.
 // The worker commits, pushes its branch and opens a PR itself (push follows the owner's switch). Its
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
@@ -107,27 +106,31 @@ function withoutStale(file) {
 // settings' defaultMode, bypassPermissions, applies).
 const callerMode = () => modeFlags(claudeArgv());
 
-// Runs `line` in a new terminal in `cwd`: a new cmux workspace inside cmux (focus stays where it is, unless
-// asked), else a new Terminal window on macOS. Returns where it opened, plus a note to pass on (`note`), or
-// { where: '' } when it could not.
+// Runs `line` in a new terminal in `cwd`, brought to the front: a new cmux workspace inside cmux, else a new
+// Terminal window on macOS (the master itself, and a trust session). Returns where it opened, plus a note to pass on
+// (`note`), or { where: '' } when it could not.
 // cmux takes commands only from processes it started (its default socket mode), so a master in cmux's
-// local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: workers went to
-// Terminal unannounced and no answer reached them). The refusal is said, with what follows from it.
-function openTerminal(name, cwd, line, focus) {
+// local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: a window opened
+// unannounced). The refusal is said.
+function openTerminal(name, cwd, line) {
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 });
   let cmux = '';
   try {
     if (process.env.CMUX_SOCKET_PATH) cmux = which('cmux');
   } catch {}
   let refused = '';
+  let refusedByTimeout = false;
   if (cmux) {
-    const r = go(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', String(focus)]);
+    const r = go(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', 'true']);
     if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: '' };
+    refusedByTimeout = r.error?.code === 'ETIMEDOUT';
     refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
   }
-  if (openWindow(cwd, line, focus)) {
-    const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not). ` : '';
-    return { where: `a new Terminal window (${cwd})`, note: `${why}${focus ? '' : 'The master pane types answers into its Terminal tab; to see the worker, switch to Terminal.'}`.trim() };
+  // Not after a cmux run cut off by its timeout: it may still open the workspace, and a window would run the line twice.
+  if (refusedByTimeout) return { where: '', note: `cmux did not answer within 15 s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
+  if (openWindow(cwd, line)) {
+    const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not).` : '';
+    return { where: `a new Terminal window (${cwd})`, note: why };
   }
   return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
@@ -321,7 +324,7 @@ function mapOwner(thread) {
   return '';
 }
 function workerHolder(on, live) {
-  // A session resumed under a new id is still known by its worktree (as restart.mjs's workerOf does).
+  // A session resumed under a new id (an old terminal worker) is still known by its worktree.
   // A background worker with its session holds it while stopped too: it is stopped between answers by design, and its
   // next answer wakes it on that same thread.
   return on.find((w) => !w.session || (w.kind === 'bg' && w.session) || live.some((s) => s.sessionId === w.session || (w.worktree && s.cwd && sameDir(s.cwd, real(w.worktree)))));
@@ -345,7 +348,7 @@ const sameDir = (a, b) => {
 try {
   if (o['master-settings']) {
     writeJsonAtomic(settingsFile, masterSettings(CWD));
-    const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()), true).where : '';
+    const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())).where : '';
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${SELF} --repo ...\n`);
     process.exit(0);
   }
@@ -524,7 +527,7 @@ function openTrust() {
   // One is open already (a second start, or --trust again before the owner answered it): no second window.
   const open = liveSessions().find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
   if (open) return `a Claude Code session is open in ${repo} already (${TRUST_NAME}, pid ${open.pid}): the owner accepts its trust dialog there, then quits it (/exit).`;
-  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]), true);
+  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]));
   return where
     ? `opened a Claude Code session in ${repo} in ${where}: the owner accepts its trust dialog there, then quits it (/exit).${note ? ` ${note}` : ''}`
     : `could not open a terminal (${note || 'no cmux, no Terminal'}). The owner opens Claude Code in ${repo} once and accepts its trust dialog.`;
@@ -541,19 +544,19 @@ const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.tri
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
 const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
-// broker.json "workerTerminal": true: the terminal start of 0.3.5 and before (a cmux workspace, else a Terminal
-// window), kept for one release. Otherwise a background session (claude --bg), with the worker settings below.
-const terminal = readJson(join(D, 'broker.json'))?.workerTerminal === true;
+// A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
+// is no longer read: each start says so, so an owner who set it knows.
+// Said in the start's last line only: a start that fails names its own error.
+const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? ' broker.json "workerTerminal" is no longer read (since 0.3.11, every worker is a background session); remove it.' : '';
 // crossSessionInbound accept: a master's SendMessage from another permission class is delivered, not held behind
 // a dialog nobody sees in a background session until it expires (spike 1h).
 const workerSettings = join(D, 'worker-settings.json');
 const WORKER_SETTINGS = { crossSessionInbound: 'accept' };
-const args = ['--permission-mode', 'bypassPermissions', '--name', o.name, '--worktree', o.name, prompt];
-const bgArgs = ['--bg', ...args.slice(0, 2), '--settings', workerSettings, ...args.slice(2)];
+const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
-const line = terminal ? claudeLine(need('claude'), args) : claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, ...(terminal ? {} : { kind: 'bg' }), session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
+const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -577,10 +580,10 @@ function startBackground() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
   const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env, encoding: 'utf8', timeout: 60000 });
   const job = /backgrounded\s+\S+\s+([0-9a-f]{8,})\b/.exec(r.stdout ?? '')?.[1];
-  if (r.status === 0 && job) return { where: `a background session (job ${job})`, note: '', job };
+  if (r.status === 0 && job) return { where: `a background session (job ${job})`, job };
   // Started, but its job line not read (other words) or the run cut off by the timeout: it may run, so it is looked up
-  // by name like a terminal start, never left unregistered (bg: true keeps the lookup to background sessions).
-  if (r.status === 0 || r.error?.code === 'ETIMEDOUT') return { where: 'a background session', note: '', job: '', bg: true };
+  // by name among background sessions started since, never left unregistered.
+  if (r.status === 0 || r.error?.code === 'ETIMEDOUT') return { where: 'a background session', job: '' };
   const why = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n').find((l) => l && !/^Starting background service/.test(l)) ?? `exit ${r.status}`;
   throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
 }
@@ -621,20 +624,19 @@ try {
   mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
   writeFileSync(briefFile, brief, { mode: 0o600 });
   const runStart = Date.now();
-  const { where, note, job, bg = Boolean(job) } = terminal ? openTerminal(o.name, repo, line, false) : startBackground();
-  if (!where) throw new Error(`could not open a terminal (${note || 'no cmux, no Terminal'}). The owner can start it in ${repo} with: ${line}`);
+  const { where, job } = startBackground();
   let found;
   const tries = Number(process.env.ONSCOPE_LOOKUP_TRIES || 60);
   for (let i = 0; i < tries && !found; i++) {
     if (i) await new Promise((r) => setTimeout(r, 500)); // async: a signal is handled while it waits
     // A background session's id starts with its job id (claude agents --json: id d9227961, sessionId d9227961-…).
-    found = liveSessions().find((s) => s.name === o.name && (job ? s.kind === 'bg' && s.sessionId.startsWith(job) : (!bg || s.kind === 'bg') && (s.startedAt ?? 0) >= runStart - 2000));
+    found = liveSessions().find((s) => s.name === o.name && s.kind === 'bg' && (job ? s.sessionId.startsWith(job) : (s.startedAt ?? 0) >= runStart - 2000));
   }
   if (!found) {
     drop();
     // A background session that never showed is stopped, so no worker runs unregistered (its worktree stays).
     if (job) spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
-    fail(job ? `started background job ${job}, but no session of it showed up in ${Math.round((tries * 500) / 1000)}s, so it was stopped. Start again` : `opened ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s. Look at that window; start again once it runs`);
+    fail(job ? `started background job ${job}, but no session of it showed up in ${Math.round((tries * 500) / 1000)}s, so it was stopped. Start again` : `started ${where}, but no session named ${o.name} showed up in ${Math.round((tries * 500) / 1000)}s. Check claude agents; start again once it is gone`);
   }
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
@@ -644,7 +646,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own.${job ? " The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch." : ''}${note ? ` ${note}` : ''}${linked}\n`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${linked}${oldTerminal}\n`);
 } catch (err) {
   try {
     drop();

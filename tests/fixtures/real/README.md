@@ -19,9 +19,8 @@ them too.
 | `ps-pid-command.ts` | `/bin/ps -A -ww -o pid=,command=`, claude lines only | background sessions run as `claude bg-spare --bg-spare …`, with no session id or name | pane: is a session still running |
 | `ps-axo-pid-ppid-command.ts` | `ps -axo pid,ppid,command`, the header and claude lines only | the same processes with their parents | reference only |
 | `claude-agents.ts` | `claude agents --json` | interactive entries (no `id`, no `state`) and background ones (`id`, the job id; `status` and `state`, such as `idle` with `blocked`) | pane: rows, lookup, wake (`stateOf`, `holds`) |
-| `session-interactive.ts` | `<config>/sessions/<pid>.json` of `kind: "interactive"` (a session in tmux) | a session file with `tmux` | `restart.mjs` (its sessions folder) |
-| `session-bg.ts` | `<config>/sessions/<pid>.json` of `kind: "bg"` | a session file with `jobId`, the first 8 characters of its `sessionId` | `restart.mjs` (its sessions folder) |
-| `cmux-list-panels.ts` | `cmux --json --id-format uuids list-panels --workspace <ws>` | two terminal surfaces, one with a `resume_binding` | pane: which surface to type into |
+| `session-interactive.ts` | `<config>/sessions/<pid>.json` of `kind: "interactive"` (a session in tmux) | a session file with `tmux` | `map.mjs --take` (its sessions folder) |
+| `session-bg.ts` | `<config>/sessions/<pid>.json` of `kind: "bg"` | a session file with `jobId`, the first 8 characters of its `sessionId` | `map.mjs --take` (its sessions folder) |
 | `thread-waiting.ts` | a registered worker's thread file (`<onscope data>/domains/<domain>/threads/<name>.md`) with an open question | `waiting_on_owner`, `waiting_at`, `waiting_set` | `parseThread`, pane questions |
 | `workers.ts` | `<onscope data>/workers.json` | three background workers | pane: registry |
 | `pane-events.ts` | `<onscope data>/pane-events.jsonl`, the newest line of each kind | the event log the pane writes | pane: incident report |
