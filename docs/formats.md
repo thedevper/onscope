@@ -143,10 +143,15 @@ waiting_on_owner: null     # or one line: every question or approval a worker is
 
 ## Notes
 - 2026-10-31 14:20 b: the refunds endpoint returns 404 for old orders.
+
+## Done list
+- [x] admin sees an approve button | npm test: 212 pass, 0 fail
+- [ ] the refund email goes out | unchecked: no mail server in the sandbox
 ```
 - **`**Destination:**`** is one line in the user's words. The band cuts it to one line, ~40 characters on a narrow terminal.
 - **`**Check:**`** is `⏳` (not checked yet), `✅` (matches the destination) or `⚠️ <gap>`.
 - **Parked** count = the number of bullet lines under `## Parked`. A line is `- <idea> (card: <where>)`, where `<where>` is `rodu`, `.onscope/parked.md` or `parked.md` (see Parked ideas).
+- **Done list** (`map.mjs thread --done`, brief.md): one line per item of the destination, `- [x] <item> | <the check that ran and its result>` or `- [ ] <item>` (` | unchecked: <why>` when no check can show it). `--done "<item> | <check>"` ticks; a value starting `unchecked` or no ` | ` leaves it open; an item written again with a check replaces its line, bare it keeps it; `--done ""` clears the list; any other line in the section is kept. Added at the end of a thread without one. Report-only: map.mjs never refuses a write or `done` over it.
 - **Notes line:** `- YYYY-MM-DD HH:MM <session slug>: <text>`; `nosession` when written without a session.
 - **A destination change** rewrites the line and adds a dated line to Decisions with the old destination.
 - **Owner:** `owner:` and `session:` hold session slugs, not raw session ids. The session in `owner:` writes the thread; another session appends a dated line to `## Notes`, or takes the thread over with `--take`.

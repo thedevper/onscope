@@ -12,9 +12,9 @@ const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (b
 
 // Flags that may be given several times keep every value, in order (a thread write with three --decision
 // flags kept only the last, 2026-11-07); any other flag given twice is refused below, not silently dropped.
-const MANY = ['folder', 'alias', 'waiting', 'decision', 'blocker', 'park', 'note'];
+const MANY = ['folder', 'alias', 'waiting', 'decision', 'blocker', 'park', 'note', 'done'];
 // The flags that change a thread's content: only its owner writes them (a --note is anyone's).
-const EDITS = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes'];
+const EDITS = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes', 'done'];
 const ONE = ['kind', 'session', 'title', 'destination', 'next', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items'];
 const parsed = (() => {
   try {
@@ -66,7 +66,8 @@ function section(text, name, lines, append) {
   return text.replace(re, (_, head, body) => {
     // Appending keeps the body as written, blank lines included (paragraph breaks); only trailing blanks go.
     const kept = append && body.trim() ? body.replace(/\s+$/, '').split('\n') : [];
-    return head + [...kept, ...lines].join('\n') + '\n';
+    // `lines` may be a function of the old body's lines, for a section rewritten from what it holds.
+    return head + (typeof lines === 'function' ? lines(body.split('\n')) : [...kept, ...lines]).join('\n') + '\n';
   });
 }
 
@@ -202,6 +203,20 @@ const cmds = {
       if (o.next !== undefined) t = section(t, 'Next', [`- ${val(o.next, 'next')}`]);
       if (o.blocker !== undefined) t = section(t, 'Blockers', o.blocker.map((b) => `- ${val(b, 'blocker')}`));
       if (o.decision !== undefined) t = section(t, 'Decisions', o.decision.map((x) => `- ${date}: ${val(x, 'decision')}`), true);
+      // The done list (docs/formats.md, brief.md): an item written again with a check replaces its line, so a tick
+      // lands in place; listed again bare (a re-list after a wake), it keeps its line. Report-only (owner 2026-11-07): nothing here refuses a write or blocks done.
+      if (o.done !== undefined) {
+        t = section(t, 'Done list', (old) => {
+          const isItem = (l) => /^- \[[ x]\] /.test(l);
+          const items = new Map(o.done.some((x) => !x.trim()) ? [] : old.filter(isItem).map((l) => [l.slice(6).split(' | ')[0], l]));
+          for (const x of o.done.filter((x) => x.trim())) {
+            const [item, check = ''] = val(x, 'done item').split(/\s+\|(?:\s+(.*)|$)/s);
+            if (!check && items.has(item)) continue; // a bare item listed again keeps its tick and check
+            items.set(item, `- [${check && !/^unchecked\b/i.test(check) ? 'x' : ' '}] ${item}${check ? ` | ${check}` : ''}`);
+          }
+          return [...old.filter((l) => l.trim() && !isItem(l)), ...items.values()]; // a hand-written line is kept
+        });
+      }
       if (o.park !== undefined) t = section(t, 'Parked', o.park.map((x) => `- ${val(x, 'parked idea')}`), true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
       // A question with its choices (brief.md: the question at most 200 characters, each choice at most 60):

@@ -264,6 +264,47 @@ test('thread: create, update next/decision/park/check, and a destination change 
   assert.doesNotMatch(t, /Add the approve button/);
 });
 
+// The done list (brief.md), on a real worker's thread (tests/fixtures/real/thread-waiting.ts): the list is
+// added below the sections the worker already has, an item written again is replaced in place (the tick lands
+// on its line), `unchecked: <why>` stays open, and --done "" clears it. Nothing else in the file moves.
+test('thread --done writes the done list on a real thread: an item with its check is ticked in place, unchecked stays open, "" clears', async () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  mkdirSync(dom('threads'), { recursive: true });
+  const real = (await import('./fixtures/real/thread-waiting.ts')).default;
+  const file = dom('threads', 'worker-gggg.md');
+  writeFileSync(file, real);
+  const owner = /^owner: (.*)$/m.exec(real)[1];
+  const done = (...items) => ok(['thread', 'shop-demo', 'worker-gggg', '--session', owner, ...items.flatMap((x) => ['--done', x])]);
+  const list = () => /## Done list\n([\s\S]*)$/.exec(readFileSync(file, 'utf8'))?.[1];
+  done('npm test passes', 'the brief stays under 10075 characters', 'the pane shows it | unchecked: no pane in a test');
+  assert.equal(list(), '- [ ] npm test passes\n- [ ] the brief stays under 10075 characters\n- [ ] the pane shows it | unchecked: no pane in a test\n');
+  // The worker's sections, destination and open question are as they were; only updated changes.
+  const t = readFileSync(file, 'utf8');
+  assert.equal(t.slice(0, t.indexOf('\n## Done list')).replace(/^updated: .*$/m, ''), real.replace(/^updated: .*$/m, ''));
+  done('npm test passes | npm test: 412 pass, 0 fail', 'the brief stays under 10075 characters | wc -c: 10040');
+  assert.equal(list(), '- [x] npm test passes | npm test: 412 pass, 0 fail\n- [x] the brief stays under 10075 characters | wc -c: 10040\n- [ ] the pane shows it | unchecked: no pane in a test\n');
+  // A re-list after a wake (bare items) keeps the ticks and their checks; a trailing bar is no check.
+  done('npm test passes', 'the brief stays under 10075 characters | ');
+  assert.match(list(), /^- \[x\] npm test passes \| npm test: 412 pass, 0 fail\n- \[x\] the brief stays under 10075 characters \| wc -c: 10040\n/);
+  // A line written by hand in the section is kept, not dropped by the next write.
+  writeFileSync(file, readFileSync(file, 'utf8').replace('## Done list\n', '## Done list\nowner: the pane check can wait\n'));
+  done('npm test passes');
+  assert.match(list(), /^owner: the pane check can wait\n- \[x\] npm test passes/);
+  writeFileSync(file, readFileSync(file, 'utf8').replace('owner: the pane check can wait\n', ''));
+  // Spaces around the bar are trimmed, so the item keeps one key (written again, it replaces its line).
+  done('the pane shows it  |  unchecked: still no pane', ' the pane shows it | UNCHECKED: none here');
+  assert.match(list(), /\n- \[ \] the pane shows it \| UNCHECKED: none here\n$/);
+  assert.equal(list().split('\n').length, 4);
+  // Report-only: a done list with an open item never stops the thread being done (its question cleared first).
+  ok(['thread', 'shop-demo', 'worker-gggg', '--session', owner, '--waiting', '', '--status', 'done']);
+  assert.match(readFileSync(file, 'utf8'), /^status: done$/m);
+  // Another session may not write it; a new destination clears it with "".
+  assert.match(map(['thread', 'shop-demo', 'worker-gggg', '--session', 'other', '--done', 'x']).stderr, /owned by session/);
+  done('', 'a new item');
+  assert.equal(list(), '- [ ] a new item\n');
+});
+
 test('thread keeps every repeated --decision/--blocker/--note/--park/--waiting in order, and refuses a repeated one-value flag', () => {
   const { ok, map, dom } = setup();
   ok(['init', 'shop-demo']);
