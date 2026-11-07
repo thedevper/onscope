@@ -18,9 +18,9 @@
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
-import { claudeNoSuggestions, quote } from '../scripts/lib/master.mjs'
+import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
-import { flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
+import { cut as cutAll, flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
 import { absDir, dataDir } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
@@ -1231,11 +1231,11 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
     return void toast($, `onscope: session ${session.slice(0, 8)} อาจยังเปิดอยู่ เลยยังไม่เปิดซ้ำ`)
   }
   const cwd = await sessionCwd($, session)
-  // Prompt suggestions off, as before 0.3.11 (the owner answers in it); claude found on PATH now, written absolute, not cmux's shim.
-  // None there: the owner is told what to install instead.
+  // Prompt suggestions as the owner has them: the pane no longer types into a reopened session (0.3.11). claude found on
+  // PATH now, written absolute, not cmux's shim. None there: the owner is told what to install instead.
   const claude = await findTool($, 'claude')
   if (!claude) return void toast($, `onscope: ${missingTool('claude')}`)
-  const line = `${claudeNoSuggestions(claude)} --permission-mode bypassPermissions --resume ${quote(session)}`
+  const line = `${quote(claude)} --permission-mode bypassPermissions --resume ${quote(session)}`
   const { opened, why } = cwd ? await openView($, cwd, line) : { why: '' }
   if (opened) reopened.set(session, now)
   if (opened === 'cmux') return void toast($, `onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้วใน ${cwd}`)
@@ -1329,7 +1329,8 @@ async function toggleLast($: EngineInterface, worker: string) {
 // (answerIn's reason), and never reaches the master model. Only a prompt the owner typed (composer, or the Remote
 // Control bridge) and only a name in workers.json; anything else, a worker that is no background one, or a busy one,
 // enters the master as typed, so the master can still pass it on; but a busy one's reply to its open approval is held
-// for stop-then-wake, never passed on.
+// for stop-then-wake, never passed on. One that names no question while the worker has an open approval is passed on
+// with a toast: the master's message cannot carry that approval.
 const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
 async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
   const m = REPLY.exec(e.text.trim())
@@ -1347,8 +1348,10 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   // A reply that answers an open approval of that worker, busy or open in a terminal (อื่นๆ puts `question → ` in the
   // box), is held, as a press holds one (answerOne), and goes by stop-then-wake once it is idle or closed: the master's SendMessage is a peer's
   // message, which never carries an approval, so forwarded it would stall the approval.
+  let approvalOpen = false
   if (at && (outcome === 'busy' || outcome === 'open')) {
-    const keys = await approvalsAnswered($, reg, worker, body)
+    const { keys, open } = await approvalsAnswered($, reg, worker, body)
+    approvalOpen = open
     if (keys.length) {
       const now = await $.clock.now()
       const from = await transcriptSize($, worker, agent)
@@ -1370,6 +1373,10 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   // Forked or unconfirmed, it may have reached the worker (whyNot says the pane does not send it again): look first.
   if (at && (outcome === 'unconfirmed' || outcome === 'forked')) return { drop: `onscope: ไม่แน่ใจว่าข้อความถึง ${worker} แล้วหรือยัง (${outcome === 'forked' ? 'Claude Code เปิดสำเนาของ session แทนการปลุก' : 'session กลับมาแล้วแต่ไม่พบข้อความใน transcript'}) ข้อความยังอยู่ในช่องพิมพ์ ดูที่ ${worker} ก่อน ถ้ายังไม่ถึงค่อยกด Enter ส่งอีกครั้ง` }
   if (at && outcome !== 'sent' && outcome !== 'busy') return { drop: `onscope: ส่งให้ ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ข้อความยังอยู่ในช่องพิมพ์ ส่งใหม่อีกครั้ง` }
+  if (approvalOpen) {
+    toast($, `onscope: ${worker} กำลังทำงานและมีคำขออนุมัติค้างอยู่ ข้อความนี้ไม่ได้ระบุคำถาม จึงให้ master ส่งต่อเป็นข้อความ ซึ่งใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก`)
+    return next(e)
+  }
   if (outcome !== 'sent') {
     toast($, `onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${old ? `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11` : whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
     return next(e)
@@ -1380,14 +1387,14 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   return { drop: `onscope: ส่งให้ ${worker} แล้ว` }
 }
 
-// The keys of the worker's open questions, not yet answered, that a reply names as `<question> → ` (the line อื่นๆ
-// puts in the box, with the picks of its set before it), when one of them is an approval; else none. Read from the
-// threads now: the poll's last read may predate the question.
-async function approvalsAnswered($: EngineInterface, reg: Worker[], worker: string, body: string): Promise<string[]> {
-  if (!body.includes(' →')) return [] // names no question: nothing to read
+// keys: the worker's open questions, not yet answered, that a reply names as `<question> → ` (the line อื่นๆ puts in
+// the box, with the picks of its set before it), when one of them is an approval; else none. open: the reply names
+// none of them and the worker has an open approval. Read from the threads now: the poll's last read may predate it.
+async function approvalsAnswered($: EngineInterface, reg: Worker[], worker: string, body: string): Promise<{ keys: string[]; open: boolean }> {
   const [threads, live] = await Promise.all([listThreads($).catch(() => [] as Thread[]), readAgents($, await $.clock.now())])
-  const named = openQuestions(reg, threads, live.list).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)) && body.includes(`${aboutOf(q)} →`))
-  return named.some(q => q.approval) ? named.map(keyOf) : []
+  const mine = openQuestions(reg, threads, live.list).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)))
+  const named = body.includes(' →') ? mine.filter(q => body.includes(`${aboutOf(q)} →`)) : []
+  return { keys: named.some(q => q.approval) ? named.map(keyOf) : [], open: !named.length && mine.some(q => q.approval) }
 }
 
 // A dropped prompt is put back in the box by the engine (owner 2026-11-03: the @worker line sent fine but
@@ -1493,7 +1500,8 @@ async function unsaved(run: (argv: string[]) => Promise<{ exitCode: number; stdo
 
 // รายงานปัญหา (key r): one file, D/incidents/<local time>.json, with what is needed to trace a symptom: the last 200
 // events, workers.json, a fresh `claude agents --json`, every thread's waiting_on_owner, what the pane drew and
-// its own answer state. Written for this user only (the log holds the owner's answers); the toast names the path.
+// its own answer state, each text in the last two redacted, then cut as the event log cuts it. Written for this user only (the log
+// holds the owner's answers); the toast names the path. Kept 30 days (lib/events.ts pruneIncidents).
 async function reportProblem($: EngineInterface, D: string, surface: RenderSurface) {
   await note($, 'report.pressed')
   await flush($, D)
@@ -1520,8 +1528,8 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
     workers: json(registry),
     agents: listing.exitCode === 0 ? json(listing.stdout) : { error: (listing.stderr || `exit ${listing.exitCode}`).trim().slice(0, 500) },
     threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_on_owner: t.waitingOnOwner })),
-    drawn,
-    pane: { answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] },
+    drawn: cutAll(redactAll(drawn)),
+    pane: cutAll(redactAll({ answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] })),
   }
   const path = `${D}/incidents/${name}.json`
   await writePrivate($, path, JSON.stringify(redactAll(incident), null, 1))
@@ -1941,7 +1949,10 @@ export const register: Register = on => {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e)
     await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
-    if (await masterData($)) {
+    const D = await masterData($)
+    if (D) {
+      // masterPaneReplies: typed @worker replies (the owner's words) a pane before 0.3.11 kept; nothing reads it now.
+      void Promise.resolve().then(() => $.store.delete('masterPaneReplies')).catch(() => undefined)
       startPolling($)
       void currentTheme($).then(t => openPane($, t, true)).catch(() => undefined)
     }

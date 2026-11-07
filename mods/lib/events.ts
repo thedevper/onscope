@@ -20,14 +20,17 @@ let held: string[] = []
 let flushing: Promise<void> = Promise.resolve()
 let prunedAt = -Infinity
 
+// Every string in a value, in arrays and objects too, cut to 200 characters (the last an ellipsis); keys and shape kept.
+export function cut(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(cut)
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, cut(x)]))
+  const chars = typeof v === 'string' ? [...v] : []
+  return chars.length > 200 ? `${chars.slice(0, 199).join('')}…` : v
+}
+
 // One step. Each field is redacted as raw text, then cut to 200 characters; the line is redacted again. A field never replaces at or kind.
 export async function note($: EngineInterface, kind: string, fields: Record<string, unknown> = {}) {
   const at = new Date(await $.clock.now()).toISOString()
-  const cut = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(cut)
-    const chars = typeof v === 'string' ? [...v] : []
-    return chars.length > 200 ? `${chars.slice(0, 199).join('')}…` : v
-  }
   const line = redact(JSON.stringify({ at, kind, ...Object.fromEntries(Object.entries(fields).filter(([k]) => k !== 'at' && k !== 'kind').map(([k, v]) => [k, cut(redactAll(v))])) }).replace(/[\r\n]+/g, ' '))
   if (!line.trim()) return
   held.push(line)
@@ -60,6 +63,7 @@ async function flushNow($: EngineInterface, D: string) {
   if (now - prunedAt >= PRUNE_MS) {
     prunedAt = now
     await prune($, D, now).catch(() => undefined)
+    await pruneIncidents($, D, now).catch(() => undefined)
   }
   if (!held.length) return
   const lines = held
@@ -95,6 +99,15 @@ async function prune($: EngineInterface, D: string, now: number) {
     await writePrivate($, `${path}.prune`, `${kept.join('\n')}\n`)
     await $.process.run(['/bin/mv', '-f', `${path}.prune`, path], { timeoutMs: 5_000 })
   }
+}
+
+// Incidents (D/incidents/*.json, the master pane's รายงานปัญหา) last written more than INCIDENT_KEEP_MS ago are removed:
+// each holds the owner's answers. Run with the log's prune: at the first flush and once an hour after.
+const INCIDENT_KEEP_MS = 30 * 86_400_000
+async function pruneIncidents($: EngineInterface, D: string, now: number) {
+  const list = await $.fs.list(`${D}/incidents`).catch(() => [])
+  const old = list.filter(f => f.kind === 'file' && f.name.endsWith('.json') && now - f.mtimeMs > INCIDENT_KEEP_MS).map(f => `${D}/incidents/${f.name}`)
+  if (old.length) await $.process.run(['/bin/rm', '-f', '--', ...old], { timeoutMs: 5_000 })
 }
 
 // The last `n` events written, oldest first, as parsed objects (a line that does not parse is kept as text).

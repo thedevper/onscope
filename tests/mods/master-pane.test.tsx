@@ -5,6 +5,7 @@ import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
 import { parseThread } from '../../mods/lib/threads'
+import { flush } from '../../mods/lib/events'
 import { holds, stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
 import type { Listed } from '../../mods/lib/wake'
 import realAgents from '../fixtures/real/claude-agents'
@@ -166,6 +167,10 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     store.set(e.key, e.value)
     return { value: undefined }
   })
+  on('store.delete', (_, e) => {
+    store.delete(e.key)
+    return { value: undefined }
+  })
   on('fs.read', (_, e) => {
     reads.push(e.path)
     const f = files[e.path]
@@ -227,8 +232,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
     if (e.argv[0] === '/bin/rm') {
-      const target = e.argv.at(-1)
-      if (target) delete files[target]
+      for (const target of e.argv.slice(1).filter(a => !a.startsWith('-'))) delete files[target]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: o.termOpen ?? 1, stdout: '', stderr: '' } } as never
@@ -855,6 +859,24 @@ test('an answer is looked for from where the transcript ended at the send: one t
   await again.unmount()
 })
 
+test('the master\'s session start clears masterPaneReplies, which a pane before 0.3.11 kept, and nothing else', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { idle: true })
+  w.store.set('masterPaneReplies', [['worker-3', { text: 'เช็ค CI ด้วย', at: NOW - 86_400_000 }]])
+  w.store.set('masterPaneTheme', 'amber')
+  await $.session.start(START)
+  await w.clock.advance(10)
+  expect(w.store.has('masterPaneReplies')).toBe(false)
+  expect(w.store.get('masterPaneTheme')).toBe('amber')
+})
+
+test('a session that is no master leaves masterPaneReplies alone', async ($, on) => {
+  const w = world(on, {}, { env: { CLAUDE_CONFIG_DIR: CONFIG, PATH: '/usr/local/bin' } })
+  w.store.set('masterPaneReplies', [['worker-3', { text: 'x', at: NOW }]])
+  await $.session.start(START)
+  await w.clock.advance(10)
+  expect(w.store.has('masterPaneReplies')).toBe(true)
+})
+
 // The incident's own state: an answer kept in the store by the old one-look check, never delivered.
 test('an answer stored as sent by an older pane is looked for again, and its question comes back', async ($, on) => {
   const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
@@ -1130,7 +1152,7 @@ const missPolls = async (w: { clock: { advance: (ms: number) => Promise<unknown>
   for (let i = 0; i < n; i++) await w.clock.advance(5_000)
 }
 
-test('reopen resumes the session in cmux with prompt suggestions off, the claude found on PATH past cmux\'s shim', async ($, on) => {
+test('reopen resumes the session in cmux with the owner\'s prompt suggestions, the claude found on PATH past cmux\'s shim', async ($, on) => {
   // A claude path left in the env by settings from before 0.3.1 is not read; cmux's per-window shim is skipped.
   const shim = '/Users/x/.cmuxterm/cmux-cli-shims/W1'
   const w = world(on, { ...closedSession('/work/old'), [`${shim}/claude`]: { text: '#!/bin/sh', mtimeMs: NOW } }, { idle: true, cmux: true, env: { ...MASTER_ENV, PATH: `${shim}:/usr/local/bin`, ONSCOPE_CLAUDE: '/opt/my tools/claude' } })
@@ -1140,8 +1162,8 @@ test('reopen resumes the session in cmux with prompt suggestions off, the claude
   await ui.press({ key: 'reopen-thread:old' })
   const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
   expect(argv[argv.indexOf('--cwd') + 1]).toBe('/work/old')
-  // A suggestion would read as a draft and block the next answer the pane types.
-  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
+  // The pane no longer types into a reopened session (0.3.11), so its suggestions stay as the owner set them.
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/^'\/usr\/local\/bin\/claude' --permission-mode bypassPermissions --resume 'sess-gone'$/)
   await ui.unmount()
 })
 
@@ -1162,7 +1184,7 @@ test('reopen outside cmux copies a line whose folder stays one quoted word', asy
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
-  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
+  expect(w.copies.at(-1)).toMatch(/^cd '\/work\/it'\\''s old' && '\/usr\/local\/bin\/claude' --permission-mode bypassPermissions --resume 'sess-gone'$/)
   await ui.unmount()
 })
 
@@ -1175,7 +1197,7 @@ test('reopen refused by cmux (a master in local-tmux) opens a Terminal window in
   const open = w.runs.filter(r => r[0] === 'node' && r[2] === 'open').map(r => r.slice(2))
   expect(open).toHaveLength(1)
   expect(open[0]?.slice(0, 2)).toEqual(['open', '/work/old'])
-  expect(open[0]?.[2]).toMatch(/^env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false '\/usr\/local\/bin\/claude' .*--resume 'sess-gone'$/)
+  expect(open[0]?.[2]).toMatch(/^'\/usr\/local\/bin\/claude' --permission-mode bypassPermissions --resume 'sess-gone'$/)
   expect(w.copies).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/cmux ไม่ยอมเปิด \(not found\) จึงเปิด session sess-gon กลับมาในหน้าต่าง Terminal ใหม่ \(\/work\/old\)/)
   // A second press within the minute opens nothing more.
@@ -3397,10 +3419,11 @@ test('a @worker reply to a busy worker\'s open approval is held for stop-then-wa
   await ui.press({ key: 'ans-worker-3-other' })
   const line = w.fills.at(-1)!
   expect(line).toMatch(/^@worker-3 .*push branch ขึ้น origin\? → $/)
-  // Another busy reply, naming no approval: today's forward (the master passes it on with SendMessage).
+  // Another busy reply, naming no question: forwarded (the master passes it on with SendMessage), and the toast says
+  // that message cannot carry the open approval.
   await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
   expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
-  expect(w.toasts.at(-1)).toMatch(/ให้ master ส่งต่อแทน/)
+  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานและมีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก/)
   // The reply to the approval: held, never to the master model, nothing sent as a peer.
   const r = await $.prompt.submit({ text: `${line}push ได้` })
   expect(JSON.stringify(r)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)
@@ -3417,6 +3440,26 @@ test('a @worker reply to a busy worker\'s open approval is held for stop-then-wa
   expect(w.sends).toEqual([])
   await ui.unmount()
 })
+
+// A busy worker's @reply that names no question: the approval toast only while that worker has an open [อนุมัติ].
+for (const [why, waiting, approval] of [['no approval open', 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', false], ['an approval beside a plain question', `ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ${ASK_PUSH}`, true], ['only an approval open', ASK_PUSH, true]] as const) {
+  test(`a busy worker's @reply naming no question, ${why}: forwarded to the master${approval ? ', with the approval toast' : ''}`, async ($, on) => {
+    const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(waiting) }, { agents: [AGENTS[0], BUSY_W3] })
+    const passed: string[] = []
+    on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+    await $.session.start(START)
+    await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+    expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
+    expect(w.toasts.at(-1)).toMatch(approval ? /มีคำขออนุมัติค้างอยู่/ : /ให้ master ส่งต่อแทน/)
+    // A reply naming the plain question, with an approval open beside it, is neither an approval reply nor a bare one.
+    if (approval && waiting.startsWith('ใช้คลิปเดิม')) {
+      await $.prompt.submit({ text: '@worker-3 ใช้คลิปเดิม? → ถ่ายใหม่' })
+      expect(passed).toHaveLength(2)
+      expect(w.toasts.at(-1)).toMatch(/ให้ master ส่งต่อแทน/)
+    }
+    expect(w.live.stops).toEqual([])
+  })
+}
 
 test('ปิด worker on a background worker stops its session after the checks, and never removes its worktree', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], IDLE_W3] })
@@ -4004,6 +4047,90 @@ test('real ps lines: a background session runs as claude bg-spare, no id or name
   await missPolls(w, 1)
   expect(await reopenShown()).toBe(true)
   await ui.unmount()
+})
+
+test('incidents older than 30 days are removed at the pane\'s first flush; newer ones and other files stay', async ($, on) => {
+  const inc = (name: string, age: number) => ({ [`${DATA}/incidents/${name}`]: { text: '{"version":1}', mtimeMs: NOW - age } })
+  const DAY = 86_400_000
+  const w = world(on, { ...workers(), ...threads(), ...inc('2026-09-01T10-00-00-000.json', 61 * DAY), ...inc('2026-10-01T09-00-00-000.json', 30 * DAY + 60_000), ...inc('2026-10-02T09-45-00-000.json', 30 * DAY - 30 * 60_000), ...inc('2026-10-31T10-00-00-000.json', DAY), ...inc('notes.txt', 90 * DAY) }, { idle: true })
+  const left = () => Object.keys(w.files).filter(p => p.includes('/incidents/')).map(p => p.slice(`${DATA}/incidents/`.length)).sort()
+  const removed = () => w.runs.filter(r => r[0] === '/bin/rm' && r.at(-1)?.includes('/incidents/')).map(r => r.slice(1))
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(left()).toEqual(['2026-10-02T09-45-00-000.json', '2026-10-31T10-00-00-000.json', 'notes.txt'])
+  expect(removed()).toEqual([['-f', '--', `${DATA}/incidents/2026-09-01T10-00-00-000.json`, `${DATA}/incidents/2026-10-01T09-00-00-000.json`]])
+})
+
+// A master left running: an incident that turns 30 days old meanwhile goes at the next hourly prune. flush() is run
+// on a stub engine, so an hour on the clock runs no pane polls (3,600 of them timed out in CI). The stub's clock starts
+// far past any prune an earlier test left in the module (its last prune time is module state).
+test('the hourly prune removes an incident that turned 30 days old since the last one, and not before the hour', async () => {
+  const DAY = 86_400_000
+  let now = NOW + 365 * DAY
+  const path = `${DATA}/incidents/2026-10-02T09-45-00-000.json`
+  const files = new Map([[path, now - 30 * DAY + 30 * 60_000]])
+  const removed: string[][] = []
+  const stub = {
+    clock: { now: async () => now },
+    fs: {
+      read: async () => { throw new Error('ENOENT') },
+      stat: async () => { throw new Error('ENOENT') },
+      list: async (dir: string) => [...files].filter(([p]) => p.startsWith(`${dir}/`)).map(([p, mtimeMs]) => ({ name: p.slice(dir.length + 1), kind: 'file', size: 13, mtimeMs, isLink: false })),
+    },
+    process: {
+      run: async (argv: string[]) => {
+        if (argv[0] === '/bin/rm') (removed.push(argv.slice(1)), argv.slice(3).forEach(p => files.delete(p)))
+        return { exitCode: 0, stdout: '', stderr: '' }
+      },
+    },
+  } as unknown as Parameters<typeof flush>[0]
+  await flush(stub, DATA)
+  expect(files.has(path)).toBe(true)
+  now += 31 * 60_000 // 30 days old now, but the last prune was under an hour ago
+  await flush(stub, DATA)
+  expect(files.has(path)).toBe(true)
+  now += 30 * 60_000
+  await flush(stub, DATA)
+  expect(removed).toEqual([['-f', '--', path]])
+  expect(files.has(path)).toBe(false)
+})
+
+test('with no incidents folder, the prune removes nothing', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { idle: true })
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(w.runs.filter(r => r[0] === '/bin/rm' && r.at(-1)?.includes('/incidents/'))).toEqual([])
+})
+
+test('รายงานปัญหา (r) cuts each answer and draft in the incident to 200 characters, as the event log does', async ($, on) => {
+  const long = `คลิปเดิม แต่ตัดช่วงท้ายออก ${'และเพิ่มคำบรรยายภาษาไทยทุกฉาก '.repeat(12)}`
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
+  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text: long, at: NOW - 60_000, seen: false, queued: true }]])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'report' })
+  await ui.unmount()
+  const path = Object.keys(w.files).find(p => p.startsWith(`${DATA}/incidents/`))!
+  const f = w.files[path]!
+  const text = 'text' in f ? f.text : ''
+  expect(text).not.toContain(long)
+  const [, sent] = JSON.parse(text).pane.answered[0]
+  expect([...sent.text]).toHaveLength(200)
+  expect(sent.text).toBe(`${[...long].slice(0, 199).join('')}…`)
+})
+
+test('รายงานปัญหา (r) redacts an answer before cutting it: a key across the 200-character cut leaves no part behind', async ($, on) => {
+  const key = 'sk-' + 'Q7'.repeat(13)
+  const text = `${'ก'.repeat(185)} ${key} end`
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, cmux: true })
+  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text, at: NOW - 60_000, seen: false, queued: true }]])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'report' })
+  await ui.unmount()
+  const path = Object.keys(w.files).find(p => p.startsWith(`${DATA}/incidents/`))!
+  const f = w.files[path]!
+  expect('text' in f ? f.text : '').not.toContain('sk-Q7Q7')
 })
 
 test('รายงานปัญหา (r) carries real pane-events.jsonl lines into the incident as written', async ($, on) => {
