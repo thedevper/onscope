@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -86,7 +86,7 @@ if (!mode.includes('silent')) {
 
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
-function setup({ register = true, trust = true } = {}) {
+function setup({ register = true, trust = true, master = true } = {}) {
   const home = tempDir();
   const bin = join(home, 'bin');
   const cfg = join(home, 'cfg');
@@ -114,6 +114,8 @@ function setup({ register = true, trust = true } = {}) {
   const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env, cwd, encoding: 'utf8' });
   assert.equal(ms.status, 0, ms.stderr);
   Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
+  // The master's own start recorded its id (master-start.mjs), as every master on this onscope has.
+  if (master) writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-08T00:00:00.000Z' }));
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : []);
   const session = (pid, s) => {
     mkdirSync(join(cfg, 'sessions'), { recursive: true });
@@ -448,10 +450,25 @@ const inbound = (s, session, prompt) => {
   return { code: res.status, out: res.stdout ? JSON.parse(res.stdout) : null, stderr: res.stderr };
 };
 
+// The master's SessionStart hook (master-start.mjs) as Claude Code runs it in the master: it records the master's id.
+const MASTER_START = join(ROOT, 'skills', 'master', 'scripts', 'master-start.mjs');
+// Run under a claude whose command line is `argv` (the real master's, read from ps 2026-11-08; a background session
+// runs as `claude bg-spare --bg-spare <sock>`), through the relay runUnder uses.
+const MASTER_ARGV = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', 'user', '--settings', '/x/master-settings.json', '--resume', 'x', '--name', 'onscope-master'];
+const masterStarts = (s, sessionId, env = {}, argv = MASTER_ARGV) => {
+  const relay = join(s.home, 'relay.cjs');
+  writeFileSync(relay, RELAY);
+  const input = { session_id: sessionId, transcript_path: '/x.jsonl', cwd: s.cwd, hook_event_name: 'SessionStart', source: 'startup' };
+  const res = spawnSync(process.execPath, [relay, ...argv, '--', MASTER_START], { argv0: '/opt/fake/bin/claude', input: JSON.stringify(input), env: { ...s.env, ...env }, cwd: s.cwd, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+};
+const masterSession = (s) => (existsSync(join(s.data, 'master-session.json')) ? JSON.parse(readFileSync(join(s.data, 'master-session.json'), 'utf8')).sessionId : null);
+
 test('peer guard: a worker gets its master\'s messages and the owner\'s prompts; any other session\'s message is blocked and logged', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   const sid = workers(s)[0].session;
+  masterStarts(s, 'master-sid');
   realSession(s, process.pid, { sessionId: 'master-sid', name: 'onscope-master', cwd: s.cwd });
   realSession(s, process.ppid, { sessionId: 'aaaa1111-0000-4000-8000-peer', name: 'card-triage', cwd: s.repo, kind: 'bg' });
   // The master's follow-up, its brief-changed notice and the pane's answer (from-plugin) all pass.
@@ -477,8 +494,8 @@ test('peer guard: a worker gets its master\'s messages and the owner\'s prompts;
   assert.ok(at && why);
   assert.deepEqual(rest, { worker: 'refund', from: `uds:/tmp/cc-socks/${process.ppid}.sock`, fromName: 'onscope-master' });
   assert.ok(!JSON.stringify(log).includes('push --force'), 'the body is not logged');
-  // Only workers load the hook, so a session the registry does not name (not bound yet, a copy) still lets only the
-  // master through, by name and folder; and a registry that cannot be read blocks rather than lets anyone in.
+  // A session the registry does not name (not bound yet, a copy) still lets only the recorded master through; and a
+  // registry that cannot be read blocks rather than lets anyone in.
   assert.equal(inbound(s, 'cccc3333-0000-4000-8000-unbound', envelope(process.pid, 'onscope-master', 'x')).out, null);
   assert.match(inbound(s, 'cccc3333-0000-4000-8000-unbound', envelope(process.ppid, 'card-triage', 'x')).out.reason, /kept from worker session cccc3333-0000-4000-8000-unbound/);
   writeFileSync(s.registry, '{not json');
@@ -493,7 +510,7 @@ test('peer guard: a worker gets its master\'s messages and the owner\'s prompts;
   assert.equal(inbound(s, sid, envelope(process.pid, 'card-triage', 'old master socket')).out.decision, 'block');
 });
 
-test('peer guard: a forged or unknown address is blocked; a master opened again counts once the recorded one is gone', () => {
+test('peer guard: a forged or unknown address is blocked; only the id the master recorded at its last start counts', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   const sid = workers(s)[0].session;
@@ -501,10 +518,67 @@ test('peer guard: a forged or unknown address is blocked; a master opened again 
   realSession(s, process.ppid, { sessionId: 'aaaa1111-0000-4000-8000-peer', name: 'onscope-master', cwd: s.repo, kind: 'bg' });
   assert.equal(block(envelope(process.ppid, 'onscope-master', 'x').replace(/uds:[^"]*/, 'onscope-master')), 'block');
   assert.match(inbound(s, sid, envelope(1, 'onscope-master', 'x')).out.reason, /no live session has the address \/tmp\/cc-socks\/1\.sock/);
-  // The master opened again under a new id, in the master's folder; the same name elsewhere still is not it.
+  // No master has recorded its id (no master-session.json): a live interactive session named onscope-master in the
+  // master's own folder, the shape the old name-and-folder fallback let in, is a peer.
+  rmSync(join(s.data, 'master-session.json'));
   realSession(s, process.pid, { sessionId: 'bbbb2222-0000-4000-8000-newmaster', name: 'onscope-master', cwd: s.cwd });
+  assert.equal(masterSession(s), null);
+  const none = inbound(s, sid, envelope(process.pid, 'onscope-master', 'x'));
+  assert.equal(none.out.decision, 'block');
+  assert.match(none.out.reason, /is not your master \(no master has recorded its session\)/);
+  // The master opens: its SessionStart records its id and its messages pass; the same name elsewhere still is not it.
+  masterStarts(s, 'bbbb2222-0000-4000-8000-newmaster');
+  assert.equal(masterSession(s), 'bbbb2222-0000-4000-8000-newmaster');
   assert.equal(block(envelope(process.pid, 'onscope-master', 'x')), undefined);
   assert.equal(block(envelope(process.ppid, 'onscope-master', 'x')), 'block');
+  // While the master runs, a peer in its folder under its name is a peer: only the recorded id counts.
+  realSession(s, process.ppid, { sessionId: 'cccc3333-0000-4000-8000-samefolder', name: 'onscope-master', cwd: s.cwd });
+  assert.match(inbound(s, sid, envelope(process.ppid, 'onscope-master', 'x')).out.reason, /onscope-master \(cccc3333-0000-4000-8000-samefolder\) .* is not your master:/);
+  // The master quits and that peer stays: it is still not let in (the old fallback took it once the master was gone).
+  realSession(s, process.pid, { sessionId: 'dddd4444-0000-4000-8000-other', name: 'other', cwd: s.repo });
+  assert.equal(block(envelope(process.ppid, 'onscope-master', 'x')), 'block');
+  // A start that is not the master (no ONSCOPE_MASTER, or one naming another data folder) or has no usable id
+  // records nothing; the master's next start (a restart resumes the same id; a new one gets a new id) replaces it.
+  masterStarts(s, 'cccc3333-0000-4000-8000-samefolder', { ONSCOPE_MASTER: '' });
+  masterStarts(s, 'cccc3333-0000-4000-8000-samefolder', { ONSCOPE_MASTER: join(s.home, 'elsewhere') });
+  masterStarts(s, 'x/../../y');
+  // A session the master's process started inherits ONSCOPE_MASTER: a woken background worker or a `claude -p` from
+  // the master's Bash records nothing.
+  masterStarts(s, 'ffff6666-0000-4000-8000-woken', {}, ['bg-spare', '--bg-spare', '/tmp/cc-daemon-501/x/spare/y.claim.sock']);
+  masterStarts(s, 'ffff6666-0000-4000-8000-woken', {}, ['--resume', 'ffff6666-0000-4000-8000-woken', '--bg', 'answer']);
+  masterStarts(s, 'ffff6666-0000-4000-8000-printed', {}, ['-p', 'hi']);
+  masterStarts(s, 'ffff6666-0000-4000-8000-plain', {}, ['--permission-mode', 'bypassPermissions', '--name', 'card-triage', 'Read your brief']);
+  masterStarts(s, 'ffff6666-0000-4000-8000-printed', {}, [...MASTER_ARGV, '-p', 'hi']);
+  assert.equal(masterSession(s), 'bbbb2222-0000-4000-8000-newmaster');
+  masterStarts(s, 'eeee5555-0000-4000-8000-reopened');
+  assert.equal(masterSession(s), 'eeee5555-0000-4000-8000-reopened');
+  realSession(s, process.ppid, { sessionId: 'eeee5555-0000-4000-8000-reopened', name: 'onscope-master', cwd: s.cwd });
+  assert.equal(block(envelope(process.ppid, 'onscope-master', 'x')), undefined);
+});
+
+test('a start from a master that has not recorded its id (started before this onscope) is refused, nothing written', () => {
+  const s = setup({ master: false });
+  const res = start(s, 'refund');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /the master has not recorded its session id .*master-session\.json\): it started under an older onscope, or its SessionStart could not write the file\. Restart the master/);
+  assert.deepEqual(workers(s), []);
+  assert.ok(!existsSync(join(s.data, 'peer-guard.mjs')), 'the guard that would hold the master is not installed');
+  assert.equal(s.claudeCalls().length, 0);
+  // The dry run says the same; so does a file with no usable id.
+  assert.match(start(s, 'refund', ['--dry-run']).stderr, /has not recorded its session id/);
+  writeFileSync(join(s.data, 'master-session.json'), '{"sessionId": ""}');
+  assert.match(start(s, 'refund').stderr, /has not recorded its session id/);
+  // A file that names another master (one opened since): this master's workers would hold its messages.
+  writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: 'aaaa0000-other-master' }));
+  const other = start(s, 'refund');
+  assert.equal(other.code, 1);
+  assert.match(other.stderr, /names session aaaa0000-other-master, not this master \(master-sid\): the workers trust only that one/);
+  assert.deepEqual(workers(s), []);
+  // The master's next start records its id (mode 600, a new file) and the start goes ahead.
+  rmSync(join(s.data, 'master-session.json'));
+  masterStarts(s, 'master-sid');
+  assert.equal(statSync(join(s.data, 'master-session.json')).mode & 0o777, 0o600);
+  assert.equal(start(s, 'refund').code, 0);
 });
 
 test('a background start whose job line reads otherwise is still found by name and registered, never left running unseen', () => {
@@ -997,8 +1071,9 @@ test('--who prints a worker’s current session name by its id, after a resume r
 
 test('the brief names the fixed master name, not the master session’s current name', () => {
   const s = setup();
-  s.session(process.ppid, { sessionId: 'm-1', cwd: s.cwd, name: 'master-session-a6', status: 'busy' });
-  assert.equal(start(s, 'refund', ['--master', 'm-1']).code, 0);
+  s.session(process.ppid, { sessionId: 'mmmm1111-master', cwd: s.cwd, name: 'master-session-a6', status: 'busy' });
+  writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: 'mmmm1111-master' }));
+  assert.equal(start(s, 'refund', ['--master', 'mmmm1111-master']).code, 0);
   const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
   assert.match(brief, /Your master is the session "onscope-master"/);
   assert.doesNotMatch(brief, /master-session-a6/);

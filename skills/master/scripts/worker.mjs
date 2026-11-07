@@ -542,6 +542,21 @@ if (!trusted) {
   fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. ${next} Then start the worker again`);
 }
 
+// Every worker's guard is the one copy a start writes, and the new one trusts only the id the master recorded at its
+// own start: a master still running from before that (an onscope update, no restart since) would have every worker
+// hold its messages. One that names another session (a master opened since) would have them hold this one's.
+{
+  const file = join(D, 'master-session.json');
+  let recorded;
+  try {
+    recorded = readJson(file)?.sessionId;
+  } catch {}
+  if (typeof recorded !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(recorded)) {
+    fail(`the master has not recorded its session id (${file}): it started under an older onscope, or its SessionStart could not write the file. Restart the master (restart.mjs --self, or quit it and open it again), then start ${o.name} again`);
+  }
+  if (o.master && o.master !== recorded) fail(`${file} names session ${recorded}, not this master (${o.master}): the workers trust only that one. Restart this master so it records itself, or start ${o.name} from that one`);
+}
+
 if (o['dry-run']) {
   process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, brief, entry }, null, 2) + '\n');
   process.exit(0);

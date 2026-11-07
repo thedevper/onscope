@@ -44,9 +44,8 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
     // peer-guard as a start installs it: <config>/onscope/peer-guard.mjs, its config folder the parent.
     mkdirSync(join(cfg, 'onscope'));
     copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), join(cfg, 'onscope', 'peer-guard.mjs'));
-    writeFileSync(join(cfg, 'onscope', 'master-settings.json'), JSON.stringify({ env: { ONSCOPE_CWD: cfg } }));
     const { fromMaster } = await import(pathToFileURL(join(cfg, 'onscope', 'peer-guard.mjs')).href);
-    const guardSees = (pid) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`, { master: 'm' }).why);
+    const guardSees = (pid) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`).why);
     const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended };
     for (const [id, pid] of Object.entries(files)) assert.equal(guardSees(pid), lib.includes(id), id);
   } finally {

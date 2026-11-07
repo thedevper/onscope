@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, writeSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
-import { readStdin } from '../../../scripts/lib/io.mjs';
+import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 
@@ -80,6 +80,23 @@ try {
   if (process.env.ONSCOPE_CLAIM) (await import('./registry.mjs')).claimWorker(input);
 } catch (err) {
   process.stderr.write(`onscope claim: ${err.message}\n`);
+}
+// The master records its own session id at every start: the one sender a worker's peer guard trusts
+// (docs/formats.md, master-session.json). Only from the claude a master start line runs (`--name onscope-master`,
+// scripts/lib/master.mjs), in the foreground: a session the master's process starts inherits ONSCOPE_MASTER (workers
+// woken from the pane got the master page, 2026-11-06), and one recording its id would lock the master out. Seen in
+// ps 2026-11-08: background sessions run as `claude bg-spare --bg-spare …`, or with plain flags and their own --name.
+const MASTER_ID = /^[A-Za-z0-9-]{8,64}$/;
+try {
+  const D = dataDir();
+  const argv = process.env.ONSCOPE_MASTER ? claudeArgv() : [];
+  const named = argv.some((a, i) => a === '--name' && argv[i + 1] === 'onscope-master');
+  const foreground = named && !argv.some((a) => a === 'bg-spare' || a.startsWith('--bg') || a === '-p' || a === '--print');
+  if (foreground && real(process.env.ONSCOPE_MASTER) === real(D) && MASTER_ID.test(input.session_id ?? '')) {
+    writeJsonAtomic(join(D, 'master-session.json'), { sessionId: input.session_id, at: new Date().toISOString() });
+  }
+} catch (err) {
+  process.stderr.write(`onscope master-session: ${err.message}\n`);
 }
 const parts = [];
 // A master session (ONSCOPE_MASTER, set only by the master settings) gets the master page and the repos
