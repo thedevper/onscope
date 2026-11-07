@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { alive } from './sessions.mjs';
 
 const readOr = (file, fallback = null) => {
   try {
@@ -19,17 +20,8 @@ export const mtime = (file) => {
   }
 };
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A holder is gone when its pid is not a live process (or the body names no pid).
-export const gone = (body) => {
-  const pid = Number(String(body).split(' ')[0]);
-  if (!Number.isInteger(pid) || pid <= 0) return true;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (err) {
-    return err.code === 'ESRCH';
-  }
-};
+// A holder is gone when its pid is not a live process (sessions.mjs alive), or the body names no pid.
+export const gone = (body) => !alive(Number(String(body).split(' ')[0]));
 
 // Create `path` holding `body` atomically (link of a full temp file), so a reader never sees it empty.
 export function create(path, body) {

@@ -32,6 +32,8 @@ import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
+import { liveSessions, quiet, sameDir, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 
@@ -154,8 +156,6 @@ const ownsOf = (v) => {
   if (!s.split(/[\s,]+/).some(pathy)) fail(`--owns "${s.slice(0, 80)}" names no files: give globs such as "src/**" or "/abs/repo/**" (prose alone is not checked)`);
   return s;
 };
-// Threads are ids "thread:<name>"; a bare name is the same thread.
-const threadId = (t) => (t.startsWith('thread:') ? t : `thread:${t}`);
 // The brief from brief.md. A "**Done-check:** {{check}}." or "**Out of scope:** {{outOfScope}}." part
 // whose value is not given is left out, and so is the line when nothing else is on it: each is printed
 // only when known.
@@ -174,14 +174,7 @@ const APP_DEPS = ['next', 'react', 'vue', 'svelte', 'astro', 'electron', 'expres
 const MONO = ['apps', 'packages', 'services'];
 const MANIFESTS = ['go.mod', 'package.json', 'pubspec.yaml'];
 const MIGRATIONS = ['migrations', 'db/migrations', 'prisma/migrations', 'supabase/migrations', 'drizzle'];
-// A file or folder that cannot be read counts as not there: a brief is never held up by it.
-const quiet = (f, empty) => {
-  try {
-    return f() ?? empty;
-  } catch {
-    return empty;
-  }
-};
+// A file or folder that cannot be read counts as not there (quiet): a brief is never held up by it.
 const isDir = (p) => quiet(() => statSync(p).isDirectory(), false);
 const skillDirs = (dir) => quiet(() => readdirSync(dir).filter((n) => existsSync(join(dir, n, 'SKILL.md'))), []);
 function fitSkills(repoDir) {
@@ -278,37 +271,21 @@ const registeredRepos = () => (readJson(join(D, 'broker.json'))?.repos ?? []).fl
   }
 });
 
-// Live interactive and background sessions (Claude Code's CFG/sessions/<pid>.json, kind "interactive" or
-// "bg"; a background one also records its short jobId), newest first. A file whose process is gone is skipped.
-function liveSessions() {
-  const dir = join(CFG, 'sessions');
-  const alive = (pid) => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      return err.code === 'EPERM';
-    }
-  };
-  return (existsSync(dir) ? readdirSync(dir) : []).filter((f) => f.endsWith('.json')).flatMap((f) => {
-    const s = readJson(join(dir, f));
-    return s?.sessionId && (s.kind === 'interactive' || s.kind === 'bg') && Number.isInteger(s.pid) && alive(s.pid) ? [s] : [];
-  }).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-}
 // Who holds `thread`, other than worker `except` ({ who, worker? }): a registered worker on it while it lives (its
 // session runs, or is still null: its start is under way or was cut off), else the map's owner of the thread when that
 // is the master or any live session. A second worker on a held thread could only add notes and its questions never
 // reached the pane (2026-11-05); one on the master's umbrella thread took it over, and the master's Next was lost (2026-11-06).
 function holderOf(thread, except, workers = readRegistry().workers ?? []) {
-  const on = workers.filter((w) => w.name !== except && w.thread && threadId(w.thread) === thread);
   let live;
-  const sessions = () => (live ??= liveSessions()); // read only when a worker or a map owner is on the thread
-  const w = on.length ? workerHolder(on, sessions()) : undefined;
-  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet: --bind or --end it'})` };
+  const sessions = () => (live ??= liveSessions(CFG)); // read only when a worker or a map owner is on the thread
   const owner = mapOwner(thread);
   const mine = workers.find((x) => x.name === except)?.session;
-  if (!owner || (mine && sessionSlug(mine) === owner)) return undefined;
-  const s = sessions().find((x) => sessionSlug(x.sessionId) === owner);
+  const theirs = owner && !(mine && sessionSlug(mine) === owner); // a map owner that is not worker `except` itself
+  const h = threadHolder(thread, { workers, except: (x) => x.name === except, isOwner: theirs ? (x) => sessionSlug(x.sessionId) === owner : undefined, live: sessions });
+  const w = h?.worker;
+  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet: --bind or --end it'})` };
+  if (!theirs) return undefined;
+  const s = h?.session;
   // The master: the --master session (it runs this start), or a live one a worker records as its master or named as
   // the master is (--rethread has no --master). An ended master holds nothing.
   if ((o.master && sessionSlug(o.master) === owner) || (s && (s.name === MASTER_NAME || workers.some((x) => x.master && sessionSlug(x.master) === owner)))) return { who: `the master (session ${owner}${s?.name ? `, ${s.name}` : ''})` };
@@ -325,12 +302,6 @@ function mapOwner(thread) {
   }
   return '';
 }
-function workerHolder(on, live) {
-  // A session resumed under a new id (an old terminal worker) is still known by its worktree.
-  // A background worker with its session holds it while stopped too: it is stopped between answers by design, and its
-  // next answer wakes it on that same thread.
-  return on.find((w) => !w.session || (w.kind === 'bg' && w.session) || live.some((s) => s.sessionId === w.session || (w.worktree && s.cwd && sameDir(s.cwd, real(w.worktree)))));
-}
 // One line: the holder, and the way out (`way`).
 const held = (thread, h, way) => `${thread} is held by ${h.who}; a second session there could only add notes, and its questions would never reach the pane. ${way}${h.worker ? `, or move ${h.worker.name} with --rethread ${h.worker.name} --thread <thread>` : ''}`;
 
@@ -339,13 +310,6 @@ const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} ano
 // The brief's Thread line: the id, then its parent when it has one (--rethread keeps what follows the id).
 const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, read that too)` : thread);
 
-const sameDir = (a, b) => {
-  try {
-    return realpathSync.native(a) === b;
-  } catch {
-    return false;
-  }
-};
 
 try {
   if (o['master-settings']) {
@@ -358,7 +322,7 @@ try {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.end);
-    const bgOf = () => (w?.kind === 'bg' && w.session ? liveSessions().find((s) => s.sessionId === w.session && s.kind === 'bg') : undefined);
+    const bgOf = () => (w?.kind === 'bg' && w.session ? liveSessions(CFG).find((s) => s.sessionId === w.session && s.kind === 'bg') : undefined);
     const run = bgOf();
     if (run) {
       const stop = spawnSync(which('claude'), ['stop', run.jobId || w.session.slice(0, 8)], { encoding: 'utf8', timeout: 15000 });
@@ -397,7 +361,7 @@ try {
     // a worker reached a stale master name). The master looks a worker up by id before SendMessage.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.who);
     if (!w) fail(`no worker named ${o.who}`);
-    const live = liveSessions();
+    const live = liveSessions(CFG);
     const s = w.session && live.find((x) => x.sessionId === w.session);
     if (!s) fail(`worker ${o.who} has no live session${w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
     // Another live session with the same name makes SendMessage to that name ambiguous (owner 2026-11-03:
@@ -415,7 +379,7 @@ try {
     const ws = o.rebrief === 'all' ? all : all.filter((w) => w.name === o.rebrief);
     if (!ws.length) fail(`no worker named ${o.rebrief}`);
     const template = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
-    const live = liveSessions();
+    const live = liveSessions(CFG);
     for (const w of ws) {
       const file = w.brief || join(D, 'briefs', `${w.name}.md`);
       const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
@@ -459,7 +423,7 @@ try {
     // Only the thread id changes: a brief may say more on that line (a parent thread to read too).
     const brief = w.thread ? old.replace(`**Thread:** ${w.thread}`, () => `**Thread:** ${thread}`) : old;
     if (brief !== old) writeFileSync(file, brief, { mode: 0o600 });
-    const s = w.session && liveSessions().find((x) => x.sessionId === w.session);
+    const s = w.session && liveSessions(CFG).find((x) => x.sessionId === w.session);
     const say = `Your onscope thread is now ${thread}${was ? `, not ${was}` : ''}: only a thread's owner reaches the owner's pane. Read ${file} again. Write your destination, Next, decisions and every open question to ${thread} now, through the onscope map skill, then carry on; your work and destination stay as they are.`;
     process.stdout.write(`${w.name} moved to ${thread}${brief !== old ? '; its brief says so' : `; its brief (${file}) has no Thread line to change`}. ${s ? `Send with SendMessage to "${s.name}": ${say}` : `It has no live session; when it resumes, send it: ${say}`}\n`);
     process.exit(0);
@@ -469,7 +433,7 @@ try {
     // a worker showed as not running). Bind it to the live session of the same name in its folder.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.bind);
     if (!w) fail(`no worker named ${o.bind}`);
-    const live = liveSessions().filter((s) => s.name === o.bind && [w.worktree, w.repoPath].some((d) => d && sameDir(s.cwd, real(d))));
+    const live = liveSessions(CFG).filter((s) => s.name === o.bind && [w.worktree, w.repoPath].some((d) => d && sameDir(s.cwd, d)));
     if (live.length !== 1) fail(live.length ? `${live.length} live sessions are named ${o.bind} in its folder; bind by hand` : `no live session named ${o.bind} in ${w.worktree ?? w.repoPath}`);
     const [s] = live;
     updateRegistry((ws) => ws.map((x) => (x.name === o.bind && x.started === w.started ? { ...x, session: s.sessionId } : x)));
@@ -486,6 +450,9 @@ try {
     for (const k of ['repo', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
     if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
+    // The branch follows the git skill's rule. The name is also the worker's, which holds no dot (docs/formats.md).
+    o.branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
+    if (!branchOk(o.branch)) fail(`--name makes the branch ${o.branch}, which the git skill's branch rule refuses (no doubled or trailing -)`);
     if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
     o.owns = ownsOf(o.owns);
     // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
@@ -527,7 +494,7 @@ const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]
 const TRUST_NAME = 'onscope-trust';
 function openTrust() {
   // One is open already (a second start, or --trust again before the owner answered it): no second window.
-  const open = liveSessions().find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
+  const open = liveSessions(CFG).find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
   if (open) return `a Claude Code session is open in ${repo} already (${TRUST_NAME}, pid ${open.pid}): the owner accepts its trust dialog there, then quits it (/exit).`;
   const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]));
   return where
@@ -541,7 +508,7 @@ if (o.trust !== undefined) {
 
 // Every worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it.
-const branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
+const branch = o.branch;
 const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
@@ -658,7 +625,7 @@ try {
   for (let i = 0; i < tries && !found; i++) {
     if (i) await new Promise((r) => setTimeout(r, 500)); // async: a signal is handled while it waits
     // A background session's id starts with its job id (claude agents --json: id d9227961, sessionId d9227961-…).
-    found = liveSessions().find((s) => s.name === o.name && s.kind === 'bg' && (job ? s.sessionId.startsWith(job) : (s.startedAt ?? 0) >= runStart - 2000));
+    found = liveSessions(CFG).find((s) => s.name === o.name && s.kind === 'bg' && (job ? s.sessionId.startsWith(job) : (s.startedAt ?? 0) >= runStart - 2000));
   }
   if (!found) {
     drop();

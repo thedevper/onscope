@@ -572,6 +572,10 @@ test('--type picks the branch prefix of the git standard; anything else is refus
   const bad = start(s, 'docs-x', ['--type', 'docs']);
   assert.equal(bad.code, 1);
   assert.match(bad.stderr, /--type must be feat, fix, hotfix, release or chore/);
+  // The branch is held to the git skill's rule (skills/git/branch.mjs): a doubled or trailing dash is refused.
+  for (const name of ['x--y', 'x-']) assert.match(start(s, name, ['--type', 'fix']).stderr, new RegExp(`the branch fix/${name}, which the git skill's branch rule refuses`), name);
+  const fine = start(s, 'v2-crash', ['--type', 'hotfix', '--thread', 'shop-demo/v2']);
+  assert.equal(fine.code, 0, fine.stderr);
 });
 
 test('two workers in the same repo each get their own worktree', () => {
