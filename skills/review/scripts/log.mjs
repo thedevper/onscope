@@ -21,14 +21,19 @@ const CHECKS = ['destination', 'test-hygiene', 'least-code', 'truthful-report', 
 const SIMPLIFY_KINDS = ['altitude', 'efficiency', 'reuse', 'simplification'];
 const ALIASES = { 'real-data-assumptions': 'real-data-assumption', 'real-data': 'real-data-assumption',
   'bug-on-the-way': 'bugs-on-the-way', bugs: 'bugs-on-the-way', bug: 'bugs-on-the-way' };
-const asCheck = (check, kind) => {
+// Each part of a kind is cut to CUT chars, so a joined 'check / kind' runs to JOINED. summary reads
+// a row add wrote (a fixed check name) with cut = JOINED: cutting its kind to CUT again would fold
+// different kinds into one key.
+const CUT = 80;
+const JOINED = 2 * CUT + 3;
+const asCheck = (check, kind, cut = CUT) => {
   [check, kind] = [check.trim(), kind.trim()];
-  const key = check.toLowerCase().replace(/[\s_]+/g, '-').replace(/^lens:/, '');
+  const key = check.toLowerCase().replace(/^lens\s*:\s*/, '').replace(/^simplify\s*:\s*/, 'simplify-').replace(/[\s_]+/g, '-');
   const simplified = SIMPLIFY_KINDS.includes(key) ? key : /^simplify-(.+)$/.exec(key)?.[1];
-  if (simplified) return { check: 'simplify', kind: [simplified.slice(0, 80), kind.slice(0, 80)].filter(Boolean).join(' / '), known: true };
+  if (simplified) return { check: 'simplify', kind: [simplified.slice(0, CUT), kind.slice(0, CUT)].filter(Boolean).join(' / '), known: true };
   const name = Object.hasOwn(ALIASES, key) ? ALIASES[key] : key;
-  if (CHECKS.includes(name)) return { check: name, kind: kind.slice(0, 80), known: true };
-  return { check: 'other', kind: [check.slice(0, 80), kind.slice(0, 80)].filter(Boolean).join(' / ') };
+  if (CHECKS.includes(name)) return { check: name, kind: kind.slice(0, cut), known: true };
+  return { check: 'other', kind: [check.slice(0, CUT), kind.slice(0, CUT)].filter(Boolean).join(' / ') };
 };
 const file = join(dataDir(), 'review-log.jsonl');
 let parsed;
@@ -140,7 +145,8 @@ function summary() {
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);
-    const { check, kind } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '');
+    const { check, kind: given } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '', CHECKS.includes(r.check) ? JOINED : CUT);
+    const kind = given.toLowerCase(); // the log keeps the text as given; the count folds case
     checks[check] ??= { ...counts(), kinds: Object.create(null) };
     const bump = (c) => {
       c[r.outcome]++;

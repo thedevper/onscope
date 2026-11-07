@@ -16,6 +16,7 @@ function setup() {
 
 const add = (env, args, findings) => run(LOG, { args: ['add', ...args], env, input: JSON.stringify(findings) });
 const lines = (file) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const summarize = (env) => JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
 
 test('add writes one JSONL line per finding with the fixed schema', () => {
   const { env, file } = setup();
@@ -226,6 +227,53 @@ test('old names that clearly mean one check read under it: simplify categories k
   const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'altitude', finding: 'new line, old name', outcome: 'dismissed' }]);
   assert.equal(res.stderr, '');
   assert.deepEqual([lines(file).at(-1).check, lines(file).at(-1).kind], ['simplify', 'altitude']);
+});
+
+test('summary keeps a joined kind add wrote whole: two long free-text checks with different kinds stay apart', () => {
+  const { env, file } = setup();
+  const long = 'x'.repeat(100);
+  assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: long, kind: 'a', finding: 'f', outcome: 'fixed' },
+    { check: long, kind: 'b', finding: 'g', outcome: 'fixed' },
+    { check: 'simplify', kind: 'z'.repeat(100), finding: 'h', outcome: 'fixed' },
+    { check: 'reuse', kind: 'y'.repeat(100), finding: 'i', outcome: 'fixed' },
+  ]).code, 0);
+  const stored = lines(file).map((r) => r.kind);
+  const s = summarize(env);
+  assert.deepEqual(Object.keys(s.checks.other.kinds), stored.slice(0, 2));
+  assert.deepEqual(Object.keys(s.checks.simplify.kinds), stored.slice(2));
+});
+
+test('a lens: or Simplify: prefix with a space still names the check', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'lens: guards', finding: 'f', outcome: 'fixed' },
+    { check: 'Lens:  Least code', finding: 'f', outcome: 'fixed' },
+    { check: 'Simplify: reuse', finding: 'f', outcome: 'fixed' },
+  ]);
+  assert.equal(res.stderr, '');
+  assert.deepEqual(lines(file).map((r) => [r.check, r.kind]), [['guards', undefined], ['least-code', undefined], ['simplify', 'reuse']]);
+  writeFileSync(file, ['lens: guards', 'Simplify: Reuse'].map((check) => JSON.stringify({ date: '2026-11-05T10:00:00.000+07:00', repo: 'r', depth: 1, check, finding: 'f', outcome: 'fixed' })).join('\n') + '\n');
+  const s = summarize(env);
+  assert.deepEqual(Object.keys(s.checks), ['guards', 'simplify']);
+  assert.deepEqual(Object.keys(s.checks.simplify.kinds), ['reuse']);
+});
+
+test('kinds fold case: Race and race count once, under other and a fixed check, old lines and new', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, [['Race', null], ['other', 'Race'], ['guards', 'Race']].map(([check, kind]) => JSON.stringify({ date: '2026-11-05T10:00:00.000+07:00', repo: 'r', depth: 1, check, ...(kind && { kind }), finding: 'f', outcome: 'fixed' })).join('\n') + '\n');
+  assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'race', finding: 'f', outcome: 'fixed' },
+    { check: 'other', kind: 'RACE', finding: 'f', outcome: 'fixed' },
+    { check: 'guards', kind: 'race', finding: 'f', outcome: 'fixed' },
+  ]).code, 0);
+  assert.deepEqual(lines(file).slice(3).map((r) => r.kind), ['race', 'RACE', 'race'], 'the log keeps the text as given');
+  const s = summarize(env);
+  assert.deepEqual(Object.keys(s.checks.other.kinds), ['race']);
+  assert.equal(s.checks.other.kinds.race.fixed, 4);
+  assert.deepEqual(Object.keys(s.checks.guards.kinds), ['race']);
+  assert.equal(s.checks.guards.kinds.race.fixed, 2);
 });
 
 test('summary with no log yet reports zero', () => {
