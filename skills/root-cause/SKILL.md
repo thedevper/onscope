@@ -1,6 +1,6 @@
 ---
 name: root-cause
-description: Find why something is broken before changing it - a failing or flaky test, an error, a crash, wrong output, a race. No fix until a probe shows the cause. Use for a bug or fix card; หาสาเหตุ, แก้บั๊ก, เทสต์พังบ้างไม่พังบ้าง.
+description: Use whenever the task is a bug to fix - a flaky test (fails on some runs or only alongside others), an error or crash, wrong output, a race, a bug report, a request to get a red test green. Shows the cause with a probe before any change; แก้บั๊ก, เทสต์พังบ้างไม่พังบ้าง, หาสาเหตุ.
 ---
 
 # root-cause
