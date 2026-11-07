@@ -2,13 +2,13 @@
 // The master's own start (worker claim, master page, master settings notes) is its own SessionStart entry,
 // skills/master/scripts/master-start.mjs: this core hook imports nothing of the master.
 // With --subagent (the SubagentStart hook) it prints only the short subagent block: no memory or scan.
-// It reads and never writes (domain-map-examples.md). A broken memory file, or a memory scan past its
-// deadline, never stops the rules: the memory part is skipped instead.
-import { spawn } from 'node:child_process';
-import { readFileSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
-import { readStdin } from './lib/io.mjs';
-import { pluginRoot } from './lib/paths.mjs';
+// Memory it reads and never writes (domain-map-examples.md); its one write is the daily version-check cache. A broken
+// memory file, or a memory scan past its deadline, never stops the rules: the memory part is skipped instead.
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { readStdin, writeJsonAtomic } from './lib/io.mjs';
+import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
 
@@ -81,12 +81,59 @@ function resume({ cwd, session_id }) {
   return S.memoryBlock(top, body, end, RESUME_MAX);
 }
 
+// One line when the installed onscope (<config>/plugins/cache/<marketplace>/<plugin>/<version>, its plugin.json) is older
+// than the newest release tag on the marketplace's remote (known_marketplaces.json: a github repo or a git url). The local
+// clone is no use: it refreshes only with the plugin, so a machine that never updates never sees a newer one. The tags
+// come from one `git ls-remote --tags` at most once a day (3 s, no prompt), cached in D with its time; any failure says
+// nothing, and a failed call is cached too, so a machine offline does not retry each session.
+const semver = (s) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(s)?.slice(1).map(Number);
+const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
+function remoteTags(url) {
+  const file = join(dataDir(), 'version-check.json');
+  let old;
+  try { old = json(file); } catch {}
+  const age = Date.now() - old?.at;
+  if (old?.url === url && age >= 0 && age < 864e5) return Array.isArray(old.tags) ? old.tags : [];
+  // No prompt: no terminal, no credential window (the user's own helper still answers: a private repo needs it), and a
+  // stuck ssh ends at the timeout. Run in D, not the user's repo, so its config never redirects the call; "--": git
+  // refuses a url that reads as an option.
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+  mkdirSync(dataDir(), { recursive: true });
+  const res = spawnSync('git', ['ls-remote', '--tags', '--', url], { cwd: dataDir(), timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env });
+  const tags = res.status === 0 ? [...res.stdout.matchAll(/\trefs\/tags\/(v?\d+\.\d+\.\d+)$/gm)].map((m) => m[1]) : null;
+  try { writeJsonAtomic(file, { url, at: Date.now(), tags }); } catch {}
+  return tags ?? [];
+}
+function versionLine() {
+  const root = pluginRoot();
+  const plugins = join(configDir(), 'plugins');
+  if (real(dirname(dirname(dirname(root)))) !== real(join(plugins, 'cache'))) return '';
+  const [market, name] = [basename(dirname(dirname(root))), basename(dirname(root))];
+  const have = semver(json(root, '.claude-plugin', 'plugin.json').version);
+  const { source: src, installLocation: clone } = json(plugins, 'known_marketplaces.json')[market] ?? {};
+  const url = src?.source === 'github' && /^[\w.-]+\/[\w.-]+$/.test(src.repo) ? `https://github.com/${src.repo}.git` : src?.source === 'git' ? src.url : undefined;
+  if (!have || typeof url !== 'string' || typeof clone !== 'string') return '';
+  // The repo's tags are this plugin's releases only when the plugin is the repo itself (source "./"), not one of many.
+  if (!/^\.\/?$/.test(json(clone, '.claude-plugin', 'marketplace.json').plugins?.find((p) => p?.name === name)?.source)) return '';
+  const behind = remoteTags(url).map(semver).filter((v) => v && cmp(v, have) > 0).sort(cmp);
+  if (!behind.length) return '';
+  const n = behind.length;
+  return `onscope ${have.join('.')} is installed; its marketplace has ${behind.at(-1).join('.')} (${n} release${n === 1 ? '' : 's'} behind). Tell the user in one line, once, in their language: say "update onscope" and Claude runs \`claude plugin marketplace update ${market} && claude plugin update ${name}@${market}\`, then /restart.`;
+}
+
 const input = await readStdin();
 const rules = readFileSync(join(pluginRoot(), 'rules', 'rules.md'), 'utf8').trim();
 let context = `onscope rules for this session. The user's own CLAUDE.md and messages win where they conflict.\n\n${rules}`;
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;
+} catch {}
+// After the memory part, so a slow remote never eats its deadline. Once per session: a resumed or compacted session
+// already saw it; a worker (ONSCOPE_CLAIM) leaves it to its master.
+try {
+  const line = ['resume', 'compact'].includes(input.source) || process.env.ONSCOPE_CLAIM ? '' : versionLine();
+  if (line) context += `\n\n${line}`;
 } catch {}
 // The code importer runs detached and silent, only for a folder bound to a domain; it never delays the hook.
 try {

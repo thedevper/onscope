@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -89,4 +90,80 @@ test('--subagent prints only the six-line subagent block: no rules page, no memo
   assert.match(lines[3], /^- Least code, with its floor: .*\(rule 6a\)$/);
   assert.match(lines[4], /^- Green from a changed test .*fails: .*leave the test and report the conflict\.$/);
   assert.equal(lines[5], '- Your last message is your result.');
+});
+
+// A real-shape install: <config>/plugins/cache/<marketplace>/<plugin>/<version> holding the rules page and plugin.json
+// (the hook itself runs from this repo), and known_marketplaces.json naming the marketplace's remote: here a local git
+// repo by a file:// git url, so `git ls-remote --tags` runs for real with no network.
+// The user's own git config stays out (a signed-tag setting would turn every `git tag` into a signed one).
+const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const git = (cwd, ...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd, stdio: 'ignore', env: gitEnv }).status, 0, a.join(' '));
+function installed({ version = '0.3.5', tags = [], annotated = [], remote = true, entry, source = './' } = {}) {
+  const home = tempDir();
+  const cfg = join(home, 'config');
+  const root = join(cfg, 'plugins', 'cache', 'mk', 'onscope', version);
+  mkdirSync(join(root, '.claude-plugin'), { recursive: true });
+  mkdirSync(join(root, 'rules'));
+  writeFileSync(join(root, 'rules', 'rules.md'), rules);
+  writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'onscope', version }));
+  const repo = join(home, 'remote');
+  if (remote) {
+    mkdirSync(repo);
+    git(repo, 'init', '-q');
+    git(repo, 'commit', '-q', '--allow-empty', '-m', 'x');
+    for (const t of tags) git(repo, 'tag', t);
+    for (const t of annotated) git(repo, 'tag', '-a', t, '-m', t);
+  }
+  // The local clone Claude Code keeps: only its marketplace.json is read, to see that onscope is the repo itself.
+  const loc = join(cfg, 'plugins', 'marketplaces', 'mk');
+  mkdirSync(join(loc, '.claude-plugin'), { recursive: true });
+  writeFileSync(join(loc, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: 'mk', plugins: [{ name: 'rodu', source: { source: 'github', repo: 'o/rodu' } }, { name: 'onscope', source }] }));
+  writeFileSync(join(cfg, 'plugins', 'known_marketplaces.json'), entry ?? JSON.stringify({ mk: { source: { source: 'git', url: `file://${repo}` }, installLocation: loc } }));
+  const start = (source = 'startup', { pluginRoot = root, env = {} } = {}) => {
+    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: pluginRoot, ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's1' }) });
+    check(res);
+    return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  };
+  return { start, repo, cache: join(cfg, 'onscope', 'version-check.json') };
+}
+const warn = /onscope (\S+) is installed; its marketplace has (\S+) \((\d+) releases? behind\)\..*claude plugin marketplace update mk && claude plugin update onscope@mk/;
+const RELEASES = ['v0.3.4', 'v0.3.5', 'v0.3.6', 'v0.3.7', 'v0.3.8', 'v0.3.9', 'v0.3.10', 'v0.3.11', 'v0.3.12'];
+
+test('a newer tag on the remote adds one line with the releases behind and what to say, once per session', () => {
+  const { start } = installed({ tags: [...RELEASES, 'not-a-release'], annotated: ['v0.3.13'] });
+  const ctx = start();
+  const m = warn.exec(ctx);
+  assert.ok(m, ctx);
+  assert.deepEqual(m.slice(1), ['0.3.5', '0.3.13', '8']);
+  const lines = ctx.split('\n').filter((l) => l.includes('is installed;'));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], warn, 'the whole warning is one line');
+  assert.match(start('clear'), warn);
+  for (const s of ['resume', 'compact']) assert.doesNotMatch(start(s), warn, s);
+  assert.doesNotMatch(start('startup', { env: { ONSCOPE_CLAIM: 'w1' } }), warn, 'a worker leaves it to its master');
+  assert.doesNotMatch(start('startup', { pluginRoot: ROOT }), /is installed;/, 'a dev copy outside the plugin cache');
+});
+
+test('the remote is asked at most once a day: the cached tags answer until the day is over, a failure is cached too', () => {
+  const { start, repo, cache } = installed({ tags: ['v0.3.6'] });
+  assert.match(start(), warn);
+  const first = JSON.parse(readFileSync(cache, 'utf8'));
+  assert.deepEqual(first.tags, ['v0.3.6']);
+  rmSync(repo, { recursive: true, force: true });
+  assert.match(start(), warn, 'answered from the cache, no second call');
+  writeFileSync(cache, JSON.stringify({ ...first, at: Date.now() - 2 * 864e5 }));
+  assert.doesNotMatch(start(), /is installed;/, 'a day later the remote is asked again; gone, it says nothing');
+  const failed = JSON.parse(readFileSync(cache, 'utf8'));
+  assert.equal(failed.tags, null);
+  assert.ok(Date.now() - failed.at < 60e3, 'the failure is cached with its time');
+});
+
+test('the same tag, an older one, no tags, a missing or bad marketplace say nothing', () => {
+  const cases = [{ tags: ['v0.3.5'] }, { tags: ['v0.3.4'] }, {}, { remote: false }, { tags: ['v0.4.0'], entry: '{}' }, { tags: ['v0.4.0'], entry: 'not json' },
+    { tags: ['v0.4.0'], entry: JSON.stringify({ mk: { source: { source: 'github', repo: '../x' } } }) }, { tags: ['v0.4.0'], entry: JSON.stringify({ mk: { source: { source: 'git', url: '--upload-pack=touch x' } } }) },
+    { tags: ['v0.4.0'], entry: JSON.stringify({ mk: { source: { source: 'git', url: '--upload-pack=true' }, installLocation: '/x' } }) },
+    { tags: ['v0.4.0'], entry: JSON.stringify({ mk: { source: { source: 'directory', path: '/x' } } }) },
+    // A marketplace of many plugins: its tags are the catalog's, not onscope's.
+    { tags: ['v0.4.0'], source: './plugins/onscope' }, { tags: ['v0.4.0'], source: { source: 'github', repo: 'o/onscope' } }];
+  for (const opts of cases) assert.doesNotMatch(installed(opts).start(), /is installed;/, JSON.stringify(opts));
 });
