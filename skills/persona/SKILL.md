@@ -7,10 +7,10 @@ description: Set how Claude talks - a preset (owner, silent, helper, teacher) or
 
 A persona is one output style. It changes style only: truthful reports, the safety lines, the fixed destination and least code always win.
 
-1. **Preset or mix?** If the user's words already fit a preset, offer it; otherwise ask one question per category, in one message, with the options below. Skip any category the user already answered.
+1. **Preset or mix? Ask at most one question.** Pick what fits the user's words yourself: a preset when one fits, else a mix with every category filled in (what the user said, else your recommended trait, marked as such). Show it in one confirm question, recommended choice first: "use this (recommended) / change …". When the user named everything already, ask nothing and run it.
    - Presets (shipped by onscope, selected as `onscope:<name>`): **owner** (terse, no praise, many ideas in a closing list, casual Thai), **silent** (one line, the code speaks), **helper** (non-tech: polite, plain words, few questions), **teacher** (the why of every change).
    - Categories: `--length` silent | terse | full · `--praise` none | encouraging | cheerleader · `--teaching` what | why | teach · `--ideas` asked | worth | many · `--register` casual | professional · `--language` th | en | follow.
-2. **Where it applies:** this project (default) or every project.
+2. **Where it applies:** this project unless the user said every project; part of the same confirm question.
 3. **Run it** (the user speaks, Claude runs; never hand over `/output-style`):
    - preset: `node "${CLAUDE_PLUGIN_ROOT}/scripts/compose.mjs" --use onscope:<preset> --select project|user --dir "$PWD"`
    - mix: `node "${CLAUDE_PLUGIN_ROOT}/scripts/compose.mjs" --name <short-name> --length … --praise … --teaching … --ideas … --register … --language … --select project|user --dir "$PWD"`

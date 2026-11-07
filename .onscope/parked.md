@@ -76,3 +76,6 @@
 - [ ] 2026-11-07 pane: a busy worker's @reply that names no question while that worker has an open [อนุมัติ] goes to the master as a peer message; toast that it cannot carry the approval (use the question's อื่นๆ or press a choice) (from: reply-hold)
 - [ ] 2026-11-07 Rule 3 and review-lens item 8 name 'a retry, a longer wait or timeout' among weakened checks, so a session that never loads root-cause still sees it (review of root-cause, 2026-11-07; rules/ and agents/ were outside that worker's scope) (from: root-cause skill)
 - [ ] 2026-11-07 map.mjs thread keeps only the last --decision when several are passed in one call (others are silently dropped); keep all or refuse (from: review-fix)
+- [ ] 2026-11-07 worker.mjs branch-name check (lines ~487 and 544) disagrees with the branch regex in the onscope branch-naming skill: refuses release/1.2.0, accepts x--y and x-; one shared validator for both (from: small-skills review 2026-11-07)
+- [ ] 2026-11-07 safety.mjs: end every cannot-confirm path in one fixed line (cannot apply: reason, or retry) so the safety skill needs one rule, not a 3-row table (from: small-skills review 2026-11-07)
+- [ ] 2026-11-07 map.mjs: add unbind --folder so undoing a folder bind is a command, not a hand edit of domain.md (from: small-skills review 2026-11-07)

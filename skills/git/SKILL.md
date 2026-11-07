@@ -5,14 +5,14 @@ description: "The owner's git standard - GitHub flow, <type>/<short-kebab> branc
 
 # onscope git standard
 
-The owner's standard (2026-11-02), for every repo and for the team to come. Research behind it: GitHub flow and trunk-based fit continuously deployed apps (Driessen's own 2020 note; Atlassian calls git flow legacy; DORA ties three or fewer active branches merged daily to higher delivery performance).
+One standard for every repo and every teammate. Why: GitHub flow and trunk-based fit continuously deployed apps (Driessen's own 2020 note; Atlassian calls git flow legacy; DORA ties three or fewer active branches merged daily to higher delivery performance).
 
 ## Flow: GitHub flow
 - `main` is the one long-lived branch and is always deployable. No `develop`.
 - One task = one branch = one PR. Branch from the latest `main`, merge back into `main` by PR, delete the branch after the merge. Aim for a branch that lives a day or two. Keep the diff small enough to review in one sitting.
 - Staging is a preview deployment of the branch or PR (Vercel preview, a Cloud Build PR trigger), not a branch.
 - Versioned releases are tags on `main` (`v1.2.3`). A `release/<version>` branch is cut from `main` only when a release needs stabilising or an old version needs a fix; fix on `main` first, then cherry-pick.
-- A repo that still has `develop` is being moved off it: branch from and PR into `develop` there until the owner's migration lands, and say so in the PR.
+- A repo that still has `develop` is being moved off it: branch from and PR into `develop` there until the move lands, and say so in the PR.
 
 ## Branch names: `<type>/<short-kebab>`
 | type | for |
@@ -30,12 +30,14 @@ The owner's standard (2026-11-02), for every repo and for the team to come. Rese
 - `feature/` and `bugfix/` are the spec's long forms; use `feat/` and `fix/`. Never `features/`, `feature-`, `enhance/`, `improve/`.
 
 ## Commits and PRs
-- Conventional Commits, and the commit type matches the branch type: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `ci:` (a `chore/` branch may hold `docs:`, `refactor:` and the like). `!` or a `BREAKING CHANGE:` footer for a breaking change.
+- Conventional Commits, and the commit type matches the branch type: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `ci:` (a `chore/` branch may hold `docs:`, `refactor:` and the like; a `hotfix/` branch takes `fix:`, a `release/` branch `chore(release):`). `!` or a `BREAKING CHANGE:` footer for a breaking change.
 - A non-trivial commit says why, and how it was checked.
 - PR title = the main commit subject. The PR body says what changed, why, and how it was tested.
 - Squash-merge by default, so `main` reads one commit per PR.
 
 ## Check a name
-`^(main|(feat|fix|hotfix|release|chore)/[a-z0-9]+([.-][a-z0-9]+)*)$`
+`^(main|(feat|fix|hotfix|release|chore)/([a-z0-9]+|v?[0-9]+(\.[0-9]+)+|(alpha|beta|rc)\.[0-9]+)(-([a-z0-9]+|v?[0-9]+(\.[0-9]+)+|(alpha|beta|rc)\.[0-9]+))*)$`
+
+A dot sits only in a version (`release/1.2.0`, `release/v1.2.0`, `release/1.2.0-rc.1`, `chore/node-20.11`), never in a word (`fix/a.b`).
 
 A name that fails is renamed before the push (`git branch -m <new>`); a pushed one is left as it is and the next branch follows the standard.

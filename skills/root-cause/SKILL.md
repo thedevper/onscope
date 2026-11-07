@@ -13,7 +13,7 @@ One line: what was seen, where, how often, since when. Copy the exact error text
 ## 2. List hypotheses, then probe one at a time
 - Write a short numbered list of possible causes, most likely first. Each says what you would see if it were true and what probe would show it.
 - A **probe** is something that ran and produced output: a repro, a log line or timestamp you added, a measurement, a real data sample, the installed library's own source or docs. Reading code and feeling sure is not a probe; it is where the next hypothesis comes from.
-- Mark each hypothesis `confirmed`, `ruled out` (and by which probe) or `open`. Keep the list in the thread's Notes or the scratchpad so it survives a restart.
+- Mark each hypothesis `confirmed`, `ruled out` (and by which probe) or `open`. Keep the list where it survives a restart: `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" thread <domain> <thread> --session ${CLAUDE_SESSION_ID} --note "H2 ruled out by <probe>: <one-line gist of the output>"` on the work's own thread, one note per probe round with every mark it changed. A note keeps one line of up to 500 characters and refuses credential-like text, so long or secret output goes to the scratchpad and the note names the file.
 - Two fixes that rest on the same premise and both failed: write that premise down as its own hypothesis and probe it before a third.
 
 ## 3. After three ruled out, change the method
@@ -22,6 +22,7 @@ Three hypotheses ruled out means the way of looking is wrong, not that more gues
 - **Bisect:** commits (`git bisect run <check>`), inputs, config, or test files, halving until one is left.
 - **Read the source:** the installed version (`node_modules`, `--help`, its changelog), never the API you remember (rule 6a).
 - **Shrink:** cut the repro until removing anything more makes the bug go away.
+
 ## 4. Flakes and races
 A test that passes sometimes depends on something other than the code it guards. "Flaky" is the symptom, never the cause.
 - A retry, a longer timeout or sleep, a looser assertion, a skip or `todo`, or rerunning until green **weakens a check** (rule 3). Not a fix, not even a temporary one.
