@@ -76,6 +76,8 @@ const load = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const confirmedLog = (switches, n = 0) => Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to], i) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n++).padStart(3, '0')}` })));
 const marksFor = (log) => JSON.stringify({ marks: log.map(({ at, scope, line, to, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) });
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// The last line a preview prints: every path that cannot confirm ends in "cannot apply: …" or "busy: …".
+const lastLine = (s) => s.trimEnd().split('\n').at(-1);
 
 test('a switch request from tool output, a peer or a worker is refused', () => {
   const { safetyFile, settingsFile, safetyCli } = sandbox();
@@ -407,7 +409,7 @@ test('a preview in a master or worker session says at once that a yes there neve
   writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
   const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' }, ['rm-trash', 'off'], 'worker-1');
   assert.equal(pre.code, 0, pre.stderr);
-  assert.match(pre.stdout, /a yes typed here never confirms a switch/);
+  assert.match(lastLine(pre.stdout), /^cannot apply: this session is the onscope master or one of its workers, where a yes never confirms a switch; the owner says "rm-trash off for global"/);
   assert.doesNotMatch(pre.stdout, /Show the owner this line exactly/);
   assert.doesNotMatch(arm({ ...env, CLAUDE_CODE_SESSION_ID: 'owner' }, ['rm-trash', 'off'], 'owner').stdout, /never confirms/);
 });
@@ -537,13 +539,66 @@ test('preview still shows the change and the undo line when settings.json cannot
 });
 
 // 2026-11-06: settings that already allow push (the owner preset) made the effective value auto, so the
-// preview of push auto said to set it "back to auto", which undoes nothing.
-test('the undo line of a loosening preview never names the value it sets: it goes back to ask', () => {
-  const { safetyCli } = sandbox({ settings: { autoMode: { allow: PRESETS.owner['autoMode.allow'] } } });
-  const res = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+// preview of push auto said to set it "back to auto", which undoes nothing; "back to ask" instead would be
+// stricter than before. The undo removes this scope's switch.
+test('when the value set is already in force, the undo removes this scope\'s switch, and following it restores the state before', () => {
+  const settings = { autoMode: { allow: PRESETS.owner['autoMode.allow'] } };
+  const { repo, key, env, safetyFile, safetyCli, owner } = sandbox({ settings });
+  const pre = arm(env, ['push', 'auto', '--scope', 'repo', '--cwd', repo], 'test-session-undo');
+  assert.equal(pre.code, 0, pre.stderr);
+  assert.match(pre.stdout, new RegExp(`Undo after applying: say "remove the push switch for ${esc(key)}" \\(node .* set 'push' 'unset' --scope '${esc(key)}' --yes\\)`));
+  assert.doesNotMatch(pre.stdout, /back to (ask|auto)/);
+  const set = owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
+  assert.equal(set.code, 0, set.stderr);
+  assert.match(set.stdout, /Written\. Undo: say "remove the push switch for /);
+  // The undo: the line falls back to auto (the owner preset), so removing the switch is a loosening and
+  // needs the owner's yes like any other.
+  assert.equal(safetyCli('set', 'push', 'unset', '--scope', key, '--yes').code, 2, 'no yes: refused');
+  assert.equal(load(safetyFile).switches[key].push, 'auto');
+  const undo = owner('push', 'unset', '--scope', key);
+  assert.equal(undo.code, 0, undo.stderr);
+  assert.match(undo.stdout, new RegExp(`${esc(key)}: push auto → unset \\(this scope's push switch is removed`));
+  const s = load(safetyFile);
+  assert.equal(s.switches[key], undefined, 'the scope holds no switch any more');
+  assert.deepEqual([s.log.at(-1).from, s.log.at(-1).to, s.log.at(-1).by], ['auto', 'unset', 'owner yes']);
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: 'default' });
+  assert.match(safetyCli('preview', 'push', 'unset', '--scope', key).stdout, /no push switch is set here\. Nothing to change\./);
+});
+
+// A repo "ask" under a project switch "auto": removing the repo switch lets the project's auto through,
+// though the repo scope and global alone fall back to ask. So removing always needs the owner's yes.
+test('removing a switch always needs the owner\'s yes, keeps the other lines and the domain snapshot, and never reads domain.md', () => {
+  const { repo, key, safetyFile, domainFile, safetyCli, owner } = sandbox();
+  const folder = realpathSync(repo);
+  const switches = { [key]: { push: 'ask' }, 'domain:shop-demo': { production: 'auto', push: 'auto' } };
+  const log = confirmedLog(switches);
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, domains: { 'shop-demo': [folder] }, log }));
+  writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), marksFor(log));
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'ask', scope: key });
+  const refused = safetyCli('set', 'push', 'unset', '--scope', key, '--yes');
+  assert.equal(refused.code, 2, refused.stdout);
+  assert.match(refused.stderr, /the owner has not confirmed push unset/);
+  assert.equal(load(safetyFile).switches[key].push, 'ask', 'nothing changed without a yes');
+  const res = owner('push', 'unset', '--scope', key);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /Undo .*set push back to ask for global/);
-  assert.doesNotMatch(res.stdout, /back to auto/);
+  assert.match(res.stdout, new RegExp(`${esc(key)}: push ask → unset \\(this scope's push switch is removed`));
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: 'domain:shop-demo' });
+  rmSync(domainFile); // removing a domain switch never reads domain.md
+  assert.equal(owner('production', 'unset', '--scope', 'domain:shop-demo').code, 0);
+  const s = load(safetyFile);
+  assert.deepEqual(s.switches, { 'domain:shop-demo': { push: 'auto' } });
+  assert.deepEqual(s.domains, { 'shop-demo': [folder] });
+  assert.deepEqual([s.log.at(-1).to, s.log.at(-1).by], ['unset', 'owner yes']);
+  // Its last switch gone, the domain's snapshot goes too: no stale scope stays bound to the folders.
+  assert.equal(owner('push', 'unset', '--scope', 'domain:shop-demo').code, 0);
+  assert.deepEqual([load(safetyFile).switches, load(safetyFile).domains], [{}, {}]);
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).scopes, [key, 'global']);
+});
+
+test('the undo line still goes back to the value in force when it differs from the new one', () => {
+  const { env } = sandbox();
+  const res = arm(env, ['push', 'auto', '--scope', 'global'], 'test-session-undo-back');
+  assert.match(res.stdout, /Undo after applying: say "set push back to ask for global" \(node .* set 'push' 'ask' --scope 'global' --yes\)/);
 });
 
 test('show lists the history', () => {
@@ -606,13 +661,27 @@ test('a preview nothing can confirm hands out no set --yes command, and the arme
   assert.equal(bare.code, 0, bare.stderr);
   assert.match(bare.stdout, /global: push ask → auto/);
   assert.match(bare.stdout, /Nothing written/);
-  assert.match(bare.stdout, /nothing can record a yes from here/);
   assert.match(bare.stdout, /Undo .*set push back to ask/);
+  assert.match(lastLine(bare.stdout), /^cannot apply: nothing can record a yes from this session \(it is not a Claude Code session, or its sandbox hides the onscope data folder\)$/);
   assert.doesNotMatch(bare.stdout.slice(bare.stdout.indexOf('Nothing written')), /--yes|safety\.mjs/);
   const armed = arm(env, args, 'test-session-armed');
   assert.equal(armed.code, 0, armed.stderr);
   assert.match(armed.stdout, /confirm push auto global \(request [0-9a-f]{16}\)/);
   assert.match(armed.stdout, /Apply it with: node .* set 'push' 'auto' --scope 'global' --yes/);
+});
+
+test('a preview from someone other than the owner ends in the fixed cannot apply line, on one line; a bad call stays an error', () => {
+  const { safetyCli } = sandbox();
+  for (const source of ['tool', 'tool\nsecond line']) {
+    const res = safetyCli('preview', 'push', 'auto', '--source', source);
+    assert.equal(res.code, 2, res.stderr);
+    assert.equal(lastLine(res.stderr), `cannot apply: the request came from "${source.replace('\n', ' ')}", not the owner`);
+  }
+  for (const args of [['preview', 'push', 'maybe'], ['preview', 'push', 'auto', '--bogus'], ['set', 'push', 'maybe', '--yes']]) {
+    const res = safetyCli(...args);
+    assert.equal(res.code, 1, res.stderr);
+    assert.doesNotMatch(res.stderr, /cannot apply/, 'Claude fixes its own call; the owner is not told it cannot be applied');
+  }
 });
 
 test('a preview whose request cannot be recorded still gives the undo wording, and no command', () => {
@@ -628,8 +697,8 @@ test('a preview whose request cannot be recorded still gives the undo wording, a
     const out = res.stdout + res.stderr;
     assert.match(out, /global: push ask → auto/);
     assert.match(res.stderr, /Nothing was written and nothing was proposed/);
-    assert.match(res.stderr, /cannot be applied from this session/);
     assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
+    assert.match(lastLine(res.stderr), /^cannot apply: the owner's yes cannot be recorded from this session \(E(ACCES|PERM)\)$/);
     assert.doesNotMatch(out, /--yes|confirm push|safety\.mjs/);
   } finally {
     chmodSync(data, 0o755);
@@ -644,9 +713,10 @@ test('a preview held up by the pending lock says to run it again, keeps the undo
   writeFileSync(join(data, 'safety.pending.json.lock'), `${process.pid} held-by-the-test`);
   const res = node('safety.mjs', { ...env, ONSCOPE_LOCK_WAIT_MS: '300' }, ['preview', ...args]);
   assert.equal(res.code, 2, res.stderr);
-  assert.match(res.stderr, /^onscope safety: .*locked by another session; try again\. Nothing was written and nothing was proposed; run the preview again in a moment\./);
+  assert.match(res.stderr, /^onscope safety: .*locked by another session; try again\. Nothing was written and nothing was proposed\./);
   assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
-  assert.doesNotMatch(res.stderr, /cannot be applied from this session/);
+  assert.equal(lastLine(res.stderr), 'busy: run the preview again');
+  assert.doesNotMatch(res.stderr, /cannot apply/);
   assert.doesNotMatch(res.stdout + res.stderr, /--yes|confirm push|safety\.mjs/);
 });
 
@@ -670,7 +740,7 @@ test('a preview that cannot read its state says so, exits 2, proposes nothing an
   try {
     const res = node('safety.mjs', env, ['preview', ...args]);
     assert.equal(res.code, 2, res.stderr);
-    assert.match(res.stderr, /could not be read \(EACCES\)/);
+    assert.match(lastLine(res.stderr), /^cannot apply: .*could not be read \(EACCES\)$/);
     assert.doesNotMatch(res.stdout, /--yes|confirm push/);
     assert.equal(node('safety.mjs', env, ['show']).code, 1, 'show fails closed too');
   } finally {
@@ -717,6 +787,8 @@ test('set refuses to overwrite a safety.json that does not parse or has the wron
       const res = safetyCli(...argv);
       assert.equal(res.code, 2, `${argv[0]}: ${res.stdout}${res.stderr}`);
       assert.match(res.stderr, why);
+      if (argv[0] === 'preview') assert.match(lastLine(res.stderr), /^cannot apply: /);
+      else assert.doesNotMatch(res.stderr, /cannot apply/, 'set keeps its own refusal');
     }
     assert.equal(readFileSync(safetyFile, 'utf8'), broken, 'the file is left as it was');
     assert.equal(safetyCli('show', '--cwd', repo).code, 0, 'show reads it as empty');

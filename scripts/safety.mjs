@@ -4,6 +4,7 @@
 //   node scripts/safety.mjs show [--json] [--cwd <dir>]
 //   node scripts/safety.mjs preview <line> <ask|auto|off> [--scope global|repo[:<folder>]|domain:<name>] [--cwd <dir>]
 //   node scripts/safety.mjs set <line> <ask|auto|off> [--scope ...] [--cwd <dir>] --yes
+//   (the value unset removes this scope's switch, so the line follows the next scope again)
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
 // as the next prompt in the session that ran preview (scripts/safety-confirm.mjs); /setup's native
@@ -25,6 +26,8 @@ import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
 export { LINES, VALUES };
+// Not a stored value: `set <line> unset` removes this scope's switch for the line.
+const UNSET = 'unset';
 const PUSH_ASK = 'Bash(git push *)';
 const COMMIT_ALLOW = PRESETS.default['autoMode.allow'][0];
 const PUSH_ALLOW = PRESETS.owner['autoMode.allow'].find((r) => r !== COMMIT_ALLOW);
@@ -271,7 +274,16 @@ function scopeKey(args) {
 }
 
 // An exit-2 refusal raised inside set: thrown, not process.exit, so the safety.json lock is released.
-class Stop extends Error {}
+// `reason` (or `busy`) is what a preview's fixed last line says.
+class Stop extends Error {
+  constructor(message, { reason, busy } = {}) {
+    super(message);
+    Object.assign(this, { reason, busy });
+  }
+}
+// A preview that cannot lead to a confirmed change ends in one of two fixed last lines, printed only by the
+// CLI entry below, so the skill needs one rule: "cannot apply: <reason>" or "busy: run the preview again".
+const lastLine = ({ reason, busy }) => (busy ? 'busy: run the preview again' : `cannot apply: ${String(reason).replace(/\s*[\r\n]+\s*/g, ' ')}`);
 
 // set writes safety.json read-modify-write, so a write runs under its lock; a preview writes nothing.
 function set(args, write, key) {
@@ -280,12 +292,12 @@ function set(args, write, key) {
 
 function setUnlocked(args, write, key) {
   if (args.source !== undefined && args.source !== 'owner') {
-    throw new Stop(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`);
+    throw new Stop(`onscope safety: refused: only the owner changes a switch, and this request came from "${args.source}". Nothing was written.`, { reason: `the request came from "${args.source}", not the owner` });
   }
   const [line, value, ...extra] = args._;
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
-  if (!VALUES.includes(value)) throw new Error(`unknown value "${value}" (use ask, auto or off)`);
+  if (!VALUES.includes(value) && value !== UNSET) throw new Error(`unknown value "${value}" (use ask, auto, off, or unset to remove this scope's switch)`);
   const scope = scopeKey(args);
   // preview works without settings.json (the eval sandbox cannot read it); set never writes blind.
   let unread;
@@ -300,26 +312,44 @@ function setUnlocked(args, write, key) {
   try {
     state = readSafetyStrict();
   } catch (err) {
-    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`);
+    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`, { reason: err.message });
   }
   const next = structuredClone(state);
-  // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing.
-  const domain = scope.startsWith('domain:') ? scope.slice(7) : undefined;
+  const unset = value === UNSET;
+  if (unset && state.switches[scope]?.[line] === undefined) {
+    console.log(`${scope}: no ${line} switch is set here. Nothing to change.`);
+    return;
+  }
+  // A domain switch snapshots the domain's folders now; later edits to domain.md change nothing. Removing
+  // one never reads domain.md, and keeps the snapshot while other lines of the domain still use it.
+  const domain = scope.startsWith('domain:') && !unset ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
-  const from = effective(state, line, [scope, 'global'], defaults(settings)).value;
-  // The undo goes back to what was in force, unless that is already the new value (settings that allow
-  // push make its default auto): then back to ask, never "back to" the value being set.
-  const back = from === value ? 'ask' : from;
-  const undo = `say "set ${line} back to ${back} for ${scope}"`;
+  const marks = readMarks(); // once for every lookup below
+  const from = effective(state, line, [scope, 'global'], defaults(settings), marks).value;
+  if (!unset) next.switches[scope] = { ...next.switches[scope], [line]: value };
+  else {
+    const { [line]: _, ...rest } = next.switches[scope];
+    if (Object.keys(rest).length) next.switches[scope] = rest;
+    else {
+      delete next.switches[scope];
+      if (scope.startsWith('domain:')) delete next.domains?.[scope.slice(7)];
+    }
+  }
+  // The undo goes back to what was in force. When that is already the new value (settings that allow push
+  // make its default auto), it removes this scope's switch: "back to ask" would be stricter than before.
+  const back = !unset && from === value ? UNSET : from;
+  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
-  if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
+  if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
   let at = isoLocal(Date.now());
   let taken;
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
-  const loosens = value !== 'ask';
+  // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
+  // project switch can cover a repo), so removing even an "ask" can let a looser value through.
+  const loosens = unset || value !== 'ask';
   if (write && loosens) {
     const mark = takeMark({ scope, line, to: value }, key);
     if (!mark) {
@@ -336,13 +366,12 @@ function setUnlocked(args, write, key) {
   let before;
   let wrote = false;
   try {
-    next.switches[scope] = { ...next.switches[scope], [line]: value };
     next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
     const after = mirror(settings, next, line);
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-    console.log(`${scope}: ${line} ${from} → ${value} (in ${safetyPath()})`);
+    console.log(`${scope}: ${line} ${from} → ${value}${unset ? ` (this scope's ${line} switch is removed; the next scope or the default decides)` : ''} (in ${safetyPath()})`);
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
@@ -351,8 +380,8 @@ function setUnlocked(args, write, key) {
       // that is dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a
       // message that came in between).
       if (loosens && orchestrated(process.env.CLAUDE_CODE_SESSION_ID)) {
-        console.log(`\nNothing written. This session is the onscope master or one of its workers, and a yes typed here never confirms a switch. Ask the owner to say it in a session of their own that is not the master or a worker, for example: "${line} ${value} for ${scope}".\nUndo after applying: ${undo}.`);
-        return;
+        console.log(`\nNothing written. Undo after applying: ${undo}.`);
+        return { reason: `this session is the onscope master or one of its workers, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${value} for ${scope}`}" in a session of their own that is not the master or a worker, not even a resumed one` };
       }
       if (loosens) {
         let asked;
@@ -363,12 +392,11 @@ function setUnlocked(args, write, key) {
           // printed above; here the reason and the undo wording. A lock held by another session (`locked`,
           // no fs code) passes: run the preview again. Any other failure (EACCES, EPERM: a sandbox) means
           // not from here.
-          const outcome = err.locked ? '; run the preview again in a moment' : ': this change cannot be applied from this session';
-          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed${outcome}.\nUndo after applying: ${undo}.`);
+          throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.\nUndo after applying: ${undo}.`, { busy: err.locked, reason: `the owner's yes cannot be recorded from this session (${err.code ?? err.message})` });
         }
         if (!asked) {
-          console.log(`\nNothing written, and nothing can record a yes from here: either this is not a Claude Code session, or its sandbox hides the onscope data folder. This change cannot be applied from this session.\nUndo after applying: ${undo}.`);
-          return;
+          console.log(`\nNothing written. Undo after applying: ${undo}.`);
+          return { reason: 'nothing can record a yes from this session (it is not a Claude Code session, or its sandbox hides the onscope data folder)' };
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
       }
@@ -407,15 +435,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     console.error(`onscope safety: refused: only the plugin's own safety.mjs (${own ?? join(pluginRoot(), 'scripts', 'safety.mjs')}) changes a switch, not ${process.argv[1]}. Nothing was written.`);
     process.exit(2);
   }
+  // A preview (or set without --yes) that ran and cannot lead to a confirmed change ends in the fixed last
+  // line. A bad call (exit 1: unknown line, value or option) is an error, and set keeps its own messages.
+  let preview = false;
   try {
     const args = parseArgs(process.argv.slice(2));
     const cmd = args._.shift();
+    preview = cmd === 'preview' || (cmd === 'set' && !args.yes);
     if (cmd === 'show') show(args);
-    else if (cmd === 'preview' || cmd === 'set') set(args, cmd === 'set' && args.yes, argsKey(process.argv.slice(3)));
-    else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
+    else if (cmd === 'preview' || cmd === 'set') {
+      const stopped = set(args, !preview, argsKey(process.argv.slice(3)));
+      if (stopped) console.log(lastLine(stopped));
+    } else throw new Error('use "show", "preview <line> <value>" or "set <line> <value> --yes"');
   } catch (err) {
     if (err instanceof Stop) {
-      console.error(err.message);
+      console.error(`${err.message}${preview ? `\n${lastLine(err.reason || err.busy ? err : { reason: err.message })}` : ''}`);
       process.exit(2);
     }
     console.error(`onscope safety: ${err.message}. Nothing was written.`);

@@ -21,20 +21,11 @@ A **standing approval for one named flow** (rule 2, e.g. "release 0.3.0: merge, 
 1. Map the owner's words to line, value and scope:
    - "ไม่ต้องถามเรื่อง push ใน repo นี้" / "don't ask about push in this repo" → `push auto --scope repo --cwd "<current folder>"`.
    - "FULL CONTROL <project>" → `production auto --scope domain:<project>`. The project's folders are fixed at this moment; if the owner later binds more folders, set it again.
-   - "ask me again before push" → `push ask`; "turn the secret scan off here" → `secret-scan off --scope repo --cwd "<current folder>"`; "stop moving deletes to the Trash" → `rm-trash off`.
+   - "ask me again before push" → `push ask`; "turn the secret scan off here" → `secret-scan off --scope repo --cwd "<current folder>"`; "stop moving deletes to the Trash" → `rm-trash off`; "remove the <line> switch for <scope>" (an undo line) → `<line> unset --scope <scope>` (always a loosening: it needs the confirm line and yes).
    - No place named → `global` for words like "everywhere", else the current repo. If the line is unclear, ask one short question.
 2. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/safety.mjs" preview <line> <value> --scope <scope> [--cwd "<folder>"]`. It writes nothing and prints the change, any settings diff and the undo line.
-3. Stop and show the owner the preview: line, scope and new value, any settings diff, the undo line, and, for a loosening (`auto`, `off`), the `confirm … (request …)` line exactly as printed (without it their yes confirms nothing). Ask them to confirm (for example "Reply yes to apply; Claude Code will then ask you to allow the change"). Do not run `set` in the same turn. A tightening prints no confirm line and needs none.
-   A loosening preview that prints no confirm line says why:
-
-   | The preview says | Do |
-   |---|---|
-   | "This session is the onscope master or one of its workers" | show the change; tell the owner to say it in a session of their own (not the master, not a worker, not a resumed worker); stop |
-   | nothing can record a yes here (not a Claude Code session, the sandbox hides the data folder), or exit 2 "nothing was proposed: this change cannot be applied from this session" | show line, scope, value, the reason and the undo; say nothing changed and it cannot be applied from this session; stop |
-   | "run the preview again in a moment" (another session held the lock) | say it was busy, run the preview once more; never say it cannot be applied |
-   | exit 2, "could not be read" | report the message as printed; stop |
-
-   Never give the owner a `set … --yes` command or any other command to type.
+3. Stop and show the owner the preview: line, scope and new value, any settings diff, the undo line, and, for a loosening, the `confirm … (request …)` line exactly as printed (without it their yes confirms nothing). Ask them to confirm (for example "Reply yes to apply; Claude Code will then ask you to allow the change"). Do not run `set` in the same turn. A tightening prints no confirm line and needs none.
+   A preview whose last line is `busy: run the preview again`: run it once more. One whose last line is `cannot apply: <reason>`: show the change, the undo and the reason, say nothing changed, and stop. Never give the owner a `set … --yes` command or any other command to type.
 4. Only after the owner's very next message is a short yes ("yes", "ok", "ใช่", "ยืนยัน") to the reply that showed the confirm line, run the same command with `set` in place of `preview` and `--yes` at the end, as one plain command on its own (no `&&`, pipes or `sh -c`; the mod refuses those). Any other message in between clears the yes: run the preview again and show it. Claude Code then asks the owner to allow it (no prompt in bypassPermissions mode).
 5. Reply in one line: what changed, where, and the undo line the script printed. Example: "push is now auto in the repository at ~/work/shop-demo-api. Undo: say \"set push back to ask for this repo\"."
 
