@@ -11,7 +11,7 @@ Run every step with `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <co
 
 ## Which domain
 - A domain the user names is the domain: use it, no lookup. A folder bound to a domain is known at once. Otherwise infer it from the user's words; ask once per session when unsure (`domains` lists them).
-- New domain: `init <domain> [--kind non-tech] [--folder <path>]`. Binding a folder is local and reversible: decide it yourself and say in one line how to undo it (on the user's word, Claude deletes that folder's line under `folders:` in the domain's `domain.md`).
+- New domain: `init <domain> [--kind non-tech] [--folder <path>]`. Binding a folder is local and reversible: decide it yourself and say in one line how to undo it (on the user's word, Claude runs `unbind <domain> --folder <path>`).
 - Once known, run `bind <domain> --session ${CLAUDE_SESSION_ID}` so this session's autosave journal moves out of `_unsorted` and keeps landing in the domain.
 
 - A failed map.mjs call never ends the turn silently: show its error in one line and carry on with the next step; at the end of a task, still run `propose` and still ask the list.
@@ -25,6 +25,7 @@ Run every step with `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <co
 `thread <domain> <name> --session ${CLAUDE_SESSION_ID} [options]`, whenever a step finishes or a decision is made:
 - `--destination "<in the user's words>"` at the start (rule 6). Set it yourself; a change keeps the old one in Decisions.
 - `--next`, `--decision`, `--blocker`, `--status in-progress|waiting|done|parked`, `--waiting "<question> [choice a | choice b]"` (once per open question, the choices in brackets at the end: map.mjs refuses a bare question; `[]` only for a truly open one; `--waiting ""` clears), `--nodes a,b`.
+- `--decision`, `--blocker`, `--note` and `--park` may repeat, kept in order, as `--waiting` and `--folder` do; any other flag with a value given twice is refused (nothing written).
 - `--check ⏳|✅|"⚠️ <gap>"` at the end, after checking the result against the destination.
 - One session owns a thread (the first to write it). Another session only adds `--note "<text>"`, or starts on its own thread. `--take` makes it the owner when the user hands the work over and the owner no longer holds it: map.mjs refuses while the owner session still runs (the master included) or a worker is registered on that thread (a background one until it is closed), and allows it once the owner has ended, or to the master once it has moved that worker to another thread.
 

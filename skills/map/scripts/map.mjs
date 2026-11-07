@@ -13,6 +13,8 @@ const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (b
 // Flags that may be given several times keep every value, in order (a thread write with three --decision
 // flags kept only the last, 2026-11-07); any other flag given twice is refused below, not silently dropped.
 const MANY = ['folder', 'alias', 'waiting', 'decision', 'blocker', 'park', 'note'];
+// The flags that change a thread's content: only its owner writes them (a --note is anyone's).
+const EDITS = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes'];
 const ONE = ['kind', 'session', 'title', 'destination', 'next', 'check', 'status', 'nodes', 'from', 'domain', 'thread', 'cwd', 'items'];
 const parsed = (() => {
   try {
@@ -92,12 +94,28 @@ const cmds = {
       let text = S.readText(file);
       if (!text) text = `---\nname: ${d}\nkind: ${kind}\naliases: [${(o.alias || []).map((a) => val(a, 'alias')).join(', ')}]\nfolders:\n---\n# ${d}\n`;
       // Rewrite the folder list: kept entries that are still allowed, then the new ones, once each.
-      const kept = [S.frontmatter(text).folders].flat().filter((f) => typeof f === 'string' && f && !S.atOrAboveHome(S.expand(f)));
+      const kept = listedFolders(text).filter((f) => !S.atOrAboveHome(S.expand(f)));
       const all = [...new Map([...kept, ...folders].map((f) => [S.expand(f), f])).values()];
-      text = text.replace(/^folders:.*(?:\n[ \t]+- .*)*/m, `folders:${all.map((f) => `\n  - ${f}`).join('')}`);
-      S.writeText(file, text);
+      S.writeText(file, setFolders(text, all));
     });
     console.log(`domain ${d}: ${file}`);
+  },
+
+  // The undo of a folder bind: each --folder leaves the domain's list, matched by its real path (so a folder
+  // since deleted can still be unbound). A folder not bound there is refused and nothing is written.
+  unbind() {
+    const d = domain();
+    if (!o.folder?.length) fail('unbind needs --folder <path>');
+    const gone = new Set(o.folder.map(S.expand));
+    const file = join(S.domainDir(d), 'domain.md');
+    S.withLock(file, () => {
+      const text = S.readText(file);
+      const kept = listedFolders(text).map((f) => [f, S.expand(f)]);
+      const missing = [...gone].filter((g) => !kept.some(([, r]) => r === g));
+      if (missing.length) fail(`not bound to ${d}: ${missing.join(', ')} (bound: ${kept.map(([f]) => f).join(', ') || 'none'}). Nothing was written.`);
+      S.writeText(file, setFolders(text, kept.filter(([, r]) => !gone.has(r)).map(([f]) => f)));
+    });
+    console.log(`unbound from ${d}: ${[...gone].join(', ')}`);
   },
 
   // Move this session's _unsorted journal into the domain, so later lines land there too.
@@ -160,7 +178,7 @@ const cmds = {
       // One owner session at a time (formats: owner:). Others append notes only, unless they --take it from an
       // owner that no longer holds it (holderOf below).
       const owner = typeof S.frontmatter(t).owner === 'string' ? S.frontmatter(t).owner : ''; // an empty `owner:` parses as a list
-      const edits = ['title', 'destination', 'check', 'next', 'blocker', 'decision', 'park', 'status', 'waiting', 'nodes'].filter((k) => o[k] !== undefined);
+      const edits = EDITS.filter((k) => o[k] !== undefined);
       const way = `add a --note, or start on your own thread (map.mjs thread ${d} <new-name>)`;
       if (owner && owner !== me && !o.take) {
         if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}; ${way}`);
@@ -197,7 +215,7 @@ const cmds = {
       // nothing: it is dropped, so `--waiting "[]"` clears like `--waiting ""`.
       const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(APPROVAL, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
-      if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with [choice 1 | choice 2] (the brief asks for a question of at most 200 characters and choices of at most 60), or [] for an open question with none. Nothing was written.`);
+      if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with its choices in brackets, [choice 1 | choice 2]; a question is at most 200 characters and each choice at most 60 (or [] for an open question with none). Nothing was written.`);
       // One question set at a time (owner 2026-11-05): the pane sends a set's answers together, once every
       // question of it is answered. A write keeps the open set's id while it still holds one of its questions
       // (one added, one reworded while another stays, the answered ones taken out after a partial send); a new set starts when
@@ -214,7 +232,16 @@ const cmds = {
         // Approvals alone still get an id (a new one each write), so the pane knows the thread writes sets
         // and answers each approval alone; with no id it would group them as an older thread's questions.
         const set = !qs.length ? 'null' : asks.length && open && asks.some((q) => was.includes(q)) ? open : at;
-        t = S.setFrontmatter(S.setFrontmatter(S.setFrontmatter(t, 'waiting_on_owner', qs.join(' ;; ') || 'null'), 'waiting_at', at), 'waiting_set', set);
+        // waiting_stamps: one stamp per question, in its order. A question kept word for word keeps its stamp; a new or
+        // reworded one (or one asked again after it was taken out) gets this write's, so the pane can keep question
+        // order across edits and reloads. A thread written before it gives its old questions their waiting_at.
+        const iso = (s) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s) ? s : '');
+        const stamps = raw('waiting_stamps').split(' ;; ');
+        const old = iso(raw('waiting_at')) || at;
+        const kept = new Map(was.map((q, i) => [q, (stamps.length === was.length && iso(stamps[i])) || old]));
+        const each = qs.map((q) => kept.get(q) ?? at).join(' ;; ') || 'null';
+        const fields = { waiting_on_owner: qs.join(' ;; ') || 'null', waiting_at: at, waiting_set: set, waiting_stamps: each };
+        for (const [k, v] of Object.entries(fields)) t = S.setFrontmatter(t, k, v);
       }
       // A done thread asks nothing (owner 2026-11-05): the pane drops a done thread's questions, and a merge
       // approval left in a done thread never reached the owner. So a write that leaves a question open never
@@ -340,7 +367,11 @@ const cmds = {
     if (o.thread) {
       const where = rodu ? 'rodu' : repo ? '.onscope/parked.md' : 'parked.md';
       pos.splice(0, 2, o.domain, o.thread);
-      Object.assign(o, { park: [`${idea} (card: ${where})`], destination: undefined, next: undefined, decision: undefined, check: undefined, blocker: undefined, note: undefined });
+      // Only the card is written: every other thread edit given to park (a --park of its own and a --take too) is
+      // dropped and said, never passed on.
+      const drop = [...EDITS, 'note', 'take'].filter((k) => o[k] !== undefined);
+      if (drop.length) console.log(`park --thread writes only the card; not written: --${drop.join(', --')}`);
+      Object.assign(o, Object.fromEntries(drop.map((k) => [k, undefined])), { park: [`${idea} (card: ${where})`] });
       cmds.thread();
     }
     if (rodu) console.log(`rodu is set up here: add the card with: rodu add ${JSON.stringify(idea)}`);
@@ -350,6 +381,12 @@ const cmds = {
     }
   },
 };
+
+// domain.md's folders: list as written, and the text with it rewritten to these entries.
+const listedFolders = (text) => [S.frontmatter(text).folders].flat().filter((f) => typeof f === 'string' && f);
+function setFolders(text, folders) {
+  return text.replace(/^folders:.*(?:\n[ \t]+- .*)*/m, `folders:${folders.map((f) => `\n  - ${f}`).join('')}`);
+}
 
 // The top of a real git repository (git itself says so; a folder named .git is not enough), below HOME.
 function gitTop(cwd) {

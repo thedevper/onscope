@@ -242,7 +242,7 @@ test('thread --waiting refuses a question with no trailing choices and writes no
   ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', 'merge PR #1? [merge | wait]', '--session', 'sess-t']);
   const res = map(['thread', 'shop-demo', 'bots', '--waiting', 'Q10: keep, or fail?', '--waiting', 'Q11 [a | b]', '--session', 'sess-t']);
   assert.notEqual(res.code, 0);
-  assert.match(res.stderr, /has no choices: end each question with \[choice 1 \| choice 2\] \(the brief asks for a question of at most 200 characters and choices of at most 60\)/);
+  assert.match(res.stderr, /has no choices: end each question with its choices in brackets, \[choice 1 \| choice 2\]; a question is at most 200 characters and each choice at most 60/);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: merge PR #1\? \[merge \| wait\]$/m);
   ok(['thread', 'shop-demo', 'bots', '--waiting', 'which region should the new bucket use? []', '--session', 'sess-t']);
   assert.match(readFileSync(dom('threads', 'bots.md'), 'utf8'), /^waiting_on_owner: which region should the new bucket use\? \[\]$/m);
@@ -717,4 +717,113 @@ test('inbox ids are never reused, even when the inbox empties on the same day', 
   assert.deepEqual(ids().length, 1);
   assert.notEqual(ids()[0], second);
   assert.notEqual(ids()[0], first);
+});
+
+test('thread --waiting keeps the stamp of a question left word for word; a new, reworded or re-asked one gets a new one', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = () => readFileSync(dom('threads', 'bots.md'), 'utf8');
+  const field = (k) => new RegExp(`^${k}: (.*)$`, 'm').exec(file())?.[1];
+  const stamps = () => field('waiting_stamps').split(' ;; ');
+  const [push, region] = ['push the branch? [push | wait]', 'which region? [eu | us]'];
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', push, '--waiting', region, '--session', 'sess-t']);
+  const [a, b] = stamps();
+  assert.equal(a, field('waiting_at'));
+  assert.equal(b, a);
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', 'which region, eu or us? [eu | us]', '--waiting', push, '--waiting', 'bucket? []', '--session', 'sess-t']);
+  const later = field('waiting_at');
+  assert.ok(Date.parse(later) > Date.parse(a), 'waiting_at still moves on every write (the pane reads it)');
+  assert.deepEqual(stamps(), [later, a, later], 'reworded and new: this write; the unchanged one keeps its stamp, in its new place');
+  ok(['thread', 'shop-demo', 'bots', '--next', 'waiting', '--session', 'sess-t']);
+  assert.deepEqual(stamps(), [later, a, later], 'other edits leave the stamps');
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
+  assert.equal(field('waiting_stamps'), 'null');
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', push, '--session', 'sess-t']);
+  assert.ok(Date.parse(stamps()[0]) > Date.parse(a), 'asked again after it was taken out: a new ask');
+});
+
+test('thread --waiting on a thread written before waiting_stamps gives its old questions their waiting_at', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  mkdirSync(dom('threads'), { recursive: true });
+  // The shape map.mjs 0.3.15 writes: no waiting_stamps line.
+  writeFileSync(dom('threads', 'bots.md'), `---
+id: thread:bots
+domain: shop-demo
+status: waiting
+session: sess-t
+owner: sess-t
+nodes: []
+updated: 2026-11-07T19:10
+waiting_on_owner: push the branch? [push | wait] ;; [อนุมัติ] merge PR #4 when CI is green? [merge | wait]
+waiting_at: 2026-11-07T12:10:01.123Z
+waiting_set: 2026-11-07T12:00:00.000Z
+---
+# Bots
+**Destination:** ship the bot
+**Check:** ⏳
+
+## Next
+- waiting on the owner
+
+## Decisions
+
+## Parked
+
+## Blockers
+- none
+
+## Notes
+`);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '[อนุมัติ] merge PR #4 when CI is green? [merge | wait]', '--waiting', 'which region? [eu | us]', '--session', 'sess-t']);
+  const text = readFileSync(dom('threads', 'bots.md'), 'utf8');
+  const at = /^waiting_at: (.*)$/m.exec(text)[1];
+  assert.match(text, new RegExp(`^waiting_stamps: 2026-11-07T12:10:01\\.123Z ;; ${at.replace(/\./g, '\\.')}$`, 'm'));
+  assert.match(text, /^## Next\n- waiting on the owner$/m, 'the rest of the file is kept');
+});
+
+test('unbind --folder undoes a folder bind; a folder not bound is refused and nothing is written', () => {
+  const { home, map, ok, dom } = setup();
+  for (const f of ['api', 'web']) mkdirSync(join(home, f));
+  ok(['init', 'shop-demo', '--folder', join(home, 'api'), '--folder', join(home, 'web')]);
+  const [api, web] = ['api', 'web'].map((f) => realpathSync.native(join(home, f)));
+  ok(['unbind', 'shop-demo', '--folder', '~/api']);
+  const after = readFileSync(dom('domain.md'), 'utf8');
+  assert.match(after, new RegExp(`^folders:\\n  - ${web}\\n---\\n# shop-demo\\n`, 'm'));
+  const res = map(['unbind', 'shop-demo', '--folder', api]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, new RegExp(`not bound to shop-demo: ${api} \\(bound: ${web}\\)\\. Nothing was written`), 'the refusal names the bound folders to pass');
+  assert.equal(readFileSync(dom('domain.md'), 'utf8'), after);
+  assert.match(map(['unbind', 'shop-demo']).stderr, /unbind needs --folder/);
+  rmSync(join(home, 'web'), { recursive: true });
+  ok(['unbind', 'shop-demo', '--folder', join(home, 'web')]);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), /^folders:\n---$/m, 'a folder since deleted can still be unbound');
+  ok(['init', 'shop-demo', '--folder', join(home, 'api')]);
+  assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^folders:\\n  - ${api}\\n---$`, 'm'), 'init binds again after an unbind');
+});
+
+test('park --thread writes only the card: --title, --status, --waiting and --nodes are not passed to the thread', () => {
+  const { home, map, ok, dom } = setup();
+  const nogit = join(home, 'notes');
+  mkdirSync(nogit);
+  ok(['init', 'shop-demo']);
+  const out = ok(['park', 'reels series', '--cwd', nogit, '--domain', 'shop-demo', '--thread', 'promo', '--session', 'sess-p',
+    '--title', 'Hijack', '--status', 'done', '--waiting', 'merge? [merge | wait]', '--nodes', 'table:orders', '--decision', 'x', '--note', 'y', '--park', 'z']);
+  assert.match(out, /park --thread writes only the card; not written: --title, --decision, --park, --status, --waiting, --nodes, --note\n/);
+  assert.doesNotMatch(readFileSync(dom('threads', 'promo.md'), 'utf8'), /^- z$/m, 'its own --park is not written');
+  // --take is dropped too: park adds a card, it never takes a thread over.
+  const res = map(['park', 'second', '--cwd', nogit, '--domain', 'shop-demo', '--thread', 'promo', '--session', 'sess-q', '--take']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /owned by session sess-p/);
+  assert.match(readFileSync(dom('threads', 'promo.md'), 'utf8'), /^owner: sess-p$/m);
+  const t = readFileSync(dom('threads', 'promo.md'), 'utf8');
+  assert.match(t, /^status: in-progress$/m);
+  assert.match(t, /^nodes: \[\]$/m);
+  assert.match(t, /^waiting_on_owner: null$/m);
+  assert.doesNotMatch(t, /^waiting_(at|set|stamps):/m);
+  assert.match(t, /^# promo$/m);
+  assert.match(t, /## Parked\n- reels series \(card: parked\.md\)\n/);
+  assert.doesNotMatch(t, /- .*: x$|sess-p: y/m);
 });

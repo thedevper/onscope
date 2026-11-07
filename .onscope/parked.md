@@ -1,27 +1,24 @@
 Board (2026-11-07; each open card carries its tag after the date):
 NOW:
-- map.mjs keeps only the last --decision (silent data loss)
 - crossSessionInbound accept on bypass workers (security)
 - worker.mjs: a late background session runs unregistered
 - warn when the installed onscope is releases behind
+- skills never fire in golden runs
 NEXT:
 - fixed review check names
 - rule 7 tune: the four most-dismissed review checks
 - review misses sit at depth 2 (guards, real-data assumptions)
 - I4 measure what rules, brief and session start add per turn
-- one scripts/lib/sessions.mjs (live sessions, pid checks, thread holder)
-- one branch-name validator (worker.mjs and the branch-naming skill)
-- per-question waiting stamps
 - golden proxy graders advisory or judge-gated
 - pane: toast for an @reply that names no question
 - pane: clear masterPaneReplies at load
 - pane: drop suggestions off on เปิดกลับมา (recommended: drop it)
 - review-lens item 8 names a retry or longer wait
 - docs/formats.md Owner line for --take
-- map.mjs waiting refusal message limits
-- map.mjs unbind --folder
 - safety undo when the value is unchanged
 - safety.mjs one fixed cannot-confirm line
+- golden variance: 5 runs of each flipping case
+- pane and formats.md use waiting_stamps
 LATER:
 - scan.mjs recreates a removed data dir
 - openTerminal trusts an inherited CMUX_SOCKET_PATH
@@ -42,6 +39,7 @@ LATER:
 - fixture capture-and-redact script
 - D2 step 2: master libs under its folder
 - one marker-name rule (with D2 step 2)
+- branch.mjs regex as a constant plus a test
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -75,7 +73,7 @@ IDEA:
 - [ ] 2026-11-04 [LATER] scan.mjs: a data dir removed mid-run is still recreated by the scan's other writes (withLock's mkdir of scan/, the state file, node and inbox writes); log() no longer does. Fix: the writers stop creating dataDir itself, or the scan checks it before each write phase (from: memory-cards review)
 - [x] 2026-11-04 cmux.mjs surfaceOf still trusts any inherited CMUX_SURFACE_ID (only tmux is excluded): restart.mjs, for a worker in Terminal/iTerm2/WezTerm/Ghostty.app started inside cmux, gets the master's surface, ends the worker and types its resume line into the master. Trust the ids only with TERM_PROGRAM ghostty and __CFBundleIdentifier com.cmuxterm.app, as the pane's locateWorker now does (from: pane-cards review) (moot: the code went with the terminal worker path, chore/drop-terminal)
 - [x] 2026-11-04 two prompt-box readers: skills/master/scripts/cmux.mjs draftOf (one-line drafts, for typing into an empty box) and mods/lib/box.mjs boxText/boxHolds (wrapped boxes and paste placeholders, for the automatic Enter; no imports, so the pane and terminal.mjs share it). Have cmux.mjs build draftOf on boxText so one reading follows Claude Code's box (cmux.mjs is shared-code work) (from: pane-cards review) — done: draftOf is boxText's text when it is one line; a box no rule closes now reads as unreadable (undefined) instead of its prompt line.
-- [ ] 2026-11-04 [NEXT] per-question waiting stamps: map.mjs --waiting stamps waiting_at per question and keeps the stamp of a question that did not change, so the pane keeps question order across edits and reloads and can drop its in-memory first-seen map. Today the set gets one new stamp on every --waiting: a worker that rewrites its questions after an answer's enqueue but before it reads it is asked again (an answer's landed time is its first transcript entry), an edited question moves to the bottom of the รอคุณ box, and a pane reload falls back to the set's waiting_at (merged 2026-11-07 from three cards; from: pane-cards review, C2.1 pane question order, master review of #49)
+- [x] 2026-11-04 [NEXT] per-question waiting stamps: map.mjs --waiting stamps waiting_at per question and keeps the stamp of a question that did not change, so the pane keeps question order across edits and reloads and can drop its in-memory first-seen map. Today the set gets one new stamp on every --waiting: a worker that rewrites its questions after an answer's enqueue but before it reads it is asked again (an answer's landed time is its first transcript entry), an edited question moves to the bottom of the รอคุณ box, and a pane reload falls back to the set's waiting_at (merged 2026-11-07 from three cards; from: pane-cards review, C2.1 pane question order, master review of #49) — done in fix/map-cards (map.mjs writes waiting_stamps; the pane using it is its own card)
 - [x] 2026-11-04 restart.mjs knows a worker by its worktree when its registry id is null or stale, but never rebinds the entry; rebind it (as worker.mjs --bind does) when restart resumes it, so the broker and pane reach that worker by id again (from: lib-cards: restart knows a worker with a stale id) — closed 2026-11-07: moot, restart.mjs is --self only and resumes no worker since #85 (chore/drop-terminal)
 - [ ] 2026-11-04 [LATER] tests: one shared grader-file parser: move evals-graders.test.mjs's strict frontmatter() into tests/helpers.mjs and use it in evals-golden, rules-l3-graders and review-graders tests, whose own regexes can disagree with it (a double-quoted pattern, a path: inside a pattern) (merged 2026-11-07 from two cards; from: eval cards (review of fix/eval-cards), golden suite)
 - [x] 2026-11-05 restart.mjs:107 skip reason still calls inTmux(env) without pid, so an inherited TMUX is reported 'in tmux'; pass s.pid (from: pane surface fallback) — closed 2026-11-07: moot, inTmux is gone from the code
@@ -83,8 +81,8 @@ IDEA:
 - [x] 2026-11-05 restart.mjs paneHolds and cmux-ids tmuxHolds are two ancestor walks with different hop limits and unknown-parent rules; share one. Also restart.mjs runs ps -A once per session through surfaceOf: read parentsIn once and pass it as up (from: pane surface fallback) (moot: the code went with the terminal worker path, chore/drop-terminal)
 - [x] 2026-11-05 master-pane locateWorker reads TMUX, CMUX_* and TERM_PROGRAM from the whole `ps -E` line, so a word in the command line (`claude --name CMUX_WORKSPACE_ID=x`) can pass for env; read only the env part (cmux.mjs envPart does) without a second ps (from: pane surface fallback) (moot: the code went with the terminal worker path, chore/drop-terminal)
 - [ ] 2026-11-04 [LATER] worker.mjs openTerminal takes an inherited CMUX_SOCKET_PATH as being inside cmux; a master in another terminal opened from cmux tries cmux new-workspace and, when refused, is told the local-tmux reason. Check that this process runs in cmux's own terminal first (__CFBundleIdentifier com.cmuxterm.app and TERM_PROGRAM ghostty; cmux.mjs inCmux did this before chore/drop-terminal removed it) (from: fix/cmux-surface-guard: trust cmux ids only in cmux's own terminal)
-- [ ] 2026-11-05 [NEXT] one core lib scripts/lib/sessions.mjs for live sessions, pid checks and who holds a thread: worker.mjs and map.mjs each have their own liveSessions() over <config>/sessions/*.json and their own holderOf(), and worker.mjs, map.mjs and scripts/lib/lock.mjs each test a pid (EPERM counts as alive in worker.mjs); share one so the copies cannot drift (map.mjs --take misses a resumed worker matched by worktree and an unbound worker) (merged 2026-11-07 from three cards; restart.mjs has no session reader since #85; from: chore/box-reader-cards, Card D1-A background workers, map.mjs --take never takes from a live owner)
-- [ ] 2026-11-05 [NEXT] map.mjs: the waiting refusal message still says choices are whole sentences (up to 1200 chars); 0.3.0's brief limits a question to 200 chars and a choice to 60. Align the message, or check the limits there (map.mjs is not in ask-less's files) (from: Workers ask the owner less (C3.2 + C3.3))
+- [x] 2026-11-05 [NEXT] one core lib scripts/lib/sessions.mjs for live sessions, pid checks and who holds a thread: worker.mjs and map.mjs each have their own liveSessions() over <config>/sessions/*.json and their own holderOf(), and worker.mjs, map.mjs and scripts/lib/lock.mjs each test a pid (EPERM counts as alive in worker.mjs); share one so the copies cannot drift (map.mjs --take misses a resumed worker matched by worktree and an unbound worker) (merged 2026-11-07 from three cards; restart.mjs has no session reader since #85; from: chore/box-reader-cards, Card D1-A background workers, map.mjs --take never takes from a live owner) — done in #107
+- [x] 2026-11-05 [NEXT] map.mjs: the waiting refusal message still says choices are whole sentences (up to 1200 chars); 0.3.0's brief limits a question to 200 chars and a choice to 60. Align the message, or check the limits there (map.mjs is not in ask-less's files) (from: Workers ask the owner less (C3.2 + C3.3)) — done in fix/map-cards (the message states the limits; not checked there)
 - [ ] 2026-11-05 [LATER] Move the pane focus to the next open question after ทิ้ง and เปลี่ยน too, not only after an answer (from: C2.1 pane question order)
 - [x] 2026-11-05 map.mjs --waiting stamps waiting_at anew for the whole set even when a question did not change; a per-question stamp (or keeping waiting_at for unchanged questions) would let the pane drop its in-memory first-seen map, which a pane reload loses (from: C2.1 pane question order) — closed 2026-11-07: merged into the per-question waiting stamps card
 - [x] 2026-11-05 docs/integration-m5.md:49 still lists three review outcomes (fixed, dismissed, missed); add reported and carded or mark the doc historical (from: review log outcomes)
@@ -123,10 +121,10 @@ IDEA:
 - [ ] 2026-11-07 [NOW] worker.mjs: a background start whose job line is not read and whose session never shows drops the entry but stops nothing; a late session then runs unregistered. Look it up by name in claude agents --json and stop it, as the job-id path does (from: drop the terminal worker path)
 - [ ] 2026-11-07 [NEXT] pane: a busy worker's @reply that names no question while that worker has an open [อนุมัติ] goes to the master as a peer message; toast that it cannot carry the approval (use the question's อื่นๆ or press a choice) (from: reply-hold)
 - [ ] 2026-11-07 [NEXT] agents/review-lens.md item 8 (weakened checks) names 'a retry, a longer wait or timeout' among weakened checks, so a review that never loads root-cause still sees it. Only the lens: rules/rules.md has 7 characters left under budget B2, so no rule text is added (review of root-cause, 2026-11-07; reworded 2026-11-07) (from: root-cause skill)
-- [ ] 2026-11-07 [NOW] map.mjs thread keeps only the last --decision when several are passed in one call (others are silently dropped); keep all or refuse (from: review-fix)
-- [ ] 2026-11-07 [NEXT] worker.mjs branch-name check (lines ~487 and 544) disagrees with the branch regex in the onscope branch-naming skill: refuses release/1.2.0, accepts x--y and x-; one shared validator for both (from: small-skills review 2026-11-07)
+- [x] 2026-11-07 [NOW] map.mjs thread keeps only the last --decision when several are passed in one call (others are silently dropped); keep all or refuse (from: review-fix) — done in #98
+- [x] 2026-11-07 [NEXT] worker.mjs branch-name check (lines ~487 and 544) disagrees with the branch regex in the onscope branch-naming skill: refuses release/1.2.0, accepts x--y and x-; one shared validator for both (from: small-skills review 2026-11-07) — done in #107
 - [ ] 2026-11-07 [NEXT] safety.mjs: end every cannot-confirm path in one fixed line (cannot apply: reason, or retry) so the safety skill needs one rule, not a 3-row table (from: small-skills review 2026-11-07)
-- [ ] 2026-11-07 [NEXT] map.mjs: add unbind --folder so undoing a folder bind is a command, not a hand edit of domain.md (from: small-skills review 2026-11-07)
+- [x] 2026-11-07 [NEXT] map.mjs: add unbind --folder so undoing a folder bind is a command, not a hand edit of domain.md (from: small-skills review 2026-11-07) — done in fix/map-cards
 - [x] 2026-11-07 brief.md: a needed change in a file outside the worker's scope becomes a card with the exact change, never a question to the owner (measured 2026-11-07: the leftover class of non-approval questions) (from: master card plan 2026-11-07) — closed 2026-11-07: done in #97
 - [x] 2026-11-07 master skill release step: at most one behaviour change per release where practical, and the golden suite before and after a change to rules, a skill or the brief (its cost needs the owner's yes) (D3, broken on 0.3.13) (from: master card plan 2026-11-07) — closed 2026-11-07: done in #97
 - [ ] 2026-11-07 [NOW] warn when the installed onscope is releases behind: at session start, once per session, when the installed version is older than the newest tag of its marketplace (read locally from the marketplace clone; no network call of our own), say so in one line with the command to update (measured 2026-11-07 across several machines: some ran eight releases behind for days, and their workers missed every fix since) (from: cross-machine usage 2026-11-07)
@@ -151,3 +149,8 @@ IDEA:
 - [ ] 2026-11-07 [IDEA] safety undo: also remove this scope's switch (not 'set back to <from>') whenever the scope had no switch of its own before; 'back to auto' pins the scope, so a later global 'ask' no longer reaches it. Check the safety-switch eval grader wording first. Related: `from` in safety.mjs set reads only [scope, global], so for a repo inside a project the logged `from` and the undo ignore the project's switch (from: safety-small: undo removes switch + fixed cannot-confirm line)
 - [ ] 2026-11-07 [NEXT] safety.mjs: a stored repo key whose folder was moved or deleted cannot be named by --scope (scopeKey runs repoScope on it), so its switch, and its 'onscope switch: push in the repository at …' prose in settings autoMode.allow, can never be removed; accept a stored repo:<…/.git> key as itself for unset (from: safety-small review)
 - [ ] 2026-11-07 [NEXT] safety.mjs mirror(): writes autoMode allow prose for every non-global auto/off switch without checking confirmed(), so an unconfirmed or hand-written switch that show reports as ignored still becomes an allow rule on the next set (from: safety-small review)
+- [ ] 2026-11-07 [NOW] skills never fire in golden runs: in 45 runs no skill was invoked although the rules page and skill list were loaded, so golden measures the rules page only (from: map-cards board sync)
+- [ ] 2026-11-07 [NEXT] golden variance: two cases flip between releases with no related change; run 5 of each per release (one --case per case: --case takes no brace glob) (from: map-cards board sync)
+- [ ] 2026-11-07 [LATER] skills/git/branch.mjs reads its regex from SKILL.md at run time; keep a constant plus a test that the skill shows the same text (from: map-cards board sync)
+- [ ] 2026-11-07 [NEXT] pane and docs/formats.md use map.mjs waiting_stamps (one stamp per question, in waiting_on_owner order; kept while a question is written word for word, new when new, reworded or asked again after it was taken out): master-pane.tsx orders the รอคุณ box by it and drops its in-memory firstAsked map; pruneAnswers asks again only when the question's own stamp is newer than the answer's landing; lib/threads.ts reads it; formats.md documents it (from: map-cards)
+- [ ] 2026-11-07 [LATER] map.mjs waiting_stamps trusts a stamp line whose count matches waiting_on_owner: if a map.mjs older than waiting_stamps rewrites the questions (it leaves the stamps line), the next write gives a new question a removed one's stamp. Rare (one owner session runs one version); fix by storing the waiting_at the stamps were written with and ignoring them when it differs (from: map-cards review)
