@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { runEntry } from './secret-scan-helpers.mjs';
-import { PRESETS } from '../scripts/setup.mjs';
 import { PUSH_ALLOW } from '../scripts/safety.mjs';
 
 // The owner's way to loosen a line, end to end through the real hooks: the PreToolUse entry sees
@@ -328,6 +327,59 @@ test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mo
   assert.ok(load(settingsFile).autoMode.soft_deny.some((r) => /production/.test(r)));
 });
 
+test('an unconfirmed global switch falls back to the /setup preset, so a stale push allow rule is removed', () => {
+  // /setup's default preset, then the push allow rule an earlier mirror wrote for a hand-written global
+  // push auto, which is still in safety.json but unconfirmed.
+  const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox();
+  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
+  const s = load(settingsFile);
+  s.autoMode.allow.push(PUSH_ALLOW);
+  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' } }, log: [] }));
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(default\)/);
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
+  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
+  assert.ok(load(settingsFile).permissions.ask.includes(PUSH_ASK));
+  // With /setup's owner preset (it adds the rule and records it) the same set keeps the push allow rule.
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: {}, log: [] }));
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(repo:/);
+  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
+});
+
+test('a /setup record that names the push allow rule is not enough on its own: settings must still hold it', () => {
+  // The record is a file no guard protects; an edit to it alone must not make push auto or write the rule.
+  const { repo, env, settingsFile, safetyCli } = sandbox();
+  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
+  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
+  const r = load(record);
+  r.added['autoMode.allow'].push(PUSH_ALLOW);
+  writeFileSync(record, JSON.stringify(r));
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(default\)/);
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
+  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
+});
+
+test('a stored repo key whose folder was moved can still be named by --scope: unset removes its switch and its prose', () => {
+  const { home, repo, key, safetyFile, settingsFile, safetyCli, owner } = sandbox();
+  assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
+  const prose = () => (load(settingsFile).autoMode?.allow ?? []).filter((r) => r.startsWith('onscope switch:'));
+  assert.equal(prose().length, 1);
+  renameSync(repo, join(home, 'work', 'moved-away'));
+  assert.ok(safetyCli('show', '--cwd', home).stdout.includes(`${key} push auto`), 'show prints the stored key');
+  // Only removing it takes the stored key as is; any other value still needs a real repository.
+  assert.match(safetyCli('preview', 'push', 'ask', '--scope', key).stderr, /not inside a git repository/);
+  const res = owner('push', 'unset', '--scope', key);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(load(safetyFile).switches, {});
+  assert.deepEqual(prose(), []);
+  // A key that is not stored still has to name a real repository.
+  const bad = safetyCli('preview', 'push', 'auto', '--scope', 'repo:/nowhere/at/all/.git');
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /not inside a git repository/);
+});
+
 test('a settings file it cannot write leaves safety.json untouched', () => {
   const { home, settingsFile, safetyFile, safetyCli } = sandbox();
   symlinkSync(join(home, 'missing-target.json'), settingsFile);
@@ -564,8 +616,8 @@ test('preview still shows the change and the undo line when settings.json cannot
 // preview of push auto said to set it "back to auto", which undoes nothing; "back to ask" instead would be
 // stricter than before. The undo removes this scope's switch.
 test('when the value set is already in force, the undo removes this scope\'s switch, and following it restores the state before', () => {
-  const settings = { autoMode: { allow: PRESETS.owner['autoMode.allow'] } };
-  const { repo, key, env, safetyFile, safetyCli, owner } = sandbox({ settings });
+  const { repo, key, env, safetyFile, safetyCli, owner } = sandbox();
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
   const pre = arm(env, ['push', 'auto', '--scope', 'repo', '--cwd', repo], 'test-session-undo');
   assert.equal(pre.code, 0, pre.stderr);
   assert.match(pre.stdout, new RegExp(`Undo after applying: say "remove the push switch for ${esc(key)}" \\(node .* set 'push' 'unset' --scope '${esc(key)}' --yes\\)`));

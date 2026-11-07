@@ -18,7 +18,7 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
-import { dataDir, pluginRoot, settingsPath } from './lib/paths.mjs';
+import { dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
 import { argsKey, bindMark, marked, orchestrated, propose, readMarks, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
@@ -70,8 +70,16 @@ function readSettings() {
 }
 
 // New user: commit auto, push ask. The owner preset of /setup (plain push allowed) starts push at auto.
+// Push is auto only while /setup's record says it added the push allow rule (the owner preset) and that
+// rule is still in settings. The rule alone may be one an earlier switch wrote, and the fallback must not
+// keep what it is fixing; the record alone is a file no guard protects, while settings.json is.
+// A record that cannot be read counts as none (push ask, the safe value).
 export function defaults(settings = {}) {
-  const pushAuto = (settings.autoMode?.allow ?? []).includes(PUSH_ALLOW);
+  let added;
+  try {
+    added = readJsonStrict(setupStatePath())?.added?.['autoMode.allow'];
+  } catch {}
+  const pushAuto = Array.isArray(added) && added.includes(PUSH_ALLOW) && (settings.autoMode?.allow ?? []).includes(PUSH_ALLOW);
   return Object.fromEntries(LINES.map((l) => [l, l === 'commit' || (l === 'push' && pushAuto) ? 'auto' : 'ask']));
 }
 
@@ -267,10 +275,12 @@ const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
 const cli = (line, value, scope) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)} --yes`;
 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
-// (a stored key repo:<common dir> names itself) or domain:<name>.
+// (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
+// as is, so a switch whose folder was moved or deleted can still be removed) or domain:<name>.
 export const SCOPE_KEY = /^(global|repo:\/[^\r\n]*|domain:[A-Za-z0-9][\w.-]*)$/;
-function scopeKey(args) {
+function scopeKey(args, state, unset) {
   const scope = args.scope;
+  if (unset && scope.startsWith('repo:/') && SCOPE_KEY.test(scope) && Object.hasOwn(state.switches, scope)) return scope;
   if (scope === 'repo' || /^repo:/.test(scope)) {
     const dir = scope === 'repo' ? args.cwd || process.cwd() : scope.slice(5);
     if (!isAbsolute(dir) || /[\r\n]/.test(dir)) throw new Error(`repo scope "${scope}" must name a folder by its absolute path (show prints it)`);
@@ -308,7 +318,13 @@ function setUnlocked(args, write, key) {
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
   if (!VALUES.includes(value) && value !== UNSET) throw new Error(`unknown value "${value}" (use ask, auto, off, or unset to remove this scope's switch)`);
-  const scope = scopeKey(args);
+  let state;
+  try {
+    state = readSafetyStrict();
+  } catch (err) {
+    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`, { reason: err.message });
+  }
+  const scope = scopeKey(args, state, value === UNSET);
   // preview works without settings.json (the eval sandbox cannot read it); set never writes blind.
   let unread;
   let { path, seen, settings } = { path: settingsPath(), seen: undefined, settings: {} };
@@ -317,12 +333,6 @@ function setUnlocked(args, write, key) {
   } catch (err) {
     if (write) throw err;
     unread = err;
-  }
-  let state;
-  try {
-    state = readSafetyStrict();
-  } catch (err) {
-    throw new Stop(`onscope safety: ${err.message}. Nothing was written and nothing was proposed.`, { reason: err.message });
   }
   const next = structuredClone(state);
   const unset = value === UNSET;
