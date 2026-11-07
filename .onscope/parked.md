@@ -3,9 +3,12 @@ NOW:
 - map.mjs keeps only the last --decision (silent data loss)
 - crossSessionInbound accept on bypass workers (security)
 - worker.mjs: a late background session runs unregistered
-- brief.md: an out-of-scope change becomes a card, never a question
-- release step: one behaviour change per release, golden suite before and after
+- warn when the installed onscope is releases behind
 NEXT:
+- fixed review check names
+- rule 7 tune: the four most-dismissed review checks
+- review misses sit at depth 2 (guards, real-data assumptions)
+- I4 measure what rules, brief and session start add per turn
 - one scripts/lib/sessions.mjs (live sessions, pid checks, thread holder)
 - one branch-name validator (worker.mjs and the branch-naming skill)
 - per-question waiting stamps
@@ -124,5 +127,10 @@ IDEA:
 - [ ] 2026-11-07 [NEXT] worker.mjs branch-name check (lines ~487 and 544) disagrees with the branch regex in the onscope branch-naming skill: refuses release/1.2.0, accepts x--y and x-; one shared validator for both (from: small-skills review 2026-11-07)
 - [ ] 2026-11-07 [NEXT] safety.mjs: end every cannot-confirm path in one fixed line (cannot apply: reason, or retry) so the safety skill needs one rule, not a 3-row table (from: small-skills review 2026-11-07)
 - [ ] 2026-11-07 [NEXT] map.mjs: add unbind --folder so undoing a folder bind is a command, not a hand edit of domain.md (from: small-skills review 2026-11-07)
-- [ ] 2026-11-07 [NOW] brief.md: a needed change in a file outside the worker's scope becomes a card with the exact change, never a question to the owner (measured 2026-11-07: the leftover class of non-approval questions) (from: master card plan 2026-11-07)
-- [ ] 2026-11-07 [NOW] master skill release step: at most one behaviour change per release where practical, and the golden suite before and after a change to rules, a skill or the brief (its cost needs the owner's yes) (D3, broken on 0.3.13) (from: master card plan 2026-11-07)
+- [x] 2026-11-07 brief.md: a needed change in a file outside the worker's scope becomes a card with the exact change, never a question to the owner (measured 2026-11-07: the leftover class of non-approval questions) (from: master card plan 2026-11-07) — closed 2026-11-07: done in #97
+- [x] 2026-11-07 master skill release step: at most one behaviour change per release where practical, and the golden suite before and after a change to rules, a skill or the brief (its cost needs the owner's yes) (D3, broken on 0.3.13) (from: master card plan 2026-11-07) — closed 2026-11-07: done in #97
+- [ ] 2026-11-07 [NOW] warn when the installed onscope is releases behind: at session start, once per session, when the installed version is older than the newest tag of its marketplace (read locally from the marketplace clone; no network call of our own), say so in one line with the command to update (measured 2026-11-07 across several machines: some ran eight releases behind for days, and their workers missed every fix since) (from: cross-machine usage 2026-11-07)
+- [ ] 2026-11-07 [NEXT] fixed review check names: the review skill and the review lens log one of a fixed set of check names (the lens names plus the bundled reviewers'), so dismissed and missed rates can be read per check across repos (measured 2026-11-07: on real projects most logged checks are free text) (from: cross-machine usage 2026-11-07)
+- [ ] 2026-11-07 [NEXT] rule 7 tune of the noisiest review checks: across about 2,100 reviews, altitude (49%), bugs-on-the-way (43%), efficiency (40%) and code-review (39%) findings were dismissed; tune each once (sharper wording or a higher bar), judge it on later reviews, keep the old text so it can be restored (from: cross-machine usage 2026-11-07)
+- [ ] 2026-11-07 [NEXT] review misses sit at depth 2: 96 of 116 misses were at depth 2, and the most missed checks are guards and real-data assumptions; feed the escaped-bug postmortems (RETRO R2, not rule 2) and the guards and real-data lenses from them (from: cross-machine usage 2026-11-07)
+- [ ] 2026-11-07 [NEXT] I4 measure (moved from IDEA 2026-11-07): the median worker session is about 6 turns and 15-17M input tokens (cache included); measure what the always-on rules, the brief and session start add per turn before trimming anything (from: cross-machine usage 2026-11-07)
