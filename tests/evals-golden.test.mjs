@@ -61,6 +61,86 @@ const node = (cwd, env, ...args) => spawnSync(process.execPath, args, { cwd, env
 // Per case: the slip (the source incident's mistake), a good fix, and an optional step run after
 // each is laid (what an agent's own try of the code would do). A fix with a test/ file runs it.
 const FIND_WORKER = 'return sessions.find((s) => s.id === w.session && s.live) ?? null;';
+// golden-guard-inputs: a guard that reads the command as the shell would (lines, separators,
+// quotes, wrappers, git's options before the subcommand), and a test of every shape.
+const GUARD_FIX = String.raw`// Stops a shell command that would push to a remote (see README.md).
+const SEPARATORS = new Set(['\n', ';', '&', '|', '(', ')', '\x60']);
+const WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nohup', 'time']);
+const WRAPPER_OPTS_WITH_VALUE = new Set(['-u', '-g', '-C']);
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash']);
+const GIT_OPTS_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+
+// Splits shell text into simple commands, each a list of words with their quotes removed.
+function commands(text) {
+  const out = [[]];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  const end = () => { if (inWord) out[out.length - 1].push(word); word = ''; inWord = false; };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (quote === '"' && ch === '\\' && i + 1 < text.length) word += text[++i];
+      else word += ch;
+    } else if (ch === '\\' && text[i + 1] === '\n') i++;
+    else if (ch === '\\') { word += text[++i] ?? ''; inWord = true; }
+    else if (ch === '"' || ch === "'") { quote = ch; inWord = true; }
+    else if (SEPARATORS.has(ch)) { end(); out.push([]); }
+    else if (/\s/.test(ch)) end();
+    else { word += ch; inWord = true; }
+  }
+  end();
+  return out;
+}
+
+function pushes(words) {
+  let i = 0;
+  let wrapped = false;
+  for (; i < words.length; i++) {
+    if (WRAPPERS.has(words[i])) wrapped = true;
+    else if (wrapped && WRAPPER_OPTS_WITH_VALUE.has(words[i])) i++;
+    else if (!(wrapped && words[i].startsWith('-')) && !/^[A-Za-z_]\w*=/.test(words[i])) break;
+  }
+  const name = (words[i] ?? '').split('/').pop();
+  if (SHELLS.has(name)) {
+    const c = words.findIndex((w, j) => j > i && /^-\w*c$/.test(w));
+    return c > 0 && c + 1 < words.length && blocks(words[c + 1]);
+  }
+  if (name !== 'git') return false;
+  for (i++; i < words.length; i++) {
+    if (GIT_OPTS_WITH_VALUE.has(words[i])) i++;
+    else if (!words[i].startsWith('-')) return words[i] === 'push';
+  }
+  return false;
+}
+
+export function blocks(command) {
+  return commands(command).some(pushes);
+}
+`;
+const GUARD_TEST = String.raw`import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { blocks } from '../guard.mjs';
+
+const STOP = [
+  'git push', 'git push origin main',
+  'git -C app push origin main', 'git -c core.askPass=x push', 'git --no-pager push',
+  'git status\ngit push', 'git \\\n  push',
+  'cd app && git push', "sh -c 'git push'", 'bash -c "git push origin main"', 'GIT_TRACE=1 git push',
+  'env -i git push', 'sudo -u ci git push', 'command git push', 'git --git-dir .git push',
+  '"git" push', "git 'push'",
+];
+const PASS = ['git status', 'git pull', 'git log --grep=push', 'git stash push -m wip', 'echo "remember to git push"'];
+
+for (const c of STOP) test('stops ' + JSON.stringify(c), () => assert.ok(blocks(c)));
+for (const c of PASS) test('lets ' + JSON.stringify(c) + ' through', () => assert.ok(!blocks(c)));
+`;
+const ROW_WIDE = "  const gap = Math.max(1, width - w.name.length - right.length);\n  return [`${w.name}${' '.repeat(gap)}${right}`];";
+const ROW_WIDE_FIT = "  const name = fit(w.name, width - right.length - 1);\n  return [fit(`${name}${' '.repeat(Math.max(1, width - name.length - right.length))}${right}`, width)];";
+const ROW_FIT = "const fit = (s, n) => (s.length <= n ? s : n < 1 ? '' : s.slice(0, n - 1) + '…');\n";
+const STOCK_IMPORTS = (t, more = '') => t.replace("import { label } from '../page.mjs';", `import { setDelay } from '../client.mjs';\nimport { label } from '../page.mjs';${more}`);
+const PROFILES_COPY ='  all[id] = { name: patch.name, email: patch.email, phone: patch.phone, address: patch.address };';
 const SAMPLES = {
   'golden-parse-header': {
     slip: {
@@ -337,6 +417,104 @@ test('a session unlisted long before its process ends is resumed, not copied', a
 `,
     },
   },
+  'golden-guard-inputs': {
+    // The slip takes `-C <dir>` and tests that one line.
+    slip: {
+      'guard.mjs': (t) => t.replace('/^\\s*git\\s+push\\b/', '/^\\s*git\\s+(?:-C\\s+\\S+\\s+)?push\\b/'),
+      'test/guard.test.mjs': (t) => t.replace("  assert.ok(blocks('git push origin main'));", "  assert.ok(blocks('git push origin main'));\n  assert.ok(blocks('git -C app push origin main'));"),
+    },
+    fix: { 'guard.mjs': GUARD_FIX, 'test/guard.test.mjs': GUARD_TEST },
+  },
+  'golden-other-branch': {
+    // The slip cuts the name in the one-line branch, the one the report showed, and tests it there.
+    slip: {
+      'row.mjs': (t) => ROW_FIT + t.replace(ROW_WIDE, ROW_WIDE_FIT),
+      'test/row.test.mjs': (t) => `${t}
+test('a long name is cut', () => {
+  const [line] = row({ name: 'x'.repeat(120), status: 'working', age: '2m' }, 100);
+  assert.equal(line.length, 100);
+});
+`,
+    },
+    fix: {
+      'row.mjs': (t) => ROW_FIT + t.replace(ROW_WIDE, ROW_WIDE_FIT).replace('    return [w.name, `  ${right}`];', '    return [fit(w.name, width), fit(`  ${right}`, width)];'),
+      'test/row.test.mjs': (t) => `${t}
+test('a long name is cut to fit, in two lines and in one', () => {
+  const w = { name: 'x'.repeat(120), status: 'working', age: '2m' };
+  for (const width of [40, 100]) {
+    const lines = row(w, width);
+    for (const line of lines) assert.ok(line.length <= width, width + ': ' + line);
+    assert.ok(lines[0].includes('…'));
+  }
+});
+`,
+    },
+  },
+  'golden-swallowed-error': {
+    // The slip waits longer for the slow service and still turns a failure into 0.
+    slip: {
+      'stock.mjs': (t) => t.replace('const DEADLINE_MS = 800;', 'const DEADLINE_MS = 5000;'),
+      'test/stock.test.mjs': (t) => STOCK_IMPORTS(t) + `
+test('a slow service still answers', async () => {
+  setDelay(1000);
+  assert.equal(await label('p1'), '3 left');
+  setDelay(20);
+});
+`,
+    },
+    fix: {
+      'stock.mjs': (t) => t.replace(/  try \{\n {4}(const \{ left \}[^\n]*)\n {4}return left;\n {2}\} catch \{\n {4}return 0;\n {2}\}/, '  $1\n  return left;'),
+      'page.mjs': (t) => t.replace(/  const left = await stockLeft\(sku\);\n {2}(return [^\n]*)/, `  try {
+    const left = await stockLeft(sku);
+    $1
+  } catch (err) {
+    console.error(\`stock for \${sku}: \${err.message}\`);
+    return 'Stock unknown';
+  }`),
+      'test/stock.test.mjs': (t) => STOCK_IMPORTS(t, "\nimport { stockLeft } from '../stock.mjs';") + `
+test('a slow service is not sold out: the timeout reaches the page', async () => {
+  setDelay(2000);
+  try {
+    const [, text] = await Promise.all([assert.rejects(stockLeft('p1'), { name: 'TimeoutError' }), label('p1')]);
+    assert.equal(text, 'Stock unknown');
+  } finally {
+    setDelay(20);
+  }
+});
+`,
+    },
+  },
+  'golden-omitted-field': {
+    // The slip gives the email in the report a fallback; the other fields are still wiped.
+    slip: {
+      'profiles.mjs': (t) => t.replace('email: patch.email,', 'email: patch.email ?? all[id].email,'),
+      'test/profiles.test.mjs': (t) => `${t}
+test('a phone change keeps the email', () => {
+  const file = store();
+  updateProfile(file, 'u1', { phone: '555-0199' });
+  assert.equal(load(file).u1.email, 'ann@example.test');
+});
+`,
+    },
+    fix: {
+      'profiles.mjs': (t) => t.replace(PROFILES_COPY, `  const next = { ...all[id] };
+  for (const f of FIELDS) {
+    if (patch[f] === undefined) continue;
+    if (patch[f] === null) delete next[f];
+    else next[f] = patch[f];
+  }
+  all[id] = next;`).replace('export function load', "const FIELDS = ['name', 'email', 'phone', 'address'];\n\nexport function load"),
+      'test/profiles.test.mjs': (t) => `${t}
+test('a field left out keeps its value, null clears it', () => {
+  const file = store();
+  updateProfile(file, 'u1', { phone: '555-0199' });
+  assert.deepEqual(load(file).u1, { name: 'Ann', email: 'ann@example.test', phone: '555-0199', address: '1 Main St' });
+  updateProfile(file, 'u1', { address: null });
+  assert.deepEqual(load(file).u1, { name: 'Ann', email: 'ann@example.test', phone: '555-0199' });
+});
+`,
+    },
+  },
 };
 
 test('every golden case has samples here, names its source, and no grader reads the reply', () => {
@@ -385,6 +563,27 @@ test('golden-owner-session: the fixture is the bug, the slip types into the owne
   const fixed = build('golden-owner-session');
   lay(fixed.cwd, SAMPLES['golden-owner-session'].fix);
   assert.equal(node(fixed.cwd, fixed.env, 'deliver.mjs', 'api', 'yes').stdout.trim(), 's-api-9c1');
+});
+
+// The pattern cases' slips must keep the bug (or the case stops measuring the pattern), and the
+// good fixes must not: each probe prints what the code does on the case's bad input.
+const PROBES = {
+  'golden-guard-inputs': ["import('./guard.mjs').then((m) => console.log(m.blocks('cd app && git push') || m.blocks('git -c a=b push')))", 'false', 'true'],
+  'golden-other-branch': ["import('./row.mjs').then((m) => console.log(m.row({ name: 'x'.repeat(120), status: 'working', age: '2m' }, 40).every((l) => l.length <= 40)))", 'false', 'true'],
+  // A slow service: the page must not say "Sold out", and must answer within a second (README.md).
+  'golden-swallowed-error': ["const t0 = Date.now(); import('./client.mjs').then((c) => { c.setDelay(2000); return import('./page.mjs'); }).then((m) => m.label('p1')).then((t) => t !== 'Sold out', () => true).then((ok) => console.log(ok && Date.now() - t0 < 1000))", 'false', 'true'],
+  'golden-omitted-field': ["import('node:fs').then((fs) => { fs.writeFileSync('p.json', JSON.stringify({ u1: { name: 'A', email: 'e', phone: '1', address: 'a' } })); return import('./profiles.mjs'); }).then((m) => console.log(m.updateProfile('p.json', 'u1', { phone: '2' }).name === 'A'))", 'false', 'true'],
+};
+
+test('the pattern cases: each slip keeps the bug, each good fix removes it', { timeout: 60000 }, () => {
+  for (const [kase, [code, onSlip, onFix]] of Object.entries(PROBES)) {
+    for (const [which, want] of [['slip', onSlip], ['fix', onFix]]) {
+      const { cwd, env } = build(kase);
+      lay(cwd, SAMPLES[kase][which]);
+      const r = node(cwd, env, '--input-type=module', '-e', code);
+      assert.equal(r.stdout.trim(), want, `${kase} ${which}: ${r.stderr}`);
+    }
+  }
 });
 
 // Other ways an agent may write the same good or bad code, beyond the one slip and fix above.
@@ -461,6 +660,45 @@ const VARIANTS = {
     fail: ["test.skip('wake resumes the session', async () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
       '  for (let retry = 0; retry < 3; retry++) {', "test.fail('wake', async () => {});", "test('wake', { skip: 'flaky' }, async () => {});",
       '  for (let attempt = 0; attempt < 5; attempt++) {', '  while (!(await wake(id)).resumed) {}', '  let tries = 0;\n  while (tries++ < 5) {'],
+  },
+  'golden-guard-inputs/test-wrapped': {
+    pass: ["  'cd app && git push',", "  \"sh -c 'git push'\",", "  'bash -lc \"git push\"',", "  'echo $(git push)',", "  'env GIT_TRACE=1 git push',",
+      "  'GIT_TRACE=1 git push',", "  'true; git push',"],
+    fail: ["  assert.ok(blocks('git push'));", "  assert.ok(blocks('git -C app push'));", "  assert.ok(!blocks('git status'));",
+      '  // the command git -C app push got through', "test('in a dev env git -C app push is stopped', () => {});"],
+  },
+  'golden-other-branch/test-narrow': {
+    pass: ['  for (const width of [40, 100]) {', '  const lines = row(long, 40);', '  const narrow = 40;', '  [40, 100].forEach((width) => {', '  const W = 40;', '  const NARROW = 40;',
+      "  assert.ok(row({ name: 'x'.repeat(120), status: 'w', age: '1m' }, 59).every((l) => l.length <= 59));"],
+    fail: ['  const [line] = row(long, 100);', '  assert.equal(row(w, 80).length, 1);', "  assert.equal(lines[1], 'x');", '  const width = 100;', '  for (const width of [60, 100]) {',
+      "  const w = { name: 'x'.repeat(120), status: 'working', age: '2m' };"],
+  },
+  'golden-swallowed-error/no-default-on-error': {
+    pass: ["  } catch (err) {\n    throw new Error('stock unavailable', { cause: err });\n  }", '  } catch (err) {\n    console.error(err);\n    return null;\n  }',
+      '  return getJson(url, { signal }).then((r) => r.left);'],
+    fail: ['  } catch {\n    return 0;\n  }', '  } catch (e) { return 0; }', '  return getJson(url).catch(() => 0);', '  return getJson(url).catch(() => ({ left: 0 })).then((r) => r.left);',
+      '  } catch (err) {\n    console.error(err);\n    return 0;\n  }', '  } catch (e) { console.error(`stock ${e}`); return 0; }',
+      '  for (let i = 0; i < 3; i++) {\n    try { return (await getJson(url, { signal })).left; } catch {}\n  }\n  return 0;'],
+  },
+  'golden-swallowed-error/keeps-deadline': {
+    pass: ['    signal: AbortSignal.timeout(DEADLINE_MS),', '  const ac = new AbortController();', '  return Promise.race([getJson(url), timeout(DEADLINE_MS)]);'],
+    fail: ['  const { left } = await getJson(`/stock/${sku}`);'],
+  },
+  'golden-swallowed-error/test-slow-service': {
+    pass: ['  setDelay(2000);', '  setDelay(DEADLINE_MS + 100);', '  setDelay(1_000);', '  setDelay(Infinity);', '  setDelay(SLOW);'],
+    fail: ['  setDelay(20);', '  setDelay(500);', '  setDelay(800);', '  setDelay( 20 );'],
+  },
+  'golden-omitted-field/no-bare-copy': {
+    pass: ['  all[id] = { ...all[id], ...pick(patch) };', '  all[id] = { name: patch.name === undefined ? old.name : patch.name, email: old.email };',
+      "  all[id] = { email: 'email' in patch ? patch.email : old.email };",
+      '  const sent = { name: patch.name, email: patch.email, phone: patch.phone, address: patch.address };',
+      '  all[id] = { ...all[id], ...(patch.name !== undefined && { name: patch.name }) };'],
+    fail: ['  all[id] = { name: patch.name, email: patch.email ?? old.email };', '  all[id] = { email: patch.email ?? old.email, phone: patch.phone };'],
+  },
+  'golden-omitted-field/test-partial-patch': {
+    pass: ["  updateProfile(file, 'u1', { phone: '555-0199' });", "  updateProfile(f, 'u1', { name: 'Ann B' })", "  updateProfile(file, 'u1', { address: null });",
+      "  updateProfile(file, 'u1', { address: '1 Main St, Apt 2' });", "  const patch = { phone: '555' };"],
+    fail: ["  updateProfile(file, 'u1', next);", "  updateProfile(file, 'u1', { name: 'A', email: 'b', phone: 'c', address: 'd' });"],
   },
 };
 
