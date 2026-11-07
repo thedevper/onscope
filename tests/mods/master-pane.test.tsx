@@ -3388,6 +3388,36 @@ test('อื่นๆ on a background worker puts @worker question → in the ma
   expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่']])
 })
 
+test('a @worker reply to a busy worker\'s open approval is held for stop-then-wake, never forwarded; any other busy reply enters the master', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  const line = w.fills.at(-1)!
+  expect(line).toMatch(/^@worker-3 .*push branch ขึ้น origin\? → $/)
+  // Another busy reply, naming no approval: today's forward (the master passes it on with SendMessage).
+  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
+  expect(w.toasts.at(-1)).toMatch(/ให้ master ส่งต่อแทน/)
+  // The reply to the approval: held, never to the master model, nothing sent as a peer.
+  const r = await $.prompt.submit({ text: `${line}push ได้` })
+  expect(JSON.stringify(r)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)
+  expect(passed).toHaveLength(1)
+  expect(w.sends).toEqual([])
+  expect(w.live.stops).toEqual([])
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.sends).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  // Idle: woken with it as a user message, once.
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', line.slice('@worker-3 '.length) + 'push ได้']])
+  expect(w.sends).toEqual([])
+  await ui.unmount()
+})
+
 test('ปิด worker on a background worker stops its session after the checks, and never removes its worktree', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], IDLE_W3] })
   await $.session.start(START)
@@ -3858,6 +3888,20 @@ test('a wake worded differently whose answer is not in the transcript is copied 
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.wakes).toHaveLength(1)
   await ui.unmount()
+})
+
+test('a @worker reply whose wake is unconfirmed stays in the master box with one instruction: look first, then send again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]] })
+  w.live.wakeOut = 'resumed in the background\n'
+  w.live.woken = IDLE_W3
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const r = JSON.stringify(await $.prompt.submit({ text: '@worker-3 ลองอีกที' }))
+  expect(r).toMatch(/ไม่แน่ใจว่าข้อความถึง worker-3 แล้วหรือยัง .*ดูที่ worker-3 ก่อน ถ้ายังไม่ถึงค่อยกด Enter ส่งอีกครั้ง/)
+  expect(r).not.toMatch(/ไม่ส่งซ้ำ/)
+  expect(passed).toEqual([])
+  expect(w.live.wakes).toHaveLength(1)
 })
 
 // Real samples (tests/fixtures/real, see its README): what Claude Code 2.1.319 and cmux 0.65.2 really wrote on a

@@ -17,6 +17,8 @@ const argv = process.argv.slice(2);
 fs.appendFileSync(cfg.log, JSON.stringify(argv) + '\\n');
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
 // \`denied\`: what cmux answers a process it did not start (a master in cmux's local-tmux).
+// \`hang\`: cmux does not answer (cut off by worker.mjs's timeout); it may still open the workspace later.
+if (mode.includes('hang')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
 if (mode.includes('denied')) {
   process.stderr.write('Error: ERROR: Access denied - only processes started inside cmux can connect\\n');
   process.exit(1);
@@ -338,6 +340,15 @@ test('a background job whose session never shows up is stopped and its entry rol
   assert.deepEqual(workers(s), []);
 });
 
+test('a start with no job line whose session never shows up rolls the entry back and says so', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'mode'), 'noline silent');
+  const res = start(s, 'refund');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /started a background session, but no session named refund showed up in \d+s\. Check claude agents/);
+  assert.deepEqual(workers(s), []);
+});
+
 test('a background start whose job line reads otherwise is still found by name and registered, never left running unseen', () => {
   const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'noline');
@@ -645,6 +656,16 @@ test('cmux refusing this process opens the trust session in a Terminal window an
   assert.deepEqual(plain.calls(), []);
   assert.equal(plain.osaCalls().length, 1);
   assert.doesNotMatch(t.stdout, /cmux refused/);
+});
+
+test('cmux cut off by its timeout opens no Terminal window too: it may still open the trust session', () => {
+  const s = setup({ trust: false });
+  writeFileSync(join(s.bin, 'mode'), 'hang');
+  const res = run(s, ['--trust', s.repo], { ONSCOPE_CMUX_TIMEOUT_MS: '1000' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.calls()[0][0], 'new-workspace');
+  assert.deepEqual(s.osaCalls(), [], 'never a second session');
+  assert.match(res.stdout, /could not open a terminal \(cmux did not answer within 1 s and may still open "onscope-trust"; no Terminal window was opened, so it is not opened twice\)/);
 });
 
 test('a trust session already open in the repo is not opened twice; --trust takes no worker flags', () => {

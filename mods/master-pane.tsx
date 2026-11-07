@@ -1196,7 +1196,8 @@ async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, 
 
 // เปิดกลับมา: a question whose session is closed. The session is resumed in a new cmux workspace in its
 // own folder (the cwd its transcript records), in bypassPermissions like the owner's sessions; once it
-// runs, its question gets its buttons.
+// runs, its question says to answer it in that session (it is no background worker the pane sends to), and a
+// pressed choice is copied to paste there.
 async function reopen($: EngineInterface, D: string, session: string, surface: RenderSurface) {
   // Never a second process on a session that still runs: both would write the same transcript. The claim
   // is taken before the first await, so a double press cannot pass it twice.
@@ -1327,7 +1328,8 @@ async function toggleLast($: EngineInterface, worker: string) {
 // A reply typed in the master as `@<worker> <text>` wakes that background worker with it, as the owner's own words
 // (answerIn's reason), and never reaches the master model. Only a prompt the owner typed (composer, or the Remote
 // Control bridge) and only a name in workers.json; anything else, a worker that is no background one, or a busy one,
-// enters the master as typed, so the master can still pass it on.
+// enters the master as typed, so the master can still pass it on; but a busy one's reply to its open approval is held
+// for stop-then-wake, never passed on.
 const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
 async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
   const m = REPLY.exec(e.text.trim())
@@ -1338,14 +1340,35 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   if (typeof reg === 'string' || !reg.some(w => w.name === worker)) return next(e)
-  const { where: at, old } = await findWorker($, worker)
+  const { where: at, old, agent } = await findWorker($, worker)
   const body = text.trim()
   const outcome = at ? await targetAt($, at)!.send(body) : 'unreached'
   await note($, 'delivery', { what: 'reply', worker, method: methodOf(at), outcome, text: body })
-  // A background worker that is busy enters the master: the master forwards it with SendMessage, which reaches a
-  // busy worker in order (spike 1g). One whose wake failed does not: the master's SendMessage cannot reach a stopped
-  // session. It is dropped from the master and the engine puts it back in the box (clearSent's reason), for the
-  // owner to send again.
+  // A reply that answers an open approval of that worker, busy or open in a terminal (อื่นๆ puts `question → ` in the
+  // box), is held, as a press holds one (answerOne), and goes by stop-then-wake once it is idle or closed: the master's SendMessage is a peer's
+  // message, which never carries an approval, so forwarded it would stall the approval.
+  if (at && (outcome === 'busy' || outcome === 'open')) {
+    const keys = await approvalsAnswered($, reg, worker, body)
+    if (keys.length) {
+      const now = await $.clock.now()
+      const from = await transcriptSize($, worker, agent)
+      for (const k of keys) {
+        answered.set(k, { text: body, at: now, seen: false, queued: true, held: true, approval: true, bg: at.bg, ...(outcome === 'open' ? { open: true } : {}), ...(from !== undefined ? { from } : {}) })
+        drafts.delete(k)
+      }
+      await note($, 'answer.queued', { worker, text: body, held: true, ...(outcome === 'open' ? { open: true } : {}), approval: true, reply: true })
+      await keepAnswers($)
+      $.ui.invalidate('ui.render')
+      clearSent($, e.text)
+      return { drop: `onscope: เก็บคำตอบไว้แล้ว ${keptWhy(worker, { held: true, open: outcome === 'open' })} (คำตอบอนุมัติต้องรอ worker ว่างก่อน)` }
+    }
+  }
+  // Any other reply to a busy background worker enters the master: the master forwards it with SendMessage, which
+  // reaches a busy worker in order (spike 1g). One whose wake failed does not: the master's SendMessage cannot reach a
+  // stopped session. It is dropped from the master and the engine puts it back in the box (clearSent's reason), for
+  // the owner to send again.
+  // Forked or unconfirmed, it may have reached the worker (whyNot says the pane does not send it again): look first.
+  if (at && (outcome === 'unconfirmed' || outcome === 'forked')) return { drop: `onscope: ไม่แน่ใจว่าข้อความถึง ${worker} แล้วหรือยัง (${outcome === 'forked' ? 'Claude Code เปิดสำเนาของ session แทนการปลุก' : 'session กลับมาแล้วแต่ไม่พบข้อความใน transcript'}) ข้อความยังอยู่ในช่องพิมพ์ ดูที่ ${worker} ก่อน ถ้ายังไม่ถึงค่อยกด Enter ส่งอีกครั้ง` }
   if (at && outcome !== 'sent' && outcome !== 'busy') return { drop: `onscope: ส่งให้ ${worker} ไม่ได้ (${whyNot(outcome, worker, at)}) ข้อความยังอยู่ในช่องพิมพ์ ส่งใหม่อีกครั้ง` }
   if (outcome !== 'sent') {
     toast($, `onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${old ? `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11` : whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
@@ -1355,6 +1378,16 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   $.ui.invalidate('ui.render')
   clearSent($, e.text)
   return { drop: `onscope: ส่งให้ ${worker} แล้ว` }
+}
+
+// The keys of the worker's open questions, not yet answered, that a reply names as `<question> → ` (the line อื่นๆ
+// puts in the box, with the picks of its set before it), when one of them is an approval; else none. Read from the
+// threads now: the poll's last read may predate the question.
+async function approvalsAnswered($: EngineInterface, reg: Worker[], worker: string, body: string): Promise<string[]> {
+  if (!body.includes(' →')) return [] // names no question: nothing to read
+  const [threads, live] = await Promise.all([listThreads($).catch(() => [] as Thread[]), readAgents($, await $.clock.now())])
+  const named = openQuestions(reg, threads, live.list).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)) && body.includes(`${aboutOf(q)} →`))
+  return named.some(q => q.approval) ? named.map(keyOf) : []
 }
 
 // A dropped prompt is put back in the box by the engine (owner 2026-11-03: the @worker line sent fine but

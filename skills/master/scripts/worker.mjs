@@ -113,7 +113,9 @@ const callerMode = () => modeFlags(claudeArgv());
 // local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: a window opened
 // unannounced). The refusal is said.
 function openTerminal(name, cwd, line) {
-  const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 15000 });
+  // ONSCOPE_CMUX_TIMEOUT_MS is a test-only seam (the cut-off test); nothing else sets it.
+  const wait = Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) >= 1000 ? Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) : 15000;
+  const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: wait });
   let cmux = '';
   try {
     if (process.env.CMUX_SOCKET_PATH) cmux = which('cmux');
@@ -127,7 +129,7 @@ function openTerminal(name, cwd, line) {
     refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
   }
   // Not after a cmux run cut off by its timeout: it may still open the workspace, and a window would run the line twice.
-  if (refusedByTimeout) return { where: '', note: `cmux did not answer within 15 s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
+  if (refusedByTimeout) return { where: '', note: `cmux did not answer within ${Math.round(wait / 1000)} s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
   if (openWindow(cwd, line)) {
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not).` : '';
     return { where: `a new Terminal window (${cwd})`, note: why };
