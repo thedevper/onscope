@@ -1,7 +1,7 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
-//   add --repo <name> --depth <0|1|2>   stdin: [{"check","finding","outcome"}, ...]
-//   summary [--since <date>]            prints {"reviews", "checks": {check: {<each outcome>, real}}}
-// Outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
+//   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome"}, ...]
+//   summary [--since <date>]            prints {"reviews", "checks": {check: {<each outcome>, real, kinds}}}
+// Checks, outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -11,6 +11,25 @@ import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
 const REAL = ['fixed', 'reported', 'carded'];
+// The fixed check names: the lens's 10 lenses, the bundled reviewers, and 'other'. A name outside
+// them and the aliases below (the free text older lines hold) counts as 'other', its text kept as the kind.
+const CHECKS = ['destination', 'test-hygiene', 'least-code', 'truthful-report', 'guards', 'ci-and-deploy', 'bugs-on-the-way',
+  'weakened-checks', 'real-data-assumption', 'standing-questions', 'simplify', 'code-review', 'security-review', 'other'];
+// Old names that clearly mean one check, seen in real logs: /simplify's own categories (kept as the
+// kind, also as simplify-<category>), a lens: prefix, and spelling variants of the lens names.
+// Matched after lowercasing, with spaces and underscores as dashes.
+const SIMPLIFY_KINDS = ['altitude', 'efficiency', 'reuse', 'simplification'];
+const ALIASES = { 'real-data-assumptions': 'real-data-assumption', 'real-data': 'real-data-assumption',
+  'bug-on-the-way': 'bugs-on-the-way', bugs: 'bugs-on-the-way', bug: 'bugs-on-the-way' };
+const asCheck = (check, kind) => {
+  [check, kind] = [check.trim(), kind.trim()];
+  const key = check.toLowerCase().replace(/[\s_]+/g, '-').replace(/^lens:/, '');
+  const simplified = SIMPLIFY_KINDS.includes(key) ? key : /^simplify-(.+)$/.exec(key)?.[1];
+  if (simplified) return { check: 'simplify', kind: [simplified.slice(0, 80), kind.slice(0, 80)].filter(Boolean).join(' / '), known: true };
+  const name = Object.hasOwn(ALIASES, key) ? ALIASES[key] : key;
+  if (CHECKS.includes(name)) return { check: name, kind: kind.slice(0, 80), known: true };
+  return { check: 'other', kind: [check.slice(0, 80), kind.slice(0, 80)].filter(Boolean).join(' / ') };
+};
 const file = join(dataDir(), 'review-log.jsonl');
 let parsed;
 try {
@@ -68,16 +87,23 @@ function add() {
   const date = now();
   const rows = [];
   let dropped = 0;
+  const unknown = new Set();
   for (const [i, f] of findings.entries()) {
     if (!f || typeof f.check !== 'string' || !f.check.trim()) fail(`finding ${i + 1}: check is missing`);
+    if (f.kind != null && typeof f.kind !== 'string') fail(`finding ${i + 1}: kind must be a string`);
     if (typeof f.finding !== 'string' || !f.finding.trim()) fail(`finding ${i + 1}: finding is missing`);
     if (!OUTCOMES.includes(f.outcome)) fail(`finding ${i + 1}: outcome must be one of ${OUTCOMES.join(', ')}`);
+    const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
     // <private> span could join a key back together).
-    const row = { date, repo, depth, check: oneLine(f.check).slice(0, 80), finding: oneLine(f.finding), outcome: f.outcome };
-    if ([repo, f.check, f.finding, JSON.stringify(row)].some(hasCredential)) dropped++;
-    else rows.push(row);
+    const row = { date, repo, depth, check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome };
+    if ([repo, f.check, f.kind ?? '', f.finding, JSON.stringify(row)].some(hasCredential)) dropped++;
+    else {
+      rows.push(row);
+      if (!named.known && oneLine(f.check)) unknown.add(oneLine(f.check));
+    }
   }
+  if (unknown.size) console.error(`review log: logged as check 'other', the name kept as kind: ${[...unknown].join(', ')} (checks: ${CHECKS.join(', ')})`);
   if (dropped) console.error(`review log: ${dropped} finding(s) dropped: they held a credential shape`);
   if (!rows.length) return;
   try {
@@ -98,6 +124,7 @@ function summary() {
   // Date rolls 2026-13 or 2026-02-31 over into the next month; a round trip catches it.
   if (ymd && (since.getFullYear() !== y || since.getMonth() !== m - 1 || since.getDate() !== d)) fail(`--since ${values.since} is not a real date`);
   const reviews = new Set();
+  const counts = () => Object.fromEntries([...OUTCOMES, 'real'].map((o) => [o, 0]));
   const checks = Object.create(null); // a check named 'constructor' or '__proto__' is a plain key
   const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
   for (const line of text.split('\n')) {
@@ -113,9 +140,14 @@ function summary() {
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);
-    checks[r.check] ??= Object.fromEntries([...OUTCOMES, 'real'].map((o) => [o, 0]));
-    checks[r.check][r.outcome]++;
-    if (REAL.includes(r.outcome)) checks[r.check].real++;
+    const { check, kind } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '');
+    checks[check] ??= { ...counts(), kinds: Object.create(null) };
+    const bump = (c) => {
+      c[r.outcome]++;
+      if (REAL.includes(r.outcome)) c.real++;
+    };
+    bump(checks[check]);
+    if (kind) bump((checks[check].kinds[kind] ??= counts()));
   }
   console.log(JSON.stringify({ reviews: reviews.size, checks }));
 }

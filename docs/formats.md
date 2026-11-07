@@ -372,11 +372,16 @@ Append-only, one JSON object per line, written only by `skills/review/scripts/lo
 ```json
 {"date":"2026-11-01T10:15:00.123+07:00","repo":"shop-demo-api","depth":1,"check":"off-by-one","finding":"pagination loop reads one past the end","outcome":"fixed"}
 ```
-- **Fields:** exactly `date`, `repo`, `depth`, `check`, `finding`, `outcome`.
+- **Fields:** `date`, `repo`, `depth`, `check`, `finding`, `outcome`, and `kind` when there is one.
 - **date:** full ISO with milliseconds and the local zone. All findings of one review share one date, so a review is one `date` + `repo` pair; a review with no findings writes nothing.
 - **repo:** `--repo`, else the repository's name from the git common dir (the same in every linked worktree), else the top-level folder, else the current folder.
 - **depth:** 0 (self-check), 1 (quick) or 2 (deep).
-- **check:** a short stable name (the lens or the bug kind), at most 80 chars. **finding:** one line (newlines become ` ⏎ `), at most 300 chars.
+- **check:** who caught it, one of a fixed list, so a check's rates read across repos:
+  - the review-lens's lenses (`agents/review-lens.md`): `destination`, `test-hygiene`, `least-code`, `truthful-report`, `guards`, `ci-and-deploy`, `bugs-on-the-way`, `weakened-checks`, `real-data-assumption`, `standing-questions`;
+  - the bundled reviewers: `simplify`, `code-review`, `security-review`;
+  - `other`: the reviewer's own pass, anything else.
+  Matched ignoring case and outer spaces. Old names that clearly mean one check read as it, in `add` and `summary`: `/simplify`'s categories `altitude`, `efficiency`, `reuse`, `simplification` (and `simplify-<category>`) as `simplify` with the category as the kind; a `lens:` prefix dropped; spaces or underscores read as dashes; `real-data-assumptions` and `real-data` as `real-data-assumption`; `bug`, `bugs` and `bug-on-the-way` as `bugs-on-the-way`. `add` logs any other name as `other`, puts the name in `kind` (before a given kind, joined by ` / `) and prints one warning line; nothing is refused for it.
+- **kind:** optional (a string; `null` counts as none), the bug kind in a few words (`off-by-one`, `race`, `altitude`), each part at most 80 chars; absent when empty. `summary` trims and cuts the kinds it reads the same way. **finding:** one line (newlines become ` ⏎ `), at most 300 chars.
 - **outcome:** what really happened. Anything else is refused and nothing is written.
   - `fixed`: real, fixed in our own change.
   - `reported`: real, told to the author of a change we do not own (another author's PR; the master's review of a worker's PR).
@@ -385,7 +390,7 @@ Append-only, one JSON object per line, written only by `skills/review/scripts/lo
   - `missed`: a bug found later that a review should have caught, logged at the depth that change got.
   Lines written before `reported` and `carded` existed (2026-11-05) hold only the other three and read unchanged; in them a reported or carded finding may sit under `fixed` or `dismissed`, so older `dismissed` counts can hold real findings.
 - `<private>` spans are removed. A finding whose raw text or final row holds a credential shape is dropped.
-- **summary:** prints `{"reviews": n, "checks": {check: {fixed, reported, carded, dismissed, missed, real}}}`, where `real` = fixed + reported + carded.
+- **summary:** prints `{"reviews": n, "checks": {check: {fixed, reported, carded, dismissed, missed, real, kinds: {kind: {the same counts}}}}}`, where `real` = fixed + reported + carded. Lines written before the fixed list (2026-11-07) whose check is free text count under `other`, with that text as their kind.
 - **summary --since:** a date alone (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) means local midnight; an out-of-range month or day is refused. Rows with a bad date or a non-string check are skipped.
 
 ## Setup record: `<config dir>/onscope/setup-state.json`

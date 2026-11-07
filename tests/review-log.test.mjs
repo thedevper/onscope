@@ -20,14 +20,17 @@ const lines = (file) => readFileSync(file, 'utf8').trim().split('\n').map((l) =>
 test('add writes one JSONL line per finding with the fixed schema', () => {
   const { env, file } = setup();
   const res = add(env, ['--repo', 'shop-demo-api', '--depth', '1'], [
-    { check: 'off-by-one', finding: 'loop runs one past the end', outcome: 'fixed' },
+    { check: 'code-review', kind: 'off-by-one', finding: 'loop runs one past the end', outcome: 'fixed' },
     { check: 'test-hygiene', finding: 'test can never fail', outcome: 'dismissed' },
   ]);
   assert.equal(res.code, 0, res.stderr);
   const rows = lines(file);
   assert.equal(rows.length, 2);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['check', 'date', 'depth', 'finding', 'kind', 'outcome', 'repo']);
+  assert.equal(rows[0].kind, 'off-by-one');
+  assert.equal('kind' in rows[1], false, 'no kind given, none written');
+  assert.equal(res.stderr, '', 'fixed names give no warning');
   for (const r of rows) {
-    assert.deepEqual(Object.keys(r).sort(), ['check', 'date', 'depth', 'finding', 'outcome', 'repo']);
     assert.match(r.date, ISO_ZONE);
     assert.equal(r.repo, 'shop-demo-api');
     assert.equal(r.depth, 1);
@@ -39,8 +42,8 @@ test('add writes one JSONL line per finding with the fixed schema', () => {
 test('an outcome outside the five is refused and nothing is written', () => {
   const { env, file } = setup();
   const res = add(env, ['--repo', 'r', '--depth', '2'], [
-    { check: 'a', finding: 'b', outcome: 'fixed' },
-    { check: 'a', finding: 'b', outcome: 'ignored' },
+    { check: 'guards', finding: 'b', outcome: 'fixed' },
+    { check: 'guards', finding: 'b', outcome: 'ignored' },
   ]);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /outcome/);
@@ -49,7 +52,7 @@ test('an outcome outside the five is refused and nothing is written', () => {
 
 test('a depth outside 0-2, a missing check or bad stdin is refused', () => {
   const { env, file } = setup();
-  assert.notEqual(add(env, ['--repo', 'r', '--depth', '3'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]).code, 0);
+  assert.notEqual(add(env, ['--repo', 'r', '--depth', '3'], [{ check: 'guards', finding: 'b', outcome: 'fixed' }]).code, 0);
   assert.notEqual(add(env, ['--repo', 'r', '--depth', '1'], [{ finding: 'b', outcome: 'fixed' }]).code, 0);
   assert.notEqual(run(LOG, { args: ['add', '--repo', 'r', '--depth', '1'], env, input: 'not json' }).code, 0);
   assert.equal(existsSync(file), false);
@@ -58,8 +61,8 @@ test('a depth outside 0-2, a missing check or bad stdin is refused', () => {
 test('a finding is kept to one line, and one holding a credential shape is dropped', () => {
   const { env, file } = setup();
   const res = add(env, ['--repo', 'r', '--depth', '0'], [
-    { check: 'a', finding: 'first\nsecond', outcome: 'missed' },
-    { check: 'b', finding: 'leaked AKIAABCDEFGHIJKLMNOP in config', outcome: 'fixed' },
+    { check: 'guards', finding: 'first\nsecond', outcome: 'missed' },
+    { check: 'code-review', finding: 'leaked AKIAABCDEFGHIJKLMNOP in config', outcome: 'fixed' },
   ]);
   assert.equal(res.code, 0, res.stderr);
   const rows = lines(file);
@@ -72,7 +75,7 @@ test('the log goes to <config dir>/onscope even when CLAUDE_PLUGIN_DATA is set',
   const home = tempDir();
   const cfg = join(home, 'cfg');
   const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_DATA: join(home, 'plugin-data') };
-  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'b', outcome: 'fixed' }]);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(lines(join(cfg, 'onscope', 'review-log.jsonl')).length, 1);
   assert.equal(existsSync(join(home, 'plugin-data')), false);
@@ -81,16 +84,17 @@ test('the log goes to <config dir>/onscope even when CLAUDE_PLUGIN_DATA is set',
 test('summary counts reviews and outcomes per check, optionally since a date', () => {
   const { env } = setup();
   add(env, ['--repo', 'r', '--depth', '1'], [
-    { check: 'naming', finding: 'x', outcome: 'dismissed' },
-    { check: 'off-by-one', finding: 'y', outcome: 'fixed' },
+    { check: 'simplify', kind: 'naming', finding: 'x', outcome: 'dismissed' },
+    { check: 'code-review', finding: 'y', outcome: 'fixed' },
   ]);
-  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'naming', finding: 'z', outcome: 'dismissed' }]);
+  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'simplify', kind: 'naming', finding: 'z', outcome: 'dismissed' }]);
   const res = run(LOG, { args: ['summary'], env });
   assert.equal(res.code, 0, res.stderr);
   const s = JSON.parse(res.stdout);
   assert.equal(s.reviews, 2);
-  assert.deepEqual(s.checks.naming, { fixed: 0, reported: 0, carded: 0, dismissed: 2, missed: 0, real: 0 });
-  assert.deepEqual(s.checks['off-by-one'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1 });
+  const naming = { fixed: 0, reported: 0, carded: 0, dismissed: 2, missed: 0, real: 0 };
+  assert.deepEqual(s.checks.simplify, { ...naming, kinds: { naming } });
+  assert.deepEqual(s.checks['code-review'], { fixed: 1, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 1, kinds: {} });
   const later = JSON.parse(run(LOG, { args: ['summary', '--since', '2999-01-01'], env }).stdout);
   assert.equal(later.reviews, 0);
 });
@@ -98,34 +102,130 @@ test('summary counts reviews and outcomes per check, optionally since a date', (
 test('add accepts all five outcomes; summary counts each and real = fixed + reported + carded', () => {
   const { env, file } = setup();
   const outcomes = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
-  const res = add(env, ['--repo', 'r', '--depth', '1'], outcomes.map((outcome) => ({ check: 'bugs', finding: outcome, outcome })));
+  const res = add(env, ['--repo', 'r', '--depth', '1'], outcomes.map((outcome) => ({ check: 'guards', finding: outcome, outcome })));
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(lines(file).map((r) => r.outcome), outcomes);
-  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'bugs', finding: 'again', outcome: 'reported' }]);
+  add(env, ['--repo', 'r', '--depth', '2'], [{ check: 'guards', finding: 'again', outcome: 'reported' }]);
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
-  assert.deepEqual(s.checks.bugs, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4 });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 2, carded: 1, dismissed: 1, missed: 1, real: 4, kinds: {} });
 });
 
 test('old log lines (fixed / dismissed / missed only) still read, new outcomes at zero', () => {
   const { env, file } = setup();
   mkdirSync(join(file, '..'), { recursive: true });
-  const row = (outcome) => JSON.stringify({ date: '2026-11-01T10:00:00.000+07:00', repo: 'r', depth: 1, check: 'old', finding: 'f', outcome });
+  const row = (outcome) => JSON.stringify({ date: '2026-11-01T10:00:00.000+07:00', repo: 'r', depth: 1, check: 'guards', finding: 'f', outcome });
   writeFileSync(file, ['fixed', 'dismissed', 'missed', 'ignored'].map(row).join('\n') + '\n');
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
   assert.equal(s.reviews, 1);
-  assert.deepEqual(s.checks.old, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1 });
+  assert.deepEqual(s.checks.guards, { fixed: 1, reported: 0, carded: 0, dismissed: 1, missed: 1, real: 1, kinds: {} });
 });
 
-test('a check named like an Object member (constructor, __proto__) is still counted', () => {
+test('a kind named like an Object member (constructor, __proto__) is still counted', () => {
   const { env } = setup();
   add(env, ['--repo', 'r', '--depth', '1'], [
     { check: 'constructor', finding: 'a', outcome: 'fixed' },
-    { check: '__proto__', finding: 'b', outcome: 'carded' },
+    { check: 'guards', kind: '__proto__', finding: 'b', outcome: 'carded' },
   ]);
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
-  assert.deepEqual(Object.keys(s.checks), ['constructor', '__proto__']);
-  assert.equal(s.checks.constructor.fixed, 1);
-  assert.equal(Object.getOwnPropertyDescriptor(s.checks, '__proto__').value.real, 1);
+  assert.deepEqual(Object.keys(s.checks), ['other', 'guards']);
+  assert.equal(s.checks.other.kinds.constructor.fixed, 1);
+  assert.equal(Object.getOwnPropertyDescriptor(s.checks.guards.kinds, '__proto__').value.real, 1);
+});
+
+test('a check outside the fixed list is logged as other, its name kept as kind, with one warning line', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'race', finding: 'check-then-act on the lock file', outcome: 'fixed' },
+    { check: 'wrong-recipient', kind: 'pane', finding: 'answer sent to the wrong worker', outcome: 'fixed' },
+    { check: 'Guards ', finding: 'case and spaces fold to the fixed name', outcome: 'fixed' },
+    { check: 'other', kind: 'docs', finding: 'stale count', outcome: 'carded' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(lines(file).map((r) => [r.check, r.kind]), [['other', 'race'], ['other', 'wrong-recipient / pane'], ['guards', undefined], ['other', 'docs']]);
+  const warn = res.stderr.trim().split('\n');
+  assert.equal(warn.length, 1);
+  assert.match(warn[0], /^review log: .*'other'.*: race, wrong-recipient \(checks: destination, /);
+});
+
+test('a kind that is not a string is refused; a credential in the kind drops the finding', () => {
+  const { env, file } = setup();
+  assert.notEqual(add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', kind: 3, finding: 'b', outcome: 'fixed' }]).code, 0);
+  assert.equal(existsSync(file), false);
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', kind: 'AKIAABCDEFGHIJKLMNOP', finding: 'b', outcome: 'fixed' }]);
+  assert.match(res.stderr, /dropped/);
+  assert.equal(existsSync(file), false);
+});
+
+test('a dropped finding\'s check name is never echoed in the warning; kind null is no kind', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'token=abcdefgh12345678', finding: 'b', outcome: 'fixed' },
+    { check: 'guards', kind: null, finding: 'c', outcome: 'fixed' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stderr, /abcdefgh/);
+  assert.doesNotMatch(res.stderr, /'other'/);
+  assert.deepEqual(lines(file).map((r) => [r.check, r.kind]), [['guards', undefined]]);
+});
+
+test('a long free-text check keeps the given kind; a private-only check is logged as other, not refused', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'x'.repeat(200), kind: 'off-by-one', finding: 'b', outcome: 'fixed' },
+    { check: '<private>client</private>', finding: 'c', outcome: 'fixed' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const rows = lines(file);
+  assert.equal(rows[0].kind, `${'x'.repeat(80)} / off-by-one`);
+  assert.deepEqual([rows[1].check, rows[1].kind], ['other', undefined]);
+  assert.doesNotMatch(res.stderr, /client/);
+});
+
+test('lines in the real log shape: a fixed name with a kind, an old free-text name, and an old fixed name, read together', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, [
+    '{"date":"2026-11-07T16:48:35.572+07:00","repo":"shop-demo-api","depth":2,"check":"destination","finding":"docs do not list the new cache file","outcome":"carded"}',
+    '{"date":"2026-11-07T16:48:35.572+07:00","repo":"shop-demo-api","depth":2,"check":"simplification","finding":"a Set replaces the manual dedupe loop","outcome":"fixed"}',
+    '{"date":"2026-11-06T09:12:01.004+07:00","repo":"shop-demo-api","depth":1,"check":"altitude","finding":"helper belongs in lib","outcome":"dismissed"}',
+    '{"date":"2026-11-06T09:12:01.004+07:00","repo":"shop-demo-api","depth":1,"check":"altitude","finding":"second one","outcome":"dismissed"}',
+    '{"date":"2026-11-08T10:00:00.000+07:00","repo":"shop-demo-api","depth":1,"check":"simplify","kind":"altitude","finding":"helper at the wrong layer","outcome":"dismissed"}',
+    '{"date":"2026-11-06T09:12:01.004+07:00","repo":"shop-demo-api","depth":1,"check":"race","finding":"lock read before write","outcome":"fixed"}',
+  ].join('\n') + '\n');
+  const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
+  assert.equal(s.reviews, 3);
+  assert.deepEqual(Object.keys(s.checks), ['destination', 'simplify', 'other']);
+  assert.equal(s.checks.destination.carded, 1);
+  assert.equal(s.checks.simplify.kinds.simplification.fixed, 1);
+  assert.equal(s.checks.simplify.kinds.altitude.dismissed, 3, 'old altitude lines and a new simplify/altitude line count together');
+  assert.deepEqual(Object.keys(s.checks.other.kinds), ['race']);
+});
+
+test('every lens named in agents/review-lens.md logs under its own name, with no warning', () => {
+  const { env, file } = setup();
+  const lensText = readFileSync(join(ROOT, 'agents/review-lens.md'), 'utf8');
+  const section = /## Lenses\n([\s\S]*?)\n## /.exec(lensText)[1];
+  const names = [...section.matchAll(/^\d+\. \*\*([a-z-]+):?\*\*/gm)].map((m) => m[1]);
+  assert.ok(names.length > 0, 'the lens names were found');
+  const res = add(env, ['--repo', 'r', '--depth', '1'], names.map((check) => ({ check, finding: 'f', outcome: 'fixed' })));
+  assert.equal(res.stderr, '');
+  assert.deepEqual(lines(file).map((r) => r.check), names);
+});
+
+test('old names that clearly mean one check read under it: simplify categories keep their name as kind', () => {
+  const { env, file } = setup();
+  mkdirSync(join(file, '..'), { recursive: true });
+  const old = ['altitude', 'Efficiency', 'reuse', 'simplification', 'simplify-scope', 'real-data-assumptions', 'real-data',
+    'test hygiene', 'Truthful report', 'bug-on-the-way', 'bugs', 'bug', 'lens:least-code', 'guard-bypass'];
+  writeFileSync(file, old.map((check) => JSON.stringify({ date: '2026-11-05T10:00:00.000+07:00', repo: 'r', depth: 1, check, finding: 'f', outcome: 'fixed' })).join('\n') + '\n');
+  const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
+  const fixed = Object.fromEntries(Object.entries(s.checks).map(([k, v]) => [k, v.fixed]));
+  assert.deepEqual(fixed, { simplify: 5, 'real-data-assumption': 2, 'test-hygiene': 1, 'truthful-report': 1, 'bugs-on-the-way': 3, 'least-code': 1, other: 1 });
+  assert.deepEqual(Object.keys(s.checks.simplify.kinds), ['altitude', 'efficiency', 'reuse', 'simplification', 'scope']);
+  assert.deepEqual(Object.keys(s.checks.other.kinds), ['guard-bypass']);
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'altitude', finding: 'new line, old name', outcome: 'dismissed' }]);
+  assert.equal(res.stderr, '');
+  assert.deepEqual([lines(file).at(-1).check, lines(file).at(-1).kind], ['simplify', 'altitude']);
 });
 
 test('summary with no log yet reports zero', () => {
@@ -139,7 +239,7 @@ test('an unwritable data dir gives one plain error line, not a stack trace', () 
   const home = tempDir();
   const blocker = join(home, 'not-a-dir');
   writeFileSync(blocker, '');
-  const res = add({ HOME: home, CLAUDE_CONFIG_DIR: blocker }, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  const res = add({ HOME: home, CLAUDE_CONFIG_DIR: blocker }, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'b', outcome: 'fixed' }]);
   assert.equal(res.code, 1);
   assert.match(res.stderr, /^review log: could not write /);
   assert.doesNotMatch(res.stderr, /at .*log\.mjs/);
@@ -148,10 +248,10 @@ test('an unwritable data dir gives one plain error line, not a stack trace', () 
 test('a credential past the 300-char cut, or in the repo name, still drops the finding', () => {
   const { env, file } = setup();
   const long = `${'x'.repeat(290)} AKIAABCDEFGHIJKLMNOP`;
-  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: long, outcome: 'fixed' }]);
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: long, outcome: 'fixed' }]);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(file), false, 'a cut-off key prefix is never written');
-  add(env, ['--repo', 'token=abcdefgh12345678', '--depth', '1'], [{ check: 'a', finding: 'b', outcome: 'fixed' }]);
+  add(env, ['--repo', 'token=abcdefgh12345678', '--depth', '1'], [{ check: 'guards', finding: 'b', outcome: 'fixed' }]);
   assert.equal(existsSync(file), false);
 });
 
@@ -176,13 +276,13 @@ test('a date-only --since means local midnight; rows with a bad date or check ar
   const res = run(LOG, { args: ['summary', '--since', '2026-11-01'], env: { ...env, TZ: 'Asia/Bangkok' } });
   assert.equal(res.code, 0, res.stderr);
   const s = JSON.parse(res.stdout);
-  assert.deepEqual(Object.keys(s.checks), ['after']);
+  assert.deepEqual(Object.keys(s.checks.other.kinds), ['after']);
   assert.equal(s.reviews, 1);
 });
 
 test('a key joined back together by removing a <private> span is still dropped', () => {
   const { env, file } = setup();
-  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'a', finding: 'see AKIA<private>x</private>ABCDEFGHIJKLMNOP', outcome: 'fixed' }]);
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guards', finding: 'see AKIA<private>x</private>ABCDEFGHIJKLMNOP', outcome: 'fixed' }]);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(file), false);
   assert.match(res.stderr, /dropped/);
@@ -199,8 +299,8 @@ test('a partial --since (YYYY or YYYY-MM) means local time too', () => {
     row('2026-11-01T03:00:00.000+07:00', 'november'),
   ].join('\n') + '\n');
   const sum = (since) => JSON.parse(run(LOG, { args: ['summary', '--since', since], env: { ...env, TZ: 'Asia/Bangkok' } }).stdout);
-  assert.deepEqual(Object.keys(sum('2026').checks), ['new-year', 'october', 'november']);
-  assert.deepEqual(Object.keys(sum('2026-11').checks), ['november']);
+  assert.deepEqual(Object.keys(sum('2026').checks.other.kinds), ['new-year', 'october', 'november']);
+  assert.deepEqual(Object.keys(sum('2026-11').checks.other.kinds), ['november']);
 });
 
 // A real repo: git init, one commit. Identity comes from -c so the temp HOME needs no config.
@@ -219,7 +319,7 @@ function gitRepo(dir, env) {
 
 function addFrom(cwd, env, args = []) {
   return spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '1', ...args], {
-    cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8',
+    cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'guards', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8',
   });
 }
 
@@ -271,7 +371,7 @@ test('the repo name never comes from a dotfiles repo at HOME: below HOME it is t
   const proj = join(home, 'work', 'shop-demo-api');
   mkdirSync(join(proj, 'src'), { recursive: true });
   git(proj, 'init', '-q');
-  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
+  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'guards', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
   for (const cwd of [notes, join(proj, 'src')]) assert.equal(addIn(cwd).status, 0);
   assert.deepEqual(lines(file).map((r) => r.repo), ['sub', 'shop-demo-api']);
 });
@@ -280,7 +380,7 @@ test('from HOME itself or a folder above it, the repo is named "unknown" (fix-re
   const { env, file } = setup();
   const home = env.HOME;
   spawnSync('git', ['init', '-q'], { cwd: home, env: { PATH: process.env.PATH, HOME: home } });
-  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'a', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
+  const addIn = (cwd) => spawnSync(process.execPath, [join(ROOT, LOG), 'add', '--depth', '0'], { cwd, env: { PATH: process.env.PATH, ...env }, input: JSON.stringify([{ check: 'guards', finding: 'b', outcome: 'fixed' }]), encoding: 'utf8' });
   for (const cwd of [home, join(home, '..')]) assert.equal(addIn(cwd).status, 0);
   assert.deepEqual(lines(file).map((r) => r.repo), ['unknown', 'unknown']);
 });
