@@ -305,6 +305,50 @@ test('thread --done writes the done list on a real thread: an item with its chec
   assert.equal(list(), '- [ ] a new item\n');
 });
 
+test('thread --done leaves an item open when its check counts failures; an honest check with no count ticks', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  // Shapes from real done lists: a count above zero is a failing run; 'failed before, pass after' is the TDD record.
+  const cases = {
+    'npm test: 3 fail': ' ', 'npm test: 212 pass, 3 fail': ' ', 'npm test: 1 failing, 40 passing': ' ', 'mods 345/4 fail': ' ',
+    'eslint: 2 errors': ' ', 'node --test: fail 2, pass 9': ' ', 'failures: 1': ' ', 'unchecked: no pane, though the unit passes': ' ',
+    'npm test: 3 tests failed': ' ', 'mocha: passing 40, failing: 2': ' ', 'node --test: pass 12 fail 0': 'x', 'pass: 5 errors 0': 'x',
+    'npm test: 212 pass': 'x', 'npm test: 212 pass, 0 fail': 'x', 'node --test: fail 0, pass 9': 'x', 'tsc: errors: 0': 'x',
+    'node --test review-log: failed before, 32 pass after': 'x', 'diff read: 6 cards ticked': 'x', 'wc -c: 10040': 'x', 'gh: PR #130': 'x',
+  };
+  const items = Object.keys(cases).map((check, i) => `item ${i} | ${check}`);
+  ok(['thread', 'shop-demo', 'ticks', '--session', 'sess-t', ...items.flatMap((x) => ['--done', x])]);
+  const lines = /## Done list\n([\s\S]*)$/.exec(readFileSync(dom('threads', 'ticks.md'), 'utf8'))[1].trim().split('\n');
+  assert.deepEqual(lines, Object.entries(cases).map(([check, box], i) => `- [${box}] item ${i} | ${check}`));
+});
+
+test('thread --waiting ignores a stamps line an older map.mjs left behind when it rewrote the questions', () => {
+  const { ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = dom('threads', 'bots.md');
+  const field = (k) => new RegExp(`^${k}: (.*)$`, 'm').exec(readFileSync(file, 'utf8'))?.[1];
+  const [a, b, c, d, e] = ['a? [1 | 2]', 'b? [1 | 2]', 'c? [1 | 2]', 'd? [1 | 2]', 'e? [1 | 2]'];
+  ok(['thread', 'shop-demo', 'bots', '--waiting', a, '--waiting', b, '--session', 'sess-t']);
+  const first = field('waiting_at');
+  assert.equal(field('waiting_stamps_at'), first, 'the stamps say which write they belong to');
+  // A map.mjs from before waiting_stamps rewrites the questions: it sets waiting_on_owner and waiting_at only.
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^waiting_on_owner: .*$/m, `waiting_on_owner: ${c} ;; ${d}`).replace(/^waiting_at: .*$/m, 'waiting_at: 2030-01-01T00:00:00.000Z'));
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', c, '--waiting', e, '--session', 'sess-t']);
+  const [sc, se] = field('waiting_stamps').split(' ;; ');
+  assert.notEqual(sc, first, 'c never takes a, the removed question, its stamp');
+  assert.equal(sc, '2030-01-01T00:00:00.000Z', 'c is stamped by the waiting_at the older map.mjs wrote it with');
+  assert.equal(se, field('waiting_at'));
+  assert.equal(field('waiting_stamps_at'), field('waiting_at'));
+  // A thread from a map.mjs that wrote waiting_stamps but not waiting_stamps_at still keeps its stamps.
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^waiting_stamps_at: .*\n/m, '').replace(/^waiting_at: .*$/m, 'waiting_at: 2031-01-01T00:00:00.000Z'));
+  tick();
+  ok(['thread', 'shop-demo', 'bots', '--waiting', c, '--waiting', e, '--waiting', d, '--session', 'sess-t']);
+  assert.deepEqual(field('waiting_stamps').split(' ;; ').slice(0, 2), [sc, se], 'kept questions keep their stamps');
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '', '--session', 'sess-t']);
+  assert.equal(field('waiting_stamps'), 'null');
+});
+
 test('thread keeps every repeated --decision/--blocker/--note/--park/--waiting in order, and refuses a repeated one-value flag', () => {
   const { ok, map, dom } = setup();
   ok(['init', 'shop-demo']);

@@ -44,6 +44,12 @@ const now = () => {
   const { date, time } = S.stamp();
   return `${date}T${time}`;
 };
+// A done item's check ticks it unless it starts 'unchecked' or counts failures or errors above zero (master review
+// of #115: '<item> | npm test: 3 fail' ticked): '3 fail', '3 tests failed', 'fail 2', 'failing: 2', '2 errors'; a
+// pass count before it ('pass 12 fail 0') is no failure. A plain 'fail' is no count: 'failed before, pass after'
+// and 'diff read' are honest checks (143 of 248 real done lines on 2026-11-09 name no pass word), but a counted
+// 'before' ('3 fail before the fix') also leaves it open. No check, no tick.
+const passed = (check) => !!check && !/^unchecked\b/i.test(check) && !/(?<!\bpass(?:es|ed|ing)?:?\s+)\b[1-9]\d*\s+(?:(?:tests?|specs?|cases?)\s+)?(?:fail(?:s|ed|ing|ures?)?|errors?)\b|\b(?:fail(?:s|ed|ing|ures?)?|errors?)\s*[:=]?\s*[1-9]/i.test(check);
 // A stored value: cleaned to one line; refused when cleaning leaves nothing.
 const val = (raw, what) => S.oneLine(raw, 500) || fail(`${what} is empty or holds credential/<private> text; not saved`);
 const domain = (d = pos[0]) => {
@@ -212,7 +218,7 @@ const cmds = {
           for (const x of o.done.filter((x) => x.trim())) {
             const [item, check = ''] = val(x, 'done item').split(/\s+\|(?:\s+(.*)|$)/s);
             if (!check && items.has(item)) continue; // a bare item listed again keeps its tick and check
-            items.set(item, `- [${check && !/^unchecked\b/i.test(check) ? 'x' : ' '}] ${item}${check ? ` | ${check}` : ''}`);
+            items.set(item, `- [${passed(check) ? 'x' : ' '}] ${item}${check ? ` | ${check}` : ''}`);
           }
           return [...old.filter((l) => l.trim() && !isItem(l)), ...items.values()]; // a hand-written line is kept
         });
@@ -250,12 +256,18 @@ const cmds = {
         // waiting_stamps: one stamp per question, in its order. A question kept word for word keeps its stamp; a new or
         // reworded one (or one asked again after it was taken out) gets this write's, so the pane can keep question
         // order across edits and reloads. A thread written before it gives its old questions their waiting_at.
+        // waiting_stamps_at is the waiting_at the stamps were written with: a map.mjs from before waiting_stamps
+        // rewrites the questions and waiting_at but leaves the stamps, which then belong to other questions, so a
+        // line whose waiting_stamps_at is not waiting_at counts as missing. A line with no waiting_stamps_at (a
+        // map.mjs between the two) is trusted while its count matches, as before.
         const iso = (s) => (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(s) ? s : '');
         const stamps = raw('waiting_stamps').split(' ;; ');
-        const old = iso(raw('waiting_at')) || at;
-        const kept = new Map(was.map((q, i) => [q, (stamps.length === was.length && iso(stamps[i])) || old]));
+        const [wasAt, tag] = [raw('waiting_at'), raw('waiting_stamps_at')];
+        const old = iso(wasAt) || at;
+        const mine = stamps.length === was.length && (!tag || tag === wasAt);
+        const kept = new Map(was.map((q, i) => [q, (mine && iso(stamps[i])) || old]));
         const each = qs.map((q) => kept.get(q) ?? at).join(' ;; ') || 'null';
-        const fields = { waiting_on_owner: qs.join(' ;; ') || 'null', waiting_at: at, waiting_set: set, waiting_stamps: each };
+        const fields = { waiting_on_owner: qs.join(' ;; ') || 'null', waiting_at: at, waiting_set: set, waiting_stamps: each, waiting_stamps_at: at };
         for (const [k, v] of Object.entries(fields)) t = S.setFrontmatter(t, k, v);
       }
       // A done thread asks nothing (owner 2026-11-05): the pane drops a done thread's questions, and a merge
