@@ -54,10 +54,17 @@ if (name) {
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
+const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
+// \`hold\`: a claude still starting when its start is killed. bin/held says it waits; it waits until its own folder is gone
+// (10 s at most). Killed with its start's process group it never goes on; left alive (an orphan), it goes on as the test's
+// temp dir is removed, so what it writes lands mid-remove and fails it (ENOTEMPTY).
+if (mode.includes('hold')) {
+  fs.writeFileSync(__dirname + '/held', '');
+  for (let i = 0; i < 10000 && fs.existsSync(__dirname); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+}
 const argv = process.argv.slice(2);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(ONSCOPE_|CMUX_)/.test(k)));
 fs.appendFileSync(cfg.claudeLog, JSON.stringify({ argv, cwd: process.cwd(), env }) + '\\n');
-const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
 // \`claude stop <job>\`: the session file of that job goes (\`nostop\`: it stays, as a stop that did not take).
 // \`stopfails\`: claude stop exits 1.
 if (argv[0] === 'stop' && mode.includes('stopfails')) process.exit(1);
@@ -1081,12 +1088,16 @@ test('the brief names the fixed master name, not the master session’s current 
 
 test('a start killed outright while it waits can still be bound to its session in the worktree', async () => {
   const s = setup();
-  writeFileSync(join(s.bin, 'mode'), 'silent');
+  // Killed while claude --bg is still starting (bin/held), which outlived the start and wrote into this test's temp dir
+  // as it was removed (ENOTEMPTY, 2026-11-08): the start and what it spawned are killed as one process group.
+  writeFileSync(join(s.bin, 'mode'), 'silent hold');
   const { spawn } = await import('node:child_process');
-  const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
-  for (let i = 0; i < 100 && !workers(s).length; i++) await new Promise((r) => setTimeout(r, 50));
-  child.kill('SIGKILL');
-  await new Promise((r) => child.on('exit', r));
+  const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd, detached: true });
+  const exited = new Promise((r) => child.on('exit', r));
+  for (let i = 0; i < 100 && !existsSync(join(s.bin, 'held')); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(join(s.bin, 'held')), 'claude --bg is still starting when the start is killed');
+  process.kill(-child.pid, 'SIGKILL');
+  await exited;
   assert.equal(workers(s)[0].session, null);
   const wt = join(s.repo, '.claude', 'worktrees', 'refund');
   mkdirSync(wt, { recursive: true });

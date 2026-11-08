@@ -9,7 +9,9 @@ const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 const { env, finish } = isolate();
 
 let code = 0;
-for (const [cmd, args] of [[process.execPath, ['--test', 'tests/*.test.mjs']], ['claude', ['plugin', 'test', '.']]]) {
+// spec, not TAP (node's default when piped): it lists each failing test by name and file:line after the totals, so a
+// cut log (`| tail`) still names it. A TAP run once lost the name of its one failure that way (2026-11-08).
+for (const [cmd, args] of [[process.execPath, ['--test', '--test-reporter=spec', 'tests/*.test.mjs']], ['claude', ['plugin', 'test', '.']]]) {
   const r = spawnSync(cmd, args, { cwd: ROOT, env, stdio: 'inherit' });
   code = r.status ?? 1;
   if (r.error) process.stderr.write(`${cmd}: ${r.error.message}\n`);

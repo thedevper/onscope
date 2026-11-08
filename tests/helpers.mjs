@@ -20,10 +20,24 @@ for (const name of (() => { try { return readdirSync(tmpdir()); } catch { return
 }
 
 // Each temp dir is removed when the test that made it ends (or the file ends, when made outside a test),
-// so a full run leaves nothing behind; some tests copy the node binary into theirs.
+// so a full run leaves nothing behind; some tests copy the node binary into theirs. A remove that fails names the test
+// and what was left in the error itself: rmSync's retries only retry the rmdir, so one file a leftover process writes
+// mid-remove fails it (ENOTEMPTY), and a filtered or cut log once kept only failureType, not the test (2026-11-08).
 export function tempDir(prefix = 'onscope-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  after((t) => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    } catch (err) {
+      let left;
+      try {
+        left = readdirSync(dir, { recursive: true }).slice(0, 20).join(', ');
+      } catch (e) {
+        left = `unreadable (${e.code})`;
+      }
+      throw new Error(`temp dir cleanup failed after test "${t?.name}" in ${process.argv[1]}: ${err.code}; left: ${left}`, { cause: err });
+    }
+  });
   return dir;
 }
 
