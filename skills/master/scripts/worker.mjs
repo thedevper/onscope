@@ -4,6 +4,8 @@
 //                   [--out-of-scope <text>] [--master <session id>] [--dry-run]
 //   node worker.mjs --end <name>        stop a worker's background session, then take it out of the registry
 //                                       (an old terminal worker, from 0.3.10 or before, is only taken out)
+//   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
+//                                       or claude agents --end could not read counts as nothing left
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -111,16 +113,18 @@ const callerMode = () => modeFlags(claudeArgv());
 // Runs `line` in a new terminal in `cwd`, brought to the front: a new cmux workspace inside cmux, else a new
 // Terminal window on macOS (the master itself, and a trust session). Returns where it opened, plus a note to pass on
 // (`note`), or { where: '' } when it could not.
-// cmux takes commands only from processes it started (its default socket mode), so a master in cmux's
-// local-tmux (a tmux server outside cmux's process tree) is refused (owner 2026-11-04: a window opened
-// unannounced). The refusal is said.
+// cmux is tried only from cmux's own terminal: cmux's bundle id and TERM_PROGRAM ghostty, as a shell there had
+// them when read (2026-11-09). CMUX_SOCKET_PATH alone is inherited too: the master in cmux's local-tmux had it with
+// TERM_PROGRAM tmux, and so would another terminal opened from cmux; cmux refuses both (it takes commands only from
+// processes it started). A refusal from inside is said (owner 2026-11-04: a window opened unannounced).
+const inCmux = () => !!process.env.CMUX_SOCKET_PATH && process.env.__CFBundleIdentifier === 'com.cmuxterm.app' && process.env.TERM_PROGRAM === 'ghostty';
 function openTerminal(name, cwd, line) {
   // ONSCOPE_CMUX_TIMEOUT_MS is a test-only seam (the cut-off test); nothing else sets it.
   const wait = Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) >= 1000 ? Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) : 15000;
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: wait });
   let cmux = '';
   try {
-    if (process.env.CMUX_SOCKET_PATH) cmux = which('cmux');
+    if (inCmux()) cmux = which('cmux');
   } catch {}
   let refused = '';
   let refusedByTimeout = false;
@@ -133,7 +137,8 @@ function openTerminal(name, cwd, line) {
   // Not after a cmux run cut off by its timeout: it may still open the workspace, and a window would run the line twice.
   if (refusedByTimeout) return { where: '', note: `cmux did not answer within ${Math.round(wait / 1000)} s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
   if (openWindow(cwd, line)) {
-    const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}: this session is not one cmux started (a master in cmux's local-tmux is not).` : '';
+    const outside = process.env.CMUX_SOCKET_PATH && !cmux ? `Not in cmux's own terminal (TERM_PROGRAM ${process.env.TERM_PROGRAM || 'unset'}), so no cmux workspace.` : '';
+    const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}.` : outside;
     return { where: `a new Terminal window (${cwd})`, note: why };
   }
   return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
@@ -142,10 +147,11 @@ function openTerminal(name, cwd, line) {
 const { values: o } = parseArgs({
   options: Object.fromEntries(
     ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent'].map((k) => [k, { type: 'string' }])
-      .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }]]),
+      .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
   ),
 });
 const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
+if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
@@ -326,9 +332,10 @@ try {
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
     let cut = '';
     if (w?.kind === 'bg' && !w.session) {
-      const { left, stopped } = stopUnbound(w);
+      const { left, stopped, unread } = stopUnbound(w);
       if (left) fail(`${left}; ${o.end} stays in the registry`);
       if (stopped.length) cut = `stopped what ${o.end}'s cut-off start left running (${stopped.join(', ')}; its worktree stays) and `;
+      if (unread.length) cut += `took what ${unread.join(' and ')} could not show as stopped by hand (--stopped) and `;
     }
     const bgOf = () => (w?.kind === 'bg' && w.session ? liveSessions(CFG).find((s) => s.sessionId === w.session && s.kind === 'bg') : undefined);
     const run = bgOf();
@@ -617,7 +624,8 @@ function stopLate(runStart) {
 // --end of a background worker whose start never bound a session. Its claude --bg, if still starting, is ended first, found
 // by its own last argument (the prompt naming this worker's brief), so it cannot start a job afterwards; then every job
 // of its name started since the start (a live session, or listed by claude agents) is stopped. Returns { left }, what
-// could not be done ('' when all was), and { stopped }, what was.
+// could not be done ('' when all was), and { stopped }, what was. With --stopped (the owner stopped them by hand) a ps or
+// claude agents that cannot be read counts as nothing left; whatever can still be read is still ended or stopped.
 function stopUnbound(w) {
   const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
   const starting = () => {
@@ -636,18 +644,24 @@ function stopUnbound(w) {
     for (let i = 0; i < 20 && starting()?.length; i++) sleep(250);
   }
   const still = starting();
-  const no = (left) => ({ left, stopped: ended });
-  if (!still) return no('ps could not list processes, so its claude --bg, if still starting, could not be found');
-  if (still.length) return no(`its claude --bg (pid ${still.join(', ')}) could not be ended`);
+  const unread = []; // with --stopped: what could not be read, taken as stopped by hand
+  const no = (left) => ({ left, stopped: ended, unread });
+  // Nothing more can be done from here: the owner stops it by hand, and --stopped then takes the lookup as read.
+  const job = `any job named ${w.name} in claude agents`;
+  const byHand = (what, todo) => no(`${what}: ${todo} by hand, then run --end ${w.name} --stopped, which skips what cannot be read`);
+  if (!still && o.stopped) unread.push('ps');
+  else if (!still) return byHand('ps could not list processes, so its claude --bg, if still starting, could not be found', `end any claude --bg whose command line ends in "${prompt}" and stop ${job}`);
+  if (still?.length) return no(`its claude --bg (pid ${still.join(', ')}) could not be ended`);
   const since = (Date.parse(w.started) || 0) - 2000;
   const live = () => liveSessions(CFG).filter((x) => x.kind === 'bg' && x.name === w.name && (x.startedAt ?? 0) >= since);
   const { jobs = [], error } = jobsNamed(w.name, since);
-  if (error) return no(`${error}, so a job it started could not be looked for`);
+  if (error && o.stopped) unread.push('claude agents --json');
+  else if (error) return byHand(`${error}, so a job it started could not be looked for`, `stop ${job}`);
   const ids = [...new Set([...live().map((x) => x.jobId || x.sessionId.slice(0, 8)), ...jobs])];
   const failed = ids.filter((id) => spawnSync(which('claude'), ['stop', id], { encoding: 'utf8', timeout: 15000 }).status !== 0);
   for (let i = 0; i < 20 && live().length; i++) sleep(250);
   const left = [...new Set([...failed, ...live().map((x) => x.jobId || x.sessionId.slice(0, 8))])];
-  return { left: left.length ? `its job ${left.join(', ')} could not be stopped: stop it in claude agents` : '', stopped: [...ended, ...ids.filter((id) => !left.includes(id)).map((id) => `job ${id}`)] };
+  return { left: left.length ? `its job ${left.join(', ')} could not be stopped: stop it in claude agents` : '', stopped: [...ended, ...ids.filter((id) => !left.includes(id)).map((id) => `job ${id}`)], unread };
 }
 
 // A start refused because worker `w` has its name. One whose start was cut off before it bound a session: what that

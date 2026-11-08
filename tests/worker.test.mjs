@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { alive } from '../scripts/lib/sessions.mjs';
+import { default as interactiveSample } from './fixtures/real/session-interactive.ts';
+import { default as bgSample } from './fixtures/real/session-bg.ts';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 
@@ -92,6 +94,8 @@ if (!mode.includes('silent')) {
 }
 `;
 
+const CMUX_OWN = { __CFBundleIdentifier: 'com.cmuxterm.app', TERM_PROGRAM: 'ghostty' };
+
 const gitIn = (cwd, ...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
 
 function setup({ register = true, trust = true, master = true } = {}) {
@@ -115,7 +119,8 @@ function setup({ register = true, trust = true, master = true } = {}) {
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
+  // Run as from a shell in cmux's own terminal (the env such a shell had when read on 2026-11-09, cmux 0.65).
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: tmp, ...CMUX_OWN, CMUX_SOCKET_PATH: join(home, 'cmux.sock'), ONSCOPE_LOOKUP_TRIES: '6', ONSCOPE_OSASCRIPT: join(bin, 'osascript') };
   // The owner accepted Claude Code's trust dialog for the repo once (CFG/.claude.json).
   if (trust) writeFileSync(join(cfg, '.claude.json'), JSON.stringify({ projects: { [realpathSync(repo)]: { hasTrustDialogAccepted: true } } }));
   if (register) writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(repo)] }));
@@ -902,6 +907,22 @@ test('cmux refusing this process opens the trust session in a Terminal window an
   assert.doesNotMatch(t.stdout, /cmux refused/);
 });
 
+// An inherited CMUX_SOCKET_PATH outside cmux's own terminal: the master in cmux's local-tmux (its env as read on
+// 2026-11-09: cmux's bundle id, TERM_PROGRAM tmux), or another terminal opened from cmux. cmux would refuse it, and
+// the refusal read as the local-tmux reason in the other terminal.
+test('an inherited CMUX_SOCKET_PATH outside cmux\'s own terminal tries no cmux: a Terminal window, no cmux reason', () => {
+  for (const env of [{ TERM_PROGRAM: 'tmux' }, { __CFBundleIdentifier: 'com.apple.Terminal', TERM_PROGRAM: 'Apple_Terminal' }, { __CFBundleIdentifier: '', TERM_PROGRAM: '' }]) {
+    const s = setup({ trust: false });
+    writeFileSync(join(s.bin, 'mode'), 'denied');
+    const res = run(s, ['--trust', s.repo], env);
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(s.calls(), [], `${JSON.stringify(env)}: no cmux call`);
+    assert.equal(s.osaCalls().length, 1);
+    assert.doesNotMatch(res.stdout, /cmux refused/);
+    assert.match(res.stdout, new RegExp(`Not in cmux's own terminal \\(TERM_PROGRAM ${env.TERM_PROGRAM || 'unset'}\\), so no cmux workspace`));
+  }
+});
+
 test('cmux cut off by its timeout opens no Terminal window too: it may still open the trust session', () => {
   const s = setup({ trust: false });
   writeFileSync(join(s.bin, 'mode'), 'hang');
@@ -1147,6 +1168,26 @@ test('a start killed alone while claude --bg starts leaves no unregistered backg
   }
 });
 
+// The lookup cannot be read (a later Claude Code prints other output): the entry stays, and the refusal names the way
+// out. ps is /bin/ps, which a test cannot swap; its refusal ends in the same way out.
+test('--end of an unbound background worker whose lookup cannot be read keeps it and names the way out; --stopped takes it as read', () => {
+  const s = setup();
+  writeFileSync(s.registry, JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: null, master: 'master-sid', repo: 'demo-api', repoPath: s.repo, owns: 'api/refunds/**', thread: 'thread:shop-demo/refund-flow', brief: join(s.data, 'briefs', 'refund.md'), started: '2026-11-08T10:00:00+07:00' }] }));
+  writeFileSync(join(s.bin, 'agents.json'), 'Error: not json');
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /claude agents --json could not be read .*so a job it started could not be looked for: stop any job named refund in claude agents by hand, then run --end refund --stopped, which skips what cannot be read; refund stays in the registry\n$/);
+  assert.equal(workers(s).length, 1);
+  // --stopped: what can still be read is still stopped (a live session of it), the unreadable listing counts as nothing left.
+  realSession(s, process.ppid, { sessionId: 'ab12cd34-0000-4000-8000-refund', cwd: s.repo, kind: 'bg', name: 'refund' });
+  const skip = run(s, ['--end', 'refund', '--stopped']);
+  assert.equal(skip.code, 0, skip.stderr);
+  assert.equal(skip.stdout, "stopped what refund's cut-off start left running (job ab12cd34; its worktree stays) and took what claude agents --json could not show as stopped by hand (--stopped) and removed refund from the worker registry\n");
+  assert.match(run(s, ['--stopped']).stderr, /--stopped goes with --end <name>/);
+  assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'stop'), [['stop', 'ab12cd34']]);
+  assert.deepEqual(workers(s), []);
+});
+
 test('a start stopped while it waits for the session leaves no entry behind', async () => {
   const s = setup();
   writeFileSync(join(s.bin, 'mode'), 'silent');
@@ -1223,8 +1264,11 @@ const map = (s, args) => {
 };
 const threadFile = (s, name) => join(s.data, 'domains', 'shop-demo', 'threads', `${name}.md`);
 const NO_THREAD = BASE.filter((a, i) => a !== '--thread' && BASE[i - 1] !== '--thread');
-// A session file as Claude Code writes it (CFG/sessions/<pid>.json, 2.1.319), the source claude agents --json lists.
-const realSession = (s, pid, over) => s.session(pid, { cwd: s.cwd, startedAt: Date.now(), procStart: 'Fri Nov  6 13:54:09 2026', version: '2.1.319', peerProtocol: 1, kind: 'interactive', entrypoint: 'cli', messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, nameSource: 'user', status: 'idle', ...over });
+// A session file as Claude Code writes it (CFG/sessions/<pid>.json): the captured sample of its kind (tests/fixtures/real,
+// so a refreshed sample reaches holderOf here too) at this pid, now, then `over`. Each field `over` sets is one the
+// test is about; the rest stay as captured (the interactive one's tmux, the bg one's peer name source).
+// A bg one's jobId is its sessionId's first 8 characters, as in the sample.
+const realSession = (s, pid, over = {}) => s.session(pid, { ...(over.kind === 'bg' ? { ...bgSample, jobId: over.sessionId?.slice(0, 8) ?? bgSample.jobId } : interactiveSample), pid, cwd: s.cwd, startedAt: Date.now(), messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, ...over });
 
 test('a start on a thread the master owns in the map is refused in one line naming it; its destination stays', () => {
   const s = setup();
@@ -1262,7 +1306,7 @@ test('a registered worker in the real workers.json shape holds its thread while 
   const wt = join(s.repo, '.claude', 'worktrees', 'other-work');
   mkdirSync(wt, { recursive: true });
   writeFileSync(s.registry, JSON.stringify({ version: 1, workers: [{ name: 'other-work', kind: 'bg', session: 'cdcd5678-0000-4000-8000-other', master: 'master-sid', repo: 'demo-api', repoPath: s.repo, owns: 'api/other/**', worktree: wt, thread: 'thread:other-work', brief: join(s.data, 'briefs', 'other-work.md'), started: '2026-11-06T20:48:06+07:00' }] }, null, 2));
-  realSession(s, process.ppid, { sessionId: 'cdcd5678-0000-4000-8000-other', cwd: wt, kind: 'bg', jobId: 'cdcd5678', name: 'other-work', status: 'busy', nameSource: 'peer' });
+  realSession(s, process.ppid, { sessionId: 'cdcd5678-0000-4000-8000-other', cwd: wt, kind: 'bg', name: 'other-work' });
   const res = start(s, 'refund', ['--thread', 'other-work']);
   assert.equal(res.code, 1);
   assert.match(res.stderr, /thread:other-work is held by worker other-work \(session cdcd5678-.*Start refund on its own thread: --thread refund --parent thread:other-work, or move other-work with --rethread other-work --thread <thread>$/m);
