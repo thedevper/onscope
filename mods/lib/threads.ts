@@ -17,6 +17,10 @@ export type Thread = {
   waitingOnOwner: string | null
   waitingAt: number // when waiting_on_owner was last written (map.mjs waiting_at), 0 when not recorded
   waitingSet: string // the open question set's id (map.mjs waiting_set), '' when none or not recorded
+  // One stamp per question of waitingLines(waitingOnOwner), in its order: when that question was first asked in its
+  // words (map.mjs waiting_stamps). A question with no usable stamp (an older thread, a stamps line whose count does
+  // not match the questions, an unreadable stamp) takes waitingAt. Empty with no question.
+  waitingStamps: number[]
   destination: string
   check: string
   next: string
@@ -25,6 +29,9 @@ export type Thread = {
   mtimeMs: number
   size: number
 }
+
+// The questions of a waiting_on_owner line (map.mjs joins them with ` ;; `), and the stamps of waiting_stamps the same way.
+export const waitingLines = (line: string | null | undefined) => (line ?? '').split(/\s+;;\s+/).filter(Boolean)
 
 const unquote = (v: string) => (/^(["']).*\1$/.test(v) ? v.slice(1, -1) : v)
 const PLACEHOLDER = /^(none|ไม่มี|-)?$/i
@@ -44,6 +51,11 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
       .map(l => l.slice(2).trim())
   const body = fm ? text.slice(text.indexOf('\n---', 3) + 4) : text
   const waiting = field('waiting_on_owner', false)
+  const waitingOnOwner = waiting === '' || waiting === 'null' ? null : waiting
+  const waitingAt = Date.parse(field('waiting_at')) || 0
+  const asked = waitingLines(waitingOnOwner)
+  const stamps = waitingLines(field('waiting_stamps'))
+  const waitingStamps = asked.map((_, i) => (stamps.length === asked.length && Date.parse(stamps[i]!)) || waitingAt)
   const parked = bullets('Parked').filter(b => !PLACEHOLDER.test(b))
   return {
     id: field('id'),
@@ -53,9 +65,10 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
     session: field('session'),
     updated: field('updated'),
     nodes: field('nodes').replace(/^\[|\]$/g, '').split(',').map(n => unquote(n.trim())).filter(Boolean),
-    waitingOnOwner: waiting === '' || waiting === 'null' ? null : waiting,
-    waitingAt: Date.parse(field('waiting_at')) || 0,
+    waitingOnOwner,
+    waitingAt,
     waitingSet: field('waiting_set').replace(/^null$/, ''),
+    waitingStamps,
     destination: line('Destination'),
     check: line('Check'),
     next: bullets('Next')[0] ?? '',

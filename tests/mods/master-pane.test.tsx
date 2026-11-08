@@ -840,6 +840,42 @@ test('a question its thread writes again (waiting_at) after the answer landed is
   await ui.unmount()
 })
 
+test('with waiting_stamps, only the question\'s own stamp asks it again: a rewrite that keeps it leaves the answer standing', async ($, on) => {
+  const q = 'push ได้ไหม [push เลย | รอก่อน]'
+  const other = 'ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]'
+  const path = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const iso = (ms: number) => new Date(NOW + ms).toISOString()
+  // waiting_at is the write's time; each question's stamp is when it was first asked in its words.
+  const write = (at: number, line: [string, number][]) => {
+    w.files[path] = { text: thread('thread:checkout', 'new checkout page', line.map(([x]) => x).join(' ;; ')).replace('waiting_on_owner:', `waiting_at: ${iso(at)}\nwaiting_stamps: ${line.map(([, ms]) => iso(ms)).join(' ;; ')}\nwaiting_on_owner:`), mtimeMs: NOW + at }
+  }
+  const w = world(on, { ...workers(), ...threads() }, { idle: true, cmux: true })
+  write(-60_000, [[q, -60_000]])
+  w.live.transcript = JSON.stringify({ type: 'user', timestamp: iso(500), message: { content: 'รอก่อน' } })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(3_000)
+  await ui.unmount()
+  // The worker adds a question before it takes the answered one out: waiting_at is newer than the landing, but the
+  // answered question keeps its stamp, so it is not asked again (an older pane asked it again here).
+  write(10_000, [[q, -60_000], [other, 10_000]])
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  let all = await texts(ui)
+  expect(all).toContain('ใช้คลิปเดิม?')
+  expect(all).not.toContain('push ได้ไหม')
+  await ui.unmount()
+  // It takes it out and asks it again between two polls: map.mjs gives it a new stamp, newer than the landing.
+  write(20_000, [[other, 10_000], [q, 20_000]])
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(all).toContain('push ได้ไหม')
+  expect(before(all, 'ใช้คลิปเดิม?', 'push ได้ไหม')).toBe(true)
+  await ui.unmount()
+})
+
 test('an answer is looked for from where the transcript ended at the send: one that a busy worker buried under 4 MB is still found', async ($, on) => {
   const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
   const line = (o: unknown) => JSON.stringify(o)
@@ -3012,10 +3048,12 @@ test('a dropped question of a thread with no waiting_at comes back when the thre
 })
 
 // The รอคุณ box, oldest question first (owner 2026-11-05): worker-2 is listed first in workers.json, but
-// worker-3 asked first. `asks`: each thread's waiting_on_owner and the minutes ago it was written.
-const asks = (o: { refund?: [string, number]; checkout?: [string, number] }) => {
-  const at = (id: string, dest: string, [q, ago]: [string, number]) => ({
-    text: thread(id, dest, q).replace('waiting_on_owner:', `waiting_at: ${new Date(NOW - ago * 60_000).toISOString()}\nwaiting_on_owner:`),
+// worker-3 asked first. `asks`: each thread's waiting_on_owner, the minutes ago it was written and, as map.mjs writes
+// them, the minutes ago each question was first asked (waiting_stamps; left out: an older thread without them).
+const asks = (o: { refund?: [string, number, number[]?]; checkout?: [string, number, number[]?] }) => {
+  const iso = (ago: number) => new Date(NOW - ago * 60_000).toISOString()
+  const at = (id: string, dest: string, [q, ago, stamps]: [string, number, number[]?]) => ({
+    text: thread(id, dest, q).replace('waiting_on_owner:', `waiting_at: ${iso(ago)}\n${stamps ? `waiting_stamps: ${stamps.map(iso).join(' ;; ')}\n` : ''}waiting_on_owner:`),
     mtimeMs: NOW - ago * 60_000,
   })
   return {
@@ -3030,34 +3068,62 @@ const before = (all: string, a: string, b: string) => all.indexOf(a) >= 0 && all
 
 test('the รอคุณ box lists questions oldest first, whatever order the workers are listed in', async ($, on) => {
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2, [2]], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10, [10, 10]] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   let all = await texts(ui)
   expect(before(all, 'ใช้คลิปเดิม?', 'ปุ่มสีไหน?')).toBe(true) // a thread's own order within the same stamp
   expect(before(all, 'ปุ่มสีไหน?', 'refund ทั้งก้อนไหม?')).toBe(true)
   await ui.unmount()
-  // worker-3 writes its line again: its waiting_at is now the newest, but its questions were asked first.
-  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 0] })[checkout]!
+  // worker-3 writes its line again: its waiting_at is now the newest, but its questions keep their stamps.
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 0, [10, 10]] })[checkout]!
   await w.clock.advance(2_000)
   ui = await $.ui.mount(pane('terminal'))
   all = await texts(ui)
   expect(before(all, 'ปุ่มสีไหน?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  await ui.unmount()
+  // It rewords its second question: that one has a new stamp and comes in below; the first keeps its place.
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีอะไรดี? [เขียว | ฟ้า]', 0, [10, 0]] })[checkout]!
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(before(all, 'ใช้คลิปเดิม?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  expect(before(all, 'refund ทั้งก้อนไหม?', 'ปุ่มสีอะไรดี?')).toBe(true)
+  await ui.unmount()
+})
+
+test('a thread without waiting_stamps (older map.mjs) is ordered by its waiting_at; a stamps line of the wrong count is ignored', async ($, on) => {
+  const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 5, [5]], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  let all = await texts(ui)
+  expect(before(all, 'ใช้คลิปเดิม?', 'ปุ่มสีไหน?')).toBe(true)
+  expect(before(all, 'ปุ่มสีไหน?', 'refund ทั้งก้อนไหม?')).toBe(true)
+  expect((await ui.findAll({ key: 'ans-worker-3-0' })).length).toBe(1)
+  await ui.unmount()
+  // One stamp for two questions: the line is not trusted, and both take the set's waiting_at (newer than refund's).
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 1, [20]] })[checkout]!
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(before(all, 'refund ทั้งก้อนไหม?', 'ใช้คลิปเดิม?')).toBe(true)
+  expect(before(all, 'ใช้คลิปเดิม?', 'ปุ่มสีไหน?')).toBe(true)
   await ui.unmount()
 })
 
 test('a newer question comes in below: the one being read keeps its place, its keys and the focus', async ($, on) => {
   const refund = `${DATA}/domains/shop-demo/threads/refund-flow.md`
   const checkout = `${DATA}/domains/shop-demo/threads/checkout.md`
-  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10] }) }, { idle: true, cmux: true })
+  const w = world(on, { ...workers(), ...asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 10, [10]] }) }, { idle: true, cmux: true })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   const hotkey = (await ui.findAll({ key: 'ans-worker-3-0' }))[0]?.props.hotkey
   expect(hotkey).toBe('1')
   await ui.unmount()
-  w.files[refund] = asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 0] })[refund]!
-  // worker-3 writes its line again too (map.mjs stamps waiting_at anew): its question still stays on top.
-  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 0] })[checkout]!
+  w.files[refund] = asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 0, [0]] })[refund]!
+  // worker-3 writes its line again too (map.mjs stamps waiting_at anew, keeps its stamp): its question stays on top.
+  w.files[checkout] = asks({ checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]', 0, [10]] })[checkout]!
   await w.clock.advance(2_000)
   ui = await $.ui.mount(pane('terminal'))
   expect(before(await texts(ui), 'ใช้คลิปเดิม?', 'refund ทั้งก้อนไหม?')).toBe(true)

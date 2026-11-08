@@ -496,6 +496,18 @@ test('the reader gives the pane its title, first next step, nodes and waiting qu
   expect(parseThread(thread({ session: SESSION, dest: 'x', check: '⏳', parked: [] })).waitingOnOwner).toBeNull()
 })
 
+test('the reader takes waiting_stamps only when it holds one stamp per question; else a question takes waiting_at', () => {
+  const a = '2026-11-04T15:20:00.000Z'
+  const b = '2026-11-04T15:26:07.512Z'
+  const set = '2026-11-04T15:30:00.000Z'
+  const at = (stamps: string, waiting: string) => parseThread(`---\nid: thread:x\nwaiting_at: ${set}\nwaiting_stamps: ${stamps}\nwaiting_on_owner: ${waiting}\n---\n# x\n`).waitingStamps
+  expect(at(`${a} ;; ${b}`, 'q1? [x | y] ;; q2? [x | y]')).toEqual([Date.parse(a), Date.parse(b)])
+  expect(at(a, 'q1? [x | y] ;; q2? [x | y]')).toEqual([Date.parse(set), Date.parse(set)]) // an older map.mjs rewrote the questions
+  expect(at('', 'q1? [x | y]')).toEqual([Date.parse(set)]) // a thread written before waiting_stamps
+  expect(at('null', 'null')).toEqual([])
+  expect(at(`${a} ;; junk`, 'q1? [x | y] ;; q2? [x | y]')).toEqual([Date.parse(a), Date.parse(set)])
+})
+
 test('the reader on a real thread file (tests/fixtures/real): its open question, waiting_at and waiting_set', async () => {
   const raw = realThread.split('\n')
   const front = (key: string) => raw.find(l => l.startsWith(`${key}: `))!.slice(key.length + 2)
@@ -507,6 +519,7 @@ test('the reader on a real thread file (tests/fixtures/real): its open question,
   expect(t.waitingOnOwner).toMatch(/\[[^\]]+ \| [^\]]+\]$/)
   expect(t.waitingAt).toBe(Date.parse(front('waiting_at')))
   expect(t.waitingSet).toBe(front('waiting_set'))
+  expect(t.waitingStamps).toEqual([t.waitingAt]) // written before waiting_stamps: stamped by waiting_at
   expect(t.destination).not.toBe('')
   expect(t.check).toBe(raw.find(l => l.startsWith('**Check:** '))!.slice('**Check:** '.length))
   expect(t.next).toBe(raw[raw.indexOf('## Next') + 1]!.replace(/^- /, ''))

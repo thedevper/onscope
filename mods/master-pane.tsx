@@ -32,7 +32,7 @@ import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { ended, holds, mayBeShell, shellOnly, stateOf, stopAndWake } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
-import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
+import { checkMark, listThreads, listThreadsChecked, sessionSlug, waitingLines } from './lib/threads'
 import type { Thread } from './lib/threads'
 
 const PANE = 'onscope-master'
@@ -189,24 +189,22 @@ const qId = (q: Question) => `q\n${keyOf(q)}`
 const qStamp = (q: Question) => q.askedAt || q.writtenAt || 0
 const seenQuestions = new Set<string>() // question keys already logged as seen
 const seenHidden = new Set<string>() // question keys already logged as hidden (question.hidden)
-// Question key -> its stamp and slot when first listed. The รอคุณ box lists questions oldest first by the stamp
-// (owner 2026-11-05): a worker rewriting its waiting_on_owner stamps waiting_at anew for the whole set, so the stamp
-// kept from the first sight keeps a question where the owner is reading it. The slot, the lowest free number among
-// its worker's questions, names its item and buttons for as long as it is asked: a set that loses a question keeps
-// the others' keys, so the focus ring stays on them. Pruned with seenQuestions, from a full read.
-const firstAsked = new Map<string, { at: number; slot: number }>()
-const firstSight = (q: Question) => {
+// Question key -> its slot: the lowest free number among its worker's questions when first listed. It names the
+// question's item and buttons for as long as it is asked: a set that loses a question keeps the others' keys, so the
+// focus ring stays on them. Only keys: the order comes from the thread (waiting_stamps), so a reload keeps it.
+// Pruned with seenQuestions, from a full read.
+const slots = new Map<string, number>()
+const slotOf = (q: Question) => {
   const k = keyOf(q)
-  let seen = firstAsked.get(k)
-  if (!seen) {
-    const taken = new Set([...firstAsked].filter(([key]) => key.startsWith(`${q.worker}\n`)).map(([, v]) => v.slot))
-    let slot = 0
+  let slot = slots.get(k)
+  if (slot === undefined) {
+    const taken = new Set([...slots].filter(([key]) => key.startsWith(`${q.worker}\n`)).map(([, v]) => v))
+    slot = 0
     while (taken.has(slot)) slot++
-    firstAsked.set(k, (seen = { at: qStamp(q), slot }))
+    slots.set(k, slot)
   }
-  return seen
+  return slot
 }
-const askedOrder = (q: Question) => firstSight(q).at
 // What the last draw showed, for an incident file: one entry per item, with its actions.
 type Drawn = { id: string; kind: string; text: string; actions: string[]; why?: string }
 let drawn: Drawn[] = []
@@ -372,14 +370,15 @@ export function parseQuestion(line: string): { text: string; options: string[]; 
   return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6), approval }
 }
 
-// Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question).
+// Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question). `stamps`:
+// the thread's waitingStamps, one per line (the reader settles the waiting_at fallback); a 0 leaves base.askedAt.
 // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
 // or, through an option, the prompt box.
-function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set'>): Question[] {
-  const lines = (line ?? '').split(/\s+;;\s+/).filter(Boolean)
+function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set'>, stamps: number[] = []): Question[] {
+  const lines = waitingLines(line)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
-  const qs = lines.map(parseQuestion).filter(q => clean(q.text).trim())
-  return qs.map((q, index) => ({ ...base, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: qs.length, bare: q.bare }))
+  const qs = lines.map((l, i) => ({ ...parseQuestion(l), at: stamps[i] })).filter(q => clean(q.text).trim())
+  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: qs.length, bare: q.bare }))
 }
 
 // The threads each worker holds: its registered one, and any other open thread its session writes that is
@@ -409,11 +408,11 @@ const sameSet = (a: Question, b: Question) => a.set === b.set
 // A thread's questions, each in its set. An approval of a thread with sets is a set of its own (master review
 // 2026-11-05, as map.mjs keeps it out of waiting_set): answered alone, it never holds the design questions back.
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
-  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }).map(q => (q.approval && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
+  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamps).map(q => (q.approval && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
 const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
 
-// Every open question: each worker's, numbered together across the threads it holds, each stamped with its
-// own thread's waiting_at; then those in threads no worker holds (owner 2026-11-03: workers ended under the
+// Every open question: each worker's, numbered together across the threads it holds, each stamped by its own
+// thread's waiting_stamps (else its waiting_at); then those in threads no worker holds (owner 2026-11-03: workers ended under the
 // old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
 // with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
 function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
@@ -438,9 +437,10 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
     if (name) found.set(name, t.session)
     questions.push(...qs)
   }
-  // Oldest first, then each thread's own order (a stable sort): a new question comes in below.
-  const order = new Map(questions.map(q => [q, askedOrder(q)])) // each one stamped, even when alone
-  questions.sort((a, b) => order.get(a)! - order.get(b)!)
+  // Oldest first by each question's own stamp, then each thread's own order (a stable sort): a new question comes in
+  // below, and one a worker writes again word for word keeps its stamp (map.mjs waiting_stamps) and its place.
+  for (const q of questions) slotOf(q) // every one keyed, a twin drawn once too, in the threads' order as first listed
+  questions.sort((a, b) => qStamp(a) - qStamp(b))
   return { questions, loose: found, hidden }
 }
 
@@ -758,17 +758,19 @@ const methodOf = (at: Where | undefined) => (at ? 'background' : 'none')
 const keyOf = (q: Question) => `${q.worker}\n${q.text}`
 const workerOf = (key: string) => key.slice(0, key.indexOf('\n')) // the worker of a keyOf key
 
-// Answers to questions gone are dropped, and so are picks. An answered question whose thread wrote its
-// questions again (waiting_at) after the answer landed in the transcript is asked again: the same words
-// written anew are a new ask (owner 2026-11-04). One a worker rewrites before it reads a queued answer is
-// asked again too; an answer stored by an older pane (no landed time) never is. True when one went.
+// Answers to questions gone are dropped, and so are picks. An answered question whose own stamp (waiting_stamps:
+// new when the worker took it out and asked it again, or reworded it) is newer than the answer's landing in the
+// transcript is asked again (owner 2026-11-04). A worker writing its other questions, or this one word for word,
+// keeps its stamp, so the answer stands. A thread without waiting_stamps stamps every question by waiting_at, as
+// before. This narrows the owner's 2026-11-04 rule (the same words written anew are a new ask) to a new stamp, by the
+// board card that asked for waiting_stamps. An answer stored by an older pane (no landed time) is never asked again.
+// True when one went.
 function pruneAnswers(questions: Question[]): boolean {
   const live = new Map(questions.map(q => [keyOf(q), q]))
   let gone = false
   for (const [k, s] of answered) {
     const q = live.get(k)
     if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed)) continue
-    if (q) firstSight(q).at = qStamp(q) // asked again after its answer landed: a new question, so it comes in below
     forget(ANSWERS, k)
     gone = true
   }
@@ -882,9 +884,9 @@ async function answerIn($: EngineInterface, q: Question, option: string, surface
   for (const x of [q, ...twins.filter(t => !answered.has(keyOf(t)))]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
 }
 
-// A question's item id in the pane, by its slot (firstSight): Button keys must be unique per question.
+// A question's item id in the pane, by its slot (slotOf): Button keys must be unique per question.
 const itemId = (q: Question) => {
-  const { slot } = firstSight(q)
+  const slot = slotOf(q)
   return slot ? `${q.worker}-${slot}` : q.worker
 }
 // The pane's focus ring, as ui.focus last moved it (the owner's Tab, arrows or click, or focusNext).
@@ -1562,7 +1564,7 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
     events,
     workers: json(registry),
     agents: listing.exitCode === 0 ? json(listing.stdout) : { error: (listing.stderr || `exit ${listing.exitCode}`).trim().slice(0, 500) },
-    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_on_owner: t.waitingOnOwner })),
+    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_stamps: t.waitingStamps.map(ms => (ms ? new Date(ms).toISOString() : null)), waiting_on_owner: t.waitingOnOwner })),
     drawn: cutAll(redactAll(drawn)),
     pane: cutAll(redactAll({ answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] })),
   }
@@ -1846,7 +1848,7 @@ async function tickNow($: EngineInterface) {
       seenQuestions.delete(k)
       await note($, 'question.gone', { worker: workerOf(k), question: k.slice(k.indexOf('\n') + 1) })
     }
-    for (const k of [...firstAsked.keys()]) if (!asked.has(k)) firstAsked.delete(k)
+    for (const k of [...slots.keys()]) if (!asked.has(k)) slots.delete(k)
     // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
     const hid = new Set<string>()
     for (const { q, why } of hidden) {
@@ -2358,7 +2360,7 @@ export const register: Register = on => {
     // so a new one of either comes in below the item being read (owner 2026-11-05). Drawn in this order, so the
     // number keys (nextKey) of the items above never change.
     const arrived = (c: Card) => ('req' in c ? c.req.createdMs : Number(c.stem.split('-')[0]) || 0)
-    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...shown.map(q => ({ at: askedOrder(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
+    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...shown.map(q => ({ at: qStamp(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" justifyContent="space-between">
