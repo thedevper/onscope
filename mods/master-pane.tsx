@@ -30,7 +30,7 @@ import type { Request } from './lib/requests'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { ended, holds, stateOf, stopAndWake } from './lib/wake'
+import { ended, holds, mayBeShell, shellOnly, stateOf, stopAndWake } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug } from './lib/threads'
 import type { Thread } from './lib/threads'
@@ -669,19 +669,37 @@ function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = f
 // --session-id and --settings make every wake fork a copy, spike). One wake per session at a time: a second press
 // meanwhile is held as busy. focus opens `claude attach <job>` in a new cmux workspace, else a Terminal window, for
 // the owner to watch; a stopped worker has nothing to attach to.
-type Target = { send: (text: string) => Promise<WakeOutcome>; focus: () => Promise<boolean> }
+type Target = { send: (text: string, stopShell?: boolean) => Promise<WakeOutcome>; focus: () => Promise<boolean> }
 const targetAt = ($: EngineInterface, at: Where | undefined): Target | undefined => (at ? bgTarget($, at.bg, at.cwd, at.job) : undefined)
 const waking = new Set<string>()
-// Why an answer is kept (queued), in the toast at the press and on its question alike.
-const keptWhy = (worker: string, s: Pick<Sent, 'held' | 'open' | 'bg'>) =>
-  s.open ? `${worker} เปิดอยู่ใน terminal จะส่งให้เองเมื่อปิด` : s.held ?`${worker} กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง` : s.bg ? 'ยังปลุก session ไม่สำเร็จ จะลองส่งให้อีกเอง' : `หา session ไม่เจอ จะส่งให้เองเมื่อ ${worker} กลับมา`
+// Why an answer is kept (queued), in the toast at the press and on its question alike. shell: its session's turn has
+// ended and only a background shell keeps it busy (shellHeld).
+const keptWhy = (worker: string, s: Pick<Sent, 'held' | 'open' | 'bg'>, shell = false) =>
+  s.open ? `${worker} เปิดอยู่ใน terminal จะส่งให้เองเมื่อปิด` : s.held && shell ? `${worker} จบเทิร์นแล้ว เหลือแค่ shell เบื้องหลังที่ยังรันอยู่ จึงยังไม่ว่าง จะส่งให้เองเมื่อว่าง หรือกด หยุด shell แล้วส่ง` : s.held ? `${worker} กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง` : s.bg ? 'ยังปลุก session ไม่สำเร็จ จะลองส่งให้อีกเอง' : `หา session ไม่เจอ จะส่งให้เองเมื่อ ${worker} กลับมา`
+// Workers whose kept answer is held as busy while their session's turn has ended and only a background shell runs
+// (lib/wake.ts shellOnly), as the poll last read them. Read each good listing; the item says why it waits
+// and offers หยุด shell แล้วส่ง, which only the owner's press runs (incident 2026-11-08: held 40 minutes as busy).
+const shellHeld = new Set<string>()
+// The status in a session's <config>/sessions/<pid>.json ('shell', 'busy', 'idle' …), or undefined when it cannot be read
+// or is another session's (a file left by an ended process whose pid was given out again).
+async function sessionStatus($: EngineInterface, pid: unknown, session: string | undefined): Promise<string | undefined> {
+  const D = await masterData($)
+  if (!D || !session || typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
+  const text = await $.fs.read(`${D.slice(0, -'/onscope'.length)}/sessions/${pid}.json`).catch(() => undefined)
+  try {
+    const file = typeof text === 'string' ? (JSON.parse(text) as { status?: unknown; sessionId?: unknown }) : undefined
+    return file?.sessionId === session && typeof file.status === 'string' ? file.status : undefined
+  } catch {
+    return undefined
+  }
+}
 // A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
 // 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
 const wakeBackoff = new Map<string, { at: number; misses: number }>()
 function bgTarget($: EngineInterface, session: string, cwd: string | undefined, job: string | undefined): Target {
   const run = (argv: string[], timeoutMs: number) => $.process.run(argv, { timeoutMs }).catch(() => undefined)
   return {
-    send: async text => {
+    send: async (text, stopShell = false) => {
       if (waking.has(session)) return 'busy'
       const claude = await findTool($, 'claude')
       if (!claude) return 'unreached'
@@ -706,8 +724,12 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
           landed: since => hasAnswer(session, cwd, since),
           copied: (a, since) => hasAnswer(a.sessionId, a.cwd, since),
           others: new Set([...waking, ...(typeof reg === 'string' ? [] : reg.flatMap(w => (w.session && w.session !== session ? [w.session] : [])))]),
+          // The owner's press only: its session file read fresh at each listing, so a turn begun since is never stopped.
+          ...(stopShell ? { status: (pid: number) => sessionStatus($, pid, session) } : {}),
         })
-        await note($, 'wake', { session, outcome: r.outcome, detail: r.detail })
+        await note($, 'wake', { session, outcome: r.outcome, detail: r.detail, ...(stopShell ? { stopShell } : {}) })
+        // A shell the stop left running (kill failed, or ps could not list them) is the owner's to know: it may loop for good.
+        if (r.shellsLeft) toast($, `onscope: shell เบื้องหลังของ session ${session.slice(0, 8)} อาจยังรันอยู่หลังหยุด (${r.detail.split(';')[0]}) ดูด้วย ps แล้วหยุดเองถ้ายังอยู่`)
         return r.outcome
       } finally {
         waking.delete(session)
@@ -968,14 +990,14 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
 // A background worker that is busy gets an answer with no approval in it at once by a cross-session message (peerSend),
 // which reaches a busy session in order (spike 1g): the brief takes the master's message as the owner's instruction.
 // An approval waits for stop-then-wake: only a user-role message carries one, and a peer's never does.
-async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean, approval = true) {
+async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean, approval = true, stopShell = false) {
   const text = said.trim()
   const now = await $.clock.now()
   if (still && !keys.some(still)) {
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome: 'dropped', text })
     return { outcome: 'dropped' as const, text }
   }
-  let outcome: WakeOutcome = target ? await target.send(text) : 'unreached'
+  let outcome: WakeOutcome = target ? await target.send(text, stopShell) : 'unreached'
   await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
   let peer = false
   let peerFailed = false
@@ -1088,8 +1110,13 @@ const delivering = new Set<string>()
 let lastSurface: RenderSurface = 'terminal' // where the pane was last drawn: a copy from the poll goes there
 const queuedTried = new Map<string, number>() // worker -> the good poll its queued answers were last tried at
 const dedupeAt = new Map<string, number>() // worker -> its transcript's size when last read for kept answers, none found
-async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll' | 'resend'): Promise<boolean> {
-  if (delivering.has(worker)) return false
+// stop-shell: the owner pressed หยุด shell แล้วส่ง on a held answer: as ส่งซ้ำ, and a session whose turn has ended with
+// only a background shell running is stopped first (lib/wake.ts shellOnly).
+async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll' | 'resend' | 'stop-shell'): Promise<boolean> {
+  if (delivering.has(worker)) {
+    if (trigger === 'stop-shell') toast($, `onscope: กำลังส่งคำตอบที่ค้างไว้ให้ ${worker} อยู่ ยังไม่ได้หยุดอะไร กดอีกครั้งเมื่อเสร็จ`)
+    return false
+  }
   delivering.add(worker)
   try {
     queuedTried.set(worker, goodPolls)
@@ -1118,10 +1145,10 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
         landedHere = true
         continue
       }
-      const { outcome, peerFailed } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval)
+      const { outcome, peerFailed } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell')
       if (outcome === 'dropped') continue
-      if ((outcome === 'busy' || outcome === 'open') && !waits) waits = { why: keptWhy(worker, { held: true, open: outcome === 'open' }), since }
-      if (at && outcome === 'sent') (sent++, wakeBackoff.delete(worker))
+      if ((outcome === 'busy' || outcome === 'open') && !waits) waits = { why: keptWhy(worker, { held: true, open: outcome === 'open' }, outcome === 'busy' && shellHeld.has(worker) && trigger !== 'stop-shell'), since }
+      if (at && outcome === 'sent') (sent++, wakeBackoff.delete(worker), shellHeld.delete(worker))
       else if (outcome === 'busy' || outcome === 'open' || (at && outcome === 'unreached')) {
         // A background worker busy again or open in a terminal, or a wake to try again: still kept, tried at a later poll.
         for (const k of keys) {
@@ -1149,6 +1176,14 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       await keepAnswers($)
       $.ui.invalidate('ui.render')
       toast($, sent ? `onscope: ส่งคำตอบที่ค้างไว้ให้ ${worker} แล้ว` : `onscope: คำตอบที่ค้างไว้ถึง ${worker} แล้ว ไม่ส่งซ้ำ`)
+    } else if (trigger === 'stop-shell' && waits) {
+      // Pressed, yet not stopped: it reads mid-turn (or open) now, and a turn is never stopped.
+      shellHeld.delete(worker)
+      $.ui.invalidate('ui.render')
+      toast($, `onscope: ไม่ได้หยุด ${worker} เพราะตอนนี้ไม่ได้เหลือแค่ shell เบื้องหลังแล้ว (${waits.why}) คำตอบยังเก็บไว้ตั้งแต่ ${clock(waits.since)}`)
+    } else if (trigger === 'stop-shell') {
+      // Pressed, nothing sent and no reason above (the stop or the wake failed, or no session found): never silent.
+      toast($, `onscope: ยังส่งให้ ${worker} ไม่ได้ (${found || at ? `ปลุก session ของ ${worker} ไม่สำเร็จ` : `หา session ของ ${worker} ไม่เจอ`}) คำตอบยังเก็บไว้ จะลองส่งให้อีกเอง`)
     } else if (trigger === 'resend' && waits) {
       // ส่งซ้ำ on a held answer (an approval to a busy worker): it says why it waits, never a silent press.
       toast($, `onscope: ยังไม่ส่ง เก็บไว้ตั้งแต่ ${clock(waits.since)} เพราะ ${waits.why}${waiting().some(([, s]) => keptApproval(s)) ? ' (คำตอบอนุมัติต้องรอ worker ว่างก่อน)' : ''}`)
@@ -1827,11 +1862,21 @@ async function tickNow($: EngineInterface) {
   // Queued answers: tried once per good listing, only when the worker's session shows in it; a background worker's
   // when it shows idle, or not at all (stopped: the answer wakes it), or busy with an answer that is no approval (a
   // cross-session message reaches it now).
-  for (const worker of new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))) {
+  const keptFor = new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))
+  for (const worker of [...shellHeld]) if (!keptFor.has(worker)) shellHeld.delete(worker)
+  for (const worker of keptFor) {
     if (queuedTried.get(worker) === goodPolls || delivering.has(worker) || (wakeBackoff.get(worker)?.at ?? 0) > goodPolls) continue
     queuedTried.set(worker, goodPolls)
     const f = await liveAgent($, worker)
     const own = f?.agent // listed by its registry session id only
+    // Held as busy with only a background shell after its turn: the item says so and offers the owner's stop.
+    const shell = f?.entry?.kind === 'bg' && mayBeShell(own) && shellOnly(own, await sessionStatus($, own.pid, own.sessionId))
+    if (shell !== shellHeld.has(worker)) {
+      if (shell) shellHeld.add(worker)
+      else shellHeld.delete(worker)
+      await note($, 'held.shell', { worker, session: own?.sessionId ?? null, pid: own?.pid ?? null, shell })
+      $.ui.invalidate('ui.render')
+    }
     const peerable = [...answered].some(([k, v]) => v.queued && workerOf(k) === worker && !keptApproval(v))
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
@@ -2230,6 +2275,7 @@ export const register: Register = on => {
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
       const peered = answered.get(key)?.peer === true
+      const shelled = queued && answered.get(key)?.held === true && !answered.get(key)?.open && shellHeld.has(q.worker)
       const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : queued ? 'answer-queued' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
@@ -2253,11 +2299,19 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? (keptWhy(q.worker, answered.get(key) ?? {})) : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
             {/* One ทิ้ง per item (the question's, below): a kept answer's own discard is ยกเลิกคำตอบ, which drops the
                 answer and lets the question be answered again (owner 2026-11-06: two ทิ้ง read as the same). */}
             {queued
-              ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()), chip(`unqueue-${id}`, 'ยกเลิกคำตอบ', onPress($, () => dropQueued($, key)), 'quiet')]
+              ? [
+                  // Only when its turn has ended and a background shell alone keeps it busy: the owner's press stops that
+                  // session (ending the shell) and wakes it with the answer. Never offered mid-turn.
+                  // No number key: it ends the worker's background job, so it is never one stray digit away (as a
+                  // destructive request's อนุมัติ…), and the keys of ส่งซ้ำ and the items below stay as they were.
+                  ...(shelled ? [chip(`stopshell-${id}`, 'หยุด shell แล้วส่ง', onPress($, () => deliverQueued($, q.worker, 'stop-shell')), 'normal')] : []),
+                  chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()),
+                  chip(`unqueue-${id}`, 'ยกเลิกคำตอบ', onPress($, () => dropQueued($, key)), 'quiet'),
+                ]
               : peered
                 // Sent as a message, not read yet: no second send. ตอบใหม่ lets the question be answered again; the message
                 // already sent cannot be taken back, so the label says so and the worker may get both.

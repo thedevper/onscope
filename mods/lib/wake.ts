@@ -7,7 +7,8 @@
 // gap forked a copy), then the wake with the text alone. A wake that forks anyway, whose copy Claude Code names and
 // is stopped at once, is tried once more by itself after the same wait; never a second time. Only an idle background session is stopped: busy
 // is a turn, or a background job that outlives its turn (status busy, state done; measured 2026-11-06), which a stop
-// would kill; waiting is a dialog; and the same session listed as anything but background is the owner's own
+// would kill (stopped only at the owner's own press, when the job is a background shell after its turn ended: shellOnly);
+// waiting is a dialog; and the same session listed as anything but background is the owner's own
 // terminal (`claude --resume <id>`), whose draft a stop would lose. One still listed whose process has ended (state
 // blocked, no pid) is woken with nothing to stop. The caller holds the answer meanwhile. No
 // imports: the pane runs in the engine, which loads no node modules.
@@ -31,6 +32,10 @@ export type WakeOptions = {
   copied?: (a: Listed, since: number) => Promise<boolean>
   // sessions that are never a copy: other registered workers (one may wake at the same time with the same answer)
   others?: ReadonlySet<string>
+  // The owner's press only (หยุด shell แล้วส่ง): a session's status in its <config>/sessions/<pid>.json, read fresh. One
+  // that is shellOnly at both listings is stopped as an idle one is and its background shells ended; one that reads
+  // anything else is held as busy, as without it.
+  status?: (pid: number) => Promise<string | undefined>
 }
 
 // A session's state for the pane: `status` first. A background session's `state` reads done from its turn's end
@@ -51,12 +56,59 @@ export const holds = (a: Listed) => {
   const state = stateOf(a)
   return a.kind !== 'background' || (!ended(a) && state !== 'idle' && !(state === 'waiting' && a.waitingFor === 'input needed'))
 }
+// A background session whose turn has ended while a background shell still runs (a Bash task, a wait loop):
+// `claude agents --json` lists it busy (state blocked, done or working), and only its <config>/sessions/<pid>.json says
+// status 'shell'; mid-turn that file reads busy (measured 2026-11-08, tests/fixtures/real/session-shell.ts). Held as busy
+// all the same, since the stop ends that shell, unless the owner presses for it (WakeOptions.status).
+// mayBeShell: what the listing alone can say, so the file is read only for such a session.
+export const mayBeShell = (a: Listed | undefined): a is Listed & { pid: number } => Boolean(a && a.kind === 'background' && Number.isInteger(a.pid) && a.pid! > 1 && stateOf(a) === 'busy')
+export const shellOnly = (a: Listed | undefined, sessionStatus: unknown) => mayBeShell(a) && sessionStatus === 'shell'
 const heldAs = (a: Listed) => (a.kind !== 'background'
   ? { outcome: 'open' as const, detail: `listed as ${a.kind ?? 'no kind'}` }
   : { outcome: 'busy' as const, detail: stateOf(a) })
 
-export async function stopAndWake(run: Run, claude: string, session: string, text: string, o: WakeOptions = {}): Promise<{ outcome: WakeOutcome; detail: string }> {
+// shellsLeft: at the press, a background shell may still run after the stop (the kill failed, or ps could not tell).
+export async function stopAndWake(run: Run, claude: string, session: string, text: string, o: WakeOptions = {}): Promise<{ outcome: WakeOutcome; detail: string; shellsLeft?: boolean }> {
+  const shells = { note: '', left: false }
+  const r = await stopThenWake(run, claude, session, text, o, shells)
+  return shells.note ? { ...r, detail: [shells.note, r.detail].filter(Boolean).join('; '), ...(shells.left ? { shellsLeft: true } : {}) } : r
+}
+const PS_TREE = ['/bin/ps', '-axo', 'pid=,ppid=,pgid=,command=']
+
+// A session's background shells: its child processes that lead their own process group and run Claude Code's Bash
+// wrapper (`<shell> -c source <config>/shell-snapshots/snapshot-…`, measured 2026-11-08), from
+// `ps -axo pid=,ppid=,pgid=,command=`. A helper such as caffeinate stays in the session's group; any other child (an
+// MCP server, say) is never ended here.
+type Shell = { pid: number; command: string }
+const psRows = (stdout: string) => stdout.split('\n').flatMap(line => {
+  const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s(.*)$/.exec(line)
+  return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), command: m[4]! }] : []
+})
+export const shellsIn = (stdout: string, pid: number): Shell[] =>
+  psRows(stdout).filter(x => x.ppid === pid && x.pgid === x.pid && x.pid > 1 && / -c source \S*\/shell-snapshots\/snapshot-/.test(x.command)).map(({ pid, command }) => ({ pid, command }))
+
+async function stopThenWake(run: Run, claude: string, session: string, text: string, o: WakeOptions, shellsEnded: { note: string; left: boolean }): Promise<{ outcome: WakeOutcome; detail: string }> {
   const { tries = 40, pause } = o
+  // After the stop: the group of each shell listed before it is ended (TERM, one group at a time, so one that ended
+  // meanwhile fails alone) while it still runs: its leader under pid 1 with the same command (not a pid reused since),
+  // or, the leader gone, members left in its group (a live group's id is never given to a new process).
+  const endShells = async (shells: Shell[]) => {
+    if (!shells.length) return ''
+    const now = await run(PS_TREE, 5_000)
+    if (now?.exitCode !== 0) return ((shellsEnded.left = true), `background shells not checked after the stop: ${shells.map(x => x.pid).join(' ')}`)
+    const rows = psRows(now.stdout)
+    const left = shells.filter(x => rows.some(r => r.pid === x.pid)
+      ? rows.some(r => r.pid === x.pid && r.ppid === 1 && r.pgid === x.pid && r.command === x.command)
+      : rows.some(r => r.pgid === x.pid))
+    if (!left.length) return `background shells ended with the stop: ${shells.length}`
+    const kills = await Promise.all(left.map(x => run(['/bin/kill', '-TERM', '--', `-${x.pid}`], 5_000)))
+    // A kill that failed for a group that is gone since is no shell left: read once more.
+    const after = kills.every(k => k?.exitCode === 0) ? undefined : await run(PS_TREE, 5_000)
+    const stuck = !after ? [] : after.exitCode !== 0 ? left.filter((_, i) => kills[i]?.exitCode !== 0) : left.filter((x, i) => kills[i]?.exitCode !== 0 && psRows(after.stdout).some(r => r.pgid === x.pid))
+    if (!stuck.length) return `background shells ended after the stop: ${left.map(x => x.pid).join(' ')}`
+    shellsEnded.left = true
+    return `background shells left running (kill failed): ${stuck.map(x => x.pid).join(' ')}`
+  }
   const list = async (): Promise<Listed[] | undefined> => {
     const r = await run([claude, 'agents', '--json'], 15_000)
     try {
@@ -139,14 +191,25 @@ export async function stopAndWake(run: Run, claude: string, session: string, tex
     if (listed) return { outcome: 'unconfirmed', detail: 'listed after the wake, the answer not in its transcript' }
     return { outcome: 'unreached', detail: out.trim().split('\n').find(Boolean)?.slice(0, 200) ?? 'claude --resume failed' }
   }
+  // Held, unless the owner pressed to stop a session that only runs background shells (and it still reads so now).
+  const held = async (x: Listed) => holds(x) && !(o.status && mayBeShell(x) && shellOnly(x, await o.status(x.pid).catch(() => undefined)))
   const a = of(last)
+  // Pressed for its background shells: those are what holds it, and `claude stop` leaves each one running, moved to pid 1
+  // (measured 2026-11-08), so they are listed here, before the second listing's fresh read, and ended after the stop.
+  let shells: Shell[] | undefined
+  let pressed = false
   if (a) {
-    if (holds(a)) return heldAs(a)
+    if (await held(a)) return heldAs(a)
+    if (holds(a) && mayBeShell(a)) {
+      pressed = true
+      const ps = await run(PS_TREE, 5_000)
+      shells = ps?.exitCode === 0 ? shellsIn(ps.stdout, a.pid) : undefined
+    }
     // Read again right before the stop: a press or a job may have made it busy since, or the owner opened it.
     last = await list()
     if (!last) return failed
     const b = of(last)
-    if (b && holds(b)) return heldAs(b)
+    if (b && (await held(b))) return heldAs(b)
     if (b && b.pid !== a.pid && !ended(b)) return { outcome: 'busy', detail: 'another process since the first listing' }
     pid = a.pid
     // Gone between the two listings (its turn ended, or something stopped it), or ended between them (its process ended
@@ -155,7 +218,13 @@ export async function stopAndWake(run: Run, claude: string, session: string, tex
     if (b && !ended(b)) {
       const stop = await run([claude, 'stop', b.id || session.slice(0, 8)], 15_000)
       if (stop?.exitCode !== 0) return { outcome: 'unreached', detail: `claude stop failed${stop?.stderr ? `: ${stop.stderr.trim().split('\n')[0]}` : ''}` }
-      if (!(await gone())) return { outcome: 'unreached', detail: 'still listed or running after claude stop' }
+      if (!(await gone())) {
+        // Its shells, not ended: they may run on once its process ends.
+        if (pressed) (shellsEnded.note = 'background shells not ended: the session still ran after the stop', (shellsEnded.left = true))
+        return { outcome: 'unreached', detail: 'still listed or running after claude stop' }
+      }
+      if (shells) shellsEnded.note = await endShells(shells)
+      else if (pressed) (shellsEnded.note = 'background shells not listed before the stop (ps failed)', (shellsEnded.left = true))
     }
   }
   const first = await wake()

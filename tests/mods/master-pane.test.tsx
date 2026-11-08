@@ -13,6 +13,7 @@ import realEvents from '../fixtures/real/pane-events'
 import realPeer from '../fixtures/real/peer-message'
 import realPs from '../fixtures/real/ps-pid-command'
 import realThread from '../fixtures/real/thread-waiting'
+import realShell from '../fixtures/real/session-shell'
 import realWakeFork from '../fixtures/real/wake-fork'
 import realWorkers from '../fixtures/real/workers'
 
@@ -96,7 +97,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][] }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -239,6 +240,9 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === '/usr/sbin/lsof') return { value: { exitCode: 0, stdout: Object.entries(live.cwds).map(([pid, d]) => `p${pid}\nfcwd\nn${d}\n`).join(''), stderr: '' } } as never
     if (e.argv[0] === 'git') live.onGit?.()
     if (e.argv[0] === 'git') return { value: !live.git ? { exitCode: 128, stdout: '', stderr: 'not a repository' } : { exitCode: 0, stdout: e.argv[3] === 'status' ? live.git.status : live.git.unpushed, stderr: '' } } as never
+    // `ps -axo pid=,ppid=,pgid=,command=`: the next of live.trees (none: ps fails); `kill`: recorded.
+    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-axo') return { value: live.trees.length ? { exitCode: 0, stdout: live.trees.shift()!, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+    if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
@@ -3341,6 +3345,111 @@ test('an approval to a busy background worker waits for stop-then-wake; ส่�
   expect(keys(eventsOfKind(w, 'answer.queued')[0])).toEqual(keys({ ...(realOf('answer.queued') as object), approval: true }))
   const busy = eventsOfKind(w, 'delivery').find(e => e.outcome === 'busy' && e.trigger === 'resend')
   expect(keys(busy)).toEqual(keys(realOf('delivery')))
+})
+
+// Incident 2026-11-08: an approval held 40 minutes as busy while the worker's turn had ended and only a background wait
+// loop ran. The listing said busy, state blocked; only <config>/sessions/<pid>.json said 'shell' (tests/fixtures/real).
+const SHELL_W3 = { ...AGENTS[1]!, status: realShell.agents.status, state: realShell.agents.state }
+const sessionFile = (status: string, pid = AGENTS[1]!.pid) => ({ [`${CONFIG}/sessions/${pid}.json`]: { text: JSON.stringify({ ...realShell.session, pid, sessionId: 'sess-w3', status }), mtimeMs: NOW } })
+
+test('a held approval says the worker only runs a background shell, for how long, and is sent at the owner\'s press', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile(realShell.session.status) }, { agents: [AGENTS[0], SHELL_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.live.stops).toEqual([])
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  await w.clock.advance(120_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/worker-3 จบเทิร์นแล้ว เหลือแค่ shell เบื้องหลังที่ยังรันอยู่ .*\(พักไว้ 2 นาที\)/)
+  expect(await label(ui, 'stopshell-worker-3')).toBe('หยุด shell แล้วส่ง')
+  // Without the press nothing is stopped, however long it is held.
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'held.shell')).toMatchObject([{ worker: 'worker-3', session: 'sess-w3', pid: 12, shell: true }])
+  // The press: stopped, its background shell (left running by claude stop, under pid 1) ended, then woken with the
+  // answer, as an idle one is.
+  const sh = "/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'until grep -q x y; do sleep 3; done'"
+  w.live.trees = [`12 1 12 claude bg-spare --bg-spare /tmp/x.sock\n30001 12 30001 ${sh}\n30002 30001 30001 sleep 3`, `30001 1 30001 ${sh}\n30002 30001 30001 sleep 3`]
+  await ui.press({ key: 'stopshell-worker-3' })
+  expect(w.live.stops).toEqual(['a2'])
+  expect(w.live.kills).toEqual([['-TERM', '--', '-30001']])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/)
+  await w.clock.advance(1_000) // the event log is written by the poll
+  expect(eventsOfKind(w, 'wake').at(-1)).toMatchObject({ outcome: 'sent', stopShell: true, detail: 'background shells ended after the stop: 30001' })
+  expect(w.toasts.some(t => /อาจยังรันอยู่/.test(t))).toBe(false)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await ui.findAll({ key: 'stopshell-worker-3' })).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('the press tells the owner when a background shell may still run after the stop (ps could not list them)', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell') }, { agents: [AGENTS[0], SHELL_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'stopshell-worker-3' }) // no live.trees: ps -axo fails
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
+  expect(w.live.kills).toEqual([])
+  expect(w.toasts.some(t => /shell เบื้องหลังของ session sess-w3 อาจยังรันอยู่หลังหยุด/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('without the press a shell-only worker\'s held approval waits and goes at the first idle poll, as before', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell') }, { agents: [AGENTS[0], SHELL_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  // Its shell ends on its own: idle, and the poll sends it.
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
+  expect(eventsOfKind(w, 'wake').every(e => !e.stopShell)).toBe(true)
+  await ui.unmount()
+})
+
+test('a worker truly mid-turn is never offered the stop; one whose turn begins before the press is not stopped', async ($, on) => {
+  // Mid-turn: the listing says busy and so does its session file (realShell.midTurn).
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile(realShell.midTurn.session.status) }
+  const w = world(on, files, { agents: [AGENTS[0], { ...AGENTS[1]!, ...realShell.midTurn.agents }] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง')
+  expect(await texts(ui)).not.toContain('shell เบื้องหลัง')
+  expect(await ui.findAll({ key: 'stopshell-worker-3' })).toHaveLength(0)
+  // A file of another session at the same pid (left by an ended process whose pid was given out again) says nothing.
+  files[`${CONFIG}/sessions/12.json`] = { text: JSON.stringify({ ...realShell.session, pid: 12, sessionId: 'sess-old', status: 'shell' }), mtimeMs: NOW }
+  w.live.agents = [AGENTS[0], SHELL_W3]
+  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await ui.findAll({ key: 'stopshell-worker-3' })).toHaveLength(0)
+  // Shell-only now: the stop is offered. A turn begins before the press (the file reads busy again): nothing stopped.
+  Object.assign(files, sessionFile('shell'))
+  w.live.agents = [AGENTS[0], SHELL_W3]
+  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await ui.findAll({ key: 'stopshell-worker-3' })).toHaveLength(1)
+  Object.assign(files, sessionFile('busy'))
+  await ui.press({ key: 'stopshell-worker-3' })
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ไม่ได้หยุด worker-3 เพราะตอนนี้ไม่ได้เหลือแค่ shell เบื้องหลังแล้ว/)
+  await ui.unmount()
 })
 
 test('dedupe: a held approval is never counted as delivered by a cross-session message of the same words', async ($, on) => {

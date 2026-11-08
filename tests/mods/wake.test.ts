@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ended, holds, stateOf, stopAndWake } from '../../mods/lib/wake'
+import { ended, holds, shellOnly, stateOf, stopAndWake } from '../../mods/lib/wake'
 import realAgents from '../fixtures/real/claude-agents'
+import realShell from '../fixtures/real/session-shell'
 
 // A live background worker blocked on a question to the owner (tests/fixtures/real/claude-agents.ts): a pid, status idle.
 const LIVE = realAgents.find(a => a.kind === 'background' && a.state === 'blocked')!
@@ -12,12 +13,16 @@ const { pid: _pid, status: _status, ...ENDED } = LIVE
 const ok = (stdout = '') => ({ exitCode: 0, stdout, stderr: '' })
 const WOKE = `note: woke session ${ENDED.id} with its saved options (--name).\n`
 // Each `claude agents --json` gives the next listing (the last one repeats); each wake the next of `wakes`.
-const replay = (listings: object[][], wakes: { exitCode: number; stdout: string; stderr: string }[] = [ok(WOKE)]) => {
+// Each `ps -axo` gives the next of `trees`; `kill` exits as `killExit`.
+const replay = (listings: object[][], wakes: { exitCode: number; stdout: string; stderr: string }[] = [ok(WOKE)], trees: string[] = [], killExit = 0) => {
   const calls: string[] = []
   let i = 0
   let w = 0
+  let t = 0
   const run = async (argv: string[]) => {
-    calls.push(argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1).join(' '))
+    calls.push(argv[0] === '/bin/kill' ? `kill ${argv.slice(3).join(' ')}` : argv[0] === '/bin/ps' && argv[1] === '-axo' ? 'ps tree' : argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1).join(' '))
+    if (argv[0] === '/bin/kill') return { exitCode: killExit, stdout: '', stderr: '' }
+    if (argv[0] === '/bin/ps' && argv[1] === '-axo') return t < trees.length ? ok(trees[t++]) : { exitCode: 1, stdout: '', stderr: '' }
     if (argv[0] === '/bin/ps') return { exitCode: 1, stdout: '', stderr: '' }
     if (argv[1] === 'agents') return ok(JSON.stringify(listings[Math.min(i++, listings.length - 1)]))
     if (argv[1] === 'stop') return ok()
@@ -73,4 +78,91 @@ test('an ended session still listed is no proof of a wake, and no bar to the ret
   expect(ending.calls).toEqual(['agents --json', 'agents --json', 'agents --json', `ps ${LIVE.pid}`, `--resume ${ENDED.sessionId} --bg x`])
   // A listing that sends null for the missing fields is the same entry.
   expect(ended({ ...ENDED, pid: null, status: null } as never)).toBe(true)
+})
+
+// Incident 2026-11-08: a worker's turn ended while a background wait loop ran; the listing said busy (state blocked) and
+// only its session file said 'shell' (tests/fixtures/real/session-shell.ts). Held as busy, unless the owner presses.
+const SHELL = realShell.agents
+const MID = { ...SHELL, ...realShell.midTurn.agents }
+// `ps -axo pid=,ppid=,pgid=,command=` around the session, the shape measured on the probe (2026-11-08): each Bash task
+// leads its own group under the session; caffeinate shares the session's group. After the stop the shells sit under pid 1.
+const SH = '/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval \'alpha 400\''
+// An MCP server in its own group is a child too, and is never ended.
+const MCP = 'node /Users/owner/mcp/server.js'
+const TREE = [`${SHELL.pid} 10018 ${SHELL.pid} claude bg-spare --bg-spare /tmp/x.sock`, `20001 ${SHELL.pid} 20001 ${SH}`, `20002 20001 20001 sleep 400`, `20003 ${SHELL.pid} 20003 ${SH}`, `20005 ${SHELL.pid} ${SHELL.pid} caffeinate -i -t 300`, `20007 ${SHELL.pid} 20007 ${MCP}`].join('\n')
+const ORPHANED = [`20001 1 20001 ${SH}`, '20002 20001 20001 sleep 400', `20003 1 20003 ${SH}`, '20005 1 20005 caffeinate -i -t 300', `20007 1 20007 ${MCP}`].join('\n')
+
+test('a session whose turn has ended with only a background shell is shellOnly from its session file; mid-turn is not', () => {
+  expect(stateOf(SHELL)).toBe('busy')
+  expect(holds(SHELL)).toBe(true)
+  expect(shellOnly(SHELL, realShell.session.status)).toBe(true)
+  expect(shellOnly(MID, realShell.midTurn.session.status)).toBe(false)
+  // The file alone is not enough: the listing must say busy, background, with a pid.
+  expect(shellOnly({ ...SHELL, status: 'idle' }, 'shell')).toBe(false)
+  expect(shellOnly({ ...SHELL, kind: 'interactive' }, 'shell')).toBe(false)
+  const { pid: _p, ...noPid } = SHELL
+  expect(shellOnly(noPid, 'shell')).toBe(false)
+  expect(shellOnly({ ...SHELL, pid: 1 }, 'shell')).toBe(false) // never launchd's children
+  expect(shellOnly(SHELL, undefined)).toBe(false)
+})
+
+test('stopAndWake: a shell-only session is held without the press; with it, stopped and woken; mid-turn never stopped', async () => {
+  // No press: held as busy, nothing stopped (wake.ts keeps a job that outlives its turn).
+  const plain = replay([[SHELL]])
+  expect(await stopAndWake(plain.run, 'c', SHELL.sessionId, 'ไม่ push')).toEqual({ outcome: 'busy', detail: 'busy' })
+  expect(plain.calls).toEqual(['agents --json'])
+  // The press: its session file still reads shell at both listings, so the usual stop, the wait, then the wake.
+  const asked: number[] = []
+  const status = async (pid: number) => (asked.push(pid), 'shell')
+  // `claude stop` leaves each background shell running under pid 1 (measured 2026-11-08), so the press ends them after it.
+  const pressed = replay([[SHELL], [SHELL], []], [ok(`note: woke session ${SHELL.id} with its saved options (--model).\n`)], [TREE, ORPHANED])
+  expect(await stopAndWake(pressed.run, 'c', SHELL.sessionId, 'ไม่ push', { status })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20001 20003' })
+  // Listed before the second listing's fresh read, so no ps sits between that read and the stop.
+  expect(pressed.calls.slice(0, 4)).toEqual(['agents --json', 'ps tree', 'agents --json', `stop ${SHELL.id}`])
+  // Its groups, after the stop and before the wake; never caffeinate (the session's own group) or the pid reused since.
+  expect(pressed.calls.slice(-4)).toEqual(['ps tree', 'kill -20001', 'kill -20003', `--resume ${SHELL.sessionId} --bg ไม่ push`])
+  expect(asked).toEqual([SHELL.pid, SHELL.pid])
+  // Pressed, but a turn began before the stop (its file reads busy at the second listing): held, never stopped.
+  let reads = 0
+  const began = replay([[SHELL], [MID]])
+  expect(await stopAndWake(began.run, 'c', SHELL.sessionId, 'x', { status: async () => (reads++ === 0 ? 'shell' : 'busy') })).toEqual({ outcome: 'busy', detail: 'busy' })
+  expect(began.calls).toEqual(['agents --json', 'ps tree', 'agents --json'])
+  // Pressed on a session whose file says mid-turn: held. A dialog is held whatever the file says.
+  const mid = replay([[MID]])
+  expect((await stopAndWake(mid.run, 'c', SHELL.sessionId, 'x', { status: async () => 'busy' })).outcome).toBe('busy')
+  const dialog = replay([[{ ...SHELL, status: 'waiting', waitingFor: 'permission prompt' }]])
+  expect((await stopAndWake(dialog.run, 'c', SHELL.sessionId, 'x', { status: async () => 'shell' })).outcome).toBe('busy')
+  expect([...mid.calls, ...dialog.calls].some(c => c.startsWith('stop'))).toBe(false)
+})
+
+test('the press ends only the shells it listed before the stop, and says when one may still run', async () => {
+  const status = async () => 'shell'
+  const woke = [ok(`note: woke session ${SHELL.id} with its saved options (--model).\n`)]
+  // Ended with the stop after all: nothing killed.
+  const gone = replay([[SHELL], [SHELL], []], woke, [TREE, ''])
+  expect((await stopAndWake(gone.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended with the stop: 2')
+  expect(gone.calls.some(c => c.startsWith('kill'))).toBe(false)
+  // A pid reused since by another command, or still under a live parent: left alone.
+  const reused = replay([[SHELL], [SHELL], []], woke, [TREE, `20001 1 20001 /usr/bin/other\n20003 777 20003 ${SH}`])
+  expect((await stopAndWake(reused.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended with the stop: 2')
+  expect(reused.calls.some(c => c.startsWith('kill'))).toBe(false)
+  // A leader gone with its group's members still running (a child that ignored the hang-up): the group is ended.
+  const leaderless = replay([[SHELL], [SHELL], []], woke, [TREE, `20002 1 20001 sleep 400\n20003 1 20003 /usr/bin/other`])
+  expect((await stopAndWake(leaderless.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended after the stop: 20001')
+  expect(leaderless.calls.filter(c => c.startsWith('kill'))).toEqual(['kill -20001'])
+  // A kill that fails for a group gone since is no shell left (read again).
+  const raced = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ''], 1)
+  expect(await stopAndWake(raced.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20001 20003' })
+  // Still running after the stop: not woken, and its shells, never ended, are reported.
+  const stuck = replay([[SHELL], [SHELL]], woke, [TREE])
+  expect(await stopAndWake(stuck.run, 'c', SHELL.sessionId, 'x', { status, tries: 2 })).toEqual({ outcome: 'unreached', detail: 'background shells not ended: the session still ran after the stop; still listed or running after claude stop', shellsLeft: true })
+  // The kill fails, or ps cannot list them: still sent, and the detail says so (the pane toasts it).
+  const failed = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ORPHANED], 1)
+  expect(await stopAndWake(failed.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells left running (kill failed): 20001 20003', shellsLeft: true })
+  const blind = replay([[SHELL], [SHELL], []], woke, [])
+  expect(await stopAndWake(blind.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells not listed before the stop (ps failed)', shellsLeft: true })
+  // An idle session, no press: ps is never read.
+  const idle = replay([[{ ...SHELL, status: 'idle' }], [{ ...SHELL, status: 'idle' }], []], woke, [TREE])
+  expect((await stopAndWake(idle.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('')
+  expect(idle.calls).not.toContain('ps tree')
 })
