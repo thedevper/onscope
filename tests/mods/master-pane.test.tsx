@@ -2660,26 +2660,36 @@ test('ปิด worker shows only for a finished worker, stops its session, then
   expect(w.toasts.filter(t => /worker-3 เสร็จแล้ว/.test(t)).length).toBe(1)
 })
 
+// The next two tests shift their timeline 11 minutes back (AGO) rather than advancing the clock 11 minutes: the age is
+// read from the thread's mtime, and advancing ran 660 one-second polls, about 0.5 s of work, 5x a typical test, which
+// timed out at the 5 s limit on a loaded machine.
+const AGO = NOW - 11 * 60_000
+
 test('a done worker the master marked reported stays unmarked when it writes its thread again, still done; reopened and done again, it counts anew', async ($, on) => {
   const done = thread('thread:refund-flow', 'x').replace('status: in-progress', 'status: done')
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
-  list[0].reported = new Date(NOW - 11 * 60_000).toISOString()
+  list[0].reported = new Date(AGO - 11 * 60_000).toISOString()
   const file = `${DATA}/domains/shop-demo/threads/refund-flow.md`
   // Written after the mark (merge, Check, Next), status still done.
-  const w = world(on, { ...workers(list), ...threads(), [file]: { text: done, mtimeMs: NOW - 10.5 * 60_000 } })
+  const w = world(on, { ...workers(list), ...threads(), [file]: { text: done, mtimeMs: AGO - 10.5 * 60_000 } })
   await $.session.start(START)
   await w.clock.advance(1_000)
   let ui = await $.ui.mount(pane('terminal'))
   expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).not.toContain('ยังไม่ได้รับรายงาน')
   await ui.unmount()
-  // New work: in progress, then done again with no new mark: warned once 10 minutes have passed.
-  w.files[file] = { text: thread('thread:refund-flow', 'x'), mtimeMs: NOW + 1_000 }
+  // New work: in progress, then done again with no new mark: warned once 10 minutes have passed. The clock is at
+  // NOW + 5 s by then, so a turn to done at NOW + 7 s - 10 minutes is 2 s short of that.
+  const doneAgain = NOW + 7_000 - 10 * 60_000
+  w.files[file] = { text: thread('thread:refund-flow', 'x'), mtimeMs: AGO + 1_000 }
   await w.clock.advance(2_000)
-  w.files[file] = { text: done, mtimeMs: NOW + 3_000 }
+  w.files[file] = { text: done, mtimeMs: doneAgain }
   await w.clock.advance(2_000)
   // Kept across a reload: a mark older than this turn to done counts no more after one either.
-  expect(w.store.get('masterPaneDoneSince')).toEqual([['worker-2', NOW + 3_000]])
-  await w.clock.advance(11 * 60_000)
+  expect(w.store.get('masterPaneDoneSince')).toEqual([['worker-2', doneAgain]])
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).not.toContain('ยังไม่ได้รับรายงาน')
+  await ui.unmount()
+  await w.clock.advance(3_000)
   ui = await $.ui.mount(pane('terminal'))
   expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain('ยังไม่ได้รับรายงาน')
   await ui.unmount()
@@ -2689,14 +2699,14 @@ test('a --reported in the same second the thread turned done counts: workers.jso
   const done = thread('thread:refund-flow', 'x').replace('status: in-progress', 'status: done')
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
   const file = `${DATA}/domains/shop-demo/threads/refund-flow.md`
-  const w = world(on, { ...workers(list), ...threads(), [file]: { text: thread('thread:refund-flow', 'x'), mtimeMs: NOW - 60_000 } })
+  const w = world(on, { ...workers(list), ...threads(), [file]: { text: thread('thread:refund-flow', 'x'), mtimeMs: AGO - 60_000 } })
   await $.session.start(START)
   await w.clock.advance(1_000)
-  w.files[file] = { text: done, mtimeMs: NOW + 3_500 }
+  w.files[file] = { text: done, mtimeMs: AGO + 3_500 }
   await w.clock.advance(1_000)
-  list[0].reported = new Date(NOW + 3_000).toISOString() // 3.5 s, stamped as 3 s
-  w.files[`${DATA}/workers.json`] = { text: JSON.stringify({ version: 1, workers: list }), mtimeMs: NOW + 4_000 }
-  await w.clock.advance(11 * 60_000)
+  list[0].reported = new Date(AGO + 3_000).toISOString() // 3.5 s, stamped as 3 s
+  w.files[`${DATA}/workers.json`] = { text: JSON.stringify({ version: 1, workers: list }), mtimeMs: AGO + 4_000 }
+  await w.clock.advance(1_000)
   const ui = await $.ui.mount(pane('terminal'))
   expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).not.toContain('ยังไม่ได้รับรายงาน')
   await ui.unmount()
