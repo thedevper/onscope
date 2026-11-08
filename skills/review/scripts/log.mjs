@@ -15,10 +15,16 @@ const REAL = ['fixed', 'reported', 'carded'];
 // them and the aliases below (the free text older lines hold) counts as 'other', its text kept as the kind.
 const CHECKS = ['destination', 'test-hygiene', 'least-code', 'truthful-report', 'guards', 'ci-and-deploy', 'bugs-on-the-way',
   'weakened-checks', 'real-data-assumption', 'standing-questions', 'simplify', 'code-review', 'security-review', 'other'];
-// Old names that clearly mean one check, seen in real logs: /simplify's own categories (kept as the
-// kind, also as simplify-<category>), a lens: prefix, and spelling variants of the lens names.
-// Matched after lowercasing, with spaces and underscores as dashes.
-const SIMPLIFY_KINDS = ['altitude', 'efficiency', 'reuse', 'simplification'];
+// Old names that clearly mean one check, seen in real logs. Matched after lowercasing, with each run
+// of spaces, underscores, colons and dashes as one dash (none at either end), and a lens- prefix dropped.
+// KIND_CHECKS: kind-like names read as one check, the name kept as the kind: /simplify's own categories
+// (also as simplify-<category>), and names that ask one lens's own question (agents/review-lens.md).
+// race is lens 10's own example (skills/review/SKILL.md). Names that fit several checks (logic,
+// weak-assertion, lost-error) stay under other.
+const KIND_CHECKS = { altitude: 'simplify', efficiency: 'simplify', reuse: 'simplify', simplification: 'simplify',
+  'guard-bypass': 'guards', 'wrong-recipient': 'standing-questions', 'check-then-act': 'standing-questions',
+  race: 'standing-questions' };
+// ALIASES: spelling variants of the lens names, read as the lens.
 const ALIASES = { 'real-data-assumptions': 'real-data-assumption', 'real-data': 'real-data-assumption',
   'bug-on-the-way': 'bugs-on-the-way', bugs: 'bugs-on-the-way', bug: 'bugs-on-the-way' };
 // Each part of a kind is cut to CUT chars, so a joined 'check / kind' runs to JOINED. summary reads
@@ -26,14 +32,16 @@ const ALIASES = { 'real-data-assumptions': 'real-data-assumption', 'real-data': 
 // different kinds into one key.
 const CUT = 80;
 const JOINED = 2 * CUT + 3;
+const joinKind = (head, kind) => [head.slice(0, CUT), kind.slice(0, CUT)].filter(Boolean).join(' / ');
 const asCheck = (check, kind, cut = CUT) => {
   [check, kind] = [check.trim(), kind.trim()];
-  const key = check.toLowerCase().replace(/^lens\s*:\s*/, '').replace(/^simplify\s*:\s*/, 'simplify-').replace(/[\s_]+/g, '-');
-  const simplified = SIMPLIFY_KINDS.includes(key) ? key : /^simplify-(.+)$/.exec(key)?.[1];
-  if (simplified) return { check: 'simplify', kind: [simplified.slice(0, CUT), kind.slice(0, CUT)].filter(Boolean).join(' / '), known: true };
+  const key = check.toLowerCase().replace(/[\s_:\u2013\u2014-]+/g, '-').replace(/^-+|-+$/g, '').replace(/^lens-/, '');
+  const simplified = /^simplify-(.+)$/.exec(key)?.[1];
+  if (simplified) return { check: 'simplify', kind: joinKind(simplified, kind), known: true };
+  if (Object.hasOwn(KIND_CHECKS, key)) return { check: KIND_CHECKS[key], kind: joinKind(key, kind), known: true };
   const name = Object.hasOwn(ALIASES, key) ? ALIASES[key] : key;
   if (CHECKS.includes(name)) return { check: name, kind: kind.slice(0, cut), known: true };
-  return { check: 'other', kind: [check.slice(0, CUT), kind.slice(0, CUT)].filter(Boolean).join(' / ') };
+  return { check: 'other', kind: joinKind(check, kind) };
 };
 const file = join(dataDir(), 'review-log.jsonl');
 let parsed;

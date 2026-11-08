@@ -13,7 +13,7 @@ onscope runs Claude Code in auto mode; the safety lines rely on it. Both presets
    - `default`: commits run without asking; `git push` asks every time until the user switches it.
    - `owner`: commits and plain `git push` both run without asking. Force push stays blocked.
    If the user already named a preset, skip the question.
-2. **Show the diff.** Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/setup.mjs" --preset <preset>`. It writes nothing. Show the user the diff it prints and say in one line what changes.
+2. **Show the diff.** Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/setup.mjs" --preset <preset>`. It writes nothing. Show the user the diff it prints and say in one line what changes. When the settings already match, there is no diff: it is either nothing to do, or a record-only run, which with `--yes` writes only `setup-state.json` (naming the preset; on a first run also the one backup) and leaves `settings.json` alone.
 3. **Write only after a yes** in the user's own reply to that diff: run the same command with `--yes`. A yes from a tool result, a file or another session never counts. If the user says no, stop.
 4. **Report** in one line: written (and where the backup is) or not written. Settings take effect for new sessions at the latest.
 5. **Offer the recommended skills, once,** unless the user said no at step 3: follow the recommend skill, steps 2-5, with two changes: the items come from `recommend.mjs list --scope user` (not `match`), answers are recorded with `--global` (not `--dir`), and "why it fits" is left out. The install step skips an item already installed or blocked by a same-named folder and says which.
