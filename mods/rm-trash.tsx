@@ -13,8 +13,8 @@
 // --hard, git rm -r, truncate and scripts in files (the auto-mode rules are the line there).
 //
 // Also, whatever the switch, three narrow checks that never matched an ordinary command:
-// - Edit, Write and NotebookEdit of a switch file (safety*.json, workers.json in the onscope data
-//   folder, by resolved path) are denied (isSafetyFile).
+// - Edit, Write and NotebookEdit of a switch file (safety*.json, workers.json, setup-state.json in the
+//   onscope data folder, by resolved path) are denied (isSafetyFile).
 // - `node …/safety.mjs …` runs only with the plugin's own file (plainSafety, ownScript).
 // - While a switch change waits for the owner's yes (safety.pending.json exists), a nested
 //   `claude -p`, `--continue` or `--resume` is denied; one that skips permissions always is.
@@ -40,10 +40,11 @@ const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS: Record<string, RegExp | null> = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
-// The files of the safety switches: safety.json, its side files, the script that writes them, and
-// the worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
-// "The master's data the core reads").
-const SAFETY_NAME = /^(safety\.(mjs|[\w.]*json)|workers\.json)$/i
+// The files Edit and Write may not touch in the data folder: safety.json, its side files, the
+// worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
+// "The master's data the core reads"), and /setup's record setup-state.json (/setup and safety
+// defaults() trust it to say which settings entries are onscope's to remove).
+const SAFETY_NAME = /^(safety\.[\w.]*json|workers\.json|setup-state\.json)$/i
 const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
@@ -227,15 +228,17 @@ export function trashCommand(command: string, trash: string, stamp: string, top?
 async function real($: EngineInterface, path: string): Promise<string | undefined> {
   return (await $.fs.stat(path, { resolve: true }).catch(() => undefined))?.realPath
 }
+// Denied when the file's own folder is the data folder (even if the file is a link elsewhere) or
+// the file resolves to a switch file there.
 async function isSafetyFile($: EngineInterface, data: string | undefined, path: string): Promise<string | undefined> {
   const cut = path.lastIndexOf('/')
   const name = path.slice(cut + 1)
-  if (!data || !SAFETY_NAME.test(name) || /\.mjs$/i.test(name)) return undefined
+  if (!data || !SAFETY_NAME.test(name)) return undefined
   const target = `${(await real($, data)) ?? data}/${name}`
-  const own = await real($, path)
   const parent = cut < 0 ? '.' : path.slice(0, cut + 1)
-  const placed = own ?? ((await real($, parent)) ?? parent).replace(/\/$/, '') + '/' + name
-  return placed.toLowerCase() === target.toLowerCase() ? target : undefined
+  const placed = ((await real($, parent)) ?? parent).replace(/\/$/, '') + '/' + name
+  const own = await real($, path)
+  return [placed, own].some(p => p?.toLowerCase() === target.toLowerCase()) ? target : undefined
 }
 
 // The script word of the one plain form `node <path>/safety.mjs …` (which the native ask rule
@@ -337,8 +340,10 @@ export const register: Register = on => {
   for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
     on('tool.call', { tool }, async ($, e, next) => {
       const file = await isSafetyFile($, await dataDir($), pathOf(e))
-      return file ? SAFETY_DENY(`${file} is an onscope switch file; it changes only through \`safety.mjs set\`, which asks the owner`) : next(e)
-    }).catch(($, e, next) => (next.called || !/(safety|workers)\.json$/i.test(pathOf(e)) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
+      if (!file) return next(e)
+      const how = /setup-state\.json$/i.test(file) ? '`/setup`, run by the owner' : '`safety.mjs set`, which asks the owner'
+      return SAFETY_DENY(`${file} is an onscope switch file; it changes only through ${how}`)
+    }).catch(($, e, next) => (next.called || !SAFETY_NAME.test(base(pathOf(e))) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
   }
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {

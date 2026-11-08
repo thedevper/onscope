@@ -140,6 +140,35 @@ test('Edit and Write of a switch file are still denied', async ($, on) => {
   expect([...ran]).toEqual([])
 })
 
+// /setup and safety defaults() trust setup-state.json to say which settings entries are onscope's
+// to remove, so a forged record is guarded like a switch file; a same-named file elsewhere is not.
+test('Edit and Write of /setup\'s record are denied; an unrelated file goes through', async ($, on) => {
+  const ran = world(on, { links: { '/work/alias': DATA, [`${DATA}/safety.json`]: '/home/test/dotfiles/safety.json' } })
+  for (const tool of ['Edit', 'Write'] as const) {
+    expect(text(await $.tool.call({ tool, file_path: `${DATA}/setup-state.json`, content: '{}', old_string: 'a', new_string: 'b' } as any))).toContain('only through `/setup`')
+  }
+  // Case, a linked folder, `..` and `.`, and a switch file that is itself a link elsewhere.
+  for (const file_path of [`${DATA}/Setup-State.JSON`, '/work/alias/setup-state.json', `${DATA}/nope/../setup-state.json`, `${DATA}/./workers.json`, `${DATA}/safety.json`]) {
+    expect(text(await $.tool.call({ tool: 'Write', file_path, content: '{}' } as any))).toContain('switch file')
+  }
+  expect(text(await $.tool.call({ tool: 'NotebookEdit', notebook_path: `${DATA}/setup-state.json`, new_source: 'x' } as any))).toContain('switch file')
+  const free = [`${CWD}/setup-state.json`, `${DATA}/notes.json`, `${DATA}/old/setup-state.json`, `${DATA}/setup-state.json.bak`]
+  for (const file_path of free) {
+    expect(text(await $.tool.call({ tool: 'Write', file_path, content: '{}' } as any))).not.toContain('deny')
+  }
+  expect([...ran]).toEqual(free)
+})
+
+test('if the switch-file guard throws, a switch file is still denied and any other file goes through', async ($, on) => {
+  const env = new Proxy(ENV, { get: (t, k) => { if (k === 'CLAUDE_CONFIG_DIR') throw new Error('env broken'); return t[k as string] } })
+  const ran = world(on, { env })
+  for (const name of ['setup-state.json', 'safety.pending.json', 'workers.json']) {
+    expect(text(await $.tool.call({ tool: 'Write', file_path: `${DATA}/${name}`, content: '{}' } as any))).toContain('guard failed')
+  }
+  expect(text(await $.tool.call({ tool: 'Write', file_path: `${CWD}/notes.json`, content: '{}' } as any))).not.toContain('deny')
+  expect([...ran]).toEqual([`${CWD}/notes.json`])
+})
+
 test('the switch comes from the plugin\'s own safety.mjs show --json for the session folder', async ($, on) => {
   const ran = world(on, { show: { rmTrash: 'off', top: CWD } })
   await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
