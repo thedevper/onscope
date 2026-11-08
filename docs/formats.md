@@ -414,9 +414,10 @@ Append-only, one JSON object per line, written only by `skills/review/scripts/lo
 ## Setup record: `<config dir>/onscope/setup-state.json`
 The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
 ```json
-{ "version": 1, "original": "backup", "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
+{ "version": 1, "preset": "default", "original": "backup", "added": { "autoMode.allow": ["Creating local git commits ..."], "permissions.ask": ["Bash(git push *)"] } }
 ```
 - **Path:** `D/setup-state.json` (`setupStatePath()` in `scripts/lib/paths.mjs`).
+- **`preset`:** the preset the last `/setup --yes` applied (`default` or `owner`). `scripts/safety.mjs` `defaults()` reads it for the value of a line with no confirmed switch, also when an unconfirmed global switch falls back: commit auto in both presets, push auto under `owner` while settings.json still holds the push allow rule (also one the user had before `/setup`), every other line ask. A run that changes no setting still writes the record, with `--yes`, when it has none or it names another preset (or none); settings.json is then left as it is. A record without it (older) counts push as the owner's only when `added` lists the push allow rule; one naming an unknown preset, or a record that cannot be read, gives push ask.
 - **`added`:** keys are `<section>.<list>` in settings.json; values are the exact entries.
 - **`original`:** what the first onscope run found. `backup` means settings.json existed and was copied once to `<config dir>/settings.json.onscope-backup`. `none` means there was no settings.json, so no backup is ever made. A backup is only taken while this file does not exist yet.
-- Written atomically after settings.json, only with `--yes`.
+- Written atomically before settings.json (put back if the settings write fails), only with `--yes`.

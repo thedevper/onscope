@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { run, tempDir } from './helpers.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 import { git, sandbox } from './secret-scan-helpers.mjs';
 
 // Credential shapes are built at run time, so this file itself never holds one.
@@ -243,6 +243,14 @@ test('push asks per scope; no second ask while the native ask rule matches', () 
   assert.equal(sandbox({ safety: () => ({ global: { push: 'off' } }) }).scan('git push').stdout, '');
   assert.equal(sandbox({ safety: () => ({ global: { commit: 'ask' } }) }).scan('git commit -m x').decision, 'ask');
   assert.equal(plain.scan('git commit -m x').stdout, '', 'commit defaults to auto');
+});
+
+test('the safety defaults, which read /setup\'s record, are computed once per run, not once per action', () => {
+  const { env, scan } = sandbox();
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added: {} }));
+  const res = scan('git commit -q -m x --allow-empty && git push && git push', undefined, { COUNT_READS: 'setup-state.json', NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'count-reads.mjs')}` });
+  assert.equal(res.decision, 'ask', res.stderr);
+  assert.match(res.stderr, /reads=1\n/);
 });
 
 test('untracked files: symlinks and folders are skipped; big or binary files ask by name', () => {

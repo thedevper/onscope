@@ -69,17 +69,21 @@ function readSettings() {
   return { path, seen, settings };
 }
 
-// New user: commit auto, push ask. The owner preset of /setup (plain push allowed) starts push at auto.
-// Push is auto only while /setup's record says it added the push allow rule (the owner preset) and that
-// rule is still in settings. The rule alone may be one an earlier switch wrote, and the fallback must not
-// keep what it is fixing; the record alone is a file no guard protects, while settings.json is.
-// A record that cannot be read counts as none (push ask, the safe value).
+// The value of each line with no switch, /setup's preset as its record names it: commit auto (both presets),
+// push auto in the owner preset, every other line ask. New user (no record): commit auto, push ask. A record older than the preset name says push is the owner's when it lists the push allow rule
+// as added. Push is auto only while that rule is also still in settings: the rule alone may be one an
+// earlier switch wrote, and the fallback must not keep what it is fixing; the record alone is a file no
+// guard protects from Bash, while settings.json is. A record that cannot be read counts as none, and one
+// naming an unknown preset gives push ask (the safe value).
 export function defaults(settings = {}) {
-  let added;
+  let record;
   try {
-    added = readJsonStrict(setupStatePath())?.added?.['autoMode.allow'];
+    record = readJsonStrict(setupStatePath());
   } catch {}
-  const pushAuto = Array.isArray(added) && added.includes(PUSH_ALLOW) && (settings.autoMode?.allow ?? []).includes(PUSH_ALLOW);
+  const has = (list) => Array.isArray(list) && list.includes(PUSH_ALLOW);
+  const named = record && typeof record === 'object' && Object.hasOwn(record, 'preset');
+  const wanted = named ? typeof record.preset === 'string' && Object.hasOwn(PRESETS, record.preset) && has(PRESETS[record.preset]['autoMode.allow']) : has(record?.added?.['autoMode.allow']);
+  const pushAuto = wanted && has(settings.autoMode?.allow);
   return Object.fromEntries(LINES.map((l) => [l, l === 'commit' || (l === 'push' && pushAuto) ? 'auto' : 'ask']));
 }
 

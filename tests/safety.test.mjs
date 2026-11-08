@@ -361,6 +361,76 @@ test('a /setup record that names the push allow rule is not enough on its own: s
   assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
 });
 
+test('a push allow rule already in settings when /setup --preset owner ran counts as the preset\'s', () => {
+  // The rule was there first, so /setup does not list it as added; the preset name in the record says it is wanted.
+  const { home, repo, env, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default\)/);
+  // The next push set keeps the rule, since the fallback is the preset's push auto.
+  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
+  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
+  // The preset name alone is not enough either: with the rule gone from settings, push asks.
+  const s = load(settingsFile);
+  s.autoMode.allow = s.autoMode.allow.filter((r) => r !== PUSH_ALLOW);
+  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
+  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(default\)/);
+});
+test('a /setup record older than the preset name keeps the added list as its test for push', () => {
+  const { home, env, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
+  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
+  const write = (added) => {
+    mkdirSync(join(env.CLAUDE_CONFIG_DIR, 'onscope'), { recursive: true });
+    writeFileSync(record, JSON.stringify({ version: 1, original: 'backup', added }));
+  };
+  write({ 'autoMode.allow': [PUSH_ALLOW] });
+  let res = safetyCli('show', '--cwd', home).stdout;
+  assert.match(res, /push +auto +\(default\)/);
+  assert.match(res, /commit +auto +\(default\)/);
+  // The rule was there before /setup (not added): push asks, as before the preset name.
+  write({});
+  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(default\)/);
+  // A record naming a preset onscope does not know gives push ask, also with the rule listed as added.
+  writeFileSync(record, JSON.stringify({ version: 1, preset: 'everything', original: 'backup', added: { 'autoMode.allow': [PUSH_ALLOW] } }));
+  res = safetyCli('show', '--cwd', home).stdout;
+  assert.match(res, /push +ask +\(default\)/);
+  assert.match(res, /commit +auto +\(default\)/);
+  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW));
+});
+
+test('a /setup record that cannot be read counts as none: push asks, also under the owner preset', (t) => {
+  const { home, env, safetyCli } = sandbox();
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
+  assert.equal(load(record).preset, 'owner');
+  assert.match(safetyCli('show', '--cwd', home).stdout, /push +auto +\(default\)/);
+  chmodSync(record, 0o000);
+  try {
+    if (process.getuid?.() === 0) return t.skip('root ignores modes');
+    const res = safetyCli('show', '--cwd', home);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /push +ask +\(default\)/);
+  } finally {
+    chmodSync(record, 0o644);
+  }
+});
+
+test('an unconfirmed global switch falls back to the /setup preset for every line: commit and production as before, and the owner preset keeps a push allow rule the user had first', () => {
+  // The owner preset over settings that already held the push allow rule, then hand-written global switches
+  // for every line /setup writes rules for. A set on each line mirrors the preset's value, not the switch.
+  const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
+  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  const before = load(settingsFile);
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { commit: 'off', push: 'off', production: 'auto' } }, log: [] }));
+  for (const line of ['commit', 'push', 'production']) {
+    const res = safetyCli('set', line, 'ask', '--scope', 'repo', '--cwd', repo, '--yes');
+    assert.equal(res.code, 0, res.stderr);
+  }
+  const after = load(settingsFile);
+  assert.deepEqual(after.autoMode.allow, before.autoMode.allow, 'commit and push allow rules stay, as the owner preset wants');
+  assert.deepEqual(after.autoMode.soft_deny, before.autoMode.soft_deny, 'the production line stays');
+  assert.ok(!(after.permissions.ask ?? []).includes(PUSH_ASK));
+});
+
 test('a stored repo key whose folder was moved can still be named by --scope: unset removes its switch and its prose', () => {
   const { home, repo, key, safetyFile, settingsFile, safetyCli, owner } = sandbox();
   assert.equal(owner('push', 'auto', '--scope', 'repo', '--cwd', repo).code, 0);
@@ -1040,9 +1110,9 @@ test('show reads the marks file once, however many lines and scopes it checks', 
   const switches = { global: { push: 'auto', commit: 'auto' }, [key]: { production: 'auto', 'secret-scan': 'off' } };
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: confirmedLog(switches) }));
   writeFileSync(marksFile, marksFor(confirmedLog(switches)));
-  const res = node('safety.mjs', { ...env, NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'count-marks-reads.mjs')}` }, ['show', '--json', '--cwd', repo]);
+  const res = node('safety.mjs', { ...env, COUNT_READS: 'safety.confirmed.json', NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'count-reads.mjs')}` }, ['show', '--json', '--cwd', repo]);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stderr, /marks-reads=1\n/);
+  assert.match(res.stderr, /reads=1\n/);
 });
 
 test('pending entries nothing will consume expire: armed previews and set tokens after 60 s, a proposed request after the 15 minute window', () => {

@@ -160,23 +160,27 @@ function main() {
   const newText = JSON.stringify(after, null, 2);
   console.log(`onscope setup, preset "${args.preset}", file ${path}`);
   for (const note of notes) console.log(`Note: ${note}.`);
-  if (oldText === newText) {
+  const firstRun = !existsSync(statePath);
+  // safety.mjs reads its defaults from the preset the record names, so settings that already match still
+  // need a record naming this preset: none yet, one from before the preset name, or the other preset's.
+  const settingsChange = oldText !== newText;
+  if (!settingsChange && state.preset === args.preset) {
     console.log('No changes: the settings already match this preset.');
     return;
   }
-  console.log(diffLines(oldText, newText));
-  if (seen && rawText.trimEnd() !== oldText) console.log('\nNote: the file\'s formatting will change: it is rewritten as 2-space JSON. The diff above shows every change in content.');
+  if (settingsChange) console.log(diffLines(oldText, newText));
+  else console.log(`No change to the settings: they already match this preset. Only the record ${statePath} changes, to name preset "${args.preset}"${firstRun && seen ? `, and the file as it is now is backed up to ${path}.onscope-backup` : ''}.`);
+  if (settingsChange && seen && rawText.trimEnd() !== oldText) console.log('\nNote: the file\'s formatting will change: it is rewritten as 2-space JSON. The diff above shows every change in content.');
   const mode = before.permissions?.defaultMode;
   if (mode !== undefined && mode !== 'auto' && mode !== 'bypassPermissions') console.log(`\nNote: permissions.defaultMode changes from "${mode}" to "auto". onscope runs Claude Code in auto mode; the safety lines rely on it.`);
   if (!args.yes) {
-    console.log('\nNothing written. Run again with --yes to apply this diff.');
+    console.log(`\nNothing written. Run again with --yes to apply ${settingsChange ? 'this diff' : 'it'}.`);
     return;
   }
   // The backup is taken once, on the first onscope run (no record yet), so it is always the
   // file as it was before onscope. It sits in the config dir, next to settings.json, even when
   // settings.json links elsewhere. With no settings.json then, the record says so and no
   // backup is ever made later from onscope's own file.
-  const firstRun = !existsSync(statePath);
   const original = firstRun ? (seen ? 'backup' : 'none') : state.original;
   const backup = `${path}.onscope-backup`;
   if (firstRun && seen && isDanglingLink(backup)) throw new Error(`${backup} is a dangling symlink; fix or remove the link first`);
@@ -189,10 +193,15 @@ function main() {
   let wroteState = false;
   try {
     mkdirSync(dirname(statePath), { recursive: true });
-    writeJsonAtomic(statePath, { version: 1, original, added });
+    writeJsonAtomic(statePath, { version: 1, preset: args.preset, original, added });
     wroteState = true;
     if (!seen) mkdirSync(dirname(path), { recursive: true });
-    writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    if (settingsChange) writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    else {
+      // A record-only run checks the settings it matched did not move on, as the settings write would.
+      const now = statSync(path);
+      if (now.size !== seen.size || now.mtimeMs !== seen.mtimeMs) throw new Error(`${path} changed while it was being written; run it again`);
+    }
   } catch (err) {
     // Only a record this run wrote is undone; anything else at that path is left alone.
     if (wroteState && stateBefore === undefined) rmSync(statePath, { force: true });

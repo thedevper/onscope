@@ -430,6 +430,7 @@ function main(input) {
     settings = JSON.parse(readFileSync(settingsPath(), 'utf8'));
   } catch {}
   const state = readSafety();
+  const defs = defaults(settings); // once per run: it reads /setup's record
   const asks = [];
   const warnings = [];
   const inLine = command.split('\n').flatMap((l, i, all) => (hit(l, all[i - 1]) ? ['the command itself'] : []));
@@ -437,7 +438,7 @@ function main(input) {
     const what = action.kind === 'any' ? 'this git command (it could not be read with certainty, so everything in the repo was scanned)' : `git ${action.kind}`;
     const scopes = scopesFor(action.ctx.dir, action.ctx.env);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
-    const sw = effective(state, 'secret-scan', scopes, defaults(settings));
+    const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
       const { found, unscannable, tooLarge } = scan(action);
       found.unshift(...inLine);
@@ -450,7 +451,7 @@ function main(input) {
       if (action.blind) asks.push(`onscope secret scan: ${action.blind}, so ${what} could not be scanned in full. Run it as its own command so it can be scanned.`);
     }
     if (action.kind === 'any') continue;
-    const line = effective(state, action.kind, scopes, defaults(settings));
+    const line = effective(state, action.kind, scopes, defs);
     const nativeAsk = action.kind === 'push' && /^git\s+push(\s|$)/.test(action.raw.replace(/^(\w+=\S*\s+)*/, '')) && (settings.permissions?.ask ?? []).includes('Bash(git push *)');
     if (line.value === 'ask' && !nativeAsk) asks.push(`onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
   }

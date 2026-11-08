@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, rmSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
@@ -111,6 +111,56 @@ test('a second run reports no changes and does not rewrite', () => {
   assert.equal(res.code, 0);
   assert.match(res.stdout, /No changes/);
   assert.equal(readFileSync(file, 'utf8'), text);
+});
+
+test('the record names the preset; a run that changes no setting still records a new or missing preset name, with --yes', () => {
+  const { config, file, setup } = sandbox();
+  const state = STATE(config);
+  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  assert.equal(load(state).preset, 'owner');
+  // A record from before the preset name: the settings already match, so only the record changes.
+  const { preset, ...old } = load(state);
+  writeFileSync(state, JSON.stringify(old));
+  const text = readFileSync(file, 'utf8');
+  let res = setup('--preset', 'owner');
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Only the record .* changes, to name preset "owner"\./);
+  assert.match(res.stdout, /Nothing written/);
+  assert.equal(load(state).preset, undefined, 'a dry run writes nothing');
+  res = setup('--preset', 'owner', '--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(load(state), { ...old, preset: 'owner' });
+  assert.equal(readFileSync(file, 'utf8'), text, 'settings.json is not rewritten');
+  assert.match(setup('--preset', 'owner', '--yes').stdout, /No changes: the settings already match this preset\./);
+});
+
+test('settings that already match a preset with no record yet get a record naming it, and a backup', () => {
+  const owned = sandbox();
+  assert.equal(owned.setup('--preset', 'owner', '--yes').code, 0);
+  const text = JSON.stringify(load(owned.file)); // the same settings, written by hand on one line: no record
+  const { config, file, setup } = sandbox(text);
+  let res = setup('--preset', 'owner');
+  assert.match(res.stdout, /Only the record .* changes, to name preset "owner", and the file as it is now is backed up/);
+  assert.match(res.stdout, /Nothing written\. Run again with --yes to apply it\./);
+  res = setup('--preset', 'owner', '--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(load(STATE(config)).preset, 'owner');
+  assert.deepEqual(load(STATE(config)).added, {}, 'entries the user had stay theirs');
+  assert.equal(readFileSync(file, 'utf8'), text, 'settings.json is not rewritten');
+  assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), text);
+});
+
+test('a record-only run whose settings change after it read them writes nothing', () => {
+  const { home, config, file, setup } = sandbox();
+  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  const { preset, ...old } = load(STATE(config));
+  writeFileSync(STATE(config), JSON.stringify(old));
+  const res = spawnSync(process.execPath, ['--import', join(ROOT, 'tests', 'fixtures', 'touch-settings-after-reads.mjs'), join(ROOT, 'scripts', 'setup.mjs'), '--preset', 'owner', '--yes'], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config }, encoding: 'utf8' });
+  assert.match(res.stdout, /Only the record/, 'the run took the record-only path');
+  assert.equal(res.status, 1, res.stdout);
+  assert.match(res.stderr, /changed while it was being written/);
+  assert.deepEqual(load(STATE(config)), old, 'the record is put back');
+  assert.match(readFileSync(file, 'utf8'), /\n\n\n$/, 'the other process\'s write stands');
 });
 
 test('invalid JSON is refused and left untouched, with no temp file left', () => {
