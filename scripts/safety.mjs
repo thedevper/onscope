@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, bindMark, marked, orchestrated, propose, readMarks, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, marksPath, orchestrated, propose, readMarks, takeMark } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -159,6 +159,20 @@ export function confirmed(state, scope, line, value, marks) {
   return Boolean(last && last.to === value && marked(last, state.log, marks));
 }
 
+// The yes marks and why they cannot be used, in one read. readMarks() takes a marks file that cannot be read,
+// does not parse or has no marks array as no marks, so every auto or off switch counts as unconfirmed; show
+// says why, and prune() does not run on it. The same test as loadMarks() in safety-confirm.mjs, copied until
+// that file exports it (card on .onscope/parked.md).
+function marksRead() {
+  try {
+    const v = readJsonStrict(marksPath());
+    if (v === undefined) return { marks: [], missing: true };
+    return Array.isArray(v?.marks) ? { marks: v.marks } : { marks: [], error: `${marksPath()} has no "marks" array` };
+  } catch (err) {
+    return { marks: [], error: err.message };
+  }
+}
+
 // Whether the switch set for a line in a scope counts: a known value, confirmed. effective() and
 // mirror() both use this one test. marks: read when omitted.
 export function counts(state, scope, line, marks) {
@@ -182,6 +196,7 @@ function describe(scope, state) {
   return `project ${name}${folders.length ? ` (folders ${folders.join(', ')})` : ''}`;
 }
 
+const prefixOf = (line) => `onscope switch: ${line} in `;
 const PROSE = {
   commit: 'creating local git commits runs without asking; the owner said so.',
   push: 'plain git push of the current branch runs without asking (never force push); the owner said so.',
@@ -208,7 +223,7 @@ export function mirror(settings, state, line, { marks, trusted } = {}) {
     if (on && k < 0) arr.push(entry);
     if (!on && k >= 0) arr.splice(k, 1);
   };
-  const prefix = `onscope switch: ${line} in `;
+  const prefix = prefixOf(line);
   const allow = list('autoMode', 'allow').filter((r) => !r.startsWith(prefix));
   out.autoMode.allow = allow;
   const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && v[line] !== 'ask' && ok(s));
@@ -231,6 +246,48 @@ export function mirror(settings, state, line, { marks, trusted } = {}) {
   return out;
 }
 
+// Re-mirrors the "onscope switch:" prose of every line that holds prose mirror() would not write now: an
+// older mirror() wrote it for every auto or off switch, confirmed or not, and an old wording or folder
+// snapshot stays until that line is set again. Such a line's prose becomes exactly what mirror() writes, so
+// only switches counts() accepts keep prose; a line with none stale, and every /setup rule, is left as it is.
+// It runs only on inputs read for sure: a missing or unreadable safety.json or marks file would make every
+// confirmed switch look unconfirmed. set and show run it; once the prose is clean it changes nothing.
+export function prune(settings, state, { marks, error, missing }, known = existsSync(safetyPath())) {
+  const allow = settings.autoMode?.allow;
+  const none = { settings, removed: [], added: [] };
+  if (error || missing || !known || !Array.isArray(allow)) return none;
+  const mine = (prefix) => (r) => typeof r === 'string' && r.startsWith(prefix);
+  let out = allow;
+  const removed = [];
+  const added = [];
+  for (const line of Object.keys(PROSE)) {
+    const has = mine(prefixOf(line));
+    const want = mirror(settings, state, line, { marks }).autoMode.allow.filter(has);
+    const stale = out.filter((r) => has(r) && !want.includes(r));
+    if (!stale.length) continue;
+    removed.push(...stale);
+    added.push(...want.filter((r) => !out.includes(r)));
+    out = [...out.filter((r) => !has(r)), ...want];
+  }
+  return removed.length ? { settings: { ...settings, autoMode: { ...settings.autoMode, allow: out } }, removed, added } : none;
+}
+
+// show's prune. A first look on what show read; only when that finds stale prose, the same locks as set in
+// the same order (safety.json, then settings), and safety.json, the marks and settings read again under
+// them, so a set in between never makes its new prose look stale.
+function pruneSettings(state, settings, marks) {
+  if (!prune(settings, state, marks).removed.length) return;
+  withLock(safetyPath(), () => withLock(settingsPath(), () => {
+    const { path, seen, settings: now } = readSettings();
+    if (!seen) return;
+    const { settings: after, removed, added } = prune(now, readSafetyStrict(), marksRead());
+    if (!removed.length) return;
+    writeJsonAtomic(path, after, { unchangedSince: seen });
+    const list = (rules) => rules.map((r) => `  - ${r}`).join('\n');
+    console.log(`Removed from ${path}, prose no confirmed switch writes now:\n${list(removed)}${added.length ? `\nWritten in its place, for confirmed switches:\n${list(added)}` : ''}`);
+  }));
+}
+
 function parseArgs(argv) {
   const args = { _: [], scope: 'global', yes: false };
   for (let k = 0; k < argv.length; k++) {
@@ -248,11 +305,14 @@ function show(args) {
   const state = readSafety();
   const cwd = args.cwd || process.cwd();
   let defs = defaults();
+  let settings;
   try {
-    defs = defaults(readSettings().settings);
+    ({ settings } = readSettings());
+    defs = defaults(settings);
   } catch {}
   const scopes = scopesFor(cwd, {}, state);
-  const marks = readMarks(); // once for every line and scope below
+  const read = marksRead(); // once for every line and scope below
+  const { marks, error: marksError } = read;
   if (args.json) {
     // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
     // and for a repo at HOME), so the mod never resolves scopes itself.
@@ -261,12 +321,19 @@ function show(args) {
     console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));
     return;
   }
+  try {
+    if (settings) pruneSettings(readSafetyStrict(), settings, read);
+  } catch (err) {
+    console.log(`Stale "onscope switch:" prose could not be removed from settings: ${err.message}.`);
+  }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
     const { value, scope } = effective(state, line, scopes, defs, marks);
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
   }
-  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x, marks) ? '' : ' (ignored: the owner did not confirm it)'}`));
+  const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
+  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x, marks) ? '' : why}`));
+  if (marksError && set.length) console.log(`The owner's yes marks cannot be read: ${marksError}. Until that file is fixed, every auto or off switch counts as unconfirmed, so its line is at the next scope or its default; the switches themselves are kept.`);
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
     console.log('History (newest last):');
@@ -348,7 +415,8 @@ function setUnlocked(args, write, key) {
   // one never reads domain.md, and keeps the snapshot while other lines of the domain still use it.
   const domain = scope.startsWith('domain:') && !unset ? scope.slice(7) : undefined;
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
-  const marks = readMarks(); // once for every lookup below
+  const read = marksRead(); // once for every lookup below
+  const { marks } = read;
   const from = effective(state, line, [scope, 'global'], defaults(settings), marks).value;
   if (!unset) next.switches[scope] = { ...next.switches[scope], [line]: value };
   else {
@@ -393,7 +461,8 @@ function setUnlocked(args, write, key) {
     next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
     // Writing, the taken yes is bound to this entry (bindMark above), so this scope passes confirmed()
     // like any other; a preview has no yes yet and shows what it would write.
-    const after = mirror(settings, next, line, write ? { marks: taken ? [...marks, { ...taken, used: true, usedAt: at }] : marks } : { marks, trusted: scope });
+    const base = prune(settings, state, read).settings; // the diff shows the prose prune() rewrites
+    const after = mirror(base, next, line, write ? { marks: taken ? [...marks, { ...taken, used: true, usedAt: at }] : marks } : { marks, trusted: scope });
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');

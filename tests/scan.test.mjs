@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
@@ -161,6 +161,23 @@ test('a scan whose data dir was removed logs nothing and leaves no folder behind
 
 // Sleep without starting a process: polling with `sleep` adds a process every tick, load of its own on a busy machine.
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+test('a data dir removed while the scan runs is not recreated: the scan stops before its next lock or write', async () => {
+  // The scan holds its lock, then sleeps before it reads the repo; the data dir goes during that sleep. Its
+  // node writes are the first to come after it (the inbox has nothing to propose once the nodes are gone),
+  // so the stop is seen there; the inbox and state writes go through the same check.
+  const s = scaffold();
+  const data = join(s.home, '.claude', 'onscope');
+  const child = spawn(process.execPath, [join(ROOT, 'skills/map/scripts/scan.mjs')], { cwd: s.repo, env: { PATH: process.env.PATH, ...s.env, ONSCOPE_SCAN_DELAY_MS: '2000' }, stdio: 'ignore' });
+  const exited = new Promise((done) => child.on('exit', done));
+  const lock = join(data, 'scan', 'shop.lock');
+  const by = Date.now() + 60000; // failure-only deadline
+  while (!existsSync(lock) && Date.now() < by) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(existsSync(lock), 'the scan holds its lock');
+  rmSync(data, { recursive: true, force: true });
+  assert.equal(await exited, 0);
+  assert.ok(!existsSync(data), `the removed data dir stays removed; found ${existsSync(data) ? readdirSync(data, { recursive: true }).join(', ') : ''}`);
+});
 
 test('session-start spawns the scan detached and returns while a slow scan runs', () => {
   // No wall-clock limits (a loaded machine is slow to start any process): the detached scan sleeps 2 minutes,

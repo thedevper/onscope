@@ -1205,3 +1205,114 @@ test('a copy of the entry one second after usedAt is ignored: only the exact ent
   writeFileSync(safetyFile, JSON.stringify(s)); // the real entry back
   assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
 });
+
+// Settings as an older mirror() left them: prose for a confirmed project push auto and for a hand-written
+// repo push auto it never checked.
+function staleProse() {
+  const sb = sandbox();
+  const { repo, key, env, safetyFile, settingsFile, marksFile } = sb;
+  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
+  const folders = [realpathSync(repo)];
+  const good = { 'domain:shop-demo': { push: 'auto' } };
+  const log = confirmedLog(good);
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { ...good, [key]: { push: 'auto' } }, domains: { 'shop-demo': folders }, log }));
+  writeFileSync(marksFile, marksFor(log));
+  const kept = `onscope switch: push in project shop-demo (folders ${folders[0]}): plain git push of the current branch runs without asking (never force push); the owner said so.`;
+  const stale = `onscope switch: push in the repository at ${folders[0]}: plain git push of the current branch runs without asking (never force push); the owner said so.`;
+  const s = load(settingsFile);
+  s.autoMode.allow.push(kept, stale);
+  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
+  const prose = () => (load(settingsFile).autoMode?.allow ?? []).filter((r) => r.startsWith('onscope switch:'));
+  return { ...sb, kept, stale, prose };
+}
+
+test('show clears "onscope switch:" prose an older mirror wrote for an unconfirmed switch, once, and keeps confirmed prose', () => {
+  const { repo, settingsFile, safetyCli, kept, stale, prose } = staleProse();
+  const others = load(settingsFile).autoMode.allow.filter((r) => r !== stale);
+  const first = safetyCli('show', '--cwd', repo);
+  assert.equal(first.code, 0, first.stderr);
+  assert.ok(first.stdout.includes(`  - ${stale}`), first.stdout);
+  assert.deepEqual(prose(), [kept]);
+  assert.deepEqual(load(settingsFile).autoMode.allow, others, 'nothing else in the allow list changed');
+  const text = readFileSync(settingsFile, 'utf8');
+  const again = safetyCli('show', '--cwd', repo);
+  assert.doesNotMatch(again.stdout, /Removed from/);
+  assert.equal(readFileSync(settingsFile, 'utf8'), text, 'a clean settings file is not written again');
+});
+
+test('a confirmed switch whose prose has an old wording or folder snapshot gets the prose mirror writes now, not none', () => {
+  const { repo, settingsFile, safetyCli, kept, stale, prose } = staleProse();
+  const old = kept.replace(/\(folders [^)]*\)/, '(folders /an/old/folder)');
+  const s = load(settingsFile);
+  s.autoMode.allow = s.autoMode.allow.filter((r) => r !== kept && r !== stale).concat(old);
+  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
+  const res = safetyCli('show', '--cwd', repo);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(prose(), [kept]);
+  assert.ok(res.stdout.includes(`  - ${old}`) && res.stdout.includes(`Written in its place, for confirmed switches:\n  - ${kept}`), res.stdout);
+});
+
+test('with safety.json or the marks file missing, show removes no prose: every confirmed switch would look unconfirmed', () => {
+  for (const gone of ['safety', 'marks']) {
+    const { repo, safetyFile, marksFile, safetyCli, kept, stale, prose } = staleProse();
+    rmSync(gone === 'safety' ? safetyFile : marksFile);
+    assert.equal(safetyCli('show', '--cwd', repo).code, 0);
+    assert.deepEqual(prose(), [kept, stale], gone);
+  }
+});
+
+test('show prunes only under the safety.json lock, so it never judges prose against a state a running set is changing', () => {
+  // A set holds this lock from reading safety.json to writing settings; a show that pruned past it could read
+  // the state before the set and its settings after, and take the new switch's prose for stale.
+  const { repo, env, safetyFile, kept, stale, prose } = staleProse();
+  writeFileSync(`${safetyFile}.lock`, `${process.pid} held-by-the-test`);
+  const res = run('scripts/safety.mjs', { args: ['show', '--cwd', repo], env: { ...env, ONSCOPE_LOCK_WAIT_MS: '300' } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(prose(), [kept, stale], 'nothing pruned while the lock is held');
+  assert.match(res.stdout, /could not be removed/);
+  rmSync(`${safetyFile}.lock`);
+});
+
+test('a set on another line clears the stale prose too, and its preview diff shows it', () => {
+  const { safetyCli, kept, stale, prose } = staleProse();
+  const pre = safetyCli('preview', 'commit', 'ask', '--scope', 'global');
+  assert.match(pre.stdout, new RegExp(`^-.*${esc(JSON.stringify(stale))}`, 'm'), pre.stdout);
+  assert.equal(prose().length, 2, 'preview writes nothing');
+  assert.equal(safetyCli('set', 'commit', 'ask', '--scope', 'global', '--yes').code, 0);
+  assert.deepEqual(prose(), [kept]);
+});
+
+test('with the marks unreadable, neither show nor a set on another line removes prose: confirmed prose would look stale', () => {
+  const { repo, marksFile, safetyCli, kept, stale, prose } = staleProse();
+  writeFileSync(marksFile, '{"not json');
+  assert.equal(safetyCli('show', '--cwd', repo).code, 0);
+  assert.deepEqual(prose(), [kept, stale]);
+  assert.equal(safetyCli('set', 'commit', 'ask', '--scope', 'global', '--yes').code, 0);
+  assert.deepEqual(prose(), [kept, stale]);
+});
+
+test('with safety.json not JSON, show removes no prose: every switch would look unset', () => {
+  const { repo, safetyFile, safetyCli, kept, stale, prose } = staleProse();
+  writeFileSync(safetyFile, '{"not json');
+  assert.equal(safetyCli('show', '--cwd', repo).code, 0);
+  assert.deepEqual(prose(), [kept, stale]);
+});
+
+test('show says the yes marks cannot be read, and why, instead of calling every switch ignored', () => {
+  const { repo, key, safetyFile, marksFile, safetyCli } = sandbox();
+  const switches = { global: { commit: 'auto' }, [key]: { push: 'auto' } };
+  const log = confirmedLog(switches);
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log }));
+  for (const [junk, why] of [['{"marks": [', /not valid JSON/], ['{"version": 1}', /has no "marks" array/]]) {
+    writeFileSync(marksFile, junk);
+    const res = safetyCli('show', '--cwd', repo);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /yes marks cannot be read: .*safety\.confirmed\.json/);
+    assert.match(res.stdout, why);
+    assert.doesNotMatch(res.stdout, /ignored: the owner did not confirm it/);
+    assert.equal(res.stdout.match(/not counted: the yes marks cannot be read/g)?.length, 2);
+  }
+  // Readable again: the same switches count, and no marks line is shown.
+  writeFileSync(marksFile, marksFor(log));
+  assert.doesNotMatch(safetyCli('show', '--cwd', repo).stdout, /cannot be read|not counted|ignored/);
+});

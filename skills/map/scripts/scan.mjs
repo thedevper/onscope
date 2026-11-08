@@ -50,6 +50,16 @@ const log = (msg) => {
     appendFileSync(join(dataDir(), 'scan', 'scan.log'), `${new Date().toISOString()} ${msg}\n`);
   } catch {}
 };
+// The store's writers and the lock create every missing folder on the way, the data dir too. So each write
+// phase first checks the data dir is still there and stops the scan when it is not; a removal then leaves
+// at most the one write already past its check.
+const GONE = Symbol('data dir gone');
+const present = () => {
+  if (!existsSync(dataDir())) throw GONE;
+};
+// Every lock and write of the scan goes through these two; the inbox writes check on their own.
+const lockIn = (file, fn) => (present(), S.withLock(file, fn));
+const put = (file, text) => (present(), S.writeText(file, text));
 
 function build(top) {
   const listed = git(top, 'ls-files', '-z', '-co', '--exclude-standard').split('\0').filter(Boolean);
@@ -189,11 +199,14 @@ function write(d, commit, g, prev, others) {
   // that stops later proposes the same text again without duplicating it.
   const asked = new Set(prev.proposed ?? []); // proposed once while gone, whatever the owner answered
   if (gone.size) {
-    S.withLock(S.inboxFile(d), () => {
+    lockIn(S.inboxFile(d), () => {
       const inbox = S.readInbox(d);
-      const nextId = S.inboxIds(d, inbox, date);
+      const ids = S.inboxIds(d, inbox, date);
+      const nextId = () => (present(), ids()); // each id is a write of inbox.seq
       const items = [...gone].filter((id) => !asked.has(id)).map((id) => ({ node: id, text: `${id} is gone from the code (scan@${commit}); retire it?` })).filter((it) => !inbox.some((i) => i.node === it.node && String(i.source).startsWith('scan@')));
-      S.writeInbox(d, [...inbox, ...items.map((it) => ({ id: nextId(), asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))]);
+      const all = [...inbox, ...items.map((it) => ({ id: nextId(), asked: 0, kind: 'fact', ...it, source: `scan@${commit}`, asked_by: '[]' }))];
+      present();
+      S.writeInbox(d, all);
     });
   }
   let refused = 0;
@@ -202,7 +215,7 @@ function write(d, commit, g, prev, others) {
     const seen = g.nodes.has(id);
     const file = fileOf(id);
     if (!file) continue;
-    S.withLock(file, () => {
+    lockIn(file, () => {
       let text = S.readText(file);
       if (!text && !seen) return;
       const name = id.slice(id.indexOf(':') + 1);
@@ -216,7 +229,7 @@ function write(d, commit, g, prev, others) {
         if (gone.has(id)) text = S.setFrontmatter(text, 'stale', date);
       }
       if (hasCredential(text)) refused++, unwritten.add(id);
-      else S.writeText(file, text);
+      else put(file, text);
     });
   }
   // A node whose marks did not land stays in the saved state with its old links, so the next scan
@@ -239,7 +252,7 @@ function main() {
   process.env.ONSCOPE_LOCK_WAIT_MS = '0'; // a scan already running: skip, never wait (the scan lock only)
   const lock = join(dataDir(), 'scan', d);
   try {
-    S.withLock(lock, () => {
+    lockIn(lock, () => {
       if (wait === undefined) delete process.env.ONSCOPE_LOCK_WAIT_MS;
       else process.env.ONSCOPE_LOCK_WAIT_MS = wait; // node and inbox locks wait as usual
       const stateFile = join(dataDir(), 'scan', `${d}.json`);
@@ -263,10 +276,12 @@ function main() {
       // HEAD runs again. A node the scan still sees (an inline links list, a refused write) is a standing
       // problem, not a retry, so it never holds the cursor.
       const owed = kept.length > 0;
-      S.writeText(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? sane(state[top])?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
+      put(stateFile, JSON.stringify({ ...state, [top]: { commit: owed ? sane(state[top])?.commit : commit, nodes: [...g.nodes.keys(), ...kept], links, proposed } }));
       log(`scan ${d} @${commit}: ${g.count} files, ${g.nodes.size} nodes, skipped ${g.skipped}, writes refused ${refused}`);
     });
   } catch (err) {
+    // Gone: a lock released into a removed folder throws ENOENT over GONE, so the folder itself decides.
+    if (err === GONE || !existsSync(dataDir())) return;
     if (!err.message.startsWith(`${lock} is locked`)) throw err;
     log(`skip: a scan of ${d} is already running`);
   }
