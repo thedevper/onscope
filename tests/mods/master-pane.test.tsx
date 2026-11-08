@@ -4,7 +4,7 @@ import type { On } from 'claude-code'
 import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
-import { parseThread } from '../../mods/lib/threads'
+import { clockTime, parseThread } from '../../mods/lib/threads'
 import { flush } from '../../mods/lib/events'
 import { holds, stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
 import type { Listed } from '../../mods/lib/wake'
@@ -16,6 +16,8 @@ import realThread from '../fixtures/real/thread-waiting'
 import realShell from '../fixtures/real/session-shell'
 import realWakeFork from '../fixtures/real/wake-fork'
 import realWorkers from '../fixtures/real/workers'
+import realLimit from '../fixtures/real/usage-limit'
+import { LIMIT_WAKE } from '../../mods/lib/limit'
 
 // The engine beneath the master pane: a data dir of invented files in the docs/formats.md shapes
 // (the broker queue, workers.json, threads), `claude agents --json`, `/bin/link`, the store, toasts.
@@ -893,7 +895,8 @@ test('an answer is looked for from where the transcript ended at the send: one t
   const dd = w.runs.filter(r => r[0] === '/bin/dd')
   expect(dd.length).toBeGreaterThan(0)
   expect(dd[0]).toContain(`skip=${Math.floor(size / 65_536)}`)
-  expect(w.runs.filter(r => r[0] === '/usr/bin/tail')).toEqual([])
+  // Never the 3 MB tail (the usage-limit read takes its own 64 KB tail: lib/limit.ts).
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail' && r[2] !== '65536')).toEqual([])
   const again = await $.ui.mount(pane('terminal'))
   expect(await texts(again)).not.toContain('ยังไม่ถึง')
   await again.unmount()
@@ -4391,4 +4394,177 @@ test('รายงานปัญหา (r) carries real pane-events.jsonl lines
   const inc = JSON.parse('text' in f ? f.text : '{}')
   const lines = REAL_EVENTS
   expect(inc.events.slice(0, lines.length)).toEqual(lines)
+})
+
+// A worker whose turn ended on the usage limit (lib/limit.ts): the real limit entry (tests/fixtures/real/usage-limit.ts)
+// moved onto this clock. Incident 2026-11-08: the owner's answer woke the worker, its turn hit the limit a second later,
+// the listing kept it busy, and nothing woke it after the reset.
+const [REAL_ANSWER, REAL_LIMIT, REAL_DURATION] = realLimit as Record<string, unknown>[]
+const iso = (ms: number) => new Date(ms).toISOString()
+const answerLine = (text: string, at: number) => JSON.stringify({ ...REAL_ANSWER, timestamp: iso(at), message: { role: 'user', content: text } })
+const limitLine = (at: number, resetAt?: number, text?: string) => {
+  const e = JSON.parse(JSON.stringify(REAL_LIMIT)) as Record<string, any>
+  e.timestamp = iso(at)
+  if (resetAt === undefined) (delete e.apiErrorParams, delete e.quotaLimits)
+  else e.apiErrorParams.rate_limit_info.resetsAt = e.quotaLimits.resetsAt = resetAt / 1000
+  if (text !== undefined) e.message.content = [{ type: 'text', text }]
+  return `${JSON.stringify(e)}\n${JSON.stringify({ ...REAL_DURATION, timestamp: iso(at + 50) })}`
+}
+const WORKING_W3 = { ...AGENTS[1]!, status: 'busy', state: 'working' }
+
+test('a worker stopped at the usage limit shows so with its reset, is woken once after it, and its answer stays answered', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.woken = IDLE_W3
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(woke(w)).toEqual(['คลิปเดิม'])
+  // The woken turn hits the limit a second later; the listing keeps it busy, as on 2026-11-08.
+  const reset = NOW + 180_000
+  w.live.agents = [AGENTS[0], WORKING_W3]
+  w.live.transcript = `${answerLine('คลิปเดิม', NOW + 500)}\n${limitLine(NOW + 1_000, reset)}\n`
+  await ui.unmount()
+  await w.clock.advance(31_000) // the transcript is read again at most every 30 s
+  ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)} จะปลุกเองหลังรีเซ็ต`)
+  expect(row).not.toContain('ทำงาน')
+  // Answered stays answered: no choice is offered again.
+  const choices = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-worker-3-/.test(k ?? ''))
+  expect(await choices()).toEqual([])
+  await ui.unmount()
+  // Before the reset (and its grace): nothing.
+  await w.clock.advance(180_000)
+  expect(w.sends).toEqual([])
+  // After it: once, as a cross-session message since the listing says busy (stop-then-wake holds a busy session).
+  for (let i = 0; i < 6; i++) await w.clock.advance(10_000)
+  expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE])
+  expect(woke(w)).toEqual(['คลิปเดิม'])
+  expect(w.toasts).toContain('onscope: usage limit รีเซ็ตแล้ว ปลุก worker-3 ให้ทำต่อแล้ว')
+  // Its next turn hits the limit again with the same reset: never woken again for it.
+  const again = NOW + 260_000
+  w.live.transcript += `${answerLine(LIMIT_WAKE, again - 500)}\n${limitLine(again, reset)}\n`
+  for (let i = 0; i < 30; i++) await w.clock.advance(60_000)
+  expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE])
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain('ปลุกแล้วหลังรีเซ็ต')
+  expect(await choices()).toEqual([])
+  // The owner's answer is still the one kept for that question; the wake answered nothing.
+  expect((w.store.get('masterPaneAnswered') as [string, { text: string }][]).map(([k, s]) => [k, s.text])).toEqual([['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', 'คลิปเดิม']])
+  await ui.unmount()
+  // Hit again with a later reset: woken once more, after that one only.
+  const next = (await w.clock.now()) + 600_000
+  w.live.transcript += `${answerLine('x', next - 700_000)}\n${limitLine(next - 600_000, next)}\n`
+  await w.clock.advance(300_000)
+  expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE])
+  for (let i = 0; i < 8; i++) await w.clock.advance(60_000)
+  expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE, LIMIT_WAKE])
+  expect(eventsOfKind(w, 'limit.wake').map(e => [e.method, e.outcome])).toEqual([['peer', 'sent'], ['peer', 'sent']])
+})
+
+test('an idle worker stopped at the limit is woken by stop-then-wake with the continue message, and never twice', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.woken = IDLE_W3
+  w.live.transcript = `${limitLine(NOW - 120_000, NOW + 30_000)}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  for (let i = 0; i < 12; i++) await w.clock.advance(10_000)
+  expect(w.live.stops).toEqual(['a2'])
+  expect(woke(w)).toEqual([LIMIT_WAKE])
+  expect(w.sends).toEqual([])
+  // Woken, it is listed busy again; the transcript has not moved yet: no second wake.
+  for (let i = 0; i < 10; i++) await w.clock.advance(60_000)
+  expect(woke(w)).toEqual([LIMIT_WAKE])
+  // A wake that did not take (the transcript never moves on) is a stall again: the owner hears of it.
+  for (let i = 0; i < 10; i++) await w.clock.advance(60_000)
+  expect(w.toasts.filter(t => t.includes('worker-3 ค้าง')).length).toBe(1)
+  await ui.unmount()
+})
+
+test('a limit stop whose reset cannot be read shows the stop, never wakes, raises no stall, and offers ตอบ', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 60_000, undefined, "You've hit your weekly limit · resets Nov 12, 9am")}\n`
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toContain('⏸ หยุดที่ usage limit · อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง กด ตอบ เพื่อสั่งให้ทำต่อ')
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reply-worker-3')
+  await ui.unmount()
+  for (let i = 0; i < 40; i++) await w.clock.advance(60_000)
+  expect(woke(w)).toEqual([])
+  expect(w.sends).toEqual([])
+  expect(w.toasts.filter(t => t.includes('ค้าง'))).toEqual([])
+  // A message after the stop is a new turn: the row reads the listing again.
+  w.live.transcript += `${answerLine('ไปต่อ', NOW + 2_500_000)}\n`
+  await w.clock.advance(31_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).not.toContain('usage limit')
+  await ui.unmount()
+})
+
+test('a worker resumed between the last read and the wake time gets no limit wake: the transcript is read again first', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.transcript = `${limitLine(NOW - 120_000, NOW + 15_000)}\n`
+  await $.session.start(START)
+  // The wake is due at the reset and its grace (75 s); the throttled reads come every 30 s, the last before it at
+  // about 61 s. The owner's own message lands at 70 s.
+  for (let i = 0; i < 70; i++) await w.clock.advance(1_000)
+  w.live.transcript += `${answerLine('ทำต่อเลย', NOW + 70_000)}\n`
+  for (let i = 0; i < 60; i++) await w.clock.advance(1_000)
+  expect(woke(w)).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+test('a worker stopped at the limit raises no stall even when the pane is not drawn and it is no background worker', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [{ ...AGENTS[0]!, status: 'idle', state: 'done' }, WORKING_W3] })
+  w.live.transcript = `${limitLine(NOW - 60_000, undefined, "You've hit your 5-hour limit")}\n`
+  await $.session.start(START)
+  for (let i = 0; i < 25; i++) await w.clock.advance(60_000)
+  expect(w.toasts.filter(t => t.includes('ค้าง'))).toEqual([])
+  // The same workers with a transcript that ends on their own reply do stall.
+  w.live.transcript = `${JSON.stringify({ type: 'assistant', timestamp: iso(NOW - 60_000), message: { content: [{ type: 'text', text: 'done' }] } })}\n`
+  for (let i = 0; i < 25; i++) await w.clock.advance(60_000)
+  expect(w.toasts.filter(t => t.includes('ค้าง')).length).toBeGreaterThan(0)
+})
+
+test('a kept answer still to go is the wake: no limit wake beside it while it waits to be tried again', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  // Stopped at the limit, its reset passed a minute ago.
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 60_000)}\n`
+  w.live.wakeOuts = [WAKE_FAILS]
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  // The answer's wake failed: kept, tried again after 1, 2 … listings. The limit wake never goes beside it.
+  for (let i = 0; i < 20 && woke(w).length < 2; i++) await w.clock.advance(1_000)
+  expect(woke(w)).toEqual(['คลิปเดิม', 'คลิปเดิม'])
+  expect(eventsOfKind(w, 'limit.seen').filter(e => e.worker === 'worker-3')).toHaveLength(1) // a draw and the poll read it once
+  await ui.unmount()
+})
+
+for (const status of ['done', 'parked']) test(`a worker whose thread is ${status} is not woken at the limit's reset`, async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }
+  files[`${DATA}/domains/shop-demo/threads/checkout.md`] = { text: thread('thread:checkout', 'new checkout page').replace('status: in-progress', `status: ${status}`), mtimeMs: NOW - 60_000 }
+  const w = world(on, files, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.transcript = `${limitLine(NOW - 300_000, NOW - 60_000)}\n`
+  await $.session.start(START)
+  for (let i = 0; i < 10; i++) await w.clock.advance(10_000)
+  expect(woke(w)).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+test('a limit stop the pane cannot wake (no background worker) asks the owner; a woken one stays so after a reload', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [{ ...AGENTS[0]!, status: 'idle', state: 'done' }, IDLE_W3] })
+  const reset = NOW - 120_000
+  w.live.transcript = `${limitLine(NOW - 600_000, reset)}\n`
+  // A wake this pane already sent for that reset, kept in the store before a reload.
+  w.store.set('masterPaneLimitWoken', [`sess-w3\n${reset}`])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-2' }))[0]?.text).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)} · กด ตอบ เพื่อสั่งให้ทำต่อ`)
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)} · ปลุกแล้วหลังรีเซ็ต`)
+  await ui.unmount()
+  for (let i = 0; i < 6; i++) await w.clock.advance(10_000)
+  expect(woke(w)).toEqual([])
+  expect(w.sends).toEqual([])
 })

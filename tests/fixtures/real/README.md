@@ -26,6 +26,7 @@ them too.
 | `workers.ts` | `<onscope data>/workers.json` | three background workers | pane: registry |
 | `pane-events.ts` | `<onscope data>/pane-events.jsonl`, the newest line of each kind | the event log the pane writes | pane: incident report |
 | `wake-fork.ts` | `claude agents --json --all` (two entries), `<config>/daemon.log` and `<config>/jobs/<job>/state.json` (times only), `pane-events.jsonl` (the wake's lookup and outcome), of a wake that forked on 2026-11-06, plus the probe's timings | the listing drops a stopped session before its process ends (settled 2.3 s later); a wake in that gap starts a copy in the caller's folder named after the answer | `stopAndWake` (replayed on a clock) |
+| `usage-limit.ts` | captured 2026-11-08 (Claude Code 2.1.319) from a background worker's transcript (`<config>/projects/<cwd slug>/<session>.jsonl`): the owner's typed answer, the usage-limit entry and the `turn_duration` line after it | a turn that ends on the usage limit: a synthetic `assistant` entry with `isApiErrorMessage`, `apiError: "usage_limit_reached"`, the reset as epoch seconds (`apiErrorParams.rate_limit_info.resetsAt`, `quotaLimits.resetsAt`) and the text `You've hit your 5-hour limit · resets 2:40am (Asia/Bangkok)` | `limitStop` (lib/limit.ts), pane: the limit row and its wake |
 
 The files link up as they did on the machine: the peer message is from a registered worker, at the pid
 `claude agents` lists for its session, and that worker's thread is the one with the open question.

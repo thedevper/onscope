@@ -32,6 +32,8 @@ import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { ended, holds, mayBeShell, shellOnly, stateOf, stopAndWake } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
+import { LIMIT_WAKE, limitStop } from './lib/limit'
+import type { LimitStop } from './lib/limit'
 import { checkMark, listThreads, listThreadsChecked, sessionSlug, waitingLines } from './lib/threads'
 import type { Thread } from './lib/threads'
 
@@ -76,7 +78,7 @@ type Worker = { name: string; kind?: string; session: string | null; repo?: stri
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
-type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
+type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -457,14 +459,18 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   loose = nextLoose
   await markGone($, questions)
   const latest = await Promise.all(list.map(w => (w.session ? latestOf($, D, w.session) : Promise.resolve({ at: 0, say: '' }))))
+  const agents = list.map(w => live.list.find(a => w.session && a.sessionId === w.session))
+  await loadLimitWoken($)
+  const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i])))
   const rows = list.map((w, i): Row => {
-    const agent = live.list.find(a => w.session && a.sessionId === w.session)
+    const agent = agents[i]
     const thread = threadOf(w)
     const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
     return {
       name: w.name,
       // A background worker not listed is stopped: its next answer wakes it (lib/wake.ts).
-      state: agent ? stateOf(agent) : w.kind === 'bg' && w.session ? 'stopped' : (statuses.get(w.name)?.state ?? 'not running'),
+      // Its turn ended on the usage limit (lib/limit.ts): state limit, whatever the listing says.
+      state: limits[i] ? 'limit' : agent ? stateOf(agent) : w.kind === 'bg' && w.session ? 'stopped' : (statuses.get(w.name)?.state ?? 'not running'),
       waitingFor: agent && isWaiting(stateOf(agent)) && typeof agent.waitingFor === 'string' ? clean(agent.waitingFor).slice(0, 40) : undefined,
       threadMs: thread?.mtimeMs ?? 0,
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
@@ -486,6 +492,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       unreported: unreportedFor(w, thread, now),
       report: reportFor(w.name, w.session, thread),
       session: w.session,
+      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
     }
   })
   const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
@@ -514,8 +521,9 @@ const isWaiting = (s: string) => s === 'waiting' || s === 'blocked'
 const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? 'รอ' : s === 'done' ? 'เสร็จ' : 'ว่าง')
 // The one lane a worker is counted in, for the counters and the board alike. Done comes from its thread
 // (map --status done): a live session is never in a "done" state, so the state alone left เสร็จ at 0.
+// A worker stopped at the usage limit (state limit) is ว่าง while the pane wakes it, รอคุณ when only the owner can.
 const lane = (r: Row) =>
-  r.pending || r.asking || isWaiting(r.state) ? 'รอคุณ' : isBusy(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
+  r.pending || r.asking || isWaiting(r.state) || r.limitWake === 'manual' ? 'รอคุณ' : isBusy(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : s === 'stopped' ? 'หยุดพัก' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
@@ -1735,7 +1743,8 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   for (const w of list) {
     const thread = threads.find(t => w.thread && t.id === w.thread)
     const session = w.session
-    if (!session || !WORKER_NAME.test(w.name) || asking.has(w.name) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
+    // A worker stopped at the usage limit is no stall: its row says so, and the pane wakes it after the reset.
+    if (!session || !WORKER_NAME.test(w.name) || asking.has(w.name) || (await limitStalls($, D, w, live.list, thread?.status, now)) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
       stalls.delete(w.name)
       continue
     }
@@ -1768,6 +1777,112 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     toast($, `⚠ onscope: ${w.name} ค้าง ${Math.floor((now - last) / 60_000)} นาที ไม่มีอะไรเปลี่ยน (/master)`)
   }
   for (const k of [...stalls.keys(), ...slow.keys()]) if (!list.some(w => w.name === k)) (stalls.delete(k), slow.delete(k))
+}
+
+// Workers stopped at the usage limit (lib/limit.ts; incident 2026-11-08: six workers sat idle past the reset, listed
+// as busy, one on the owner's merge answer for half an hour). Read from the last LIMIT_TAIL bytes of each worker's
+// transcript, at most every RECHECK_MS (a slow signal, as for stalls) and again only once its size or mtime changed. A background one is woken once per reset, LIMIT_GRACE_MS after
+// it, with LIMIT_WAKE through the wake an answer takes (stop-then-wake; a cross-session message when it is listed busy,
+// as for an answer that is no approval). The wake answers nothing: no question's answer is written or changed. A turn
+// that hits the limit again before the next reset carries the same reset, so it is not woken again; one with no
+// readable reset is never woken: its row says so and ตอบ wakes it by hand.
+const LIMIT_TAIL = 65_536
+const LIMIT_GRACE_MS = 60_000
+const LIMIT_RETRY_MAX_MS = 10 * 60_000
+const LIMIT_WOKEN_KEY = 'masterPaneLimitWoken'
+const limitRead = new Map<string, { sig: string; checked: number; stop?: LimitStop }>() // session -> its transcript as last read, when, and the stop it ends on
+const limitWoken = new Set<string>() // `${session}\n${resetAt}`: woken for that reset (kept in the store)
+let limitLoaded = false
+const limitTried = new Map<string, { at: number; misses: number }>() // worker -> its last wake not delivered (busy, open, unreached)
+async function loadLimitWoken($: EngineInterface) {
+  if (limitLoaded) return
+  const raw = await $.store.get(LIMIT_WOKEN_KEY).catch(() => undefined)
+  for (const k of Array.isArray(raw) ? raw : []) if (typeof k === 'string') limitWoken.add(k)
+  limitLoaded = true
+}
+// What the pane does about a stop: auto (it wakes it after the reset), woken (it did, for this reset), manual (no wake
+// it can make: no readable reset, or no background worker; the owner's ตอบ), none (its thread is done or parked).
+type LimitWake = 'auto' | 'woken' | 'manual' | 'none'
+const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined): LimitWake =>
+  status === 'done' || status === 'parked' ? 'none'
+    : !s.resetAt || w.kind !== 'bg' || !w.session ? 'manual'
+    : limitWoken.has(`${w.session}\n${s.resetAt}`) ? 'woken' : 'auto'
+// No stall while a wake is still to come (up to its last retry) or the row asks the owner; once woken, a worker that
+// did not resume stalls as any other (the wake may not have reached it).
+const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number) => {
+  const k = limitWakeOf(w, s, status)
+  return k === 'manual' || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
+}
+const limitLabel = (s: LimitStop, k: LimitWake) =>
+  `⏸ หยุดที่ usage limit · ${!s.resetAt ? 'อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง' : `รีเซ็ต ${clock(s.resetAt)}`}${k === 'auto' ? ' จะปลุกเองหลังรีเซ็ต' : k === 'woken' ? ' · ปลุกแล้วหลังรีเซ็ต' : k === 'manual' ? `${s.resetAt ? ' ·' : ''} กด ตอบ เพื่อสั่งให้ทำต่อ` : ''}`
+// fresh: read now, whenever it was last read (right before a wake: the owner may have resumed it since).
+async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, fresh = false): Promise<LimitStop | undefined> {
+  const now = await $.clock.now()
+  const id = w.session ?? w.name
+  const had = limitRead.get(id)
+  if (had && !fresh && now - had.checked < RECHECK_MS) return had.stop
+  const path = transcriptFile(D, w.session ?? undefined, agent?.cwd ?? w.worktree)
+  const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
+  if (!path || !st) return (limitRead.set(id, { sig: '', checked: now }), undefined)
+  const sig = `${path} ${st.size} ${st.mtimeMs}`
+  if (had?.sig === sig) return (had.checked = now), had.stop
+  const r = await $.process.run(['/usr/bin/tail', '-c', String(LIMIT_TAIL), path], { timeoutMs: 5_000 }).catch(() => undefined)
+  if (r?.exitCode !== 0) return fresh ? undefined : had?.stop // not read: as it was (none when it must be fresh), tried again later
+  const stop = limitStop(r.stdout)
+  limitRead.set(id, { sig, checked: now, stop })
+  if (stop && stop.at !== had?.stop?.at) await note($, 'limit.seen', { worker: w.name, session: w.session, at: new Date(stop.at).toISOString(), resetAt: stop.resetAt ? new Date(stop.resetAt).toISOString() : null, text: stop.text })
+  return stop
+}
+async function limitStalls($: EngineInterface, D: string, w: Worker, agents: Agent[], status: string | undefined, now: number) {
+  await loadLimitWoken($)
+  const stop = await limitOf($, D, w, agents.find(a => a.sessionId === w.session))
+  return Boolean(stop && limitHoldsStall(w, stop, status, now))
+}
+// A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
+async function limitPass($: EngineInterface, D: string, list: Worker[], agents: Agent[], threads: Thread[]) {
+  await loadLimitWoken($)
+  const now = await $.clock.now()
+  for (const w of list) {
+    const status = threads.find(t => w.thread && t.id === w.thread)?.status
+    if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
+    const stop = await limitOf($, D, w, agents.find(a => a.sessionId === w.session))
+    if (!stop) limitTried.delete(w.name)
+    if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS) continue
+    const key = `${w.session}\n${stop.resetAt}`
+    const tried = limitTried.get(w.name)
+    if (limitWoken.has(key) || waking.has(w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
+    // A kept answer about to go wakes it with the owner's own words: never a second wake beside it.
+    if ([...answered].some(([k, s]) => s.queued && !s.held && workerOf(k) === w.name)) continue
+    // Off the tick, as kept answers go (a stop-then-wake takes seconds, and six workers reset at once), and as one of
+    // them: no kept answer of this worker goes while it runs.
+    delivering.add(w.name)
+    void limitWake($, D, w, stop as LimitStop & { resetAt: number }, key, tried, now).catch(() => undefined).finally(() => delivering.delete(w.name))
+  }
+}
+async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitStop & { resetAt: number }, key: string, tried: { misses: number } | undefined, now: number) {
+  const { where: at, agent } = await findWorker($, w.name)
+  // The same stop still ends its transcript, read now: one resumed since gets no wake.
+  const still = await limitOf($, D, w, agent, true)
+  const later = () => {
+    // Tried again later, each time twice as long after (RECHECK_MS first, LIMIT_RETRY_MAX_MS at most).
+    const misses = (tried?.misses ?? 0) + 1
+    limitTried.set(w.name, { at: now + Math.min(LIMIT_RETRY_MAX_MS, RECHECK_MS * 2 ** (misses - 1)), misses })
+  }
+  // Not read (then later), or resumed since (then its stop is gone and nothing comes again).
+  if (still?.at !== stop.at || still.resetAt !== stop.resetAt) return later()
+  // The answer's own path with no question keys (so no answer is written) and no approval in it (so a busy one gets it
+  // as a cross-session message).
+  const r = await sendAnswer($, w.name, [], LIMIT_WAKE, at, targetAt($, at), agent, { what: 'limit-wake' }, undefined, false)
+  const outcome: WakeOutcome = r.outcome === 'dropped' || r.peerFailed ? 'unreached' : r.outcome
+  await note($, 'limit.wake', { worker: w.name, session: w.session, resetAt: new Date(stop.resetAt).toISOString(), method: r.peer ? 'peer' : methodOf(at), outcome })
+  if (outcome === 'busy' || outcome === 'open' || outcome === 'unreached') return later()
+  // Sent, or it may have reached the session (a copy forked, a wake unconfirmed): never again for this reset.
+  limitTried.delete(w.name)
+  limitRead.delete(w.session!) // read afresh at the next draw: the woken turn moves its transcript on
+  limitWoken.add(key)
+  await $.store.set(LIMIT_WOKEN_KEY, [...limitWoken].slice(-100)).catch(() => undefined)
+  $.ui.invalidate('ui.render')
+  toast($, outcome === 'sent' ? `onscope: usage limit รีเซ็ตแล้ว ปลุก ${w.name} ให้ทำต่อแล้ว` : `onscope: usage limit รีเซ็ตแล้ว แต่ปลุก ${w.name} ไม่แน่ชัด (${whyNot(outcome, w.name, at)}) ดูที่ ${w.name}`)
 }
 
 // Background work: a queue listing each second and the agents listing on its own TTL; a change
@@ -1888,6 +2003,7 @@ async function tickNow($: EngineInterface) {
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
+  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, live.list, threads)
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
   const asking = list.filter(w => !sentTo.has(w.name) && shownQs.some(q => q.worker === w.name)).length
@@ -2399,12 +2515,13 @@ export const register: Register = on => {
     )
 
     const glyphOf = (r: Row): [string, string] =>
-      r.pending ? ['◐', P.accent] : r.asking ? ['?', P.accent] : isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
+      r.pending ? ['◐', P.accent] : r.asking ? ['?', P.accent] : r.limit ? ['⏸', P.warn] : isBusy(r.state) ? ['●', P.ok] : isWaiting(r.state) ? ['◐', P.accent] : r.state === 'done' ? ['✓', P.done] : r.state === 'not running' ? ['✕', P.bad] : ['○', P.idle]
     const statusOf = (r: Row) =>
       r.unbound
         ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
         : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name).length)} ข้อ รอคำตอบ</Text>
+        : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}</Text>
         : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>
     // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,
     // what it waits on, and its actions right on it. Workers that wait on nothing used to sit in a
