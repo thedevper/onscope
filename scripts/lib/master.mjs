@@ -17,15 +17,16 @@ export function noBackslash(paths) {
 
 // Claude Code's prompt suggestion (the dim guess at the next prompt) reads as a draft on a screen with no
 // text attributes (Terminal's `contents`), so the pane refused the owner's answer whenever one showed
-// (2026-11-04). Every session onscope starts for a worker or reopens runs with it off, so a non-empty prompt
-// box is a real draft. The env var, not the promptSuggestionEnabled setting: it wins over that setting
-// (code.claude.com/docs/en/env-vars), and in a worktree the local settings file is the main checkout's,
-// which would turn suggestions off in the owner's own sessions too.
-export const SUGGESTIONS_OFF = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
+// (2026-11-04). Workers now start with suggestions on (worker.mjs passes `suggestionsOff` false) and the
+// pane's reopen no longer sets it; only claudeLine's default, the trust session worker.mjs opens, still runs
+// with it off. The env var, not the promptSuggestionEnabled setting: it wins over that
+// setting (code.claude.com/docs/en/env-vars), and in a worktree the local settings file is the main
+// checkout's, which would turn suggestions off in the owner's own sessions too.
+const SUGGESTIONS_OFF = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false';
 // The start of a command line that runs `claude` with suggestions off. An absolute path goes through `env`,
 // which every shell runs (fish before 3.1, csh and nushell have no `VAR=value cmd`); a bare `claude` may be
 // a shell alias or function, which `env` cannot run, so it gets the shell assignment.
-export const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/') ? `env ${SUGGESTIONS_OFF} ${quote(claude)}` : `${SUGGESTIONS_OFF} ${claude}`);
+const claudeNoSuggestions = (claude = 'claude') => (claude.startsWith('/') ? `env ${SUGGESTIONS_OFF} ${quote(claude)}` : `${SUGGESTIONS_OFF} ${claude}`);
 // A word as typed: bare when every shell reads it as it is, quoted otherwise. Not bare: a leading = (zsh
 // expands =cmd), ~ or %, and any other shell character.
 const word = (s) => (/^[A-Za-z0-9_.,:/+-][A-Za-z0-9_.,:/+=@-]*$/.test(String(s)) ? String(s) : quote(s));
