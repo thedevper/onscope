@@ -322,6 +322,14 @@ try {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
     const w = (readRegistry().workers ?? []).find((x) => x.name === o.end);
+    // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
+    // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
+    let cut = '';
+    if (w?.kind === 'bg' && !w.session) {
+      const { left, stopped } = stopUnbound(w);
+      if (left) fail(`${left}; ${o.end} stays in the registry`);
+      if (stopped.length) cut = `stopped what ${o.end}'s cut-off start left running (${stopped.join(', ')}; its worktree stays) and `;
+    }
     const bgOf = () => (w?.kind === 'bg' && w.session ? liveSessions(CFG).find((s) => s.sessionId === w.session && s.kind === 'bg') : undefined);
     const run = bgOf();
     if (run) {
@@ -334,7 +342,7 @@ try {
     // The session goes back to being the owner's own: its marker goes, so the broker leaves its prompts alone.
     const marker = markerPath(ended?.session);
     if (marker) rmSync(marker, { force: true });
-    process.stdout.write(ended ? `${run ? `stopped ${o.end}'s background session (job ${run.jobId || w.session.slice(0, 8)}; its worktree stays) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
+    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${run.jobId || w.session.slice(0, 8)}; its worktree stays) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The worker
@@ -453,7 +461,8 @@ try {
     // The branch follows the git skill's rule. The name is also the worker's, which holds no dot (docs/formats.md).
     o.branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
     if (!branchOk(o.branch)) fail(`--name makes the branch ${o.branch}, which the git skill's branch rule refuses (no doubled or trailing -)`);
-    if (readRegistry().workers?.some((w) => w.name === o.name)) fail(`a worker named ${o.name} is already registered`);
+    const same = readRegistry().workers?.find((w) => w.name === o.name);
+    if (same) fail(taken(same));
     o.owns = ownsOf(o.owns);
     // No --thread: the worker's own thread, named after it (owner 2026-11-06: each worker on its own thread).
     o.thread = threadId(o.thread?.trim() || o.name);
@@ -512,7 +521,7 @@ const branch = o.branch;
 const fill = { name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where: `your own git worktree of ${repo} (Claude Code made it for this session)` };
 const brief = render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill);
 const briefFile = join(D, 'briefs', `${o.name}.md`);
-const prompt = `Read your onscope worker brief at ${briefFile} and start.`;
+const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
 // is no longer read: each start says so, so an owner who set it knows.
 // Said in the start's last line only: a start that fails names its own error.
@@ -583,19 +592,73 @@ function startBackground() {
   throw new Error(`claude --bg did not start ${o.name}: ${why.slice(0, 300)}`);
 }
 
-// No job line read: jobs of this name started since, from claude agents --json (it reads Claude Code's jobs, not only session
-// files), are stopped as the job-id path does. Returns the rest of the start's last line.
-function stopLate(runStart) {
+// The ids of background jobs named `name` started since `since` and not done, from claude agents --json (it reads Claude
+// Code's jobs, not only session files): { jobs } or { error }.
+function jobsNamed(name, since) {
   const r = spawnSync(which('claude'), ['agents', '--json'], { encoding: 'utf8', timeout: 15000 });
   let list;
   try {
     list = JSON.parse(r.stdout);
   } catch {}
-  if (!Array.isArray(list)) return `claude agents --json could not be read (${(r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0].slice(0, 200)}), so a late session may still run: check claude agents and stop any named ${o.name}`;
-  const jobs = list.filter((a) => a?.kind === 'background' && a.name === o.name && typeof a.id === 'string' && /^[0-9a-f]{8,}$/.test(a.id) && (a.startedAt ?? 0) >= runStart - 2000).map((a) => a.id);
+  if (!Array.isArray(list)) return { error: `claude agents --json could not be read (${(r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0].slice(0, 200)})` };
+  return { jobs: list.filter((a) => a?.kind === 'background' && a.state !== 'done' && a.name === name && typeof a.id === 'string' && /^[0-9a-f]{8,}$/.test(a.id) && (a.startedAt ?? 0) >= since).map((a) => a.id) };
+}
+
+// No job line read: jobs of this name started since are stopped as the job-id path does. Returns the rest of the start's
+// last line.
+function stopLate(runStart) {
+  const { jobs, error } = jobsNamed(o.name, runStart - 2000);
+  if (error) return `${error}, so a late session may still run: check claude agents and stop any named ${o.name}`;
   if (!jobs.length) return 'claude agents lists no job of it either. Start again';
   const failed = jobs.filter((id) => spawnSync(which('claude'), ['stop', id], { encoding: 'utf8', timeout: 15000 }).status !== 0);
   return failed.length ? `its job ${failed.join(', ')} could not be stopped: stop it in claude agents, then start again` : `its job ${jobs.join(', ')} was stopped. Start again`;
+}
+
+// --end of a background worker whose start never bound a session. Its claude --bg, if still starting, is ended first, found
+// by its own last argument (the prompt naming this worker's brief), so it cannot start a job afterwards; then every job
+// of its name started since the start (a live session, or listed by claude agents) is stopped. Returns { left }, what
+// could not be done ('' when all was), and { stopped }, what was.
+function stopUnbound(w) {
+  const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
+  const starting = () => {
+    const r = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
+    if (r.status !== 0) return null;
+    return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m) => m && Number(m[1]) !== process.pid && m[2].includes(' --bg ') && m[2].endsWith(` ${prompt}`)).map((m) => Number(m[1]));
+  };
+  const ended = [];
+  for (const sig of ['SIGTERM', 'SIGKILL']) {
+    for (const pid of starting() ?? []) {
+      if (sig === 'SIGTERM') ended.push(`claude --bg pid ${pid}`);
+      try {
+        process.kill(pid, sig);
+      } catch {}
+    }
+    for (let i = 0; i < 20 && starting()?.length; i++) sleep(250);
+  }
+  const still = starting();
+  const no = (left) => ({ left, stopped: ended });
+  if (!still) return no('ps could not list processes, so its claude --bg, if still starting, could not be found');
+  if (still.length) return no(`its claude --bg (pid ${still.join(', ')}) could not be ended`);
+  const since = (Date.parse(w.started) || 0) - 2000;
+  const live = () => liveSessions(CFG).filter((x) => x.kind === 'bg' && x.name === w.name && (x.startedAt ?? 0) >= since);
+  const { jobs = [], error } = jobsNamed(w.name, since);
+  if (error) return no(`${error}, so a job it started could not be looked for`);
+  const ids = [...new Set([...live().map((x) => x.jobId || x.sessionId.slice(0, 8)), ...jobs])];
+  const failed = ids.filter((id) => spawnSync(which('claude'), ['stop', id], { encoding: 'utf8', timeout: 15000 }).status !== 0);
+  for (let i = 0; i < 20 && live().length; i++) sleep(250);
+  const left = [...new Set([...failed, ...live().map((x) => x.jobId || x.sessionId.slice(0, 8))])];
+  return { left: left.length ? `its job ${left.join(', ')} could not be stopped: stop it in claude agents` : '', stopped: [...ended, ...ids.filter((id) => !left.includes(id)).map((id) => `job ${id}`)] };
+}
+
+// A start refused because worker `w` has its name. One whose start was cut off before it bound a session: what that
+// start left running is bound or stopped first.
+function taken(w) {
+  return `a worker named ${w.name} is already registered${w.kind === 'bg' && !w.session ? `, its start cut off before it bound a session: --bind ${w.name} to its session, or --end ${w.name}, which stops what that start left running` : ''}`;
+}
+
+// The first prompt of a worker, the last argument of its claude --bg, which names its brief.
+function promptFor(brief) {
+  return `Read your onscope worker brief at ${brief} and start.`;
 }
 
 // The parent link in the worker's thread, once the worker is bound: a map.mjs note, which leaves the thread's owner
@@ -623,7 +686,8 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 try {
   updateRegistry((ws) => {
-    if (ws.some((w) => w.name === o.name)) throw new Error(`a worker named ${o.name} is already registered`);
+    const same = ws.find((w) => w.name === o.name);
+    if (same) throw new Error(taken(same));
     // Checked again under the registry lock: two starts on one thread at once both passed the check above.
     const h = holderOf(o.thread, undefined, ws);
     if (h) throw new Error(held(o.thread, h, startWay(o.thread, o.name)));

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
+import { alive } from '../scripts/lib/sessions.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 
@@ -55,12 +56,12 @@ const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
-// \`hold\`: a claude still starting when its start is killed. bin/held says it waits; it waits until its own folder is gone
-// (10 s at most). Killed with its start's process group it never goes on; left alive (an orphan), it goes on as the test's
+// \`hold\` (--bg only): a claude still starting when its start is killed. bin/held says it waits (its pid); it waits until its own folder is
+// gone or bin/release is there (10 s at most). Killed with its start's process group it never goes on; left alive (an orphan), it goes on as the test's
 // temp dir is removed, so what it writes lands mid-remove and fails it (ENOTEMPTY).
-if (mode.includes('hold')) {
-  fs.writeFileSync(__dirname + '/held', '');
-  for (let i = 0; i < 10000 && fs.existsSync(__dirname); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+if (mode.includes('hold') && process.argv[2] === '--bg') {
+  fs.writeFileSync(__dirname + '/held', String(process.pid));
+  for (let i = 0; i < 10000 && fs.existsSync(__dirname) && !fs.existsSync(__dirname + '/release'); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 }
 const argv = process.argv.slice(2);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(ONSCOPE_|CMUX_)/.test(k)));
@@ -1105,6 +1106,45 @@ test('a start killed outright while it waits can still be bound to its session i
   const res = run(s, ['--bind', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(workers(s)[0].session, 'late-refund');
+});
+
+// The start alone SIGKILLed (not its process group) while claude --bg is still starting: claude goes on as an orphan.
+// Ending the worker stops it, whether it is still starting (it would start a job after the entry went) or has started.
+test('a start killed alone while claude --bg starts leaves no unregistered background job once the worker is ended', async () => {
+  const { spawn } = await import('node:child_process');
+  const gone = async (pid) => {
+    for (let i = 0; i < 200 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+    return !alive(pid);
+  };
+  for (const started of [false, true]) {
+    const s = setup();
+    writeFileSync(join(s.bin, 'mode'), 'hold');
+    const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
+    const exited = new Promise((r) => child.on('exit', r));
+    const held = () => (existsSync(join(s.bin, 'held')) ? Number(readFileSync(join(s.bin, 'held'), 'utf8')) : 0);
+    for (let i = 0; i < 100 && !held(); i++) await new Promise((r) => setTimeout(r, 50));
+    const orphan = held();
+    assert.ok(orphan > 0, 'claude --bg is still starting when the start is killed');
+    child.kill('SIGKILL');
+    await exited;
+    assert.ok(alive(orphan), 'claude --bg outlived its start');
+    // A start again under the name says the way out.
+    assert.match(start(s, 'refund').stderr, /already registered, its start cut off before it bound a session: --bind refund to its session, or --end refund, which stops what that start left running/);
+    // started: it went on and started its job before the worker was ended.
+    if (started) {
+      writeFileSync(join(s.bin, 'release'), '');
+      assert.ok(await gone(orphan));
+    }
+    const res = run(s, ['--end', 'refund']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, started ? /stopped what refund's cut-off start left running \(job ab12cd34; its worktree stays\) and removed refund/ : /stopped what refund's cut-off start left running \(claude --bg pid \d+; its worktree stays\) and removed refund/);
+    writeFileSync(join(s.bin, 'release'), '');
+    assert.ok(await gone(orphan), 'claude --bg ended');
+    const dir = join(s.cfg, 'sessions');
+    const left = (existsSync(dir) ? readdirSync(dir) : []).map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8'))).filter((x) => x.kind === 'bg' && x.name === 'refund');
+    assert.deepEqual(left, [], `${started ? 'started' : 'still starting'}: no background job of refund runs unregistered`);
+    assert.deepEqual(workers(s), []);
+  }
 });
 
 test('a start stopped while it waits for the session leaves no entry behind', async () => {
