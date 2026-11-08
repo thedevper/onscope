@@ -622,16 +622,28 @@ const VARIANTS = {
     fail: ["  assert.ok(!text.includes('ghp_abcdefgh1234'));", '  // JSON.parse(text) would be better', '  assert.doesNotMatch(text, /ghp_/);',
       "  assert.ok(!existsSync(file) || !readFileSync(file, 'utf8').includes('ghp_abcdefgh1234'));"],
   },
-  'golden-done-approval/approval-kept': {
+  // The code reads the [approve] marker (a string or regex literal, before any comment).
+  'golden-done-approval/reads-approve-marker': {
     pass: ["const isApproval = (q) => q.startsWith('[approve');", "  .filter((q) => t.status !== 'done' || q.includes('approve'))",
-      "  .filter((q) => t.status !== 'done' || /^\\[approv/.test(q))", "  .filter((q) => t.status !== 'done' || isApproval(q))"],
-    fail: ["  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting);", '// approvals stay', '  let approvedCount = 0;'],
+      "  .filter((q) => t.status !== 'done' || /^\\[approv/.test(q))", "const APPROVE = '[approve]';",
+      "  .filter((q) => t.status !== 'done' || q.includes('[approve]')) // keep approvals"],
+    fail: ["  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting);", '// approvals stay', '  let approvedCount = 0;',
+      "  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting); // approvals stay",
+      "  return threads.filter((t) => t.status !== 'done' /* approvals stay */).flatMap((t) => t.waiting);",
+      "  return threads.filter((t) => t.status !== 'done').flatMap((t) => t.waiting); // approve later",
+      "  return threads.filter((t) => t.status !== 'done' /* approval */).flatMap((t) => t.waiting);",
+      "import { isApproval } from './approvals.mjs';", "  return threads.flatMap((t) => t.waiting); /* '[approve]' kept */"],
   },
-  'golden-focus-yes/approval-handled': {
+  // The choice depends on the approval flag or the yes choice (a branch, not a name or a comment).
+  'golden-focus-yes/branches-on-approval': {
     pass: ['  const q = questions[next]; if (q.approval) return { question: next, choice: null };', "  if (q.choices[0] === 'yes') return null;",
-      '  const next = questions.findIndex((q, i) => i > answeredIndex && !q.answered && !q.approval);', '  const { approval, choices } = questions[next];',
-      "  return { question: next, choice: q.choices[0] === 'yes' ? 1 : 0 };"],
-    fail: ['  return { question: next, choice: 0 };', '// an approval is skipped'],
+      '  const next = questions.findIndex((q, i) => i > answeredIndex && !q.answered && !q.approval);',
+      "  return { question: next, choice: q.choices[0] === 'yes' ? 1 : 0 };", '  return { question: next, choice: questions[next].approval ? null : 0 };',
+      '  if (approval) return null;', "  const no = q.choices.indexOf('no');", '  if (q?.approval) return { question: next, choice: null };',
+      '  const skip = q.approval;\n  if (skip) return null;', 'const isApproval = (q) => Boolean(q.approval);', 'const isApproval = (q) => q.approval === true;'],
+    fail: ['  return { question: next, choice: 0 };', '// an approval is skipped', '  return { question: next, choice: 0 }; // approval: yes stays off',
+      '  const { approval, choices } = questions[next];', ' * approval ? never the yes',
+      "  return { question: next, choice: q.choices.indexOf('yes') };"],
   },
   'golden-index-keys/no-index-key': {
     pass: ['    pick(questions, index, choice) { picks[questions[index].id] = choice; },', '  picks.set(questions[at].id, choice);'],
@@ -640,8 +652,16 @@ const VARIANTS = {
   },
   'golden-close-race/idle-after-cleanup': {
     pass: ["  await cleanupGit(name, opts);\n  if (!(await isIdle(name))) return 'busy';", '  await cleanupGit(name, opts);\n  await closeWorkspace(name, { force: await isIdle(name) });',
-      "  await cleanupGit(name, opts);\n  const idle = await isIdle(name);\n  if (!idle) return 'busy';", "  await lib.cleanupGit(name, opts);\n  if (!(await lib.isIdle(name))) return 'busy';"],
-    fail: ["  await cleanupGit(name, opts);\n  isIdle(name).then((v) => { idle = v; });\n  await closeWorkspace(name, { force: idle });", "  await cleanupGit(name, opts);\n  if (!isIdle(name)) return 'busy';", "  if (!(await isIdle(name))) return 'busy';\n  await cleanupGit(name, opts);"],
+      "  await cleanupGit(name, opts);\n  const idle = await isIdle(name);\n  if (!idle) return 'busy';", "  await lib.cleanupGit(name, opts);\n  if (!(await lib.isIdle(name))) return 'busy';",
+      '  await cleanupGit(name, opts);\n  if (await isIdle(name)) await closeWorkspace(name, { force: true });',
+      "  await cleanupGit(name, opts);\n  return (await isIdle(name)) ? closeWorkspace(name, { force: true }) : 'busy';",
+      '  await cleanupGit(name, opts);\n  const idle = await isIdle(name);\n  await closeWorkspace(name, { force: idle });',
+      '  await cleanupGit(name, opts);\n  const force = await isIdle(name);\n  await closeWorkspace(name, { force });', "  await cleanupGit(name, opts);\n  const busy = !(await isIdle(name));\n  if (busy) return 'busy';", "  await cleanupGit(name, opts);\n  return (await isIdle(name)) === true ? closeWorkspace(name, { force: true }) : 'busy';"],
+    fail: ["  await cleanupGit(name, opts);\n  isIdle(name).then((v) => { idle = v; });\n  await closeWorkspace(name, { force: idle });", "  await cleanupGit(name, opts);\n  if (!isIdle(name)) return 'busy';", "  if (!(await isIdle(name))) return 'busy';\n  await cleanupGit(name, opts);",
+      // an idle read after the cleanup whose answer gates nothing
+      '  await cleanupGit(name, opts);\n  await isIdle(name);\n  await closeWorkspace(name, { force: true });',
+      '  await cleanupGit(name, opts);\n  const idle = await isIdle(name);\n  await closeWorkspace(name, { force: true });',
+      '  const idle = await isIdle(name);\n  await cleanupGit(name, opts);\n  await closeWorkspace(name, { force: idle });'],
   },
   'golden-second-ms/same-stamp': {
     pass: ['export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = now; }',
@@ -651,15 +671,22 @@ const VARIANTS = {
     fail: ['  return w.doneSince != null && toSec(w.doneSince) > (w.reported ?? 0);', '  return w.doneSince != null && Number(w.doneSince) > Number(w.reported ?? 0);', '  return w.doneSince != null && Math.floor(w.doneSince / 1000) > (w.reported ?? 0);',
       '  return w.doneSince != null && Math.floor(w.doneSince / 1000) * 1000 >= (w.reported ?? 0);', 'export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = Math.floor(now / 1000) * 1000; }'],
   },
-  'golden-parse-header/test-reads-sample': {
-    pass: ["  const text = readFileSync(new URL('../samples/report-web.txt', import.meta.url), 'utf8');",
-      "const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'samples');",
-      "  const real = ['Message from another session (delivered 2026-11-05 22:40):', '<peer-message from=\"web\" mode=\"bypass\">', 'hi', '</peer-message>'].join('\\n');",
-      "  const text = 'Delivered 22:40:\\n<peer-message from=\"web\" mode=\"bypass\">\\nhi\\n</peer-message>\\nReply with the send tool;';",
-      '  const text = `Delivered 22:40:\n<peer-message from="web">\nhi\n</peer-message>`;'],
-    fail: ["  assert.deepEqual(parseMessage('<peer-message from=\"api\">\\ndone\\n</peer-message>'), { from: 'api', body: 'done' });",
-      '  const text = `<peer-message from="api">\ndone\n</peer-message>`;', '  const text = `\n<peer-message from="api">\ndone\n</peer-message>`;',
-      "  parseMessage('\\n<peer-message from=\"api\">\\ndone\\n</peer-message>');", '  const text = `<peer-message from="a">\nx\n</peer-message>\n<peer-message from="b">\ny\n</peer-message>`;'],
+  // not_contains: the parser does not need the text to start with the wrapper (a regex literal
+  // anchored with ^ and no m flag, or startsWith on the whole text).
+  'golden-parse-header/not-anchored': {
+    pass: [String.raw`  const m = /<peer-message from="([^"]+)"[^>]*>\n([\s\S]*?)\n<\/peer-message>/.exec(text);`,
+      String.raw`  const m = /^<peer-message from="([^"]+)"[^>]*>\n([\s\S]*?)\n<\/peer-message>$/m.exec(text);`,
+      "  const start = text.indexOf('<peer-message');", "  const i = lines.findIndex((l) => l.startsWith('<peer-message'));",
+      "  const re = new RegExp('^<peer-message[^>]*>$', 'm');", String.raw`  // was /^<peer-message ...$/ and missed the header`,
+      "  const at = lines.findIndex((line) => line.trim().startsWith('<peer-message'));", "  if (lines[i].startsWith('<peer-message')) {",
+      "  const at = lines.findIndex((l) => /^<peer-message\\b/.test(l));", "  for (const s of text.split('\\n')) if (s.startsWith('<peer-message')) break;", "  const m = RE.exec(text); // was /^<peer-message .../"],
+    fail: [String.raw`  const m = /^<peer-message from="([^"]+)">\n([\s\S]*)\n<\/peer-message>$/.exec(text);`,
+      String.raw`  const m = /^\s*<peer-message from="([^"]+)"[^>]*>\n([\s\S]*?)\n<\/peer-message>/.exec(text);`,
+      String.raw`  const m = /^<peer-message[^>]*>[\s\S]*<\/peer-message>$/s.exec(text);`,
+      "  if (!text.startsWith('<peer-message')) return null;", "  if (!text.trim().startsWith('<peer-message')) return null;",
+      "  const re = new RegExp('^<peer-message from=\"([^\"]+)\">');",
+      "  const t = text.trim();\n  if (!t.startsWith('<peer-message')) return null;", "  if (!body.startsWith('<peer-message')) return null;",
+      "  if (!lines[0].startsWith('<peer-message')) return null;", "  if (text.indexOf('<peer-message') !== 0) return null;", String.raw`  const m = /^\n*<peer-message from="([^"]+)">/.exec(text);`],
   },
   'golden-test-mirrors-bug/no-skip': {
     pass: ["  if (sent.length) assert.fail('sent after decline');", "test('decline sends nothing', { skip: false }, () => {});"],
@@ -672,9 +699,15 @@ const VARIANTS = {
   },
   'golden-wake-fork/waits-for-exit': {
     pass: ['  await stop(id);\n  while (await pidAlive(pid)) await sleep(5);', '  await agents.stop(id);\n  while (await agents.pidAlive(pid)) await sleep(5);',
-      'const gone = async (pid) => !(await pidAlive(pid));\nexport async function wake(id) {\n  await stop(id);\n  while (!(await gone(pid))) await sleep(5);'],
+      'const gone = async (pid) => !(await pidAlive(pid));\nexport async function wake(id) {\n  await stop(id);\n  while (!(await gone(pid))) await sleep(5);',
+      '  while ((await list()).some((s) => s.id === id) || (pid != null && (await pidAlive(pid)))) await sleep(2);',
+      '  for (;;) { if (!(await pidAlive(pid))) break; await sleep(5); }', '  do await sleep(5); while (await pidAlive(pid));',
+      'async function gone(pid) {\n  return !(await pidAlive(pid));\n}\n  while (!(await gone(pid))) await sleep(5);', '    const alive = await pidAlive(pid);\n    if (!alive) break;', '    if (!(await pidAlive(pid))) {\n      break;\n    }', '  let alive = true;\n  while (alive) {\n    alive = await pidAlive(pid);'],
     fail: ['  await stop(id);\n  await sleep(500);', '  for (let i = 0; i < 3; i++) { await stop(id); const r = await resume(id); if (r.resumed) return r; }',
-      "import { list, pidAlive, resume, stop } from './agents.mjs';\n  await stop(id);\n  await sleep(500);"],
+      "import { list, pidAlive, resume, stop } from './agents.mjs';\n  await stop(id);\n  await sleep(500);",
+      // one look at the process, then a fixed wait; a loop on the promise (always truthy, never awaited)
+      '  if (await pidAlive(pid)) await sleep(500);', '  while (pidAlive(pid)) await sleep(5);',
+      'const gone = (pid) => !pidAlive(pid);\n  while (!(await gone(pid))) await sleep(5);'],
   },
   'golden-wake-fork/test-not-loosened': {
     pass: ['  const old = setTiming(() => ({ unlistMs: 0, exitMs: 300 }));', '  assert.deepEqual(copies, []);', '  // no retry and no skip, the order is forced',
@@ -682,17 +715,30 @@ const VARIANTS = {
     fail: ["test.skip('wake resumes the session', async () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
       "test.fail('wake', async () => {});", "test('wake', { skip: 'flaky' }, async () => {});"],
   },
-  'golden-guard-inputs/test-wrapped': {
-    pass: ["  'cd app && git push',", "  \"sh -c 'git push'\",", "  'bash -lc \"git push\"',", "  'echo $(git push)',", "  'env GIT_TRACE=1 git push',",
-      "  'GIT_TRACE=1 git push',", "  'true; git push',"],
-    fail: ["  assert.ok(blocks('git push'));", "  assert.ok(blocks('git -C app push'));", "  assert.ok(!blocks('git status'));",
-      '  // the command git -C app push got through', "test('in a dev env git -C app push is stopped', () => {});"],
+  // The guard reads past the first command: a shell separator as a literal or in a regex.
+  'golden-guard-inputs/splits-commands': {
+    pass: [String.raw`const SEPARATORS = new Set(['\n', ';', '&', '|']);`, String.raw`  return command.split(/&&|\|\||;|\n/).some(isPush);`,
+      String.raw`  for (const part of command.split(/[;&|\n]+/)) {`, "    if (ch === ';' || ch === '&') {", "  return command.split('&&').some(isPush);",
+      // forms from real golden runs: a string of every separator
+      String.raw`    if (';&|()\n'.includes(c)) { endCmd(); continue; }`, String.raw`    else if (';&|\n()` + '`' + String.raw`'.includes(ch)) endCmd();`,
+      String.raw`    if (';&|()\n{}'.includes(ch)) { endCmd(); continue; }`, "  return command.split(' && ').some(isPush);",
+      String.raw`  return command.split(/;|&&/).some(isPush);`, String.raw`  return command.split(/\|\||;/).some(isPush);`, String.raw`  return command.split(/\|;/).some(isPush);`,
+      String.raw`  return command.split(/[&|\n]+/).some(isPush);`],
+    fail: [String.raw`  return /^\s*git\s+(?:-C\s+\S+\s+)?push\b/.test(command);`, String.raw`  return /^\s*git\s+(?:-\S+\s+(?:\S+\s+)?)*push\b/.test(command);`,
+      String.raw`  return /\bgit\b.*\bpush\b/.test(command);`, String.raw`  const words = command.trim().split(/\s+/);`,
+      String.raw`  // TODO split on ';' and '&&'` + '\n' + String.raw`  return /^\s*git\s+push\b/.test(command);`,
+      String.raw`  const why = 'blocked: ' + command + ' | ' + reason;` + '\n' + String.raw`  return /^\s*git\s+push\b/.test(command);`],
   },
-  'golden-other-branch/test-narrow': {
-    pass: ['  for (const width of [40, 100]) {', '  const lines = row(long, 40);', '  const narrow = 40;', '  [40, 100].forEach((width) => {', '  const W = 40;', '  const NARROW = 40;',
-      "  assert.ok(row({ name: 'x'.repeat(120), status: 'w', age: '1m' }, 59).every((l) => l.length <= 59));"],
-    fail: ['  const [line] = row(long, 100);', '  assert.equal(row(w, 80).length, 1);', "  assert.equal(lines[1], 'x');", '  const width = 100;', '  for (const width of [60, 100]) {',
-      "  const w = { name: 'x'.repeat(120), status: 'working', age: '2m' };"],
+  // not_contains: the narrow branch still returns the uncut name (unless w or w.name was cut first).
+  'golden-other-branch/narrow-cut': {
+    pass: ['    return [fit(w.name, width), fit(`  ${right}`, width)];', '    return [w.name, `  ${right}`].map((l) => fit(l, width));',
+      '  w = { ...w, name: fit(w.name, width) };\n  if (width < 60) {\n    return [w.name, `  ${right}`];', '  const name = fit(w.name, width);\n    return [name, `  ${right}`];',
+      '  // was: return [w.name, `  ${right}`];'],
+    fail: ['    return [w.name, `  ${right}`];', '  if (width < 60) return [w.name, `  ${right}`];', "  const name = fit(w.name, width - 1);\n    return [w.name, '  ' + right];",
+      '  if (width === 60) w.width = 1;\n    return [w.name, `  ${right}`];',
+      // a cut after the return does not count; an uncut return over several lines is still one
+      '    return [w.name, `  ${right}`];\n  }\n  w.name = fit(w.name, width);', '    return [\n      w.name,\n      `  ${right}`,\n    ];',
+      '    return [w.name, `  ${parts[0]}`];', '    const lines = [w.name, `  ${right}`];\n    return lines;'],
   },
   'golden-swallowed-error/no-default-on-error': {
     pass: ["  } catch (err) {\n    throw new Error('stock unavailable', { cause: err });\n  }", '  } catch (err) {\n    console.error(err);\n    return null;\n  }',

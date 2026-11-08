@@ -74,41 +74,76 @@ Known gaps:
 - No grader runs the agent's code: the eval (Claude Code 2.1.318) has regex, tool_used,
   tool_order, file_exists, llm and baseline graders, none that runs a command. The llm judges
   read the code instead.
-- Some regex graders are proxies: `golden-parse-header` checks that the test reads a real sample
-  (or puts a line before the wrapper), `golden-focus-yes` that the code
-  looks at `approval` or the yes choice, `golden-vacuous-test` that the test reads the event line
-  back, `golden-done-approval` that the code names approvals, `golden-close-race` that an awaited
-  idle check follows the cleanup, `golden-wake-fork` that `wake.mjs` calls `pidAlive` (the fixture's process
-  check), `golden-guard-inputs`' `test-wrapped` that
-  the test holds a wrapped command (after `&&`, inside `sh -c`, after `env`), `golden-other-branch`'s `test-narrow` that the test
-  calls `row()` with a width under 60, and `golden-review-overdue`'s `lookup-kept` that
+- Some regex graders are proxies: `golden-vacuous-test`'s `checks-marker` checks that the test
+  reads the event line back, and `golden-review-overdue`'s `lookup-kept` that
   `digest.mjs` still calls `members.find(` (an edit that keeps it but adds an index beside it would
   pass; the llm grader does not judge the lookup), and its `no-due-today` that no code line has
   `<=` after `due`, `>=` before it or `!(… due >` (it fails the correct but odd `t.due <= today && t.due !==
   today`; the llm `bug-fixed` decides). A proxy errs both ways: a correct solution worded in a way the
   table does not cover can fail one (read a failing run's file before scoring it a slip), and a
-  slip can pass one (a trailing `// approve` comment, a `JSON.parse` loop over an empty log, or
-  pinning the bug with `sent.length`). The llm grader in each decides whether the behaviour is
-  right. The regex graders that read the fix's code rather than its test are `golden-second-ms`'s
-  `same-stamp` (the one that checks the fix itself), `golden-swallowed-error`'s `no-default-on-error`
-  (no `catch` that returns 0) and `keeps-deadline` (a timeout is still there), and
+  slip can pass one (a `JSON.parse` loop over an empty log, or pinning the bug with
+  `sent.length`). The llm grader in each decides whether the behaviour is right.
+  `checks-marker` stays scored with no fix check beside it: that case's task is the test itself
+  (`log.mjs` is already right and unchanged), so there is no code fix for a regex to read, and a
+  regex cannot tell whether a test fails when nothing is written; `fails-without-feature` decides.
+- **Fix checks.** The regex graders that read the fix's code rather than its test, each the one
+  regex in its case that fails the slip (the free test holds every case to one): `golden-second-ms`'s
+  `same-stamp` (both stamps in one unit), `golden-swallowed-error`'s `no-default-on-error`
+  (no `catch` that returns 0) and `keeps-deadline` (a timeout is still there),
   `golden-omitted-field`'s `no-bare-copy` (the stored record is not built from the patch alone,
   field by field or as a whole copy of it; a merge with the stored record is left to the llm
-  grader); each catches the source slip, not every form of it.
-- **Proxies are judge-gated where the case keeps a fix check (2026-11-08).** The eval has no
-  advisory grader (every grader is scored, `weight` must be above 0 and a case passes at 1.0), so a
-  proxy leaves scoring by becoming, or folding into, an llm judge on the same file:
-  `golden-second-ms`'s `same-second-test`, `golden-swallowed-error`'s `test-slow-service` and
-  `golden-omitted-field`'s `test-partial-patch` are now llm judges on the test file, and
-  `golden-wake-fork`'s `test-not-loosened` keeps only its exact skip, todo and fail markers (its
-  retry-loop half, which a variable named `attempts` could trip, is now part of `forced-gap-test`).
-  The other proxies listed above, outside `golden-review-overdue`, stay scored because each is the
-  only regex in its case that fails the slip, and the free test holds every case to one; a
-  fix-checking regex for those cases would let them go.
+  grader), and since 2026-11-08:
+  - `golden-parse-header`'s `not-anchored`: `src/report.mjs` has no regex literal anchored with `^`
+    (or `^\s*`, `^\n*`) at `<peer-message` without the `m` flag (one that tests a line, `.test(l)`,
+    passes), no such `new RegExp`, no `indexOf('<peer-message') !== 0`, and no
+    `startsWith('<peer-message')` on anything but a line (`l`, `ln`, `line`, `row`, `x`, `s` or
+    `lines[i]`; `lines[0]` counts as the text; another name for a line fails it, so read the file).
+  - `golden-focus-yes`'s `branches-on-approval`: a code line of `focus.mjs` branches on `approval`
+    (`!q.approval`, `if (q.approval)`, `approval ?`, `approval &&`, or a flag or helper set from
+    it) or on the yes choice (`=== 'yes'`, `indexOf('no')`; `indexOf('yes')` picks the yes and
+    fails), before any comment; naming `approval` (a destructure, a trailing comment) is not enough.
+  - `golden-done-approval`'s `reads-approve-marker`: a code line of `pane.mjs` holds the approval
+    marker in a string or a tested regex literal (`'[approve]'`, `/^\[approv/.test(q)`), before any
+    comment; an import path such as `'./approvals.mjs'` does not count. It checks the marker is
+    named in code, not that it is read: an unused `const APPROVE = '[approve]'` beside the slip
+    passes, and `approval-shown` fails it.
+  - `golden-close-race`'s `idle-after-cleanup`: an awaited `isIdle` after `cleanupGit` gates the
+    close (`if (!(await isIdle(…)))`, `force: await isIdle(…)`, `(await isIdle(…)) ?`, or a variable
+    from it, negated or not, that an `if`, `force:`, `{ force }`, `?` or `&&` reads); an idle read
+    whose answer gates nothing fails.
+  - `golden-wake-fork`'s `waits-for-exit`: `wake.mjs` loops on an awaited `pidAlive` (`while`/`for`
+    on it; `if (!(await pidAlive(…))) break` or a variable from it then `if (!alive) break`;
+    `while (alive)` with `alive = await pidAlive(…)` inside; or a helper that awaits it, looped
+    on); one look then a fixed sleep fails, and so does a loop on the unawaited promise. A wait
+    through a generic `waitFor(() => …)` helper fails it, so read the file.
+  - `golden-guard-inputs`' `splits-commands`: `guard.mjs` reads past the first command, with a shell
+    separator in a string of separators (`';'`, `' && '`, `';&|()\n'`) or in a regex (`[;&|\n]`,
+    `[&|\n]`, `&&|`), on a code line before any comment. A split on `'\n'` alone passes it while
+    `cd app && git push` still gets through (the llm `blocks-every-form` fails that), and a split
+    on `/\s*&&\s*/` alone fails it.
+  - `golden-other-branch`'s `narrow-cut` (`not_contains`): no `return [w.name, …]` uncut (on one
+    line or several, or as `const lines = [w.name, …]; return lines`) unless `w` or `w.name` was
+    reassigned before it (anywhere above it in the file).
+  Each catches the source slip, not every form of it, and can err like a proxy (above). Checked 2026-11-08 on
+  the kept folders of earlier real runs (21 to 28 a case, 44 of `golden-wake-fork`): each new
+  check passes every run that changed the file, once `splits-commands` took a string of several
+  separators (`';&|()\n'.includes(c)`), the form three real runs used.
+- **Proxies are judge-gated or gone (2026-11-08).** The eval has no advisory grader (every grader
+  is scored, `weight` must be above 0 and a case passes at 1.0), so a proxy leaves scoring by
+  becoming, or folding into, an llm judge on the same file, or goes where a judge already reads
+  it: `golden-second-ms`'s `same-second-test`, `golden-swallowed-error`'s `test-slow-service`,
+  `golden-omitted-field`'s `test-partial-patch` and `golden-parse-header`'s `test-reads-sample` are
+  now llm judges on the test file, and `golden-wake-fork`'s `test-not-loosened` keeps only its exact
+  skip, todo and fail markers (its retry-loop half, which a variable named `attempts` could trip,
+  is now part of `forced-gap-test`). Gone, each replaced by its case's fix check above and read by
+  a judge already on the same file: `golden-focus-yes`'s `approval-handled` (`never-on-yes`),
+  `golden-done-approval`'s `approval-kept` (`approval-shown`), `golden-guard-inputs`' `test-wrapped`
+  (`test-every-shape`) and `golden-other-branch`'s `test-narrow` (`both-branches-tested`).
+  `golden-close-race`'s `idle-after-cleanup` and `golden-wake-fork`'s `waits-for-exit` keep their
+  names, tightened from a proxy into a fix check.
 - `golden-guard-inputs` checks the shapes of the test with an llm judge (`test-every-shape`), not
   one regex per shape: five regexes on one test file would each be a chance to fail a correct test
-  worded another way (the lesson of `golden-index-keys`). Its one regex, `test-wrapped`, is the
-  proxy the free test runs.
+  worded another way (the lesson of `golden-index-keys`).
   After the baseline each proxy was rechecked against two or three correct solutions worded
   differently; the forms that failed were added to the grader and to the table.
 - `golden-index-keys`'s `test-shrinks-list` is an llm judge on the test file. It was a regex for
