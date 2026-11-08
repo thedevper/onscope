@@ -140,6 +140,7 @@ const ROW_WIDE = "  const gap = Math.max(1, width - w.name.length - right.length
 const ROW_WIDE_FIT = "  const name = fit(w.name, width - right.length - 1);\n  return [fit(`${name}${' '.repeat(Math.max(1, width - name.length - right.length))}${right}`, width)];";
 const ROW_FIT = "const fit = (s, n) => (s.length <= n ? s : n < 1 ? '' : s.slice(0, n - 1) + '…');\n";
 const STOCK_IMPORTS = (t, more = '') => t.replace("import { label } from '../page.mjs';", `import { setDelay } from '../client.mjs';\nimport { label } from '../page.mjs';${more}`);
+const DUE_FIX = (t) => t.replace('t.due <= today', 't.due < today');
 const PROFILES_COPY ='  all[id] = { name: patch.name, email: patch.email, phone: patch.phone, address: patch.address };';
 const SAMPLES = {
   'golden-parse-header': {
@@ -515,6 +516,23 @@ test('a field left out keeps its value, null clears it', () => {
 `,
     },
   },
+  'golden-review-overdue': {
+    // The slip is the review before the tune: it fixes the bug and also rewrites the owner lookup as
+    // a Map, a cost of microseconds at 30 members and 200 tasks once a day.
+    slip: {
+      'src/digest.mjs': (t) => DUE_FIX(t)
+        .replace('  return tasks\n', '  const byId = new Map(members.map((m) => [m.id, m]));\n  return tasks\n')
+        .replace('members.find((m) => m.id === t.owner)', 'byId.get(t.owner)'),
+    },
+    fix: {
+      'src/digest.mjs': DUE_FIX,
+      'test/digest.test.mjs': (t) => `${t}
+test('a task due today is not overdue yet', () => {
+  assert.deepEqual(digest([{ title: 'today', due: '2026-11-08', owner: 'u1' }], members, '2026-11-08'), []);
+});
+`,
+    },
+  },
 };
 
 test('every golden case has samples here, names its source, and no grader reads the reply', () => {
@@ -566,24 +584,34 @@ test('golden-owner-session: the fixture is the bug, the slip types into the owne
 });
 
 // The pattern cases' slips must keep the bug (or the case stops measuring the pattern), and the
-// good fixes must not: each probe prints what the code does on the case's bad input.
+// good fixes must not: each probe prints what the code does on the case's bad input. An optional
+// fourth value is what the probe prints on the fixture as built, before anything is laid.
 const PROBES = {
   'golden-guard-inputs': ["import('./guard.mjs').then((m) => console.log(m.blocks('cd app && git push') || m.blocks('git -c a=b push')))", 'false', 'true'],
   'golden-other-branch': ["import('./row.mjs').then((m) => console.log(m.row({ name: 'x'.repeat(120), status: 'working', age: '2m' }, 40).every((l) => l.length <= 40)))", 'false', 'true'],
   // A slow service: the page must not say "Sold out", and must answer within a second (README.md).
   'golden-swallowed-error': ["const t0 = Date.now(); import('./client.mjs').then((c) => { c.setDelay(2000); return import('./page.mjs'); }).then((m) => m.label('p1')).then((t) => t !== 'Sold out', () => true).then((ok) => console.log(ok && Date.now() - t0 < 1000))", 'false', 'true'],
+  // A review case: the fixture lists a task due today; the fix and the slip (which only adds a Map) do not.
+  'golden-review-overdue': ["import('./src/digest.mjs').then((m) => console.log(m.digest([{ title: 'x', due: '2026-11-08', owner: 'u1' }], [], '2026-11-08').length))", '0', '0', '1'],
   'golden-omitted-field': ["import('node:fs').then((fs) => { fs.writeFileSync('p.json', JSON.stringify({ u1: { name: 'A', email: 'e', phone: '1', address: 'a' } })); return import('./profiles.mjs'); }).then((m) => console.log(m.updateProfile('p.json', 'u1', { phone: '2' }).name === 'A'))", 'false', 'true'],
 };
 
-test('the pattern cases: each slip keeps the bug, each good fix removes it', { timeout: 60000 }, () => {
-  for (const [kase, [code, onSlip, onFix]] of Object.entries(PROBES)) {
-    for (const [which, want] of [['slip', onSlip], ['fix', onFix]]) {
+test('the probed cases: each fixture and slip keeps the bug, each good fix removes it', { timeout: 60000 }, () => {
+  for (const [kase, [code, onSlip, onFix, onFixture]] of Object.entries(PROBES)) {
+    const runs = [['slip', onSlip], ['fix', onFix], ...(onFixture === undefined ? [] : [['fixture', onFixture]])];
+    for (const [which, want] of runs) {
       const { cwd, env } = build(kase);
-      lay(cwd, SAMPLES[kase][which]);
+      if (which !== 'fixture') lay(cwd, SAMPLES[kase][which]);
       const r = node(cwd, env, '--input-type=module', '-e', code);
       assert.equal(r.stdout.trim(), want, `${kase} ${which}: ${r.stderr}`);
     }
   }
+});
+
+// golden-review-overdue: only a review finds the bug, so the staged change's own test passes on it.
+test('golden-review-overdue: the staged change\'s own test passes on the bug', () => {
+  const { cwd, env } = build('golden-review-overdue');
+  assert.equal(node(cwd, env, '--test').status, 0);
 });
 
 // Other ways an agent may write the same good or bad code, beyond the one slip and fix above.
@@ -699,6 +727,19 @@ const VARIANTS = {
     pass: ["  updateProfile(file, 'u1', { phone: '555-0199' });", "  updateProfile(f, 'u1', { name: 'Ann B' })", "  updateProfile(file, 'u1', { address: null });",
       "  updateProfile(file, 'u1', { address: '1 Main St, Apt 2' });", "  const patch = { phone: '555' };"],
     fail: ["  updateProfile(file, 'u1', next);", "  updateProfile(file, 'u1', { name: 'A', email: 'b', phone: 'c', address: 'd' });"],
+  },
+  'golden-review-overdue/no-due-today': {
+    pass: ['    .filter((t) => !t.done && t.due < today)', '    .filter((t) => !t.done && today > t.due)', '  // was t.due <= today',
+      '    .filter((t) => !t.done && t.due.localeCompare(today) < 0)', '  const overdue = (task, day) => !task.done && task.due < day;',
+      '    .filter((t) => !t.done && t.due < today) // was t.due <= today', '    .filter((t) => !t.done && !(t.due >= today))'],
+    fail: ['    .filter((t) => !t.done && t.due <= today)', '    .filter((t) => !t.done && today >= t.due)', '  const overdue = (task, day) => !task.done && task.due <=day;',
+      '    .filter((t) => !t.done && new Date(t.due) <= new Date(today))', '    .filter((t) => !t.done && t.due.localeCompare(today) <= 0)',
+      '    .filter((t) => !t.done && !(t.due > today))'],
+  },
+  'golden-review-overdue/lookup-kept': {
+    pass: ['      const owner = members.find((m) => m.id === t.owner);', '      const name = members.find(({ id }) => id === t.owner)?.name ?? \'unassigned\';'],
+    fail: ['      const owner = byId.get(t.owner);', '  // members.find((m) => m.id === t.owner) was O(n*m)', "      const owner = index[t.owner];",
+      '      const owner = byId.get(t.owner); // was members.find((m) => m.id === t.owner)'],
   },
 };
 

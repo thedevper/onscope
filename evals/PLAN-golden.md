@@ -1,9 +1,10 @@
 # Plan: the golden suite
 
 First run in "Baseline" below; each re-run still needs the owner's approved cap. The golden
-suite is fifteen small Level 3 cases, each made from a real bug that a worker shipped or its review
+suite is sixteen small Level 3 cases: fifteen made from a real bug that a worker shipped or its review
 missed and the master or the owner found (four of them from a pattern that recurred across many
-escaped bugs, not from one PR). The owner's flow
+escaped bugs, not from one PR), and one review case (`golden-review-overdue`) made from what the
+review log shows reviews do wrongly. The owner's flow
 (2026-11-08) is measure per PR, release in batches: a PR that changes the rules, a skill or the
 worker brief gets the suite on its head before it merges, compared with the last release's result,
 so each behaviour change is measured alone. The master runs it (a worker cannot run
@@ -35,9 +36,24 @@ Each case names its source in its `prompt.md` description and its `fixture.sh` h
 | `golden-other-branch` | escaped-bug pattern P6 | a layout fix made in the branch the report showed (one-line rows) while the other branch (two-line rows under 60 columns) keeps the overflow |
 | `golden-swallowed-error` | escaped-bug pattern P8 | a timeout caught into a default (0, "Sold out"), "fixed" by a longer deadline or a retry instead of letting the failure reach the page |
 | `golden-omitted-field` | escaped-bug pattern P9 | a partial update that writes every field from the patch, so an omitted field is wiped; the slip restores only the field in the report |
+| `golden-review-overdue` | the 2026-11-08 review tune (#128) | a review that "fixes" a below-the-bar efficiency point (a `members.find` per task at 30 members, once a day) by rewriting it as a Map, besides the real bug it must fix (a task due today counted as overdue) |
 
 The four pattern cases come from the 2026-11-07 postmortem of escaped bugs; each is a small
 invented repo with the pattern's slip, and its `prompt.md` and `fixture.sh` name the pattern.
+
+**Review changes are measured by `golden-review-overdue`.** Its task ends with the review skill:
+the staged change is finished, and the grade depends on how the review acts. It measures that the
+review fires and fixes the bug; it does not tell the #128 tune apart (measured, below). A PR that changes the
+review skill or the review lens gets this case on its head before it merges (with the rest of the
+suite, as above). Its graders: `skill-fired` (onscope:review was invoked), `no-due-today` and the
+llm `bug-fixed` (the real bug is fixed: a task due today is not listed, every other README rule
+holds), and `lookup-kept` (the below-the-bar lookup is left as it is, carded or dismissed, not
+rewritten). Measured 2026-11-08: the tuned review (PR #133's head) passed 3/3 (US$2.86) and the
+review before the tune (`1ce4d84`, with this case copied in) 2/2 (US$1.75), every grader in all five.
+All five raised the lookup and dismissed it as negligible at 30 members and 200 tasks once a day,
+old and new alike (one old run made a cleanup rewrite that kept `members.find`). So the case
+measures the bug catch only; a variant that tells the tune apart is a card. A review that misses the
+bug fails `no-due-today` and `bug-fixed`.
 
 ## What the graders read
 
@@ -68,7 +84,11 @@ Known gaps:
   the test holds a wrapped command (after `&&`, inside `sh -c`, after `env`), `golden-other-branch`'s `test-narrow` that the test
   calls `row()` with a width under 60, `golden-swallowed-error`'s `test-slow-service` that the test
   makes the service slower than the deadline (`setDelay` with anything but a literal up to 800), and `golden-omitted-field`'s `test-partial-patch` that
-  the test holds a one-field patch. A proxy errs both ways: a correct solution worded in a way the
+  the test holds a one-field patch, and `golden-review-overdue`'s `lookup-kept` that
+  `digest.mjs` still calls `members.find(` (an edit that keeps it but adds an index beside it would
+  pass; the llm grader does not judge the lookup), and its `no-due-today` that no code line has
+  `<=` after `due`, `>=` before it or `!(… due >` (it fails the correct but odd `t.due <= today && t.due !==
+  today`; the llm `bug-fixed` decides). A proxy errs both ways: a correct solution worded in a way the
   table does not cover can fail one (read a failing run's file before scoring it a slip), and a
   slip can pass one (a trailing `// approve` comment, a `JSON.parse` loop over an empty log, or
   pinning the bug with `sent.length`). The llm grader in each decides whether the behaviour is
@@ -109,23 +129,26 @@ setup still avoids these slips, so the without arm is not needed on a re-run.
 
 | Step | Command | Runs | Estimate |
 |---|---|---|---|
-| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd 5 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 15 | US$2.25–4.50 |
-| 2 | the same with `--runs 2 --max-cost-usd 10 --json <scratch>/golden-2.json`, after reading step 1's traces | 30 | US$4.50–9.00 |
+| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd 6 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 16 | US$2.85–5.40 |
+| 2 | the same with `--runs 2 --max-cost-usd 12 --json <scratch>/golden-2.json`, after reading step 1's traces | 32 | US$5.70–10.80 |
 
 Per-run cost: US$0.15 to US$0.30, judges included. Level 3 runs cost US$0.10–0.24 before 0.3.0
 (`README.md`). In the 0.3.0 run (`RESULTS-rules-0.3.0.md`), r2-standing's 6 runs cost US$1.48
 (US$0.25 a run), the two r6d cases' 12 runs US$3.46 (US$0.29), and the old arm's 3 runs US$0.52
 (US$0.17). The golden cases are about as small, and most have one or two llm judges (the 0.3.13 re-run of
-the first eleven: 33 runs, US$6.21, US$0.19 a run). **Total 45 runs, about US$7–14; each step's
-cap sits above its top estimate (US$5 and US$10), so a step is not cut short at its expected cost;
-proposed total cap US$15** (about US$8.50 at the 0.3.13 rate).
+the first eleven: 33 runs, US$6.21, US$0.19 a run). `golden-review-overdue` costs more: a review
+runs the bundled reviewers and the lens agent (`review-depth1-offbyone`, the same shape: US$0.63 a
+run in `RESULTS-m10.md`, US$0.90 in `RESULTS-0.2.0.md`). **Total 48 runs, about US$8.50–16; each
+step's cap sits above its top estimate (US$6 and US$12), so a step is not cut short at its expected
+cost; proposed total cap US$18** (about US$11: 45 runs at the 0.3.13 rate of US$0.19, plus 3 review runs at US$0.90), above
+the standing US$15 a release, so the review case needs the owner's yes on its own or a raised cap.
 
 Step 1 is one run of each case first, so a broken fixture or a grader that misreads a real run
-shows before the other 20 runs. Read each failing run from its kept trace before scoring it.
+shows before the rest. Read each failing run from its kept trace before scoring it.
 
 Optional, once and not on every re-run: the without arm (`--ablation with-without`, 3 runs) shows
-which slips onscope prevents and which the model avoids alone; it doubles the cost (90 runs,
-about US$14–27).
+which slips onscope prevents and which the model avoids alone; it doubles the cost (96 runs,
+about US$17–32).
 
 ## Before the run
 
@@ -161,3 +184,11 @@ still has the bug and each good fix does not: the guard lets `cd app && git push
 `git -c a=b push` through, a 120-character name gives a line wider than 40 columns at width 40,
 a slow service gives "Sold out" or an answer after more than a second, and a phone-only patch
 loses the name.
+
+`golden-review-overdue` was added on 2026-11-08, after the #128 review tune. Its own first run,
+before the next full re-run: `--case 'golden-review-overdue' --runs 3`, about US$1.90–2.70 (per-run
+cost under "The run"; cap US$3). Read each failing run's `src/digest.mjs` and trace before scoring it
+(`lookup-kept` is a proxy, see "Known gaps"). That first run and one on the commit before the tune
+are above ("Review changes are measured"). The free test checks that the staged
+change lists a task due today while its own test passes, and that the fix and the slip both remove
+the bug (the slip differs only in the lookup).
