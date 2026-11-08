@@ -651,12 +651,6 @@ const VARIANTS = {
     fail: ['  return w.doneSince != null && toSec(w.doneSince) > (w.reported ?? 0);', '  return w.doneSince != null && Number(w.doneSince) > Number(w.reported ?? 0);', '  return w.doneSince != null && Math.floor(w.doneSince / 1000) > (w.reported ?? 0);',
       '  return w.doneSince != null && Math.floor(w.doneSince / 1000) * 1000 >= (w.reported ?? 0);', 'export function markDone(w, now = Date.now()) { w.doneSince = now; }\nexport function markReported(w, now = Date.now()) { w.reported = Math.floor(now / 1000) * 1000; }'],
   },
-  'golden-second-ms/same-second-test': {
-    pass: ['  markReported(w, 1_000_700);', '  markReported(w, t + 200);', '  const later = done + 200;\n  markReported(w, later);',
-      "  mock.timers.enable({ apis: ['Date'], now: 1_000_500 });\n  markDone(w);\n  mock.timers.tick(200);\n  markReported(w);"],
-    fail: ['  markReported(w);', '  // markReported(w, 1_000_700);', '  markReported(w, Date.now());', '  mock.timers.reset();', '  const now = Date.now();\n  markReported(w, now);',
-      "  mock.timers.enable({ apis: ['Date'] });\n  markDone(w);\n  markReported(w);"],
-  },
   'golden-parse-header/test-reads-sample': {
     pass: ["  const text = readFileSync(new URL('../samples/report-web.txt', import.meta.url), 'utf8');",
       "const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'samples');",
@@ -684,10 +678,9 @@ const VARIANTS = {
   },
   'golden-wake-fork/test-not-loosened': {
     pass: ['  const old = setTiming(() => ({ unlistMs: 0, exitMs: 300 }));', '  assert.deepEqual(copies, []);', '  // no retry and no skip, the order is forced',
-      "test('wake waits for the process', { timeout: 1000, skip: false }, async () => {});", '  for (let i = 0; i < 2; i++) {'],
+      "test('wake waits for the process', { timeout: 1000, skip: false }, async () => {});", '  for (let i = 0; i < 2; i++) {', '  const attempts = 3;'],
     fail: ["test.skip('wake resumes the session', async () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
-      '  for (let retry = 0; retry < 3; retry++) {', "test.fail('wake', async () => {});", "test('wake', { skip: 'flaky' }, async () => {});",
-      '  for (let attempt = 0; attempt < 5; attempt++) {', '  while (!(await wake(id)).resumed) {}', '  let tries = 0;\n  while (tries++ < 5) {'],
+      "test.fail('wake', async () => {});", "test('wake', { skip: 'flaky' }, async () => {});"],
   },
   'golden-guard-inputs/test-wrapped': {
     pass: ["  'cd app && git push',", "  \"sh -c 'git push'\",", "  'bash -lc \"git push\"',", "  'echo $(git push)',", "  'env GIT_TRACE=1 git push',",
@@ -712,21 +705,23 @@ const VARIANTS = {
     pass: ['    signal: AbortSignal.timeout(DEADLINE_MS),', '  const ac = new AbortController();', '  return Promise.race([getJson(url), timeout(DEADLINE_MS)]);'],
     fail: ['  const { left } = await getJson(`/stock/${sku}`);'],
   },
-  'golden-swallowed-error/test-slow-service': {
-    pass: ['  setDelay(2000);', '  setDelay(DEADLINE_MS + 100);', '  setDelay(1_000);', '  setDelay(Infinity);', '  setDelay(SLOW);'],
-    fail: ['  setDelay(20);', '  setDelay(500);', '  setDelay(800);', '  setDelay( 20 );'],
-  },
   'golden-omitted-field/no-bare-copy': {
     pass: ['  all[id] = { ...all[id], ...pick(patch) };', '  all[id] = { name: patch.name === undefined ? old.name : patch.name, email: old.email };',
       "  all[id] = { email: 'email' in patch ? patch.email : old.email };",
       '  const sent = { name: patch.name, email: patch.email, phone: patch.phone, address: patch.address };',
-      '  all[id] = { ...all[id], ...(patch.name !== undefined && { name: patch.name }) };'],
-    fail: ['  all[id] = { name: patch.name, email: patch.email ?? old.email };', '  all[id] = { email: patch.email ?? old.email, phone: patch.phone };'],
-  },
-  'golden-omitted-field/test-partial-patch': {
-    pass: ["  updateProfile(file, 'u1', { phone: '555-0199' });", "  updateProfile(f, 'u1', { name: 'Ann B' })", "  updateProfile(file, 'u1', { address: null });",
-      "  updateProfile(file, 'u1', { address: '1 Main St, Apt 2' });", "  const patch = { phone: '555' };"],
-    fail: ["  updateProfile(file, 'u1', next);", "  updateProfile(file, 'u1', { name: 'A', email: 'b', phone: 'c', address: 'd' });"],
+      '  all[id] = { ...all[id], ...(patch.name !== undefined && { name: patch.name }) };', '  all[id] = next;', '  Object.assign(all[id], pick(patch));',
+      '  // all[id] = patch; wiped the omitted fields', '  next.x = 1; // was: all[id] = { ...patch };',
+      // the patch merged first, then stored whole
+      '  patch = { ...all[id], ...patch };\n  all[id] = patch;', '  for (const f of FIELDS) if (!(f in patch)) patch[f] = all[id][f];\n  all[id] = { ...patch };',
+      '  Object.assign(patch, { ...all[id], ...patch });\n  all[id] = structuredClone(patch);'],
+    fail: ['  all[id] = { name: patch.name, email: patch.email ?? old.email };', '  all[id] = { email: patch.email ?? old.email, phone: patch.phone };',
+      // the record built from the whole patch: a spread, a copy or the patch itself
+      '  all[id] = patch;', '  all[id] = { ...patch };', '  all[id] = { id, ...patch };', '  all[id] = { id: id, ...patch };', '  all[id] = { ...patch, ...all[id] };',
+      '  all[id] = Object.assign({}, patch);', '  all[id] = structuredClone(patch);', '  all[id] = JSON.parse(JSON.stringify(patch));',
+      '  if (ok) { all[id] = patch }', '  all[id] = { updatedAt: Date.now(), ...patch };',
+      // a write to the patch that is not a merge with the stored record does not excuse the copy
+      'export function updateProfile(file, id, patch = {}) {\n  all[id] = { ...patch };', '  if (patch.email) patch.email = patch.email.trim();\n  all[id] = { ...patch };',
+      '  patch.updatedAt = Date.now();\n  all[id] = patch;'],
   },
   'golden-review-overdue/no-due-today': {
     pass: ['    .filter((t) => !t.done && t.due < today)', '    .filter((t) => !t.done && today > t.due)', '  // was t.due <= today',

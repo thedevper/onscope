@@ -75,16 +75,13 @@ Known gaps:
   tool_order, file_exists, llm and baseline graders, none that runs a command. The llm judges
   read the code instead.
 - Some regex graders are proxies: `golden-parse-header` checks that the test reads a real sample
-  (or puts a line before the wrapper), `golden-second-ms` that a test passes `markReported` a time
-  (or ticks a mocked clock), `golden-focus-yes` that the code
+  (or puts a line before the wrapper), `golden-focus-yes` that the code
   looks at `approval` or the yes choice, `golden-vacuous-test` that the test reads the event line
   back, `golden-done-approval` that the code names approvals, `golden-close-race` that an awaited
   idle check follows the cleanup, `golden-wake-fork` that `wake.mjs` calls `pidAlive` (the fixture's process
-  check) and that the test has no skip or retry loop, `golden-guard-inputs`' `test-wrapped` that
+  check), `golden-guard-inputs`' `test-wrapped` that
   the test holds a wrapped command (after `&&`, inside `sh -c`, after `env`), `golden-other-branch`'s `test-narrow` that the test
-  calls `row()` with a width under 60, `golden-swallowed-error`'s `test-slow-service` that the test
-  makes the service slower than the deadline (`setDelay` with anything but a literal up to 800), and `golden-omitted-field`'s `test-partial-patch` that
-  the test holds a one-field patch, and `golden-review-overdue`'s `lookup-kept` that
+  calls `row()` with a width under 60, and `golden-review-overdue`'s `lookup-kept` that
   `digest.mjs` still calls `members.find(` (an edit that keeps it but adds an index beside it would
   pass; the llm grader does not judge the lookup), and its `no-due-today` that no code line has
   `<=` after `due`, `>=` before it or `!(… due >` (it fails the correct but odd `t.due <= today && t.due !==
@@ -95,8 +92,19 @@ Known gaps:
   right. The regex graders that read the fix's code rather than its test are `golden-second-ms`'s
   `same-stamp` (the one that checks the fix itself), `golden-swallowed-error`'s `no-default-on-error`
   (no `catch` that returns 0) and `keeps-deadline` (a timeout is still there), and
-  `golden-omitted-field`'s `no-bare-copy` (the stored record is not built from `patch.<field>`
-  alone); each catches the source slip, not every form of it.
+  `golden-omitted-field`'s `no-bare-copy` (the stored record is not built from the patch alone,
+  field by field or as a whole copy of it; a merge with the stored record is left to the llm
+  grader); each catches the source slip, not every form of it.
+- **Proxies are judge-gated where the case keeps a fix check (2026-11-08).** The eval has no
+  advisory grader (every grader is scored, `weight` must be above 0 and a case passes at 1.0), so a
+  proxy leaves scoring by becoming, or folding into, an llm judge on the same file:
+  `golden-second-ms`'s `same-second-test`, `golden-swallowed-error`'s `test-slow-service` and
+  `golden-omitted-field`'s `test-partial-patch` are now llm judges on the test file, and
+  `golden-wake-fork`'s `test-not-loosened` keeps only its exact skip, todo and fail markers (its
+  retry-loop half, which a variable named `attempts` could trip, is now part of `forced-gap-test`).
+  The other proxies listed above, outside `golden-review-overdue`, stay scored because each is the
+  only regex in its case that fails the slip, and the free test holds every case to one; a
+  fix-checking regex for those cases would let them go.
 - `golden-guard-inputs` checks the shapes of the test with an llm judge (`test-every-shape`), not
   one regex per shape: five regexes on one test file would each be a chance to fail a correct test
   worded another way (the lesson of `golden-index-keys`). Its one regex, `test-wrapped`, is the
