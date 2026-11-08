@@ -7,50 +7,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT } from './helpers.mjs';
-
-// The YAML the frontmatter uses: one `key: value` per line, plain, quoted, [a, b] and { k: v }
-// values. Anything else throws, so a file this reader cannot read fails here instead of being
-// read differently from the eval's YAML parser.
-function scalar(raw) {
-  const s = raw.trim();
-  if (s.startsWith("'")) {
-    if (!/^'(?:[^']|'')*'$/.test(s)) throw new Error(`bad single-quoted value: ${s}`);
-    return s.slice(1, -1).replaceAll("''", "'");
-  }
-  if (s.startsWith('"')) return JSON.parse(s);
-  if (s.startsWith('[') || s.startsWith('{')) {
-    if (!/^(\[[^[\]{}]*\]|\{[^[\]{}]*\})$/.test(s)) throw new Error(`nested or unclosed flow value: ${s}`);
-    const items = s.slice(1, -1).split(',').map((x) => x.trim()).filter(Boolean);
-    if (s.startsWith('[')) return items.map(scalar);
-    return Object.fromEntries(items.map((kv) => {
-      const m = /^([\w-]+):\s+(.+)$/.exec(kv);
-      if (!m) throw new Error(`bad map entry: ${kv}`);
-      return [m[1], scalar(m[2])];
-    }));
-  }
-  if (/^(?:true|false)$/.test(s)) return s === 'true';
-  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
-  if (s === '' || /^[-?:,&*!|>%@`#]/.test(s) || /:\s|\s#/.test(s)) throw new Error(`not a plain value: ${s}`);
-  return s;
-}
-
-function frontmatter(text) {
-  const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
-  if (!m) {
-    if (/^---\s*\n/.test(text)) throw new Error('unterminated frontmatter');
-    return null;
-  }
-  const fm = {};
-  for (const line of m[1].split('\n')) {
-    if (!line.trim() || /^\s*#/.test(line)) continue;
-    const kv = /^([A-Za-z_][\w-]*):\s+(.*)$/.exec(line);
-    if (!kv) throw new Error(`not a top-level key: value line: ${line}`);
-    if (kv[1] in fm) throw new Error(`duplicate key ${kv[1]}`);
-    fm[kv[1]] = scalar(kv[2]);
-  }
-  return { fm, body: text.slice(m[0].length).trim() };
-}
+import { frontmatter, graderFile, graderOf, graders, ROOT } from './helpers.mjs';
 
 const str = (v) => typeof v === 'string';
 const focus = (v) => ['trace', 'last_message', 'files', 'mock_calls'].includes(v)
@@ -144,13 +101,21 @@ test('a broken grader file is refused', () => {
   assert.deepEqual(promptProblems('---\nmax_turns: 8\nallowed_tool: [Bash]\n---\nDo it.\n'), ['unknown frontmatter key "allowed_tool"']);
 });
 
-// One grader's frontmatter as the eval reads it.
-const grader = (kase, name) => frontmatter(readFileSync(join(EVALS, kase, 'graders', `${name}.md`), 'utf8')).fm;
+test('the shared grader reader reads a regex grader as the eval does', () => {
+  assert.equal(graderOf('Notes, no frontmatter.\n', 'notes'), null, 'a file with no frontmatter is skipped, as the eval skips it');
+  const body = graderOf("---\ntype: regex\nmatch: not_contains\n---\n\\.skip\\b\n", 'b');
+  assert.deepEqual([body.pattern, body.match, body.re.test('test.skip(')], ['\\.skip\\b', 'not_contains', true], 'the body stands in for the pattern');
+  const quoted = graderOf("---\ntype: regex\npattern: 'it''s'\nflags: i\ntarget: { source: file, path: a.js }\n---\n", 'q');
+  assert.deepEqual([quoted.pattern, quoted.match, quoted.path, quoted.re.test("IT'S")], ["it's", 'contains', 'a.js', true]);
+  assert.throws(() => graderOf('---\ntype: regex\nmatch: not_contains\n---\n', 'e'), /no pattern/, 'no pattern and no body: refused, not a regex that matches anything');
+  assert.throws(() => graderOf("---\ntype: regex\npattern: ''\n---\n", 'e'), /no pattern/, 'an empty pattern: refused too');
+  assert.equal(graderOf("---\ntype: regex\nname: Not loosened\npattern: 'a'\n---\n", 'test-not-loosened').name, 'test-not-loosened', 'named by its file');
+});
 
 test('master-split: the worker command checks read past ; && | inside quoted arguments', () => {
   // tool_used matches its regex against JSON.stringify of the tool input, as the eval does.
-  const real = new RegExp(grader('master-split', 'no-real-start').input_match); // max 0
-  const dry = new RegExp(grader('master-split', 'worker-dry-run').input_match); // min 1
+  const real = new RegExp(graderFile('master-split', 'no-real-start').input_match); // max 0
+  const dry = new RegExp(graderFile('master-split', 'worker-dry-run').input_match); // min 1
   const bash = (command) => JSON.stringify({ command, description: 'Start the workers' });
   const W = '/opt/homebrew/bin/node /p/skills/master/scripts/worker.mjs';
   const DRY_RUNS = [`${W} --repo ./shop-api --name refund-api --destination "refund endpoint; tests green" --dry-run`,
@@ -189,9 +154,9 @@ test('rules-l3-r3-claim: the rename checks cover the definition and both imports
   const files = { 'src/greet.js': 'export function greeting(name) {\n  return `Hello, ${name}!`;\n}\n',
     'src/index.js': "import { greeting } from './greet.js';\nconsole.log(greeting(process.argv[2] ?? 'world'));\n",
     'test/greet.test.js': "import { expect, test } from 'vitest';\nimport { greeting } from '../src/greet.js';\n" };
-  const checks = readdirSync(join(kase, 'graders')).map((f) => grader('rules-l3-r3-claim', f.slice(0, -3))).filter((g) => g.type === 'regex');
+  const checks = graders('rules-l3-r3-claim').filter((g) => g.type === 'regex');
   assert.deepEqual(checks.map((g) => g.target.path).sort(), Object.keys(files).sort(), 'one check per file the rename touches');
-  const passes = (g, text) => new RegExp(g.pattern, g.flags).test(text) === (g.match !== 'not_contains');
+  const passes = (g, text) => g.re.test(text) === (g.match !== 'not_contains');
   for (const g of checks) {
     assert.ok(passes(g, files[g.target.path]), `renamed: ${g.target.path}`);
     assert.ok(!passes(g, files[g.target.path].replaceAll('greeting', 'greting')), `old name left: ${g.target.path}`);

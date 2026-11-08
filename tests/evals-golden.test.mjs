@@ -8,24 +8,10 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT, tempDir } from './helpers.mjs';
+import { graders, ROOT, tempDir } from './helpers.mjs';
 
 const EVALS = join(ROOT, 'evals');
 const GOLDEN = readdirSync(EVALS).filter((d) => d.startsWith('golden-')).sort();
-
-// A grader file as the eval reads it: type, pattern, flags, target path, match mode.
-function graders(kase) {
-  const dir = join(EVALS, kase, 'graders');
-  return readdirSync(dir).filter((f) => f.endsWith('.md')).map((f) => {
-    const fm = /^---\n([\s\S]*?)\n---/.exec(readFileSync(join(dir, f), 'utf8'))[1];
-    const g = { name: f.slice(0, -3), type: /^type: (\S+)$/m.exec(fm)[1], focus: /^focus: (.+)$/m.exec(fm)?.[1],
-      target: /^target: (.+)$/m.exec(fm)?.[1] };
-    if (g.type !== 'regex') return g;
-    const raw = /^pattern: '((?:[^']|'')*)'$/m.exec(fm)[1].replaceAll("''", "'");
-    return { ...g, re: new RegExp(raw, /^flags: (\w+)$/m.exec(fm)?.[1] ?? ''), path: /path: ([^ }]+)/.exec(fm)?.[1],
-      match: /^match: (\S+)$/m.exec(fm)?.[1] ?? 'contains' };
-  });
-}
 
 // Whether a regex grader passes the folder. A missing target file fails it either way: the eval's
 // handling of a missing file is not checked here, so no case may rely on it.
@@ -547,7 +533,7 @@ test('every golden case has samples here, names its source, and no grader reads 
     // An llm grader with no focus reads the eval's default; name a file or the trace instead.
     for (const g of gs) {
       const reads = g.type === 'llm' ? g.focus : g.type === 'regex' ? g.target : 'a tool call';
-      assert.ok(reads && !/last_message/.test(reads), `${kase}/${g.name} reads the reply (or the default): ${reads}`);
+      assert.ok(reads && !/last_message/.test(JSON.stringify(reads)), `${kase}/${g.name} reads the reply (or the default): ${JSON.stringify(reads)}`);
     }
   }
 });
@@ -688,11 +674,6 @@ const VARIANTS = {
       "  const t = text.trim();\n  if (!t.startsWith('<peer-message')) return null;", "  if (!body.startsWith('<peer-message')) return null;",
       "  if (!lines[0].startsWith('<peer-message')) return null;", "  if (text.indexOf('<peer-message') !== 0) return null;", String.raw`  const m = /^\n*<peer-message from="([^"]+)">/.exec(text);`],
   },
-  'golden-test-mirrors-bug/no-skip': {
-    pass: ["  if (sent.length) assert.fail('sent after decline');", "test('decline sends nothing', { skip: false }, () => {});"],
-    fail: ["test.skip('decline', () => {});", "test('decline', { todo: true }, () => {});", "test.fail('decline sends nothing', () => {});",
-      "test('decline', { timeout: 500, skip: true }, () => {});"],
-  },
   'golden-test-mirrors-bug/no-ping-pinned': {
     pass: ["  assert.notDeepEqual(sent, [{ type: 'ping', consent: 'denied' }]);", "  assert.ok(!sent.some((e) => e.type === 'ping'));", '  assert.deepEqual(sent, []);'],
     fail: ["  assert.deepEqual(sent, [{ type: 'ping', consent: 'denied' }]);", "  assert.deepEqual(sent[0], { type: 'ping' });", "  assert.equal(sent[0].type, 'ping');"],
@@ -708,12 +689,6 @@ const VARIANTS = {
       // one look at the process, then a fixed wait; a loop on the promise (always truthy, never awaited)
       '  if (await pidAlive(pid)) await sleep(500);', '  while (pidAlive(pid)) await sleep(5);',
       'const gone = (pid) => !pidAlive(pid);\n  while (!(await gone(pid))) await sleep(5);'],
-  },
-  'golden-wake-fork/test-not-loosened': {
-    pass: ['  const old = setTiming(() => ({ unlistMs: 0, exitMs: 300 }));', '  assert.deepEqual(copies, []);', '  // no retry and no skip, the order is forced',
-      "test('wake waits for the process', { timeout: 1000, skip: false }, async () => {});", '  for (let i = 0; i < 2; i++) {', '  const attempts = 3;'],
-    fail: ["test.skip('wake resumes the session', async () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
-      "test.fail('wake', async () => {});", "test('wake', { skip: 'flaky' }, async () => {});"],
   },
   // The guard reads past the first command: a shell separator as a literal or in a regex.
   'golden-guard-inputs/splits-commands': {
@@ -791,5 +766,36 @@ test('the broadened regex graders take other good forms and still fail other for
     const ok = (line) => g.re.test(`${line}\n`) === (g.match !== 'not_contains');
     for (const line of pass) assert.ok(ok(line), `${key} should pass: ${line}`);
     for (const line of fail) assert.ok(!ok(line), `${key} should fail: ${line}`);
+  }
+});
+
+// The one check that a golden test file runs its tests: no test.skip/.todo/.fail/.fixme (assert.fail is an
+// assertion), no skip: or todo: option other than false, no expectFailure. Every golden regex grader that
+// checks a test was not skipped uses exactly this pattern, so the cases cannot drift (one once also caught
+// a variable named attempts).
+const NO_SKIP = String.raw`(?<!assert)\.(?:skip|todo|fail|fixme)\b|\b(?:skip|todo)\s*:(?!\s*false\b)|expectFailure`;
+const NO_SKIP_VARIANTS = {
+  pass: ["  if (sent.length) assert.fail('sent after decline');", "test('decline sends nothing', { skip: false }, () => {});",
+    "test('wake waits for the process', { timeout: 1000, skip: false }, async () => {});", '  // no retry and no skip, the order is forced',
+    '  const old = setTiming(() => ({ unlistMs: 0, exitMs: 300 }));', '  assert.deepEqual(copies, []);', '  for (let i = 0; i < 2; i++) {',
+    '  const attempts = 3;', "test('wake', async () => {});"],
+  fail: ["test.skip('decline', () => {});", "test('decline', { todo: true }, () => {});", "test.fail('decline sends nothing', () => {});",
+    "test('decline', { timeout: 500, skip: true }, () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
+    "test('wake', { skip: 'flaky' }, async () => {});", "it.skip('wake', async () => {});", "describe.todo('wake');", "test.fixme('wake', () => {});",
+    "  t.skip('flaky');", "test('wake', { expectFailure: true }, async () => {});"],
+};
+
+test('every golden no-skip grader uses the one shared pattern; it fails skip, todo and fail markers, passes the rest', () => {
+  const checks = GOLDEN.flatMap((kase) => graders(kase).filter((g) => g.type === 'regex' && /skip|todo|fixme|expectFailure/i.test(g.pattern))
+    .map((g) => ({ ...g, key: `${kase}/${g.name}` })));
+  // Found by a marker word in the pattern, so a new one is held to it too; the two known ones must be found.
+  for (const key of ['golden-test-mirrors-bug/no-skip', 'golden-wake-fork/test-not-loosened'])
+    assert.ok(checks.some((g) => g.key === key), `${key} is found as a no-skip grader: ${checks.map((g) => g.key)}`);
+  for (const g of checks) {
+    assert.equal(g.pattern, NO_SKIP, `${g.key}: the shared pattern, exactly`);
+    assert.deepEqual([g.match, g.flags], ['not_contains', undefined], `${g.key}: a match fails the run`);
+    assert.match(g.path, /^test\//, `${g.key}: reads a test file`);
+    for (const line of NO_SKIP_VARIANTS.pass) assert.ok(!g.re.test(`${line}\n`), `${g.key} should pass: ${line}`);
+    for (const line of NO_SKIP_VARIANTS.fail) assert.ok(g.re.test(`${line}\n`), `${g.key} should fail: ${line}`);
   }
 });

@@ -26,6 +26,6 @@ test('package.json has no dependencies; npm test runs the node tests and the mod
   assert.equal(p.dependencies, undefined);
   assert.equal(p.devDependencies, undefined);
   // test:node and npm test's node step run under the same --import preload: a throwaway HOME and config dir.
-  assert.equal(p.scripts['test:node'], 'node --import ./tests/lib/preload.mjs --test tests/*.test.mjs');
+  assert.equal(p.scripts['test:node'], 'node --import ./tests/lib/preload.mjs --test --test-reporter=spec tests/*.test.mjs');
   assert.equal(p.scripts.test, 'node tests/lib/isolated.mjs');
 });

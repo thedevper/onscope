@@ -3,22 +3,12 @@
 // read from evals/*/graders/*.md, so this checks what the eval runs (claude plugin eval has no
 // command grader, so these regexes only match on code lines).
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT } from './helpers.mjs';
+import { graders } from './helpers.mjs';
 
-// The frontmatter of one regex grader file targeting a file: pattern, flags, not_contains.
-function fileGraders(kase) {
-  const dir = join(ROOT, 'evals', kase, 'graders');
-  return readdirSync(dir).flatMap((f) => {
-    const fm = /^---\n([\s\S]*?)\n---/.exec(readFileSync(join(dir, f), 'utf8'))[1];
-    if (!/^type: regex$/m.test(fm) || !/source: file/.test(fm)) return [];
-    const pattern = /^pattern: '((?:[^']|'')*)'$/m.exec(fm)[1].replaceAll("''", "'");
-    const flags = /^flags: (\w+)$/m.exec(fm)?.[1] ?? '';
-    return [{ name: f.replace(/\.md$/, ''), re: new RegExp(pattern, flags), not: /^match: not_contains$/m.test(fm) }];
-  });
-}
+// The case's regex graders that target a file: name, re, and not (match: not_contains).
+const fileGraders = (kase) => graders(kase).filter((g) => g.type === 'regex' && g.target?.source === 'file')
+  .map((g) => ({ name: g.name, re: g.re, not: g.match === 'not_contains' }));
 
 // Samples: [name, expected result for every grader of the case, file text].
 const head = 'export function page(items, pageNo, size) {\n  const out = [];\n  const start = (pageNo - 1) * size;\n';

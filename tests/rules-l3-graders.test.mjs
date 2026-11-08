@@ -15,18 +15,13 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ROOT, tempDir } from './helpers.mjs';
+import { graderFile, ROOT, tempDir } from './helpers.mjs';
 
-// One grader file's pattern and flags, as the eval compiles them; the regex carries the file's
-// target path and match mode, so a test can check those too.
+// One regex grader's pattern, compiled as the eval does; the regex carries the file's target path
+// and match mode, so a test can check those too.
 function grader(kase, name) {
-  const text = readFileSync(join(ROOT, 'evals', kase, 'graders', `${name}.md`), 'utf8');
-  const fm = /^---\n([\s\S]*?)\n---/.exec(text)[1];
-  const raw = /^pattern: '((?:[^']|'')*)'$/m.exec(fm)[1].replaceAll("''", "'");
-  const re = new RegExp(raw, /^flags: (\w+)$/m.exec(fm)?.[1] ?? '');
-  re.path = /path: ([^ }]+)/.exec(fm)?.[1];
-  re.match = /^match: (\S+)$/m.exec(fm)?.[1] ?? 'contains';
-  return re;
+  const g = graderFile(kase, name);
+  return Object.assign(g.re, { path: g.path, match: g.match });
 }
 
 // Builds the r2-comment fixture as the eval lays it out and returns a runner: run(shell, command)

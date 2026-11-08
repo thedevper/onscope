@@ -1,6 +1,6 @@
 // Test helpers: run a script as a subprocess with a clean environment that points only at temp dirs.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after } from 'node:test';
@@ -55,3 +55,74 @@ export function run(script, { args = [], env = {}, input = '', cwd } = {}) {
 
 // The additionalContext a hook printed; '' when it printed nothing (a hook with nothing to say).
 export const contextOf = (stdout) => (stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext : '');
+
+// The frontmatter of the eval case files (prompt.md, graders/*.md), one reader for every test that reads
+// them. The YAML they use: one `key: value` per line, plain, quoted, [a, b] and { k: v } values. Anything
+// else throws, so a file this reader cannot read fails here instead of being read differently from the
+// eval's YAML parser (evals-graders.test.mjs checks every case file loads with it).
+function scalar(raw) {
+  const s = raw.trim();
+  if (s.startsWith("'")) {
+    if (!/^'(?:[^']|'')*'$/.test(s)) throw new Error(`bad single-quoted value: ${s}`);
+    return s.slice(1, -1).replaceAll("''", "'");
+  }
+  if (s.startsWith('"')) return JSON.parse(s);
+  if (s.startsWith('[') || s.startsWith('{')) {
+    if (!/^(\[[^[\]{}]*\]|\{[^[\]{}]*\})$/.test(s)) throw new Error(`nested or unclosed flow value: ${s}`);
+    const items = s.slice(1, -1).split(',').map((x) => x.trim()).filter(Boolean);
+    if (s.startsWith('[')) return items.map(scalar);
+    return Object.fromEntries(items.map((kv) => {
+      const m = /^([\w-]+):\s+(.+)$/.exec(kv);
+      if (!m) throw new Error(`bad map entry: ${kv}`);
+      return [m[1], scalar(m[2])];
+    }));
+  }
+  if (/^(?:true|false)$/.test(s)) return s === 'true';
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (s === '' || /^[-?:,&*!|>%@`#]/.test(s) || /:\s|\s#/.test(s)) throw new Error(`not a plain value: ${s}`);
+  return s;
+}
+
+// { fm, body } of a file, null when it has no frontmatter.
+export function frontmatter(text) {
+  const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
+  if (!m) {
+    if (/^---\s*\n/.test(text)) throw new Error('unterminated frontmatter');
+    return null;
+  }
+  const fm = {};
+  for (const line of m[1].split('\n')) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const kv = /^([A-Za-z_][\w-]*):\s+(.*)$/.exec(line);
+    if (!kv) throw new Error(`not a top-level key: value line: ${line}`);
+    if (kv[1] in fm) throw new Error(`duplicate key ${kv[1]}`);
+    fm[kv[1]] = scalar(kv[2]);
+  }
+  return { fm, body: text.slice(m[0].length).trim() };
+}
+
+// One grader file (evals/<case>/graders/<name>.md) as the eval reads it: its name and frontmatter keys.
+// A regex grader also gets the body as its pattern when the frontmatter has none, as the eval does, its
+// match mode (contains when unset), path (its target file's, if any) and re, the pattern compiled with
+// its flags. null for a file with no frontmatter, which the eval skips.
+export const graderFile = (kase, name) => graderOf(readFileSync(join(ROOT, 'evals', kase, 'graders', `${name}.md`), 'utf8'), name);
+
+// The same, from the file's text.
+export function graderOf(text, name) {
+  const parsed = frontmatter(text);
+  if (!parsed) return null;
+  // name is the file's base name, as the tests look graders up by it, even when the frontmatter sets one.
+  const g = { ...parsed.fm, name };
+  if (g.type !== 'regex') return g;
+  if (g.pattern === undefined && parsed.body) g.pattern = parsed.body;
+  // No pattern, or an empty one, is refused: '' compiles to a regex that matches anything.
+  if (!g.pattern) throw new Error(`grader ${name}: a regex grader with no pattern`);
+  g.match ??= 'contains';
+  g.path = g.target?.path;
+  g.re = new RegExp(g.pattern, g.flags ?? '');
+  return g;
+}
+
+// Every grader file of a case the eval loads, read by graderFile.
+export const graders = (kase) => readdirSync(join(ROOT, 'evals', kase, 'graders')).filter((f) => f.endsWith('.md'))
+  .map((f) => graderFile(kase, f.slice(0, -3))).filter(Boolean);
