@@ -20,6 +20,10 @@ export function absDir(value: string | undefined, root = false): string | undefi
   return !root && dir === '/' ? undefined : dir
 }
 
+// The config dir a data dir from dataDir() sits in (sessions/, projects/): the one place that undoes its `/onscope`.
+const DATA = '/onscope'
+export const configDir = (data: string) => data.slice(0, -DATA.length)
+
 const parent = (dir: string) => dir.slice(0, dir.lastIndexOf('/')) || '/'
 const name = (dir: string) => dir.slice(dir.lastIndexOf('/') + 1)
 
@@ -33,13 +37,13 @@ export async function dataDir($: Env): Promise<string | undefined> {
   const raw = await $.env.get('CLAUDE_CONFIG_DIR')
   if (raw) {
     const set = absDir(raw)
-    return set && `${set}/onscope`
+    return set && `${set}${DATA}`
   }
   const data = absDir(await $.env.get('CLAUDE_PLUGIN_DATA'))
   if (data && name(parent(data)) === 'data' && name(parent(parent(data))) === 'plugins') {
     const config = absDir(parent(parent(parent(data))))
-    if (config) return `${config}/onscope`
+    if (config) return `${config}${DATA}`
   }
   const home = absDir(await $.env.get('HOME'), true)
-  return home && `${home === '/' ? '' : home}/.claude/onscope`
+  return home && `${home === '/' ? '' : home}/.claude${DATA}`
 }

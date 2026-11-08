@@ -2543,6 +2543,41 @@ test('ปิด worker takes its report row away, and so does leaving workers.js
   await ui.unmount()
 })
 
+test('a new worker under a just-closed worker\'s name does not inherit its report, even before the next poll', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  await $.session.receive(peer('worker-3', DONE))
+  expect(stored(w).get('worker-3')?.text).toContain('pull/55')
+  // worker-3 is closed and a new worker-3 (another session) is registered at once: no poll ran in between.
+  const list: { name: string; session: string | null }[] = JSON.parse((w.files[`${DATA}/workers.json`] as { text: string }).text).workers
+  Object.assign(w.files, workers(list.map(x => (x.name === 'worker-3' ? { ...x, session: 'sess-w3-new', started: new Date(NOW).toISOString() } : x))))
+  ;(w.files[`${DATA}/workers.json`] as { mtimeMs: number }).mtimeMs = NOW
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'view-m')).not.toMatch(/รายงาน \d/)
+  await ui.press({ key: 'view-m' })
+  expect(await texts(ui)).not.toContain('pull/55')
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+  // The next poll forgets the old session's entry.
+  await w.clock.advance(1_000)
+  expect(stored(w).has('worker-3')).toBe(false)
+})
+
+test('a report stored before entries held their session takes its worker\'s registered session: an upgrade loses no report', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  w.store.set('masterPaneReports', [['worker-3', { text: 'เสร็จแล้ว PR https://github.com/acme/shop/pull/55', at: NOW - 60_000, read: false }]])
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(w.store.get('masterPaneReports')).toEqual([['worker-3', { text: 'เสร็จแล้ว PR https://github.com/acme/shop/pull/55', at: NOW - 60_000, read: false, session: 'sess-w3' }]])
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'view-m')).toContain('รายงาน 1')
+  await ui.press({ key: 'view-m' })
+  await ui.press({ key: 'read-worker-3' })
+  expect(stored(w).get('worker-3')?.read).toBe(true)
+  await ui.press({ key: 'view-b' })
+  await ui.unmount()
+})
+
 test('ตอบ puts @worker in the master prompt; a typed @worker reply goes into that worker and never to the master model', async ($, on) => {
   const w = idleDone(on)
   const passed: string[] = []
@@ -3177,6 +3212,33 @@ test('a question asked again after its answer landed comes in below, as a new on
   await w.clock.advance(2_000)
   ui = await $.ui.mount(pane('terminal'))
   expect(before(await texts(ui), 'refund ทั้งก้อนไหม?', 'push ได้ไหม')).toBe(true)
+  await ui.unmount()
+})
+
+test('after ทิ้ง the focus goes to the next open question, as after an answer', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'close-q-worker-3' }) // the set's first question: on to its second
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-1-0'])
+  await ui.press({ key: 'close-q-worker-3-1' }) // the set is all dropped: on to worker-2's
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-1-0', 'ans-worker-2-0'])
+  expect(sends(w)).toEqual([]) // a drop sends nothing
+  await ui.unmount()
+})
+
+test('after เปลี่ยน the focus goes back to that question\'s first choice, the one to pick again', async ($, on) => {
+  const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' }) // held for its set: on to the set's second
+  await w.clock.advance(1_000)
+  await ui.press({ key: 'ans-worker-3-change' })
+  await w.clock.advance(1_000)
+  expect(focused(w)).toEqual(['ans-worker-3-1-0', 'ans-worker-3-0'])
+  expect(await label(ui, 'ans-worker-3-0')).toBe('คลิปเดิม')
   await ui.unmount()
 })
 

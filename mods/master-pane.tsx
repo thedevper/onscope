@@ -21,7 +21,7 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
-import { absDir, dataDir } from './lib/paths'
+import { absDir, configDir, dataDir } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
@@ -76,7 +76,7 @@ type Worker = { name: string; kind?: string; session: string | null; repo?: stri
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
-type Row = { name: string; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
+type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean } }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -339,7 +339,7 @@ async function processLive($: EngineInterface, session: string, fresh = false): 
 async function sessionCwd($: EngineInterface, session: string): Promise<string | undefined> {
   const D = await masterData($)
   if (!D || !/^[A-Za-z0-9-]{1,100}$/.test(session)) return undefined
-  const config = D.slice(0, -'/onscope'.length)
+  const config = configDir(D)
   for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
     const file = `${config}/projects/${d.name}/${session}.jsonl`
     if (d.kind !== 'dir' || !(await $.fs.exists(file).catch(() => false))) continue
@@ -484,7 +484,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       // Done in its thread, still a worker 10 minutes on: its report never reached the master (owner
       // 2026-11-03: a renamed master lost a worker's report). Minutes since the thread last changed.
       unreported: unreportedFor(w, thread, now),
-      report: reportFor(w.name, thread),
+      report: reportFor(w.name, w.session, thread),
+      session: w.session,
     }
   })
   const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
@@ -685,7 +686,7 @@ const shellHeld = new Set<string>()
 async function sessionStatus($: EngineInterface, pid: unknown, session: string | undefined): Promise<string | undefined> {
   const D = await masterData($)
   if (!D || !session || typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
-  const text = await $.fs.read(`${D.slice(0, -'/onscope'.length)}/sessions/${pid}.json`).catch(() => undefined)
+  const text = await $.fs.read(`${configDir(D)}/sessions/${pid}.json`).catch(() => undefined)
   try {
     const file = typeof text === 'string' ? (JSON.parse(text) as { status?: unknown; sessionId?: unknown }) : undefined
     return file?.sessionId === session && typeof file.status === 'string' ? file.status : undefined
@@ -897,20 +898,23 @@ let focusAt: string | undefined
 // (owner 2026-11-05). It lands on the first choice, or on อื่นๆ (which sends nothing) for an approval or a question
 // with no choices, so a habitual Enter never approves or answers ไม่ทำ. `shown`: the questions drawn, oldest first. A pane not holding the keys refuses, and the move
 // is no part of the answer, so neither a refusal nor a failure toasts: both are logged (focus.next) with the key.
+// ทิ้ง moves it the same way (a dropped question is never the next one); เปลี่ยน moves it to that question's own first
+// choice, open again to be picked (the เปลี่ยน chip itself is gone).
 // Called at the press, it keeps where the focus was then and returns the step to run once the answer is done:
 // when the owner moved the focus meanwhile (a send can take seconds), it stays where the owner put it.
-const focusNext = ($: EngineInterface, q: Question, shown: Question[]) => {
+// `again`: เปลี่ยน, so the search starts at the question itself, which is open again.
+const focusNext = ($: EngineInterface, q: Question, shown: Question[], again = false) => {
   const ring = focusAt
-  return () => moveFocus($, q, shown, ring)
+  return () => moveFocus($, q, shown, ring, again)
 }
-async function moveFocus($: EngineInterface, q: Question, shown: Question[], ring: string | undefined) {
-  const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x))
+async function moveFocus($: EngineInterface, q: Question, shown: Question[], ring: string | undefined, again: boolean) {
+  const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x)) && !dropped(qId(x), qStamp(x))
   const mine = shown.filter(x => sameSet(x, q))
-  // Landed: sent, or held while others of its set are open. A set whose send failed keeps its picks held: stay.
-  if (!answered.has(keyOf(q)) && !(drafts.has(keyOf(q)) && mine.some(pending))) return
+  // Landed: sent, dropped, or held while others of its set are open. A set whose send failed keeps its picks held: stay.
+  if (!again && !answered.has(keyOf(q)) && !dropped(qId(q), qStamp(q)) && !(drafts.has(keyOf(q)) && mine.some(pending))) return
   if (focusAt !== undefined && focusAt !== ring) return note($, 'focus.next', { worker: q.worker, skipped: 'owner moved', ring: focusAt })
-  const at = mine.indexOf(q)
-  const next = [...mine.slice(at + 1), ...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x))
+  const at = Math.max(0, mine.indexOf(q))
+  const next = [...mine.slice(at),...mine.slice(0, at), ...shown.filter(x => !sameSet(x, q))].find(x => WORKER_NAME.test(x.worker) && pending(x))
   if (!next) return
   const key = next.approval || !next.options.length ? `ans-${itemId(next)}-other` : `ans-${itemId(next)}-0`
   const r: { deny?: unknown } | undefined = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
@@ -1311,7 +1315,7 @@ async function transcriptPath($: EngineInterface, worker: string, found?: Agent)
 }
 function transcriptFile(D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null {
   if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !cwd?.startsWith('/')) return null
-  return `${D.slice(0, -'/onscope'.length)}/projects/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
+  return `${configDir(D)}/projects/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
 }
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.
 async function transcriptSize($: EngineInterface, worker: string, agent?: Agent): Promise<number | undefined> {
@@ -1716,7 +1720,7 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
   const { keys: pending, complete } = await pendingOf($, D, stems)
-  const config = D.slice(0, -'/onscope'.length)
+  const config = configDir(D)
   const slowRead = async (w: Worker, session: string) => {
     const clone = absDir(w.worktree)
     const mtime = (path: string) => $.fs.stat(path).then(st => st.mtimeMs, () => 0)
@@ -1806,7 +1810,8 @@ async function tickNow($: EngineInterface) {
     for (const k of [...statuses.keys()]) if (!names.has(k)) statuses.delete(k)
     for (const k of [...seenStatus]) if (!names.has(k.slice(0, k.indexOf(' ')))) seenStatus.delete(k)
     // ปิด worker (worker.mjs --end) takes it out of workers.json, so its report goes here too.
-    await pruneReports($, k => names.has(k))
+    const sessions = new Map(reg.map(w => [w.name, w.session]))
+    await pruneReports($, k => sessions.get(k))
     for (const k of [...openReports]) if (!names.has(k)) openReports.delete(k)
   }
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
@@ -1987,7 +1992,7 @@ async function keepReport($: EngineInterface, w: Worker, text: string, pid: unkn
   if (typeof pid !== 'number' || !w.session) return
   const agent = (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === w.session)
   if (agent?.pid !== pid) return
-  await takeReport($, w.name, text, await $.clock.now(), report)
+  await takeReport($, w.name, w.session, text, await $.clock.now(), report)
   $.ui.invalidate('ui.render')
 }
 
@@ -2282,7 +2287,7 @@ export const register: Register = on => {
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
       item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in ${missedPolls(q.session!)} good claude agents --json listings in a row (${GONE_POLLS} needed), no process runs it, and no worker holds the thread` : undefined)
-      const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface)), 'quiet')
+      const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface).then(focusNext($, q, shown))), 'quiet')
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -2325,7 +2330,7 @@ export const register: Register = on => {
         {sent === undefined && picked !== undefined && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
             <Text color={P.ok} wrap="wrap">✓ {picked === NOPE ? 'ไม่ทำ' : picked === LATER ? 'เก็บไว้ทีหลัง' : picked === CHOICES ? 'ขอตัวเลือก' : picked}</Text>
-            {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key)), 'quiet')}
+            {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key).then(focusNext($, q, shown, true))), 'quiet')}
           </Box>
         )}
         {sent === undefined && picked === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
@@ -2485,7 +2490,7 @@ export const register: Register = on => {
                 {openReports.has(r.name) && rep.text && textBox(`report-${r.name}`, rep.text)}
                 {WORKER_NAME.test(r.name) && (
                   <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={2}>
-                    {!rep.read && chip(`read-${r.name}`, 'อ่านแล้ว', onPress($, async () => { await markRead($, r.name); $.ui.invalidate('ui.render') }), 'quiet')}
+                    {!rep.read && chip(`read-${r.name}`, 'อ่านแล้ว', onPress($, async () => { await markRead($, r.name, r.session); $.ui.invalidate('ui.render') }), 'quiet')}
                     {chip(`last-${r.name}`, last === undefined ? 'อ่านล่าสุด' : 'ซ่อน', onPress($, () => toggleLast($, r.name)), 'quiet')}
                     {chip(`reply-${r.name}`, 'ตอบ', onPress($, () => answer($, `@${r.name} `)), 'quiet')}
                   </Box>
