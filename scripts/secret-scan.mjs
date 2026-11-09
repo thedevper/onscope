@@ -12,41 +12,27 @@
 import { spawnSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/io.mjs';
-import { settingsPath } from './lib/paths.mjs';
+import { real, settingsPath } from './lib/paths.mjs';
+import { VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
 import { shellWords } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
-// The scanner owns its patterns: vendor-prefixed shapes, then key = value, Bearer and a YAML key
-// whose value sits on the next, indented line. Env references and placeholders pass. A quoted
-// password or secret needs 8+ characters and is not an ordinary word (lowercase or Capitalised,
+// The vendor-token shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both; the scanner
+// owns the rest: key = value and a YAML key whose value sits on the next, indented line. Env
+// references and placeholders pass. A quoted password or secret needs 8+ characters and is not an ordinary word (lowercase or Capitalised,
 // up to 12 letters); an unquoted value needs 16+ characters with a digit.
 const KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key)[A-Za-z0-9_]*["']?\s*`;
 const PW_KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:secret|passw(?:or)?d)[A-Za-z0-9_]*["']?\s*`;
 const VALUE = String.raw`["']?(?!process\.env|\$\{|<)(?=[A-Za-z0-9+/=_.~!@%^*-]*?\d)[A-Za-z0-9+/=_.~!@%^*-]{16,}`;
 const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?![<$%{])[^"'\n]{8,}?\1`;
 const SHAPES = [
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{22,}\b/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
-  /\bsk-[A-Za-z0-9_-]{20,}\b/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /\bglpat-[A-Za-z0-9_-]{20,}/,
-  /\bnpm_[A-Za-z0-9]{36}\b/,
-  /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/,
-  /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}/,
-  /\bya29\.[0-9A-Za-z_-]{20,}/,
-  /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{20,}/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]{3,}@[^\s]+/i,
+  ...VENDOR_SHAPES,
   new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i'),
   new RegExp(`${PW_KEY}[:=]\\s*${QUOTED}`, 'i'),
-  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*/i,
 ];
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
@@ -468,26 +454,30 @@ function main(input) {
   }
 }
 
-let mode;
-try {
-  const input = await readStdin();
-  // A safety.mjs preview or set run in this session: preview arms it, set leaves its token.
+// The hook runs this file; a test imports gitActions and findInDiff without it reading stdin. Both
+// sides are real paths (lib/paths.mjs real), so a symlinked plugin folder still runs the scan.
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  let mode;
   try {
-    note(input);
-  } catch {}
-  mode = input.permission_mode;
-  main(input);
-} catch (err) {
-  if (err instanceof OutOfTime) {
-    // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
-    const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
-    if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
-    else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
-  } else if (mode === 'bypassPermissions') {
-    console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
-  } else {
-    // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
-    console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);
-    process.exit(2);
+    const input = await readStdin();
+    // A safety.mjs preview or set run in this session: preview arms it, set leaves its token.
+    try {
+      note(input);
+    } catch {}
+    mode = input.permission_mode;
+    main(input);
+  } catch (err) {
+    if (err instanceof OutOfTime) {
+      // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
+      const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
+      if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
+      else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
+    } else if (mode === 'bypassPermissions') {
+      console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
+    } else {
+      // Exit 2 blocks a PreToolUse call on its own, so an unscanned commit or push never slips through.
+      console.error(`onscope secret scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this git command is blocked. The owner can say "turn the secret scan off in this repo" to bypass it.`);
+      process.exit(2);
+    }
   }
 }

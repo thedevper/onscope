@@ -10,5 +10,8 @@
     "test": "node tests/lib/isolated.mjs",
     "test:mods": "claude plugin test .",
     "test:node": "node --import ./tests/lib/preload.mjs --test --test-reporter=spec tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "fast-check": "4.10.2"
   }
 }

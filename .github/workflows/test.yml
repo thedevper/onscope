@@ -58,6 +58,9 @@ jobs:
       # The mod tests and validate run in Claude Code's own engine; no login is needed for them.
       - if: steps.tested.outputs.hit != 'true'
         run: npm install -g @anthropic-ai/claude-code@2.1.317
+      # The devDependencies the tests import (fast-check); the plugin itself ships none.
+      - if: steps.tested.outputs.hit != 'true'
+        run: npm ci
       # Node tests, then mod tests, under a throwaway HOME; fails if any test wrote the onscope data folder.
       - name: node and mod tests
         if: steps.tested.outputs.hit != 'true'

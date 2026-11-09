@@ -21,10 +21,10 @@ test('marketplace lists onscope at ./ and rodu from its own repo', () => {
   assert.equal(byName.onscope.dependencies, undefined);
 });
 
-test('package.json has no dependencies; npm test runs the node tests and the mod tests', () => {
+test('package.json has no runtime dependencies (fast-check is dev only); npm test runs the node tests and the mod tests', () => {
   const p = json('package.json');
   assert.equal(p.dependencies, undefined);
-  assert.equal(p.devDependencies, undefined);
+  assert.deepEqual(Object.keys(p.devDependencies ?? {}), ['fast-check']);
   // test:node and npm test's node step run under the same --import preload: a throwaway HOME and config dir.
   assert.equal(p.scripts['test:node'], 'node --import ./tests/lib/preload.mjs --test --test-reporter=spec tests/*.test.mjs');
   assert.equal(p.scripts.test, 'node tests/lib/isolated.mjs');

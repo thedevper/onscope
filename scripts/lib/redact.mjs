@@ -10,8 +10,11 @@ const KW = 'string|number|integer|boolean|object|array|bearer|true|false|null|no
 const PROSE_KW = `${KW}|[A-Za-z]+ed|incorrect|invalid|valid|wrong|correct|missing|empty|reset|weak|strong|strongish|blank|unset|forgotten|secure|insecure|visible|hidden|something|long|short|unique|random|private|public|different|same`;
 const PLACEHOLDER = '\\*+|<[^>\\s]*>|\\$\\{[^}]*\\}|\\{\\{.*\\}\\}|x{3,}';
 
-// Shapes of common credentials. A match means the line is dropped, not masked.
-export const CREDENTIAL_SHAPES = [
+// Vendor tokens and other self-describing credential shapes, shared with the secret scan
+// (scripts/secret-scan.mjs), so a staged diff and a written note are read by the same list; the
+// two lists had drifted apart once (2026-11-09: the scan's \b edges missed a token beside `_`).
+// tests/property-guards.test.mjs checks each shape is caught by both.
+export const VENDOR_SHAPES = [
   re('<S>AKIA[0-9A-Z]{16}<E>'), // AWS access key id
   re('<S>(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}<E>'), // GitHub tokens
   re('<S>github_pat_[A-Za-z0-9_]{22,}<E>'), // GitHub fine-grained token
@@ -22,6 +25,21 @@ export const CREDENTIAL_SHAPES = [
   re('<S>glpat-[A-Za-z0-9_-]{20,}'), // GitLab personal access token
   re('<S>npm_[A-Za-z0-9]{36}<E>'), // npm token
   re('<S>hf_[A-Za-z0-9]{30,}<E>'), // Hugging Face token
+  re('<S>SG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}'), // SendGrid API key
+  re('<S>pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}'), // PyPI upload token
+  re('<S>ya29\\.[0-9A-Za-z_-]{20,}'), // Google OAuth access token
+  /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{20,}/, // Slack webhook URL
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/, // PEM private key (clean() also strips the whole span)
+  re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
+  re('<S>[a-z][a-z0-9+.-]*://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'), // URL with user:password@
+  // Authorization: Bearer <token>. 16+ characters, the stricter of the two lists (the scan had 20+): a
+  // shorter bearer token is still a credential, and here a guard that asks too often beats one that misses.
+  re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'),
+];
+
+// Shapes of common credentials. A match means the line is dropped, not masked.
+export const CREDENTIAL_SHAPES = [
+  ...VENDOR_SHAPES,
   // Basic / Digest: after an Authorization name, or a base64 value of 16+ characters (no '/', a digit or =).
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:Basic|Digest)\\s+[A-Za-z0-9+/=]{8,}', 'i'),
   re('<S>(?:Basic|Digest)\\s+(?=[A-Za-z0-9+=]*[0-9=])[A-Za-z0-9+=]{16,}'),
@@ -38,10 +56,6 @@ export const CREDENTIAL_SHAPES = [
   re('(?:passw(?:or)?d|passphrase)\\s+(?:is|was):\\s*["\']?[^\\s"\']{6,}', 'i'),
   re(`(?:passw(?:or)?d|passphrase)\\s+(?:is|was)\\s+["']?(?!(?:${PROSE_KW})[.!?,;]*\\s*$)[A-Za-z]{6,}["']?[.!?,;]*\\s*$`, 'i'),
   /รหัสผ่าน[^\n:=]{0,24}?(?:คือ|:|=)\s*["']?(?![A-Za-z_][A-Za-z0-9_-]*=[A-Za-z]+(?![!-~]))[!-~]{6,}/, // key=word after the label is a field
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/, // PEM private key (clean() also strips the whole span)
-  re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
-  re('<S>[a-z][a-z0-9+.-]*://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'), // URL with user:password@
-  re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'), // Authorization: Bearer <token>
   // key = value, the name anywhere in an identifier: api_key, GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, PGPASSWORD.
   // With `=` (an assignment) any 6+ value; with `:` (prose, YAML) a quoted value, 8+ characters
   // mixing letters and digits, or a value of 6+ (not all digits) that ends the line, so
