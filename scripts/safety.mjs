@@ -436,6 +436,12 @@ function setUnlocked(args, write, key) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
+  // A change re-mirrors the line's prose from the marks: with none to read, every confirmed switch of the line
+  // would count as unconfirmed and lose its prose, even back to ask, which needs no yes. A preview stops too:
+  // its diff would show that loss, and a yes asked for now could not be recorded.
+  if (read.error) {
+    throw new Stop(`onscope safety: refused: the owner's yes marks cannot be read: ${read.error}. Fix or remove that file, then run ${write ? 'set' : 'preview'} again. Nothing was written.`, { reason: `the owner's yes marks cannot be read (${marksPath()})` });
+  }
   let at = isoLocal(Date.now());
   let taken;
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);

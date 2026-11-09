@@ -755,10 +755,11 @@ test('a marks file that exists but does not parse, or has no marks array, is nev
   const { repo, env, marksFile, safetyFile } = sandbox();
   mkdirSync(join(marksFile, '..'), { recursive: true });
   for (const [junk, why] of [['{"marks": [{"request": "kept", "used": true', /not valid JSON/], ['{"version": 1}', /marks/], ['[]', /marks/]]) {
-    writeFileSync(marksFile, junk);
+    rmSync(marksFile, { force: true });
     const session = `test-session-corrupt-${junk.length}`;
     const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
     const pre = arm(env, args, session);
+    writeFileSync(marksFile, junk); // the file breaks between the preview and the yes (a preview refuses on it)
     const yes = say(env, session, 'yes', transcript(pre.stdout));
     assert.match(yes.stderr, /safety\.confirmed\.json/);
     assert.match(yes.stderr, why);
@@ -784,6 +785,45 @@ test('a mark whose used flag was lost is still kept while the safety log names i
   const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
   // The mark is kept as evidence, but a mark that lost `used` proves nothing: the switch fails closed.
   assert.deepEqual(show.lines.push, { value: 'auto', scope: 'global' }, 'the repo switch is not confirmed any more; the global one the owner just set is');
+});
+
+// Probe 2026-11-09: with the marks not JSON, this set exited 0, dropped the domain's confirmed push prose
+// and added a global git push ask rule.
+test('set refuses while the marks file cannot be read or parsed, and keeps the confirmed prose; a readable file still works', (t) => {
+  const { safetyFile, marksFile, settingsFile, safetyCli, kept, stale, prose } = staleProse();
+  const state = readFileSync(safetyFile, 'utf8');
+  const settings = readFileSync(settingsFile, 'utf8');
+  const good = readFileSync(marksFile, 'utf8');
+  const unreadable = [['{"marks": [', /not valid JSON/], ['{"version": 1}', /no "marks" array/]];
+  if (process.getuid?.() !== 0) unreadable.push([good, /could not be read \(EACCES\)/, 0o000]);
+  else t.diagnostic('root ignores modes: the EACCES case is skipped');
+  for (const [text, why, mode] of unreadable) {
+    writeFileSync(marksFile, text);
+    if (mode !== undefined) chmodSync(marksFile, mode);
+    try {
+      const res = safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes');
+      assert.equal(res.code, 2, res.stdout);
+      assert.match(res.stderr, new RegExp(`refused: .*${esc(marksFile)}`));
+      assert.match(res.stderr, why);
+      assert.equal(readFileSync(safetyFile, 'utf8'), state, 'safety.json is left as it was');
+      assert.equal(readFileSync(settingsFile, 'utf8'), settings, 'settings are left as they were');
+      // A preview stops as well: its diff would show the loss, and the yes it asks for could not be recorded.
+      const pre = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+      assert.equal(pre.code, 2, pre.stdout);
+      assert.doesNotMatch(pre.stdout, /confirm push auto|Apply it with/);
+      assert.equal(lastLine(pre.stderr), `cannot apply: the owner's yes marks cannot be read (${marksFile})`);
+      assert.equal(existsSync(join(marksFile, '..', 'safety.pending.json')), false, 'no yes is asked for');
+    } finally {
+      chmodSync(marksFile, 0o600);
+    }
+    assert.equal(readFileSync(marksFile, 'utf8'), text, 'the marks file is left as it was');
+  }
+  writeFileSync(marksFile, good);
+  const res = safetyCli('set', 'push', 'ask', '--scope', 'global', '--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(prose(), [kept], 'the confirmed switch keeps its prose; only the unconfirmed one goes');
+  assert.ok(!prose().includes(stale));
+  assert.equal(load(safetyFile).switches.global.push, 'ask');
 });
 
 test('the marks file is written under a lock: a held lock stops a yes from being recorded', () => {
@@ -1282,12 +1322,12 @@ test('a set on another line clears the stale prose too, and its preview diff sho
   assert.deepEqual(prose(), [kept]);
 });
 
-test('with the marks unreadable, neither show nor a set on another line removes prose: confirmed prose would look stale', () => {
+test('with the marks unreadable, show removes no prose and a set on another line refuses: confirmed prose would look stale', () => {
   const { repo, marksFile, safetyCli, kept, stale, prose } = staleProse();
   writeFileSync(marksFile, '{"not json');
   assert.equal(safetyCli('show', '--cwd', repo).code, 0);
   assert.deepEqual(prose(), [kept, stale]);
-  assert.equal(safetyCli('set', 'commit', 'ask', '--scope', 'global', '--yes').code, 0);
+  assert.equal(safetyCli('set', 'commit', 'ask', '--scope', 'global', '--yes').code, 2, 'set refuses while the marks cannot be read');
   assert.deepEqual(prose(), [kept, stale]);
 });
 
