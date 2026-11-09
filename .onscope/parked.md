@@ -1,8 +1,13 @@
 Board (2026-11-09, main 4824e31 after #152-#174, v0.3.25; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Release gate: code PRs wait until v0.3.26 is tagged; board-only PRs may merge before it.
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
+- one pre-public security pass
+- a CI-green report names the run and its commit; the master compares it with the PR head
+- golden statistics: paired difference and minimum detectable effect
+- fast-check property tests for each guard and regex
 - re-measure the #128 review tune 2026-11-14, per review
 - master-settings shim path (after 0.3.26)
 LATER:
@@ -42,13 +47,16 @@ LATER:
 - incident report carries the raw stamps lines
 - golden refresh read for errors before it is accepted
 - tested-tree lookup on pull_request too
-- a CI-green report names the run and its commit
 - Actions minutes line in the master digest
 - verdict() shared in tests/helpers.mjs
 - NO_SKIP: computed key and destructured skip
 - send, wake, attach, keepReport follow the live session
 - heldThreads by live session
 - job id in the registry entry
+- map facts record their source version
+- Stryker incremental mutation testing on the guard modules
+- native-first audit against agent view, notify_when_idle, outputStyles, /deep-research
+- pre-public checklist (license, skills spec, validate, SECURITY.md)
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -227,10 +235,17 @@ IDEA:
 - [x] 2026-11-09 [LATER] an incident write-up format for onscope: an executive summary, why every check missed it, and the guards it added, each linked (idea from DeepSeek Harness, github.com/deepseek-ai/deepseek-harness, MIT, its docs/postmortem) (from: research on DeepSeek Harness 2026-11-09) — done in #169: docs/postmortem.md holds when to write one (the hotfix bar, plus an escaped bug), a short template with a line per check that missed it, and where write-ups live (each project keeps its own); the review skill's `missed` outcome points to it; credited in CREDITS.md; no new gate
 - [ ] 2026-11-09 [LATER] when a golden eval expected output or grader fixture is refreshed, the refresh is read for error codes or failed-tool outputs before it is accepted, so a broken run never becomes the expected result (after DeepSeek Harness's postmortem, where refreshed snapshots recorded an unknown-tool error as the expected result; github.com/deepseek-ai/deepseek-harness, MIT, docs/postmortem) (from: research on DeepSeek Harness 2026-11-09)
 - [ ] 2026-11-09 [LATER] the squash push to a PR branch before a local merge reruns the full PR suite though the same tree already passed in that PR: run the tested-tree lookup on pull_request too, so a PR run skips a tree a PR run of this repo already passed (from: #170)
-- [ ] 2026-11-09 [LATER] a worker's report that CI is green names the run and the commit it tested, so a green from an older commit or a skipped run cannot pass for the PR head (from: CI-minutes postmortem)
+- [ ] 2026-11-09 [NEXT] a worker's report that CI is green names the run and the commit it tested, so a green from an older commit or a skipped run cannot pass for the PR head; the master compares that commit with the PR head before a go (code.claude.com/docs/en/agent-view) (from: CI-minutes postmortem; promoted to NEXT by lifecycle research 2026-11-09)
 - [ ] 2026-11-09 [LATER] the master digest carries a line with the Actions minutes used this month against the free allowance, so a run-out shows before CI stops (from: CI-minutes postmortem)
 - [ ] 2026-11-09 [LATER] tests: move verdict() to tests/helpers.mjs, shared by the evals-graders, review-graders and rules-l3-graders tests, so the three copies cannot drift (from: #172)
 - [ ] 2026-11-09 [LATER] golden NO_SKIP misses a computed key ({ [k]: true }) and flags a destructured `const { skip } = …` as a skip (from: #172)
 - [ ] 2026-11-09 [LATER] send, wake, attach and the keepReport peer-pid check still use a worker's registry session, so an answer to a worker running under a new session id wakes the old id: write the found session back to workers.json, or resolve it inside the live-agent lookup (from: #173)
 - [ ] 2026-11-09 [LATER] heldThreads matches threads by the registry session, so the open questions of a worker running under a new session id show as loose (from: #173)
 - [ ] 2026-11-09 [LATER] record the background job id in a worker's registry entry, so its jobs are found by id instead of by name and start time (from: #174)
+- [ ] 2026-11-09 [NEXT] golden statistics: every golden report gives the paired per-case difference against the last release and the minimum detectable effect, and says "no evidence" for any change below it; a flaky case (such as guard-inputs) moves to a capability tier that does not gate, or runs 10 times only when a change touches it; a per-PR run uses only the cases the change loads, at --runs 1 with regex graders, as a smoke check; releases keep 3 runs; pin --model and --judge-model. Measured over past full runs: the paired per-case MDE at 80% power was 0.06 to 0.19 of the mean case pass rate (calm releases 0.06, noisy ones 0.17-0.19); 0.3.25 to 0.3.26 gave D = -0.02 against an MDE of 0.06, so "no evidence". claude plugin eval gives no confidence intervals and no run-to-run comparison, so this needs our own script over the archived result JSONs, using a cluster bootstrap by case (McNemar is the wrong unit) (arxiv.org/abs/2411.00640; anthropic.com/engineering/demystifying-evals-for-ai-agents; code.claude.com/docs/en/plugin-evals) (from: lifecycle research 2026-11-09; numbers from the second research round 2026-11-09)
+- [ ] 2026-11-09 [NEXT] fast-check property tests for each guard and regex, seeded with the tricky inputs from the 116 missed-bug postmortem (pattern P1), so a guard is checked against generated inputs and not only the cases someone thought of (fast-check.dev) (from: lifecycle research 2026-11-09)
+- [ ] 2026-11-09 [NEXT] one pre-public security pass: first list what exists, then check that peer, issue, web and MCP text can never satisfy an approval gate; egress through gh, the GitHub API and unconfigured remotes; a ConfigChange hook guarding onscope's settings; approval prompts state the effect, not only the command; a worker sandbox with an allowlisted network (owner decides; workers run with the sandbox off since 2026-11-02). Sandbox facts: under bypassPermissions the sandbox holds only with sandbox.enabled plus allowUnsandboxedCommands: false plus network.strictAllowlist; gh and git over SSH fail under Seatbelt on macOS, so they would need excludedCommands, which leaves an egress path; permissions.blockWritesOutsideWorkingDirectories (v2.1.314+, Write and Edit only, not Bash) and permissions.denyInsteadOfPrompting exist in the installed 2.1.319; a ConfigChange hook can block a settings change, except policy settings; Claude Code already marks peer messages as never consent, and crossSessionInbound can accept, hold or refuse them (OWASP Top 10 for Agentic Applications 2026, genai.owasp.org; code.claude.com/docs/en/security; anthropic.com/engineering/claude-code-sandboxing; code.claude.com/docs/en/sandboxing; code.claude.com/docs/en/hooks; code.claude.com/docs/en/cross-session-messaging) (from: lifecycle research 2026-11-09; sandbox facts from the second research round 2026-11-09)
+- [ ] 2026-11-09 [LATER] map facts record their source version (a commit or a file hash), and the session-start injection marks a fact "unverified" when its source has moved since; a flagged or expired fact is re-read from its source before use (arxiv.org/abs/2605.06527) (from: lifecycle research 2026-11-09)
+- [ ] 2026-11-09 [LATER] Stryker incremental mutation testing on the guard modules, run locally or nightly (not per PR), so a guard whose tests pass with its check mutated shows up (stryker-mutator.io) (from: lifecycle research 2026-11-09)
+- [ ] 2026-11-09 [LATER] native-first audit: check each onscope part against what Claude Code now does natively, and delete what native does as well (rule 7): agent view's supervisor and claude rm against workers.json and stall detection; notify_when_idle and the Notification hook (agent_needs_input, agent_completed) against polling; plugin outputStyles against the persona skill; /deep-research against onscope:research; reading the jobs dir (not a stable interface) against claude agents --json (code.claude.com/docs/en/agent-view; code.claude.com/docs/en/cross-session-messaging; code.claude.com/docs/en/plugins-reference) (from: second research round 2026-11-09)
+- [ ] 2026-11-09 [LATER] pre-public checklist: a LICENSE plus a license field in plugin.json and each SKILL.md; SKILL.md files meet the Agent Skills spec (name matches its folder, description of 1024 characters or fewer, skills-ref validate); claude plugin validate --strict in CI; a one-line install and a distinctive marketplace name; a version policy with claude plugin tag; SECURITY.md plus a disclosure that hooks and the mod run with the user's privileges outside the sandbox; a stated telemetry stance; issue templates and CONTRIBUTING; a submission to the claude.ai directory or the claude-community catalog (agentskills.io/specification; code.claude.com/docs/en/plugins/publish.md; code.claude.com/docs/en/plugins/security.md) (from: second research round 2026-11-09)
