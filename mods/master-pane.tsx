@@ -27,6 +27,7 @@ import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, ta
 import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
+import { liveAgents } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
@@ -458,14 +459,17 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
   await markGone($, questions)
-  const latest = await Promise.all(list.map(w => (w.session ? latestOf($, D, w.session) : Promise.resolve({ at: 0, say: '' }))))
-  const agents = list.map(w => live.list.find(a => w.session && a.sessionId === w.session))
+  const found = liveAgents(list, live.list)
+  const agents = list.map(w => found.get(w.name))
+  // The live session, and the registry's too when it changed: the worker's journal and edits span both.
+  const sessions = list.map((w, i) => [...new Set([agents[i]?.sessionId, w.session].filter((s): s is string => Boolean(s)))])
+  const latest = await Promise.all(sessions.map(async ss => (await Promise.all(ss.map(s => latestOf($, D, s)))).reduce((a, b) => (b.at > a.at ? b : a), { at: 0, say: '' })))
   await loadLimitWoken($)
   const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i])))
   const rows = list.map((w, i): Row => {
     const agent = agents[i]
     const thread = threadOf(w)
-    const pending = cards.find(c => 'req' in c && c.req.session === w.session && c.req.worker === w.name)
+    const pending = cards.find(c => 'req' in c && sessions[i]!.includes(c.req.session) && c.req.worker === w.name)
     return {
       name: w.name,
       // A background worker not listed is stopped: its next answer wakes it (lib/wake.ts).
@@ -492,10 +496,10 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       unreported: unreportedFor(w, thread, now),
       report: reportFor(w.name, w.session, thread),
       session: w.session,
-      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
+      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status, agent) } : {}),
     }
   })
-  const scopes = await Promise.all(list.map(async w => scopeOf(w.name, w.owns, absDir(w.worktree), w.session ? await editsOf($, D, w.session) : [])))
+  const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, w.owns, absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
   const problems = [typeof reg === 'string' ? reg : '', live.error ?? ''].filter(Boolean)
   return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length }
 }
@@ -1723,7 +1727,7 @@ async function pendingOf($: EngineInterface, D: string, stems: Set<string>) {
 // appears, the thread is done or parked, or the worker leaves the registry, never because the agents
 // state is unknown. The cheap signals (start, thread) are read every tick; the slow ones at most every
 // RECHECK_MS, and always afresh before an episode begins.
-async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, stems: Set<string>, now: number, asking: Set<string>) {
+async function stallPass($: EngineInterface, D: string, list: Worker[], threads: Thread[], threadsComplete: boolean, live: { list: Agent[]; error?: string }, found: Map<string, Agent>, stems: Set<string>, now: number, asking: Set<string>) {
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
@@ -1742,15 +1746,16 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   }
   for (const w of list) {
     const thread = threads.find(t => w.thread && t.id === w.thread)
-    const session = w.session
+    // Its live session (lib/live.ts): the registry's, or the one found by its name or worktree after a restart.
+    const agent = found.get(w.name)
+    const session = agent?.sessionId ?? w.session
     // A worker stopped at the usage limit is no stall: its row says so, and the pane wakes it after the reset.
-    if (!session || !WORKER_NAME.test(w.name) || asking.has(w.name) || (await limitStalls($, D, w, live.list, thread?.status, now)) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`)) {
+    if (!session || !WORKER_NAME.test(w.name) || asking.has(w.name) || (await limitStalls($, D, w, agent, thread?.status, now)) || thread?.status === 'done' || thread?.status === 'parked' || pending.has(`${session} ${w.name}`) || pending.has(`${w.session} ${w.name}`)) {
       stalls.delete(w.name)
       continue
     }
     let last = Math.max(Date.parse(w.started ?? '') || 0, thread?.mtimeMs ?? 0)
     const began = stalls.get(w.name)
-    const agent = live.list.find(a => a.sessionId === session)
     // A known waiting or finished state, or a worker missing from a listing that worked, ends an
     // episode; an unknown or empty state, or a failed listing, keeps it (no flapping).
     const state = agent ? stateOf(agent) : ''
@@ -1801,16 +1806,18 @@ async function loadLimitWoken($: EngineInterface) {
   limitLoaded = true
 }
 // What the pane does about a stop: auto (it wakes it after the reset), woken (it did, for this reset), manual (no wake
-// it can make: no readable reset, or no background worker; the owner's ตอบ), none (its thread is done or parked).
+// it can make: no readable reset, no background worker, or one live under another session than the registry's, which
+// the wake does not reach; the owner's ตอบ), none (its thread is done or parked). agent: its live session (lib/live.ts).
 type LimitWake = 'auto' | 'woken' | 'manual' | 'none'
-const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined): LimitWake =>
+const moved = (w: Worker, agent: Agent | undefined) => Boolean(agent && agent.sessionId !== w.session)
+const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined, agent: Agent | undefined): LimitWake =>
   status === 'done' || status === 'parked' ? 'none'
-    : !s.resetAt || w.kind !== 'bg' || !w.session ? 'manual'
+    : !s.resetAt || w.kind !== 'bg' || !w.session || moved(w, agent) ? 'manual'
     : limitWoken.has(`${w.session}\n${s.resetAt}`) ? 'woken' : 'auto'
 // No stall while a wake is still to come (up to its last retry) or the row asks the owner; once woken, a worker that
 // did not resume stalls as any other (the wake may not have reached it).
-const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number) => {
-  const k = limitWakeOf(w, s, status)
+const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number, agent: Agent | undefined) => {
+  const k = limitWakeOf(w, s, status, agent)
   return k === 'manual' || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
 }
 const limitLabel = (s: LimitStop, k: LimitWake) =>
@@ -1818,10 +1825,12 @@ const limitLabel = (s: LimitStop, k: LimitWake) =>
 // fresh: read now, whenever it was last read (right before a wake: the owner may have resumed it since).
 async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, fresh = false): Promise<LimitStop | undefined> {
   const now = await $.clock.now()
-  const id = w.session ?? w.name
+  // Keyed by the session read: a worker that moved to a new session is never answered from the old one's stop.
+  const session = agent?.sessionId ?? w.session ?? undefined
+  const id = session ?? w.name
   const had = limitRead.get(id)
   if (had && !fresh && now - had.checked < RECHECK_MS) return had.stop
-  const path = transcriptFile(D, w.session ?? undefined, agent?.cwd ?? w.worktree)
+  const path = transcriptFile(D, session, agent?.cwd ?? w.worktree)
   const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
   if (!path || !st) return (limitRead.set(id, { sig: '', checked: now }), undefined)
   const sig = `${path} ${st.size} ${st.mtimeMs}`
@@ -1830,22 +1839,24 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
   if (r?.exitCode !== 0) return fresh ? undefined : had?.stop // not read: as it was (none when it must be fresh), tried again later
   const stop = limitStop(r.stdout)
   limitRead.set(id, { sig, checked: now, stop })
-  if (stop && stop.at !== had?.stop?.at) await note($, 'limit.seen', { worker: w.name, session: w.session, at: new Date(stop.at).toISOString(), resetAt: stop.resetAt ? new Date(stop.resetAt).toISOString() : null, text: stop.text })
+  if (stop && stop.at !== had?.stop?.at) await note($, 'limit.seen', { worker: w.name, session: session ?? null, at: new Date(stop.at).toISOString(), resetAt: stop.resetAt ? new Date(stop.resetAt).toISOString() : null, text: stop.text })
   return stop
 }
-async function limitStalls($: EngineInterface, D: string, w: Worker, agents: Agent[], status: string | undefined, now: number) {
+async function limitStalls($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, status: string | undefined, now: number) {
   await loadLimitWoken($)
-  const stop = await limitOf($, D, w, agents.find(a => a.sessionId === w.session))
-  return Boolean(stop && limitHoldsStall(w, stop, status, now))
+  const stop = await limitOf($, D, w, agent)
+  return Boolean(stop && limitHoldsStall(w, stop, status, now, agent))
 }
 // A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
-async function limitPass($: EngineInterface, D: string, list: Worker[], agents: Agent[], threads: Thread[]) {
+async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[]) {
   await loadLimitWoken($)
   const now = await $.clock.now()
   for (const w of list) {
     const status = threads.find(t => w.thread && t.id === w.thread)?.status
     if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
-    const stop = await limitOf($, D, w, agents.find(a => a.sessionId === w.session))
+    // One live under another session is not woken: the wake reaches the registry's session only (its row asks).
+    if (moved(w, found.get(w.name))) continue
+    const stop = await limitOf($, D, w, found.get(w.name))
     if (!stop) limitTried.delete(w.name)
     if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS) continue
     const key = `${w.session}\n${stop.resetAt}`
@@ -1944,7 +1955,9 @@ async function tickNow($: EngineInterface) {
   const list = typeof reg === 'string' ? [] : reg
   const { questions: qs, hidden } = openQuestions(list, threads, live.list)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.map(q => q.worker)))
+  // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
+  const found = liveAgents(list, live.list)
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.map(q => q.worker)))
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
@@ -2003,7 +2016,7 @@ async function tickNow($: EngineInterface) {
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
-  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, live.list, threads)
+  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads)
   const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
   const asking = list.filter(w => !sentTo.has(w.name) && shownQs.some(q => q.worker === w.name)).length

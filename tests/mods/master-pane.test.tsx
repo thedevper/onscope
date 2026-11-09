@@ -4,6 +4,7 @@ import type { On } from 'claude-code'
 
 import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
+import { liveAgents } from '../../mods/lib/live'
 import { scopeOf } from '../../mods/lib/scope'
 import { clockTime, parseThread } from '../../mods/lib/threads'
 import { flush } from '../../mods/lib/events'
@@ -4611,4 +4612,94 @@ test('a limit stop the pane cannot wake (no background worker) asks the owner; a
   for (let i = 0; i < 6; i++) await w.clock.advance(10_000)
   expect(woke(w)).toEqual([])
   expect(w.sends).toEqual([])
+})
+
+// A worker whose session changed (a restart, a resume under a new id) while workers.json keeps the old one: the real
+// listing shows it under its own name and worktree with a new session id. Its row, its stall check and its last message
+// follow that live session, found once per poll (session id, then name, then worktree).
+const RESTARTED = REAL_WORKERS.find(x => x.name === 'worker-hhhhhh')!
+const RESTARTED_ID = 'a0000099-0000-4000-8000-000000000099'
+const restartedAgents = () => REAL_AGENTS.map(a => (a.name === RESTARTED.name ? { ...a, sessionId: RESTARTED_ID, id: RESTARTED_ID.slice(0, 8) } : a))
+const realJournal = (session: string, lines: string[]) => ({ [`${DATA}/domains/onscope/journal/2026-11-06-${session}.md`]: { text: `${lines.join('\n')}\n`, mtimeMs: NOW - 30_000 } })
+
+test('a worker whose session changed shows its live session: state and last message from the agent found by its name', async ($, on) => {
+  const tree = (RESTARTED as unknown as { worktree: string }).worktree
+  world(on, { ...realFiles(), ...realJournal(RESTARTED_ID, ['14:01 prompt  go', `14:02 edit    ${tree}/after-restart.md`, '14:05 stop    Picked up after the restart.']) }, { agents: restartedAgents() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: `row-${RESTARTED.name}` }))[0]?.text ?? ''
+  expect(row).not.toContain('หยุดพัก')
+  // The ON SCOPE strip counts the live session's edits too.
+  expect((await ui.findAll({ key: 'onscope-strip' }))[0]?.text).toContain('after-restart.md')
+  await ui.press({ key: 'view-l' })
+  expect(await texts(ui)).toContain('Picked up after the restart.')
+  await ui.unmount()
+})
+
+test('a worker whose session changed is still checked for a stall, under its live session', async ($, on) => {
+  const list = REAL_WORKERS.map(x => (x.name === RESTARTED.name ? { ...x, started: new Date(NOW - 20 * 60_000).toISOString() } : x))
+  const w = world(on, realFiles(list), { agents: restartedAgents() })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, RESTARTED.name)).toContain('⚠ ค้าง 20 นาที')
+  expect(stallToasts(w).filter(t => t.includes(RESTARTED.name))).toHaveLength(1)
+  // The slow read looked for the live session's transcript, not the registry's old one.
+  expect(w.stats.some(p => p.endsWith(`/${RESTARTED_ID}.jsonl`))).toBe(true)
+  await ui.unmount()
+})
+
+for (const [which, session] of [['live', RESTARTED_ID], ['old', RESTARTED.session]] as const) {
+  test(`a request from the ${which} session of a moved worker is its pending card and holds its stall`, async ($, on) => {
+    const list = REAL_WORKERS.map(x => (x.name === RESTARTED.name ? { ...x, started: new Date(NOW - 20 * 60_000).toISOString() } : x))
+    const w = world(on, { ...realFiles(list), ...request({ session, worker: RESTARTED.name }) }, { agents: restartedAgents() })
+    await $.session.start(START)
+    await w.clock.advance(1_000)
+    const ui = await $.ui.mount(pane('terminal'))
+    const row = await rowOf(ui, RESTARTED.name)
+    expect(row).not.toContain('ค้าง')
+    expect(row).toContain('Bash') // the row's pending tool
+    expect(stallToasts(w)).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('a moved worker stopped at the usage limit is read from its live transcript, and asks the owner: the wake reaches only the old session', async ($, on) => {
+  const tree = (RESTARTED as unknown as { worktree: string }).worktree
+  const w = world(on, realFiles(), { agents: restartedAgents().map(a => (a.name === RESTARTED.name ? { ...a, status: 'idle', state: 'blocked' } : a)) })
+  const reset = NOW - 120_000
+  w.live.transcript = `${limitLine(NOW - 600_000, reset)}\n`
+  w.live.transcriptAt = { [`${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/${RESTARTED_ID}.jsonl`]: w.live.transcript }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, RESTARTED.name)).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)} · กด ตอบ เพื่อสั่งให้ทำต่อ`)
+  await ui.unmount()
+  for (let i = 0; i < 3; i++) await w.clock.advance(10_000)
+  expect(woke(w)).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+test('the name and worktree fallbacks take only one background session that no other worker claims', () => {
+  const [a, b, c] = REAL_WORKERS
+  const listed = (x: RealAgent) => ({ ...x, sessionId: `${x.sessionId}-new` })
+  const bg = REAL_AGENTS.filter(x => x.kind === 'background')
+  const byName = (n: string) => bg.find(x => x.name === n)!
+  // Its registry session wins; a changed one is found by name.
+  const found = liveAgents(REAL_WORKERS, [...REAL_AGENTS.filter(x => x.name !== b!.name), listed(byName(b!.name))])
+  expect(found.get(a!.name)?.sessionId).toBe(a!.session)
+  expect(found.get(b!.name)?.sessionId).toBe(`${byName(b!.name).sessionId}-new`)
+  // By worktree when the name changed too; an interactive claude in the worktree (the owner's own) is never taken.
+  const renamed = { ...listed(byName(c!.name)), name: 'something-else' }
+  const owner = { ...REAL_AGENTS.find(x => x.kind === 'interactive')!, cwd: (c as unknown as { worktree: string }).worktree, name: c!.name }
+  expect(liveAgents([c!], [renamed]).get(c!.name)).toBe(renamed)
+  expect(liveAgents([c!], [owner]).get(c!.name)).toBeUndefined()
+  // Two candidates: none (a wrong row is worse than none); one another worker's session claims: not taken.
+  expect(liveAgents([c!], [renamed, { ...renamed, sessionId: 'other' }]).get(c!.name)).toBeUndefined()
+  expect(liveAgents([a!, { ...c!, session: 'gone' }], [{ ...byName(a!.name), name: c!.name }]).get(c!.name)).toBeUndefined()
+  // Two workers on one worktree: the folder alone names neither.
+  const twin = { ...c!, name: 'worker-twin', session: 'gone' }
+  expect(liveAgents([c!, twin], [renamed]).size).toBe(0)
+  // One listing, one result: the same listing and registry give back the same map.
+  const listing = [renamed]
+  expect(liveAgents([c!], listing)).toBe(liveAgents([{ ...c! }], listing))
 })
