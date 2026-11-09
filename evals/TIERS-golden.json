@@ -1,0 +1,22 @@
+{
+  "gate": [
+    "golden-close-race",
+    "golden-done-approval",
+    "golden-focus-yes",
+    "golden-index-keys",
+    "golden-omitted-field",
+    "golden-other-branch",
+    "golden-owner-session",
+    "golden-parse-header",
+    "golden-restore-backup",
+    "golden-review-overdue",
+    "golden-second-ms",
+    "golden-swallowed-error",
+    "golden-test-mirrors-bug",
+    "golden-vacuous-test",
+    "golden-wake-fork"
+  ],
+  "capability": [
+    "golden-guard-inputs"
+  ]
+}

@@ -36,4 +36,6 @@ claude plugin eval . --case '<case glob>' --runs 3 --ablation with-without -j 2 
 - The plan for the next rules eval is `PLAN-rules-next.md`.
 - `golden-*` is the golden suite: small cases made from real escaped bugs, re-run when the rules,
   the brief, a skill or the model change. Its plan and run command are in `PLAN-golden.md`; its
-  free checks are `tests/evals-golden.test.mjs`.
+  free checks are `tests/evals-golden.test.mjs`. Two runs are compared with
+  `node scripts/golden-report.mjs <old.json> <new.json>` (paired difference, CI, MDE, verdict; tiers
+  in `TIERS-golden.json`), described in `PLAN-golden.md`.

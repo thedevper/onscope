@@ -189,6 +189,70 @@ the standing US$15 a release, so the review case needs the owner's yes on its ow
 Step 1 is one run of each case first, so a broken fixture or a grader that misreads a real run
 shows before the rest. Read each failing run from its kept trace before scoring it.
 
+**Pin the models.** Every run passes `--model <id> --judge-model <id>`, the same two ids as the
+run it is compared with: without them the agent runs on the case's `model`, else `ANTHROPIC_MODEL`,
+else Claude Code's default, and the judge on the background-task model, so a default that moves
+between two runs would show up as a change in onscope. The `--json` result records only
+`claudeVersion`, not the models, so write both ids next to the result (the thread, or the RESULTS
+file). The report notes when the Claude Code versions differ.
+
+**Per PR and per release.** A PR that changes the rules, a skill or the brief gets a smoke run:
+only the cases the change loads, `--runs 1`, scored with `golden-report.mjs --free` (below). A
+release keeps the full suite at `--runs 3`, compared with the last release's result. The eval has no
+flag that skips judge graders (code.claude.com/docs/en/plugin-evals; `--max-cost-usd` skips them only
+when the cap is hit, and marks the run `skippedPaidGraders`), so the smoke pays its judges: about
+US$0.006 a run, around 1% of a run's cost. `--free` leaves them out of the score instead. The report takes one `--json` file a side, so a
+release run is one `--runs 3` command over the whole suite (as every archived run since 0.3.22 was),
+not the two steps of the first run above; a cut-off step is re-run, not merged by hand.
+
+## Comparing two runs
+
+`node scripts/golden-report.mjs <old.json> <new.json>` reads two `--json` results (old = the last
+release's, new = the change's) and prints:
+
+- each case's pass rate in both and the difference `d` (new minus old); a case in one file only is
+  listed as unpaired and left out of the rest, and so is a case with no runs (a cut-off result),
+  named on a `left out` line;
+- the mean paired difference `D` over the n cases in both, and its 95% CI from a cluster bootstrap
+  by case: whole cases are drawn with replacement (a case's runs stay together), B = 10000, a fixed
+  seed, so the same two files always print the same report;
+- `MDE80 = 2.95 * sd(d) / sqrt(n)`, the smallest D the run could tell from noise at 80% power;
+- the verdict: **no evidence** when the CI contains 0 or |D| is below the MDE, else **improved** or
+  **regressed**;
+- the gate-tier cases that dropped from a pass rate of 1.0, and each grader whose pass rate changed.
+
+A run counts as the eval scores it (`passed`): one that hit max turns after a passing fix passes, as
+the RESULTS files counted it. A file marked `partial`, or with runs whose judges the cost cap
+skipped (`skippedPaidGraders`), gets a warning line: its rates are not comparable as they stand.
+It only reports and exits 0 whatever the verdict (2 when a file cannot be read). With `--free` a
+run passes when it has no error and every grader that calls no judge (`regex`, `tool_used`,
+`tool_order`, `file_exists`) passes; llm graders are left out of the score and the flips, and a case
+with no judge-free grader is left out (every golden case has a regex grader today). The
+`tool_order` and `file_exists` names come from the eval's docs; no past result used them.
+
+Why this method: per-case pass rates are paired across the two runs (the same cases, so case
+difficulty cancels), and a case's runs are not independent of each other, so the unit is the case,
+not the run (a McNemar test over runs counts each run as its own sample). Miller, "Adding Error Bars
+to Evals" (arXiv 2411.00640, sections 2.2 clustered questions, 4.2 paired analysis, 5 power
+analysis), gives the paired clustered standard error and an MDE of `(z_0.025 + z_0.20) * SE`, that
+is 2.80; the report uses 2.95, a little more cautious, close to the t quantiles at about 20 cases.
+Miller uses an analytic clustered SE and calls a bootstrap unnecessary for a plain mean; the
+bootstrap here gives the same answer for a mean and needs no formula. Measured on past full runs
+(2026-11-09): the MDE was 0.06 to 0.19 of a pass rate (calm releases 0.06, noisy ones 0.17 to
+0.19); 0.3.25 to 0.3.26 candidate gave D = -0.021, CI [-0.063, 0.000], MDE 0.061: no evidence,
+though `golden-second-ms` (gate) dropped from 1.0 to 0.67, so read its failing run.
+
+**Tiers.** `TIERS-golden.json` puts each golden case in one tier. A **gate** case is a regression
+case: it should pass every run, and the report names any gate case that dropped from 1.0, so a
+single failure is read even when the verdict is no evidence. A **capability** case is one the setup
+does not yet pass reliably (Anthropic, "Demystifying evals for AI agents", 2026-01-09, "Capability
+vs. regression evals": capability evals start low, regression evals stay near 100%, and a capability
+case that holds high can graduate). `golden-guard-inputs` is capability: it passed 8/14 pooled over
+0.3.15 to 0.3.20, then 4/5, 3/3, 2/3, 0/3, 2/3 and 2/3 in the full runs from 0.3.21 to the 0.3.26
+candidate. Its drops are not named; it still counts in D. A new case goes into one of
+the two lists (`tests/golden-report.test.mjs` holds every `golden-*` folder to exactly one); a case
+missing from the file prints as `gate*` and counts as gate.
+
 Optional, once and not on every re-run: the without arm (`--ablation with-without`, 3 runs) shows
 which slips onscope prevents and which the model avoids alone; it doubles the cost (96 runs,
 about US$17–32).
