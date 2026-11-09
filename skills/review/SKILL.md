@@ -58,7 +58,7 @@ JSON
   - `reported`: real, told to the author of a change we do not own (another author's PR; the master's review of a worker's PR).
   - `carded`: real, outside the destination, made a backlog card.
   - `dismissed`: looked real, was not.
-  - `missed`: a bug that turned up later that a review should have caught. Log it with the depth that change got. A worker logs each master finding it then fixes as `missed`, at its own review's depth.
+  - `missed`: a bug that turned up later that a review should have caught. Log it with the depth that change got. A worker logs each master finding it then fixes as `missed`, at its own review's depth. One that meets the bar in `${CLAUDE_PLUGIN_ROOT}/docs/postmortem.md` also gets a write-up in that format, kept in its own project.
 - A review with no findings writes nothing.
 - If the script cannot write (a sandboxed session cannot write the onscope data dir), say so in one line; the review still stands.
 
