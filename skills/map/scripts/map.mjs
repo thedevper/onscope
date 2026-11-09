@@ -4,7 +4,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkd
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
-import { liveSessions, quiet, sameDir, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { dataDir, home } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 
@@ -462,11 +462,13 @@ function holderOf(owner, id, me) {
   ws = (Array.isArray(ws) ? ws : []).filter((w) => w && typeof w === 'object');
   let ls;
   const live = () => (ls ??= liveSessions());
-  // The taker's own entry: its session, or (a worker resumed under a new id) the taker runs in its worktree.
-  const self = (w) => slug(w.session) === me || (!!w.worktree && live().some((s) => slug(s.sessionId) === me && s.cwd && sameDir(s.cwd, w.worktree)));
+  // The taker's own entry: its registry session, or a live background session of its name started since its `started`
+  // (startedJobs: a job its start left unbound, or the worker running under a new id while workers.json keeps the old
+  // one); a session opened by hand in its worktree is not that worker.
+  const self = (w) => slug(w.session) === me || startedJobs(w, live()).some((s) => slug(s.sessionId) === me);
   const h = threadHolder(id, { workers: ws, except: self, isOwner: (s) => slug(s.sessionId) === owner, live });
   const w = h?.worker;
-  if (w && !w.session) return `worker ${label(w.name)}, whose session is not bound yet`;
+  if (w && !w.session) return `worker ${label(w.name)}, whose session is not bound yet while its start or its job runs`;
   if (w?.kind === 'bg') return `background worker ${label(w.name)} (session ${slug(w.session)}), which is registered on it until it is closed`;
   if (w) return `worker ${label(w.name)} (session ${slug(w.session)}), which is still running`;
   const mine = ws.filter((x) => slug(x.session) === owner);

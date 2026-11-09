@@ -34,7 +34,7 @@ import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
-import { liveSessions, quiet, sameDir, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -277,8 +277,8 @@ const registeredRepos = () => (readJson(join(D, 'broker.json'))?.repos ?? []).fl
   }
 });
 
-// Who holds `thread`, other than worker `except` ({ who, worker? }): a registered worker on it while it lives (its
-// session runs, or is still null: its start is under way or was cut off), else the map's owner of the thread when that
+// Who holds `thread`, other than worker `except` ({ who, worker? }): a registered worker on it while it lives (its own
+// session runs, a bg one until closed, or still null while its start or its job runs: sessions.mjs threadHolder), else the map's owner of the thread when that
 // is the master or any live session. A second worker on a held thread could only add notes and its questions never
 // reached the pane (2026-11-05); one on the master's umbrella thread took it over, and the master's Next was lost (2026-11-06).
 function holderOf(thread, except, workers = readRegistry().workers ?? []) {
@@ -287,9 +287,9 @@ function holderOf(thread, except, workers = readRegistry().workers ?? []) {
   const owner = mapOwner(thread);
   const mine = workers.find((x) => x.name === except)?.session;
   const theirs = owner && !(mine && sessionSlug(mine) === owner); // a map owner that is not worker `except` itself
-  const h = threadHolder(thread, { workers, except: (x) => x.name === except, isOwner: theirs ? (x) => sessionSlug(x.sessionId) === owner : undefined, live: sessions });
+  const h = threadHolder(thread, { workers, except: (x) => x.name === except, isOwner: theirs ? (x) => sessionSlug(x.sessionId) === owner : undefined, live: sessions, jobs: unboundJob });
   const w = h?.worker;
-  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet: --bind or --end it'})` };
+  if (w) return { worker: w, who: `worker ${w.name} (${w.session ? `session ${w.session}, ${w.kind === 'bg' ? 'a background worker, running or stopped between answers until it is closed' : 'running'}` : 'its session not bound yet, its start or its job still running: --bind or --end it'})` };
   if (!theirs) return undefined;
   const s = h?.session;
   // The master: the --master session (it runs this start), or a live one a worker records as its master or named as
@@ -307,6 +307,15 @@ function mapOwner(thread) {
     if (fm.id === thread && typeof fm.owner === 'string' && fm.owner) return fm.owner;
   }
   return '';
+}
+// Does an unbound entry's start still run a job no session file shows: its claude --bg still starting (ps), or a job of
+// its name started since and not done (claude agents --json; a background session stopped between answers has no live
+// pid). Either one unreadable counts as running, so a thread is never freed on a guess.
+function unboundJob(w) {
+  const pids = startingPids(w);
+  if (pids === null || pids.length) return true;
+  const { jobs, error } = quiet(() => jobsNamed(w.name, jobsSince(w)), { error: 'no claude' }); // claude not on PATH: unreadable
+  return !!error || jobs.length > 0;
 }
 // One line: the holder, and the way out (`way`).
 const held = (thread, h, way) => `${thread} is held by ${h.who}; a second session there could only add notes, and its questions would never reach the pane. ${way}${h.worker ? `, or move ${h.worker.name} with --rethread ${h.worker.name} --thread <thread>` : ''}`;
@@ -550,7 +559,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -626,13 +635,18 @@ function stopLate(runStart) {
 // of its name started since the start (a live session, or listed by claude agents) is stopped. Returns { left }, what
 // could not be done ('' when all was), and { stopped }, what was. With --stopped (the owner stopped them by hand) a ps or
 // claude agents that cannot be read counts as nothing left; whatever can still be read is still ended or stopped.
+// The pids of worker entry `w`'s claude --bg still starting, found by ps by its last argument (the prompt naming its
+// brief), or null when ps cannot list processes.
+function startingPids(w) {
+  const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
+  const r = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0) return null;
+  return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m) => m && Number(m[1]) !== process.pid && m[2].includes(' --bg ') && m[2].endsWith(` ${prompt}`)).map((m) => Number(m[1]));
+}
+
 function stopUnbound(w) {
   const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
-  const starting = () => {
-    const r = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
-    if (r.status !== 0) return null;
-    return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m) => m && Number(m[1]) !== process.pid && m[2].includes(' --bg ') && m[2].endsWith(` ${prompt}`)).map((m) => Number(m[1]));
-  };
+  const starting = () => startingPids(w);
   const ended = [];
   for (const sig of ['SIGTERM', 'SIGKILL']) {
     for (const pid of starting() ?? []) {
@@ -652,8 +666,8 @@ function stopUnbound(w) {
   if (!still && o.stopped) unread.push('ps');
   else if (!still) return byHand('ps could not list processes, so its claude --bg, if still starting, could not be found', `end any claude --bg whose command line ends in "${prompt}" and stop ${job}`);
   if (still?.length) return no(`its claude --bg (pid ${still.join(', ')}) could not be ended`);
-  const since = (Date.parse(w.started) || 0) - 2000;
-  const live = () => liveSessions(CFG).filter((x) => x.kind === 'bg' && x.name === w.name && (x.startedAt ?? 0) >= since);
+  const since = jobsSince(w);
+  const live = () => startedJobs(w, liveSessions(CFG));
   const { jobs = [], error } = jobsNamed(w.name, since);
   if (error && o.stopped) unread.push('claude agents --json');
   else if (error) return byHand(`${error}, so a job it started could not be looked for`, `stop ${job}`);

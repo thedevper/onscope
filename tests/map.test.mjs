@@ -569,19 +569,44 @@ test('--take refuses a live owner (the master, a registered bg worker), takes fr
     writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
     assert.match(refused(master.sessionId, 'bg worker on the thread, not its map owner'), new RegExp(`background worker ${worker.name}`));
 
-    // As worker.mjs holderOf reads it (one lib): a worker whose start is under way (no session yet) holds it, and so
-    // does a non-background worker resumed under a new session id, found by its worktree (map.mjs missed this one).
-    registry([{ ...worker, session: null, thread: 'thread:umbrella' }]);
-    assert.match(refused(master.sessionId, 'unbound worker on the thread'), new RegExp(`worker ${worker.name}, whose session is not bound yet`));
+    // As worker.mjs holderOf reads it (one lib): a worker whose start is under way (no session yet, its start's pid
+    // alive) holds it; once that start has ended and no job of it runs, it holds nothing (2026-11-06, review of #62).
+    const unbound = { ...worker, session: null, thread: 'thread:umbrella', started: new Date().toISOString(), starter: process.pid };
+    registry([unbound]);
+    assert.match(refused(master.sessionId, 'unbound worker on the thread'), new RegExp(`worker ${worker.name}, whose session is not bound yet while its start or its job runs`));
+    const endedPid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));
+    registry([{ ...unbound, starter: endedPid }]);
+    ok(['thread', 'shop-demo', 'umbrella', '--session', master.sessionId, '--take', '--next', 'start over, no job: taken']);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
+    // Its job runs unbound (a background session of its name started since): it holds the thread against others, and
+    // that job itself is the taker's own entry.
+    const job = 'a00000bb-0000-4000-8000-0000000000bb';
+    live({ ...bg, sessionId: job, name: worker.name, startedAt: Date.now() });
+    assert.match(refused(master.sessionId, 'unbound worker whose job runs'), new RegExp(`worker ${worker.name}, whose session is not bound yet`));
+    ok(['thread', 'shop-demo', 'umbrella', '--session', job, '--take', '--next', 'its own job takes it']);
+    noSessions();
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
+    // A session opened by hand in a worker's worktree is not that worker: an ended non-bg worker holds nothing for it,
+    // and it is not the taker's own entry, so a live bg worker still holds the thread against it.
     const tree = join(cfg, 'tree');
     mkdirSync(tree);
+    const hand = 'a00000aa-0000-4000-8000-0000000000aa';
+    live({ ...master, sessionId: hand, name: 'by-hand', cwd: tree });
     registry([{ ...worker, kind: 'interactive', worktree: tree, thread: 'thread:umbrella' }]);
-    assert.equal(map(['thread', 'shop-demo', 'umbrella', '--session', master.sessionId, '--take', '--next', 'x']).code, 0, 'its session ended and nothing runs in its worktree: taken');
+    ok(['thread', 'shop-demo', 'umbrella', '--session', master.sessionId, '--take', '--next', 'its session ended: taken']);
     writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
-    live({ ...master, sessionId: 'a00000aa-0000-4000-8000-0000000000aa', name: worker.name, cwd: tree });
-    assert.match(refused(master.sessionId, 'resumed worker found by its worktree'), new RegExp(`worker ${worker.name} \\(session ${bg.sessionId}\\), which is still running`));
-    // That resumed worker itself (its new session runs in the worktree) is not held off by its own old entry.
-    ok(['thread', 'shop-demo', 'umbrella', '--session', 'a00000aa-0000-4000-8000-0000000000aa', '--take', '--next', 'mine again']);
+    registry([{ ...worker, worktree: tree, thread: 'thread:umbrella' }]);
+    assert.match(refused(hand, 'hand session in a live bg worker\'s worktree'), new RegExp(`background worker ${worker.name} \\(session ${bg.sessionId}\\)`));
+    // That bg worker itself, running under a new session id while workers.json keeps the old one (master review of
+    // a42a3ca): a live bg session of its name started since `started` is its own entry, so it writes its own thread.
+    const renewed = 'a00000cc-0000-4000-8000-0000000000cc';
+    live({ ...bg, sessionId: renewed, name: worker.name, cwd: tree, startedAt: Date.now() });
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, `owner: ${bg.sessionId}`));
+    ok(['thread', 'shop-demo', 'umbrella', '--session', renewed, '--note', 'a note from its new id']);
+    ok(['thread', 'shop-demo', 'umbrella', '--session', renewed, '--take', '--next', 'its new id takes its own thread']);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
+    // Still not a hand-opened interactive session of the same name.
+    assert.match(refused(hand, 'hand session, even with a live renewed worker'), new RegExp(`background worker ${worker.name}`));
     noSessions();
 
     // A live owner the registry does not know (not a worker, not the master) holds it too.

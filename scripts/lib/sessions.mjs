@@ -35,14 +35,29 @@ export const liveSessions = (cfg = configDir()) => quiet(() => readdirSync(join(
 export const threadId = (t) => (t.startsWith('thread:') ? t : `thread:${t}`);
 export const sameDir = (a, b) => quiet(() => realpathSync.native(a) === realpathSync.native(b), false);
 
+// Since when a start of worker entry `w` may have left jobs: its `started` (whole seconds, so 2 s of slack; unreadable: 0).
+export const jobsSince = (w) => (Date.parse(w.started) || 0) - 2000;
+// Those jobs among `sessions`: background sessions of its name started since. worker.mjs --end stops them; threadHolder counts them.
+export const startedJobs = (w, sessions) => sessions.filter((s) => s.kind === 'bg' && s.name === w.name && Number.isFinite(s.startedAt) && s.startedAt >= jobsSince(w));
+
+// The longest a worker start can take (worker.mjs: claude --bg 60 s, then its session 30 s, two registry locks), with room.
+const START_MS = 10 * 60e3;
+
 // Who holds `thread` besides the caller: { worker } for a registered worker on it (but those `except` picks), else
-// { session } for the live map owner `isOwner` picks; callers add the master's cases. A worker holds it while its start
-// is under way (no session yet), a bg one until closed, any other while its session runs, by id or by its worktree.
-export function threadHolder(thread, { workers = [], except = () => false, isOwner, live = liveSessions } = {}) {
+// { session } for the live map owner `isOwner` picks; callers add the master's cases. A worker holds it while its session
+// runs, by id only (a session opened by hand in its worktree is not it), a bg one until closed. One whose start never
+// bound a session holds it while that start runs (its `starter` pid alive, within START_MS of `started`), or while a
+// background session of its name started since runs (its job, the start killed after claude --bg started it), or while
+// `jobs(w)` says one runs that no session file shows (worker.mjs: a claude --bg still starting, a job stopped between answers).
+export function threadHolder(thread, { workers = [], except = () => false, isOwner, live = liveSessions, jobs = () => false } = {}) {
   let ls;
   const sessions = () => (ls ??= live());
   const on = (Array.isArray(workers) ? workers : []).filter((w) => typeof w?.thread === 'string' && threadId(w.thread) === thread && !except(w));
-  const worker = on.find((w) => !w.session || w.kind === 'bg' || sessions().some((s) => s.sessionId === w.session || (w.worktree && s.cwd && sameDir(s.cwd, w.worktree))));
+  const unbound = (w) => {
+    const age = Date.now() - (Date.parse(w.started) || 0); // a start in the future (an edited file, a clock step) is no start under way
+    return (age > -60e3 && age < START_MS && (w.starter === undefined || alive(w.starter))) || startedJobs(w, sessions()).length > 0 || !!jobs(w);
+  };
+  const worker = on.find((w) => (w.session ? w.kind === 'bg' || sessions().some((s) => s.sessionId === w.session) : unbound(w)));
   if (worker) return { worker };
   const session = isOwner && sessions().find(isOwner);
   return session ? { session } : undefined;

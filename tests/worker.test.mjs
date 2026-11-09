@@ -1200,6 +1200,8 @@ test('a start stopped while it waits for the session leaves no entry behind', as
   assert.deepEqual(workers(s), []);
 });
 
+const endedPid = () => Number(spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout);
+
 // 2026-11-05: two workers started on one thread; the first owned it, so the second's questions never reached the pane.
 test('a start on a thread a live worker holds is refused; an old terminal worker whose session has ended holds nothing', () => {
   const s = setup();
@@ -1213,19 +1215,57 @@ test('a start on a thread a live worker holds is refused; an old terminal worker
   // A bare name and its thread: id are one thread.
   assert.equal(run(s, ['--repo', s.repo, '--name', 'refund-three', ...BASE.map((a) => a.replace('shop-demo/refund-flow', 'thread:shop-demo/refund-flow'))]).code, 1);
   assert.equal(start(s, 'other', ['--thread', 'shop-demo/other']).code, 0, 'another thread is free');
-  // A worker whose start was cut off (session null) still holds it.
+  // A start records its own pid (`starter`); session null holds the thread while that start runs.
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
-  const sessionIs = (id) => ((reg.workers[0].session = id), writeFileSync(s.registry, JSON.stringify(reg)));
-  sessionIs(null);
-  assert.match(start(s, 'refund-two').stderr, /its session not bound yet: --bind or --end it/);
-  // Resumed under a new id: still known by its worktree.
-  sessionIs('gone-session');
+  assert.equal(typeof reg.workers[0].starter, 'number', 'the start recorded its pid');
+  const set = (fields) => (Object.assign(reg.workers[0], fields), writeFileSync(s.registry, JSON.stringify(reg)));
+  set({ session: null, starter: process.pid });
+  assert.match(start(s, 'refund-two').stderr, /its session not bound yet, its start or its job still running: --bind or --end it/);
+  // 2026-11-06 (master review of #62): session null blocked its thread until --bind or --end. Its start has ended and
+  // no job of it runs (the live session named refund is no background one): the thread is free.
+  set({ starter: endedPid() });
   const wt = join(s.repo, '.claude', 'worktrees', 'refund');
   mkdirSync(wt, { recursive: true });
-  s.session(process.ppid, { sessionId: 'resumed-refund', cwd: wt, name: 'refund', status: 'idle' });
-  assert.match(start(s, 'refund-two').stderr, /held by worker refund/);
-  s.session(process.ppid, { sessionId: 'resumed-refund', cwd: s.home, name: 'refund', status: 'idle' });
-  assert.equal(start(s, 'refund-two').code, 0, 'its session is gone: the thread is free');
+  // A session the owner opened by hand in its worktree is not the worker: it holds nothing for it.
+  set({ session: 'gone-session' });
+  s.session(process.ppid, { sessionId: 'hand-opened', cwd: wt, status: 'idle' });
+  assert.equal(start(s, 'refund-two').code, 0, 'its own session is gone: the thread is free');
+});
+
+test('a start cut off before it bound a session frees its thread once the start is over, but not while its job runs', async () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  // As a start killed outright after claude --bg started the job leaves it: session null, the start's pid ended.
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  Object.assign(reg.workers[0], { session: null, starter: endedPid() });
+  writeFileSync(s.registry, JSON.stringify(reg));
+  // The fake claude --bg left its session file (bg, named refund) under the start's pid, now gone; give it a live one:
+  // the job runs.
+  const [file] = readdirSync(join(s.cfg, 'sessions'));
+  const job = JSON.parse(readFileSync(join(s.cfg, 'sessions', file), 'utf8'));
+  assert.equal(job.kind, 'bg');
+  rmSync(join(s.cfg, 'sessions', file));
+  s.session(process.pid, { ...job, pid: process.pid });
+  assert.match(start(s, 'refund-two').stderr, /held by worker refund \(its session not bound yet/, 'its job runs: never two live workers on one thread');
+  assert.deepEqual(workers(s).map((w) => w.name), ['refund']);
+  rmSync(join(s.cfg, 'sessions', `${process.pid}.json`));
+  // A job no session file shows still holds it: one stopped between answers (claude agents lists it, not done) ...
+  const agents = join(s.bin, 'agents.json');
+  writeFileSync(agents, JSON.stringify([{ id: 'ab12cd34', kind: 'background', name: 'refund', state: 'blocked', startedAt: Date.now() }]));
+  assert.match(start(s, 'refund-two').stderr, /held by worker refund \(its session not bound yet/, 'a job stopped between answers');
+  writeFileSync(agents, JSON.stringify([{ id: 'ab12cd34', kind: 'background', name: 'refund', state: 'done', startedAt: Date.now() }]));
+  // ... and its claude --bg still starting (ps finds it by its last argument, the prompt naming its brief).
+  const { spawn } = await import('node:child_process');
+  const prompt = `Read your onscope worker brief at ${reg.workers[0].brief} and start.`;
+  const starting = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '--', '--bg', prompt], { stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 50 && !spawnSync('/bin/ps', ['-p', String(starting.pid), '-o', 'command=']).stdout?.toString().includes(prompt); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.match(start(s, 'refund-two').stderr, /held by worker refund \(its session not bound yet/, 'its claude --bg still starting');
+  } finally {
+    starting.kill();
+  }
+  await new Promise((r) => starting.on('exit', r));
+  assert.equal(start(s, 'refund-two').code, 0, 'start over and job gone: the thread is free');
 });
 
 test('--rethread moves a worker to its own thread in the registry and its brief, and prints the line to send it', () => {

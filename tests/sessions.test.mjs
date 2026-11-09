@@ -53,18 +53,40 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
   }
 });
 
-test('threadHolder: an unbound worker, a bg one, one resumed in its worktree, else the live owner', () => {
+test('threadHolder: a worker while its session runs (by id only), a bg one until closed, an unbound one while its start or job runs, else the live owner', () => {
   const cfg = tempDir();
   const tree = join(cfg, 'tree');
   mkdirSync(tree);
-  const live = () => [{ ...interactive, sessionId: 'new-id', cwd: tree }, { ...bg, sessionId: 'owner-id' }];
-  const w = { name: 'w', kind: 'interactive', session: 'old-id', worktree: tree, thread: 'thread:t' };
+  // The owner's own session, opened by hand in the worker's worktree, and the live map owner.
+  const hand = { ...interactive, sessionId: 'hand-id', cwd: tree };
+  let sessions = [hand, { ...bg, sessionId: 'owner-id' }];
+  const live = () => sessions;
+  const w = { name: 'w', kind: 'interactive', session: 'old-id', worktree: tree, thread: 'thread:t', started: new Date().toISOString() };
   const holder = (workers, more = {}) => threadHolder('thread:t', { workers, live, isOwner: (s) => s.sessionId === 'owner-id', ...more });
-  assert.equal(holder([w]).worker, w, 'resumed under a new id, found by its worktree');
-  assert.equal(holder([{ ...w, session: null }]).worker.session, null, 'start under way');
+  // 2026-11-06 (master review of #62): a session opened by hand in a worker's worktree is not that worker.
+  assert.equal(holder([w]).session.sessionId, 'owner-id', 'its session ended; a hand session in its worktree holds nothing for it');
+  assert.equal(holder([{ ...w, session: 'hand-id' }]).worker.name, 'w', 'its bound session runs');
   assert.equal(holder([{ ...w, kind: 'bg', worktree: undefined }]).worker.kind, 'bg', 'bg until closed');
-  assert.equal(holder([{ ...w, thread: 't' }]).worker.name, 'w', 'a bare thread name is the same thread');
-  assert.equal(holder([w], { except: (x) => x.name === 'w' }).session.sessionId, 'owner-id', 'the caller left out: the live owner');
-  assert.equal(holder([{ ...w, worktree: join(cfg, 'other') }]).session.sessionId, 'owner-id', 'its session ended and nothing runs in its worktree');
+  assert.equal(holder([{ ...w, session: 'hand-id', thread: 't' }]).worker.name, 'w', 'a bare thread name is the same thread');
+  assert.equal(holder([{ ...w, session: 'hand-id' }], { except: (x) => x.name === 'w' }).session.sessionId, 'owner-id', 'the caller left out: the live owner');
+
+  // Session null (its start never bound one): it holds while its start runs or a job of its name started since runs.
+  const unbound = { ...w, kind: 'bg', session: null };
+  const hourAgo = new Date(Date.now() - 3600e3).toISOString();
+  assert.equal(holder([{ ...unbound, starter: process.pid }]).worker.session, null, 'start under way: its process runs');
+  assert.equal(holder([unbound]).worker.session, null, 'start under way: an entry from before `starter`, just started');
+  assert.equal(holder([{ ...unbound, starter: endedPid() }]).session.sessionId, 'owner-id', 'its start ended and no job of it runs');
+  assert.equal(holder([{ ...unbound, starter: process.pid, started: hourAgo }]).session.sessionId, 'owner-id', 'started an hour ago: no start lasts that long (pid reuse)');
+  assert.equal(holder([{ ...unbound, started: 'not a time' }]).session.sessionId, 'owner-id', 'an unreadable start time is no start under way');
+  assert.equal(holder([{ ...unbound, started: new Date(Date.now() + 864e5).toISOString() }]).session.sessionId, 'owner-id', 'nor is one a day ahead');
+  // Its job runs unbound (the start was killed after claude --bg started it): still a live worker on the thread.
+  const job = { ...bg, sessionId: 'job-id', name: 'w', startedAt: Date.now() };
+  sessions = [job, { ...bg, sessionId: 'owner-id' }];
+  assert.equal(holder([{ ...unbound, starter: endedPid() }]).worker.name, 'w', 'its job runs');
+  assert.equal(holder([{ ...unbound, starter: endedPid(), name: 'other' }]).session.sessionId, 'owner-id', 'a job of another name is not its job');
+  sessions = [{ ...job, startedAt: Date.now() - 7200e3 }, { ...bg, sessionId: 'owner-id' }];
+  assert.equal(holder([{ ...unbound, starter: endedPid(), started: hourAgo }]).session.sessionId, 'owner-id', 'a session of its name started before it is not its job');
+  sessions = [{ ...job, kind: 'interactive' }, { ...bg, sessionId: 'owner-id' }];
+  assert.equal(holder([{ ...unbound, starter: endedPid() }]).session.sessionId, 'owner-id', 'only a background session is a job');
   assert.equal(threadHolder('thread:t', { workers: 'bad', live: () => [] }), undefined, 'an unreadable registry counts as none');
 });
