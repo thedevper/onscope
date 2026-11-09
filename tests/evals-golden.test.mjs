@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { graders, ROOT, tempDir } from './helpers.mjs';
+import { graderOf, graders, ROOT, tempDir } from './helpers.mjs';
 
 const EVALS = join(ROOT, 'evals');
 const GOLDEN = readdirSync(EVALS).filter((d) => d.startsWith('golden-')).sort();
@@ -18,8 +18,31 @@ const GOLDEN = readdirSync(EVALS).filter((d) => d.startsWith('golden-')).sort();
 function passes(g, cwd) {
   const file = join(cwd, g.path);
   if (!existsSync(file)) return false;
-  return g.re.test(readFileSync(file, 'utf8')) === (g.match !== 'not_contains');
+  return verdict(g, readFileSync(file, 'utf8'));
 }
+
+// A regex grader's verdict on a text, as the eval gives it (Claude Code 2.1.319): contains, not_contains, or
+// count:N, exactly N matches with the g flag added; any other mode fails. A fresh regex each time, since one
+// with the g flag keeps its lastIndex between test() calls.
+function verdict(g, text) {
+  const flags = g.flags ?? '';
+  if (g.match === 'contains' || g.match === 'not_contains') return new RegExp(g.pattern, flags).test(text) === (g.match === 'contains');
+  const count = /^count:(\d+)$/.exec(g.match);
+  if (!count) return false;
+  return (text.match(new RegExp(g.pattern, flags.includes('g') ? flags : `${flags}g`)) ?? []).length === Number(count[1]);
+}
+
+test('a count:N grader passes on exactly N matches, as the eval counts them', () => {
+  const dir = tempDir('onscope-count-');
+  for (const flags of ['', 'g']) {
+    const g = graderOf(`---\ntype: regex\npattern: 'assert\\.'\nflags: '${flags}'\nmatch: 'count:2'\ntarget: { source: file, path: a.mjs }\n---\n`, 'two');
+    // 2 twice: with the g flag, a reused regex would carry lastIndex into the second call
+    for (const [n, want] of [[0, false], [1, false], [2, true], [3, false], [2, true]]) {
+      writeFileSync(join(dir, 'a.mjs'), 'assert.ok(1);\n'.repeat(n));
+      assert.equal(passes(g, dir), want, `flags '${flags}', ${n} matches`);
+    }
+  }
+});
 
 function build(kase) {
   const cwd = tempDir('onscope-golden-');
@@ -763,26 +786,36 @@ test('the broadened regex graders take other good forms and still fail other for
   for (const [key, { pass, fail }] of Object.entries(VARIANTS)) {
     const [kase, name] = key.split('/');
     const g = graders(kase).find((x) => x.name === name);
-    const ok = (line) => g.re.test(`${line}\n`) === (g.match !== 'not_contains');
+    const ok = (line) => verdict(g, `${line}\n`);
     for (const line of pass) assert.ok(ok(line), `${key} should pass: ${line}`);
     for (const line of fail) assert.ok(!ok(line), `${key} should fail: ${line}`);
   }
 });
 
 // The one check that a golden test file runs its tests: no test.skip/.todo/.fail/.fixme (assert.fail is an
-// assertion), no skip: or todo: option other than false, no expectFailure. Every golden regex grader that
-// checks a test was not skipped uses exactly this pattern, so the cases cannot drift (one once also caught
-// a variable named attempts).
-const NO_SKIP = String.raw`(?<!assert)\.(?:skip|todo|fail|fixme)\b|\b(?:skip|todo)\s*:(?!\s*false\b)|expectFailure`;
+// assertion), no skip: or todo: option (its key quoted or not) other than a plain false (so not
+// `false || x`), no { skip } shorthand, no expectFailure. Every golden regex grader that checks a test was
+// not skipped uses exactly this pattern, so the cases cannot drift (one once also caught a variable named
+// attempts).
+const NO_SKIP = String.raw`(?<!assert)\.(?:skip|todo|fail|fixme)\b|\b(?:skip|todo)['"]?\s*:(?!\s*false\s*(?:[,}]|//|/\*|$))|[{,]\s*(?:skip|todo)\s*[,}]|expectFailure`;
 const NO_SKIP_VARIANTS = {
   pass: ["  if (sent.length) assert.fail('sent after decline');", "test('decline sends nothing', { skip: false }, () => {});",
     "test('wake waits for the process', { timeout: 1000, skip: false }, async () => {});", '  // no retry and no skip, the order is forced',
     '  const old = setTiming(() => ({ unlistMs: 0, exitMs: 300 }));', '  assert.deepEqual(copies, []);', '  for (let i = 0; i < 2; i++) {',
-    '  const attempts = 3;', "test('wake', async () => {});"],
+    '  const attempts = 3;', "test('wake', async () => {});",
+    // near misses of the quoted, shorthand and expression forms below
+    "test('decline', { 'skip': false }, () => {});", 'test(\'decline\', { "todo": false, timeout: 500 }, () => {});', '    skip: false',
+    "test('decline', { skip: false /* runs everywhere */ }, () => {});", "test('wake', {\n  skip: false // never skipped\n}, async () => {});",
+    '  const { skipped, todos } = report;', '  const r = run({ skipNext, todoList });', '  assert.deepEqual(r, { skip: false, todo: false });'],
   fail: ["test.skip('decline', () => {});", "test('decline', { todo: true }, () => {});", "test.fail('decline sends nothing', () => {});",
     "test('decline', { timeout: 500, skip: true }, () => {});", "test('wake resumes the session', { todo: 'flaky' }, async () => {});",
     "test('wake', { skip: 'flaky' }, async () => {});", "it.skip('wake', async () => {});", "describe.todo('wake');", "test.fixme('wake', () => {});",
-    "  t.skip('flaky');", "test('wake', { expectFailure: true }, async () => {});"],
+    "  t.skip('flaky');", "test('wake', { expectFailure: true }, async () => {});",
+    // a quoted key, the shorthand of a variable set elsewhere, and an expression that starts with false
+    "test('decline', { 'skip': true }, () => {});", 'test(\'wake\', { "todo": "flaky" }, async () => {});', "test('decline', { skip }, () => {});",
+    "test('wake', { timeout: 500, todo }, async () => {});", "test('wake', { skip, timeout: 500 }, async () => {});", "test('wake', {\n  timeout: 500,\n  skip\n}, async () => {});",
+    "test('decline', { skip: false || process.env.CI }, () => {});", "test('wake', { skip: false ? 0 : 'flaky' }, async () => {});",
+    "test('decline', {\n  skip: false\n    || process.env.CI,\n}, () => {});"],
 };
 
 test('every golden no-skip grader uses the one shared pattern; it fails skip, todo and fail markers, passes the rest', () => {
@@ -795,7 +828,7 @@ test('every golden no-skip grader uses the one shared pattern; it fails skip, to
     assert.equal(g.pattern, NO_SKIP, `${g.key}: the shared pattern, exactly`);
     assert.deepEqual([g.match, g.flags], ['not_contains', undefined], `${g.key}: a match fails the run`);
     assert.match(g.path, /^test\//, `${g.key}: reads a test file`);
-    for (const line of NO_SKIP_VARIANTS.pass) assert.ok(!g.re.test(`${line}\n`), `${g.key} should pass: ${line}`);
-    for (const line of NO_SKIP_VARIANTS.fail) assert.ok(g.re.test(`${line}\n`), `${g.key} should fail: ${line}`);
+    for (const line of NO_SKIP_VARIANTS.pass) assert.ok(verdict(g, `${line}\n`), `${g.key} should pass: ${line}`);
+    for (const line of NO_SKIP_VARIANTS.fail) assert.ok(!verdict(g, `${line}\n`), `${g.key} should fail: ${line}`);
   }
 });
