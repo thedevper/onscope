@@ -1,4 +1,5 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test as kitTest } from 'claude-code/testing'
+import type { TestBody, TestOptions } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { destructive, parseRequest } from '../../mods/lib/requests'
@@ -29,6 +30,21 @@ const NONCE = '0123456789abcdef0123456789abcdef'
 const CLONE = '/work/shop-demo-api-workers/worker-2'
 const MASTER_ENV = { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA, PATH: '/usr/local/bin' }
 const PANE = 'onscope-master'
+
+// Each mocked second runs a master-pane poll (about 0.7 ms here, several times that on a loaded CI runner), so what a
+// test costs follows the mocked time it advances, not what it checks: one that advanced 47 minutes took 2 s here and
+// timed out at the kit's 5 s on CI. world()'s clock adds up what each test advances and fails the test past its
+// budget, naming it and the time used, so a long timeline fails here with its cause instead of at random on CI. A
+// test whose check needs a longer wait (a pane constant it must wait out) says so with { mockedBudgetMs }.
+const MOCKED_BUDGET_MS = 5 * 60_000
+const running = { name: '', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 } // the kit runs a file's tests one at a time
+function test(name: string, ...rest: readonly [body: TestBody] | readonly [options: TestOptions & { mockedBudgetMs?: number }, body: TestBody]) {
+  const [{ mockedBudgetMs = MOCKED_BUDGET_MS, ...options } = {}, body] = rest.length === 1 ? [undefined, rest[0]] : rest
+  kitTest(name, options, ($, on) => {
+    Object.assign(running, { name, budgetMs: mockedBudgetMs, usedMs: 0 })
+    return body($, on)
+  })
+}
 
 type Files = Record<string, { text: string; mtimeMs: number } | { unreadable: true; mtimeMs: number }>
 
@@ -117,7 +133,14 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const delivered: string[] = [] // what reached a worker, in order: each wake's text and each cross-session message
   const copies: string[] = []
   const store = new Map<string, unknown>()
-  const clock = mock.clock(on, { now: NOW })
+  const kitClock = mock.clock(on, { now: NOW })
+  const spend = (move: (ms: number) => Promise<void>) => async (ms: number) => {
+    const before = kitClock.now()
+    await move(ms)
+    running.usedMs += kitClock.now() - before
+    if (running.usedMs > running.budgetMs) throw new Error(`mocked time: "${running.name}" advanced ${running.usedMs / 1000} s, over its budget of ${running.budgetMs / 1000} s (each mocked second runs a pane poll; shorten the timeline, or give the test { mockedBudgetMs } naming the pane constant it waits out)`)
+  }
+  const clock = { ...kitClock, advance: spend(kitClock.advance), set: spend(kitClock.set) }
   on('env.get', (_, e) => ({ value: env[e.name] }))
   on('session.id', () => ({ value: 'sess-master' }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
@@ -305,6 +328,18 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
   return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, copies, fillModes, live, invalidates: () => invalidates }
 }
+
+test('a test that advances more mocked time than its budget fails, naming itself and the time used', { mockedBudgetMs: 2_000 }, async ($, on) => {
+  const w = world(on, {})
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  await w.clock.set(NOW + 2_000) // set counts too; exactly the budget still passes
+  await expect(w.clock.advance(1)).rejects.toThrow('mocked time: "a test that advances more mocked time than its budget fails, naming itself and the time used" advanced 2.001 s, over its budget of 2 s')
+})
+
+test('the next test starts from no mocked time used, with the 5-minute budget', async () => {
+  expect(running).toEqual({ name: 'the next test starts from no mocked time used, with the 5-minute budget', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 })
+})
 
 // The answers that reached a background worker: each wake's text, in order.
 const woke = (w: { live: { wakes: string[][] } }) => w.live.wakes.map(x => x.at(-1))
@@ -4412,7 +4447,9 @@ const limitLine = (at: number, resetAt?: number, text?: string) => {
 }
 const WORKING_W3 = { ...AGENTS[1]!, status: 'busy', state: 'working' }
 
-test('a worker stopped at the usage limit shows so with its reset, is woken once after it, and its answer stays answered', async ($, on) => {
+// 976 s of mocked time, over the 5-minute default: the first wake (the reset a minute out, its grace: 128 s), "never
+// woken again" past the pane's LIMIT_RETRY_MAX_MS (10 minutes, waited 12) and the later reset's wake (128 s).
+test('a worker stopped at the usage limit shows so with its reset, is woken once after it, and its answer stays answered', { mockedBudgetMs: 17 * 60_000 }, async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
   w.live.woken = IDLE_W3
   await $.session.start(START)
@@ -4420,9 +4457,7 @@ test('a worker stopped at the usage limit shows so with its reset, is woken once
   await ui.press({ key: 'ans-worker-3-0' })
   expect(woke(w)).toEqual(['คลิปเดิม'])
   // The woken turn hits the limit a second later; the listing keeps it busy, as on 2026-11-08. The timeline is kept
-  // short: each mocked second runs a poll (about 0.7 ms here, more on a loaded CI runner), and the 47 minutes this
-  // test once advanced took 2 s here and timed out at 5 s on CI. The reset is a minute out and each wake check sits
-  // just before or after the moment it is about; only "never again" waits out the longest retry (10 minutes).
+  // short (MOCKED_BUDGET_MS): each wake check sits just before or after the moment it is about.
   const reset = NOW + 60_000
   w.live.agents = [AGENTS[0], WORKING_W3]
   w.live.transcript = `${answerLine('คลิปเดิม', NOW + 500)}\n${limitLine(NOW + 1_000, reset)}\n`
@@ -4470,7 +4505,9 @@ test('a worker stopped at the usage limit shows so with its reset, is woken once
 // The stall limit at its least (1 minute): the "no stall" checks below wait three times it, not 15 minutes of polls.
 const STALL_1 = { [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 1 }), mtimeMs: OLD } }
 
-test('an idle worker stopped at the limit is woken by stop-then-wake with the continue message, and never twice', async ($, on) => {
+// 720 s of mocked time, over the 5-minute default: the wake (the reset 30 s out, its grace: 120 s) and "never twice"
+// past the pane's LIMIT_RETRY_MAX_MS (10 minutes).
+test('an idle worker stopped at the limit is woken by stop-then-wake with the continue message, and never twice', { mockedBudgetMs: 13 * 60_000 }, async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...STALL_1 }, { agents: [AGENTS[0], IDLE_W3] })
   w.live.woken = IDLE_W3
   w.live.transcript = `${limitLine(NOW - 120_000, NOW + 30_000)}\n`
@@ -4530,7 +4567,7 @@ test('a worker stopped at the limit raises no stall even when the pane is not dr
   expect(w.toasts.filter(t => t.includes('ค้าง'))).toEqual([])
   // The same workers with a transcript that ends on their own reply do stall.
   w.live.transcript = `${JSON.stringify({ type: 'assistant', timestamp: iso(NOW - 60_000), message: { content: [{ type: 'text', text: 'done' }] } })}\n`
-  for (let i = 0; i < 3; i++) await w.clock.advance(60_000)
+  await w.clock.advance(60_000)
   expect(w.toasts.filter(t => t.includes('ค้าง')).length).toBeGreaterThan(0)
 })
 
