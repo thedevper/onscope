@@ -1,9 +1,9 @@
-Board (2026-11-09, main ce23354 after #152-#162, v0.3.25; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-09, main c9d9738 after #152-#164, v0.3.25; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI.
 NOW:
-- none (the first two NEXT cards are in progress)
+- none
 NEXT:
-- the #159 limit pane test times out in CI (in progress: limit-test-timeout)
-- safety set refuses while the marks file cannot be read
+- master-pane test world() fails above a mocked-time budget
 - re-measure the #128 review tune 2026-11-14, per review
 LATER:
 - pane rows by live agent
@@ -202,7 +202,7 @@ IDEA:
 - [x] 2026-11-09 [LATER] safety.mjs set: setting a line for one domain refreshes that domain's folder snapshot but rewrote only that line's prose, so prune() then dropped the other lines' confirmed prose with the old folder text (from: #156 review, parked in its thread) — done in #156: prune() rewrites a line that holds stale prose to what mirror() writes now
 - [x] 2026-11-09 [NOW] a worker that stopped on the usage-limit message sits idle unseen: the agent list still says working, nothing wakes it after the reset, and an owner answer sent meanwhile can wait unacted (from: board sync after #157) — done in #159, released in 0.3.25: the pane shows such a worker as stopped at the limit with its reset time, wakes a background worker once after the reset, and asks the owner when the reset cannot be read
 - [x] 2026-11-09 [NEXT] mods/lib/threads.ts reads waiting_stamps without waiting_stamps_at: a stamps line whose tag differs from waiting_at should count as no stamps there too, as map.mjs reads it since #157 (from: #157 follow-up) — done in #162: the pane's thread reader drops waiting_stamps whose waiting_stamps_at is not waiting_at, as map.mjs does
-- [ ] 2026-11-09 [NEXT] safety.mjs set refuses while the marks file cannot be read, instead of running and dropping that line's confirmed switch prose, which does not come back once the file is repaired (from: #156 follow-up)
+- [x] 2026-11-09 [NEXT] safety.mjs set refuses while the marks file cannot be read, instead of running and dropping that line's confirmed switch prose, which does not come back once the file is repaired (from: #156 follow-up) — done in #163: set and preview stop before writing anything and name the unreadable marks file; a readable file keeps the confirmed prose
 - [ ] 2026-11-09 [LATER] docs/formats.md (the --end line) and the master skill's 'A worker you abandon' name the --stopped way out of an --end that cannot read ps or claude agents (from: #153 follow-up)
 - [ ] 2026-11-09 [LATER] the master skill and docs/formats.md say a cmux workspace opens only from cmux's own terminal (from: #153 follow-up)
 - [ ] 2026-11-09 [LATER] master-pane openView gates cmux the way worker.mjs does, through one shared check (from: #153 follow-up)
@@ -214,8 +214,9 @@ IDEA:
 - [ ] 2026-11-09 [LATER] docs/formats.md, skills/map/SKILL.md and skills/master/brief.md: the --done rule (a check counting failures stays open) and the waiting_stamps_at tag (from: #157 follow-up)
 - [ ] 2026-11-09 [LATER] store.mjs and lib/lock.mjs mkdir their folder recursively, so a data dir removed between the scan's check and the write can still come back (from: #156 follow-up)
 - [ ] 2026-11-09 [LATER] safety-confirm.mjs exports loadMarks() so safety.mjs stops keeping its own copy of the marks read (from: #156 follow-up)
-- [ ] 2026-11-09 [NEXT] the #159 pane test 'a worker stopped at the usage limit shows so with its reset, is woken once after it, and its answer stays answered' (tests/mods/master-pane.test.tsx) takes about 2.1 s on a Mac and hit the 5 s timeout in 3 of 6 CI runs (#159's PR and main push, this sync's first run), with nothing it loads changed; cut its mocked clock or the poll ticks it runs, or split it, rather than raise the timeout; the LATER poll-tick card's trigger has fired; in progress as limit-test-timeout (from: board sync after v0.3.25)
+- [x] 2026-11-09 [NEXT] the #159 pane test 'a worker stopped at the usage limit shows so with its reset, is woken once after it, and its answer stays answered' (tests/mods/master-pane.test.tsx) takes about 2.1 s on a Mac and hit the 5 s timeout in 3 of 6 CI runs (#159's PR and main push, this sync's first run), with nothing it loads changed; cut its mocked clock or the poll ticks it runs, or split it, rather than raise the timeout; the LATER poll-tick card's trigger has fired (from: board sync after v0.3.25) — done in #164: the cost was mocked time (one poll per mocked second), so it and three sibling limit tests wait less mocked time (about 2.3 s to 0.9 s locally), no timeout raised and no test skipped
 - [ ] 2026-11-09 [LATER] the pane's thread reader parses a stamp with Date.parse, looser than map.mjs's strict ISO check, so the two can read one odd stamp differently (from: #162 follow-up)
 - [ ] 2026-11-09 [LATER] a map.mjs from before the waiting_stamps_at tag, writing after a tagged write, leaves a stale waiting_stamps_at over good stamps, so map.mjs and the pane's reader both read them as missing (from: #162 follow-up)
 - [ ] 2026-11-09 [LATER] docs/formats.md does not document waiting_stamps_at (from: #162 follow-up)
 - [ ] 2026-11-09 [LATER] the pane's incident report does not carry a thread's raw waiting_stamps and waiting_stamps_at lines (from: #162 follow-up)
+- [ ] 2026-11-09 [NEXT] tests/mods/master-pane.test.tsx world() adds up the mocked time each test advances and fails the test above a budget (about 5 min), naming the cause, so a long mocked timeline fails locally at once instead of timing out at random on a loaded CI runner (each mocked second costs one pane poll) (from: #148, #164)
