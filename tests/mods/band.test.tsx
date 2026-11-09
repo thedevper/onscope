@@ -508,6 +508,20 @@ test('the reader takes waiting_stamps only when it holds one stamp per question;
   expect(at(`${a} ;; junk`, 'q1? [x | y] ;; q2? [x | y]')).toEqual([Date.parse(a), Date.parse(set)])
 })
 
+test('waiting_stamps counts only when its waiting_stamps_at is waiting_at, or is missing (the rule map.mjs uses)', () => {
+  const a = '2026-11-04T15:20:00.000Z'
+  const b = '2026-11-04T15:26:07.512Z'
+  const set = '2026-11-04T15:30:00.000Z'
+  const at = (tag: string) =>
+    parseThread(`---\nid: thread:x\nwaiting_at: ${set}\nwaiting_stamps: ${a} ;; ${b}\n${tag}waiting_on_owner: q1? [x | y] ;; q2? [x | y]\n---\n# x\n`).waitingStamps
+  expect(at(`waiting_stamps_at: ${set}\n`)).toEqual([Date.parse(a), Date.parse(b)]) // written together: trusted
+  // an older map.mjs rewrote the questions and waiting_at but left the stamps (and their tag): they belong to other questions
+  expect(at(`waiting_stamps_at: ${b}\n`)).toEqual([Date.parse(set), Date.parse(set)])
+  expect(at('')).toEqual([Date.parse(a), Date.parse(b)]) // a map.mjs from before the tag: trusted while the count matches
+  // a hand comment makes the raw lines differ, so map.mjs reads the stamps as missing: the reader agrees
+  expect(at(`waiting_stamps_at: ${set}  # by hand\n`)).toEqual([Date.parse(set), Date.parse(set)])
+})
+
 test('the reader on a real thread file (tests/fixtures/real): its open question, waiting_at and waiting_set', async () => {
   const raw = realThread.split('\n')
   const front = (key: string) => raw.find(l => l.startsWith(`${key}: `))!.slice(key.length + 2)

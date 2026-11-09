@@ -19,7 +19,7 @@ export type Thread = {
   waitingSet: string // the open question set's id (map.mjs waiting_set), '' when none or not recorded
   // One stamp per question of waitingLines(waitingOnOwner), in its order: when that question was first asked in its
   // words (map.mjs waiting_stamps). A question with no usable stamp (an older thread, a stamps line whose count does
-  // not match the questions, an unreadable stamp) takes waitingAt. Empty with no question.
+  // not match the questions or whose waiting_stamps_at is not waiting_at, an unreadable stamp) takes waitingAt. Empty with no question.
   waitingStamps: number[]
   destination: string
   check: string
@@ -54,7 +54,11 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
   const waitingOnOwner = waiting === '' || waiting === 'null' ? null : waiting
   const waitingAt = Date.parse(field('waiting_at')) || 0
   const asked = waitingLines(waitingOnOwner)
-  const stamps = waitingLines(field('waiting_stamps'))
+  // waiting_stamps_at is the waiting_at the stamps were written with; one that differs means an older map.mjs rewrote
+  // the questions and left the stamps, so they count as missing. No tag (a map.mjs between the two): trusted as before.
+  // Compared with any ` # …` kept, as map.mjs compares the raw lines, so both read one file the same way.
+  const tag = field('waiting_stamps_at', false)
+  const stamps = tag && tag !== field('waiting_at', false) ? [] : waitingLines(field('waiting_stamps'))
   const waitingStamps = asked.map((_, i) => (stamps.length === asked.length && Date.parse(stamps[i]!)) || waitingAt)
   const parked = bullets('Parked').filter(b => !PLACEHOLDER.test(b))
   return {
