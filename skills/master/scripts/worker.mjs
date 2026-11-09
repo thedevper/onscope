@@ -38,6 +38,7 @@ import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, thr
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
+import { installedRoot, TARGETS } from './shim.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -53,6 +54,12 @@ const MAP = join(ROOT, 'skills', 'map', 'scripts', 'map.mjs');
 const HOME = real(home());
 const CWD = real(process.cwd());
 const settingsFile = join(D, 'master-settings.json');
+// What the master settings and the master's commands name: copies of shim.mjs in D/bin, which run the installed
+// onscope's worker.mjs and map.mjs at call time, so neither the file nor the commands name a version. The data
+// folder as given, not its real path: a shim finds the config folder from the path it is run by.
+const SHIMS = join(dataDir(), 'bin');
+const WORKER_CMD = join(SHIMS, 'worker.mjs');
+const MAP_CMD = join(SHIMS, 'map.mjs');
 const startLine = () => masterStartLine(settingsFile);
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
@@ -77,7 +84,7 @@ const need = (name) => {
 
 // The map writes the master runs without a prompt (its own permission mode is bypass; kept for a master
 // the owner switches to another mode).
-const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP} ${c}`);
+const MAP_WRITES = ['thread', 'propose', 'asked'].map((c) => `${MAP_CMD} ${c}`);
 
 // The master session's settings, passed with --settings so only that session gets them. Owner decisions
 // (2026-11-02): no sandbox and bypassPermissions, like the owner's own sessions. The env records the cwd the
@@ -90,8 +97,26 @@ function masterSettings(cwd) {
     sandbox: { enabled: false },
     // The master pane docks beside the transcript only in the fullscreen renderer (owner's design: right side, ~40%).
     tui: 'fullscreen',
-    permissions: { defaultMode: 'bypassPermissions', allow: [SELF, ...MAP_WRITES].map((s) => `Bash(node ${s} *)`) },
+    permissions: { defaultMode: 'bypassPermissions', allow: [WORKER_CMD, ...MAP_WRITES].map((s) => `Bash(node ${s} *)`) },
   };
+}
+// Puts this version's shim.mjs at D/bin/worker.mjs and D/bin/map.mjs (temp file, then rename, so a master calling
+// one meanwhile never reads half a file).
+function writeShims() {
+  mkdirSync(SHIMS, { recursive: true });
+  for (const name of Object.keys(TARGETS)) {
+    const tmp = join(SHIMS, `.${name}.${process.pid}.tmp`);
+    copyFileSync(join(ROOT, 'skills', 'master', 'scripts', 'shim.mjs'), tmp);
+    renameSync(tmp, join(SHIMS, name));
+  }
+}
+// A copy in the plugin cache that is not the installed version: an older folder an update left behind, run by a
+// command from before the update, or by an older master's session start (which would write its older shims over the
+// newer ones). A dev copy (outside the cache) is left be.
+function notInstalled() {
+  if (!under(ROOT, real(join(CFG, 'plugins')))) return;
+  const installed = installedRoot(CFG);
+  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version (${installed ?? 'none found'}). Run worker.mjs only as: node ${WORKER_CMD}`);
 }
 // Settings from before 0.3.1 recorded the tools' full paths (env ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE)
 // and named that node in the allow rules. Such a file, otherwise as onscope wrote it, is read as the current
@@ -150,7 +175,7 @@ const { values: o } = parseArgs({
       .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
   ),
 });
-const redo = () => `Run node ${SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
+const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
@@ -235,12 +260,16 @@ try {
     which('claude');
     checkNode();
     noGlob([CWD, D, ROOT]);
+    noBackslash([SHIMS]);
+    noGlob([SHIMS]);
+    notInstalled();
   } else if (master) {
     const { file, stale } = withoutStale(readJson(settingsFile));
     const recorded = file?.env?.ONSCOPE_CWD;
     if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
     if (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
     if (CWD !== recorded) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${recorded}). ${redo()}`);
+    notInstalled();
     checkNode();
     if (stale.length) process.stderr.write(`onscope worker: note: ${settingsFile} still records ${stale.join(', ')}; onscope finds these tools on PATH now, so they were ignored. ${redo()}\n`);
   }
@@ -328,9 +357,10 @@ const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, 
 
 try {
   if (o['master-settings']) {
+    writeShims();
     writeJsonAtomic(settingsFile, masterSettings(CWD));
     const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())).where : '';
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${SELF} --repo ...\n`);
+    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
   if (o.end) {

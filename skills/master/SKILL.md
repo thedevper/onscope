@@ -33,6 +33,7 @@ To add a repo for workers, bind it to a map domain (map skill) or add its real p
    <worker command> --repo <repo folder> --name <name> --domain <domain> [--parent <thread>] --destination "<destination>" --type <feat|fix|hotfix|release|chore> --owns "<files>" [--check "<command>"] [--out-of-scope "<files or work>"] --master "${CLAUDE_SESSION_ID}"
    ```
    - Run it as written, `node` and the script path in full; never through a shell variable (zsh does not split it).
+   - `<worker command>` is `node <onscope data>/bin/worker.mjs`, a shim that runs the installed onscope whatever its version; never a `plugins/cache/…/<version>/…` copy, even one an earlier message names. In the master, run the map's `thread`, `propose` and `asked` the same way: `node <onscope data>/bin/map.mjs …`.
    - `--owns` takes globs (`src/refunds/**`, `/abs/repo/**`), which the pane's ON SCOPE strip checks every edit against; prose is refused, and no `--owns` means the whole clone. Give it on every start; change it with `<worker command> --scope <name> --owns "<files>"`.
    - `--type` is the kind of work (onscope git skill), `feat` by default. The branch is `<type>/<name>`, so the name is a short kebab about the work (`refund-api`), not the worker.
    - `--check` (the command that proves it done) and `--out-of-scope`: give each when you know it.

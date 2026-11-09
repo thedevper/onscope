@@ -13,6 +13,7 @@ import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { configDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
+import { installedRoot, TARGETS } from './shim.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -68,22 +69,13 @@ function modelOf(argv) {
   return argv[i] === '--model' ? (argv[i + 1] ? ['--model', quote(argv[i + 1])] : []) : [quote(argv[i])];
 }
 
-// The installed onscope's worker.mjs, by Claude Code's record of installed plugins (CFG/plugins/installed_plugins.json),
-// or undefined. Not this script's own copy: after an update the master that runs this is still the old
-// version, and its worker.mjs would write the old settings again.
+// The installed onscope's worker.mjs, by Claude Code's record of installed plugins (shim.mjs installedRoot: an
+// onscope@… entry of CFG/plugins/installed_plugins.json, a user install first, inside CFG/plugins), or undefined.
+// Not this script's own copy: after an update the master that runs this is still the old version, and its
+// worker.mjs would write the old shims again.
 export function installedWorker(cfg = configDir()) {
-  let plugins;
-  try {
-    plugins = readJson(join(cfg, 'plugins', 'installed_plugins.json'))?.plugins;
-  } catch {} // a record that is not JSON: none found, and the restart goes on with a note
-  for (const [key, list] of Object.entries(plugins && typeof plugins === 'object' ? plugins : {})) {
-    if (!key.startsWith('onscope@') || !Array.isArray(list)) continue;
-    // A user install first: the master starts with user settings only (--setting-sources user).
-    for (const p of [...list].sort((a, b) => (b?.scope === 'user') - (a?.scope === 'user'))) {
-      const worker = typeof p?.installPath === 'string' && isAbsolute(p.installPath) ? join(p.installPath, 'skills', 'master', 'scripts', 'worker.mjs') : '';
-      if (worker && existsSync(worker)) return worker;
-    }
-  }
+  const root = installedRoot(cfg);
+  return root && join(root, ...TARGETS['worker.mjs']);
 }
 
 // Writes the master settings for the installed onscope before the master respawns, so one restart loads them

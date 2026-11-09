@@ -62,6 +62,9 @@ function setup() {
   const file = join(data, 'master-settings.json');
   return { env, desk, data, file, settings: () => JSON.parse(readFileSync(file, 'utf8')) };
 }
+// Settings as onscope wrote them before the shims (0.3.27 and earlier): one version's own worker.mjs and map.mjs.
+const OLD = '/cache/onscope/0.1.26/skills';
+const versioned = (s, fresh) => JSON.stringify(fresh).replaceAll(join(s.data, 'bin', 'worker.mjs'), `${OLD}/master/scripts/worker.mjs`).replaceAll(join(s.data, 'bin', 'map.mjs'), `${OLD}/map/scripts/map.mjs`);
 const start = (s, cwd, env = {}) => {
   const res = run('skills/master/scripts/master-start.mjs', { env: { ...s.env, ...env }, cwd, input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'sid', cwd }) });
   assert.equal(res.code, 0, res.stderr);
@@ -79,16 +82,17 @@ test('a plain session in the master folder is told to open the master with --ope
 test('in the master, settings naming another onscope version are rewritten for this one', () => {
   const s = setup();
   const fresh = s.settings();
-  const old = JSON.parse(JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs'));
+  const old = JSON.parse(versioned(s, fresh));
+  assert.notDeepEqual(old, fresh);
   writeFileSync(s.file, JSON.stringify(old));
   // Run as the installed plugin: Claude Code passes a root under CFG/plugins (here a link to this repo).
   const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
   mkdirSync(join(installed, '..'), { recursive: true });
   symlinkSync(ROOT, installed);
   const ctx = start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed });
-  assert.match(ctx, /master settings were rewritten for this version/);
-  // A bare node, found on PATH (the allow rules name it so), never a recorded path.
-  assert.ok(ctx.includes(`Run worker.mjs only as: node ${WORKER}`), ctx.slice(-400));
+  assert.match(ctx, /master settings were rewritten to run the installed onscope through its shims/);
+  // A bare node, found on PATH (the allow rules name it so), never a recorded path; the shim, never a version's copy.
+  assert.ok(ctx.includes(`Run worker.mjs only as: node ${join(s.data, 'bin', 'worker.mjs')} `), ctx.slice(-400));
   assert.deepEqual(s.settings(), fresh);
   assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/, 'up to date: nothing said');
 });
@@ -117,7 +121,7 @@ test('in the master, settings that still record tool paths are rewritten without
 test('in the master, a dev copy of onscope (not under the config dir plugins folder) leaves the master settings alone', () => {
   const s = setup();
   const fresh = s.settings();
-  const old = JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs');
+  const old = versioned(s, fresh);
   writeFileSync(s.file, old);
   const ctx = start(s, s.desk, { ...fresh.env });
   assert.match(ctx, /not the installed plugin, so the master settings were left as they are/);
@@ -128,7 +132,7 @@ test('a master restored with an older settings copy is told so, though the setti
   const s = setup();
   const fresh = s.settings();
   const copy = join(s.data, 'restored-copy.json');
-  writeFileSync(copy, JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs'));
+  writeFileSync(copy, versioned(s, fresh));
   // The hook runs under a process whose program is named claude and was given the old copy, as cmux restores one.
   const claude = join(s.env.HOME, 'bin', 'claude');
   rmSync(claude);
@@ -146,9 +150,9 @@ test('a master restored with an older settings copy is told so, though the setti
     return contextOf(res.stdout);
   };
   const ctx = under(copy);
-  assert.match(ctx, /started with settings from another onscope version/);
-  assert.ok(ctx.includes(`Run worker.mjs only as: node ${WORKER}`), ctx.slice(-400));
-  assert.doesNotMatch(under(s.file), /another onscope version/, 'started with the current settings: nothing said');
+  assert.match(ctx, /started with settings from an older onscope/);
+  assert.ok(ctx.includes(`Run worker.mjs only as: node ${join(s.data, 'bin', 'worker.mjs')} `), ctx.slice(-400));
+  assert.doesNotMatch(under(s.file), /older onscope/, 'started with the current settings: nothing said');
 });
 
 // The master's env inside tmux, with a fake tmux that names this run's restart.mjs as the pane's process
@@ -165,7 +169,7 @@ function fakeTmux(s, masterEnv, respawn) {
 test('one master restart after an update: --self writes the installed version\'s settings first, and the session start then finds nothing to rewrite', () => {
   const s = setup();
   const fresh = s.settings();
-  const old = JSON.stringify(fresh).replaceAll(WORKER, '/cache/onscope/0.1.26/skills/master/scripts/worker.mjs');
+  const old = versioned(s, fresh);
   writeFileSync(s.file, old);
   const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
   mkdirSync(join(installed, '..'), { recursive: true });
@@ -215,7 +219,7 @@ test('one master restart after an update: --self writes the installed version\'s
   });
   assert.equal(res.status, 0, res.stderr);
   const ctx = contextOf(res.stdout);
-  assert.doesNotMatch(ctx, /rewritten|another onscope version|master can be restarted/);
+  assert.doesNotMatch(ctx, /rewritten|older onscope|out of date|master can be restarted/);
   assert.deepEqual(s.settings(), fresh);
 });
 
@@ -243,11 +247,155 @@ test('restart --self with no installed onscope, a record that is not JSON, or a 
   writeFileSync(record, '{not json');
   assert.match(self().stdout, /note: no installed onscope was found/);
   // An install whose worker.mjs fails; a project install listed first is passed over for the user one.
-  const broken = join(s.env.HOME, 'broken');
+  const broken = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', 'broken');
   mkdirSync(join(broken, 'skills', 'master', 'scripts'), { recursive: true });
   writeFileSync(join(broken, 'skills', 'master', 'scripts', 'worker.mjs'), "process.stderr.write('onscope worker: boom\\n'); process.exit(1);\n");
-  writeFileSync(record, JSON.stringify({ version: 2, plugins: { 'onscope@onscope': [{ scope: 'project', installPath: ROOT }, { scope: 'user', installPath: broken }] } }));
+  writeFileSync(record, JSON.stringify({ version: 2, plugins: { 'onscope@onscope': [{ scope: 'project', installPath: installed }, { scope: 'user', installPath: broken }] } }));
   const r = self();
   assert.match(r.stdout, /note: the master settings could not be written \(onscope worker: boom\); if they are from another version, its session start rewrites them and a second restart loads them/);
   assert.equal(readFileSync(s.file, 'utf8'), before);
+});
+
+// The master settings name D/bin/worker.mjs and D/bin/map.mjs, copies of shim.mjs that run the installed onscope's
+// script at call time. Before them, the file and the master's commands named plugins/cache/…/<version>/…, which went
+// stale on every update: the new version's worker.mjs refused the file, and the old version's copy, still in the
+// cache, ran by the old command (probe 2026-11-09).
+const SHIM = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'shim.mjs'), 'utf8');
+// A fake onscope version in the cache: its worker.mjs and map.mjs print the version, their args and exit 3.
+function fakeVersion(s, v) {
+  const dir = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', v);
+  for (const [sub, name] of [['master', 'worker.mjs'], ['map', 'map.mjs']]) {
+    mkdirSync(join(dir, 'skills', sub, 'scripts'), { recursive: true });
+    writeFileSync(join(dir, 'skills', sub, 'scripts', name), `console.log(${JSON.stringify(`${v} ${name}`)}, process.argv.slice(2).join(' '), process.env.CLAUDE_PLUGIN_ROOT); process.exit(3);\n`);
+  }
+  return dir;
+}
+const writeRecord = (s, plugins) => {
+  mkdirSync(join(s.env.CLAUDE_CONFIG_DIR, 'plugins'), { recursive: true });
+  writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'installed_plugins.json'), typeof plugins === 'string' ? plugins : JSON.stringify({ version: 2, plugins }));
+};
+const viaShim = (s, name, args, env = {}) => spawnSync(process.execPath, [join(s.data, 'bin', name), ...args], { env: { ...s.env, ...env }, cwd: s.desk, encoding: 'utf8' });
+
+test('the master settings name the shims, with the same four allow rules, and no onscope version', () => {
+  const s = setup();
+  const m = s.settings();
+  const bin = join(realpathSync(s.data), 'bin');
+  assert.deepEqual(m.permissions.allow, [`Bash(node ${bin}/worker.mjs *)`, ...['thread', 'propose', 'asked'].map((c) => `Bash(node ${bin}/map.mjs ${c} *)`)]);
+  assert.doesNotMatch(readFileSync(s.file, 'utf8'), /plugins|skills\//);
+  for (const n of ['worker.mjs', 'map.mjs']) assert.equal(readFileSync(join(bin, n), 'utf8'), SHIM, `${n} is this version's shim.mjs`);
+});
+
+test('a shim runs the installed version current at call time, never an older folder left in the cache', () => {
+  const s = setup();
+  const v1 = fakeVersion(s, '1.0.0');
+  const v2 = fakeVersion(s, '2.0.0');
+  const entry = (dir) => ({ 'onscope@onscope': [{ scope: 'user', installPath: dir, version: 'x' }] });
+  writeRecord(s, entry(v1));
+  const r = viaShim(s, 'worker.mjs', ['--who', 'a b'], { CLAUDE_PLUGIN_ROOT: '/stale/root' });
+  assert.equal(r.status, 3, 'its exit status is passed on');
+  assert.equal(r.stdout, `1.0.0 worker.mjs --who a b ${v1}\n`, 'args as given; a stale CLAUDE_PLUGIN_ROOT replaced');
+  // The update: the record moves on, the old folder stays.
+  writeRecord(s, entry(v2));
+  assert.equal(viaShim(s, 'worker.mjs', ['--who', 'x']).stdout, `2.0.0 worker.mjs --who x ${v2}\n`);
+  assert.equal(viaShim(s, 'map.mjs', ['thread', 'd']).stdout, `2.0.0 map.mjs thread d ${v2}\n`);
+  // A project install listed first is passed over for the user one.
+  writeRecord(s, { 'onscope@onscope': [{ scope: 'project', installPath: v1 }, { scope: 'user', installPath: v2 }] });
+  assert.match(viaShim(s, 'worker.mjs', []).stdout, /^2\.0\.0 /);
+  // Also across marketplaces: a project install under a key listed first is passed over for a user one under another.
+  writeRecord(s, { 'onscope@dev': [{ scope: 'project', installPath: v1 }], 'onscope@onscope': [{ scope: 'user', installPath: v2 }] });
+  assert.match(viaShim(s, 'worker.mjs', []).stdout, /^2\.0\.0 /);
+  // A target killed by a signal ends the shim the same way: it runs in the shim's own process.
+  writeFileSync(join(v2, 'skills', 'map', 'scripts', 'map.mjs'), "process.kill(process.pid, 'SIGTERM');\n");
+  const killed = viaShim(s, 'map.mjs', []);
+  assert.equal(killed.signal, 'SIGTERM');
+});
+
+test('a shim with no installed onscope fails with one clear line and runs nothing', () => {
+  const s = setup();
+  const v1 = fakeVersion(s, '1.0.0');
+  // An install outside CFG/plugins, or one without worker.mjs, does not count.
+  const outside = join(s.env.HOME, 'elsewhere');
+  mkdirSync(join(outside, 'skills', 'master', 'scripts'), { recursive: true });
+  writeFileSync(join(outside, 'skills', 'master', 'scripts', 'worker.mjs'), 'console.log("ran"); process.exit(0);\n');
+  const empty = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', 'empty');
+  mkdirSync(empty, { recursive: true });
+  const records = [null, '{not json', { 'other@onscope': [{ scope: 'user', installPath: v1 }] }, { 'onscope@onscope': [{ scope: 'user', installPath: outside }] }, { 'onscope@onscope': [{ scope: 'user', installPath: 'relative/path' }, { scope: 'user', installPath: empty }] }];
+  for (const rec of records) {
+    if (rec !== null) writeRecord(s, rec);
+    const r = viaShim(s, 'worker.mjs', ['--who', 'x']);
+    assert.equal(r.status, 1, JSON.stringify(rec));
+    assert.equal(r.stdout, '', 'nothing ran');
+    assert.match(r.stderr, /^onscope: onscope is not installed in .*cfg \(no onscope@… entry in .*installed_plugins\.json whose folder holds it\)\. Install or enable the onscope plugin, then open the master again\.\n$/);
+  }
+  // A copy under any other name runs nothing.
+  writeRecord(s, { 'onscope@onscope': [{ scope: 'user', installPath: v1 }] });
+  writeFileSync(join(s.data, 'bin', 'restart.mjs'), SHIM);
+  const r = viaShim(s, 'restart.mjs', []);
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /runs only worker\.mjs or map\.mjs through this file, not restart\.mjs/);
+});
+
+test('in the master, an older onscope folder still in the cache is refused; the shim runs the installed one', () => {
+  const s = setup();
+  const cache = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope');
+  // The old version: a real copy of this onscope in the cache, as an update leaves it.
+  const old = join(cache, '0.0.1');
+  mkdirSync(old, { recursive: true });
+  for (const d of ['scripts', 'skills', 'rules', 'package.json']) assert.equal(spawnSync('cp', ['-R', join(ROOT, d), old]).status, 0);
+  const installed = join(cache, '9.9.9');
+  symlinkSync(ROOT, installed);
+  writeRecord(s, { 'onscope@onscope': [{ scope: 'user', installPath: installed, version: '9.9.9' }] });
+  const env = { ...s.env, ...s.settings().env };
+  const args = ['--repo', s.desk, '--name', 'x', '--domain', 'd', '--destination', 'y'];
+  const direct = spawnSync(process.execPath, [join(old, 'skills', 'master', 'scripts', 'worker.mjs'), ...args], { env, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(direct.status, 1);
+  assert.match(direct.stderr, /this is onscope from .*0\.0\.1, not the installed version \(.*9\.9\.9\)\. Run worker\.mjs only as: node .*\/bin\/worker\.mjs/);
+  // Through the shim the installed worker.mjs runs and takes the settings as current (it stops later, on the repo).
+  const shim = viaShim(s, 'worker.mjs', args, s.settings().env);
+  assert.equal(shim.status, 1);
+  assert.doesNotMatch(shim.stderr, /not the installed version|differs from what onscope generates|not an onscope master/, shim.stderr);
+  assert.match(shim.stderr, /^onscope worker: /);
+  // An older version's --master-settings (an older master's session start runs it) refuses, so it never writes its
+  // older shims over the installed version's; that session start says so and leaves the file.
+  const before = readFileSync(s.file, 'utf8');
+  writeFileSync(join(s.data, 'bin', 'map.mjs'), SHIM + '// newer\n');
+  const oldMs = spawnSync(process.execPath, [join(old, 'skills', 'master', 'scripts', 'worker.mjs'), '--master-settings'], { env: s.env, cwd: s.desk, encoding: 'utf8' });
+  assert.equal(oldMs.status, 1);
+  assert.match(oldMs.stderr, /not the installed version/);
+  const ctx = start(s, s.desk, { ...s.settings().env, CLAUDE_PLUGIN_ROOT: old });
+  assert.match(ctx, /This master runs onscope from .*0\.0\.1, not the installed version \(.*9\.9\.9\), so the master settings were left as they are/);
+  assert.equal(readFileSync(s.file, 'utf8'), before);
+  assert.equal(readFileSync(join(s.data, 'bin', 'map.mjs'), 'utf8'), SHIM + '// newer\n');
+});
+
+test('a data folder linked outside the config folder: the settings name the link, and the shim finds onscope through it', () => {
+  const home = realpathSync(tempDir());
+  const cfg = join(home, 'cfg');
+  const desk = join(home, 'desk');
+  for (const d of [join(home, 'bin'), join(home, 'elsewhere', 'onscope'), cfg, desk]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(home, 'bin', 'claude'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(home, 'bin', 'claude'), 0o755);
+  const data = join(cfg, 'onscope');
+  symlinkSync(join(home, 'elsewhere', 'onscope'), data);
+  const s = { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${join(home, 'bin')}:${process.env.PATH}` }, data, desk };
+  const ms = spawnSync(process.execPath, [WORKER, '--master-settings'], { env: s.env, cwd: desk, encoding: 'utf8' });
+  assert.equal(ms.status, 0, ms.stderr);
+  const m = JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8'));
+  assert.equal(m.permissions.allow[0], `Bash(node ${join(data, 'bin', 'worker.mjs')} *)`, 'the link, not its target');
+  const v1 = fakeVersion(s, '1.0.0');
+  writeRecord(s, { 'onscope@onscope': [{ scope: 'user', installPath: v1 }] });
+  assert.equal(viaShim(s, 'worker.mjs', ['--who', 'x']).stdout, `1.0.0 worker.mjs --who x ${v1}\n`);
+});
+
+test('in the master, current settings with an out-of-date shim are rewritten', () => {
+  const s = setup();
+  const fresh = s.settings();
+  writeFileSync(join(s.data, 'bin', 'map.mjs'), '// an older shim\n');
+  const installed = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', '9.9.9');
+  mkdirSync(join(installed, '..'), { recursive: true });
+  symlinkSync(ROOT, installed);
+  assert.match(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /master settings were rewritten/);
+  assert.equal(readFileSync(join(s.data, 'bin', 'map.mjs'), 'utf8'), SHIM);
+  assert.doesNotMatch(start(s, s.desk, { ...fresh.env, CLAUDE_PLUGIN_ROOT: installed }), /rewritten/);
 });

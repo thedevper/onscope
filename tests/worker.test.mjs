@@ -172,10 +172,11 @@ test('master settings record no tool path: allow lines and the printed worker co
   const m = settingsOf(s);
   assert.deepEqual(Object.keys(m.env), ['ONSCOPE_MASTER', 'ONSCOPE_CWD']);
   assert.ok(m.permissions.allow.length > 1 && m.permissions.allow.every((r) => r.startsWith('Bash(node /')), m.permissions.allow.join('\n'));
-  assert.ok(m.permissions.allow.includes(`Bash(node ${realpathSync(WORKER)} *)`));
+  const shim = join(s.data, 'bin', 'worker.mjs');
+  assert.ok(m.permissions.allow.includes(`Bash(node ${shim} *)`));
   const res = run(s, ['--master-settings'], { ONSCOPE_MASTER: '' });
   assert.equal(res.code, 0, res.stderr);
-  assert.ok(res.stdout.includes(`run worker.mjs with this exact command: node ${realpathSync(WORKER)} --repo ...`), res.stdout);
+  assert.ok(res.stdout.includes(`run worker.mjs with this exact command: node ${shim} --repo ...`), res.stdout);
 });
 
 test('a missing git or claude is one line naming what to install', () => {
