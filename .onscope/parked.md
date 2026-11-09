@@ -1,15 +1,14 @@
-Board (2026-11-09, main c9d9738 after #152-#164, v0.3.25; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
-CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI.
+Board (2026-11-09, main b749431 after #152-#170, v0.3.25; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
-- master-pane test world() fails above a mocked-time budget
 - re-measure the #128 review tune 2026-11-14, per review
 LATER:
-- pane rows by live agent
+- pane rows by live agent (in progress: pane-live-agent)
 - master-settings shim path
 - one shared install helper
-- null-session registry entry holds a thread
+- null-session registry entry holds a thread (in progress: thread-holder-null)
 - measure the background wake race
 - what marks a bg worker for its hooks (env filter)
 - recommend.mjs match shared with worker.mjs fitSkills
@@ -35,8 +34,8 @@ LATER:
 - master-pane openView shares worker.mjs's cmux check
 - test for stopUnbound's unreadable-ps branch (weigh a seam)
 - docs/formats.md master pane: report session, focus after ทิ้ง/เปลี่ยน
-- golden NO_SKIP misses three skip forms
-- tests passes() reads count:N as contains
+- golden NO_SKIP misses three skip forms (in progress: golden-grader-fixes)
+- tests passes() reads count:N as contains (in progress: golden-grader-fixes)
 - recommend.test.mjs own grader reader
 - docs: the --done rule and waiting_stamps_at
 - store/lock recursive mkdir can bring back a removed data dir
@@ -45,8 +44,10 @@ LATER:
 - an untagged map.mjs write leaves a stale waiting_stamps_at
 - docs: waiting_stamps_at in formats.md
 - incident report carries the raw stamps lines
-- incident write-up format (after DeepSeek Harness)
 - golden refresh read for errors before it is accepted
+- tested-tree lookup on pull_request too
+- a CI-green report names the run and its commit
+- Actions minutes line in the master digest
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -98,13 +99,13 @@ IDEA:
 - [x] 2026-11-05 docs/integration-m5.md:49 still lists three review outcomes (fixed, dismissed, missed); add reported and carded or mark the doc historical (from: review log outcomes)
 - [x] 2026-11-05 README.md:40 stat '35 dismissed as not real' predates reported/carded; some may be real. Recount after the master rewrites review-log.jsonl (from: review log outcomes)
 - [x] 2026-11-05 A question whose text a worker edits takes a new first-seen stamp and moves to the bottom of the รอคุณ box; after a pane reload the order falls back to waiting_at (from master review of #49) (from: C2.1 pane question order) — closed 2026-11-07: merged into the per-question waiting stamps card
-- [ ] 2026-11-05 [LATER] Pane rows, stall checks and the latest-message read match a worker by its registry session only: resolve each worker to its live agent once per poll (id, name, worktree) and use it everywhere, or write a found new session id back to workers.json (from: C1.2 pane session lookup)
+- [ ] 2026-11-05 [LATER] Pane rows, stall checks and the latest-message read match a worker by its registry session only: resolve each worker to its live agent once per poll (id, name, worktree) and use it everywhere, or write a found new session id back to workers.json; in progress as pane-live-agent (from: C1.2 pane session lookup)
 - [x] 2026-11-05 [LATER] Pane รายงาน tab: a new worker registered under a just-closed worker's name within one poll inherits its report; key the entry by session id, not name (from: master review of #55) — done in #154: a report entry holds the session that wrote it and a row shows only its registered session's entry; older entries take their worker's session
 - [ ] 2026-11-06 [LATER] master-settings names worker.mjs by a version-independent path (a shim in D), so every way back into the master (cmux restore, open master, a manual resume) needs one restart after an update, not only restart.mjs --self (from: worker lifecycle fixes)
 - [ ] 2026-11-06 [LATER] One shared helper finds the installed onscope and writes master-settings, used by both session-start.mjs and restart.mjs (their timeout, cwd and messages differ now) (from: worker lifecycle fixes)
 - [x] 2026-11-06 Check a held thread by the map thread file's owner: (a live session) instead of the worker registry: covers an owner that is not a worker, and an ended worker still recorded as owner (the new worker needs --take) (from: worker lifecycle fixes) — closed 2026-11-07: done in #80 and #83 (map.mjs and worker.mjs holderOf check the map owner session)
 - [x] 2026-11-06 [NEXT] safety: when the switch set equals the value already in force, the undo should remove this scope's switch rather than say ask (ask is stricter than before when settings already allow push) (from: worker lifecycle fixes) — done in #110: the undo removes this scope's switch (set <line> unset)
-- [ ] 2026-11-06 [LATER] Thread holder check: a registry entry left with session null blocks its thread until --bind or --end, and a session the owner opened by hand in a worker's worktree counts as the holder (from: master review of #62)
+- [ ] 2026-11-06 [LATER] Thread holder check: a registry entry left with session null blocks its thread until --bind or --end, and a session the owner opened by hand in a worker's worktree counts as the holder; in progress as thread-holder-null (from: master review of #62)
 - [ ] 2026-11-06 [IDEA] I2 checkpoints: save each worker turn as refs/onscope/<worker>/<n> (not refs/worktree: gc elsewhere prunes it), revert with 6 guards, delete refs in worker.mjs --end. ~1 day. See docs/spikes/worker-checkpoints-perms.md (from: spike worker-checkpoints-perms)
 - [ ] 2026-11-06 [IDEA] I3 worker permissions: worker mode = min(master's current mode from hook permission_mode); plan refuses; worker allow list below bypass (~70 asks per worker otherwise). ~1 day. See docs/spikes/worker-checkpoints-perms.md (from: spike worker-checkpoints-perms)
 - [x] 2026-11-06 Remove the terminal worker path one release after background workers ship: cmux.mjs, cmux-ids.mjs, terminal.mjs, box.mjs (about 220 lines), broker.json workerTerminal, the pane's cmux/Terminal send, auto-Enter and transcript delivery checks, and restart.mjs's cmux resume (from: Card D1-A: workers run as Claude Code background sessions) (done in chore/drop-terminal: cmux.mjs, cmux-ids.mjs, box.mjs and the terminal start gone; terminal.mjs keeps only `open`, which the master itself, --trust, เปิด session and เปิดกลับมา use; restart.mjs keeps only --self)
@@ -210,8 +211,8 @@ IDEA:
 - [ ] 2026-11-09 [LATER] master-pane openView gates cmux the way worker.mjs does, through one shared check (from: #153 follow-up)
 - [ ] 2026-11-09 [LATER] worker.mjs stopUnbound's unreadable-ps branch has no test (it calls /bin/ps by absolute path); weigh a test-only seam against leaving it untested (from: #153 follow-up)
 - [ ] 2026-11-09 [LATER] docs/formats.md master pane: a report entry holds the session that wrote it, and where the focus goes after ทิ้ง and เปลี่ยน (from: #154 follow-up)
-- [ ] 2026-11-09 [LATER] golden NO_SKIP misses three skip forms: a quoted key, the shorthand and an expression (from: #155 review)
-- [ ] 2026-11-09 [LATER] tests: passes() reads a count:N grader as contains (from: #155 review)
+- [ ] 2026-11-09 [LATER] golden NO_SKIP misses three skip forms: a quoted key, the shorthand and an expression; in progress as golden-grader-fixes (from: #155 review)
+- [ ] 2026-11-09 [LATER] tests: passes() reads a count:N grader as contains; in progress as golden-grader-fixes (from: #155 review)
 - [ ] 2026-11-09 [LATER] tests: recommend.test.mjs still has its own grader reader; move it to the shared one in tests/helpers.mjs (from: #155 review)
 - [ ] 2026-11-09 [LATER] docs/formats.md, skills/map/SKILL.md and skills/master/brief.md: the --done rule (a check counting failures stays open) and the waiting_stamps_at tag (from: #157 follow-up)
 - [ ] 2026-11-09 [LATER] store.mjs and lib/lock.mjs mkdir their folder recursively, so a data dir removed between the scan's check and the write can still come back (from: #156 follow-up)
@@ -221,6 +222,9 @@ IDEA:
 - [ ] 2026-11-09 [LATER] a map.mjs from before the waiting_stamps_at tag, writing after a tagged write, leaves a stale waiting_stamps_at over good stamps, so map.mjs and the pane's reader both read them as missing (from: #162 follow-up)
 - [ ] 2026-11-09 [LATER] docs/formats.md does not document waiting_stamps_at (from: #162 follow-up)
 - [ ] 2026-11-09 [LATER] the pane's incident report does not carry a thread's raw waiting_stamps and waiting_stamps_at lines (from: #162 follow-up)
-- [ ] 2026-11-09 [NEXT] tests/mods/master-pane.test.tsx world() adds up the mocked time each test advances and fails the test above a budget (about 5 min), naming the cause, so a long mocked timeline fails locally at once instead of timing out at random on a loaded CI runner (each mocked second costs one pane poll) (from: #148, #164)
-- [x] 2026-11-09 [LATER] an incident write-up format for onscope: an executive summary, why every check missed it, and the guards it added, each linked (idea from DeepSeek Harness, github.com/deepseek-ai/deepseek-harness, MIT, its docs/postmortem) (from: research on DeepSeek Harness 2026-11-09) — done in chore/postmortem-format: docs/postmortem.md holds when to write one (the hotfix bar, plus an escaped bug), a short template with a line per check that missed it, and where write-ups live (each project keeps its own); the review skill's `missed` outcome points to it; credited in CREDITS.md; no new gate
+- [x] 2026-11-09 [NEXT] tests/mods/master-pane.test.tsx world() adds up the mocked time each test advances and fails the test above a budget (about 5 min), naming the cause, so a long mocked timeline fails locally at once instead of timing out at random on a loaded CI runner (each mocked second costs one pane poll) (from: #148, #164) — done in #167: world()'s clock throws at the step that crosses a test's budget (5 mocked minutes by default, a named { mockedBudgetMs } for a test that must wait out a pane constant), naming the test and its mocked seconds; no timeout raised, no test skipped
+- [x] 2026-11-09 [LATER] an incident write-up format for onscope: an executive summary, why every check missed it, and the guards it added, each linked (idea from DeepSeek Harness, github.com/deepseek-ai/deepseek-harness, MIT, its docs/postmortem) (from: research on DeepSeek Harness 2026-11-09) — done in #169: docs/postmortem.md holds when to write one (the hotfix bar, plus an escaped bug), a short template with a line per check that missed it, and where write-ups live (each project keeps its own); the review skill's `missed` outcome points to it; credited in CREDITS.md; no new gate
 - [ ] 2026-11-09 [LATER] when a golden eval expected output or grader fixture is refreshed, the refresh is read for error codes or failed-tool outputs before it is accepted, so a broken run never becomes the expected result (after DeepSeek Harness's postmortem, where refreshed snapshots recorded an unknown-tool error as the expected result; github.com/deepseek-ai/deepseek-harness, MIT, docs/postmortem) (from: research on DeepSeek Harness 2026-11-09)
+- [ ] 2026-11-09 [LATER] the squash push to a PR branch before a local merge reruns the full PR suite though the same tree already passed in that PR: run the tested-tree lookup on pull_request too, so a PR run skips a tree a PR run of this repo already passed (from: #170)
+- [ ] 2026-11-09 [LATER] a worker's report that CI is green names the run and the commit it tested, so a green from an older commit or a skipped run cannot pass for the PR head (from: CI-minutes postmortem)
+- [ ] 2026-11-09 [LATER] the master digest carries a line with the Actions minutes used this month against the free allowance, so a run-out shows before CI stops (from: CI-minutes postmortem)
