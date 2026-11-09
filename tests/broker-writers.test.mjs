@@ -7,7 +7,8 @@ import { ROOT } from './helpers.mjs';
 // Policy lint, not a boundary: it keeps onscope's own code from writing approvals. The master runs
 // without a sandbox (owner decision 2026-11-02); a decision without its nonce counts as deny.
 const ALLOWED = new Set(['mods/master-pane.tsx', 'scripts/broker.mjs']);
-const SKIP = /^(\.git|node_modules|tests|docs)(\/|$)/;
+// The board (.onscope) is prose like docs, and a board-only change no longer runs CI, so it is not linted.
+const SKIP = /^(\.git|node_modules|tests|docs|\.onscope)(\/|$)/;
 
 function walk(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {

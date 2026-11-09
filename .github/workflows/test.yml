@@ -1,9 +1,14 @@
 name: test
 
+# A change that touches only the board (.onscope/**) skips this workflow; one that also
+# touches any other file still runs it. Never make this a required status check: a skipped
+# run reports nothing, so a board-only PR would wait on it forever.
 on:
   pull_request:
+    paths-ignore: ['.onscope/**']
   push:
     branches: [main]
+    paths-ignore: ['.onscope/**']
 
 permissions:
   contents: read
