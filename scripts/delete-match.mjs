@@ -1,0 +1,213 @@
+// The rm-trash mod's delete matcher (mods/rm-trash.tsx), as plain JavaScript so node and the property
+// tests (tests/property-delete.test.mjs) load it too: what makes a Bash line a delete (form), the plain
+// rm rewritten into a move to the Trash (trashCommand), and the build and cache folders rm may really
+// remove (exempt). The mod's header says what is denied and why. Imports only shell-words.mjs and
+// lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
+import { quote } from './lib/quote.mjs'
+import { shellWords } from './shell-words.mjs'
+
+const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
+const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
+const SHELL_CHARS = /[;&|<>`$()\n\\]/
+const QUIET = /\s+2>\s*\/dev\/null\s*$/
+export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
+export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
+// Wrappers that run their argument as the command, with the flags that take a value.
+const WRAPPERS = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
+const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
+const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
+
+const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2')
+export const base = (s) => s.slice(s.lastIndexOf('/') + 1)
+export const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
+const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
+
+// The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan).
+export const commands = shellWords
+
+// Assignments, keywords and wrappers (with their flags) removed from the front of a command.
+export function bare(words) {
+  const w = words.filter(x => !KEYWORDS.test(x.t))
+  let wrapped = false
+  for (;;) {
+    const a = w[0]?.t ?? ''
+    if (/^[A-Za-z_]\w*=/.test(a)) w.shift()
+    else if (Object.hasOwn(WRAPPERS, base(a))) {
+      const val = WRAPPERS[base(a)]
+      wrapped = true
+      w.shift()
+      while (w.length && (/^-/.test(w[0]?.t ?? '') || /^[A-Za-z_]\w*=/.test(w[0]?.t ?? '') || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
+        const f = w.shift()
+        if (f.t === '-S' && base(a) === 'env') return { w, wrapped, inner: w.map(x => x.t).join(' ') }
+        if (val?.test(f.t)) w.shift()
+      }
+      if (base(a) === 'script') w.shift()
+      if (base(a) === 'rtk' && w[0]?.t === 'proxy') w.shift()
+    } else return wrapped && /\s/.test(w[0]?.t ?? '') ? { w, wrapped, inner: w.map(x => x.t).join(' ') } : { w, wrapped }
+  }
+}
+
+// What makes one simple command a delete, if anything.
+function form(c, whole) {
+  const { w, wrapped, inner } = bare(c.w)
+  if (inner !== undefined) return deleteForm(inner)
+  if (w[0]?.dyn && namesDelete(whole)) return 'a command name built from $ in a line that deletes'
+  const name = base(w[0]?.t ?? '')
+  const args = w.slice(1).map(x => x.t)
+  const code = () => {
+    const k = args.findIndex(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a))
+    return k < 0 ? '' : args.slice(k + 1).join(' ')
+  }
+  if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
+  if (SHELLS.test(name) || name === 'eval') {
+    // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
+    const file = args.some(a => !a.startsWith('-'))
+    if (c.here && !file) return deleteForm(c.body) ? 'a shell here-document that deletes' : undefined
+    if (c.piped && !file) return 'a shell reading commands from a pipe'
+    const k = name === 'eval' ? 0 : args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
+    return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' ')) && `${name} runs a string that deletes`
+  }
+  if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
+  if (INTERP.test(name)) {
+    const deletes = (s) => DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => deleteForm(m[1] ?? m[2] ?? m[3] ?? ''))
+    const src = code()
+    // A here-document's text is read like inline code (owner decision 2026-11-02: one that only reads
+    // runs); code from a pipe cannot be read, so it is denied.
+    if (!src && c.here && !args.some(a => !a.startsWith('-'))) return deletes(c.body) ? `a ${name} here-document that deletes` : undefined
+    if (!src && c.piped && !args.some(a => !a.startsWith('-'))) return `${name} reading code from a pipe`
+    return deletes(src) ? `a ${name} one-liner that deletes` : undefined
+  }
+  if (name === 'find') {
+    if (args.includes('-delete')) return 'find -delete'
+    for (let k = 0; k < args.length; k++) {
+      if (!/^-(exec|execdir|ok|okdir)$/.test(args[k])) continue
+      const end = args.findIndex((a, j) => j > k && (a === ';' || a === '+'))
+      const run = args.slice(k + 1, end < 0 ? undefined : end)
+      const prog = base(run[0] ?? '')
+      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '))) return 'find runs a delete for each file'
+    }
+  }
+  if (name === 'rsync' && args.some(a => /^--(delete|remove-source-files)/.test(a))) return 'rsync --delete'
+  if (name === 'git') {
+    let k = 0
+    while (k < args.length && args[k]?.startsWith('-')) k += /^(-C|-c|--git-dir|--work-tree|--namespace)$/.test(args[k]) ? 2 : 1
+    if (args[k] !== 'clean') return undefined
+    let dry = false
+    for (let j = k + 1; j < args.length; j++) {
+      const a = args[j]
+      if (a === '-e' || a === '--exclude') j++
+      else if (a === '-n' || a === '--dry-run' || (/^-[a-zA-Z]+$/.test(a) && a.includes('n') && !a.includes('e'))) dry = true
+    }
+    return dry ? undefined : 'git clean'
+  }
+  return undefined
+}
+
+const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).find(Boolean)
+
+// Whether a line can hand a delete to a command name built from $: a word or here body of any command on it has a
+// field that is a delete's name (X=rm, X+=rm, IFS=: X=x:rm, read A B <<< "x rm", echo rm | $X, a path like /tmp/rm
+// for $_ or ${PWD##*/}), or reads as a delete ("find . -delete" for a $SH -c), or a $ word holds the name
+// (${X:-rm}). Tracking which words reach the $ word leaks ($_, files, ls, read, IFS), so every word on the line
+// counts, as before; only a name inside a longer field no longer does (2026-11-10: "--destination 'the rm-trash
+// guard …'" was denied, since any \brm\b in the line counted).
+const NAME = /\b(rm|unlink|shred)\b/
+const FIELD_NAME = /^(rm|unlink|shred|srm)$/
+const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || Boolean(deleteForm(t))
+// A $ word may be empty or end anywhere, so a name right after it counts too ("$M"unlink, $X/rm).
+const wordDeletes = x => (x.dyn ? /(rm|unlink|shred)\b/.test(x.t) : textDeletes(x.t))
+// The answer is the same for every $ command in a line, so it is worked out once per line (stored after the work,
+// since the work reads inner strings through here too).
+let lastLine, lastAnswer
+const namesDelete = whole => {
+  if (whole === lastLine) return lastAnswer
+  const r = commands(whole).some(d => textDeletes(d.body) || d.w.some(wordDeletes) || d.out.some(wordDeletes))
+  lastLine = whole
+  lastAnswer = r
+  return r
+}
+
+
+// A path rm may really remove: no `..`, glob or ~, and its first or last segment a disposable
+// name. Answers the disposable folder and its name, for the real-path check at run time.
+function exempt(word) {
+  const p = unquote(word)
+  if (/[*?[\]{}~]/.test(p) || /(^|\/)\.\.(\/|$)/.test(p)) return undefined
+  const segs = p.split('/').filter(s => s && s !== '.')
+  const lead = p.startsWith('/') ? '/' : ''
+  if (!segs.length) return undefined
+  if (DISPOSABLE.test(segs[0])) return { dir: lead + segs[0], name: segs[0] }
+  if (DISPOSABLE.test(segs.at(-1))) return { dir: lead + segs.join('/'), name: segs.at(-1) }
+  return undefined
+}
+
+// One simple `rm [flags] paths` as a shell script: a new folder in the Trash for this call, every
+// user path moved there (mv -n, never over another entry), disposable ones removed after their
+// real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
+function rewrite(seg, trash, stamp, top) {
+  const words = seg.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
+  const flags = []
+  let k = 1
+  for (let w = words[k]; w?.startsWith('-'); w = words[++k]) {
+    if (w === '--') {
+      k++
+      break
+    }
+    if (!FLAGS.test(w)) return denied(`rm flag ${w}`)
+    flags.push(w)
+  }
+  const paths = words.slice(k)
+  if (!paths.length) return {}
+  const force = flags.some(f => /^-[^-]*f/.test(f) || f === '--force')
+  const recursive = flags.some(f => /^-[^-]*[rR]/.test(f) || f === '--recursive')
+  const dir = flags.some(f => /^-[^-]*d/.test(f) || f === '--dir')
+  const checks = [
+    force ? '[ -e "$1" ] || [ -L "$1" ] || return 0' : 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: No such file or directory" >&2; rc=1; return; fi',
+    recursive || dir ? '' : 'if [ -d "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: is a directory" >&2; rc=1; return; fi',
+  ].filter(Boolean)
+  const parts = [
+    `T=${quote(trash)}`,
+    `mkdir -p "$T" && D=$(mktemp -d "$T/onscope-${stamp}-XXXXXX") || exit 1`,
+    'rc=0; i=0',
+    'real() { if [ -d "$1" ] && [ ! -L "$1" ]; then (cd -P -- "$1" && pwd -P); else d=$(cd -P -- "$(dirname -- "$1")" && pwd -P) && printf "%s/%s" "${d%/}" "$(basename -- "$1")"; fi; }',
+    'inside() { [ ! -L "$1" ] && [ ! -L "$2" ] && rd=$(real "$2") && pd=$(cd -P -- "$(dirname -- "$2")" && pwd -P) && [ "$rd" = "${pd%/}/$3" ] && rp=$(real "$1") && case "$rp" in "$rd"|"$rd"/*) case "$rd" in "$TOP"/*) true;; *) false;; esac;; *) false;; esac; }',
+    `trash() { ${checks.join('; ')}; i=$((i+1)); mv -n -- "$1" "$D/$i-$(basename -- "$1")" && [ ! -e "$1" ] && [ ! -L "$1" ] || { echo "rm: $1: could not be moved to the Trash" >&2; rc=1; }; }`,
+  ]
+  if (top) parts.push(`TOP=${quote(top)}`)
+  const userPaths = []
+  for (const p of paths) {
+    const ex = top ? exempt(p) : undefined
+    if (!ex) userPaths.push(p)
+    else parts.push(`if inside ${quote(unquote(p))} ${quote(ex.dir)} ${quote(ex.name)}; then rm ${flags.join(' ')} -- ${quote(unquote(p))} || rc=1; else trash ${quote(unquote(p))}; fi`)
+  }
+  if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do trash "$f"; done`)
+  parts.push('[ "$i" -gt 0 ] && echo "onscope: moved $i item(s) to $D instead of deleting them" >&2', 'rmdir "$D" 2>/dev/null', 'exit $rc')
+  return { command: `( ${parts.join('; ')} )` }
+}
+
+// The command with every plain rm rewritten, a deny for a delete that cannot be, or {} when
+// nothing in it deletes. `top` is the session repo's real top folder: disposable folders are
+// exempt only inside it, and with none nothing is exempt.
+export function trashCommand(command, trash, stamp, top) {
+  let out = ''
+  let last = 0
+  let changed = false
+  for (const c of commands(command)) {
+    const found = form(c, command)
+    if (!found) continue
+    // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
+    // one redirect taken is a trailing 2>/dev/null, kept on the rewritten subshell (2026-11-03: a
+    // worker's `rm -r dir 2>/dev/null` was denied as shell syntax).
+    const quiet = c.out.length === 1 && c.out[0]?.t === '/dev/null' && QUIET.test(c.raw)
+    const raw = quiet ? c.raw.replace(QUIET, '') : c.raw
+    const plain = c.depth === 0 && !c.piped && !c.here && (quiet || !c.out.length) && !/^\s*\|(?!\|)/.test(command.slice(c.end))
+    if (!plain || !/^\s*rm\s/.test(raw) || SHELL_CHARS.test(raw)) return denied(/\$|`/.test(raw) ? 'paths built from $ or `...`' : found)
+    const r = rewrite(raw, trash, stamp, top)
+    if (r.deny) return r
+    if (!r.command) continue
+    out += command.slice(last, c.start) + r.command + (quiet ? ' 2>/dev/null' : '')
+    last = c.end
+    changed = true
+  }
+  return changed ? { command: out + command.slice(last) } : {}
+}

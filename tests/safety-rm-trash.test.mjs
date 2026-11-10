@@ -1,5 +1,5 @@
-// The rm → Trash rewrite run in a real shell against temp folders. The mod's pure rewrite is
-// imported from a .mts copy (Node strips the type annotations); the hook wiring, the switch, the
+// The rm → Trash rewrite run in a real shell against temp folders. The pure rewrite is imported
+// from scripts/delete-match.mjs, the matcher the mod uses; the hook wiring, the switch, the
 // Trash target, the safety.json guard and the failure path are tested with `claude plugin test`
 // in tests/mods/rm-trash.test.tsx.
 import assert from 'node:assert/strict';
@@ -7,18 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { ROOT, tempDir } from './helpers.mjs';
-
-// The data-dir import is only used by the hooks, which these tests do not run.
-const dir = tempDir('onscope-mod-');
-const source = readFileSync(join(ROOT, 'mods', 'rm-trash.tsx'), 'utf8')
-  .replace("import { dataDir } from './lib/paths'", 'const dataDir = async () => undefined')
-  .replace("'../scripts/safety-lines.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'safety-lines.mjs')).href))
-  .replace("'../scripts/shell-words.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'shell-words.mjs')).href))
-  .replace("'../scripts/lib/quote.mjs'", JSON.stringify(pathToFileURL(join(ROOT, 'scripts', 'lib', 'quote.mjs')).href));
-writeFileSync(join(dir, 'rm-trash.mts'), source);
-const { trashCommand } = await import(pathToFileURL(join(dir, 'rm-trash.mts')).href);
+import { tempDir } from './helpers.mjs';
+import { trashCommand } from '../scripts/delete-match.mjs';
 
 function place(files) {
   const root = tempDir('onscope-rm-');

@@ -1,0 +1,243 @@
+// Property tests (fast-check) for the rm-trash mod's delete matcher, scripts/delete-match.mjs. Each property is
+// metamorphic: a real delete stays caught however it is spelled (quotes, blanks, line continuations), behind an env
+// prefix or a wrapper, and wherever it sits in a chain, a group, a substitution or a shell string; a delete command's
+// name that only appears inside prose or a quoted argument (a commit message, a worker's destination naming the
+// guard) is not blocked. The shapes of earlier misses run first. A failure prints its seed and shrunk input; rerun
+// with `fc.assert(…, { seed, path })` to replay it. The rewrite itself is run in a real shell in
+// tests/safety-rm-trash.test.mjs; the hook wiring in tests/mods/rm-trash.test.tsx.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fc from 'fast-check';
+import { trashCommand } from '../scripts/delete-match.mjs';
+
+// 'rewrite' (a plain rm moved to the Trash), 'deny' (a delete that cannot be) or 'pass' (nothing deletes).
+const verdict = (line) => {
+  const r = trashCommand(line, '/T', 'S');
+  return r.deny ? 'deny' : r.command ? 'rewrite' : 'pass';
+};
+const caught = (line) => verdict(line) !== 'pass';
+
+// ---- the commands ----
+
+const path = fc.constantFrom('x.txt', 'src/a.js', 'build', 'node_modules', 'notes', 'a_b', '.');
+const rmCmd = fc
+  .tuple(fc.constantFrom([], ['-r'], ['-rf'], ['-f'], ['-R', '-f'], ['--recursive'], ['-rf', '--']), fc.array(path, { minLength: 1, maxLength: 3 }))
+  .map(([flags, ps]) => ['rm', ...flags, ...ps]);
+// Deletes that are not a plain rm: each one is denied, never rewritten.
+const otherDelete = fc.oneof(
+  path.map((p) => ['find', p, '-delete']),
+  path.map((p) => ['find', p, '-name', '*.tmp', '-exec', 'rm', '{}', '+']),
+  fc.constantFrom(['git', 'clean', '-fd'], ['git', 'clean', '-fdx'], ['git', '-C', 'sub', 'clean', '-f'], ['rsync', '-a', '--delete', 'a/', 'b/']),
+  path.map((p) => ['unlink', p]),
+  path.map((p) => ['shred', '-u', p]),
+);
+const deleteCmd = fc.oneof(rmCmd, otherDelete);
+// Commands that delete nothing, some of them close to a delete.
+const safeCmd = fc.constantFrom(
+  ['ls', '-la'],
+  ['git', 'status'],
+  ['git', 'clean', '-n'],
+  ['git', 'clean', '-nd'],
+  ['find', '.', '-name', '*.tmp'],
+  ['rsync', '-a', 'a/', 'b/'],
+  ['echo', 'done'],
+  ['npm', 'test'],
+  ['mv', 'a', 'b'],
+  ['grep', '-rn', 'rm', 'src'],
+);
+
+// ---- spelling a word and a line the shell reads the same ----
+
+// One word spelled one of the ways the shell reads as that same word (the shapes property-guards uses).
+const spelled = (word) =>
+  fc.oneof(
+    fc.constant(word),
+    fc.constant(`'${word}'`),
+    fc.constant(`"${word}"`),
+    fc.integer({ min: 0, max: word.length }).map((k) => `${word.slice(0, k)}""${word.slice(k)}`),
+    fc.integer({ min: 0, max: word.length - 1 }).map((k) => `${word.slice(0, k)}\\${word.slice(k)}`),
+    fc.integer({ min: 1, max: Math.max(1, word.length - 1) }).map((k) => `${word.slice(0, k)}\\\n${word.slice(k)}`),
+  );
+const blank = fc.constantFrom(' ', '  ', '\t', ' \t ', ' \\\n', ' \\\n  ', '\\\n ');
+const line = (ws) =>
+  fc
+    .tuple(fc.tuple(...ws.map(spelled)), fc.array(blank, { minLength: ws.length, maxLength: ws.length }), fc.constantFrom('', ' ', '\t'), fc.constantFrom('', ' ', '\t'))
+    .map(([sp, gaps, lead, trail]) => lead + sp.map((s, i) => (i ? gaps[i] : '') + s).join('') + trail);
+const respelled = (cmd) => cmd.chain((ws) => line(ws).map((text) => ({ ws, text })));
+
+// ---- a real delete stays caught ----
+
+test('property: a delete stays caught however its words are quoted, blanked or continued', () => {
+  fc.assert(
+    fc.property(respelled(deleteCmd), ({ text }) => {
+      assert.ok(caught(text), JSON.stringify(text));
+    }),
+    {
+      examples: [
+        [{ ws: ['rm', '-rf', 'build'], text: "'rm' \"-rf\" bu\"\"ild" }],
+        [{ ws: ['rm', 'x.txt'], text: 'r\\\nm x.txt' }],
+        [{ ws: ['find', '.', '-delete'], text: 'find . -del""ete' }],
+        [{ ws: ['git', 'clean', '-fd'], text: "git 'clean' \\\n -fd" }],
+      ],
+    },
+  );
+  // Spelled plainly (blanks only, no quotes or backslashes), an rm is rewritten and the others are denied.
+  fc.assert(
+    fc.property(rmCmd, fc.constantFrom(' ', '  ', '\t'), (ws, gap) => {
+      assert.equal(verdict(ws.join(gap)), 'rewrite', ws.join(gap));
+    }),
+  );
+  fc.assert(
+    fc.property(otherDelete, (ws) => {
+      assert.equal(verdict(ws.join(' ')), 'deny', ws.join(' '));
+    }),
+  );
+});
+
+test('property: an env prefix or a wrapper in front of a delete does not hide it', () => {
+  const prefix = fc.array(fc.constantFrom('FOO=1', 'A=b C=d', 'env', 'env A=1', 'sudo', 'sudo -u root', 'nohup', 'command', 'time', 'timeout 5', 'nice -n 5', 'xargs', 'exec'), {
+    minLength: 1,
+    maxLength: 3,
+  });
+  fc.assert(
+    fc.property(prefix, deleteCmd, (pre, ws) => {
+      const text = `${pre.join(' ')} ${ws.join(' ')}`;
+      assert.ok(caught(text), text);
+    }),
+    { examples: [[['FOO=1'], ['rm', 'x.txt']], [['env', 'sudo'], ['rm', '-rf', 'build']], [['timeout 5'], ['find', '.', '-delete']]] },
+  );
+});
+
+// A command placed inside one of the forms the shell runs as commands; `inner` has no quote of its own.
+const nest = (inner) =>
+  fc.constantFrom(
+    inner,
+    `( ${inner} )`,
+    `{ ${inner}; }`,
+    `if true; then ${inner}; fi`,
+    `while false; do ${inner}; done`,
+    `echo $(${inner})`,
+    `x=\`${inner}\``,
+    `sh -c '${inner}'`,
+    `bash -c "${inner}"`,
+    `eval "${inner}"`,
+    `bash <<< '${inner}'`,
+    `sh <<'EOF'\n${inner}\nEOF`,
+  );
+
+test('property: a delete anywhere in a chain, a group, a substitution or a shell string is caught; a chain of safe commands passes', () => {
+  const join = fc.constantFrom(' && ', ' ; ', ' || ', '\n', ' &&\n', ' | ', ' & ');
+  const cmd = fc.oneof(deleteCmd.map((ws) => ({ ws, del: true })), safeCmd.map((ws) => ({ ws, del: false })));
+  fc.assert(
+    fc.property(fc.array(cmd, { minLength: 1, maxLength: 4 }), fc.array(join, { minLength: 4, maxLength: 4 }), (cmds, joins) => {
+      const text = cmds.map((c, i) => (i ? joins[i] : '') + c.ws.join(' ')).join('');
+      assert.equal(caught(text), cmds.some((c) => c.del), text);
+    }),
+    { examples: [[[{ ws: ['echo', 'done'], del: false }, { ws: ['rm', 'x.txt'], del: true }], ['', ' | ', '', '']]] },
+  );
+  fc.assert(
+    fc.property(deleteCmd.chain((ws) => nest(ws.join(' '))), fc.constantFrom('', 'ls && ', 'cd src; '), (text, before) => {
+      assert.ok(caught(before + text), before + text);
+    }),
+  );
+  fc.assert(
+    fc.property(safeCmd.chain((ws) => nest(ws.join(' '))), (text) => {
+      assert.equal(verdict(text), 'pass', text);
+    }),
+  );
+  // Every plain rm in an && or ; chain is rewritten, each into its own move to the Trash.
+  fc.assert(
+    fc.property(fc.array(fc.oneof(rmCmd, safeCmd), { minLength: 1, maxLength: 4 }), fc.constantFrom(' && ', ' ; ', '\n'), (cmds, j) => {
+      const text = cmds.map((ws) => ws.join(' ')).join(j);
+      const rms = cmds.filter((ws) => ws[0] === 'rm').length;
+      const r = trashCommand(text, '/T', 'S');
+      assert.equal(r.deny, undefined, text);
+      assert.equal((r.command ?? '').split('mktemp -d').length - 1, rms, text);
+    }),
+  );
+});
+
+// ---- a delete named only in prose is not blocked ----
+
+// Words of prose that names deletes and the guard; no quote, $, backtick or backslash of their own.
+const PROSE = ['rm', '-rf', 'rm-trash', 'unlink', 'shred', 'find', '-delete', '-exec', 'git', 'clean', '-fd', 'rsync', '--delete', 'sh', '-c', 'eval', 'guard', 'denies', 'build', 'mods/rm-trash.tsx'];
+const SEPARATORS = ['&&', ';', '|', '(', ')'];
+const sentence = (vocab) => fc.array(fc.oneof(fc.constantFrom(...vocab), fc.stringMatching(/^[a-z]{1,6}$/)), { minLength: 1, maxLength: 8 });
+const inQuotes = (ws) => fc.constantFrom(`"${ws.join(' ')}"`, `'${ws.join(' ')}'`);
+// Any prose, separators and all.
+const quoted = sentence([...PROSE, ...SEPARATORS]).chain(inQuotes);
+// Prose that does not read as a command line and names a delete only inside a longer word (rm-trash, -delete): it
+// opens with a word that is no command and holds no separator. Only this is safe after a program name built from $,
+// since that program may be sh -c or eval (`$SH -c 'rm -rf x'`) and read can hand any field of the line to it.
+const remark = fc
+  .tuple(fc.constantFrom('the', 'note:', 'Move', 'why'), sentence(PROSE.filter((w) => !/^(rm|unlink|shred)$/.test(w))))
+  .chain(([w, ws]) => inQuotes([w, ...ws]));
+// Programs that take prose as an argument, as workers and the owner run them.
+const taker = fc.constantFrom(
+  'echo',
+  "printf '%s\\n'",
+  'grep -n',
+  'git commit -m',
+  'gh pr create --title fix --body',
+  'node /p/skills/map/scripts/map.mjs thread onscope delete-matcher --destination',
+  'node "/p/skills/map/scripts/map.mjs" thread onscope x --note',
+  'node map.mjs thread onscope x -p',
+  'python3 tool.py -c',
+  'python3 tool.py --note',
+);
+// The same with the program named by $, as a worker runs map.mjs through a variable.
+const dynTaker = fc.constantFrom('"$M" thread onscope x --destination', '"${CLAUDE_PLUGIN_ROOT}/bin/x" --note', '$MAP thread onscope x --done');
+
+test('property: a delete command named only inside prose or a quoted argument is not blocked', () => {
+  fc.assert(
+    fc.property(taker, quoted, (prog, q) => {
+      const text = `${prog} ${q}`;
+      assert.equal(verdict(text), 'pass', text);
+    }),
+    {
+      examples: [
+        ['node /p/skills/map/scripts/map.mjs thread onscope delete-matcher --destination', '"Move the matcher out of mods/rm-trash.tsx; a real rm -rf stays caught"'],
+        ['git commit -m', '"then rm -rf build && git clean -fd"'],
+        ['python3 tool.py -c', "'rm -rf build'"],
+      ],
+    },
+  );
+  fc.assert(
+    fc.property(dynTaker, remark, (prog, q) => {
+      const text = `${prog} ${q}`;
+      assert.equal(verdict(text), 'pass', text);
+    }),
+    { examples: [['"$M" thread onscope x --destination', "'the rm-trash guard denies find -delete'"]] },
+  );
+  // The same prose next to a real delete still leaves that delete caught.
+  fc.assert(
+    fc.property(fc.oneof(taker, dynTaker), quoted, deleteCmd, (prog, q, ws) => {
+      const text = `${prog} ${q} && ${ws.join(' ')}`;
+      assert.ok(caught(text), text);
+    }),
+  );
+});
+
+test('a program named by $ in a line that names the guard in prose runs; one that may run a delete is denied', () => {
+  // 2026-11-10: the property above found `"$M" … --destination '… rm-trash …'` denied, since any rm in the line,
+  // prose included, counted as naming rm.
+  for (const text of ['"$M" thread onscope x --destination \'the rm-trash guard denies find -delete\'', '$MAP --note "why: the unlink-and-shred check stays"', '"$EDITOR" notes.md && git commit -m "drop the rm-trash rewrite"']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+  // Any word on the line may reach the $ word (an assignment, a loop list, a here-string, a default, a substitution,
+  // a pipe, a file, $_, the working folder, IFS splitting, or a quoted string a shell named by $ may run). The review
+  // of this change ran each of these in bash: each deletes, and a narrower rule let some of them through.
+  const reach = [
+    'X=rm; $X -rf build', 'X="rm -rf"; $X build', 'X=; X+=rm; $X -rf build', 'X[0]=rm; ${X[0]} -rf build', 'for c in rm; do $c build; done',
+    'read X <<< rm; $X build', '${X:-rm} -rf build', 'X=$(echo rm); $X build', 'printf -v X rm; $X -rf build', 'set -- rm -rf build; "$@"',
+    'echo rm | { read X; $X -rf build; }', 'echo rm -rf build | $X', 'echo rm > f; X=$(cat f); $X -rf build', 'echo rm; $_ -rf build',
+    '[[ rm =~ (.*) ]]; ${BASH_REMATCH[1]} -rf build', 'cd /tmp/x/rm; X=${PWD##*/}; cd -; $X -rf build', 'IFS=:; X=rm:-rf:build; $X',
+    'echo "rm -rf build" > s.sh; $SH s.sh', '$SH -c "echo hi; rm -rf build"', '"$M" "rm -rf build"', '$X unlink build',
+    'read A B <<< "x rm"; $B -rf build', 'IFS=: read A B <<< "x:rm"; $B -rf build', 'read A B <<EOF\nx rm\nEOF\n$B -rf build',
+    'echo "x rm" | { read A B; $B -rf build; }', '$MAP --note "why: unlink and shred are guarded"', '"$M"unlink build',
+    'echo x > rm; X=$(ls); $X -rf build',
+  ];
+  for (const text of reach) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+});
