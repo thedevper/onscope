@@ -1,9 +1,18 @@
-Board (2026-11-09, main 7277ba0 after #152-#182, v0.3.26 (#180) and v0.3.27 (#181); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-10, main 36ea952 after #152-#188, v0.3.26 (#180), v0.3.27 (#181) and v0.3.28; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
+- delete matcher: python3 - / node - read the here body
+- delete matcher: unescape \$ in unquoted here bodies
+- delete matcher: node --eval= and --print=
+- delete matcher: deno eval
+- deny composed program words (owner decides)
 - one pre-public security pass
+- wake a stopped moved worker at its last live id
+- stopAndWake knows the other workers' live ids
+- openView's terminal.mjs survives a plugin update
+- pane falls back from a worker.mjs shim that finds no install
 - re-measure the #128 review tune 2026-11-14, per review
 LATER:
 - one shared install helper
@@ -45,17 +54,18 @@ LATER:
 - Actions minutes line in the master digest
 - verdict() shared in tests/helpers.mjs
 - NO_SKIP: computed key and destructured skip
-- send, wake, attach, keepReport follow the live session
 - heldThreads by live session
 - job id in the registry entry
 - map facts record their source version
 - Stryker incremental mutation testing on the guard modules
 - native-first audit against agent view, notify_when_idle, outputStyles, /deep-research
 - pre-public checklist (license, skills spec, validate, SECURITY.md)
-- delete mod matcher in a no-import .mjs, with metamorphic properties
-- secret scan exempts Stripe publishable keys
 - CI-off line in every worker destination until 2026-12-01
-- map skill and pane run the data-folder shims
+- session-start prints the shim map path
+- root-cause skill names the map shim
+- shims written at every session start
+- property-guards header: delete matcher now covered
+- requests.ts imports base() from delete-match.mjs
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -238,7 +248,7 @@ IDEA:
 - [ ] 2026-11-09 [LATER] the master digest carries a line with the Actions minutes used this month against the free allowance, so a run-out shows before CI stops (from: CI-minutes postmortem)
 - [ ] 2026-11-09 [LATER] tests: move verdict() to tests/helpers.mjs, shared by the evals-graders, review-graders and rules-l3-graders tests, so the three copies cannot drift (from: #172)
 - [ ] 2026-11-09 [LATER] golden NO_SKIP misses a computed key ({ [k]: true }) and flags a destructured `const { skip } = …` as a skip (from: #172)
-- [ ] 2026-11-09 [LATER] send, wake, attach and the keepReport peer-pid check still use a worker's registry session, so an answer to a worker running under a new session id wakes the old id: write the found session back to workers.json, or resolve it inside the live-agent lookup (from: #173)
+- [x] 2026-11-09 [LATER] send, wake, attach and the keepReport peer-pid check still use a worker's registry session, so an answer to a worker running under a new session id wakes the old id: write the found session back to workers.json, or resolve it inside the live-agent lookup (from: #173) — done in #186: the pane's liveAgent() finds a worker's live session (lib/live.ts) for send, wake and attach, and the keepReport peer-pid check uses it; the report is still filed by the registry session, and workers.json is not written back
 - [ ] 2026-11-09 [LATER] heldThreads matches threads by the registry session, so the open questions of a worker running under a new session id show as loose (from: #173)
 - [ ] 2026-11-09 [LATER] record the background job id in a worker's registry entry, so its jobs are found by id instead of by name and start time (from: #174)
 - [x] 2026-11-09 [NEXT] golden statistics: every golden report gives the paired per-case difference against the last release and the minimum detectable effect, and says "no evidence" for any change below it; a flaky case (such as guard-inputs) moves to a capability tier that does not gate, or runs 10 times only when a change touches it; a per-PR run uses only the cases the change loads, at --runs 1 with regex graders, as a smoke check; releases keep 3 runs; pin --model and --judge-model. Measured over past full runs: the paired per-case MDE at 80% power was 0.06 to 0.19 of the mean case pass rate (calm releases 0.06, noisy ones 0.17-0.19); 0.3.25 to 0.3.26 gave D = -0.02 against an MDE of 0.06, so "no evidence". claude plugin eval gives no confidence intervals and no run-to-run comparison, so this needs our own script over the archived result JSONs, using a cluster bootstrap by case (McNemar is the wrong unit) (arxiv.org/abs/2411.00640; anthropic.com/engineering/demystifying-evals-for-ai-agents; code.claude.com/docs/en/plugin-evals) (from: lifecycle research 2026-11-09; numbers from the second research round 2026-11-09) — done in #178: scripts/golden-report.mjs compares two golden results by paired per-case difference with a cluster bootstrap CI and MDE80 and says no evidence below it; evals/TIERS-golden.json puts guard-inputs in the capability tier; PLAN-golden.md pins --model and --judge-model, per-PR smoke at --runs 1 with --free, releases at --runs 3; the 10-run rule for a flaky case a change touches was not built
@@ -248,7 +258,21 @@ IDEA:
 - [ ] 2026-11-09 [LATER] Stryker incremental mutation testing on the guard modules, run locally or nightly (not per PR), so a guard whose tests pass with its check mutated shows up (stryker-mutator.io) (from: lifecycle research 2026-11-09)
 - [ ] 2026-11-09 [LATER] native-first audit: check each onscope part against what Claude Code now does natively, and delete what native does as well (rule 7): agent view's supervisor and claude rm against workers.json and stall detection; notify_when_idle and the Notification hook (agent_needs_input, agent_completed) against polling; plugin outputStyles against the persona skill; /deep-research against onscope:research; reading the jobs dir (not a stable interface) against claude agents --json (code.claude.com/docs/en/agent-view; code.claude.com/docs/en/cross-session-messaging; code.claude.com/docs/en/plugins-reference) (from: second research round 2026-11-09)
 - [ ] 2026-11-09 [LATER] pre-public checklist: a LICENSE plus a license field in plugin.json and each SKILL.md; SKILL.md files meet the Agent Skills spec (name matches its folder, description of 1024 characters or fewer, skills-ref validate); claude plugin validate --strict in CI; a one-line install and a distinctive marketplace name; a version policy with claude plugin tag; SECURITY.md plus a disclosure that hooks and the mod run with the user's privileges outside the sandbox; a stated telemetry stance; issue templates and CONTRIBUTING; a submission to the claude.ai directory or the claude-community catalog (agentskills.io/specification; code.claude.com/docs/en/plugins/publish.md; code.claude.com/docs/en/plugins/security.md) (from: second research round 2026-11-09)
-- [ ] 2026-11-09 [LATER] move the delete mod's pure matcher (bare, form, deleteForm, exempt, trashCommand) out of mods/rm-trash.tsx into a no-import .mjs beside scripts/shell-words.mjs, so the property tests can load it (the mod test engine cannot import fast-check); then add metamorphic properties for it, including a word that only names a command inside prose (a real false block happened when a worker's destination named the guard) (from: #179)
-- [ ] 2026-11-09 [LATER] the shared vendor-shape list makes the secret scan ask on Stripe publishable keys (pk_live_, pk_test_), which are public by design; exempt them from the scan (from: #179)
+- [x] 2026-11-09 [LATER] move the delete mod's pure matcher (bare, form, deleteForm, exempt, trashCommand) out of mods/rm-trash.tsx into a no-import .mjs beside scripts/shell-words.mjs, so the property tests can load it (the mod test engine cannot import fast-check); then add metamorphic properties for it, including a word that only names a command inside prose (a real false block happened when a worker's destination named the guard) (from: #179) — done in #185 and #188: scripts/delete-match.mjs holds the matcher (it imports only the no-import scripts/shell-words.mjs and scripts/lib/quote.mjs) and tests/property-delete.test.mjs checks it with fast-check metamorphic properties; prose that only names the guard after a $ program passes (#185); an expansion operator falls back to the line-wide name rule, and eval, sh -c and xargs {} see the outer line (#188)
+- [x] 2026-11-09 [LATER] the shared vendor-shape list makes the secret scan ask on Stripe publishable keys (pk_live_, pk_test_), which are public by design; exempt them from the scan (from: #179) — done in #187: the scan cuts a whole pk_live_/pk_test_ token out before every rule, so a publishable key passes under any key name; sk_ and rk_ are still caught, and redact still masks a pk_ line (a silent one-line loss; an env line with pk_ often holds sk_)
 - [ ] 2026-11-09 [LATER] while GitHub CI is off (until 2026-12-01), every worker destination carries the CI-off line, or the brief points workers at the board's CI line, so no worker asks the owner about billing: three workers asked the owner to fix billing on 2026-11-09 (from: master)
-- [ ] 2026-11-09 [LATER] skills/map/SKILL.md and the master pane still run map.mjs and worker.mjs by ${CLAUDE_PLUGIN_ROOT}, a versioned path that goes stale on a plugin update; they could name the data-folder shims (<onscope data>/bin/map.mjs and bin/worker.mjs) (from: #182)
+- [x] 2026-11-09 [LATER] skills/map/SKILL.md and the master pane still run map.mjs and worker.mjs by ${CLAUDE_PLUGIN_ROOT}, a versioned path that goes stale on a plugin update; they could name the data-folder shims (<onscope data>/bin/map.mjs and bin/worker.mjs) (from: #182) — done in #186: skills/map/SKILL.md names <onscope data>/bin/map.mjs and the pane runs <onscope data>/bin/worker.mjs, each with the plugin root as a commented fallback when no shim exists
+- [ ] 2026-11-10 [NEXT] rm-trash matcher: python3 - x.py <<EOF and node - x.js <<EOF read code from stdin, but the here-document check skips a line with any positional word, so a delete in the body passes (confirmed deleting; pre-existing); treat a bare - as code from stdin (from: #188)
+- [ ] 2026-11-10 [NEXT] rm-trash matcher: an unquoted here-document body is matched before the shell undoes \$, \` and \\, so a body with an escaped $X after X=rm passes (confirmed deleting; pre-existing); unescape them in unquoted bodies before matching (from: #188)
+- [ ] 2026-11-10 [NEXT] rm-trash matcher: node --eval=… and --print=… (attached value) are not read as code; code() matches only the bare flags (pre-existing) (from: #188)
+- [ ] 2026-11-10 [NEXT] rm-trash matcher: deno eval "Deno.removeSync(…)" passes, since eval is a deno subcommand, not a flag (pre-existing) (from: #188)
+- [ ] 2026-11-10 [NEXT] owner decides: the rm-trash matcher denies any composed program word (anything but a bare $NAME/${NAME}, or a path with a literal last segment). This closes X=r; ${X}m -rf b, $(printf '\x72\x6d') -rf b, tr-built names, xargs -I{} sh -c '{} …' and parallel {}, all missed before #185 too, since no delete text is on the line; it could replace OPERATOR and replaced(). About 10 lines, but ${X}m or $(cmd) as a program becomes a new denial, which changes the $-name rule (from: #188)
+- [ ] 2026-11-10 [NEXT] a worker resumed under a new session id that has since stopped (no longer listed) is woken under the registry's old id, since the pane finds the live id only in the listing (#186 resolves it there, not in workers.json); remember the last live id per worker in the pane store, or have worker.mjs record it (from: #186)
+- [ ] 2026-11-10 [NEXT] stopAndWake's others set (mods/master-pane.tsx bgTarget) holds the other workers' registry ids only; add their live ids (liveAgents) so a moved worker woken at the same time is never taken for a suspected copy (from: #186 review)
+- [ ] 2026-11-10 [NEXT] the pane's openView runs ${plugin.root}/skills/master/scripts/terminal.mjs, which a plugin update and cache cleanup can remove; add terminal.mjs to shim.mjs TARGETS or resolve it through installedRoot (from: #186 review)
+- [ ] 2026-11-10 [NEXT] the pane's workerScript uses <onscope data>/bin/worker.mjs whenever it exists, so a pane run from a dev checkout, or a shim that finds no installed onscope, fails ผูก session and ปิด worker where the plugin root's copy would work; fall back to the plugin root when the shim exits with 'onscope is not installed' (from: #186 review)
+- [ ] 2026-11-10 [LATER] scripts/session-start.mjs prints the map command as node <plugin root>/skills/map/scripts/map.mjs, a versioned cache path; name <onscope data>/bin/map.mjs when that shim exists, else the plugin root, as skills/map/SKILL.md does since #186, so a session resumed after a plugin update runs the installed map.mjs and the master's allow rule matches (from: #186)
+- [ ] 2026-11-10 [LATER] skills/root-cause/SKILL.md step 2 names node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" for the hypothesis notes; use the shim-first wording of skills/map/SKILL.md (<onscope data>/bin/map.mjs, else the plugin root) (from: #186)
+- [ ] 2026-11-10 [LATER] write the <onscope data>/bin shims at every session start (scripts/session-start.mjs), not only at master-settings, so the map skill and the pane can name the shims with no plugin-root fallback (from: #186 review)
+- [ ] 2026-11-10 [LATER] tests/property-guards.test.mjs header (lines 7-8) still says the rm-trash matcher is not covered and that a card moves it to a plain .mjs; that is done (scripts/delete-match.mjs, tests/property-delete.test.mjs), so reword it (from: #185)
+- [ ] 2026-11-10 [LATER] mods/lib/requests.ts:83 keeps its own base(); import it from scripts/delete-match.mjs, which exports the same one (from: #185)
