@@ -1,18 +1,11 @@
-Board (2026-11-10, main 36ea952 after #152-#188, v0.3.26 (#180), v0.3.27 (#181) and v0.3.28; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-10, main 53a7c0c after #152-#194, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190) and v0.3.30 (#194); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
-- delete matcher: python3 - / node - read the here body
-- delete matcher: unescape \$ in unquoted here bodies
-- delete matcher: node --eval= and --print=
-- delete matcher: deno eval
-- deny composed program words (owner decides)
+- delete matcher: deno run - and deno repl read stdin code
 - one pre-public security pass
-- wake a stopped moved worker at its last live id
-- stopAndWake knows the other workers' live ids
-- openView's terminal.mjs survives a plugin update
-- pane falls back from a worker.mjs shim that finds no install
+- review self-tune due (32 reviews; weakened-checks a retire candidate)
 - re-measure the #128 review tune 2026-11-14, per review
 LATER:
 - one shared install helper
@@ -64,8 +57,9 @@ LATER:
 - session-start prints the shim map path
 - root-cause skill names the map shim
 - shims written at every session start
-- property-guards header: delete matcher now covered
-- requests.ts imports base() from delete-match.mjs
+- shell-words records a quoted here delimiter
+- moved stopped worker: snapshot sessions use lastLive
+- watch 'a program name built at run time' denials in real use
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -262,17 +256,22 @@ IDEA:
 - [x] 2026-11-09 [LATER] the shared vendor-shape list makes the secret scan ask on Stripe publishable keys (pk_live_, pk_test_), which are public by design; exempt them from the scan (from: #179) — done in #187: the scan cuts a whole pk_live_/pk_test_ token out before every rule, so a publishable key passes under any key name; sk_ and rk_ are still caught, and redact still masks a pk_ line (a silent one-line loss; an env line with pk_ often holds sk_)
 - [ ] 2026-11-09 [LATER] while GitHub CI is off (until 2026-12-01), every worker destination carries the CI-off line, or the brief points workers at the board's CI line, so no worker asks the owner about billing: three workers asked the owner to fix billing on 2026-11-09 (from: master)
 - [x] 2026-11-09 [LATER] skills/map/SKILL.md and the master pane still run map.mjs and worker.mjs by ${CLAUDE_PLUGIN_ROOT}, a versioned path that goes stale on a plugin update; they could name the data-folder shims (<onscope data>/bin/map.mjs and bin/worker.mjs) (from: #182) — done in #186: skills/map/SKILL.md names <onscope data>/bin/map.mjs and the pane runs <onscope data>/bin/worker.mjs, each with the plugin root as a commented fallback when no shim exists
-- [ ] 2026-11-10 [NEXT] rm-trash matcher: python3 - x.py <<EOF and node - x.js <<EOF read code from stdin, but the here-document check skips a line with any positional word, so a delete in the body passes (confirmed deleting; pre-existing); treat a bare - as code from stdin (from: #188)
-- [ ] 2026-11-10 [NEXT] rm-trash matcher: an unquoted here-document body is matched before the shell undoes \$, \` and \\, so a body with an escaped $X after X=rm passes (confirmed deleting; pre-existing); unescape them in unquoted bodies before matching (from: #188)
-- [ ] 2026-11-10 [NEXT] rm-trash matcher: node --eval=… and --print=… (attached value) are not read as code; code() matches only the bare flags (pre-existing) (from: #188)
-- [ ] 2026-11-10 [NEXT] rm-trash matcher: deno eval "Deno.removeSync(…)" passes, since eval is a deno subcommand, not a flag (pre-existing) (from: #188)
-- [ ] 2026-11-10 [NEXT] owner decides: the rm-trash matcher denies any composed program word (anything but a bare $NAME/${NAME}, or a path with a literal last segment). This closes X=r; ${X}m -rf b, $(printf '\x72\x6d') -rf b, tr-built names, xargs -I{} sh -c '{} …' and parallel {}, all missed before #185 too, since no delete text is on the line; it could replace OPERATOR and replaced(). About 10 lines, but ${X}m or $(cmd) as a program becomes a new denial, which changes the $-name rule (from: #188)
-- [ ] 2026-11-10 [NEXT] a worker resumed under a new session id that has since stopped (no longer listed) is woken under the registry's old id, since the pane finds the live id only in the listing (#186 resolves it there, not in workers.json); remember the last live id per worker in the pane store, or have worker.mjs record it (from: #186)
-- [ ] 2026-11-10 [NEXT] stopAndWake's others set (mods/master-pane.tsx bgTarget) holds the other workers' registry ids only; add their live ids (liveAgents) so a moved worker woken at the same time is never taken for a suspected copy (from: #186 review)
-- [ ] 2026-11-10 [NEXT] the pane's openView runs ${plugin.root}/skills/master/scripts/terminal.mjs, which a plugin update and cache cleanup can remove; add terminal.mjs to shim.mjs TARGETS or resolve it through installedRoot (from: #186 review)
-- [ ] 2026-11-10 [NEXT] the pane's workerScript uses <onscope data>/bin/worker.mjs whenever it exists, so a pane run from a dev checkout, or a shim that finds no installed onscope, fails ผูก session and ปิด worker where the plugin root's copy would work; fall back to the plugin root when the shim exits with 'onscope is not installed' (from: #186 review)
+- [x] 2026-11-10 [NEXT] rm-trash matcher: python3 - x.py <<EOF and node - x.js <<EOF read code from stdin, but the here-document check skips a line with any positional word, so a delete in the body passes (confirmed deleting; pre-existing); treat a bare - as code from stdin (from: #188) — done in #193: a bare - with no script file before it means code from stdin, so the here-document is read as code; a flag's value (-W ignore, -r ./setup.js) is no script file
+- [x] 2026-11-10 [NEXT] rm-trash matcher: an unquoted here-document body is matched before the shell undoes \$, \` and \\, so a body with an escaped $X after X=rm passes (confirmed deleting; pre-existing); unescape them in unquoted bodies before matching (from: #188) — done in #193: an unquoted here-document is matched after undoing \$, \` and \\ as the shell does; a quoted delimiter keeps the body literal
+- [x] 2026-11-10 [NEXT] rm-trash matcher: node --eval=… and --print=… (attached value) are not read as code; code() matches only the bare flags (pre-existing) (from: #188) — done in #193: node --eval=CODE and --print=CODE are read as code
+- [x] 2026-11-10 [NEXT] rm-trash matcher: deno eval "Deno.removeSync(…)" passes, since eval is a deno subcommand, not a flag (pre-existing) (from: #188) — done in #193: deno eval CODE is read as code, and Deno.remove counts as a delete
+- [x] 2026-11-10 [NEXT] owner decides: the rm-trash matcher denies any composed program word (anything but a bare $NAME/${NAME}, or a path with a literal last segment). This closes X=r; ${X}m -rf b, $(printf '\x72\x6d') -rf b, tr-built names, xargs -I{} sh -c '{} …' and parallel {}, all missed before #185 too, since no delete text is on the line; it could replace OPERATOR and replaced(). About 10 lines, but ${X}m or $(cmd) as a program becomes a new denial, which changes the $-name rule (from: #188) — done in #193 (owner decision 2026-11-10): a program word built at run time is denied on any line, delete or not ($( ), ` `, ${X}m, ${X:-y}, "$A$B", a glob or brace, parallel :::, the {} of xargs, parallel or find -exec, inside a nested sh -c too); a bare $NAME/${NAME} or a path with a literal last segment still runs, and the deny message says to write the program name literally
+- [x] 2026-11-10 [NEXT] a worker resumed under a new session id that has since stopped (no longer listed) is woken under the registry's old id, since the pane finds the live id only in the listing (#186 resolves it there, not in workers.json); remember the last live id per worker in the pane store, or have worker.mjs record it (from: #186) — done in #192: the pane remembers per worker the last live id it listed under another id (store key masterPaneLastLive, mods/lib/live.ts remember/lastLive) and wakes that one while the registry still names the same id
+- [x] 2026-11-10 [NEXT] stopAndWake's others set (mods/master-pane.tsx bgTarget) holds the other workers' registry ids only; add their live ids (liveAgents) so a moved worker woken at the same time is never taken for a suspected copy (from: #186 review) — done in #192: othersOf holds every other worker's session by the registry, as listed now and as last listed
+- [x] 2026-11-10 [NEXT] the pane's openView runs ${plugin.root}/skills/master/scripts/terminal.mjs, which a plugin update and cache cleanup can remove; add terminal.mjs to shim.mjs TARGETS or resolve it through installedRoot (from: #186 review) — done in #192: terminal.mjs joins shim.mjs TARGETS and the pane runs it through runScript
+- [x] 2026-11-10 [NEXT] the pane's workerScript uses <onscope data>/bin/worker.mjs whenever it exists, so a pane run from a dev checkout, or a shim that finds no installed onscope, fails ผูก session and ปิด worker where the plugin root's copy would work; fall back to the plugin root when the shim exits with 'onscope is not installed' (from: #186 review) — done in #192: runScript runs the shim, else the plugin root's copy when there is no shim or it exits 1 saying onscope is not installed; a shim run cut off by its timeout is never run again
 - [ ] 2026-11-10 [LATER] scripts/session-start.mjs prints the map command as node <plugin root>/skills/map/scripts/map.mjs, a versioned cache path; name <onscope data>/bin/map.mjs when that shim exists, else the plugin root, as skills/map/SKILL.md does since #186, so a session resumed after a plugin update runs the installed map.mjs and the master's allow rule matches (from: #186)
 - [ ] 2026-11-10 [LATER] skills/root-cause/SKILL.md step 2 names node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" for the hypothesis notes; use the shim-first wording of skills/map/SKILL.md (<onscope data>/bin/map.mjs, else the plugin root) (from: #186)
 - [ ] 2026-11-10 [LATER] write the <onscope data>/bin shims at every session start (scripts/session-start.mjs), not only at master-settings, so the map skill and the pane can name the shims with no plugin-root fallback (from: #186 review)
-- [ ] 2026-11-10 [LATER] tests/property-guards.test.mjs header (lines 7-8) still says the rm-trash matcher is not covered and that a card moves it to a plain .mjs; that is done (scripts/delete-match.mjs, tests/property-delete.test.mjs), so reword it (from: #185)
-- [ ] 2026-11-10 [LATER] mods/lib/requests.ts:83 keeps its own base(); import it from scripts/delete-match.mjs, which exports the same one (from: #185)
+- [x] 2026-11-10 [LATER] tests/property-guards.test.mjs header (lines 7-8) still says the rm-trash matcher is not covered and that a card moves it to a plain .mjs; that is done (scripts/delete-match.mjs, tests/property-delete.test.mjs), so reword it (from: #185) — done in #193: the header now points to tests/property-delete.test.mjs
+- [x] 2026-11-10 [LATER] mods/lib/requests.ts:83 keeps its own base(); import it from scripts/delete-match.mjs, which exports the same one (from: #185) — done in #192: mods/lib/requests.ts imports base() from scripts/delete-match.mjs
+- [ ] 2026-11-10 [NEXT] rm-trash matcher: deno run - <<EOF and deno repl read code from stdin, but the matcher does not read the here body as code, so a delete in it passes (pre-existing); read deno run - and deno repl as code from stdin, as #193 does for python3 - and node - (from: #193)
+- [ ] 2026-11-10 [LATER] scripts/shell-words.mjs could record a quoted here-document delimiter (and the parts of a word), so scripts/delete-match.mjs need not re-read c.raw in hereBody and composed; the secret scan still reads here bodies before unescaping (from: #193)
+- [ ] 2026-11-10 [LATER] a moved worker that has since stopped still shows อ่านล่าสุด and journal edits from the registry's old session, since the pane's snapshot sessions are the live id plus w.session; add lastLive(lastLiveIds, w) there so the row reads the session it will be woken at (from: #192)
+- [ ] 2026-11-10 [NEXT] measurement: the review self-tune is due: log.mjs summary since 2026-11-09 shows 32 reviews, and at 31 weakened-checks had dismissed 1, real 0, missed 0, a retire candidate per skills/review/SKILL.md step 7.2; apply it in skills/review/SKILL.md with a dated tune note, keeping the old text (rule 7); separate from the 2026-11-14 re-measure of the #128 tune (from: #192, #193)
+- [ ] 2026-11-10 [LATER] watch rm-trash denials with the reason 'a program name built at run time' in real use, and tune the rule if they block ordinary commands (from: #193)
