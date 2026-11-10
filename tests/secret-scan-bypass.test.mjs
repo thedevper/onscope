@@ -99,11 +99,39 @@ test('more vendor token shapes are caught', () => {
     'pypi-' + 'AgEIcHlwaS5vcmc' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V2w3X4y5Z6',
     'ya29.' + 'a0AfH6SMBa1B2c3D4e5F6g7H8i9J0',
     'sk_test_' + 'a1B2c3D4e5F6g7H8i9J0k1L2',
+    'rk_live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2',
   ];
   for (const tok of tokens) {
     const { stage, scan } = sandbox();
     stage('c.txt', `x ${tok}\n`);
     asks(scan('git commit -m x'), tok.slice(0, 8));
+  }
+});
+
+test('Stripe publishable keys pass the scan: they are public by design', () => {
+  // Under any key name, the scan's key = value rules included; a secret key under the same names still asks.
+  const lines = (tok) => [`STRIPE_PUBLISHABLE_KEY=${tok}`, `NEXT_PUBLIC_STRIPE_API_KEY=${tok}`, `stripeApiKey: "${tok}"`, `stripe_secret: '${tok}'`, 'stripe_token:', `  ${tok}`];
+  const { stage, scan } = sandbox();
+  for (const m of ['live', 'test']) {
+    stage('c.txt', lines('pk_' + m + '_' + 'a1B2c3D4e5F6g7H8i9J0k1L2').join('\n') + '\n');
+    const res = scan('git commit -m x');
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.stdout, '', m);
+  }
+  // Only a whole lowercase key passes: a secret key, a longer value behind the prefix, or an uppercase
+  // look-alike under the same names still asks, on one line or the YAML next line.
+  const pk = 'pk_' + 'live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2';
+  for (const text of [
+    `NEXT_PUBLIC_STRIPE_API_KEY=${'sk_' + 'live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2'}`,
+    `NEXT_PUBLIC_STRIPE_API_KEY=${pk}/x9+Yz==`,
+    `password=${pk}#hunter2sup3rsecret`,
+    `DB_PASSWORD=${pk}$hunter2sup3rsecret`,
+    `api_key=${pk}.hunter2sup3rsecret`,
+    `api_key=${pk.toUpperCase()}`,
+    `api_key:\n  ${pk.toUpperCase()}`,
+  ]) {
+    stage('c.txt', `${text}\n`);
+    asks(scan('git commit -m x'), text);
   }
 });
 

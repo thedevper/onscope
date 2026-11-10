@@ -19,7 +19,7 @@ export const VENDOR_SHAPES = [
   re('<S>(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}<E>'), // GitHub tokens
   re('<S>github_pat_[A-Za-z0-9_]{22,}<E>'), // GitHub fine-grained token
   re('<S>xox[abprs]-[A-Za-z0-9-]{10,}<E>'), // Slack tokens
-  re('<S>(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}<E>'), // Stripe keys
+  re('<S>(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}<E>'), // Stripe secret and restricted keys
   re('<S>sk-[A-Za-z0-9_-]{20,}'), // OpenAI / Anthropic style secret keys
   re('<S>AIza[0-9A-Za-z_-]{35}'), // Google API key
   re('<S>glpat-[A-Za-z0-9_-]{20,}'), // GitLab personal access token
@@ -37,9 +37,16 @@ export const VENDOR_SHAPES = [
   re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'),
 ];
 
+// Stripe publishable keys (pk_live_, pk_test_; always lowercase) ship in web pages by design, so the
+// secret scan takes them out of a line before reading it (scripts/secret-scan.mjs).
+export const STRIPE_PUBLISHABLE = re('<S>pk_(?:live|test)_[A-Za-z0-9]{16,}<E>');
+
 // Shapes of common credentials. A match means the line is dropped, not masked.
 export const CREDENTIAL_SHAPES = [
   ...VENDOR_SHAPES,
+  // A written note still drops a Stripe publishable key line (the scan lets it through): that costs one
+  // line and asks nobody, and an env line with pk_ often has sk_ beside it.
+  STRIPE_PUBLISHABLE,
   // Basic / Digest: after an Authorization name, or a base64 value of 16+ characters (no '/', a digit or =).
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:Basic|Digest)\\s+[A-Za-z0-9+/=]{8,}', 'i'),
   re('<S>(?:Basic|Digest)\\s+(?=[A-Za-z0-9+=]*[0-9=])[A-Za-z0-9+=]{16,}'),

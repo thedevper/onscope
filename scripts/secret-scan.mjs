@@ -15,7 +15,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/io.mjs';
 import { real, settingsPath } from './lib/paths.mjs';
-import { VENDOR_SHAPES } from './lib/redact.mjs';
+import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
 import { shellWords } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
@@ -36,7 +36,16 @@ const SHAPES = [
 ];
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
-const hit = (line, prev) => SHAPES.some((re) => re.test(line)) || (prev !== undefined && KEY_ONLY.test(prev) && NEXT_VALUE.test(line));
+// A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
+// it, under any key name. Only a whole key: lowercase, as Stripe writes it, and ending at a blank, a
+// quote, the line's end or closing punctuation; `pk_live_…#more` or `pk_live_….more` is still read.
+const PUBLISHABLE = new RegExp(`${STRIPE_PUBLISHABLE.source}(?=[.,;:!?)\\]]*(?:[\\s"'\`]|$))`, 'g');
+const unpublish = (line) => line?.replace(PUBLISHABLE, ' ');
+const hit = (line, prev) => {
+  const l = unpublish(line);
+  const p = unpublish(prev);
+  return SHAPES.some((re) => re.test(l)) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l));
+};
 
 const MAX = 32 * 1024 * 1024;
 const FILE_MAX = 1024 * 1024;

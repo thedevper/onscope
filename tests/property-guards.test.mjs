@@ -152,7 +152,7 @@ const an = (min, max, set = 'A-Za-z0-9') => fc.stringMatching(new RegExp(`^[${se
 const TOKENS = [
   an(36, 40).map((s) => `ghp${'_'}${s}`),
   an(16, 16, '0-9A-Z').map((s) => `AKIA${s}`),
-  fc.tuple(fc.constantFrom('sk', 'rk', 'pk'), an(16, 24)).map(([k, s]) => `${k}${'_live_'}${s}`),
+  fc.tuple(fc.constantFrom('sk', 'rk'), fc.constantFrom('live', 'test'), an(16, 24)).map(([k, m, s]) => `${k}_${m}_${s}`),
   an(10, 20, 'A-Za-z0-9-').map((s) => `xox${'b-'}${s}`),
   an(36, 36).map((s) => `npm${'_'}${s}`),
   an(30, 36).map((s) => `hf${'_'}${s}`),
@@ -188,6 +188,21 @@ test('every vendor shape has a token here, and the scan and redact both catch ev
     assert.ok(hasCredential(t), `redact misses ${t.slice(0, 8)}…`);
     assert.deepEqual(findInDiff(diffOf([t])), ['f.txt:1'], `the scan misses ${t.slice(0, 8)}…`);
   }
+});
+
+// What may end a publishable key the scan lets through, and key names its key = value rules read.
+const endEdge = fc.constantFrom('', ' ', '\t', '"', "'", '`', ')', ',', '.', ';', ':', '!', '?', '. ok', ') ok');
+const keyName = fc.constantFrom('', 'api_key=', 'NEXT_PUBLIC_STRIPE_API_KEY=', 'stripeApiKey: ', 'STRIPE_SECRET=', 'password: ', 'token = ');
+
+test('property: a Stripe publishable key passes the scan, and redact still drops it', () => {
+  // Why the two differ: the comment above the pk_ shape in scripts/lib/redact.mjs.
+  fc.assert(
+    fc.property(fc.constantFrom('live', 'test'), an(16, 40), edge, endEdge, safeWord, keyName, fc.constantFrom('', '"', "'"), (m, s, before, after, w, k, q) => {
+      const l = `${w} ${k}${k ? q : before}pk_${m}_${s}${k ? q : ''}${after}`;
+      assert.deepEqual(findInDiff(diffOf([l])), [], `the scan asks on ${JSON.stringify(l)}`);
+      assert.ok(hasCredential(l), `redact keeps ${JSON.stringify(l)}`);
+    }),
+  );
 });
 
 test('property: a token is caught by the scan and by redact whatever stands around it', () => {
