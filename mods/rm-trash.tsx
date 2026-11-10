@@ -5,8 +5,12 @@
 // denied with the way out: rm spelled with quotes, backslashes, a path or a wrapper; a shell fed
 // a -c string, a pipe or a here-document that deletes; find -delete/-exec/-ok; rsync --delete;
 // git clean other than a dry run; unlink, shred; interpreter one-liners that delete or shell out
-// to a delete, or that read their code from a pipe; here-documents that delete; osascript `do shell script`
-// with rm; a command name built from $ or xargs's {} in a line where some word reads as a delete (prose that only names rm does not count); paths built from $ or `...`.
+// to a delete, or that read their code from a pipe (or a here-document, after a bare -); --eval=CODE and deno eval;
+// here-documents that delete (an unquoted one read after the shell undoes \$, \` and \\); osascript `do shell script`
+// with rm; a bare $NAME or ${NAME} program in a line where some word reads as a delete (prose that only names rm
+// does not count); paths built from $ or `...`. A program name built at run time ($(…), `…`, ${X}m, ${X:-y}, a glob,
+// xargs or parallel {}) is denied on any line, delete or not (owner decision 2026-11-10), with its own way out: write
+// the name literally; a path ending in a literal name ($DIR/bin/tool) still runs.
 // The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
 // for the session folder (that script owns the scopes and the owner's yes), turns the rewrite off;
 // if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset

@@ -150,13 +150,19 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
     // Review probes, round 5: interpreters shelling out, code from a pipe, computed names, more wrappers.
     `python3 -c "import os; os.system('rm -rf x')"`, `python3 -c "import subprocess; subprocess.run(['rm', '-rf', 'x'])"`, `node -e "require('child_process').execSync('rm -rf x')"`,
     `perl -e 'system("rm", "a")'`, `ruby -e '\`rm a\`'`, `echo "import shutil; shutil.rmtree('x')" | python3`, `python3 - <<'EOF'\nimport os\nos.remove('a')\nEOF`, `python3 - <<'EOF'\nimport os\nos.system('rm -rf x')\nEOF`, 'cat s.js | node',
-    '$(echo rm) a', '${RM:-rm} a', 'X=rm; $X a', '`echo unlink` a', 'busybox rm a', 'watch -n 1 rm a', 'watch "rm a"', 'parallel rm ::: a b', 'script -q /dev/null rm a',
+    'X=rm; $X a', 'busybox rm a', 'watch -n 1 rm a', 'watch "rm a"', 'parallel rm ::: a b', 'script -q /dev/null rm a',
     'find . -exec sh -c "rm $1" _ {} \\;', 'find . -exec mv {} /tmp \\;', 'find . -execdir python3 -c "import os; os.remove(1)" \\;',
   ];
   for (const cmd of forms) {
     const out = trashCommand(cmd, '/T', 'S');
     assert.equal(out.command, undefined, cmd);
     assert.match(out.deny ?? '', /cannot be moved to the Trash.*plain `rm <paths>`.*turn rm-trash off/s, cmd);
+  }
+  // A program name built at run time is denied with its own way out: write the name literally.
+  for (const cmd of ['$(echo rm) a', '${RM:-rm} a', '`echo unlink` a', 'X=r; ${X}m -rf b']) {
+    const out = trashCommand(cmd, '/T', 'S');
+    assert.equal(out.command, undefined, cmd);
+    assert.match(out.deny ?? '', /built at run time.*Write the program name literally.*turn rm-trash off/s, cmd);
   }
 });
 

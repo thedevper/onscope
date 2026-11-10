@@ -14,13 +14,20 @@ export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IJnPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
-const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
+const SHELL_OUT = /\b(system|exec\w*|spawn\w*|popen\w*|subprocess|child_process|Command|qx|shell_exec|passthru)\b/
+const FIND_RUN = /^-(exec|execdir|ok|okdir)$/
+const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/
+const DELETES_IN_CODE = /os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
 const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2')
 export const base = (s) => s.slice(s.lastIndexOf('/') + 1)
 export const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
 const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
+// A program name put together at run time cannot be read, delete or not (owner decision 2026-11-10), so it has its
+// own reason and way out.
+const COMPOSED = 'a program name built at run time'
+const composedDenied = { deny: 'onscope rm-trash: the program name in this command is built at run time ($(…), `…`, ${X}m, a glob, or xargs/parallel {}), so the delete check cannot read it and the command did not run. Write the program name literally; a bare $NAME or ${NAME}, or a path ending in a literal name ($DIR/bin/tool), also runs. Or the owner can say "turn rm-trash off".' }
 
 // The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan).
 export const commands = shellWords
@@ -61,54 +68,138 @@ function replaced(words) {
     if (WRAPPERS.xargs.test(t)) j++ // a flag's value (-n 1, -P 2)
   }
 }
+// Every string of the line that becomes part of a program name when it runs: an xargs replace string, find -exec's
+// {}, and parallel's {…} (parallel {} -rf x, and xargs -I{} sh -c '{} -rf x', where the {} is inside a string).
+// Worked out once per line, as namesDelete is.
+let replLine, replAnswer
+const replacers = whole => {
+  if (whole === replLine) return replAnswer
+  const r = new Set()
+  // A string a shell may run is read too (sh -c "echo rm | xargs -I{} sh -c '{} -rf b'"), as deep as it goes.
+  const read = (line, depth) => {
+    for (const d of commands(line)) {
+      const x = replaced(d.w)
+      if (x) r.add(x)
+      if (d.w.some(y => base(y.t) === 'parallel')) r.add('{')
+      if (d.w.some(y => base(y.t) === 'find') && d.w.some(y => FIND_RUN.test(y.t))) r.add('{}')
+      if (depth < 4) for (const y of d.w) if (/\s/.test(y.t) && /xargs|parallel|find/.test(y.t)) read(y.t, depth + 1)
+    }
+  }
+  read(whole, 0)
+  replLine = whole
+  replAnswer = [...r]
+  return replAnswer
+}
+// A program word put together at run time: a $( ) or ` ` part, a $ part other than a bare $NAME or ${NAME} (${X}m,
+// ${X:-y}, "$A$B", $@) unless the word is a path whose last segment is literal ($DIR/bin/tool, ${ROOT}/x.mjs), a glob
+// or brace expansion (r?, r{m,}), parallel's ::: (its arguments are the commands), or a replace string of the line.
+// The word's text has its quotes and backslashes removed, so "$X"m, $X""m and $X\m all read as $Xm: a bare $NAME
+// is a built name when the command's source glues a shorter $ name, a quote or backslash, and the rest of NAME.
+// A $( ) part's text is not in the word either, so a $( ) path counts as literal-ended only when the source shows
+// the last segment right after the closing ) or ` ("$(git rev-parse --show-toplevel)/bin/tool").
+const BARE_NAME = /^\$(?:([A-Za-z_]\w*)|\{[A-Za-z_]\w*\})$/
+const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+function composed(p, whole, raw) {
+  if (!p) return false
+  const t = p.t
+  const bareName = BARE_NAME.exec(t)
+  const n = bareName?.[1]
+  if (n && [...raw.matchAll(/\$(\w+)(?:["'\\])+(\w)/g)].some(m => m[1] !== n && n.startsWith(m[1] + m[2]))) return true
+  if (p.dyn && !bareName) {
+    const flat = t.replace(/\$\(\([^)]*\)\)|\$\{[^}]*\}/g, '$')
+    const flatLast = base(flat)
+    if (!flat.includes('/') || !flatLast || flatLast.includes('$')) return true
+    if (p.sub && !new RegExp(`[)\`]"?(/[^\\s$\`()'"]*)?/${escape(flatLast)}["']?(?=[\\s;&|)<>]|$)`).test(raw)) return true
+  }
+  const last = base(t)
+  if (p.glob && !/^\[\[?$/.test(t) && /[*?[]/.test(last)) return true
+  if (p.br && /\{[^}]*(,|\.\.)[^}]*\}/.test(t)) return true
+  if (/^::::?\+?$/.test(t)) return true
+  return replacers(whole).some(r => t.includes(r))
+}
+
+// The text of a here-document as the command reads it: unless its delimiter is quoted (<<'EOF', <<"EOF", <<\EOF),
+// the shell undoes \$, \` and \\ in it first, so "\$X" reaches the command as $X. A here-string (<<<) is already
+// read like any word.
+const hereBody = c => {
+  if (!c.here) return c.body
+  const delims = [...c.raw.matchAll(/<<(?!<)-?[ \t]*(\S+)/g)].map(m => m[1])
+  return delims.length && delims.every(d => /['"\\]/.test(d)) ? c.body : c.body.replace(/\\([$`\\])/g, '$1')
+}
 
 // What makes one simple command a delete, if anything.
 function form(c, whole) {
   const { w, wrapped, inner } = bare(c.w)
   if (inner !== undefined) return deleteForm(inner, whole)
-  // A program word filled in at run time: a $ word, or one holding the replace string of the xargs in front of it
-  // (xargs -I% /bin/%); find -exec {} is read below.
+  // A program word put together at run time is denied on any line; a bare $NAME only in a line that names a delete.
+  // The xargs in front of this very command counts too when the command comes from a string (sh -c 'xargs -I% %').
   const repl = replaced(c.w)
-  const runtime = w[0] && (w[0].dyn || (repl && w[0].t.includes(repl)))
-  if (runtime && namesDelete(whole)) return 'a command name built at run time ($, or xargs and find -exec {}) in a line that deletes'
+  if (composed(w[0], whole, c.raw) || (repl && w[0]?.t.includes(repl))) return COMPOSED
   const name = base(w[0]?.t ?? '')
   const args = w.slice(1).map(x => x.t)
+  // A shell named by $ given a -c string ($SHELL -c '${Y}m -rf a') runs a built name in it like sh -c does.
+  const dashC = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
+  if (w[0]?.dyn && dashC >= 0 && deleteForm(args.slice(dashC + 1).join(' '), whole) === COMPOSED) return COMPOSED
+  if (w[0]?.dyn && namesDelete(whole)) return 'a command name built from $ in a line that deletes'
+  const body = hereBody(c)
   // The inline code after -c, -e, -p …, unless a script file comes first (python3 tool.py -c "…", node map.mjs -p "…"):
   // its flags are the script's own, not code. A file right after a flag may be that flag's value (--require x.js), so
   // it does not count (2026-11-10: a property found `python3 tool.py -c "unlink ("` denied).
+  // An attached value (--eval=CODE, --print=CODE) is code too, and so is everything after deno's eval subcommand.
   const code = () => {
-    const k = args.findIndex(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a))
+    const k = args.findIndex(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a) || /^--(eval|print)=/.test(a))
+    const sub = name === 'deno' ? args.findIndex(a => !a.startsWith('-')) : -1
+    if (sub >= 0 && args[sub] === 'eval' && (k < 0 || sub < k)) return args.slice(sub + 1).join(' ')
     if (k < 0) return ''
-    const script = args.findIndex((a, j) => !a.startsWith('-') && /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/.test(a) && !args[j - 1]?.startsWith('-'))
-    return script >= 0 && script < k ? '' : args.slice(k + 1).join(' ')
+    const script = args.findIndex((a, j) => !a.startsWith('-') && SCRIPT_FILE.test(a) && !args[j - 1]?.startsWith('-'))
+    if (script >= 0 && script < k) return ''
+    const attached = /^--(?:eval|print)=([\s\S]*)$/.exec(args[k])
+    return [...(attached ? [attached[1]] : []), ...args.slice(k + 1)].join(' ')
   }
   if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
   if (SHELLS.test(name) || name === 'eval') {
     // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
     const file = args.some(a => !a.startsWith('-'))
-    if (c.here && !file) return deleteForm(c.body, whole) ? 'a shell here-document that deletes' : undefined
+    // A built program name inside keeps its own reason and way out.
+    const relabel = (r, why) => (r === COMPOSED ? r : r ? why : undefined)
+    if (c.here && !file) return relabel(deleteForm(body, whole), 'a shell here-document that deletes')
     if (c.piped && !file) return 'a shell reading commands from a pipe'
-    const k = name === 'eval' ? 0 : args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
-    return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' '), whole) && `${name} runs a string that deletes`
+    const k = name === 'eval' ? 0 : dashC
+    return k < 0 ? undefined : relabel(deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' '), whole), `${name} runs a string that deletes`)
   }
   if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
   if (INTERP.test(name)) {
-    const deletes = (s) => DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => deleteForm(m[1] ?? m[2] ?? m[3] ?? '', whole))
+    // A string in the code counts when it reads as a shell delete. A program name built at run time in it counts
+    // only when the code hands strings to a shell (system, exec, spawn, popen, subprocess): elsewhere a JavaScript
+    // template `${a}b` is no shell line.
+    const deletes = (s) => {
+      const strict = SHELL_OUT.test(s)
+      return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => (strict ? deleteForm : readsDelete)(m[1] ?? m[2] ?? m[3] ?? '', whole))
+    }
+    // Code read from stdin: no script file (a positional word with a script's extension, not a flag's value)
+    // before a bare -, or none at all (python3 - x.py, node -r ./setup.js -, python3 -W ignore <<EOF); a pipe
+    // needs no positional word at all, or a bare - with no script file before it.
+    const script = args.findIndex((a, j) => !a.startsWith('-') && SCRIPT_FILE.test(a) && !args[j - 1]?.startsWith('-'))
+    const dash = args.indexOf('-')
+    const fromStdin = dash >= 0 && (script < 0 || dash < script)
     const src = code()
     // A here-document's text is read like inline code (owner decision 2026-11-02: one that only reads
     // runs); code from a pipe cannot be read, so it is denied.
-    if (!src && c.here && !args.some(a => !a.startsWith('-'))) return deletes(c.body) ? `a ${name} here-document that deletes` : undefined
-    if (!src && c.piped && !args.some(a => !a.startsWith('-'))) return `${name} reading code from a pipe`
+    // A bare - reads the here-document even after a flag read as inline code (node -r ./setup.js -).
+    if (c.here && (fromStdin || (!src && script < 0)) && deletes(body)) return `a ${name} here-document that deletes`
+    if (!src && c.here && (fromStdin || script < 0)) return undefined
+    if (!src && c.piped && (fromStdin || args.every(a => a.startsWith('-')))) return `${name} reading code from a pipe`
     return deletes(src) ? `a ${name} one-liner that deletes` : undefined
   }
   if (name === 'find') {
     if (args.includes('-delete')) return 'find -delete'
     for (let k = 0; k < args.length; k++) {
-      if (!/^-(exec|execdir|ok|okdir)$/.test(args[k])) continue
+      if (!FIND_RUN.test(args[k])) continue
       const end = args.findIndex((a, j) => j > k && (a === ';' || a === '+'))
       const run = args.slice(k + 1, end < 0 ? undefined : end)
       const prog = base(run[0] ?? '')
-      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '), whole) || (run[0]?.includes('{}') && namesDelete(whole))) return 'find runs a delete for each file'
+      if (run[0]?.includes('{}')) return COMPOSED
+      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '), whole)) return 'find runs a delete for each file'
     }
   }
   if (name === 'rsync' && args.some(a => /^--(delete|remove-source-files)/.test(a))) return 'rsync --delete'
@@ -128,6 +219,10 @@ function form(c, whole) {
 }
 
 const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).find(Boolean)
+// Whether a text that may be run (a string in code, a word a $ program may get) reads as a delete. A program name
+// built at run time in it does not count by itself, since in prose or code it is no program (`${name}: ${value}`);
+// it counts by the old rule, when the line names a delete (os.system('c=rm; ${c:-x} -rf b'), review 2026-11-10).
+const readsDelete = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).some(r => r && (r !== COMPOSED || namesDelete(whole)))
 
 // Whether a line can hand a delete to a command name built from $: a word or here body of any command on it has a
 // field that is a delete's name (X=rm, X+=rm, IFS=: X=x:rm, read A B <<< "x rm", echo rm | $X, a path like /tmp/rm
@@ -136,7 +231,7 @@ const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).
 // counts, as before; only a name inside a longer field no longer does (2026-11-10: "--destination 'the rm-trash
 // guard …'" was denied, since any \brm\b in the line counted).
 const FIELD_NAME = /^(rm|unlink|shred|srm)$/
-const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || Boolean(deleteForm(t))
+const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || readsDelete(t)
 // A word holding $: a name right after a $ part ("$M"unlink, which runs unlink when M is empty) or inside ${…}
 // (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
 const dynDeletes = t =>
@@ -158,7 +253,7 @@ const namesDelete = whole => {
   if (reading.has(whole)) return true
   reading.add(whole)
   try {
-    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || commands(whole).some(d => textDeletes(d.body) || [...d.w, ...d.out].some(wordDeletes))
+    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || commands(whole).some(d => textDeletes(hereBody(d)) || [...d.w, ...d.out].some(wordDeletes))
     lastLine = whole
     lastAnswer = r
     return r
@@ -235,6 +330,7 @@ export function trashCommand(command, trash, stamp, top) {
   for (const c of commands(command)) {
     const found = form(c, command)
     if (!found) continue
+    if (found === COMPOSED) return composedDenied
     // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
     // one redirect taken is a trailing 2>/dev/null, kept on the rewritten subshell (2026-11-03: a
     // worker's `rm -r dir 2>/dev/null` was denied as shell syntax).

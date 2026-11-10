@@ -249,18 +249,28 @@ test('a $ word with an expansion operator can turn a longer word into a delete n
   for (const text of [...cut, ...nested]) {
     assert.equal(verdict(text), 'deny', text);
   }
-  // A plain $W or ${W}, a default or a length keeps the per-field rule: prose that only names the guard still runs,
-  // and so do words that merely hold the letters (format, term).
-  for (const text of ["$W --note 'the rm-trash guard'", "${W} thread x --destination 'the rm-trash guard denies find -delete'", '${CLI:-onscope} --format json', '${EDITOR:-vi} notes/term.md', '${#X} confirm']) {
+  // A plain $W or ${W} keeps the per-field rule: prose that only names the guard still runs, and so do words that
+  // merely hold the letters (format, term).
+  for (const text of ["$W --note 'the rm-trash guard'", "${W} thread x --destination 'the rm-trash guard denies find -delete'", '$CLI --format json', '"${EDITOR}" notes/term.md']) {
     assert.equal(verdict(text), 'pass', text);
+  }
+  // A default or a length as the program word is a name built at run time, denied on any line since the owner
+  // decision of 2026-11-10 (these passed before it).
+  for (const text of ['${CLI:-onscope} --format json', '${EDITOR:-vi} notes/term.md', '${#X} confirm']) {
+    assert.match(trashCommand(text, '/T', 'S').deny ?? '', /built at run time.*literally/s, text);
   }
 });
 
 test('a {} or $ word that is only data never sends the check into a loop', () => {
   // 2026-11-10 (review): a bare {} counted as a built name and read itself without end (stack overflow).
-  for (const text of ['{}', 'ls | xargs -I{} {}', 'find . -name x -exec {} \\;', 'echo x | xargs -i echo {}', "echo '{}' | $JQ .", '$CLI --json {}', '"$PY" tool.py <<< \'{}\'']) {
+  for (const text of ['{}', 'echo x | xargs -i echo {}', "echo '{}' | $JQ .", '$CLI --json {}', '"$PY" tool.py <<< \'{}\'']) {
     assert.doesNotThrow(() => verdict(text), text);
     assert.equal(verdict(text), 'pass', text);
+  }
+  // {} as the program of xargs or find -exec is a name built at run time: denied since 2026-11-10, still no loop.
+  for (const text of ['ls | xargs -I{} {}', 'find . -name x -exec {} \\;']) {
+    assert.doesNotThrow(() => verdict(text), text);
+    assert.equal(verdict(text), 'deny', text);
   }
 });
 
@@ -291,6 +301,134 @@ test('xargs and find -exec running {} as the program count as a command name bui
     assert.equal(verdict(text), 'deny', text);
   }
   for (const text of ['ls | xargs -I{} echo {}', 'find . -name x | xargs -I{} cp {} /tmp', 'find . -name x -exec cat {} \\;']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+// ---- the five holes closed 2026-11-10 (the probe ran each in bash first: each deleted, the matcher passed it) ----
+
+const denial = (line) => trashCommand(line, '/T', 'S').deny ?? '';
+// Code that deletes, and code that only reads, for an interpreter.
+const CODE = {
+  python3: ["import shutil; shutil.rmtree('b')", "print(open('a').read())"],
+  node: ["require('fs').rmSync('b', { recursive: true })", "console.log(require('fs').readFileSync('a', 'utf8'))"],
+};
+
+test('property: an interpreter reading its code from stdin with a bare - has its here-document read as code', () => {
+  fc.assert(
+    fc.property(fc.constantFrom('python3', 'node'), fc.constantFrom("'EOF'", 'EOF', '"EOF"'), fc.constantFrom('', ' x.py', ' a b'), (prog, delim, rest) => {
+      const [del, read] = CODE[prog];
+      const doc = (code) => `${prog} -${rest} <<${delim}\n${code}\nEOF`;
+      assert.equal(verdict(doc(del)), 'deny', doc(del));
+      assert.equal(verdict(doc(read)), 'pass', doc(read));
+    }),
+    { examples: [['python3', 'EOF', ' x.py'], ['node', "'EOF'", ' x.js']] },
+  );
+  // A script file before the - makes the - that script's argument: the here-document is its data.
+  assert.equal(verdict("python3 x.py - <<EOF\nimport shutil; shutil.rmtree('b')\nEOF"), 'pass');
+  // A flag's value before the - is no script file (review: `python3 -W ignore -` passed).
+  assert.equal(verdict("python3 -W ignore - <<EOF\nimport shutil; shutil.rmtree('b')\nEOF"), 'deny');
+});
+
+test('property: an unquoted here-document is read after the shell undoes \\$, \\` and \\\\', () => {
+  // `$X` and `\$X` reach the shell the same way in an unquoted body, so they get the same verdict; in a quoted
+  // body `\$X` stays literal text (bash runs a program named `$X`, not found).
+  fc.assert(
+    fc.property(fc.constantFrom('$X', '${X}'), fc.constantFrom('bash', 'sh', 'zsh'), fc.constantFrom('EOF', 'END'), (v, sh, d) => {
+      const doc = (body, delim) => `X=rm; export X; ${sh} <<${delim}\n${body} -rf b\n${d}`;
+      assert.equal(verdict(doc(`\\${v}`, d)), verdict(doc(v, d)), doc(`\\${v}`, d));
+      assert.equal(verdict(doc(`\\${v}`, d)), 'deny', doc(`\\${v}`, d));
+      assert.equal(verdict(doc(`\\${v}`, `'${d}'`)), 'pass', doc(`\\${v}`, `'${d}'`));
+    }),
+  );
+  // A \` becomes a command substitution and \\ one backslash, as the shell reads them.
+  assert.equal(verdict('bash <<EOF\n\\`echo rm\\` -rf b\nEOF'), 'deny');
+  assert.equal(verdict("bash <<'EOF'\n\\`echo rm\\` -rf b\nEOF"), 'pass');
+  assert.equal(verdict('bash <<EOF\necho a\\\\b\nEOF'), 'pass');
+});
+
+test('node --eval=CODE and --print=CODE, and deno eval CODE, are read as code', () => {
+  for (const text of [`node --eval="require('fs').rmSync('b')"`, `node --print="require('fs').unlinkSync('b')"`, `node --eval='fs.rmSync("b")' x`, `bun --eval="require('fs').rmSync('b')"`,
+    `deno eval "Deno.removeSync('b')"`, `deno eval "await Deno.remove('b', { recursive: true })"`, `deno eval -p "Deno.removeSync('b')"`, `deno eval "new Deno.Command('rm', { args: ['-rf', 'b'] }).outputSync()"`]) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  for (const text of [`node --eval="console.log(1)"`, `node --print="process.version"`, `deno eval "console.log(Deno.cwd())"`, `deno run --allow-read x.ts`, 'deno fmt eval.ts']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+// A program word put together at run time, for a name (rm or not): the forms the owner decision of 2026-11-10 denies.
+const composedOf = (name) =>
+  fc.constantFrom(
+    `X=${name.slice(0, -1)}; \${X}${name.at(-1)}`,
+    `$(printf ${name})`,
+    `\`echo ${name}\``,
+    `$(echo ${name.replace(/./g, 'q')} | tr q ${name[0]})`,
+    `"\${A}\${B}"`,
+    // Quotes or a backslash glued after a bare name: the word reads as $A<rest> once they are removed (review).
+    `X=${name[0]}; "$X"${name.slice(1)}`,
+    `X=${name[0]}; $X''${name.slice(1)}`,
+    `X=${name[0]}; $X\\${name.slice(1)}`,
+    `\${X:-${name}}`,
+    `${name[0]}{${name.slice(1)},}`,
+    `/bin/${name[0]}?`,
+    `echo ${name} | xargs -I{} {}`,
+    `echo ${name} | xargs -I{} sh -c '{}`,
+    `echo ${name} | parallel {}`,
+  );
+
+test('property: a program name built at run time is denied on any line, with the way out', () => {
+  fc.assert(
+    fc.property(
+      fc.constantFrom('rm', 'ls', 'git', 'cat').chain((n) => composedOf(n)),
+      fc.constantFrom(' -rf b', ' status', ' x.txt'),
+      fc.constantFrom('', 'cd src && ', 'env A=1 ', 'sudo '),
+      (prog, args, before) => {
+        // A form that opens a quote ('{}) closes it after the arguments.
+        const text = before + prog + args + (prog.endsWith("'{}") ? "'" : '');
+        assert.match(denial(text), /built at run time.*Write the program name literally/s, text);
+      },
+    ),
+    { examples: [['X=r; ${X}m', ' -rf b', ''], ["$(printf '\\x72\\x6d')", ' -rf b', '']] },
+  );
+  // Inside a shell string or here-document too.
+  for (const text of ["X=r; sh -c '${X}m -rf b'", 'bash <<EOF\n$(printf rm) -rf b\nEOF', "eval '$(echo rm) -rf b'", 'parallel ::: "rm -rf b"']) {
+    assert.match(denial(text), /built at run time/, text);
+  }
+});
+
+test('property: a bare $NAME or ${NAME}, or a path ending in a literal name, still runs with prose after it', () => {
+  const prog = fc.constantFrom('$M', '"$M"', '${M}', '"${M}"', '$DIR/bin/tool', '${ROOT}/x.mjs', '"${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs"', '$HOME/.local/bin/x');
+  fc.assert(
+    fc.property(prog, remark, (p, q) => {
+      const text = `${p} thread onscope x --note ${q}`;
+      assert.equal(verdict(text), 'pass', text);
+    }),
+  );
+  // A built name in a string the code hands to a shell still counts when the line names a delete, as before
+  // 2026-11-10 (security review: these passed once built names in code were ignored).
+  for (const text of [`python3 -c "import os; os.system('cmd=rm; \${cmd:-x} -rf b')"`, `node -e "require('child_process').execSync('X=rm; \${X:-y} -rf b')"`]) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  // Prose and code that hold a built name are no program: a quoted note, a JavaScript template, a test bracket.
+  for (const text of ['"$M" thread x --note "${a}b c"', "node -e 'console.log(`${a}: ${b}`)'", '[ -f x ] && echo y', '[[ -n $X ]]', 'git commit -m "X=r; ${X}m is now denied"']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+test('review of the five holes: shell-out strings, a $ shell, nested replace strings, stdin flags and $( ) paths', () => {
+  // Each of these passed in a review round on 2026-11-10 and deletes in bash.
+  for (const text of [
+    `X=r; perl -e 'system("\${X}m -rf a")'`, `X=r; export X; python3 -c 'import os; os.system("\${X}m -rf b")'`, "Y=r; $SHELL -c '${Y}m -rf a'",
+    "cat f | xargs -I'$X' sh -c '$X -rf a'", "python3 -W ignore <<'E'\nimport shutil; shutil.rmtree('b')\nE", "node -r ./setup.js - <<'E'\nrequire('fs').rmSync('x')\nE",
+    '/bin/r$(echo m) -rf b', '$(echo /bin)/r$(echo m) /r', `sh -c "echo rm | xargs -I{} sh -c '{} -rf b'"`, "sh -c 'ls | parallel {}'",
+  ]) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  assert.match(denial('find . -name x -exec {} \\;'), /built at run time/);
+  // And these ran before and must still: a longer $ name glued to nothing, a $( ) path ending in a literal name,
+  // a module run on piped data.
+  for (const text of ['$PY_BIN tool.py --name "$PY"', 'sudo -u $U $USER_SHELL -l', '"$(git rev-parse --show-toplevel)/bin/tool" --help', '$(pwd)/x.sh', '"$(dirname $0)"/x.sh a', "echo '{}' | python3 -m json.tool"]) {
     assert.equal(verdict(text), 'pass', text);
   }
 });

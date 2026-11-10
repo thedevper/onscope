@@ -296,8 +296,11 @@ test('a program word built from $ counts as claude with -p, --continue, --resume
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   }
   expect([...ran]).toEqual([])
-  for (const command of ['"$(which claude)" -p yes', '$EDITOR notes.md']) await $.tool.call({ tool: 'Bash', command })
-  expect([...ran]).toEqual(['"$(which claude)" -p yes', '$EDITOR notes.md'])
+  for (const command of ['"$CLAUDE" -p yes', '$EDITOR notes.md']) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md'])
+  // A program name built by $( ) is denied on any line since the owner decision of 2026-11-10 (rm-trash's own rule).
+  expect(text(await $.tool.call({ tool: 'Bash', command: '"$(which claude)" -p yes' }))).toContain('built at run time')
+  expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md'])
 })
 
 test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {

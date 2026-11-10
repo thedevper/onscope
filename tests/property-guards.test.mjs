@@ -4,9 +4,9 @@
 // change the verdict, safe input stays allowed, and a command named only inside prose is not that command. Every
 // property also runs the tricky inputs of earlier misses first (multi-line, wrapped, flag first, empty, quoted).
 // A failure prints its seed and shrunk input; rerun with `fc.assert(…, { seed, path })` to replay it.
-// Not here: the rm-trash mod's own delete matcher (mods/rm-trash.tsx), since the mod test engine imports nothing but
-// relative files and claude-code and node cannot load .tsx (a card moves it to a plain .mjs); and a --no-verify
-// matcher, which this repo does not have. The words both read come from shellWords, covered below.
+// The rm-trash mod's delete matcher (scripts/delete-match.mjs) has its own properties in tests/property-delete.test.mjs;
+// the words it and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
+// repo does not have.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fc from 'fast-check';
