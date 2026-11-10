@@ -36,3 +36,34 @@ export function liveAgents<T extends A>(workers: W[], agents: T[]): Map<string, 
   last = { agents, sig, out }
   return out
 }
+
+// A worker resumed under a new id and then stopped is no longer listed, so liveAgents cannot find its live id, and
+// the registry still names the start-time one, whose wake resumes the history from before the move. The pane keeps,
+// per worker, [the registry id, the last live id listed under another id] (store key masterPaneLastLive), and wakes
+// that one while the registry still names the same id. Forgotten once the registry id is listed again (that is its
+// live session), the registry names another session (a new binding), or the worker leaves the registry.
+// Returns whether `moved` changed.
+export type Moved = Map<string, readonly [string, string]>
+export function remember(moved: Moved, workers: W[], found: Map<string, A>): boolean {
+  let changed = false
+  for (const [name, [reg]] of moved) if (!workers.some(w => w.name === name && w.session === reg)) changed = moved.delete(name) || changed
+  for (const w of workers) {
+    const live = found.get(w.name)?.sessionId
+    if (!w.session || !live) continue
+    if (live === w.session) changed = moved.delete(w.name) || changed
+    else if (moved.get(w.name)?.[1] !== live) (moved.set(w.name, [w.session, live]), (changed = true))
+  }
+  return changed
+}
+export const lastLive = (moved: Moved, w: W) => {
+  const m = moved.get(w.name)
+  return m && m[0] === w.session ? m[1] : undefined
+}
+
+// The sessions a wake of `session` never takes for its copy: every other registered worker's, by the registry, as
+// listed now (liveAgents) and as last listed (lastLive). A moved worker woken at the same time with the same answer
+// comes back under its live id, which the registry does not name.
+export function othersOf(workers: W[], found: Map<string, A>, moved: Moved, session: string): Set<string> {
+  const ids = workers.flatMap(w => [w.session, found.get(w.name)?.sessionId, lastLive(moved, w)])
+  return new Set(ids.filter((s): s is string => Boolean(s) && s !== session))
+}

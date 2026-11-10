@@ -2,6 +2,7 @@
 // parsed and checked, and whether the request is destructive. Reads only; this file never writes.
 // A request that does not parse, or that misses a field, is an error the pane shows with Deny only.
 import { bare, INTERP, segments } from '../rm-trash'
+import { base } from '../../scripts/delete-match.mjs'
 import { absDir } from './paths'
 
 export type Request = {
@@ -80,7 +81,6 @@ const resolve = (path: string, cwd: string) => absDir(path.startsWith('/') ? pat
 // Programs that delete or overwrite data, and git subcommands that throw work away.
 const DELETERS = /^(rm|rmdir|unlink|shred|srm|truncate|dd|mkfs(\..*)?|wipefs|diskutil|newfs.*)$/
 const WRITERS = /^(cp|mv|tee|ln|install|touch|mkdir|chmod|chown|rsync|ditto|tar|unzip|curl|wget)$/
-const base = (s: string) => s.slice(s.lastIndexOf('/') + 1)
 // A backstop on the raw text, so a delete inside an interpreter string or a wrapper is still seen.
 const RAW: [RegExp, string][] = [
   [/(^|[\s;&|(`'"])(rm|rmdir|unlink|shred)(\s|$)/, 'ลบไฟล์'],

@@ -1,6 +1,7 @@
-// The master's worker.mjs and map.mjs, whatever onscope version is installed. `worker.mjs --master-settings` copies
-// this file to <config>/onscope/bin/worker.mjs and <config>/onscope/bin/map.mjs, and the master settings name those
-// two copies, so the file, its allow rules and the commands the master was given keep working after a plugin update
+// The master's worker.mjs and map.mjs (and the master pane's terminal.mjs), whatever onscope version is installed.
+// `worker.mjs --master-settings` copies this file to <config>/onscope/bin/<name> for each TARGETS name, and the
+// master settings name the worker.mjs and map.mjs copies, so the file, its allow rules and the commands the master
+// was given keep working after a plugin update
 // (they named plugins/cache/<marketplace>/onscope/<version>/..., which went stale on every update: a cmux restore or a
 // resume ran the old version's copy, still in the cache, or was refused). Each run looks up the installed version in
 // Claude Code's own record and runs that version's script, never an older folder still in the cache.
@@ -12,8 +13,9 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// The two scripts a copy may run, by the copy's own name. Any other name runs nothing.
-export const TARGETS = { 'worker.mjs': ['skills', 'master', 'scripts', 'worker.mjs'], 'map.mjs': ['skills', 'map', 'scripts', 'map.mjs'] };
+// The scripts a copy may run, by the copy's own name. Any other name runs nothing. terminal.mjs is the master pane's
+// (its Terminal window, docs/formats.md), which a plugin update would otherwise leave on the version the pane loaded.
+export const TARGETS = { 'worker.mjs': ['skills', 'master', 'scripts', 'worker.mjs'], 'map.mjs': ['skills', 'map', 'scripts', 'map.mjs'], 'terminal.mjs': ['skills', 'master', 'scripts', 'terminal.mjs'] };
 
 const realOr = (p) => {
   try {
@@ -48,9 +50,10 @@ export function installedRoot(cfg) {
 // elsewhere still names the config folder it sits in). Returns { target, root } to run, or { error }.
 export function resolveTarget(invoked) {
   const name = basename(invoked);
-  if (!Object.hasOwn(TARGETS, name)) return { error: `${invoked}: onscope runs only worker.mjs or map.mjs through this file, not ${name}` };
+  if (!Object.hasOwn(TARGETS, name)) return { error: `${invoked}: onscope runs only ${Object.keys(TARGETS).join(', ')} through this file, not ${name}` };
   const cfg = dirname(dirname(dirname(invoked)));
   const root = installedRoot(cfg);
+  // The master pane runs its plugin root's own copy on this line's start (mods/master-pane.tsx NOT_INSTALLED): keep it.
   if (!root) return { error: `onscope is not installed in ${cfg} (no onscope@… entry in ${join(cfg, 'plugins', 'installed_plugins.json')} whose folder holds it). Install or enable the onscope plugin, then open the master again.` };
   const target = join(root, ...TARGETS[name]);
   if (!existsSync(target)) return { error: `the installed onscope (${root}) has no ${TARGETS[name].join('/')}` };

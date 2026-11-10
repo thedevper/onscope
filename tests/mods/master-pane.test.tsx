@@ -4,7 +4,7 @@ import type { On } from 'claude-code'
 
 import { destructive, parseRequest } from '../../mods/lib/requests'
 import { prOf } from '../../mods/lib/reports'
-import { liveAgents } from '../../mods/lib/live'
+import { lastLive, liveAgents, othersOf, remember } from '../../mods/lib/live'
 import { scopeOf } from '../../mods/lib/scope'
 import { clockTime, parseThread } from '../../mods/lib/threads'
 import { flush } from '../../mods/lib/events'
@@ -116,7 +116,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][] }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -262,6 +262,9 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
       for (const target of e.argv.slice(1).filter(a => !a.startsWith('-'))) delete files[target]
       return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
     }
+    // A shim in D/bin (docs/formats.md, The shims) with no installed onscope to run: a dev checkout (live.notInstalled).
+    if (e.argv[0] === 'node' && e.argv[1]?.startsWith(`${DATA}/bin/`) && live.shimHangs) throw new Error('timed out')
+    if (e.argv[0] === 'node' && e.argv[1]?.startsWith(`${DATA}/bin/`) && live.notInstalled) return { value: { exitCode: 1, stdout: '', stderr: `onscope: onscope is not installed in ${CONFIG} (no onscope@… entry in ${CONFIG}/plugins/installed_plugins.json whose folder holds it). Install or enable the onscope plugin, then open the master again.\n` } } as never
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: o.termOpen ?? 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/usr/sbin/lsof') return { value: { exitCode: 0, stdout: Object.entries(live.cwds).map(([pid, d]) => `p${pid}\nfcwd\nn${d}\n`).join(''), stderr: '' } } as never
     if (e.argv[0] === 'git') live.onGit?.()
@@ -4836,18 +4839,134 @@ for (const [which, agents] of [
 }
 
 // worker.mjs runs through the master's shim D/bin/worker.mjs (the installed version, whatever this pane loaded with),
-// and from the plugin root only when there is no shim.
-for (const shim of [true, false]) {
-  test(`ผูก session runs worker.mjs ${shim ? 'through the shim in the data folder' : 'from the plugin root when no shim is there'}`, async ($, on) => {
+// and from the plugin root when there is no shim, or when the shim refuses with "onscope is not installed" (a dev
+// checkout, no install recorded): then once more, from the plugin root.
+const FROM_ROOT = (name: string) => new RegExp(`^/(?!fake-config/).+/skills/master/scripts/${name.replace('.', '\\.')}$`)
+for (const [which, shim, notInstalled] of [['through the shim in the data folder', true, false], ['from the plugin root when no shim is there', false, false], ['from the plugin root when the shim says onscope is not installed', true, true]] as const) {
+  test(`ผูก session runs worker.mjs ${which}`, async ($, on) => {
     const list = [{ name: 'worker-2', session: null, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]
     const files = { ...workers(list as never), ...threads(), ...(shim ? { [`${DATA}/bin/worker.mjs`]: { text: '// shim', mtimeMs: NOW } } : {}) }
     const w = world(on, files, { agents: [{ ...AGENTS[0], name: 'worker-2' }] })
+    w.live.notInstalled = notInstalled
     await $.session.start(START)
     const ui = await $.ui.mount(pane('terminal'))
     await ui.press({ key: 'bind-worker-2' })
     await ui.unmount()
-    const bind = w.runs.find(r => r[0] === 'node' && r.includes('--bind'))!
-    if (shim) expect(bind[1]).toBe(`${DATA}/bin/worker.mjs`)
-    else expect(bind[1]).toMatch(/^\/(?!fake-config\/).+\/skills\/master\/scripts\/worker\.mjs$/)
+    const binds = w.runs.filter(r => r[0] === 'node' && r.includes('--bind')).map(r => r[1])
+    if (shim) expect(binds[0]).toBe(`${DATA}/bin/worker.mjs`)
+    expect(binds).toHaveLength(shim && notInstalled ? 2 : 1)
+    if (!shim || notInstalled) expect(binds.at(-1)).toMatch(FROM_ROOT('worker.mjs'))
   })
 }
+
+// openView's Terminal window: through the shim D/bin/terminal.mjs when it is there (a plugin update leaves this pane's
+// own plugin root stale, and its folder may be gone), else, or when the shim finds no installed onscope, the plugin root's.
+// A shim run cut off by its timeout may already have opened the window: nothing runs after it.
+test('reopen\'s Terminal shim cut off by its timeout runs no second terminal.mjs', async ($, on) => {
+  const w = world(on, { ...closedSession('/work/old'), [`${DATA}/bin/terminal.mjs`]: { text: '// shim', mtimeMs: NOW } }, { termOpen: 0 })
+  w.live.shimHangs = true
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  await ui.unmount()
+  expect(w.runs.filter(r => r[0] === 'node' && r[2] === 'open').map(r => r[1])).toEqual([`${DATA}/bin/terminal.mjs`])
+})
+for (const [which, shim, notInstalled] of [['through the shim', true, false], ['from the plugin root with no shim', false, false], ['from the plugin root when the shim finds no install', true, true]] as const) {
+  test(`reopen's Terminal window runs terminal.mjs ${which}`, async ($, on) => {
+    const w = world(on, { ...closedSession('/work/old'), ...(shim ? { [`${DATA}/bin/terminal.mjs`]: { text: '// shim', mtimeMs: NOW } } : {}) }, { termOpen: 0 })
+    w.live.notInstalled = notInstalled
+    await $.session.start(START)
+    await missPolls(w)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'reopen-thread:old' })
+    await ui.unmount()
+    const opens = w.runs.filter(r => r[0] === 'node' && r[2] === 'open').map(r => r[1]!)
+    if (shim) expect(opens[0]).toBe(`${DATA}/bin/terminal.mjs`)
+    expect(opens).toHaveLength(shim && notInstalled ? 2 : 1)
+    if (!shim || notInstalled) expect(opens.at(-1)).toMatch(FROM_ROOT('terminal.mjs'))
+    expect(w.toasts.at(-1)).toMatch(/หน้าต่าง Terminal ใหม่/)
+  })
+}
+
+// A worker resumed under a new session id that has since stopped: off the listing, so the listing cannot name its live
+// id, and the registry still holds the start-time one, whose wake resumes the history from before the move. The pane
+// remembers the last live id it listed for the worker (store key masterPaneLastLive) and wakes that one.
+test('a moved worker that has since stopped is woken at its last live id, not the registry\'s old one', async ($, on) => {
+  const w = world(on, { ...workers(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: movedAgents() })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  w.live.agents = [AGENTS[0]] // it stopped
+  await w.clock.advance(6_000) // past the listing's cache
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.unmount()
+  expect(w.live.wakes.map(x => x[1])).toEqual([MOVED])
+  expect(JSON.stringify(w.live.wakes)).not.toContain('"sess-w3"')
+  // Kept in the store, so a reloaded pane still knows it.
+  expect(w.store.get('masterPaneLastLive')).toEqual([['worker-3', ['sess-w3', MOVED]]])
+})
+
+test('a remembered live id goes once the registry id is listed again, and is never used for another binding', async ($, on) => {
+  const w = world(on, { ...workers(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: movedAgents() })
+  await $.session.start(START)
+  await w.clock.advance(6_000)
+  expect(w.store.get('masterPaneLastLive')).toEqual([['worker-3', ['sess-w3', MOVED]]])
+  w.live.agents = AGENTS // listed again under the registry's id: that is its live session now
+  await w.clock.advance(6_000)
+  expect(w.store.get('masterPaneLastLive')).toEqual([])
+  // Moved again and stopped, then bound to another session (worker.mjs --bind): the memory of the old binding is not used.
+  w.live.agents = movedAgents()
+  await w.clock.advance(6_000)
+  w.live.agents = [AGENTS[0]]
+  await w.clock.advance(6_000)
+  expect(w.store.get('masterPaneLastLive')).toEqual([['worker-3', ['sess-w3', MOVED]]])
+  Object.assign(w.files, workers([
+    { name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() },
+    { name: 'worker-3', kind: 'bg', session: 'sess-w3-bound', repo: 'shop-demo-web', worktree: '/work/shop-demo-web-workers/worker-3', owns: null, thread: 'thread:checkout', started: new Date(NOW - 1_800_000).toISOString() },
+  ]))
+  await w.clock.advance(1_000)
+  expect(w.store.get('masterPaneLastLive')).toEqual([])
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.unmount()
+  expect(w.live.wakes.map(x => x[1])).toEqual(['sess-w3-bound'])
+})
+
+// Two workers woken at once with the same answer: worker-2 moved (live id W2_MOVED; the registry says sess-w2) and
+// stopped, and comes back while worker-3's wake looks for a copy. A registered worker's live id is never a suspect:
+// before, only registry ids were exempt, so the moved worker-2 holding the same answer was stopped as worker-3's copy.
+const W2_MOVED = 'sess-w2-new'
+test('a wake\'s others are every other worker\'s session: by the registry, as listed now, and as last listed', () => {
+  const reg = [{ name: 'a', kind: 'bg', session: 'a-old' }, { name: 'b', kind: 'bg', session: 'b-old' }, { name: 'c', kind: 'bg', session: null }]
+  const moved = new Map<string, readonly [string, string]>()
+  // a listed under a new id (found by its name): remembered, and one of b's others.
+  const found = liveAgents(reg, [{ sessionId: 'a-new', name: 'a', kind: 'background' }])
+  expect(remember(moved, reg, found)).toBe(true)
+  expect(remember(moved, reg, found)).toBe(false)
+  expect([...othersOf(reg, found, moved, 'b-old')].sort()).toEqual(['a-new', 'a-old'])
+  // a stopped since: off the listing, still one of b's others by its last live id; never its own wake's other.
+  const none = liveAgents(reg, [])
+  expect(remember(moved, reg, none)).toBe(false)
+  expect(lastLive(moved, reg[0]!)).toBe('a-new')
+  expect([...othersOf(reg, none, moved, 'b-old')].sort()).toEqual(['a-new', 'a-old'])
+  expect(othersOf(reg, none, moved, 'a-new').has('a-new')).toBe(false)
+  // Forgotten when a leaves the registry.
+  expect(remember(moved, reg.slice(1), none)).toBe(true)
+  expect(moved.size).toBe(0)
+})
+test('a moved worker woken at the same time is never taken for another wake\'s copy', async ($, on) => {
+  const w = world(on, { ...workers(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [{ ...AGENTS[0], sessionId: W2_MOVED, id: 'b7' }] })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  w.live.agents = []
+  await w.clock.advance(6_000) // past the listing's cache: only the remembered id names worker-2 now
+  w.live.wakeOut = 'resumed in the background\n'
+  w.live.woken = { ...AGENTS[0], sessionId: W2_MOVED, id: 'b7', status: 'busy', state: 'working', startedAt: NOW + 3_600_000 }
+  w.live.transcript = `${JSON.stringify({ type: 'user', timestamp: new Date(NOW + 3_600_000).toISOString(), message: { content: 'ถ่ายใหม่' } })}\n`
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.unmount()
+  expect(w.live.wakes.map(x => x[1])).toEqual(['sess-w3'])
+  expect(w.live.stops).toEqual([])
+})

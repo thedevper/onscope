@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine, modeFlags } from '../scripts/lib/master.mjs';
@@ -261,10 +261,10 @@ test('restart --self with no installed onscope, a record that is not JSON, or a 
 // stale on every update: the new version's worker.mjs refused the file, and the old version's copy, still in the
 // cache, ran by the old command (probe 2026-11-09).
 const SHIM = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'shim.mjs'), 'utf8');
-// A fake onscope version in the cache: its worker.mjs and map.mjs print the version, their args and exit 3.
+// A fake onscope version in the cache: its worker.mjs, map.mjs and terminal.mjs print the version, their args and exit 3.
 function fakeVersion(s, v) {
   const dir = join(s.env.CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'onscope', 'onscope', v);
-  for (const [sub, name] of [['master', 'worker.mjs'], ['map', 'map.mjs']]) {
+  for (const [sub, name] of [['master', 'worker.mjs'], ['map', 'map.mjs'], ['master', 'terminal.mjs']]) {
     mkdirSync(join(dir, 'skills', sub, 'scripts'), { recursive: true });
     writeFileSync(join(dir, 'skills', sub, 'scripts', name), `console.log(${JSON.stringify(`${v} ${name}`)}, process.argv.slice(2).join(' '), process.env.CLAUDE_PLUGIN_ROOT); process.exit(3);\n`);
   }
@@ -282,7 +282,8 @@ test('the master settings name the shims, with the same four allow rules, and no
   const bin = join(realpathSync(s.data), 'bin');
   assert.deepEqual(m.permissions.allow, [`Bash(node ${bin}/worker.mjs *)`, ...['thread', 'propose', 'asked'].map((c) => `Bash(node ${bin}/map.mjs ${c} *)`)]);
   assert.doesNotMatch(readFileSync(s.file, 'utf8'), /plugins|skills\//);
-  for (const n of ['worker.mjs', 'map.mjs']) assert.equal(readFileSync(join(bin, n), 'utf8'), SHIM, `${n} is this version's shim.mjs`);
+  // terminal.mjs too: the master pane's Terminal window, which a plugin update would leave on the pane's loaded version.
+  for (const n of ['worker.mjs', 'map.mjs', 'terminal.mjs']) assert.equal(readFileSync(join(bin, n), 'utf8'), SHIM, `${n} is this version's shim.mjs`);
 });
 
 test('a shim runs the installed version current at call time, never an older folder left in the cache', () => {
@@ -298,6 +299,11 @@ test('a shim runs the installed version current at call time, never an older fol
   writeRecord(s, entry(v2));
   assert.equal(viaShim(s, 'worker.mjs', ['--who', 'x']).stdout, `2.0.0 worker.mjs --who x ${v2}\n`);
   assert.equal(viaShim(s, 'map.mjs', ['thread', 'd']).stdout, `2.0.0 map.mjs thread d ${v2}\n`);
+  assert.equal(viaShim(s, 'terminal.mjs', ['open', '/w', 'x']).stdout, `2.0.0 terminal.mjs open /w x ${v2}\n`);
+  // The real terminal.mjs run through its shim still sees itself run as a script (it opens, exit 0; a refusal, 1).
+  copyFileSync(join(ROOT, 'skills', 'master', 'scripts', 'terminal.mjs'), join(v2, 'skills', 'master', 'scripts', 'terminal.mjs'));
+  assert.equal(viaShim(s, 'terminal.mjs', ['open', '/w', 'x'], { ONSCOPE_OSASCRIPT: '/usr/bin/true' }).status, 0);
+  assert.equal(viaShim(s, 'terminal.mjs', ['open', '/w', 'x'], { ONSCOPE_OSASCRIPT: '/usr/bin/false' }).status, 1);
   // A project install listed first is passed over for the user one.
   writeRecord(s, { 'onscope@onscope': [{ scope: 'project', installPath: v1 }, { scope: 'user', installPath: v2 }] });
   assert.match(viaShim(s, 'worker.mjs', []).stdout, /^2\.0\.0 /);
@@ -333,7 +339,7 @@ test('a shim with no installed onscope fails with one clear line and runs nothin
   const r = viaShim(s, 'restart.mjs', []);
   assert.equal(r.status, 1);
   assert.equal(r.stdout, '');
-  assert.match(r.stderr, /runs only worker\.mjs or map\.mjs through this file, not restart\.mjs/);
+  assert.match(r.stderr, /runs only worker\.mjs, map\.mjs, terminal\.mjs through this file, not restart\.mjs/);
 });
 
 test('in the master, an older onscope folder still in the cache is refused; the shim runs the installed one', () => {

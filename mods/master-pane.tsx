@@ -27,7 +27,8 @@ import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, ta
 import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { liveAgents } from './lib/live'
+import { lastLive, liveAgents, othersOf, remember } from './lib/live'
+import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
@@ -278,14 +279,20 @@ const runNode = async ($: EngineInterface, args: string[], timeoutMs: number) =>
     return undefined
   }
 }
-// worker.mjs as the master runs it: the shim D/bin/worker.mjs (docs/formats.md, The shims), which runs the installed
-// onscope's copy. $.plugin.root is the version this pane loaded with: after a plugin update it stays in the cache until
-// the master restarts, and a worker.mjs that is not the installed version refuses in a master. No shim (a master
-// opened before 0.3.28 wrote none, or it was removed): the plugin root, the only copy there is.
-const workerScript = async ($: EngineInterface) => {
+// worker.mjs or terminal.mjs as the master runs it: the shim D/bin/<name> (docs/formats.md, The shims), which runs the
+// installed onscope's copy. $.plugin.root is the version this pane loaded with: after a plugin update it stays in the
+// cache until the master restarts (or is gone), and a worker.mjs that is not the installed version refuses in a
+// master. The plugin root's copy runs when there is no shim (a master opened before the version that wrote it, or it
+// was removed) or the shim finds no installed onscope (a dev checkout: the plugin root is the only copy there is).
+const NOT_INSTALLED = /^onscope: onscope is not installed in /
+const runScript = async ($: EngineInterface, name: 'worker.mjs' | 'terminal.mjs', args: string[], timeoutMs: number) => {
   const D = await masterData($)
-  const shim = D && `${D}/bin/worker.mjs`
-  return shim && (await $.fs.stat(shim).catch(() => undefined))?.kind === 'file' ? shim : `${$.plugin.root}/skills/master/scripts/worker.mjs`
+  const shim = D && `${D}/bin/${name}`
+  const own = () => runNode($, [`${$.plugin.root}/skills/master/scripts/${name}`, ...args], timeoutMs)
+  if (!shim || (await $.fs.stat(shim).catch(() => undefined))?.kind !== 'file') return own()
+  // A shim run cut off by its timeout may have done its work (a window opened, the registry written): never run again.
+  const r = await runNode($, [shim, ...args], timeoutMs)
+  return r?.exitCode === 1 && NOT_INSTALLED.test(r.stderr) ? own() : r
 }
 
 async function readAgents($: EngineInterface, now: number, fresh = false) {
@@ -519,6 +526,16 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
 // (2026-11-05). A mark older than the thread's last turn to done, as the poll saw it (doneSince), counts no more.
 const doneSince = new Map<string, number>() // worker -> its thread's mtime when the poll saw it turn done; kept in the store
 const DONE_SINCE_KEY = 'masterPaneDoneSince'
+// worker -> [its registry id, the last live id listed under another] (lib/live.ts remember); kept in the store
+const lastLiveIds: Moved = new Map()
+const LAST_LIVE_KEY = 'masterPaneLastLive'
+// Each worker's live session in this listing, its last live id remembered (and kept, when it changed). Only from a
+// good listing: a failed one would forget every remembered live id.
+async function liveFound<T extends Agent>($: EngineInterface, reg: Worker[], listing: { list: T[]; error?: unknown }) {
+  const found = liveAgents(reg, listing.list)
+  if (!listing.error && remember(lastLiveIds, reg, found)) await keepAnswers($)
+  return found
+}
 const seenUndone = new Set<string>() // workers whose thread the poll last saw not done
 function unreportedFor(w: Worker, t: Thread | undefined, now: number): number | undefined {
   if (t?.status !== 'done') return undefined
@@ -630,7 +647,8 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
 async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; old: boolean }> {
   const found = await liveAgent($, worker, true)
   // A background worker keeps its id across every wake (measured), and one not listed is simply stopped: woken under
-  // the registry's id. One listed is reached under its live id, which differs once it was resumed under a new one.
+  // the last live id listed for it (lib/live.ts remember), else the registry's. One listed is reached under its live
+  // id, which differs once it was resumed under a new one.
   const agent = found?.agent
   const bg = found?.entry?.kind === 'bg' && found.entry.session ? found.session : undefined
   const where = bg ? { bg, cwd: agent?.cwd ?? found?.entry?.worktree, job: agent?.id } : undefined
@@ -656,9 +674,15 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
   await try_({ by: 'registry', found: listed ?? (typeof reg === 'string' ? reg : null) })
   if (!listed) await try_({ by: 'loose', found: loose.get(worker) ?? null })
   const looked = listed ?? loose.get(worker)
-  const list = (await readAgents($, await $.clock.now())).list
-  const agent = listed && typeof reg !== 'string' ? liveAgents(reg, list).get(worker) : looked ? list.find(a => a.sessionId === looked) : undefined
-  const session = agent?.sessionId ?? looked
+  const listing = await readAgents($, await $.clock.now())
+  const list = listing.list
+  await loadAnswers($)
+  const agent = listed && typeof reg !== 'string' ? (await liveFound($, reg, listing)).get(worker) : looked ? list.find(a => a.sessionId === looked) : undefined
+  // Not listed: a bound worker resumed under a new id and stopped since is woken at the last live id seen.
+  // Only from a good listing: one that failed says nothing of where it runs (the owner may have resumed the registry id).
+  const remembered = !agent && entry && !listing.error ? lastLive(lastLiveIds, entry) : undefined
+  if (remembered) await try_({ by: 'remembered', found: remembered })
+  const session = agent?.sessionId ?? remembered ?? looked
   await try_({ by: 'agents', session: looked ?? null, found: agent?.pid ?? null, ...(session !== looked ? { live: session } : {}) })
   return { session, agent, entry }
 }
@@ -671,7 +695,7 @@ async function openView($: EngineInterface, dir: string, line: string): Promise<
   const r = await $.process.run(['cmux', 'new-workspace', '--cwd', dir, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined)
   if (r?.exitCode === 0) return { opened: 'cmux', why: '' }
   const why = clean(r?.stderr || r?.stdout || '').trim().split('\n')[0]?.slice(0, 120) ?? ''
-  const window = r !== undefined && (await runNode($, [`${$.plugin.root}/skills/master/scripts/terminal.mjs`, 'open', dir, line], 20_000))?.exitCode === 0
+  const window = r !== undefined && (await runScript($, 'terminal.mjs', ['open', dir, line], 20_000))?.exitCode === 0
   return { opened: window ? 'terminal' : undefined, why }
 }
 
@@ -752,7 +776,7 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
           now: () => $.clock.now(),
           landed: since => hasAnswer(session, cwd, since),
           copied: (a, since) => hasAnswer(a.sessionId, a.cwd, since),
-          others: new Set([...waking, ...(typeof reg === 'string' ? [] : reg.flatMap(w => (w.session && w.session !== session ? [w.session] : [])))]),
+          others: new Set([...waking, ...(typeof reg === 'string' ? [] : othersOf(reg, liveAgents(reg, (await readAgents($, await $.clock.now())).list), lastLiveIds, session))]),
           // The owner's press only: its session file read fresh at each listing, so a turn begun since is never stopped.
           ...(stopShell ? { status: (pid: number) => sessionStatus($, pid, session) } : {}),
         })
@@ -811,7 +835,7 @@ function pruneAnswers(questions: Question[]): boolean {
 }
 
 async function keepAnswers($: EngineInterface) {
-  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [DISMISSED_KEY, dismissed], [DONE_SINCE_KEY, doneSince]] as const)
+  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [DISMISSED_KEY, dismissed], [DONE_SINCE_KEY, doneSince], [LAST_LIVE_KEY, lastLiveIds]] as const)
     .map(([key, m]) => $.store.set(key, [...m]).catch(() => undefined)))
 }
 
@@ -877,6 +901,7 @@ async function loadAnswers($: EngineInterface) {
   for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
   for (const [k, v] of await pairs(DISMISSED_KEY)) if (!dismissed.has(k) && typeof v === 'number') dismissed.set(k, v)
   for (const [k, v] of await pairs(DONE_SINCE_KEY)) if (!doneSince.has(k) && typeof v === 'number') doneSince.set(k, v)
+  for (const [k, v] of await pairs(LAST_LIVE_KEY)) if (!lastLiveIds.has(k) && Array.isArray(v) && v.length === 2 && v.every(x => typeof x === 'string' && x)) lastLiveIds.set(k, [v[0], v[1]])
 }
 
 // One haiku call per new set of open questions from two or more workers; the reply names pairs by
@@ -1502,7 +1527,7 @@ function clearSent($: EngineInterface, sent: string) {
 // that session (worker.mjs --bind). Pressed by the owner only.
 async function bindWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
-  const r = await runNode($, [await workerScript($), '--bind', worker], 10_000)
+  const r = await runScript($, 'worker.mjs', ['--bind', worker], 10_000)
   toast($, r?.exitCode === 0 ? `onscope: ผูก ${worker} กับ session ที่รันอยู่แล้ว` : `onscope: ผูก ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
   $.ui.invalidate('ui.render')
 }
@@ -1525,7 +1550,7 @@ async function endWorker($: EngineInterface, worker: string) {
   if (at) {
     const why = listing.error || listing.okAt !== listing.at ? 'อ่านรายการ session ไม่ได้' : !agent ? undefined : await stopBg($, agent, tree)
     if (why === undefined) {
-      const r = await runNode($, [await workerScript($), '--end', worker], 10_000)
+      const r = await runScript($, 'worker.mjs', ['--end', worker], 10_000)
       if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
     }
     lastMessages.delete(worker)
@@ -1533,7 +1558,7 @@ async function endWorker($: EngineInterface, worker: string) {
     await note($, 'worker.closed', { worker, where: at, closed: why === undefined, why: why ?? null })
     return toast($, why === undefined ? `onscope: ปิด ${worker} แล้ว (หยุด session และออกจากรายการ; worktree ยังอยู่)` : `onscope: ยังไม่ปิด ${worker} (${why}) ยังอยู่ในรายการ`)
   }
-  const r = await runNode($, [await workerScript($), '--end', worker], 10_000)
+  const r = await runScript($, 'worker.mjs', ['--end', worker], 10_000)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return toast($, `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
@@ -1978,7 +2003,7 @@ async function tickNow($: EngineInterface) {
   const { questions: qs, hidden } = openQuestions(list, threads, live.list)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
-  const found = liveAgents(list, live.list)
+  const found = typeof reg !== 'string' ? await liveFound($, reg, live) : liveAgents(list, live.list)
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.map(q => q.worker)))
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
