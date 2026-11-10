@@ -6,7 +6,7 @@
 // a -c string, a pipe or a here-document that deletes; find -delete/-exec/-ok; rsync --delete;
 // git clean other than a dry run; unlink, shred; interpreter one-liners that delete or shell out
 // to a delete, or that read their code from a pipe; here-documents that delete; osascript `do shell script`
-// with rm; a command name built from $ in a line where some word reads as a delete (prose that only names rm does not count); paths built from $ or `...`.
+// with rm; a command name built from $ or xargs's {} in a line where some word reads as a delete (prose that only names rm does not count); paths built from $ or `...`.
 // The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
 // for the session folder (that script owns the scopes and the owner's yes), turns the rewrite off;
 // if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset

@@ -170,8 +170,8 @@ const quoted = sentence([...PROSE, ...SEPARATORS]).chain(inQuotes);
 // opens with a word that is no command and holds no separator. Only this is safe after a program name built from $,
 // since that program may be sh -c or eval (`$SH -c 'rm -rf x'`) and read can hand any field of the line to it.
 const remark = fc
-  .tuple(fc.constantFrom('the', 'note:', 'Move', 'why'), sentence(PROSE.filter((w) => !/^(rm|unlink|shred)$/.test(w))))
-  .chain(([w, ws]) => inQuotes([w, ...ws]));
+  .tuple(fc.constantFrom('the', 'note:', 'Move', 'why'), sentence(PROSE))
+  .chain(([w, ws]) => inQuotes([w, ...ws.filter((x) => !/^(rm|unlink|shred|srm)$/.test(x))]));
 // Programs that take prose as an argument, as workers and the owner run them.
 const taker = fc.constantFrom(
   'echo',
@@ -239,5 +239,58 @@ test('a program named by $ in a line that names the guard in prose runs; one tha
   ];
   for (const text of reach) {
     assert.equal(verdict(text), 'deny', text);
+  }
+});
+
+test('a $ word with an expansion operator can turn a longer word into a delete name, so the whole line is read by name', () => {
+  // 2026-11-10 (review of #185): the per-field rule let these pass; the line-wide name rule before it denied them.
+  const cut = ['X=rm-; ${X%-} -rf build', 'X=/bin/rm/; ${X%/} -rf build', 'X=rm.; ${X%.} -rf build', 'X=RM; ${X,,} -rf build', 'X=rm-x; ${X:0:2} -rf build'];
+  const nested = ["X=rm-; $SH <<< '${X%-} -rf build'", "X=rm-; export X; sh -c '${X%-} -rf build'", "X=rm-; eval '${X%-} -rf build'"];
+  for (const text of [...cut, ...nested]) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  // A plain $W or ${W}, a default or a length keeps the per-field rule: prose that only names the guard still runs,
+  // and so do words that merely hold the letters (format, term).
+  for (const text of ["$W --note 'the rm-trash guard'", "${W} thread x --destination 'the rm-trash guard denies find -delete'", '${CLI:-onscope} --format json', '${EDITOR:-vi} notes/term.md', '${#X} confirm']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+test('a {} or $ word that is only data never sends the check into a loop', () => {
+  // 2026-11-10 (review): a bare {} counted as a built name and read itself without end (stack overflow).
+  for (const text of ['{}', 'ls | xargs -I{} {}', 'find . -name x -exec {} \\;', 'echo x | xargs -i echo {}', "echo '{}' | $JQ .", '$CLI --json {}', '"$PY" tool.py <<< \'{}\'']) {
+    assert.doesNotThrow(() => verdict(text), text);
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+test('a string run by eval, sh -c or a here-string sees the assignments of the line around it', () => {
+  for (const text of ['X=rm; eval "$X -rf build"', 'X=rm; sh -c "$X -rf build"', 'X=rm; bash <<< "$X -rf build"', 'export X=rm; bash -c "$X -rf build"']) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  // The outer line does not bring prose back: a quoted note inside the string still runs.
+  for (const text of ['X=hi; sh -c "echo $X"', 'bash -c "$CLI note \'the rm-trash guard\'"', 'X=hi; sh -c "$X --note \'the rm-trash guard\'"', 'eval "$CMD --format=term"']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+});
+
+test('an interpreter flag after a script file belongs to the script, not to inline code', () => {
+  // 2026-11-10: the prose property found `python3 tool.py -c "unlink ("` denied (DELETES_IN_CODE matched the text).
+  for (const text of ['python3 tool.py -c "unlink ("', 'node map.mjs thread x -p "os.remove(a)"', 'python3 -W ignore tool.py -c "rmtree"']) {
+    assert.equal(verdict(text), 'pass', text);
+  }
+  for (const text of ['python3 -c "import os; os.unlink(a)"', 'node --require ./hook.js -e "require(\'fs\').rmSync(\'a\')"', 'node -e "fs.unlinkSync(a)" x.js', 'perl -e "unlink(\'a\')"', 'node --require=./hook.js -e "require(\'fs\').rmSync(\'a\')"', 'node --import=./x.mjs -e "fs.rmSync(\'a\')"', 'ruby -r./a.rb -e "File.delete(\'a\')"']) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+});
+
+test('xargs and find -exec running {} as the program count as a command name built at run time', () => {
+  for (const text of ['echo rm | xargs -I{} {} -rf build', 'echo rm | xargs -I {} {} -rf build', 'printf rm | xargs -I% % -rf build', 'echo rm | xargs -i {} -rf build', 'echo rm | xargs --replace {} -rf build', 'echo rm | xargs -n 1 -I{} {} -rf build',
+    'echo rm | xargs -P 2 -I{} {} -rf build', 'echo rm | xargs -I% /bin/% -rf build', 'echo rm > f; find . -name f -exec {} -rf build \\;',
+    'echo rm > f; find . -name f -exec ./{} -rf build \\;']) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+  for (const text of ['ls | xargs -I{} echo {}', 'find . -name x | xargs -I{} cp {} /tmp', 'find . -name x -exec cat {} \\;']) {
+    assert.equal(verdict(text), 'pass', text);
   }
 });

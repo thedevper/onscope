@@ -13,7 +13,7 @@ const QUIET = /\s+2>\s*\/dev\/null\s*$/
 export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
-const WRAPPERS = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IinPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
+const WRAPPERS = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IJnPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
 const DELETES_IN_CODE = /os\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
@@ -47,29 +47,53 @@ export function bare(words) {
   }
 }
 
+// The replace string of an xargs in front of a command (-I{}, -I %, -J, -i, --replace), which xargs swaps for each
+// input line, so as the program word it is a name built at run time like a $ word (echo rm | xargs -I{} {} -rf x).
+function replaced(words) {
+  const k = words.findIndex(x => base(x.t) === 'xargs')
+  if (k < 0) return
+  for (let j = k + 1; j < words.length && words[j].t.startsWith('-'); j++) {
+    const t = words[j].t
+    const m = /^-[IJ](.*)$/.exec(t)
+    if (m) return m[1] || words[j + 1]?.t
+    const r = /^(?:-i(.*)|--replace(?:=(.+))?)$/.exec(t)
+    if (r) return r[1] || r[2] || '{}'
+    if (WRAPPERS.xargs.test(t)) j++ // a flag's value (-n 1, -P 2)
+  }
+}
+
 // What makes one simple command a delete, if anything.
 function form(c, whole) {
   const { w, wrapped, inner } = bare(c.w)
-  if (inner !== undefined) return deleteForm(inner)
-  if (w[0]?.dyn && namesDelete(whole)) return 'a command name built from $ in a line that deletes'
+  if (inner !== undefined) return deleteForm(inner, whole)
+  // A program word filled in at run time: a $ word, or one holding the replace string of the xargs in front of it
+  // (xargs -I% /bin/%); find -exec {} is read below.
+  const repl = replaced(c.w)
+  const runtime = w[0] && (w[0].dyn || (repl && w[0].t.includes(repl)))
+  if (runtime && namesDelete(whole)) return 'a command name built at run time ($, or xargs and find -exec {}) in a line that deletes'
   const name = base(w[0]?.t ?? '')
   const args = w.slice(1).map(x => x.t)
+  // The inline code after -c, -e, -p …, unless a script file comes first (python3 tool.py -c "…", node map.mjs -p "…"):
+  // its flags are the script's own, not code. A file right after a flag may be that flag's value (--require x.js), so
+  // it does not count (2026-11-10: a property found `python3 tool.py -c "unlink ("` denied).
   const code = () => {
     const k = args.findIndex(a => /^(-[a-zA-Z]*[ceE]|-p|--eval|--print|-r)$/.test(a))
-    return k < 0 ? '' : args.slice(k + 1).join(' ')
+    if (k < 0) return ''
+    const script = args.findIndex((a, j) => !a.startsWith('-') && /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/.test(a) && !args[j - 1]?.startsWith('-'))
+    return script >= 0 && script < k ? '' : args.slice(k + 1).join(' ')
   }
   if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
   if (SHELLS.test(name) || name === 'eval') {
     // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
     const file = args.some(a => !a.startsWith('-'))
-    if (c.here && !file) return deleteForm(c.body) ? 'a shell here-document that deletes' : undefined
+    if (c.here && !file) return deleteForm(c.body, whole) ? 'a shell here-document that deletes' : undefined
     if (c.piped && !file) return 'a shell reading commands from a pipe'
     const k = name === 'eval' ? 0 : args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
-    return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' ')) && `${name} runs a string that deletes`
+    return k < 0 ? undefined : deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' '), whole) && `${name} runs a string that deletes`
   }
   if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
   if (INTERP.test(name)) {
-    const deletes = (s) => DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => deleteForm(m[1] ?? m[2] ?? m[3] ?? ''))
+    const deletes = (s) => DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => deleteForm(m[1] ?? m[2] ?? m[3] ?? '', whole))
     const src = code()
     // A here-document's text is read like inline code (owner decision 2026-11-02: one that only reads
     // runs); code from a pipe cannot be read, so it is denied.
@@ -84,7 +108,7 @@ function form(c, whole) {
       const end = args.findIndex((a, j) => j > k && (a === ';' || a === '+'))
       const run = args.slice(k + 1, end < 0 ? undefined : end)
       const prog = base(run[0] ?? '')
-      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '))) return 'find runs a delete for each file'
+      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '), whole) || (run[0]?.includes('{}') && namesDelete(whole))) return 'find runs a delete for each file'
     }
   }
   if (name === 'rsync' && args.some(a => /^--(delete|remove-source-files)/.test(a))) return 'rsync --delete'
@@ -111,20 +135,36 @@ const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).
 // (${X:-rm}). Tracking which words reach the $ word leaks ($_, files, ls, read, IFS), so every word on the line
 // counts, as before; only a name inside a longer field no longer does (2026-11-10: "--destination 'the rm-trash
 // guard …'" was denied, since any \brm\b in the line counted).
-const NAME = /\b(rm|unlink|shred)\b/
 const FIELD_NAME = /^(rm|unlink|shred|srm)$/
 const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || Boolean(deleteForm(t))
-// A $ word may be empty or end anywhere, so a name right after it counts too ("$M"unlink, $X/rm).
-const wordDeletes = x => (x.dyn ? /(rm|unlink|shred)\b/.test(x.t) : textDeletes(x.t))
+// A word holding $: a name right after a $ part ("$M"unlink, which runs unlink when M is empty) or inside ${…}
+// (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
+const dynDeletes = t =>
+  /\$\{?\w*?\}?(rm|unlink|shred)\b/.test(t) || /\$\{[^}]*\b(rm|unlink|shred)\b[^}]*\}/.test(t) || textDeletes(t.replace(/\$\{[^}]*\}|\$(\w+|.)/g, ' '))
+const wordDeletes = x => (x.dyn ? dynDeletes(x.t) : textDeletes(x.t))
+// An expansion operator that cuts, swaps, slices, recases or points elsewhere (${X%-}, ${X#x}, ${X/a/}, ${X,,},
+// ${X^^}, ${X@L}, ${X:0:2}, ${!X}) can turn a longer word into a name (X=rm-; ${X%-}), anywhere in the line, a
+// single-quoted sh -c string too. A line with one is read by the old line-wide name rule, any case (2026-11-10,
+// review of #185). Defaults (${X:-y}) and lengths (${#X}) cut nothing, so they do not count.
+const OPERATOR = /\$\{(!\w|\w+(\[[^\]]*\])?([%#/^,@]|:\s*[\d(]|:\s+-))/
+const LINE_NAME = /\b(rm|unlink|shred)\b/i
 // The answer is the same for every $ command in a line, so it is worked out once per line (stored after the work,
-// since the work reads inner strings through here too).
+// since the work reads inner strings through here too). A line met again while it is being read is a loop in the
+// reading: it counts as a delete, so the check fails closed instead of overflowing the stack.
 let lastLine, lastAnswer
+const reading = new Set()
 const namesDelete = whole => {
   if (whole === lastLine) return lastAnswer
-  const r = commands(whole).some(d => textDeletes(d.body) || d.w.some(wordDeletes) || d.out.some(wordDeletes))
-  lastLine = whole
-  lastAnswer = r
-  return r
+  if (reading.has(whole)) return true
+  reading.add(whole)
+  try {
+    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || commands(whole).some(d => textDeletes(d.body) || [...d.w, ...d.out].some(wordDeletes))
+    lastLine = whole
+    lastAnswer = r
+    return r
+  } finally {
+    reading.delete(whole)
+  }
 }
 
 
