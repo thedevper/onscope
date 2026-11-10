@@ -278,6 +278,15 @@ const runNode = async ($: EngineInterface, args: string[], timeoutMs: number) =>
     return undefined
   }
 }
+// worker.mjs as the master runs it: the shim D/bin/worker.mjs (docs/formats.md, The shims), which runs the installed
+// onscope's copy. $.plugin.root is the version this pane loaded with: after a plugin update it stays in the cache until
+// the master restarts, and a worker.mjs that is not the installed version refuses in a master. No shim (a master
+// opened before 0.3.28 wrote none, or it was removed): the plugin root, the only copy there is.
+const workerScript = async ($: EngineInterface) => {
+  const D = await masterData($)
+  const shim = D && `${D}/bin/worker.mjs`
+  return shim && (await $.fs.stat(shim).catch(() => undefined))?.kind === 'file' ? shim : `${$.plugin.root}/skills/master/scripts/worker.mjs`
+}
 
 async function readAgents($: EngineInterface, now: number, fresh = false) {
   if (!fresh && agents && now - agents.at < AGENTS_TTL_MS) return agents
@@ -496,7 +505,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       unreported: unreportedFor(w, thread, now),
       report: reportFor(w.name, w.session, thread),
       session: w.session,
-      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status, agent) } : {}),
+      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
     }
   })
   const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, w.owns, absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
@@ -619,18 +628,23 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
 // found: a live session of the worker was listed, whether or not it can be reached.
 async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; old: boolean }> {
   const found = await liveAgent($, worker, true)
-  // A background worker keeps its id across every wake (measured), and one not listed is simply stopped.
-  const bg = found?.entry?.kind === 'bg' ? found.entry.session ?? undefined : undefined
+  // A background worker keeps its id across every wake (measured), and one not listed is simply stopped: woken under
+  // the registry's id. One listed is reached under its live id, which differs once it was resumed under a new one.
   const agent = found?.agent
+  const bg = found?.entry?.kind === 'bg' && found.entry.session ? found.session : undefined
   const where = bg ? { bg, cwd: agent?.cwd ?? found?.entry?.worktree, job: agent?.id } : undefined
   const old = Boolean(found?.entry && found.entry.kind !== 'bg')
-  await note($, 'lookup.result', { worker, session: agent?.sessionId ?? found?.session ?? null, pid: agent?.pid ?? null, where: where ?? null, ...(old ? { old } : {}) })
+  await note($, 'lookup.result', { worker, session: found?.session ?? null, pid: agent?.pid ?? null, where: where ?? null, ...(old ? { old } : {}) })
   return { where, found: Boolean(agent), agent, old }
 }
 
-// The live session of a worker, by its session id only: the registry's, or a loose thread's. A session found by name
-// or folder may be the owner's own claude in the worker's worktree. `log`: each try goes to the event log
-// (lookup.try). The session id looked for, and the agent found, if any.
+// The live session of a worker: a bound worker's as the rows find it (lib/live.ts: the registry's id, else one
+// background session by its name, then its worktree, that no other worker claims), so a worker resumed under a new id
+// is answered, woken, watched and believed under that one; else a loose thread's, by its id only. An unbound worker
+// (session null) is found by nothing: binding it to a session of its name is the owner's press (ผูก session).
+// Resolved here, not written back to workers.json: that file is worker.mjs's (locked, written by its own commands),
+// and the listing finds the live session again on every read. `log`: each try goes to the event log (lookup.try).
+// The session id to reach (the live one when listed), and the agent found, if any.
 async function liveAgent($: EngineInterface, worker: string, log = false): Promise<{ session?: string; agent?: Agent; entry?: Worker } | undefined> {
   const D = await masterData($)
   if (!D) return undefined
@@ -640,10 +654,11 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
   const try_ = (fields: Record<string, unknown>) => (log ? note($, 'lookup.try', { worker, ...fields }) : Promise.resolve())
   await try_({ by: 'registry', found: listed ?? (typeof reg === 'string' ? reg : null) })
   if (!listed) await try_({ by: 'loose', found: loose.get(worker) ?? null })
-  const session = listed ?? loose.get(worker)
+  const looked = listed ?? loose.get(worker)
   const list = (await readAgents($, await $.clock.now())).list
-  const agent = session ? list.find(a => a.sessionId === session) : undefined
-  await try_({ by: 'agents', session: session ?? null, found: agent?.pid ?? null })
+  const agent = listed && typeof reg !== 'string' ? liveAgents(reg, list).get(worker) : looked ? list.find(a => a.sessionId === looked) : undefined
+  const session = agent?.sessionId ?? looked
+  await try_({ by: 'agents', session: looked ?? null, found: agent?.pid ?? null, ...(session !== looked ? { live: session } : {}) })
   return { session, agent, entry }
 }
 
@@ -1478,7 +1493,7 @@ function clearSent($: EngineInterface, sent: string) {
 // that session (worker.mjs --bind). Pressed by the owner only.
 async function bindWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
-  const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--bind', worker], 10_000)
+  const r = await runNode($, [await workerScript($), '--bind', worker], 10_000)
   toast($, r?.exitCode === 0 ? `onscope: ผูก ${worker} กับ session ที่รันอยู่แล้ว` : `onscope: ผูก ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
   $.ui.invalidate('ui.render')
 }
@@ -1501,7 +1516,7 @@ async function endWorker($: EngineInterface, worker: string) {
   if (at) {
     const why = listing.error || listing.okAt !== listing.at ? 'อ่านรายการ session ไม่ได้' : !agent ? undefined : await stopBg($, agent, tree)
     if (why === undefined) {
-      const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
+      const r = await runNode($, [await workerScript($), '--end', worker], 10_000)
       if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
     }
     lastMessages.delete(worker)
@@ -1509,7 +1524,7 @@ async function endWorker($: EngineInterface, worker: string) {
     await note($, 'worker.closed', { worker, where: at, closed: why === undefined, why: why ?? null })
     return toast($, why === undefined ? `onscope: ปิด ${worker} แล้ว (หยุด session และออกจากรายการ; worktree ยังอยู่)` : `onscope: ยังไม่ปิด ${worker} (${why}) ยังอยู่ในรายการ`)
   }
-  const r = await runNode($, [`${$.plugin.root}/skills/master/scripts/worker.mjs`, '--end', worker], 10_000)
+  const r = await runNode($, [await workerScript($), '--end', worker], 10_000)
   lastMessages.delete(worker)
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return toast($, `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
@@ -1805,19 +1820,18 @@ async function loadLimitWoken($: EngineInterface) {
   for (const k of Array.isArray(raw) ? raw : []) if (typeof k === 'string') limitWoken.add(k)
   limitLoaded = true
 }
-// What the pane does about a stop: auto (it wakes it after the reset), woken (it did, for this reset), manual (no wake
-// it can make: no readable reset, no background worker, or one live under another session than the registry's, which
-// the wake does not reach; the owner's ตอบ), none (its thread is done or parked). agent: its live session (lib/live.ts).
+// What the pane does about a stop: auto (it wakes it after the reset, under its live session: liveAgent), woken (it
+// did, for this reset), manual (no wake it can make: no readable reset, or no bound background worker; the owner's
+// ตอบ), none (its thread is done or parked).
 type LimitWake = 'auto' | 'woken' | 'manual' | 'none'
-const moved = (w: Worker, agent: Agent | undefined) => Boolean(agent && agent.sessionId !== w.session)
-const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined, agent: Agent | undefined): LimitWake =>
+const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined): LimitWake =>
   status === 'done' || status === 'parked' ? 'none'
-    : !s.resetAt || w.kind !== 'bg' || !w.session || moved(w, agent) ? 'manual'
+    : !s.resetAt || w.kind !== 'bg' || !w.session ? 'manual'
     : limitWoken.has(`${w.session}\n${s.resetAt}`) ? 'woken' : 'auto'
 // No stall while a wake is still to come (up to its last retry) or the row asks the owner; once woken, a worker that
 // did not resume stalls as any other (the wake may not have reached it).
-const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number, agent: Agent | undefined) => {
-  const k = limitWakeOf(w, s, status, agent)
+const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number) => {
+  const k = limitWakeOf(w, s, status)
   return k === 'manual' || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
 }
 const limitLabel = (s: LimitStop, k: LimitWake) =>
@@ -1845,7 +1859,7 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
 async function limitStalls($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, status: string | undefined, now: number) {
   await loadLimitWoken($)
   const stop = await limitOf($, D, w, agent)
-  return Boolean(stop && limitHoldsStall(w, stop, status, now, agent))
+  return Boolean(stop && limitHoldsStall(w, stop, status, now))
 }
 // A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
 async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[]) {
@@ -1854,14 +1868,13 @@ async function limitPass($: EngineInterface, D: string, list: Worker[], found: M
   for (const w of list) {
     const status = threads.find(t => w.thread && t.id === w.thread)?.status
     if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
-    // One live under another session is not woken: the wake reaches the registry's session only (its row asks).
-    if (moved(w, found.get(w.name))) continue
-    const stop = await limitOf($, D, w, found.get(w.name))
+    const agent = found.get(w.name)
+    const stop = await limitOf($, D, w, agent)
     if (!stop) limitTried.delete(w.name)
     if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS) continue
     const key = `${w.session}\n${stop.resetAt}`
     const tried = limitTried.get(w.name)
-    if (limitWoken.has(key) || waking.has(w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
+    if (limitWoken.has(key) || waking.has(agent?.sessionId ?? w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
     // A kept answer about to go wakes it with the owner's own words: never a second wake beside it.
     if ([...answered].some(([k, s]) => s.queued && !s.held && workerOf(k) === w.name)) continue
     // Off the tick, as kept answers go (a stop-then-wake takes seconds, and six workers reset at once), and as one of
@@ -1889,7 +1902,7 @@ async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitSt
   if (outcome === 'busy' || outcome === 'open' || outcome === 'unreached') return later()
   // Sent, or it may have reached the session (a copy forked, a wake unconfirmed): never again for this reset.
   limitTried.delete(w.name)
-  limitRead.delete(w.session!) // read afresh at the next draw: the woken turn moves its transcript on
+  limitRead.delete(agent?.sessionId ?? w.session!) // read afresh at the next draw: the woken turn moves its transcript on
   limitWoken.add(key)
   await $.store.set(LIMIT_WOKEN_KEY, [...limitWoken].slice(-100)).catch(() => undefined)
   $.ui.invalidate('ui.render')
@@ -2003,7 +2016,7 @@ async function tickNow($: EngineInterface) {
     if (queuedTried.get(worker) === goodPolls || delivering.has(worker) || (wakeBackoff.get(worker)?.at ?? 0) > goodPolls) continue
     queuedTried.set(worker, goodPolls)
     const f = await liveAgent($, worker)
-    const own = f?.agent // listed by its registry session id only
+    const own = f?.agent // its live session (liveAgent)
     // Held as busy with only a background shell after its turn: the item says so and offers the owner's stop.
     const shell = f?.entry?.kind === 'bg' && mayBeShell(own) && shellOnly(own, await sessionStatus($, own.pid, own.sessionId))
     if (shell !== shellHeld.has(worker)) {
@@ -2099,7 +2112,7 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
   // Any other text is the worker's report or its ล่าสุด note (the รายงาน tab); the master model still gets it. A
   // failure here never keeps the message from the master.
   const rest = (found ? body.replace(found[0], '') : body).trim()
-  if (rest) await keepReport($, entry, rest, o.verifiedPeerPid, readsAsReport(rest, s?.worker === sender ? s?.state : undefined)).catch(() => undefined)
+  if (rest) await keepReport($, registry!, entry, rest, o.verifiedPeerPid, readsAsReport(rest, s?.worker === sender ? s?.state : undefined)).catch(() => undefined)
   if (!found || !s || s.worker !== sender) return next(e)
   // Deduped by sender and message id; a STATUS without an id is taken every time (its body may
   // repeat an earlier one legitimately: A, B, A).
@@ -2115,12 +2128,14 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
 }
 
 // A row is written only by the worker's own session: the kernel-checked pid of the connecting process
-// (origin.verifiedPeerPid) must be the pid `claude agents` lists for the registry's session. A session merely named
-// like the worker, or a message with no verified pid, writes nothing.
-async function keepReport($: EngineInterface, w: Worker, text: string, pid: unknown, report: boolean) {
+// (origin.verifiedPeerPid) must be the pid `claude agents` lists for the worker's live session (lib/live.ts, as
+// liveAgent finds it: the registry's when listed, else one unclaimed background session of its name or worktree), in
+// `reg`, the registry `w` came from. A message with no verified pid, or from any other session (an interactive one
+// named like the worker included), writes nothing. The report stays keyed by the registry's session: that names this
+// registration of the worker.
+async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: string, pid: unknown, report: boolean) {
   if (typeof pid !== 'number' || !w.session) return
-  const agent = (await readAgents($, await $.clock.now())).list.find(a => a.sessionId === w.session)
-  if (agent?.pid !== pid) return
+  if (liveAgents(reg, (await readAgents($, await $.clock.now())).list).get(w.name)?.pid !== pid) return
   await takeReport($, w.name, w.session, text, await $.clock.now(), report)
   $.ui.invalidate('ui.render')
 }

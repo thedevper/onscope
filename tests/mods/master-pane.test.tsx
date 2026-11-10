@@ -4664,19 +4664,20 @@ for (const [which, session] of [['live', RESTARTED_ID], ['old', RESTARTED.sessio
   })
 }
 
-test('a moved worker stopped at the usage limit is read from its live transcript, and asks the owner: the wake reaches only the old session', async ($, on) => {
+test('a moved worker stopped at the usage limit is read from its live transcript and woken after the reset under that live session', async ($, on) => {
   const tree = (RESTARTED as unknown as { worktree: string }).worktree
-  const w = world(on, realFiles(), { agents: restartedAgents().map(a => (a.name === RESTARTED.name ? { ...a, status: 'idle', state: 'blocked' } : a)) })
+  const w = world(on, { ...realFiles(), ...CLAUDE_BIN }, { agents: restartedAgents().map(a => (a.name === RESTARTED.name ? { ...a, status: 'idle', state: 'blocked' } : a)) })
   const reset = NOW - 120_000
   w.live.transcript = `${limitLine(NOW - 600_000, reset)}\n`
   w.live.transcriptAt = { [`${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/${RESTARTED_ID}.jsonl`]: w.live.transcript }
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
-  expect(await rowOf(ui, RESTARTED.name)).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)} · กด ตอบ เพื่อสั่งให้ทำต่อ`)
+  expect(await rowOf(ui, RESTARTED.name)).toContain(`⏸ หยุดที่ usage limit · รีเซ็ต ${clockTime(reset)}`)
+  expect(await rowOf(ui, RESTARTED.name)).not.toContain('กด ตอบ')
   await ui.unmount()
   for (let i = 0; i < 3; i++) await w.clock.advance(10_000)
-  expect(woke(w)).toEqual([])
-  expect(w.sends).toEqual([])
+  expect(w.live.wakes.map(x => [x[1], x.at(-1)])).toEqual([[RESTARTED_ID, LIMIT_WAKE]])
+  expect(JSON.stringify(w.live.wakes)).not.toContain(RESTARTED.session)
 })
 
 test('the name and worktree fallbacks take only one background session that no other worker claims', () => {
@@ -4703,3 +4704,72 @@ test('the name and worktree fallbacks take only one background session that no o
   const listing = [renamed]
   expect(liveAgents([c!], listing)).toBe(liveAgents([{ ...c! }], listing))
 })
+
+// A worker resumed under a new session id while workers.json keeps its start-time one: the answer, the wake, the
+// attach and the report's pid check go to the session the listing shows under its name, never the old id (a wake of
+// that one starts a copy of the worker's history beside the running worker).
+const MOVED = 'sess-w3-new'
+const movedAgents = (o: Record<string, unknown> = {}) => [AGENTS[0], { ...AGENTS[1], sessionId: MOVED, id: 'a9', ...o }]
+for (const [state, o] of [['idle', { status: 'idle', state: 'done' }], ['busy', {}]] as const) {
+  test(`an answer to a ${state} worker resumed under a new session id reaches that live session`, async ($, on) => {
+    const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { agents: movedAgents(o), cmux: true })
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'ans-worker-3-1' })
+    await ui.unmount()
+    if (state === 'idle') expect(w.live.wakes.map(x => x[1])).toEqual([MOVED])
+    else expect(w.sends.map(s => s.to)).toEqual([MOVED])
+    // Never the registry's old id: no wake, stop or message names it.
+    expect(JSON.stringify([w.live.wakes, w.sends])).not.toContain('"sess-w3"')
+  })
+}
+
+test('a worker resumed under a new session id is opened to watch by its live job', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { agents: movedAgents(), cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/ attach 'a9'$/)
+})
+
+test('a report from a worker resumed under a new session id is kept: its pid is checked against its live session', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() }, { agents: movedAgents() })
+  await $.session.start(START)
+  await $.session.receive(peer('worker-3', DONE))
+  expect(stored(w).get('worker-3')?.text).toContain('https://github.com/acme/shop/pull/55')
+  // A message under another worker's name from this pid still writes nothing.
+  await $.session.receive(peer('worker-2', DONE, 12))
+  expect(stored(w).has('worker-2')).toBe(false)
+})
+
+for (const [which, agents] of [
+  ['an interactive session of its name', [AGENTS[0], { ...AGENTS[1], sessionId: MOVED, kind: 'interactive' }]],
+  ['either of two background sessions of its name', [AGENTS[0], { ...AGENTS[1], sessionId: MOVED }, { ...AGENTS[1], sessionId: 'sess-w3-other', pid: 13 }]],
+] as const) {
+  test(`while a worker's registry session is not listed, ${which} writes no report`, async ($, on) => {
+    const w = world(on, { ...workers(), ...threads() }, { agents })
+    await $.session.start(START)
+    await $.session.receive(peer('worker-3', DONE))
+    await $.session.receive(peer('worker-3', DONE, 13))
+    expect(stored(w).has('worker-3')).toBe(false)
+  })
+}
+
+// worker.mjs runs through the master's shim D/bin/worker.mjs (the installed version, whatever this pane loaded with),
+// and from the plugin root only when there is no shim.
+for (const shim of [true, false]) {
+  test(`ผูก session runs worker.mjs ${shim ? 'through the shim in the data folder' : 'from the plugin root when no shim is there'}`, async ($, on) => {
+    const list = [{ name: 'worker-2', session: null, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]
+    const files = { ...workers(list as never), ...threads(), ...(shim ? { [`${DATA}/bin/worker.mjs`]: { text: '// shim', mtimeMs: NOW } } : {}) }
+    const w = world(on, files, { agents: [{ ...AGENTS[0], name: 'worker-2' }] })
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    await ui.press({ key: 'bind-worker-2' })
+    await ui.unmount()
+    const bind = w.runs.find(r => r[0] === 'node' && r.includes('--bind'))!
+    if (shim) expect(bind[1]).toBe(`${DATA}/bin/worker.mjs`)
+    else expect(bind[1]).toMatch(/^\/(?!fake-config\/).+\/skills\/master\/scripts\/worker\.mjs$/)
+  })
+}
