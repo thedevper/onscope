@@ -619,7 +619,8 @@ async function answer($: EngineInterface, line: string) {
 // A worker is a Claude Code background session (registry kind "bg"), reached by its session id: listed, stopped and
 // woken, never typed into. A registry entry without kind "bg" is a terminal worker from onscope 0.3.10 or before
 // (old): the pane no longer reaches it. A live session that is no worker but owns a thread with open questions (loose)
-// is not reached either: its answer is copied for the owner to give there.
+// is never woken: an answer with no approval in it goes to it as a cross-session message (sendAnswer), and an
+// approval, or an answer that message did not reach, is copied for the owner to give there.
 // job: a listed background session's short id (claude attach needs it; a stopped one has none).
 type Where = { bg: string; cwd?: string; job?: string }
 async function locateWorker($: EngineInterface, worker: string): Promise<Where | undefined> {
@@ -682,14 +683,14 @@ async function openView($: EngineInterface, dir: string, line: string): Promise<
 // and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
 // Why a send was not delivered, for every caller's toast. `old`: a terminal worker from before 0.3.11; `found`: a live
 // session that is no background worker (a loose thread's).
-function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = false, found = false } = {}): string {
+function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = false, found = false, approval = false } = {}): string {
   if (old) return `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11 ซึ่ง pane ส่งให้ไม่ได้แล้ว ตอบใน tab ของมันเอง แล้วกด ปิด worker`
   if (o === 'busy') return `${worker} กำลังทำงานอยู่`
   if (o === 'open') return `${worker} เปิดอยู่ใน terminal`
   if (o === 'forked') return 'Claude Code เปิดสำเนาของ session แทนการปลุก จึงไม่ส่งอีก (ลองปลุกซ้ำได้ไม่เกินครั้งเดียว ดูว่าลองหรือไม่ และ session ที่หยุดและที่ปล่อยไว้ ใน wake ของ pane-events)'
   if (o === 'unconfirmed') return `session ของ ${worker} กลับมาแล้วแต่ไม่พบคำตอบใน transcript จึงไม่ส่งซ้ำ`
   if (at) return `ปลุก session ของ ${worker} ไม่สำเร็จ`
-  if (found) return `${worker} ไม่ใช่ background worker ซึ่ง pane ส่งให้ได้ ตอบใน session นั้นเอง`
+  if (found) return approval ? `${worker} ไม่ใช่ background worker และคำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง` : `${worker} ไม่ใช่ background worker ซึ่ง pane ส่งให้ได้ ตอบใน session นั้นเอง`
   return `หา session ของ ${worker} ไม่เจอ`
 }
 
@@ -979,12 +980,16 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // 2026-11-02: the press is the owner's answer, approvals too).
   const { where: at, found, agent, old } = await findWorker($, q.worker)
   const target = targetAt($, at)
-  const { outcome, text, peer, peerFailed } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval)
-  if (at && outcome === 'sent') {
+  // A loose thread's live session (no worker) is reached by its live id, as a message only: the questions' own
+  // session, never another live one that shares its name (found by name, the last such thread wins; two such
+  // threads' questions can share a set, so every one in the message must be that session's).
+  const looseAt = !at && !old && q.loose === 'live' && q.session && agent?.sessionId === q.session && batch.every(x => x.session === q.session) ? q.session : undefined
+  const { outcome, text, peer, peerFailed } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval, false, looseAt)
+  if ((at || peer) && outcome === 'sent') {
     for (const k of keys) drafts.delete(k)
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
+    toast($, peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (session นั้นไม่ใช่ background worker): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
     return
   }
   // No session found, or a background worker busy (or its wake failed and can be tried again): the answer is kept,
@@ -1013,7 +1018,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  toast($, `onscope: ${whyNot(outcome, q.worker, at, { old, found })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
+  toast($, `onscope: ${peerFailed ? `ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ` : whyNot(outcome, q.worker, at, { old, found, approval })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
 }
 
 // Wakes the background worker found at `at` with an answer; once delivered it is recorded under each of `keys`.
@@ -1023,7 +1028,9 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
 // A background worker that is busy gets an answer with no approval in it at once by a cross-session message (peerSend),
 // which reaches a busy session in order (spike 1g): the brief takes the master's message as the owner's instruction.
 // An approval waits for stop-then-wake: only a user-role message carries one, and a peer's never does.
-async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean, approval = true, stopShell = false) {
+// loose: a loose thread's live session (no background worker, so no `at`): an answer with no approval in it goes to
+// it the same way, as a message; an approval never does, and is left unreached for the caller to copy.
+async function sendAnswer($: EngineInterface, worker: string, keys: string[], said: string, at: Where | undefined, target: Target | undefined, agent: Agent | undefined, logged: Record<string, unknown> = {}, still?: (k: string) => boolean, approval = true, stopShell = false, loose?: string) {
   const text = said.trim()
   const now = await $.clock.now()
   if (still && !keys.some(still)) {
@@ -1036,9 +1043,10 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   let peerFailed = false
   let from: number | undefined
   // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
-  if (outcome === 'busy' && at && !approval && !waking.has(at.bg) && (!still || keys.some(still))) {
+  const to = outcome === 'busy' && at && !waking.has(at.bg) ? at.bg : outcome === 'unreached' && !at ? loose : undefined
+  if (to && !approval && (!still || keys.some(still))) {
     from = await transcriptSize($, worker, agent)
-    const r = await peerSend($, at.bg, text)
+    const r = await peerSend($, to, text)
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: 'peer', outcome: r.isDelivered ? 'sent' : 'unreached', text, ...(r.reason ? { reason: r.reason } : {}) })
     if (r.isDelivered) {
       outcome = 'sent'
@@ -1047,7 +1055,8 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   }
   // A peer message is queued at the worker, not yet read: looked for in its transcript.
   const state: Partial<Sent> = peer ? { peer } : { seen: true, landed: await $.clock.now() }
-  if (at && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, bg: at.bg, ...state, approval })
+  const bg = peer ? to : at?.bg
+  if (bg && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, bg, ...state, approval })
   return { outcome, text, peer, peerFailed }
 }
 
@@ -1264,8 +1273,8 @@ async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, 
 
 // เปิดกลับมา: a question whose session is closed. The session is resumed in a new cmux workspace in its
 // own folder (the cwd its transcript records), in bypassPermissions like the owner's sessions; once it
-// runs, its question says to answer it in that session (it is no background worker the pane sends to), and a
-// pressed choice is copied to paste there.
+// runs, its question can be answered in that session (it is no background worker the pane wakes), and a pressed
+// choice goes to it as a message (an approval is copied to paste there).
 async function reopen($: EngineInterface, D: string, session: string, surface: RenderSurface) {
   // Never a second process on a session that still runs: both would write the same transcript. The claim
   // is taken before the first await, so a double press cannot pass it twice.
@@ -2466,7 +2475,8 @@ export const register: Register = on => {
               : peered
                 // Sent as a message, not read yet: no second send. ตอบใหม่ lets the question be answered again; the message
                 // already sent cannot be taken back, so the label says so and the worker may get both.
-                ? [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet'), chip(`unqueue-${id}`, 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
+                // A loose session is no background worker: เปิด session has nothing to open, so it gets ตอบใหม่ only.
+                ? [...(q.loose ? [] : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]), chip(`unqueue-${id}`, 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
                 // Typed into a terminal by a pane before 0.3.11 and not found since.
                 : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
           </Box>

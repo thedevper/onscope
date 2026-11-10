@@ -1185,7 +1185,7 @@ test('a worker whose registry thread lacks the thread: prefix still gets its que
   await ui.unmount()
 })
 
-test('questions in a thread no worker holds are shown: copied for its session while it runs, without buttons once it is closed', async ($, on) => {
+test('questions in a thread no worker holds are shown: sent to its session as a message while it runs, without buttons once it is closed', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const core = thread('thread:core', 'push core', 'push main to the new repo? [push now | wait]').replace('session: sess-x', 'session: sess-core')
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
@@ -1207,11 +1207,89 @@ test('questions in a thread no worker holds are shown: copied for its session wh
   expect(keys.some(k => k?.startsWith('ans-core-mono-'))).toBe(true)
   expect(keys.some(k => k?.includes('thread:old'))).toBe(false)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
-  // No background worker: nothing is sent; the answer is copied, to give in that session.
+  // No background worker to wake: an answer with no approval in it goes to that live session as a message.
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(sends(w)).toEqual([])
+  expect(w.sends).toEqual([{ to: 'sess-core', text: 'push now' }])
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง core-mono แล้ว .*: push now/)
+  await ui.unmount()
+})
+
+// A loose session (no worker) owns a thread with one open question; `line` is its waiting_on_owner.
+function looseAsking(line: string) {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const core = thread('thread:core', 'push core', line).replace('session: sess-x', 'session: sess-core')
+  const agents = [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono', status: 'idle', state: 'idle' }]
+  return { files: { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/core.md`]: { text: core, mtimeMs: NOW - 60_000 } }, agents }
+}
+
+// Only a user-role message carries an approval; a cross-session message never launders one.
+test('an approval for a loose session is never sent as a message: it is copied, with why', async ($, on) => {
+  const { files, agents } = looseAsking('[อนุมัติ] push main to the new repo? [push now | wait]')
+  const w = world(on, files, { idle: true, cmux: true, agents })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  expect(w.sends).toEqual([])
   expect(w.copies).toEqual(['push now'])
-  expect(w.toasts.at(-1)).toMatch(/core-mono ไม่ใช่ background worker .*ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
+  expect(w.toasts.at(-1)).toMatch(/core-mono ไม่ใช่ background worker และคำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
+  await ui.unmount()
+})
+
+// The message is queued in the loose session, not yet read: the poll looks for it in that session's transcript,
+// as it does for a busy worker's.
+test('an answer sent as a message to a loose session comes back until its transcript holds it', async ($, on) => {
+  const { files, agents } = looseAsking('push main to the new repo? [push now | wait]')
+  const w = world(on, files, { idle: true, cmux: true, agents })
+  w.live.transcript = ''
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  expect(w.sends).toEqual([{ to: 'sess-core', text: 'push now' }])
+  await ui.unmount()
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('⚠ คำตอบ "push now" ยังไม่ถึง core-mono')
+  // No ไปดูที่ worker: a loose session has no background job to open.
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+  expect(keys).toContain('unqueue-core-mono')
+  expect(keys).not.toContain('ans-core-mono-other')
+  await ui.unmount()
+  w.live.transcript = JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: new Date(NOW + 7_000).toISOString(), content: 'push now' })
+  await w.clock.advance(10_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง core-mono')
+  expect(w.sends).toHaveLength(1) // never sent again
+  await ui.unmount()
+})
+
+// Two live sessions of one name, each with a thread: a question is sent only to its own session, never the other's.
+test('an answer is never sent to a loose session holding another session\'s question: two live sessions of one name', async ($, on) => {
+  const { files, agents } = looseAsking('push main to the new repo? [push now | wait]')
+  const twin = thread('thread:core2', 'tag core', 'tag v2 now? [tag it | later]').replace('session: sess-x', 'session: sess-core2')
+  const w = world(on, { ...files, [`${DATA}/domains/shop-demo/threads/core2.md`]: { text: twin, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true, agents: [...agents, { ...agents[1], sessionId: 'sess-core2', pid: 777 }] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  await ui.press({ key: 'ans-core-mono-1-0' })
+  // One name, so the two questions form one set and go as one message; it holds the other session's answer, so
+  // nothing is sent: the whole message is copied.
+  expect(w.sends).toEqual([])
+  expect(w.copies).toEqual(['คำตอบทุกข้อ (2): 1. push main to the new repo? → push now ;; 2. tag v2 now? → tag it'])
+  await ui.unmount()
+})
+
+test('a message the loose session did not get is copied, saying the send failed; nothing is kept', async ($, on) => {
+  const { files, agents } = looseAsking('push main to the new repo? [push now | wait]')
+  const w = world(on, files, { idle: true, cmux: true, agents, undelivered: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  expect(w.sends.map(x => x.text)).toEqual(['push now'])
+  expect(w.copies).toEqual(['push now'])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง core-mono ไม่สำเร็จ คัดลอกคำตอบแล้ว/)
+  await w.clock.advance(6_000)
+  expect(w.sends).toHaveLength(1)
   await ui.unmount()
 })
 
