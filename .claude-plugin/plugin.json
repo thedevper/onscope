@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "version": "0.3.28",
+  "version": "0.3.29",
   "description": "Working rules, safe settings setup and session memory for Claude Code: one plugin, small budgets.",
   "author": {
     "name": "thedevper"
