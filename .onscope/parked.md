@@ -1,12 +1,12 @@
-Board (2026-11-10, main 53a7c0c after #152-#194, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190) and v0.3.30 (#194); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-11, main d13dba7 after #152-#197, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194) and v0.3.31 (#197); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
-- delete matcher: deno run - and deno repl read stdin code
+- a worker's merge question is an approval
 - one pre-public security pass
-- review self-tune due (32 reviews; weakened-checks a retire candidate)
 - re-measure the #128 review tune 2026-11-14, per review
+- fold the review questions from missed bugs into agents/review-lens.md
 LATER:
 - one shared install helper
 - measure the background wake race
@@ -60,6 +60,9 @@ LATER:
 - shell-words records a quoted here delimiter
 - moved stopped worker: snapshot sessions use lastLive
 - watch 'a program name built at run time' denials in real use
+- delete matcher: deno run - and deno repl read stdin code
+- log.mjs summary reads several review logs
+- package-lock.json version bumped in the release step
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -270,8 +273,12 @@ IDEA:
 - [ ] 2026-11-10 [LATER] write the <onscope data>/bin shims at every session start (scripts/session-start.mjs), not only at master-settings, so the map skill and the pane can name the shims with no plugin-root fallback (from: #186 review)
 - [x] 2026-11-10 [LATER] tests/property-guards.test.mjs header (lines 7-8) still says the rm-trash matcher is not covered and that a card moves it to a plain .mjs; that is done (scripts/delete-match.mjs, tests/property-delete.test.mjs), so reword it (from: #185) — done in #193: the header now points to tests/property-delete.test.mjs
 - [x] 2026-11-10 [LATER] mods/lib/requests.ts:83 keeps its own base(); import it from scripts/delete-match.mjs, which exports the same one (from: #185) — done in #192: mods/lib/requests.ts imports base() from scripts/delete-match.mjs
-- [ ] 2026-11-10 [NEXT] rm-trash matcher: deno run - <<EOF and deno repl read code from stdin, but the matcher does not read the here body as code, so a delete in it passes (pre-existing); read deno run - and deno repl as code from stdin, as #193 does for python3 - and node - (from: #193)
+- [ ] 2026-11-10 [LATER] rm-trash matcher: deno run - <<EOF and deno repl read code from stdin, but the matcher does not read the here body as code, so a delete in it passes (pre-existing); read deno run - and deno repl as code from stdin, as #193 does for python3 - and node - (from: #193) — moved to LATER (master, 2026-11-11): deno is not installed on the owner's machines and no deno command appears in the logs
 - [ ] 2026-11-10 [LATER] scripts/shell-words.mjs could record a quoted here-document delimiter (and the parts of a word), so scripts/delete-match.mjs need not re-read c.raw in hereBody and composed; the secret scan still reads here bodies before unescaping (from: #193)
 - [ ] 2026-11-10 [LATER] a moved worker that has since stopped still shows อ่านล่าสุด and journal edits from the registry's old session, since the pane's snapshot sessions are the live id plus w.session; add lastLive(lastLiveIds, w) there so the row reads the session it will be woken at (from: #192)
-- [ ] 2026-11-10 [NEXT] measurement: the review self-tune is due: log.mjs summary since 2026-11-09 shows 32 reviews, and at 31 weakened-checks had dismissed 1, real 0, missed 0, a retire candidate per skills/review/SKILL.md step 7.2; apply it in skills/review/SKILL.md with a dated tune note, keeping the old text (rule 7); separate from the 2026-11-14 re-measure of the #128 tune (from: #192, #193)
+- [x] 2026-11-10 [NEXT] measurement: the review self-tune is due: log.mjs summary since 2026-11-09 shows 32 reviews, and at 31 weakened-checks had dismissed 1, real 0, missed 0, a retire candidate per skills/review/SKILL.md step 7.2; apply it in skills/review/SKILL.md with a dated tune note, keeping the old text (rule 7); separate from the 2026-11-14 re-measure of the #128 tune (from: #192, #193) — done in #196: tuned on the combined log of three machines (9 missed since 2026-11-09): a question per missed pattern in skills/review/SKILL.md step 3 with a dated 2026-11-10 note; weakened-checks kept, since it had a real catch on another machine
 - [ ] 2026-11-10 [LATER] watch rm-trash denials with the reason 'a program name built at run time' in real use, and tune the rule if they block ordinary commands (from: #193)
+- [ ] 2026-11-11 [NEXT] a worker's merge question must be tagged as an approval ([อนุมัติ]), since a merge pushes main: in #196 an untagged merge question was answered by a cross-session message, which the brief treats as an instruction passed on, not an approval (from: #196)
+- [ ] 2026-11-11 [NEXT] fold the review skill's 'Questions from missed bugs' (skills/review/SKILL.md step 3, tune 2026-11-10) into agents/review-lens.md lenses 1, 4, 5, 9 and 10, one clause each; then drop the step-3 list and the lens start-line words 'and the questions from missed bugs', so the lens carries its checks in its own file instead of the caller pasting them (from: #196)
+- [ ] 2026-11-11 [LATER] log.mjs summary reads several review logs (one per machine) and counts them together: for #196 the master merged three machines' logs by hand, and the per-machine count would have retired weakened-checks, a check that caught a real bug on another machine (from: #196)
+- [ ] 2026-11-11 [LATER] package-lock.json still says version 0.3.25 while package.json is at 0.3.31; bump it in the release step with package.json (from: #197)
