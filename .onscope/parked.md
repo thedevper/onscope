@@ -1,10 +1,13 @@
-Board (2026-11-11, main c883369 after #152-#201, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194), v0.3.31 (#197) and v0.3.32 (#201); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-11, main 0ac9b00 after #152-#204, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194), v0.3.31 (#197), v0.3.32 (#201) and v0.3.33 (#204); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
 - one pre-public security pass
 - re-measure the #128 review tune 2026-11-14, per review
+- measurement: pane missed a worker's open questions
+- worker.mjs --wake on a moved, stopped worker
+- worker.mjs --who sees a moved running worker
 LATER:
 - one shared install helper
 - measure the background wake race
@@ -45,7 +48,6 @@ LATER:
 - Actions minutes line in the master digest
 - verdict() shared in tests/helpers.mjs
 - NO_SKIP: computed key and destructured skip
-- heldThreads by live session
 - job id in the registry entry
 - map facts record their source version
 - Stryker incremental mutation testing on the guard modules
@@ -60,6 +62,7 @@ LATER:
 - watch 'a program name built at run time' denials in real use
 - delete matcher: deno run - and deno repl read stdin code
 - log.mjs summary reads several review logs
+- brief: the --wake message is the master's, not the owner's
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -243,7 +246,7 @@ IDEA:
 - [ ] 2026-11-09 [LATER] tests: move verdict() to tests/helpers.mjs, shared by the evals-graders, review-graders and rules-l3-graders tests, so the three copies cannot drift (from: #172)
 - [ ] 2026-11-09 [LATER] golden NO_SKIP misses a computed key ({ [k]: true }) and flags a destructured `const { skip } = …` as a skip (from: #172)
 - [x] 2026-11-09 [LATER] send, wake, attach and the keepReport peer-pid check still use a worker's registry session, so an answer to a worker running under a new session id wakes the old id: write the found session back to workers.json, or resolve it inside the live-agent lookup (from: #173) — done in #186: the pane's liveAgent() finds a worker's live session (lib/live.ts) for send, wake and attach, and the keepReport peer-pid check uses it; the report is still filed by the registry session, and workers.json is not written back
-- [ ] 2026-11-09 [LATER] heldThreads matches threads by the registry session, so the open questions of a worker running under a new session id show as loose (from: #173)
+- [x] 2026-11-09 [LATER] heldThreads matches threads by the registry session, so the open questions of a worker running under a new session id show as loose (from: #173) — done in #203: heldThreads matches a worker's threads by its live and last live id too, so a worker resumed under a new id has its questions shown
 - [ ] 2026-11-09 [LATER] record the background job id in a worker's registry entry, so its jobs are found by id instead of by name and start time (from: #174)
 - [x] 2026-11-09 [NEXT] golden statistics: every golden report gives the paired per-case difference against the last release and the minimum detectable effect, and says "no evidence" for any change below it; a flaky case (such as guard-inputs) moves to a capability tier that does not gate, or runs 10 times only when a change touches it; a per-PR run uses only the cases the change loads, at --runs 1 with regex graders, as a smoke check; releases keep 3 runs; pin --model and --judge-model. Measured over past full runs: the paired per-case MDE at 80% power was 0.06 to 0.19 of the mean case pass rate (calm releases 0.06, noisy ones 0.17-0.19); 0.3.25 to 0.3.26 gave D = -0.02 against an MDE of 0.06, so "no evidence". claude plugin eval gives no confidence intervals and no run-to-run comparison, so this needs our own script over the archived result JSONs, using a cluster bootstrap by case (McNemar is the wrong unit) (arxiv.org/abs/2411.00640; anthropic.com/engineering/demystifying-evals-for-ai-agents; code.claude.com/docs/en/plugin-evals) (from: lifecycle research 2026-11-09; numbers from the second research round 2026-11-09) — done in #178: scripts/golden-report.mjs compares two golden results by paired per-case difference with a cluster bootstrap CI and MDE80 and says no evidence below it; evals/TIERS-golden.json puts guard-inputs in the capability tier; PLAN-golden.md pins --model and --judge-model, per-PR smoke at --runs 1 with --free, releases at --runs 3; the 10-run rule for a flaky case a change touches was not built
 - [x] 2026-11-09 [NEXT] fast-check property tests for each guard and regex, seeded with the tricky inputs from the 116 missed-bug postmortem (pattern P1), so a guard is checked against generated inputs and not only the cases someone thought of (fast-check.dev) (from: lifecycle research 2026-11-09) — done in #179: tests/property-guards.test.mjs (fast-check as the only devDependency) checks the shell reader, secret scan, redact and branch rule with metamorphic properties seeded from earlier misses; it found a real scan miss beside "_", fixed with one shared VENDOR_SHAPES list; the rm-trash mod's matcher is not covered (card below)
@@ -279,3 +282,7 @@ IDEA:
 - [x] 2026-11-11 [NEXT] fold the review skill's 'Questions from missed bugs' (skills/review/SKILL.md step 3, tune 2026-11-10) into agents/review-lens.md lenses 1, 4, 5, 9 and 10, one clause each; then drop the step-3 list and the lens start-line words 'and the questions from missed bugs', so the lens carries its checks in its own file instead of the caller pasting them (from: #196) — done in #199: the seven questions sit in lenses 1, 4, 5, 9 and 10; the step-3 list and the start-line words are gone, and a dated 2026-11-11 tune note keeps the old text
 - [ ] 2026-11-11 [LATER] log.mjs summary reads several review logs (one per machine) and counts them together: for #196 the master merged three machines' logs by hand, and the per-machine count would have retired weakened-checks, a check that caught a real bug on another machine (from: #196)
 - [x] 2026-11-11 [LATER] package-lock.json still says version 0.3.25 while package.json is at 0.3.31; bump it in the release step with package.json (from: #197) — done in #201: the 0.3.32 release bumped both top-level fields (root and packages[""]) with package.json
+- [ ] 2026-11-11 [NEXT] measurement: the master pane did not show a worker's open questions 4 times on 2026-11-11 on another machine; cause unconfirmed (#203's heldThreads fix, which matches threads by the live and last live id, may cover it); the pane log now syncs to the data repo, so read it at the next report and confirm or rule out the cause (from: #203)
+- [ ] 2026-11-11 [NEXT] worker.mjs --wake on a worker that moved to a new session id and has since stopped wakes the registry id, because the last live id lives only in the pane's store; have the pane write the last live id where node can read it, and --wake use it (from: #203)
+- [ ] 2026-11-11 [NEXT] worker.mjs --who matches only the registry session, so a moved worker that is running reads as not live; use scripts/lib/live.mjs liveAgents as --wake does (from: #203)
+- [ ] 2026-11-11 [LATER] skills/master/brief.md gets one line: a user message starting 'Message from your onscope master', sent with worker.mjs --wake, is the master's message, never the owner's words or an approval (the --wake wrapper says so already) (from: #203)
