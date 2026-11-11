@@ -2,23 +2,13 @@
 // scripts/lib/paths.mjs and docs/formats.md, so hooks, mods and scripts share one folder.
 // Shared by every mod (the band, the master pane, rm-trash).
 import type { EngineInterface } from 'claude-code'
+import { absDir as abs } from '../../scripts/lib/posix.mjs'
 
 type Env = Pick<EngineInterface, 'env'>
 
-// An absolute path with `.`, `..` and repeated or trailing slashes resolved, or undefined:
-// absDir() in scripts/lib/paths.mjs. The root is refused unless `root` (a home may be `/`, a
-// config dir may not). A mod has no node:path, so this normalises POSIX paths by hand.
-// shortcut: POSIX paths only, upgrade if onscope mods must run on Windows.
-export function absDir(value: string | undefined, root = false): string | undefined {
-  if (!value?.startsWith('/')) return undefined
-  const parts: string[] = []
-  for (const part of value.split('/')) {
-    if (part === '..') parts.pop()
-    else if (part && part !== '.') parts.push(part)
-  }
-  const dir = `/${parts.join('/')}`
-  return !root && dir === '/' ? undefined : dir
-}
+// An absolute path normalised by hand (a mod has no node:path), or undefined: scripts/lib/posix.mjs, one copy for
+// the mods and for scripts/lib/live.mjs.
+export const absDir: (value: string | undefined, root?: boolean) => string | undefined = abs
 
 // The config dir a data dir from dataDir() sits in (sessions/, projects/): the one place that undoes its `/onscope`.
 const DATA = '/onscope'

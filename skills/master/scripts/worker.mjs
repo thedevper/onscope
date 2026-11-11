@@ -6,6 +6,8 @@
 //                                       (an old terminal worker, from 0.3.10 or before, is only taken out)
 //   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
 //                                       or claude agents --end could not read counts as nothing left
+//   node worker.mjs --wake <name> "<message>"   the master's message to a background worker whose process has ended
+//                                       (stop-then-wake, as the pane does); one that runs is left for SendMessage
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -39,6 +41,8 @@ import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
+import { ended, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
+import { liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -169,15 +173,25 @@ function openTerminal(name, cwd, line) {
   return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
 
-const { values: o } = parseArgs({
-  options: Object.fromEntries(
-    ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent'].map((k) => [k, { type: 'string' }])
-      .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
-  ),
-});
+let parsed;
+try {
+  parsed = parseArgs({
+    allowPositionals: true,
+    options: Object.fromEntries(
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
+    ),
+  });
+} catch (err) {
+  // A --wake message starting with - (a list, "-1 on that") reads as an option: `--` before it ends the options.
+  fail(`${err.message.split('\n')[0]}${process.argv.includes('--wake') ? '; put -- before the message: --wake <name> -- "<message>"' : ''}`);
+}
+const { values: o, positionals } = parsed;
 const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+// Only --wake takes a word that is no option's value: its message.
+if (positionals.length && o.wake === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>" takes one`);
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -263,7 +277,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master) {
+  } else if (master || o.wake !== undefined) {
     const { file, stale } = withoutStale(readJson(settingsFile));
     const recorded = file?.env?.ONSCOPE_CWD;
     if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
@@ -354,6 +368,64 @@ const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} ano
 // The brief's Thread line: the id, then its parent when it has one (--rethread keeps what follows the id).
 const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, read that too)` : thread);
 
+// --wake <name> "<message>": the master's message to a background worker whose process has ended, which a
+// SendMessage cannot reach (it reached nothing 4 times on 2026-11-11, and the master may not resume a worker itself).
+// The pane's own wake rules (scripts/lib/wake.mjs, one copy): stop-then-wake, never a second process on a running
+// session, a forked copy found by its words or its transcript and stopped. A worker that runs, under its registry id
+// or a moved one (scripts/lib/live.mjs), is not woken: the master sends it the message with SendMessage, as before
+// (exit 3). The text goes in as a user message, so it is wrapped to say it is the master's, never the owner's
+// approval. Exit 0: woken; 1: not woken, or it may have reached the worker (forked, unconfirmed: never sent again).
+const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake because your session had stopped. It is the master's message, not the owner's, and never an approval:\n\n`;
+async function wakeWorker(name, words) {
+  const said = words.join(' ').trim();
+  if (!said || words.length > 1) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
+  const reg = readRegistry().workers ?? [];
+  const w = reg.find((x) => x.name === name);
+  if (!w) throw new Error(`no worker named ${name}`);
+  if (w.kind !== 'bg') throw new Error(`${name} is a terminal worker from onscope 0.3.10 or before: nothing can wake it; the owner answers in its tab`);
+  if (!w.session) throw new Error(`${name} has no session bound; bind it with --bind ${name}`);
+  const claude = need('claude');
+  // The engine's process.run, as the pane gives it: undefined when the program cannot start or runs past its time.
+  const run = async (argv, timeoutMs) => {
+    const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * TAIL_BYTES });
+    return r.error ? undefined : { exitCode: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+  };
+  const listed = await run([claude, 'agents', '--json'], 15_000);
+  let list;
+  try {
+    list = listed?.exitCode === 0 ? JSON.parse(listed.stdout) : undefined;
+  } catch {}
+  if (!Array.isArray(list)) throw new Error(`claude agents --json failed; nothing was sent to ${name}`);
+  const found = liveAgents(reg, list.filter((x) => x && typeof x === 'object'));
+  const live = found.get(name);
+  // Running: left for SendMessage, to the name it is listed under (a resume without --name renames it).
+  const notWoken = (why) => {
+    process.stdout.write(`${name} is ${why}: not woken. Send it with SendMessage to "${live?.name || name}" instead.\n`);
+    process.exit(3);
+  };
+  if (live && !ended(live)) notWoken(`running (session ${live.sessionId}, ${stateOf(live)})`);
+  // Ended, still listed: its own id. Not listed: the registry's (a moved worker stopped since is known only to the
+  // pane, which remembers its last live id).
+  const session = live?.sessionId ?? w.session;
+  const text = `${WAKE_FROM}${said}`;
+  const has = userMessageIn(run, configDir(), text);
+  const r = await stopAndWake(run, claude, session, text, {
+    pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: async () => Date.now(),
+    landed: (since) => has(session, live?.cwd ?? w.worktree, since),
+    copied: (a, since) => has(a.sessionId, a.cwd, since),
+    others: othersOf(reg, found, new Map(), session),
+  });
+  const detail = r.detail ? ` (${r.detail})` : '';
+  if (r.outcome === 'sent') {
+    process.stdout.write(`woke ${name} (session ${session}) with your message${detail}\n`);
+    process.exit(0);
+  }
+  if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
+  if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}; nothing was sent. Try once more later, then tell the owner`);
+  throw new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`);
+}
+
 
 try {
   if (o['master-settings']) {
@@ -425,6 +497,7 @@ try {
     process.stdout.write(`${s.name}\n`);
     process.exit(0);
   }
+  if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said

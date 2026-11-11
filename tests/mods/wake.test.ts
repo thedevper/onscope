@@ -80,6 +80,19 @@ test('an ended session still listed is no proof of a wake, and no bar to the ret
   expect(ended({ ...ENDED, pid: null, status: null } as never)).toBe(true)
 })
 
+// Incident 2026-11-11: the master's SendMessage reached nothing for a worker listed state done with no pid, as for
+// blocked: nothing runs it, so it is woken with no stop. Any other state with no pid, or done with a pid, is not.
+test('a background session listed done with no pid and no status has ended too, and is woken with no stop', async () => {
+  const DONE = { ...ENDED, state: 'done' }
+  expect(ended(DONE)).toBe(true)
+  const { run, calls } = replay([[DONE]])
+  expect(await stopAndWake(run, 'c', DONE.sessionId, 'x')).toEqual({ outcome: 'sent', detail: '' })
+  expect(calls).toEqual(['agents --json', 'agents --json', `--resume ${DONE.sessionId} --bg x`])
+  expect(ended({ ...DONE, pid: 4242 })).toBe(false)
+  expect(ended({ ...DONE, status: 'busy' })).toBe(false)
+  expect(ended({ ...ENDED, state: 'working' })).toBe(false)
+})
+
 // Incident 2026-11-08: a worker's turn ended while a background wait loop ran; the listing said busy (state blocked) and
 // only its session file said 'shell' (tests/fixtures/real/session-shell.ts). Held as busy, unless the owner presses.
 const SHELL = realShell.agents

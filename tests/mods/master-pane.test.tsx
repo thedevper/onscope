@@ -4970,3 +4970,25 @@ test('a moved worker woken at the same time is never taken for another wake\'s c
   expect(w.live.wakes.map(x => x[1])).toEqual(['sess-w3'])
   expect(w.live.stops).toEqual([])
 })
+
+// LATER card 'heldThreads by live session': worker-3 runs under MOVED (found by its name) while the registry still
+// says sess-w3. A thread its live session opens is its own: before, heldThreads matched the registry id only, so that
+// thread's question was neither the worker's (no registry match) nor loose (its session's name is a registered
+// worker's), and was never shown. Stopped since, it is matched by the last live id the pane listed for it.
+test('a thread a worker opens under a moved session id asks as that worker, listed and stopped since', async ($, on) => {
+  const extra = thread('thread:extra', 'more work', 'merge both PRs? [merge them | wait]').replace('session: sess-x', `session: ${MOVED}`)
+  const w = world(on, { ...workers(), ...threads(), [`${DATA}/domains/shop-demo/threads/extra.md`]: { text: extra, mtimeMs: NOW - 60_000 } }, { agents: movedAgents({ status: 'idle', state: 'done' }), cmux: true })
+  await $.session.start(START)
+  const asks = async () => {
+    const ui = await $.ui.mount(pane('terminal'))
+    const all = (await texts(ui)).replace(/\s+/g, ' ')
+    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+    await ui.unmount()
+    return all.includes('merge both PRs?') && keys.some(k => k.startsWith('ans-worker-3') && k.endsWith('-0'))
+  }
+  expect(await asks()).toBe(true)
+  w.live.agents = [AGENTS[0]]
+  await w.clock.advance(6_000)
+  expect(w.store.get('masterPaneLastLive')).toEqual([['worker-3', ['sess-w3', MOVED]]])
+  expect(await asks()).toBe(true)
+})

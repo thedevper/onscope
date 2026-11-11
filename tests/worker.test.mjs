@@ -78,6 +78,19 @@ if (argv[0] === 'stop' && !mode.includes('nostop')) {
 }
 // \`claude agents --json\`: bin/agents.json as it is (\`[]\` when there is none), for the late-job lookup.
 if (argv[0] === 'agents') process.stdout.write(fs.existsSync(__dirname + '/agents.json') ? fs.readFileSync(__dirname + '/agents.json', 'utf8') : '[]');
+// \`claude --resume <id> --bg <text>\`: Claude Code 2.1.319's line for a session it woke (tests/mods/wake.test.ts).
+// \`wordless\`: it prints nothing, lists the session as running and writes the text to its transcript, as a user message.
+if (argv[0] === '--resume' && mode.includes('wordless')) {
+  const [w] = JSON.parse(fs.readFileSync(cfg.sessions + '/../onscope/workers.json', 'utf8')).workers;
+  fs.writeFileSync(__dirname + '/agents.json', JSON.stringify([{ id: argv[1].slice(0, 8), pid: process.pid, sessionId: argv[1], kind: 'background', name: w.name, cwd: w.worktree, status: 'busy', state: 'working', startedAt: Date.now() }]));
+  const dir = cfg.sessions + '/../projects/' + w.worktree.replace(/[^A-Za-z0-9]/g, '-');
+  fs.mkdirSync(dir, { recursive: true });
+  // \`big\`: 2 MB of earlier entries first (a real transcript runs to many MB). \`peer\`: the same words as a
+  // cross-session message, which never confirms a wake. \`lost\`: the transcript does not get it.
+  if (mode.includes('big')) fs.appendFileSync(dir + '/' + argv[1] + '.jsonl', (JSON.stringify({ type: 'assistant', message: { content: 'x'.repeat(1000) } }) + '\\n').repeat(2000));
+  const entry = mode.includes('peer') ? { origin: { kind: 'peer', body: argv[3] }, message: { content: '<cross-session-message from-name="x">' + argv[3] + '</cross-session-message>' } } : { message: { content: argv[3] } };
+  if (!mode.includes('lost')) fs.appendFileSync(dir + '/' + argv[1] + '.jsonl', JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), ...entry }) + '\\n');
+} else if (argv[0] === '--resume') process.stdout.write('note: woke session ' + argv[1].slice(0, 8) + ' with its saved options (--name).\\n');
 if (argv[0] !== '--bg') process.exit(0);
 if (mode.includes('untrusted')) {
   process.stderr.write('Workspace not trusted. Run \\x60claude\\x60 in ' + process.cwd() + ' once and accept the trust prompt, then retry.\\n');
@@ -619,6 +632,109 @@ test('--who finds a background worker by its session file (kind bg)', () => {
   const res = run(s, ['--who', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(res.stdout, 'refund\n');
+});
+
+// --wake (incident 2026-11-11, 4 times: the master's SendMessage to a worker whose process had ended reached nothing).
+// bin/agents.json is what `claude agents --json` lists; a worker started here is not running (the fake writes no pid).
+const listAgents = (s, list) => writeFileSync(join(s.bin, 'agents.json'), JSON.stringify(list));
+const resumes = (s) => s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === '--resume');
+const stops = (s) => s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'stop');
+for (const [how, listed] of [
+  ['still listed with its process ended (state blocked, no pid)', (w) => [{ id: 'ab12cd34', sessionId: w.session, kind: 'background', name: 'refund', cwd: w.worktree, state: 'blocked', startedAt: Date.now() - 60_000 }]],
+  ['still listed with its process ended (state done, no pid)', (w) => [{ id: 'ab12cd34', sessionId: w.session, kind: 'background', name: 'refund', cwd: w.worktree, state: 'done', startedAt: Date.now() - 60_000 }]],
+  ['no longer listed', () => []],
+]) {
+  test(`--wake wakes a background worker ${how} with the master's message, marked as no approval, and stops nothing`, () => {
+    const s = setup();
+    assert.equal(start(s, 'refund').code, 0);
+    const [w] = workers(s);
+    listAgents(s, listed(w));
+    const res = run(s, ['--wake', 'refund', 'rebase on main and run npm test again']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`^woke refund \\(session ${w.session}\\) with your message`));
+    assert.deepEqual(stops(s), []);
+    const wakes = resumes(s);
+    assert.equal(wakes.length, 1);
+    assert.deepEqual(wakes[0].slice(0, 3), ['--resume', w.session, '--bg']);
+    assert.equal(wakes[0].length, 4, 'the text alone after --bg: any other flag forks a copy');
+    assert.match(wakes[0][3], /^Message from your onscope master "onscope-master", sent with worker\.mjs --wake .*never an approval:\n\nrebase on main and run npm test again$/s);
+  });
+}
+
+test('--wake whose wake prints no words is sent only when the worker\'s transcript shows the message', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  listAgents(s, []);
+  // Past 1 MiB, spawnSync's default buffer: the tail must still be read whole.
+  writeFileSync(join(s.bin, 'mode'), 'wordless big');
+  const res = run(s, ['--wake', 'refund', 'hello']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^woke refund .*\(listed after the wake, the answer in its transcript\)/);
+  // The same words as a cross-session message: no proof of the wake.
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), 'wordless peer');
+  const peer = run(s, ['--wake', 'refund', 'hello peer']);
+  assert.equal(peer.code, 1);
+  assert.match(peer.stderr, /its transcript does not show the message/);
+  // The same, its transcript not holding the message: it may have reached it, so not sent again.
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), 'wordless lost');
+  const again = run(s, ['--wake', 'refund', 'hello again']);
+  assert.equal(again.code, 1);
+  assert.match(again.stderr, /its transcript does not show the message.*do not send it again/);
+  assert.equal(resumes(s).length, 3);
+  assert.equal(w.session, resumes(s)[2][1]);
+});
+
+test('--wake wakes an ended worker listed under a moved id at that id, not the registry\'s; a message after -- may start with -', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  listAgents(s, [{ id: 'ffff0000', sessionId: MOVED, kind: 'background', name: 'refund', cwd: w.worktree, state: 'blocked', startedAt: Date.now() }]);
+  const res = run(s, ['--wake', 'refund', '--', '- rebase first\n- then npm test']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^woke refund \\(session ${MOVED}\\)`));
+  assert.deepEqual(resumes(s).map((a) => a[1]), [MOVED]);
+  assert.match(resumes(s)[0][3], /never an approval:\n\n- rebase first\n- then npm test$/);
+  // Without --, such a message reads as an option: one line saying so, nothing sent.
+  const bare = run(s, ['--wake', 'refund', '- rebase first']);
+  assert.equal(bare.code, 1);
+  assert.match(bare.stderr, /^onscope worker: .*; put -- before the message: --wake <name> -- "<message>"\n$/);
+  assert.equal(resumes(s).length, 1);
+});
+
+test('--wake leaves a running worker to SendMessage: under its registry id, and under a moved id (found by its name)', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  for (const [sessionId, state] of [[w.session, 'idle'], ['ffff0000-0000-4000-8000-moved', 'busy']]) {
+    listAgents(s, [{ id: sessionId.slice(0, 8), pid: process.pid, sessionId, kind: 'background', name: 'refund', cwd: w.worktree, status: state, state: 'working', startedAt: Date.now() }]);
+    const res = run(s, ['--wake', 'refund', 'hello']);
+    assert.equal(res.code, 3, res.stderr);
+    assert.match(res.stdout, new RegExp(`^refund is running \\(session ${sessionId}, ${state}\\): not woken\\. Send it with SendMessage to "refund" instead\\.`));
+  }
+  assert.deepEqual(resumes(s), []);
+  assert.deepEqual(stops(s), []);
+});
+
+test('--wake runs only in the master, takes one message, and names a worker that is there', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
+  assert.match(run(s, ['--wake', 'refund', 'hello'], { ONSCOPE_MASTER: '' }).stderr, /this is not an onscope master session/);
+  // A session the master's process started inherits ONSCOPE_MASTER (a woken worker): its folder is not the master's.
+  const inWorker = spawnSync(process.execPath, [WORKER, '--wake', 'refund', 'hello'], { env: s.env, cwd: s.repo, encoding: 'utf8' });
+  assert.equal(inWorker.status, 1);
+  assert.match(inWorker.stderr, /the master runs in .*, not the folder recorded/);
+  assert.match(run(s, ['--wake', 'refund']).stderr, /--wake takes the worker's name and one quoted message/);
+  assert.match(run(s, ['--wake', 'refund', 'two', 'words']).stderr, /one quoted message/);
+  assert.match(run(s, ['--wake', 'nobody', 'hello']).stderr, /no worker named nobody/);
+  assert.match(run(s, ['--who', 'refund', 'stray']).stderr, /unexpected argument "stray"/);
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  assert.match(run(s, ['--wake', 'refund', 'hello']).stderr, /claude agents --json failed; nothing was sent to refund/);
+  assert.deepEqual(resumes(s), []);
 });
 
 test('--end on a background worker stops its session, waits until it is gone, then takes it out', () => {

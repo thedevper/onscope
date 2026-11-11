@@ -27,12 +27,12 @@ import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, ta
 import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { lastLive, liveAgents, othersOf, remember } from './lib/live'
+import { idsOf, lastLive, liveAgents, othersOf, remember } from './lib/live'
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { ended, holds, mayBeShell, shellOnly, stateOf, stopAndWake } from './lib/wake'
+import { delivered, ENVELOPE, ended, holds, mayBeShell, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
 import type { LimitStop } from './lib/limit'
@@ -404,9 +404,16 @@ function questionsOf(line: string | null | undefined, base: Pick<Question, 'work
 // not another worker's registered one (a worker given new work opens one). Its questions are the worker's,
 // numbered together, so two threads asking at once never share a card id. Before, a second thread's
 // question showed as closed, and its reopen press started a second process on the running session (2026-11-04).
-function heldThreads(list: Worker[], threads: Thread[]): Map<string, Thread[]> {
+// Its session is the registry's, the live one listed for it now (lib/live.ts liveAgents) and the last one listed
+// under another id (lastLive): a worker resumed under a new id writes its threads under that one, and before, their
+// questions showed nowhere (not the worker's, and never loose, its live session bearing a registered worker's name).
+function heldThreads(list: Worker[], threads: Thread[], agentsList: Agent[]): Map<string, Thread[]> {
   const registered = new Set(list.map(w => w.thread).filter(Boolean))
-  return new Map(list.map(w => [w.name, threads.filter(t => (w.thread && t.id === w.thread) || (w.session && t.session === w.session && !registered.has(t.id)))]))
+  const found = liveAgents(list, agentsList)
+  return new Map(list.map(w => {
+    const ids = new Set(idsOf(w, found, lastLiveIds))
+    return [w.name, threads.filter(t => (w.thread && t.id === w.thread) || (ids.has(t.session) && !registered.has(t.id)))]
+  }))
 }
 // Why a question of a done thread is not shown, or undefined when it shows. A question left open at the done clears by
 // itself (owner 2026-11-05, #44), but a worker's merge approval in its done thread once never reached the owner (PR
@@ -435,7 +442,7 @@ const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x
 // old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
 // with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
 function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
-  const holds = heldThreads(list, threads)
+  const holds = heldThreads(list, threads, agentsList)
   const hidden: { q: Question; why: string }[] = []
   const shown = (t: Thread, qs: Question[], doneAt: number | undefined) => qs.filter(q => {
     const why = hiddenBy(q, t, doneAt)
@@ -765,12 +772,7 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         // background session new since the wake is a copy only if its own transcript (in its own folder) does.
         const D = await masterData($)
         const reg = D ? await readWorkers($, D) : []
-        const hasAnswer = async (id: string | undefined, dir: string | undefined, since: number) => {
-          const path = transcriptFile(D, id, dir)
-          const tail = path ? await run(['/usr/bin/tail', '-c', String(TAIL_BYTES), path], 5_000) : undefined
-          // A wake is a user message: a cross-session message of the same words never confirms it.
-          return tail?.exitCode === 0 && delivered(tail.stdout, { text, at: since }, false) !== undefined
-        }
+        const hasAnswer = userMessageIn(run, D ? configDir(D) : null, text)
         const r = await stopAndWake(run, claude, session, text, {
           pause,
           now: () => $.clock.now(),
@@ -1091,39 +1093,6 @@ async function peerSend($: EngineInterface, session: string, text: string): Prom
   return $.session.send({ to: { sessionId: session }, text }).catch((err: unknown) => ({ isDelivered: false, reason: err instanceof Error ? err.message : String(err) }))
 }
 
-// Did the answer reach the worker? Its transcript holds it, since the send, as a message typed in or
-// queued while the worker was busy (a queued one is written at once as an enqueue), as the whole message
-// stamped since `at` (read before the send). A tool result that
-// quotes it (the worker reading its thread, whose choices hold the same words) does not count.
-// The time of the entry that holds it, or undefined. peers: false leaves cross-session messages out (an approval is
-// never carried by one, so another session's message of the same words must not count as it).
-function delivered(tail: string | null | undefined, s: Pick<Sent, 'text' | 'at'>, peers = true): number | undefined {
-  if (!tail) return undefined
-  const raw = JSON.stringify(s.text.trim()).slice(1, -1) // as the transcript's JSON writes it
-  for (const line of tail.split('\n')) {
-    if (!line.includes(raw)) continue
-    let e: { type?: string; operation?: string; timestamp?: string; content?: unknown; message?: { content?: unknown }; origin?: { body?: unknown } }
-    try {
-      e = JSON.parse(line)
-    } catch {
-      continue
-    }
-    const stamped = Date.parse(e.timestamp ?? '')
-    if (!(stamped >= s.at)) continue
-    const c = e.type === 'queue-operation' && e.operation === 'enqueue' ? e.content : e.type === 'user' ? e.message?.content : undefined
-    const whole = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n') : ''
-    // A cross-session message (peerSend) is the origin's body, or the text inside its envelope (preamble and trailer
-    // around it, tests/fixtures/real/peer-message.ts).
-    const peer = peerBody(e.origin, whole)
-    if (peer !== undefined && !peers) continue
-    const text = peer ?? whole
-    // A long paste is kept wrapped: `<pasted_content id="…">\n…\n</pasted_content id="…">` (a queued one is not).
-    const unwrapped = text.trim().replace(/^<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">$/, '$1')
-    if (unwrapped.trim() === s.text.trim()) return stamped // the whole message: a bare `push` is not `ไม่ push`
-  }
-  return undefined
-}
-
 // An answer not yet seen in its worker's transcript (a cross-session message not yet read) is looked for STUCK_MS
 // after the send, by the poll too (a closed pane still brings its question back), each miss doubling the wait up to
 // LOOK_MAX_MS, one read per worker a pass. True when one changed.
@@ -1359,8 +1328,8 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
 // The worker's last message, from the tail of its transcript (<config>/projects/<cwd slug>/<session>.jsonl;
 // the folder name is the session's cwd with every other character a dash). Only the tail is read: a
 // transcript runs to many MB and $.fs.read stops at 4 MiB. A message is the text blocks of the last
-// assistant entry that has text, joined with the earlier blocks of that same message.
-const TAIL_BYTES = 3_000_000
+// assistant entry that has text, joined with the earlier blocks of that same message (its last TAIL_BYTES,
+// lib/wake.ts).
 // An answer is looked for from the transcript's size at the send, at most SINCE_BYTES on, with dd from the block holding
 // it (a cut first line does not parse): a busy worker adds 1.2 MB in 10 minutes, past a 3 MB tail (2026-11-04).
 const SINCE_BYTES = 8_000_000
@@ -1374,10 +1343,7 @@ async function transcriptPath($: EngineInterface, worker: string, found?: Agent)
   const stopped = !agent && live?.entry?.kind === 'bg' ? live.entry : undefined
   return transcriptFile(D, agent?.sessionId ?? stopped?.session ?? undefined, agent?.cwd ?? stopped?.worktree)
 }
-function transcriptFile(D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null {
-  if (!D || !session || !/^[A-Za-z0-9-]{1,100}$/.test(session) || !cwd?.startsWith('/')) return null
-  return `${configDir(D)}/projects/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/${session}.jsonl`
-}
+const transcriptFile = (D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null => (D ? transcriptIn(configDir(D), session, cwd) : null)
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.
 async function transcriptSize($: EngineInterface, worker: string, agent?: Agent): Promise<number | undefined> {
   const path = await transcriptPath($, worker, agent)
@@ -2118,9 +2084,6 @@ const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
 // stripped); a real e.text is "Another Claude session sent a message:\n<cross-session-message …>…" with a trailer, so
 // the envelope is looked for anywhere in it only when the origin has none.
 type PeerOrigin = { name?: unknown; body?: unknown; verifiedPeerPid?: unknown }
-const ENVELOPE = /<cross-session-message\b[^>]*\bfrom-name="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/
-// A peer message's body: the origin's, else the text inside its envelope; undefined when it is no peer message.
-const peerBody = (origin: { body?: unknown } | undefined, text: string) => (typeof origin?.body === 'string' ? origin.body : ENVELOPE.exec(text)?.[2])
 let registry: Worker[] | undefined // workers.json as the last poll (or the first message) read it
 async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next<'session.receive'>) {
   if (e.origin.kind !== 'peer' && e.origin.kind !== 'peer-send-message') return next(e)
