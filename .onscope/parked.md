@@ -1,12 +1,10 @@
-Board (2026-11-11, main d13dba7 after #152-#197, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194) and v0.3.31 (#197); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-11, main c883369 after #152-#201, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194), v0.3.31 (#197) and v0.3.32 (#201); each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
-- a worker's merge question is an approval
 - one pre-public security pass
 - re-measure the #128 review tune 2026-11-14, per review
-- fold the review questions from missed bugs into agents/review-lens.md
 LATER:
 - one shared install helper
 - measure the background wake race
@@ -62,7 +60,6 @@ LATER:
 - watch 'a program name built at run time' denials in real use
 - delete matcher: deno run - and deno repl read stdin code
 - log.mjs summary reads several review logs
-- package-lock.json version bumped in the release step
 IDEA:
 - I2 worker checkpoints
 - I3 worker permission ceiling
@@ -278,7 +275,7 @@ IDEA:
 - [ ] 2026-11-10 [LATER] a moved worker that has since stopped still shows อ่านล่าสุด and journal edits from the registry's old session, since the pane's snapshot sessions are the live id plus w.session; add lastLive(lastLiveIds, w) there so the row reads the session it will be woken at (from: #192)
 - [x] 2026-11-10 [NEXT] measurement: the review self-tune is due: log.mjs summary since 2026-11-09 shows 32 reviews, and at 31 weakened-checks had dismissed 1, real 0, missed 0, a retire candidate per skills/review/SKILL.md step 7.2; apply it in skills/review/SKILL.md with a dated tune note, keeping the old text (rule 7); separate from the 2026-11-14 re-measure of the #128 tune (from: #192, #193) — done in #196: tuned on the combined log of three machines (9 missed since 2026-11-09): a question per missed pattern in skills/review/SKILL.md step 3 with a dated 2026-11-10 note; weakened-checks kept, since it had a real catch on another machine
 - [ ] 2026-11-10 [LATER] watch rm-trash denials with the reason 'a program name built at run time' in real use, and tune the rule if they block ordinary commands (from: #193)
-- [ ] 2026-11-11 [NEXT] a worker's merge question must be tagged as an approval ([อนุมัติ]), since a merge pushes main: in #196 an untagged merge question was answered by a cross-session message, which the brief treats as an instruction passed on, not an approval (from: #196)
-- [ ] 2026-11-11 [NEXT] fold the review skill's 'Questions from missed bugs' (skills/review/SKILL.md step 3, tune 2026-11-10) into agents/review-lens.md lenses 1, 4, 5, 9 and 10, one clause each; then drop the step-3 list and the lens start-line words 'and the questions from missed bugs', so the lens carries its checks in its own file instead of the caller pasting them (from: #196)
+- [x] 2026-11-11 [NEXT] a worker's merge question must be tagged as an approval ([อนุมัติ]), since a merge pushes main: in #196 an untagged merge question was answered by a cross-session message, which the brief treats as an instruction passed on, not an approval (from: #196) — done in #200, replaced by the owner's 2026-11-11 decision that the master merges: a worker pushes and opens its PR when the push switch is auto, and merges only on the master's go after its review, never on its own judgment
+- [x] 2026-11-11 [NEXT] fold the review skill's 'Questions from missed bugs' (skills/review/SKILL.md step 3, tune 2026-11-10) into agents/review-lens.md lenses 1, 4, 5, 9 and 10, one clause each; then drop the step-3 list and the lens start-line words 'and the questions from missed bugs', so the lens carries its checks in its own file instead of the caller pasting them (from: #196) — done in #199: the seven questions sit in lenses 1, 4, 5, 9 and 10; the step-3 list and the start-line words are gone, and a dated 2026-11-11 tune note keeps the old text
 - [ ] 2026-11-11 [LATER] log.mjs summary reads several review logs (one per machine) and counts them together: for #196 the master merged three machines' logs by hand, and the per-machine count would have retired weakened-checks, a check that caught a real bug on another machine (from: #196)
-- [ ] 2026-11-11 [LATER] package-lock.json still says version 0.3.25 while package.json is at 0.3.31; bump it in the release step with package.json (from: #197)
+- [x] 2026-11-11 [LATER] package-lock.json still says version 0.3.25 while package.json is at 0.3.31; bump it in the release step with package.json (from: #197) — done in #201: the 0.3.32 release bumped both top-level fields (root and packages[""]) with package.json
