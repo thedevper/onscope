@@ -51,6 +51,8 @@ export function remember(moved, workers, found) {
   }
   return changed
 }
+// One kept [worker, [registry id, last live id]] pair (the store's and D/last-live.json's shape), as read back.
+export const isPair = (p) => Array.isArray(p) && typeof p[0] === 'string' && Array.isArray(p[1]) && p[1].length === 2 && p[1].every(x => typeof x === 'string' && x)
 export const lastLive = (moved, w) => {
   const m = moved.get(w.name)
   return m && m[0] === w.session ? m[1] : undefined

@@ -20,14 +20,14 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 
 import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
-import { cut as cutAll, flush, lastEvents, note, redactAll, writePrivate } from './lib/events'
+import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
 import { absDir, configDir, dataDir } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
-import { idsOf, lastLive, liveAgents, othersOf, remember } from './lib/live'
+import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/live'
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import type { Scope } from './lib/scope'
@@ -484,8 +484,9 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   await markGone($, questions)
   const found = liveAgents(list, live.list)
   const agents = list.map(w => found.get(w.name))
-  // The live session, and the registry's too when it changed: the worker's journal and edits span both.
-  const sessions = list.map((w, i) => [...new Set([agents[i]?.sessionId, w.session].filter((s): s is string => Boolean(s)))])
+  // The live session, and the registry's too when it changed: the worker's journal and edits span both. Stopped since
+  // it moved, also its last live id, the one it is woken at (lib/live.ts lastLive).
+  const sessions = list.map((w, i) => [...new Set([agents[i]?.sessionId, w.session, agents[i] ? undefined : lastLive(lastLiveIds, w)].filter((s): s is string => Boolean(s)))])
   const latest = await Promise.all(sessions.map(async ss => (await Promise.all(ss.map(s => latestOf($, D, s)))).reduce((a, b) => (b.at > a.at ? b : a), { at: 0, say: '' })))
   await loadLimitWoken($)
   const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i])))
@@ -540,8 +541,28 @@ const LAST_LIVE_KEY = 'masterPaneLastLive'
 // good listing: a failed one would forget every remembered live id.
 async function liveFound<T extends Agent>($: EngineInterface, reg: Worker[], listing: { list: T[]; error?: unknown }) {
   const found = liveAgents(reg, listing.list)
-  if (!listing.error && remember(lastLiveIds, reg, found)) await keepAnswers($)
+  if (listing.error) return found
+  if (remember(lastLiveIds, reg, found)) await keepAnswers($)
+  await writeLastLive($)
   return found
+}
+// The same pairs in D/last-live.json, for worker.mjs --wake (docs/formats.md): the store is the pane's alone. Written
+// whenever the file differs from them (pairs loaded from the store at a pane's start too), replaced whole so a reader
+// never sees half of it. A failed write is logged and tried again a minute on, not every poll. One write at a time,
+// each taking the pairs when its turn comes: two overlapping ones could otherwise land older pairs last.
+let lastLiveWrite = Promise.resolve()
+let lastLiveFailedAt = -Infinity
+function writeLastLive($: EngineInterface) {
+  return (lastLiveWrite = lastLiveWrite.then(async () => {
+    const D = await masterData($)
+    const now = await $.clock.now()
+    if (!D || now - lastLiveFailedAt < 60_000) return
+    const path = `${D}/last-live.json`
+    const text = JSON.stringify([...lastLiveIds])
+    const had = await $.fs.read(path).catch(() => undefined)
+    if (had === text || (had === undefined && !lastLiveIds.size)) return // no file is no pair: none written for nothing
+    await replacePrivate($, path, text).catch(err => ((lastLiveFailedAt = now), note($, 'lastlive.write', { error: String(err).slice(0, 200) })))
+  }).catch(() => undefined))
 }
 const seenUndone = new Set<string>() // workers whose thread the poll last saw not done
 function unreportedFor(w: Worker, t: Thread | undefined, now: number): number | undefined {
@@ -903,7 +924,7 @@ async function loadAnswers($: EngineInterface) {
   for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
   for (const [k, v] of await pairs(DISMISSED_KEY)) if (!dismissed.has(k) && typeof v === 'number') dismissed.set(k, v)
   for (const [k, v] of await pairs(DONE_SINCE_KEY)) if (!doneSince.has(k) && typeof v === 'number') doneSince.set(k, v)
-  for (const [k, v] of await pairs(LAST_LIVE_KEY)) if (!lastLiveIds.has(k) && Array.isArray(v) && v.length === 2 && v.every(x => typeof x === 'string' && x)) lastLiveIds.set(k, [v[0], v[1]])
+  for (const p of await pairs(LAST_LIVE_KEY)) if (isPair(p) && !lastLiveIds.has(p[0])) lastLiveIds.set(p[0], [p[1][0], p[1][1]])
 }
 
 // One haiku call per new set of open questions from two or more workers; the reply names pairs by
@@ -1339,9 +1360,10 @@ async function transcriptPath($: EngineInterface, worker: string, found?: Agent)
   const D = await masterData($)
   const live = found ? undefined : await liveAgent($, worker)
   const agent = found ?? live?.agent
-  // A background worker that is stopped still has its transcript: the registry's session in its worktree.
+  // A background worker that is stopped still has its transcript: the session it is woken at (its last live id, else
+  // the registry's) in its worktree.
   const stopped = !agent && live?.entry?.kind === 'bg' ? live.entry : undefined
-  return transcriptFile(D, agent?.sessionId ?? stopped?.session ?? undefined, agent?.cwd ?? stopped?.worktree)
+  return transcriptFile(D, agent?.sessionId ?? (stopped?.session ? live?.session : undefined), agent?.cwd ?? stopped?.worktree)
 }
 const transcriptFile = (D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null => (D ? transcriptIn(configDir(D), session, cwd) : null)
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.

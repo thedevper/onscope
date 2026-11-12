@@ -625,10 +625,10 @@ test('a stopped background worker still holds its thread: it is stopped between 
   assert.match(twin.stderr, /is held by worker refund \(session ab12cd34-.*a background worker, running or stopped between answers/);
 });
 
-test('--who finds a background worker by its session file (kind bg)', () => {
+test('--who finds a background worker in claude agents --json (kind background)', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
+  writeFileSync(join(s.bin, 'agents.json'), JSON.stringify([{ id: 'ab12cd34', pid: process.pid, sessionId: workers(s)[0].session, cwd: workers(s)[0].worktree, kind: 'background', name: 'refund', status: 'idle', state: 'done' }]));
   const res = run(s, ['--who', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(res.stdout, 'refund\n');
@@ -703,6 +703,28 @@ test('--wake wakes an ended worker listed under a moved id at that id, not the r
   assert.equal(bare.code, 1);
   assert.match(bare.stderr, /^onscope worker: .*; put -- before the message: --wake <name> -- "<message>"\n$/);
   assert.equal(resumes(s).length, 1);
+});
+
+// A moved worker stopped since is listed under neither id: the pane wrote its last live id to D/last-live.json
+// (docs/formats.md), and --wake wakes that one while the registry still names the same id (cards 2026-11-11, #203).
+test('--wake wakes a moved worker that has since stopped at the last live id the pane wrote, not the registry\'s', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  listAgents(s, []);
+  const lastLive = (v) => writeFileSync(join(s.data, 'last-live.json'), typeof v === 'string' ? v : JSON.stringify(v));
+  lastLive([['refund', [w.session, MOVED]]]);
+  const res = run(s, ['--wake', 'refund', 'hello']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^woke refund \\(session ${MOVED}\\)`));
+  assert.deepEqual(resumes(s).map((a) => a[1]), [MOVED]);
+  // Written for an older binding (the registry names another id now), or unreadable: the registry's id.
+  for (const v of [[['refund', ['an-older-id', MOVED]]], 'not json', [['refund', [w.session]]], { refund: MOVED }, [['refund', [w.session, 7]]]]) {
+    lastLive(v);
+    assert.equal(run(s, ['--wake', 'refund', 'hello']).code, 0);
+    assert.equal(resumes(s).at(-1)[1], w.session, JSON.stringify(v));
+  }
 });
 
 test('--wake leaves a running worker to SendMessage: under its registry id, and under a moved id (found by its name)', () => {
@@ -1204,15 +1226,44 @@ test('--rebrief rewrites a running worker’s brief from the current template an
 test('--who prints a worker’s current session name by its id, after a resume renamed it', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
   assert.match(run(s, ['--who', 'refund']).stderr, /session ab12cd34-0000-4000-8000-refund is not running/);
-  s.session(process.pid, { sessionId: 'ab12cd34-0000-4000-8000-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  const own = { id: 'ab12cd34', pid: process.pid, sessionId: 'ab12cd34-0000-4000-8000-refund', cwd: s.repo, kind: 'interactive', name: 'demo-api-6f', status: 'idle' };
+  listAgents(s, [own]);
   assert.equal(run(s, ['--who', 'refund']).stdout, 'demo-api-6f\n');
   assert.match(run(s, ['--who', 'nobody']).stderr, /no worker named nobody/);
   assert.doesNotMatch(run(s, ['--who', 'refund']).stderr, /also named/);
-  s.session(process.ppid, { sessionId: 'old-refund', cwd: s.repo, name: 'demo-api-6f', status: 'idle' });
+  listAgents(s, [own, { id: 'old', pid: process.ppid, sessionId: 'old-refund', cwd: s.repo, kind: 'interactive', name: 'demo-api-6f', status: 'idle' }]);
   const twin = run(s, ['--who', 'refund']);
   assert.equal(twin.stdout, 'demo-api-6f\n');
   assert.match(twin.stderr, /also named demo-api-6f: session old-refund/);
+  // One still listed with its process ended runs nothing: no twin.
+  listAgents(s, [own, { id: 'old', sessionId: 'old-refund', cwd: s.repo, kind: 'background', name: 'demo-api-6f', state: 'blocked' }]);
+  assert.doesNotMatch(run(s, ['--who', 'refund']).stderr, /also named/);
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  assert.match(run(s, ['--who', 'refund']).stderr, /claude agents --json failed/);
+});
+
+// A worker resumed under a new id while workers.json keeps the old one: found as --wake finds it (scripts/lib/live.mjs
+// liveAgents), so --who and --wake agree (card 2026-11-11, #203). Before, --who matched the registry id only.
+test('--who finds a moved worker that runs under its live id, and reads a stopped one as not running, as --wake does', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  const moved = { id: 'ffff0000', pid: process.pid, sessionId: MOVED, kind: 'background', name: 'refund-2', cwd: w.worktree, status: 'busy', state: 'working', startedAt: Date.now() };
+  listAgents(s, [moved]);
+  const res = run(s, ['--who', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, 'refund-2\n');
+  assert.equal(run(s, ['--wake', 'refund', 'hello']).code, 3);
+  // Its process ended (listed blocked, no pid): not live for --who, and --wake wakes it.
+  listAgents(s, [{ ...moved, pid: undefined, status: undefined, state: 'blocked' }]);
+  const off = run(s, ['--who', 'refund']);
+  assert.equal(off.code, 1);
+  assert.match(off.stderr, new RegExp(`worker refund has no live session \\(session ${MOVED} has ended: wake it with --wake refund\\)`));
+  assert.equal(run(s, ['--wake', 'refund', 'hello']).code, 0);
+  assert.deepEqual(resumes(s).map((a) => a[1]), [MOVED]);
 });
 
 test('the brief names the fixed master name, not the master session’s current name', () => {

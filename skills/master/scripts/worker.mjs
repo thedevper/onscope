@@ -41,8 +41,8 @@ import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
-import { ended, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
-import { liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
+import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
+import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -368,6 +368,19 @@ const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} ano
 // The brief's Thread line: the id, then its parent when it has one (--rethread keeps what follows the id).
 const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, read that too)` : thread);
 
+// The engine's process.run, as the pane gives it (scripts/lib/wake.mjs): undefined when the program cannot start or
+// runs past its time.
+const runFor = async (argv, timeoutMs) => {
+  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * TAIL_BYTES });
+  return r.error ? undefined : { exitCode: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+};
+// The pane's last live id of each worker (D/last-live.json, docs/formats.md): `[[name, [registry id, last live id]]]`,
+// written by the pane alone. An entry of another shape is skipped, and a file that cannot be read means none.
+function lastLiveIds() {
+  const raw = quiet(() => readJson(join(D, 'last-live.json')), []);
+  return new Map(Array.isArray(raw) ? raw.filter(isPair) : []);
+}
+
 // --wake <name> "<message>": the master's message to a background worker whose process has ended, which a
 // SendMessage cannot reach (it reached nothing 4 times on 2026-11-11, and the master may not resume a worker itself).
 // The pane's own wake rules (scripts/lib/wake.mjs, one copy): stop-then-wake, never a second process on a running
@@ -385,36 +398,28 @@ async function wakeWorker(name, words) {
   if (w.kind !== 'bg') throw new Error(`${name} is a terminal worker from onscope 0.3.10 or before: nothing can wake it; the owner answers in its tab`);
   if (!w.session) throw new Error(`${name} has no session bound; bind it with --bind ${name}`);
   const claude = need('claude');
-  // The engine's process.run, as the pane gives it: undefined when the program cannot start or runs past its time.
-  const run = async (argv, timeoutMs) => {
-    const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * TAIL_BYTES });
-    return r.error ? undefined : { exitCode: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-  };
-  const listed = await run([claude, 'agents', '--json'], 15_000);
-  let list;
-  try {
-    list = listed?.exitCode === 0 ? JSON.parse(listed.stdout) : undefined;
-  } catch {}
-  if (!Array.isArray(list)) throw new Error(`claude agents --json failed; nothing was sent to ${name}`);
-  const found = liveAgents(reg, list.filter((x) => x && typeof x === 'object'));
+  const list = await listAgents(runFor, claude);
+  if (!list) throw new Error(`claude agents --json failed; nothing was sent to ${name}`);
+  const found = liveAgents(reg, list);
   const live = found.get(name);
+  const moved = lastLiveIds();
   // Running: left for SendMessage, to the name it is listed under (a resume without --name renames it).
   const notWoken = (why) => {
     process.stdout.write(`${name} is ${why}: not woken. Send it with SendMessage to "${live?.name || name}" instead.\n`);
     process.exit(3);
   };
   if (live && !ended(live)) notWoken(`running (session ${live.sessionId}, ${stateOf(live)})`);
-  // Ended, still listed: its own id. Not listed: the registry's (a moved worker stopped since is known only to the
-  // pane, which remembers its last live id).
-  const session = live?.sessionId ?? w.session;
+  // Ended, still listed: its own id. Not listed: the last live id the pane listed for it while the registry still
+  // names the same id (a moved worker stopped since), else the registry's.
+  const session = live?.sessionId ?? lastLive(moved, w) ?? w.session;
   const text = `${WAKE_FROM}${said}`;
-  const has = userMessageIn(run, configDir(), text);
-  const r = await stopAndWake(run, claude, session, text, {
+  const has = userMessageIn(runFor, configDir(), text);
+  const r = await stopAndWake(runFor, claude, session, text, {
     pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: async () => Date.now(),
     landed: (since) => has(session, live?.cwd ?? w.worktree, since),
     copied: (a, since) => has(a.sessionId, a.cwd, since),
-    others: othersOf(reg, found, new Map(), session),
+    others: othersOf(reg, found, moved, session),
   });
   const detail = r.detail ? ` (${r.detail})` : '';
   if (r.outcome === 'sent') {
@@ -485,14 +490,18 @@ try {
   if (o.who) {
     // A session's name changes when it is resumed without --name; its id does not (owner 2026-11-03:
     // a worker reached a stale master name). The master looks a worker up by id before SendMessage.
-    const w = (readRegistry().workers ?? []).find((x) => x.name === o.who);
+    // Found as --wake finds it (scripts/lib/live.mjs): under its registry id, or under a moved one by its name, then its
+    // worktree. One listed with its process ended is not live: --wake wakes it.
+    const reg = readRegistry().workers ?? [];
+    const w = reg.find((x) => x.name === o.who);
     if (!w) fail(`no worker named ${o.who}`);
-    const live = liveSessions(CFG);
-    const s = w.session && live.find((x) => x.sessionId === w.session);
-    if (!s) fail(`worker ${o.who} has no live session${w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
+    const live = await listAgents(runFor, need('claude'));
+    if (!live) fail('claude agents --json failed; nothing was looked up');
+    const s = liveAgents(reg, live).get(w.name);
+    if (!s || ended(s)) fail(`worker ${o.who} has no live session${s ? ` (session ${s.sessionId} has ended: wake it with --wake ${o.who})` : w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
     // Another live session with the same name makes SendMessage to that name ambiguous (owner 2026-11-03:
     // two sessions shared one name, the worker and an old idle one).
-    const twins = live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId);
+    const twins = live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId && !ended(x));
     for (const t of twins) process.stderr.write(`also named ${s.name}: session ${t.sessionId} in ${t.cwd} (pid ${t.pid}), not this worker\n`);
     process.stdout.write(`${s.name}\n`);
     process.exit(0);

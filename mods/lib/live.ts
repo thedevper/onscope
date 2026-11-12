@@ -11,5 +11,6 @@ export const liveAgents: <T extends A>(workers: W[], agents: T[]) => Map<string,
 // Returns whether `moved` changed.
 export const remember: (moved: Moved, workers: W[], found: Map<string, A>) => boolean = L.remember
 export const lastLive: (moved: Moved, w: W) => string | undefined = L.lastLive
+export const isPair: (p: unknown) => p is [string, readonly [string, string]] = L.isPair as never
 export const othersOf: (workers: W[], found: Map<string, A>, moved: Moved, session: string) => Set<string> = L.othersOf
 export const idsOf: (w: W, found: Map<string, A>, moved: Moved) => string[] = L.idsOf

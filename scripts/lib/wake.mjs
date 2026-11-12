@@ -100,6 +100,17 @@ const heldAs = (a) => (a.kind !== 'background'
   ? { outcome: 'open', detail: `listed as ${a.kind ?? 'no kind'}` }
   : { outcome: 'busy', detail: stateOf(a) })
 
+// `claude agents --json`, its entries that are objects; undefined when it cannot be run or read. `run` as stopAndWake's.
+export async function listAgents(run, claude) {
+  const r = await run([claude, 'agents', '--json'], 15_000)
+  try {
+    const l = r?.exitCode === 0 ? JSON.parse(r.stdout) : undefined
+    return Array.isArray(l) ? l.filter(x => x && typeof x === 'object') : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // shellsLeft: at the press, a background shell may still run after the stop (the kill failed, or ps could not tell).
 export async function stopAndWake(run, claude, session, text, o = {}) {
   const shells = { note: '', left: false }
@@ -142,15 +153,7 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
     shellsEnded.left = true
     return `background shells left running (kill failed): ${stuck.map(x => x.pid).join(' ')}`
   }
-  const list = async () => {
-    const r = await run([claude, 'agents', '--json'], 15_000)
-    try {
-      const l = r?.exitCode === 0 ? (JSON.parse(r.stdout)) : undefined
-      return Array.isArray(l) ? (l).filter(x => x && typeof x === 'object') : undefined
-    } catch {
-      return undefined
-    }
-  }
+  const list = () => listAgents(run, claude)
   const failed = { outcome: 'unreached', detail: 'claude agents --json failed' }
   const of = (l) => l.find(x => x.sessionId === session)
   // Listed with a process: an ended entry stays listed, yet nothing runs it (for the waits and the wake's check alike).

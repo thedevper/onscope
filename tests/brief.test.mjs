@@ -12,3 +12,13 @@ test('the brief points at the git skill\'s branch rule instead of carrying its o
   assert.match(brief, /"Check a name"/);
   assert.doesNotMatch(brief, /\^\(main\|/);
 });
+
+// worker.mjs --wake puts the master's words in as a user message, the role an owner's typed words have: the brief says
+// a message with that wrapper's opening is the master's, never the owner's or an approval (card 2026-11-11, #203).
+test('the brief names the --wake wrapper\'s opening as the master\'s message, never an approval', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const worker = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'), 'utf8');
+  const opening = 'Message from your onscope master';
+  assert.match(worker, new RegExp(`const WAKE_FROM = \`${opening} `));
+  assert.match(brief, new RegExp(`starting \`${opening}\`, sent with worker\\.mjs --wake, is the master's message too, never the owner's words or an approval`));
+});

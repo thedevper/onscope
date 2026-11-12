@@ -4933,6 +4933,55 @@ test('a remembered live id goes once the registry id is listed again, and is nev
   expect(w.live.wakes.map(x => x[1])).toEqual(['sess-w3-bound'])
 })
 
+// worker.mjs --wake reads the last live ids from D/last-live.json (the pane's store is its own): the pane writes the
+// same pairs there whenever they change, whole (a temp file moved into place), so a moved worker stopped since is
+// woken at its last live id by the master too (card 2026-11-11, #203).
+test('the pane writes each moved worker\'s last live id to last-live.json for worker.mjs, and keeps it current', async ($, on) => {
+  const w = world(on, { ...workers(), ...CLAUDE_BIN }, { agents: movedAgents() })
+  await $.session.start(START)
+  await w.clock.advance(6_000)
+  const file = () => { const f = w.files[`${DATA}/last-live.json`]; return f && 'text' in f ? JSON.parse(f.text) : undefined }
+  expect(file()).toEqual([['worker-3', ['sess-w3', MOVED]]])
+  expect(Object.keys(w.files).filter(p => p.startsWith(`${DATA}/last-live.json.`))).toEqual([]) // no temp file left
+  w.live.agents = AGENTS // listed again under the registry's id: forgotten, in the file too
+  await w.clock.advance(6_000)
+  expect(file()).toEqual([])
+})
+
+// code-review of #moved-wake: the file was written only when the pairs changed, so a pane that loaded them from its
+// store (a pane opened after the upgrade, a reload) never wrote them, nor rewrote a file that differs.
+test('pairs the pane loads from its store are written to last-live.json too, and a file that differs is rewritten', async ($, on) => {
+  const w = world(on, { ...workers(), ...CLAUDE_BIN }, { agents: [AGENTS[0]] }) // worker-3 stopped since it moved
+  w.store.set('masterPaneLastLive', [['worker-3', ['sess-w3', MOVED]]])
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  const file = () => { const f = w.files[`${DATA}/last-live.json`]; return f && 'text' in f ? JSON.parse(f.text) : undefined }
+  expect(file()).toEqual([['worker-3', ['sess-w3', MOVED]]])
+  w.files[`${DATA}/last-live.json`] = { text: '[]', mtimeMs: NOW }
+  await w.clock.advance(6_000)
+  expect(file()).toEqual([['worker-3', ['sess-w3', MOVED]]])
+})
+
+// LATER card (from #192): a moved worker stopped since showed อ่านล่าสุด and the ล่าสุด summary of the registry's old
+// session; the row reads the session it will be woken at (its last live id) as well.
+test('the row of a moved worker that has since stopped reads its last live session: ล่าสุด and อ่านล่าสุด', async ($, on) => {
+  const tree = '/work/shop-demo-web-workers/worker-3'
+  const w = world(on, { ...workers(), ...threads(), ...CLAUDE_BIN, ...journal(MOVED, ['10:04 prompt  go', '10:06 stop    Finished the moved work.']) }, { agents: movedAgents() })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  w.live.agents = [AGENTS[0]] // it stopped
+  await w.clock.advance(6_000)
+  w.live.transcriptAt = { [`${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/${MOVED}.jsonl`]: JSON.stringify({ type: 'assistant', message: { id: 'm9', content: [{ type: 'text', text: 'said under the moved id' }] } }) }
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-l' })
+  expect(await texts(ui)).toContain('Finished the moved work.')
+  await ui.press({ key: 'view-m' })
+  await ui.press({ key: 'last-worker-3' })
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').at(-1)?.at(-1)).toContain(`/${MOVED}.jsonl`)
+  expect(await texts(ui)).toContain('said under the moved id')
+  await ui.unmount()
+})
+
 // Two workers woken at once with the same answer: worker-2 moved (live id W2_MOVED; the registry says sess-w2) and
 // stopped, and comes back while worker-3's wake looks for a copy. A registered worker's live id is never a suspect:
 // before, only registry ids were exempt, so the moved worker-2 holding the same answer was stopped as worker-3's copy.

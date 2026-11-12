@@ -51,6 +51,20 @@ export async function writePrivate($: EngineInterface, path: string, text: strin
   if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `sh exited ${r.exitCode}`)
 }
 
+// A file only this user reads, replaced whole: written to a temp file of its own beside it, then moved over it, so a
+// reader never sees half of it. On a failure the temp file goes and the error is thrown.
+export async function replacePrivate($: EngineInterface, path: string, text: string) {
+  const tmp = `${path}.${(await $.clock.now()).toString(36)}${Math.random().toString(36).slice(2, 10)}.tmp`
+  try {
+    await writePrivate($, tmp, text)
+    const r = await $.process.run(['/bin/mv', '-f', tmp, path], { timeoutMs: 5_000 })
+    if (r.exitCode !== 0) throw new Error(r.stderr.trim() || `mv exited ${r.exitCode}`)
+  } catch (err) {
+    await $.process.run(['/bin/rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
+    throw err
+  }
+}
+
 // Appends what is held, one call at a time: a call waits for the one before it and then writes what is held
 // by then, so what was noted before a flush is in the file once it resolves. Held events stay held when the write fails.
 export function flush($: EngineInterface, D: string): Promise<void> {
