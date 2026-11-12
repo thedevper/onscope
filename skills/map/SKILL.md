@@ -8,7 +8,7 @@ description: Domain memory - facts about a system or business, work threads, par
 Needs Claude Code (local files). Memory follows the **domain** (a system, a business, a household), not the folder. Data lives in the plugin data folder, one folder per domain (docs/formats.md).
 
 Run every step with `node "<onscope data>/bin/map.mjs" <command>`, where `<onscope data>` is the folder `onscope` in the config folder (CLAUDE_CONFIG_DIR, else `~/.claude`); only when that file is missing, `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs" <command>`. This session's id is `${CLAUDE_SESSION_ID}`.
-<!-- Why: the shim (docs/formats.md, The shims) runs the installed map.mjs; the plugin root is the loaded version, stale after an update. No shim until a master opens on 0.3.28+. -->
+<!-- Why: the shim (docs/formats.md, The shims) runs the installed map.mjs; the plugin root is the loaded version, stale after an update. Every session start of an installed onscope writes it. -->
 
 
 ## Which domain

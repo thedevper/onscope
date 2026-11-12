@@ -5,7 +5,7 @@
 // Memory it reads and never writes (domain-map-examples.md); its one write is the daily version-check cache. A broken
 // memory file, or a memory scan past its deadline, never stops the rules: the memory part is skipped instead.
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
@@ -68,7 +68,10 @@ function resume({ cwd, session_id }) {
     .sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)); // code units, not the locale
   if (exp.length) out.push('Facts expiring within 7 days (offer: renew / let expire):', ...exp.map((f) => `- [${f.domain}] ${f.node}: ${cut(f.text, 140)} (ends ${f.until})`));
   if (!out.length) return '';
-  const mapCmd = `node "${join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')}"`;
+  // The shim (<D>/bin/map.mjs, docs/formats.md The shims) runs the installed map.mjs; the plugin root is the version
+  // this session loaded, stale after an update. The plugin root only when the shim is missing.
+  const shim = join(dataDir(), 'bin', 'map.mjs');
+  const mapCmd = `node "${existsSync(shim) ? shim : join(pluginRoot(), 'skills', 'map', 'scripts', 'map.mjs')}"`;
   const head = [
     "onscope memory, recorded by earlier sessions, below. If work is pending, say in one line where it stopped (user's language), then wait: do not continue the work until the user says so.",
     ...(asking.length ? [`Ask the open questions once, then record that you asked: ${mapCmd} asked <domain> <id>… --session ${S.sessionSlug(session_id)}. Save answers with map answer.`] : []),

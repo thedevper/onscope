@@ -8,7 +8,7 @@ import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
-import { installedRoot, TARGETS } from './shim.mjs';
+import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
 function masterPage(D) {
   const page = readFileSync(join(pluginRoot(), 'rules', 'master.md'), 'utf8').trim();
@@ -24,7 +24,9 @@ function masterPage(D) {
 // - A session in the master's folder that is not the master is told how to open one (owner 2026-11-04:
 //   asked to open the master, a session opened a plain one).
 // - In the master, settings that do not name the shims (D/bin/worker.mjs and D/bin/map.mjs, copies of shim.mjs that
-//   run the installed version at call time), or shims that differ from this version's shim.mjs, are rewritten.
+//   run the installed version at call time), or shims that differ from this version's shim.mjs, are rewritten. The
+//   session start's writeShims (below) has already fixed the shims of an installed master, so here a differing shim
+//   is left after that write failed, or with no install record; kept as that fallback.
 //   Settings from before the shims named a version's own worker.mjs, which went stale on every update: a terminal
 //   that restores the master (cmux) resumed it with its old copy, and the master ran the old version's worker.mjs
 //   and briefed workers from it (2026-11-03).
@@ -116,6 +118,14 @@ try {
   }
 } catch (err) {
   process.stderr.write(`onscope master-session: ${err.message}\n`);
+}
+// Every session start puts the shims in D/bin (shim.mjs writeShims): missing ones, and ones that differ from the
+// installed version's, never an older or dev copy's over it. So `node <D>/bin/map.mjs` works for any session, not
+// only once a master has opened. A write that fails (a read-only folder) is skipped: one stderr line, the hook goes on.
+try {
+  writeShims(pluginRoot(), join(dataDir(), 'bin'), { cfg: configDir() });
+} catch (err) {
+  process.stderr.write(`onscope shims: ${err.message}\n`);
 }
 const parts = [];
 // A master session (ONSCOPE_MASTER, set only by the master settings) gets the master page and the repos

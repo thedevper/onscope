@@ -1,5 +1,6 @@
 // The master's worker.mjs and map.mjs (and the master pane's terminal.mjs), whatever onscope version is installed.
-// `worker.mjs --master-settings` copies this file to <config>/onscope/bin/<name> for each TARGETS name, and the
+// `worker.mjs --master-settings` and every session start (writeShims) copy this file to <config>/onscope/bin/<name>
+// for each TARGETS name, and the
 // master settings name the worker.mjs and map.mjs copies, so the file, its allow rules and the commands the master
 // was given keep working after a plugin update
 // (they named plugins/cache/<marketplace>/onscope/<version>/..., which went stale on every update: a cmux restore or a
@@ -7,9 +8,9 @@
 // Claude Code's own record and runs that version's script, never an older folder still in the cache.
 // Standalone: no import from the plugin (whose path is what changes), and nothing from PATH or the cwd. The config
 // folder is the one this copy lives in (<config>/onscope/bin/<name>), not an env var.
-// Also imported (installedRoot, TARGETS) by worker.mjs, restart.mjs and master-start.mjs, so the lookup exists once;
-// any edit here changes the copies too, and the master's next session start rewrites them.
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+// Also imported (installedRoot, TARGETS, writeShims) by worker.mjs, restart.mjs and master-start.mjs, so the lookup
+// and the writer exist once; any edit here changes the copies too, and the next session start rewrites them.
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -44,6 +45,51 @@ export function installedRoot(cfg) {
     if (root && [given, root].some((r) => dirs.some((d) => r.startsWith(d))) && existsSync(join(root, ...TARGETS['worker.mjs']))) return given;
   }
   return undefined;
+}
+
+// Puts <root>'s shim.mjs at <bin>/<name> for each TARGETS name (temp file, then rename, so a master calling one
+// meanwhile never reads half a file) and returns the names written. Without `cfg` (worker.mjs --master-settings, which
+// has already refused an older copy) every name is written. With `cfg` (each session start) nothing at all while no
+// onscope is installed in cfg (a shim could only fail), else only a name that is missing, or that holds other text
+// while <root> is the installed version: an older folder still in the cache, or a dev copy, only fills a gap and never
+// writes its shim over the installed version's. A current name is not touched; the install record is read only when
+// a name would be written.
+export function writeShims(root, bin, { cfg } = {}) {
+  const src = join(root, 'skills', 'master', 'scripts', 'shim.mjs');
+  let want = Object.keys(TARGETS);
+  if (cfg) {
+    const text = readFileSync(src, 'utf8');
+    const have = (name) => {
+      try {
+        return readFileSync(join(bin, name), 'utf8');
+      } catch (err) {
+        if (err.code === 'ENOENT') return undefined;
+        throw err; // there but unreadable: not a gap to fill
+      }
+    };
+    const missing = [];
+    const differ = [];
+    for (const name of want) {
+      const h = have(name);
+      if (h === undefined) missing.push(name);
+      else if (h !== text) differ.push(name);
+    }
+    const r = missing.length || differ.length ? installedRoot(cfg) : undefined;
+    if (!r) return [];
+    want = realOr(r) === realOr(root) ? [...missing, ...differ] : missing;
+  }
+  if (want.length) mkdirSync(bin, { recursive: true });
+  for (const name of want) {
+    const tmp = join(bin, `.${name}.${process.pid}.tmp`);
+    try {
+      copyFileSync(src, tmp);
+      renameSync(tmp, join(bin, name));
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+  }
+  return want;
 }
 
 // `invoked`: this copy's path as it was run, <cfg>/onscope/bin/<name> (not its real path: a data folder linked

@@ -40,7 +40,7 @@ import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, thr
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
-import { installedRoot, TARGETS } from './shim.mjs';
+import { installedRoot, writeShims } from './shim.mjs';
 import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 
@@ -103,16 +103,6 @@ function masterSettings(cwd) {
     tui: 'fullscreen',
     permissions: { defaultMode: 'bypassPermissions', allow: [WORKER_CMD, ...MAP_WRITES].map((s) => `Bash(node ${s} *)`) },
   };
-}
-// Puts this version's shim.mjs at D/bin/worker.mjs and D/bin/map.mjs (temp file, then rename, so a master calling
-// one meanwhile never reads half a file).
-function writeShims() {
-  mkdirSync(SHIMS, { recursive: true });
-  for (const name of Object.keys(TARGETS)) {
-    const tmp = join(SHIMS, `.${name}.${process.pid}.tmp`);
-    copyFileSync(join(ROOT, 'skills', 'master', 'scripts', 'shim.mjs'), tmp);
-    renameSync(tmp, join(SHIMS, name));
-  }
 }
 // A copy in the plugin cache that is not the installed version: an older folder an update left behind, run by a
 // command from before the update, or by an older master's session start (which would write its older shims over the
@@ -434,7 +424,7 @@ async function wakeWorker(name, words) {
 
 try {
   if (o['master-settings']) {
-    writeShims();
+    writeShims(ROOT, SHIMS);
     writeJsonAtomic(settingsFile, masterSettings(CWD));
     const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())).where : '';
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
