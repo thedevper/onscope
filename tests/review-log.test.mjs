@@ -304,6 +304,43 @@ test('summary with no log yet reports zero', () => {
   assert.deepEqual(JSON.parse(res.stdout), { reviews: 0, checks: {} });
 });
 
+test('summary --log counts several machines\' logs together, a line found in two of them once', () => {
+  const row = (date, check, finding, outcome) => JSON.stringify({ date, repo: 'r', depth: 1, check, finding, outcome });
+  const shared = row('2026-11-10T10:00:00.000+07:00', 'guards', 'a', 'fixed');
+  const twin = row('2026-11-10T10:00:00.000+07:00', 'guards', 'b', 'dismissed');
+  const other = row('2026-11-12T09:00:00.000+07:00', 'simplify', 'd', 'fixed');
+  const dir = tempDir();
+  const [a, b, deep] = ['a', 'b', join('c', 'd')].map((m) => join(dir, m));
+  for (const d of [a, b, deep]) mkdirSync(d, { recursive: true });
+  // twin twice in one file is two findings of one review; the shared row is copied into every log.
+  writeFileSync(join(a, 'review-log.jsonl'), [shared, twin, twin].join('\n') + '\n');
+  writeFileSync(join(b, 'review-log.jsonl'), [shared, twin, row('2026-11-11T09:00:00.000+07:00', 'code-review', 'c', 'missed')].join('\n') + '\n');
+  writeFileSync(join(dir, 'review-log.jsonl'), shared + '\n');
+  writeFileSync(join(dir, 'other.jsonl'), other + '\n');
+  writeFileSync(join(deep, 'review-log.jsonl'), other + '\n'); // two levels down: not read
+  const { env } = setup();
+  add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'simplify', finding: 'here', outcome: 'fixed' }]);
+  const sum = (...args) => {
+    const res = run(LOG, { args: ['summary', ...args], env });
+    assert.equal(res.code, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, kinds: {} };
+  const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } } };
+  assert.deepEqual(sum('--log', join(a, 'review-log.jsonl'), '--log', join(b, 'review-log.jsonl')), both);
+  assert.deepEqual(sum('--log', dir), both, 'a folder reads its own and its subfolders\' review-log.jsonl, nothing else');
+  assert.deepEqual(sum('--log', dir, '--log', join(a, 'review-log.jsonl')), both, 'a file given twice counts once');
+  assert.equal(sum('--log', join(b, 'review-log.jsonl')).checks.guards.dismissed, 1);
+  const mine = sum();
+  assert.equal(mine.reviews, 1, 'without --log this machine\'s log is read, alone');
+  assert.deepEqual(Object.keys(mine.checks), ['simplify']);
+  for (const bad of [join(dir, 'nope.jsonl'), tempDir(), '/dev/stdin']) {
+    const res = run(LOG, { args: ['summary', '--log', bad], env });
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /^review log: --log /);
+  }
+});
+
 test('an unwritable data dir gives one plain error line, not a stack trace', () => {
   const home = tempDir();
   const blocker = join(home, 'not-a-dir');

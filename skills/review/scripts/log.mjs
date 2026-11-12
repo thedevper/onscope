@@ -1,9 +1,12 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome"}, ...]
-//   summary [--since <date>]            prints {"reviews", "checks": {check: {<each outcome>, real, kinds}}}
+//   summary [--since <date>] [--log <file or folder>]...
+//                                       prints {"reviews", "checks": {check: {<each outcome>, real, kinds}}}
+//     --log, repeatable: read these logs instead of this machine's; a folder means its own
+//     review-log.jsonl and each subfolder's (one per machine). A line found in two files counts once.
 // Checks, outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
@@ -48,7 +51,7 @@ let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' } },
+    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, log: { type: 'string', multiple: true } },
   });
 } catch (err) {
   fail(err.message);
@@ -128,6 +131,33 @@ function add() {
   console.log(`review log: ${rows.length} finding(s) written to ${file}`);
 }
 
+// The logs summary reads: each --log file; each --log folder's own review-log.jsonl and its
+// subfolders' (one level, so a broad or looping tree is never walked); or, with none given, this
+// machine's log (absent: none yet). A --log path that is missing or not a file or folder is an error.
+function logFiles() {
+  if (!values.log) return existsSync(file) ? [file] : [];
+  const isFile = (f) => {
+    try {
+      return statSync(f).isFile(); // an unreadable subfolder is skipped, not an error
+    } catch {
+      return false;
+    }
+  };
+  return values.log.flatMap((p) => {
+    let found;
+    try {
+      const st = statSync(p);
+      if (st.isFile()) return [p];
+      if (!st.isDirectory()) fail(`--log ${p}: not a file or folder`);
+      found = ['.', ...readdirSync(p)].map((d) => join(p, d, 'review-log.jsonl')).filter(isFile);
+    } catch (err) {
+      fail(`--log ${p}: ${err.code === 'ENOENT' ? 'no such file or folder' : err.code || err.message}`);
+    }
+    if (!found.length) fail(`--log ${p}: no review-log.jsonl in this folder`);
+    return found;
+  });
+}
+
 function summary() {
   // A date alone (YYYY, YYYY-MM or YYYY-MM-DD) means local midnight; new Date('2026-11-01') is UTC.
   const ymd = /^(\d{4})(?:-(\d\d))?(?:-(\d\d))?$/.exec(values.since ?? '');
@@ -139,8 +169,21 @@ function summary() {
   const reviews = new Set();
   const counts = () => Object.fromEntries([...OUTCOMES, 'real'].map((o) => [o, 0]));
   const checks = Object.create(null); // a check named 'constructor' or '__proto__' is a plain key
-  const text = existsSync(file) ? readFileSync(file, 'utf8') : '';
-  for (const line of text.split('\n')) {
+  // A line counts as often as it appears in the one file holding it most: a row copied into two
+  // machines' logs counts once, while two equal findings of one review in one log still count twice.
+  const most = new Map();
+  for (const f of logFiles()) {
+    const here = new Map();
+    let text;
+    try {
+      text = readFileSync(f, 'utf8');
+    } catch (err) {
+      fail(`could not read ${f}: ${err.code || err.message}`);
+    }
+    for (const line of text.split('\n').map((l) => l.trim())) here.set(line, (here.get(line) ?? 0) + 1);
+    for (const [line, n] of here) most.set(line, Math.max(n, most.get(line) ?? 0));
+  }
+  for (const line of [...most].flatMap(([l, n]) => Array(n).fill(l))) {
     let r;
     try {
       r = JSON.parse(line);
@@ -168,4 +211,4 @@ function summary() {
 
 if (positionals[0] === 'add') add();
 else if (positionals[0] === 'summary') summary();
-else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>]');
+else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>] [--log <file or folder>]...');
