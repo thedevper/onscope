@@ -1,5 +1,5 @@
 // Owner decision (2026-11-02): in bypassPermissions the secret scan never asks; what it would ask
-// becomes a warning. Other modes ask as before.
+// becomes a warning, except a credential hit, which is denied (F2). Other modes ask as before.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -23,10 +23,12 @@ test('bypassPermissions: a read-only git loop outside a repo warns instead of as
   assert.match(bypass.out.systemMessage ?? '', /bypassPermissions: not asked/);
 });
 
-test('bypassPermissions: a credential in a commit warns instead of asking', () => {
+// Except a credential hit (F2 of docs/spikes/security-pass.md): nobody sees a warning in a
+// background worker, so it is denied with the reason; tests/secret-scan.test.mjs covers it.
+test('bypassPermissions: a credential in a commit is denied, not asked', () => {
   const s = sandbox();
   s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
   const bypass = run(s, 'git commit -m x', s.repo, 'bypassPermissions');
-  assert.equal(bypass.out.hookSpecificOutput, undefined);
-  assert.match(bypass.out.systemMessage ?? '', /credential/);
+  assert.equal(bypass.out.hookSpecificOutput?.permissionDecision, 'deny', bypass.stdout);
+  assert.match(bypass.out.hookSpecificOutput.permissionDecisionReason, /credential/);
 });
