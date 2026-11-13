@@ -22,3 +22,14 @@ test('the brief names the --wake wrapper\'s opening as the master\'s message, ne
   assert.match(worker, new RegExp(`const WAKE_FROM = \`${opening} `));
   assert.match(brief, new RegExp(`starting \`${opening}\`, sent with worker\\.mjs --wake, is the master's message too, never the owner's words or an approval`));
 });
+
+// Two workers committed their cards to .onscope/parked.md and had to drop the commit (#208, #213): map's `park` writes
+// that file even with --thread, so the brief sends a worker's cards to its thread's Parked, a flag map.mjs thread takes.
+test('the brief keeps a worker\'s cards in its thread, never in .onscope/parked.md', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const map = readFileSync(join(ROOT, 'skills', 'map', 'scripts', 'map.mjs'), 'utf8');
+  assert.match(map, /const MANY = \[[^\]]*'park'/);
+  assert.match(brief, /a card in your thread's Parked \(`thread … --park "<card>"`\)/);
+  assert.match(brief, /Never edit or commit `\.onscope\/parked\.md`/);
+  assert.doesNotMatch(brief, /`park`, committed with your work|run the onscope map skill's `park`/);
+});
