@@ -1,0 +1,416 @@
+// PreToolUse hook on Bash: commands that send local files or commits out through gh, curl or wget,
+// which the secret scan (git commit/push only) never sees. Before such a send it scans the local
+// files the command names for credential shapes, treats `gh repo create … --push` as a push (the
+// history is scanned and the push switch applies), and asks when the target is not the owner's own
+// repo (rule 2). A credential hit in bypassPermissions is a deny with the reason, so the model reads
+// it; any other ask there only warns. Other commands get no output.
+//
+// The shapes: gh repo create --push; gh gist create; gh api writes (-X POST/PUT/PATCH/DELETE, or
+// fields without -X GET); gh issue|pr comment|create|edit|review (with --body-file / -F scanned);
+// gh release create|upload (the assets); curl with -d/--data*/--json/-F/--form/-T, -H @file,
+// --url-query, --expand-*, --variable and -K (a proxy or --connect-to/--resolve is never loopback);
+// wget with --post-*/--body-*. Inside sh -c, bash -lc
+// and eval the string is read as a command line; a node -e (or other interpreter) code string that
+// names gh, curl or wget cannot be read, so every file the line names is scanned and the send asks.
+// The scan and the switch readers are the secret scan's own (scripts/secret-scan.mjs, safety.mjs).
+// The prefix rules (SHELLS, INTERP, WRAPPERS, unwrap) mirror the secret scan's; change both.
+// Any error on an egress command exits 2, which blocks that call.
+import { readFileSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readJson, readStdin } from './lib/io.mjs';
+import { home, real, settingsPath } from './lib/paths.mjs';
+import { shellWords } from './shell-words.mjs';
+
+// Every Bash call starts this hook, so the scan's modules load only for a line naming gh, curl or wget.
+let findInDiff, spawnSync, GIT_SAFE, safety;
+async function load() {
+  ({ findInDiff } = await import('./secret-scan.mjs'));
+  ({ spawnSync } = await import('node:child_process'));
+  ({ GIT_SAFE } = await import('./safety-lines.mjs'));
+  safety = await import('./safety.mjs');
+}
+
+const EGRESS_WORD = /(^|[^\w.-])(gh|curl|wget)([^\w.-]|$)/;
+const FILE_MAX = 1024 * 1024;
+const LOG_MAX = 32 * 1024 * 1024;
+const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/;
+const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
+const WRAPPERS = { command: null, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/, rtk: null, xcrun: /^--(sdk|toolchain|log)$/ };
+// Programs that run another command named in their arguments.
+const RUNNERS = /^(xargs|find|parallel|watch)$/;
+// Shell words that may come before a command in a segment (`then curl …`, `! gh …`).
+const KEYWORDS = /^(if|then|elif|else|do|while|until|!|time)$/;
+const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0)$/i;
+const expandHome = (p) => p.replace(/^~(?=\/|$)/, home());
+// owner/repo from `owner/repo` or a github.com URL, lowercased.
+const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\.git$/, '').toLowerCase();
+
+// Strip ( { ) } and the known wrappers with their flags, collecting GH_REPO set on the line; null
+// (uncertain) when a wrapper flag is unknown, as the secret scan does (env -S, a flag with a value).
+function unwrap(words, env) {
+  const w = words.map((x) => ({ ...x }));
+  while (w.length && (/^[({]+$/.test(w[0].t) || (KEYWORDS.test(w[0].t) && !w[0].dyn))) w.shift();
+  if (w[0]) w[0].t = w[0].t.replace(/^[({]+/, '');
+  while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop();
+  if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '');
+  const assign = (t) => {
+    const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(t);
+    if (m?.[1] === 'GH_REPO') env.GH_REPO = m[2];
+    if (/_proxy$/i.test(m?.[1] ?? '')) env.proxy = true;
+    return m;
+  };
+  for (;;) {
+    const a = w[0]?.t ?? '';
+    if (assign(a)) w.shift();
+    else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
+      if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return [];
+      w.shift();
+      if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
+      while (w[0]?.t.startsWith('-') || (a === 'env' && /^[A-Za-z_]\w*=/.test(w[0]?.t ?? ''))) {
+        const f = w.shift();
+        if (a === 'env' && assign(f.t)) continue;
+        if (WRAPPERS[a]?.test(f.t)) w.shift();
+        else if (!/^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || (a === 'env' && f.t !== '-i' && f.t !== '--')) return null;
+      }
+      if (a === 'timeout') w.shift();
+    } else return w;
+  }
+}
+
+// Flags of each program that take a value as the next word (attached forms are split below).
+const GH_VALUE = {
+  api: /^(-X|--method|-f|--raw-field|-F|--field|-H|--header|--input|-q|--jq|-t|--template|--hostname|--cache|-p|--preview)$/,
+  gist: /^(-d|--desc|-f|--filename|-a|--add)$/,
+  repo: /^(-d|--description|-s|--source|-r|--remote|-g|--gitignore|-l|--license|-t|--team|-p|--template|-h|--homepage)$/,
+  release: /^(-R|--repo|-t|--title|-n|--notes|-F|--notes-file|--target|--discussion-category|--notes-start-tag)$/,
+  item: /^(-R|--repo|-b|--body|-F|--body-file|-t|--title|-B|--base|-H|--head|-a|--assignee|-l|--label|-m|--milestone|-r|--reviewer|-T|--template|-p|--project|--add-[a-z]+|--remove-[a-z]+)$/,
+};
+const CURL_VALUE = /^(-d|--data|--data-ascii|--data-binary|--data-raw|--data-urlencode|--json|-F|--form|--form-string|-T|--upload-file|-X|--request|-H|--header|-o|--output|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-x|--proxy|-m|--max-time|--connect-timeout|-w|--write-out|-K|--config|--url|-r|--range|-E|--cert|--key|--cacert|--resolve|--retry|-C|--continue-at|-Y|-y|--limit-rate|--interface|--oauth2-bearer|--connect-to|--preproxy|--socks4|--socks4a|--socks5|--socks5-hostname|--doh-url|--url-query|--expand-[\w-]+|--variable)$/;
+const WGET_VALUE = /^(-O|--output-document|-o|--output-file|-P|--directory-prefix|-U|--user-agent|--header|--method|--user|--password|-t|--tries|-T|--timeout|-e|--execute|--post-data|--post-file|--body-data|--body-file)$/;
+
+// [flag, value] pairs and positionals. `--x=v` splits; a short bundle (`-sSd@f`, `-Xv`) gives each
+// letter as a flag until one that takes a value, which takes the rest or the next word.
+function parse(args, valued) {
+  const flags = [];
+  const pos = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    const eq = /^(--[\w-]+)=(.*)$/s.exec(a.t);
+    if (eq) flags.push([eq[1], { ...a, t: eq[2] }]);
+    else if (/^-[A-Za-z]./.test(a.t)) {
+      for (let i = 1; i < a.t.length; i++) {
+        const f = `-${a.t[i]}`;
+        if (!valued.test(f)) flags.push([f, null]);
+        else {
+          flags.push([f, i + 1 < a.t.length ? { ...a, t: a.t.slice(i + 1) } : (args[++k] ?? { t: '', dyn: true })]);
+          break;
+        }
+      }
+    } else if (valued.test(a.t)) flags.push([a.t, args[++k] ?? { t: '', dyn: true }]);
+    else if (a.t.startsWith('-') && a.t !== '-') flags.push([a.t, null]);
+    else pos.push(a);
+  }
+  const get = (re) => flags.filter(([f]) => re.test(f)).map(([, v]) => v);
+  return { flags, pos, get, has: (re) => get(re).length > 0 };
+}
+
+// One send: { what, target, files: [word], stdin, dynData, uncertain, cwd } and how its target is
+// judged: own (false: never the owner's), repo (owner/repo or the gh default; null: not a repo),
+// urls (curl/wget), push (the folder gh repo create --push pushes) and dynSource.
+function gh(args, cwd) {
+  const [sub, verb] = [args[0]?.t, args[1]?.t];
+  const rest = args.slice(sub === 'api' ? 1 : 2);
+  if (sub === 'repo' && verb === 'create') {
+    const p = parse(rest, GH_VALUE.repo);
+    if (!p.has(/^--push$/)) return;
+    const src = p.get(/^(-s|--source)$/)[0];
+    return { what: 'gh repo create --push', target: p.pos[0]?.t ?? 'a new repo', files: [], push: resolve(cwd, src?.t ?? '.'), dynSource: Boolean(src?.dyn) };
+  }
+  if (sub === 'gist' && (verb === 'create' || verb === 'new' || verb === 'edit')) {
+    const p = parse(rest, GH_VALUE.gist);
+    const files = [...p.pos.filter((x) => x.t !== '-' && !/^\d+$|^[0-9a-f]{20,}$/.test(x.t)), ...p.get(/^(-a|--add)$/)];
+    return { what: `gh gist ${verb}`, target: 'a gist', own: false, files, stdin: p.pos.some((x) => x.t === '-') || !p.pos.length };
+  }
+  if (sub === 'api') {
+    const p = parse(rest, GH_VALUE.api);
+    const method = (p.get(/^(-X|--method)$/).at(-1)?.t ?? '').toUpperCase();
+    const fields = p.get(/^(-f|--raw-field|-F|--field)$/);
+    const input = p.get(/^--input$/);
+    const endpoint = p.pos[0]?.t ?? '';
+    const typed = p.get(/^(-F|--field)$/).filter((v) => /^[^=]*=@/.test(v.t)).map((v) => ({ ...v, t: v.t.slice(v.t.indexOf('=@') + 2) }));
+    // gh reads -F k=@file and --input for any method; a GET sends them in the query.
+    const read = method === 'GET' || method === 'HEAD' || (!method && !fields.length && !input.length);
+    if (read && !typed.length && !input.length && !/:\/\//.test(endpoint) && !p.has(/^--hostname$/)) return;
+    const files = [...typed, ...input].filter((v) => v.t !== '-');
+    const repo = p.has(/^--hostname$/) ? undefined : /^\/?repos\/([^/]+\/[^/]+)/.exec(endpoint)?.[1];
+    return { what: `gh api ${method || 'POST'} ${endpoint}`, target: repo ?? endpoint, repo: repo ?? null, files, stdin: [...typed, ...input].some((v) => v.t === '-'), dynData: fields.some((v) => v.dyn) };
+  }
+  if (sub === 'release' && (verb === 'create' || verb === 'upload')) {
+    const p = parse(rest, GH_VALUE.release);
+    const assets = p.pos.slice(1).map((v) => ({ ...v, t: v.t.replace(/#.*$/s, '') }));
+    const repo = p.get(/^(-R|--repo)$/).at(-1);
+    return { what: `gh release ${verb}`, target: repo?.t ?? 'this repo', repo: repo ? repoName(repo.t) : undefined, files: [...assets, ...p.get(/^(-F|--notes-file)$/)].filter((v) => v.t !== '-'), dynData: p.get(/^(-n|--notes)$/).some((v) => v.dyn) };
+  }
+  if ((sub === 'issue' || sub === 'pr') && /^(comment|create|new|edit|review)$/.test(verb ?? '')) {
+    const p = parse(rest, GH_VALUE.item);
+    const bodyFiles = p.get(/^(-F|--body-file)$/);
+    const flag = p.get(/^(-R|--repo)$/).at(-1)?.t;
+    const url = p.pos.map((v) => /^(?:https?:\/\/)?github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\//i.exec(v.t)?.[1]).find(Boolean);
+    const repo = url ?? flag;
+    const dynData = p.get(/^(-b|--body|-t|--title)$/).some((v) => v.dyn);
+    return { what: `gh ${sub} ${verb}`, target: repo ?? 'this repo', repo: repo ? repoName(repo) : undefined, files: bodyFiles.filter((v) => v.t !== '-'), stdin: bodyFiles.some((v) => v.t === '-'), dynData };
+  }
+}
+
+function curl(args) {
+  const p = parse(args, CURL_VALUE);
+  const files = [];
+  let stdin = false;
+  const at = (v, rel) => (rel === '-' ? (stdin = true) : files.push({ ...v, t: rel }));
+  for (const v of p.get(/^(-d|--data|--data-ascii|--data-binary|--json)$/)) if (v.t.startsWith('@')) at(v, v.t.slice(1));
+  for (const v of p.get(/^--data-urlencode$/)) if (/^[^=]*@/.test(v.t)) at(v, v.t.slice(v.t.indexOf('@') + 1));
+  for (const v of p.get(/^(-F|--form)$/)) {
+    const m = /^[^=]*=[@<]([^;]*)/.exec(v.t);
+    if (m) at(v, m[1]);
+  }
+  for (const v of p.get(/^(-T|--upload-file)$/)) at(v, v.t === '.' ? '-' : v.t);
+  // Headers, query parts, expanded data and variables read from @file; a config file (-K) can
+  // name more, so the files the line names are scanned too.
+  const headers = p.get(/^(-H|--header)$/).filter((v) => v.t.startsWith('@'));
+  for (const v of [...headers, ...p.get(/^--expand-data$/)]) if (v.t.startsWith('@')) at(v, v.t.slice(1));
+  for (const v of [...p.get(/^--url-query$/), ...p.get(/^--variable$/)]) if (/^[^=]*@/.test(v.t)) at(v, v.t.slice(v.t.indexOf('@') + 1));
+  const config = p.get(/^(-K|--config)$/);
+  for (const v of config) at(v, v.t);
+  const sends = headers.length > 0 || config.length > 0 || p.has(/^(-d|--data|--data-ascii|--data-binary|--data-raw|--data-urlencode|--json|-F|--form|--form-string|-T|--upload-file|--url-query|--expand-data|--variable)$/);
+  if (!sends) return;
+  const redirect = p.has(/^(-x|--proxy|--preproxy|--socks[\w-]*|--connect-to|--resolve|--doh-url)$/);
+  return { what: 'curl upload', urls: [...p.pos, ...p.get(/^--url$/)], files, stdin, redirect, dynData: config.length > 0 || p.flags.some(([, v]) => v?.dyn) };
+}
+
+function wget(args) {
+  const p = parse(args, WGET_VALUE);
+  if (!p.has(/^--(post|body)-(data|file)$/)) return;
+  const files = p.get(/^--(post|body)-file$/);
+  return { what: 'wget upload', redirect: p.has(/^(-e|--execute)$/), urls: p.pos, files: files.filter((v) => v.t !== '-'), stdin: files.some((v) => v.t === '-'), dynData: p.flags.some(([, v]) => v?.dyn) };
+}
+
+const hostOf = (u) => /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/]*@)?(\[[^\]]*\]|[^/:?#]+)/i.exec(u)?.[1] ?? '';
+
+// Every send in a command line, with wrapped lines (sh -c, eval) read recursively.
+export function sends(command, cwd, depth = 0, outer = false) {
+  const out = [];
+  const segs = shellWords(command);
+  const line = outer || segs.some((s) => s.w.some((x) => EGRESS_WORD.test(x.t)) || EGRESS_WORD.test(s.body));
+  let dir = cwd;
+  for (const seg of segs) {
+    const env = {};
+    const w = unwrap(seg.w, env);
+    const uncertain = (why) => out.push({ what: `this command (${why})`, target: 'an unknown target', own: false, files: [], uncertain: true, cwd: dir });
+    if (!w) {
+      if (EGRESS_WORD.test(seg.raw)) uncertain('a wrapper flag it cannot read');
+      continue;
+    }
+    const prog = w[0];
+    if (!prog) continue;
+    const name = basename(prog.t);
+    if (name === 'cd' && w[1] && !w[1].dyn) {
+      dir = resolve(dir, expandHome(w[1].t));
+      continue;
+    }
+    const args = w.slice(1);
+    if (prog.dyn) {
+      if (line) uncertain('its program comes from an expansion');
+      continue;
+    }
+    if (SHELLS.test(name) || name === 'eval') {
+      const code = name === 'eval' ? args.map((a) => a.t).join(' ') : args.find((a, i) => /^-\w*c\w*$/.test(args[i - 1]?.t ?? ''))?.t;
+      if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line));
+      else if ((seg.piped || seg.here) && line) uncertain(`a ${name} fed through a pipe or here-document`);
+      continue;
+    }
+    if (INTERP.test(name)) {
+      if (args.some((a) => EGRESS_WORD.test(a.t))) uncertain(`a ${name} code string that names gh, curl or wget`);
+      continue;
+    }
+    if (RUNNERS.test(name)) {
+      if (args.some((a) => EGRESS_WORD.test(a.t))) uncertain(`${name} runs gh, curl or wget`);
+      continue;
+    }
+    const send = name === 'gh' ? gh(args, dir) : name === 'curl' ? curl(args) : name === 'wget' ? wget(args) : undefined;
+    if (!send) continue;
+    if (send.urls) {
+      const hosts = send.urls.filter((u) => !u.dyn).map((u) => hostOf(u.t)).filter(Boolean);
+      if (hosts.length && hosts.every((h) => LOOPBACK.test(h)) && !send.urls.some((u) => u.dyn) && !send.redirect && !env.proxy) continue;
+      send.target = hosts.length ? [...new Set(hosts)].join(', ') : 'an unknown host';
+      send.own = false;
+    }
+    out.push({ ...send, cwd: dir, ...(env.GH_REPO !== undefined && { ghRepo: env.GH_REPO }) });
+  }
+  return out;
+}
+
+const gitIn = (dir, args, max = LOG_MAX) => {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  const quiet = ['-c', 'log.showSignature=false', '-c', 'gpg.program=false', '-c', 'gpg.ssh.program=false', '-c', 'gpg.x509.program=false'];
+  return spawnSync('git', [...GIT_SAFE, ...quiet, ...args], { cwd: dir, env: { ...env, GIT_TERMINAL_PROMPT: '0' }, encoding: 'utf8', maxBuffer: max, timeout: 15000 });
+};
+
+// owner/repo of a GitHub remote URL, lowercased.
+const slug = (url) => /github\.com[:/]+([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(url ?? '')?.[1].toLowerCase();
+
+// The gh login for github.com from gh's own hosts.yml (no network), or undefined.
+function ghLogin() {
+  const dir = process.env.GH_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home(), '.config'), 'gh');
+  try {
+    const text = readFileSync(join(dir, 'hosts.yml'), 'utf8');
+    const block = /^github\.com:\s*\n((?:[ \t]+.*\n?)*)/m.exec(text)?.[1] ?? '';
+    return /^[ \t]+user:[ \t]*(\S+)/m.exec(block)?.[1].toLowerCase();
+  } catch {}
+}
+
+// The repo gh targets with no -R: GH_REPO, the remote gh resolved as base, else gh's remote order
+// (upstream, github, origin, then the rest); and the origin remote's repo.
+function remoteRepos(dir, ghRepo = process.env.GH_REPO) {
+  const res = gitIn(dir, ['config', '--get-regexp', String.raw`^remote\..*\.(url|gh-resolved)$`]);
+  if (res.error || res.status > 1) return { failed: true };
+  const remotes = {};
+  for (const l of res.stdout?.split('\n') ?? []) {
+    const m = /^remote\.(.+)\.(url|gh-resolved) (.*)$/.exec(l);
+    if (m) (remotes[m[1]] ??= {})[m[2]] = m[3];
+  }
+  const rank = (n) => ['upstream', 'github', 'origin'].indexOf(n) >>> 0;
+  const names = Object.keys(remotes).filter((n) => slug(remotes[n].url)).sort((a, b) => rank(a) - rank(b));
+  const base = names.find((n) => remotes[n]['gh-resolved'] === 'base') ?? names[0];
+  const env = ghRepo && repoName(ghRepo);
+  return { dflt: env || (base ? slug(remotes[base].url) : undefined), origin: slug(remotes.origin?.url) };
+}
+
+// The owner's own repo: the cwd repo's origin, or one the gh login owns. A gh api endpoint outside
+// repos/ is never the owner's repo; with no repo to resolve, gh itself fails, so nothing is sent.
+function isOwn(send) {
+  if (send.own !== undefined) return send.own;
+  if (send.repo === null) return false;
+  const { dflt, origin, failed } = remoteRepos(send.cwd, send.ghRepo);
+  if (failed) return false;
+  const target = !send.repo || send.repo.toLowerCase() === '{owner}/{repo}' ? dflt : send.repo.toLowerCase();
+  if (!target) return true;
+  send.target = target;
+  const login = ghLogin();
+  return target === origin || (login !== undefined && target.split('/')[0] === login);
+}
+
+// The lines of a text as a one-file diff, so the secret scan's own reader judges them.
+const asDiff = (name, text) => `diff --git a/x b/x\n+++ b/${name}\n@@ -0,0 +1 @@\n${text.split('\n').map((l) => `+${l}`).join('\n')}`;
+
+function scanFile(path, shown, found, unscannable) {
+  let st;
+  try {
+    st = statSync(path);
+  } catch {
+    return unscannable.push(`${shown} (not found)`);
+  }
+  if (st.isDirectory()) return unscannable.push(`${shown} (a folder)`);
+  if (!st.isFile()) return unscannable.push(`${shown} (not a regular file)`);
+  if (st.size > FILE_MAX) return unscannable.push(`${shown} (too large)`);
+  const text = readFileSync(path, 'utf8');
+  if (text.includes('\0')) return unscannable.push(`${shown} (binary)`);
+  found.push(...findInDiff(asDiff(shown, text)));
+}
+
+// Local files any word of the line names, for sends whose data the scan cannot see directly.
+function lineFiles(command, cwd) {
+  const seen = new Set();
+  for (const m of command.matchAll(/[^\s'"<>|;&()`$=@,[\]{}]+/g)) {
+    const p = resolve(cwd, expandHome(m[0]));
+    try {
+      if (statSync(p).isFile()) seen.add(m[0]);
+    } catch {}
+  }
+  return [...seen];
+}
+
+async function main(input) {
+  const command = input.tool_input?.command;
+  if (typeof command !== 'string' || !EGRESS_WORD.test(command)) return;
+  const cwd = input.cwd || process.cwd();
+  const list = sends(command, cwd);
+  if (!list.length) return;
+  await load();
+  const { defaults, effective, readSafety, scopesFor } = safety;
+  let settings = {};
+  try {
+    settings = readJson(settingsPath()) ?? {};
+  } catch {}
+  const state = readSafety();
+  const defs = defaults(settings);
+  const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
+  const credentials = [];
+  const warnings = [];
+  const asks = [];
+  const inLine = findInDiff(asDiff('the command', command)).length ? ['the command itself'] : [];
+  for (const send of list) {
+    const dir = send.push ?? send.cwd;
+    const scopes = scopesFor(dir, {}, state);
+    const sw = effective(state, 'secret-scan', scopes, defs);
+    const own = Boolean(send.push) || isOwn(send);
+    if (sw.value !== 'off') {
+      const found = [...inLine];
+      const unscannable = [];
+      for (const f of send.files) {
+        if (f.dyn) unscannable.push(`a file named by an expansion (${f.t || '$…'})`);
+        else scanFile(resolve(send.cwd, f.t), f.t, found, unscannable);
+      }
+      if (send.uncertain || send.stdin || send.dynData) for (const f of lineFiles(command, send.cwd)) scanFile(resolve(send.cwd, f), f, found, unscannable);
+      if (send.push) {
+        if (send.dynSource) unscannable.push('a source folder named by an expansion');
+        else {
+          const log = gitIn(send.push, ['log', '-p', '--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0', '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', 'HEAD']);
+          if (log.error?.code === 'ENOBUFS') unscannable.push('the history (too large)');
+          else if (log.error) throw log.error;
+          else if (log.status === 0) found.push(...findInDiff(log.stdout));
+        }
+      }
+      const uniq = [...new Set(found)];
+      if (uniq.length) {
+        const text = `onscope egress scan: ${send.what} would send what looks like a credential at ${uniq.slice(0, 10).join(', ')}${uniq.length > 10 ? ` and ${uniq.length - 10} more` : ''} to ${send.target}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
+        (sw.value === 'auto' ? warnings : credentials).push(text);
+      }
+      if (unscannable.length) asks.push(`onscope egress scan: ${send.what} would send files it cannot scan: ${unscannable.slice(0, 10).join(', ')}. Approve only if you know they hold no credentials.`);
+    }
+    if (send.push) {
+      const line = effective(state, 'push', scopes, defs);
+      if (line.value === 'ask') asks.push(`onscope: gh repo create --push pushes this repo's history (push = ask ${where(line)}). The owner can say "don't ask about push in this repo" to switch it.`);
+    } else if (!own) {
+      asks.push(`onscope: ${send.what} sends to ${send.target}, which is not the owner's own repo (rule 2: ask before sending outside). Approve only if this send is meant.`);
+    }
+  }
+  const bypass = input.permission_mode === 'bypassPermissions';
+  const reasons = [...credentials, ...asks].join('\n');
+  const pre = (decision, tail = '') => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reasons + tail } });
+  // The secret scan's words (#223): nobody can approve a deny in bypass, and the switches are the owner's.
+  const DENY_TAIL = "\n(bypassPermissions: denied, since nobody would see a warning. Nobody can approve it from here, and the safety switches are the owner's alone: never change them yourself. If it is not a secret, tell the owner.)";
+  let out;
+  // The secret scan's bypass rule: a credential is a deny Claude reads; any other ask only warns.
+  if (bypass && credentials.length) out = pre('deny', DENY_TAIL);
+  else if (bypass && asks.length) out = { systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` };
+  else if (reasons) out = pre('ask');
+  else if (warnings.length) out = { systemMessage: `${warnings.join('\n')} (secret-scan = auto: not asked)` };
+  if (out?.hookSpecificOutput && warnings.length) out.systemMessage = warnings.join('\n');
+  if (out) console.log(JSON.stringify(out));
+}
+
+// The hook runs this file; a test imports sends() without it reading stdin.
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  let input = {};
+  try {
+    input = await readStdin();
+    await main(input);
+  } catch (err) {
+    // Only a line that names gh, curl or wget is blocked; every other command goes on.
+    if (typeof input?.tool_input?.command === 'string' && !EGRESS_WORD.test(input.tool_input.command)) process.exit(0);
+    // Exit 2 blocks the call, and Claude reads the reason: an unscanned send never slips through.
+    console.error(`onscope egress scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this send is blocked. The owner can say "turn the secret scan off in this repo" to bypass the scan.`);
+    process.exit(2);
+  }
+}

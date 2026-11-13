@@ -50,6 +50,7 @@ const row = (id, what, budget, now, ok) => rows.push([id, what, budget, now, ok 
 const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/rules.md')) : 0;
 // B2 raised from 4,000 and B4 from 8 by the owner on 2026-11-03 (one hook more for SubagentStart); B2 lowered to 6,000 in 0.2.2 after the Level 3 rules cut (5,918 chars, rounded up to the next 500).
 // B4 raised from 9 to 10: approved by the owner in the master pane 2026-11-06 (thread core-links-cut; card D2 step 1: the master's own SessionStart entry; the design's split is core 8 + master 2).
+// B4 raised from 10 / 2 to 11 / 3: approved by the owner 2026-11-13 (thread egress-gate): the F1 egress gate (scripts/egress-scan.mjs) is a third blocking PreToolUse Bash hook.
 row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
@@ -158,7 +159,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 10 / ≤ 2', `${handlers} / ${blocking}`, handlers <= 10 && blocking <= 2);
+row('B4', 'hooks (entries / blocking)', '≤ 11 / ≤ 3', `${handlers} / ${blocking}`, handlers <= 11 && blocking <= 3);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);

@@ -27,13 +27,14 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 10 planned entries', () => {
+test('hooks.json holds the 11 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
       'PermissionRequest:scripts/broker.mjs',
       'PostToolUse:scripts/journal.mjs',
       'PreCompact:scripts/journal.mjs',
+      'PreToolUse:scripts/egress-scan.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
       'SessionEnd:scripts/journal.mjs',
       'SessionStart:scripts/session-start.mjs',
@@ -54,12 +55,16 @@ test('the mods load from one hooks module that exists', () => {
   assert.ok(existsSync(join(ROOT, 'hooks', manifest.modules[0])));
 });
 
-test('journal entries are async; secret-scan and the broker are the only sync tool hooks', () => {
+test('journal entries are async; secret-scan, egress-scan and the broker are the only sync tool hooks', () => {
   for (const h of handlers.filter((x) => script(x) === 'scripts/journal.mjs')) assert.equal(h.async, true, h.event);
-  const scan = handlers.find((h) => h.event === 'PreToolUse');
+  const scan = handlers.find((h) => script(h) === 'scripts/secret-scan.mjs');
   assert.equal(scan.matcher, 'Bash');
   const { event, matcher, ...entry } = scan;
   assert.deepEqual(entry, SECRET_SCAN, 'only the blocking sh wrapper is accepted');
+  // The egress scan blocks by its own exit 2 on an egress line; with no node it does not block every command.
+  const egress = handlers.find((h) => script(h) === 'scripts/egress-scan.mjs');
+  assert.equal(egress.matcher, 'Bash');
+  assert.equal(egress.async, undefined);
   const broker = handlers.find((h) => h.event === 'PermissionRequest');
   assert.equal(broker.matcher, '*');
   assert.equal(broker.timeout, 610);
