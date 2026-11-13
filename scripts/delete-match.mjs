@@ -169,12 +169,33 @@ function form(c, whole) {
   }
   if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
   if (INTERP.test(name)) {
-    // A string in the code counts when it reads as a shell delete. A program name built at run time in it counts
-    // only when the code hands strings to a shell (system, exec, spawn, popen, subprocess): elsewhere a JavaScript
-    // template `${a}b` is no shell line.
+    // A string in the code is read as a shell line in the context of the whole command only when the code hands
+    // strings to a shell (system, exec, spawn, popen, subprocess). Elsewhere a string counts only when it is a
+    // delete by itself, read alone and with something to delete ('rm -rf x', `rm a`): a "?" default, a JavaScript
+    // template `${a}b` or the word 'rm' as data is no shell line (2026-11-12: a read-only python3 here-document
+    // counting JSON lines was denied). A name built at run time counts when the string itself names a delete
+    // ('c=rm; ${c:-x} -rf b'), and an rm a wrapper feeds (xargs rm) needs no path of its own.
+    const names = (s) => s.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f)))
+    const alone = (s) => commands(s).some(d => {
+      const r = form(d, s)
+      if (!r || r === COMPOSED) return r === COMPOSED && names(s)
+      const { w, wrapped } = bare(d.w)
+      return wrapped || !FIELD_NAME.test(base(w[0]?.t ?? '')) || w.slice(1).some(x => !x.t.startsWith('-'))
+    })
+    // A delete's name, alone or with flags ('rm', '/bin/rm', 'rm -rf '), that the code puts together with more: the
+    // first of a list of strings, an argv for a process call SHELL_OUT does not name (create_subprocess_exec,
+    // posix_spawnp, Open3.capture2e, proc_open, perl open '-|'), or a piece joined with + or kept in a variable.
+    const piece = (x, before, after) => {
+      const [head, ...flags] = x.trim().split(/\s+/)
+      return FIELD_NAME.test(base(head)) && flags.every(f => f.startsWith('-')) && (/^\s*[,\]+]/.test(after) || /(\+|[^=!<>]=)\s*$/.test(before))
+    }
     const deletes = (s) => {
       const strict = SHELL_OUT.test(s)
-      return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => (strict ? deleteForm : readsDelete)(m[1] ?? m[2] ?? m[3] ?? '', whole))
+      return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
+        const x = m[1] ?? m[2] ?? m[3] ?? ''
+        if (strict) return deleteForm(x, whole)
+        return alone(x) || piece(x, s.slice(0, m.index), s.slice(m.index + m[0].length))
+      })
     }
     // Code read from stdin: no script file (a positional word with a script's extension, not a flag's value)
     // before a bare -, or none at all (python3 - x.py, node -r ./setup.js -, python3 -W ignore <<EOF); a pipe
@@ -219,7 +240,7 @@ function form(c, whole) {
 }
 
 const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).find(Boolean)
-// Whether a text that may be run (a string in code, a word a $ program may get) reads as a delete. A program name
+// Whether a text that may be run (a word a $ program may get, a here body) reads as a delete. A program name
 // built at run time in it does not count by itself, since in prose or code it is no program (`${name}: ${value}`);
 // it counts by the old rule, when the line names a delete (os.system('c=rm; ${c:-x} -rf b'), review 2026-11-10).
 const readsDelete = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).some(r => r && (r !== COMPOSED || namesDelete(whole)))

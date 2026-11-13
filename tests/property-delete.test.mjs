@@ -432,3 +432,39 @@ test('review of the five holes: shell-out strings, a $ shell, nested replace str
     assert.equal(verdict(text), 'pass', text);
   }
 });
+
+// 2026-11-12: a read-only `python3 -I - <<'EOF'` that counted JSON lines was denied as "a python3 here-document that
+// deletes": every quoted string of the body was read as a shell line, with the whole command line as its context.
+test('a read-only interpreter here-document passes; one that deletes is still denied', () => {
+  const doc = (code) => `python3 -I - <<'EOF'\n${code}\nEOF`;
+  const reads = [
+    // A "?" default read as a glob program, then c[k] in the body read as one too.
+    'import json\nc = {}\nfor line in open(\'/tmp/review.jsonl\'):\n    e = json.loads(line)\n    k = e.get("event", "?")\n    c[k] = c.get(k, 0) + 1\nprint(c)',
+    // The word rm as data, not as a command with something to delete.
+    "import json\nn = 0\nfor l in open('a.jsonl'):\n    d = json.loads(l)\n    if 'rm' in d.get('command', ''): n += 1\nprint(n)",
+    "import json\nn = 0\nfor l in open('a.jsonl'):\n    d = json.loads(l)\n    if d['input']['command'].startswith('rm '): n += 1\nprint(n)",
+  ];
+  for (const code of reads) assert.equal(verdict(doc(code)), 'pass', code);
+  const deletes = [
+    "import os\nos.remove('a')",
+    "import shutil\nshutil.rmtree('b')",
+    "import subprocess\nsubprocess.run(['rm', '-rf', 'x'])",
+    "import os\nos.system('rm -rf x')",
+    // No shell-out word, but the string is a delete command by itself.
+    "import os\ngetattr(os, 'sys' + 'tem')('rm -rf x')",
+    // An argv for a process call SHELL_OUT does not name (review of this fix: each deleted and passed).
+    "import asyncio\nasyncio.run(asyncio.create_subprocess_exec('rm', '-rf', 'build'))",
+    "import os\nos.posix_spawnp('rm', ['rm', '-rf', 'build'], os.environ)",
+    "from plumbum import local\nlocal['rm']['-rf', 'build']()",
+    // A delete put together from pieces, fed by xargs, or with a name built from the string's own rm.
+    "import os\ngetattr(os, 'sys' + 'tem')('rm' + ' -rf x')",
+    "import os\nc = 'rm'\ngetattr(os, 'sys' + 'tem')(c + ' -rf x')",
+    "import os\ngetattr(os, 'sys' + 'tem')(' '.join(['rm', '-rf', 'x']))",
+    "import os\ngetattr(os, 'sys' + 'tem')('find . | xargs rm')",
+    "import os\ngetattr(os, 'sys' + 'tem')('c=rm; ${c:-x} -rf b')",
+  ];
+  for (const code of deletes) assert.equal(verdict(doc(code)), 'deny', code);
+  for (const text of [`ruby -e "require 'open3'; Open3.capture2e('rm', '-rf', 'build')"`, `perl -e "open(my \\$f, '-|', 'rm', '-rf', 'build')"`, `php -r "proc_open(['/bin/rm','-rf','build'], [], \\$p);"`]) {
+    assert.equal(verdict(text), 'deny', text);
+  }
+});
