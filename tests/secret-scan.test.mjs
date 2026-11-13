@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
-import { git, runEntry, sandbox } from './secret-scan-helpers.mjs';
+import { git, sandbox } from './secret-scan-helpers.mjs';
 
 // Credential shapes are built at run time, so this file itself never holds one.
 const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
@@ -292,62 +292,4 @@ test('a commit in a repo with no commits yet is scanned', () => {
   assert.match(res.stdout, /k\.txt:1/);
   const push = run('scripts/secret-scan.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'c'), }, input: JSON.stringify({ cwd: repo, tool_input: { command: 'git push origin main' } }) });
   assert.equal(push.code, 0, push.stderr);
-});
-
-// F2 of docs/spikes/security-pass.md: a background worker in bypassPermissions never sees a
-// systemMessage, so a credential hit is a deny whose reason Claude reads. A switch ask stays silent
-// (owner decision 2026-11-02), and so does the "could not run" line.
-const bypass = (s, command, cwd = s.repo) => {
-  const res = runEntry({ env: s.env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command } }) });
-  const out = res.code === 0 && res.stdout.trim() ? JSON.parse(res.stdout) : {};
-  return { ...res, out, decision: out.hookSpecificOutput?.permissionDecision, reason: out.hookSpecificOutput?.permissionDecisionReason ?? '' };
-};
-
-test('bypassPermissions: a credential hit on commit or push is a deny with the reason, never echoed', () => {
-  const s = pushed();
-  s.stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
-  const commit = bypass(s, 'git commit -m deploy');
-  assert.equal(commit.decision, 'deny', commit.stdout);
-  assert.match(commit.reason, /credential at deploy\.sh:1/);
-  assert.ok(!commit.stdout.includes(AWS), 'the secret must not be echoed');
-  git(s.repo, 'commit', '-q', '-m', 'deploy');
-  const push = bypass(s, 'git push origin HEAD:main');
-  assert.equal(push.decision, 'deny', push.stdout);
-  assert.match(push.reason, /credential at deploy\.sh:1/);
-  assert.doesNotMatch(push.reason, /push asks first/, 'the switch ask is not part of the deny');
-});
-
-test('bypassPermissions: a credential found before the scan runs out of time is still a deny', () => {
-  const s = sandbox();
-  s.stage('config.js', `const key = "${AWS}";\n`);
-  const slow = join(s.home, 'slowrepo');
-  mkdirSync(slow);
-  git(slow, 'init', '-q');
-  const bin = join(s.home, 'bin');
-  mkdirSync(bin);
-  const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$(pwd)" in *slowrepo*) sleep 3 ;; esac\nexec ${real} "$@"\n`);
-  chmodSync(join(bin, 'git'), 0o755);
-  const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: s.repo, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command: `git commit -m x && git -C ${slow} commit -m y` } });
-  const res = runEntry({ env: { ...s.env, ONSCOPE_SCAN_BUDGET_MS: '2000' }, PATH: `${bin}:${process.env.PATH}`, input });
-  assert.equal(res.code, 0, res.stderr);
-  const out = JSON.parse(res.stdout);
-  assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', res.stdout);
-  assert.match(out.hookSpecificOutput.permissionDecisionReason, /credential at config\.js:1[\s\S]*ran out of time/);
-});
-
-test('bypassPermissions: a switch ask or a scan that could not run stays a silent systemMessage; an auto credential stays a warning', () => {
-  const s = pushed();
-  const push = bypass(s, 'git push origin HEAD:main');
-  assert.equal(push.decision, undefined, push.stdout);
-  assert.match(push.out.systemMessage, /push asks first.*bypassPermissions: not asked/);
-  const auto = sandbox({ safety: () => ({ global: { 'secret-scan': 'auto' } }) });
-  auto.stage('c.js', `${AWS}\n`);
-  const warned = bypass(auto, 'git commit -m x');
-  assert.equal(warned.decision, undefined, warned.stdout);
-  assert.match(warned.out.systemMessage, /c\.js:1/);
-  const gone = bypass(s, `GIT_DIR=${join(s.home, 'none')}/.git git commit -m x`, s.home);
-  assert.equal(gone.code, 0, gone.stderr);
-  assert.equal(gone.decision, undefined);
-  assert.match(gone.out.systemMessage, /^onscope secret scan could not run \(.+\); not blocked in bypassPermissions\.$/);
 });

@@ -44,6 +44,8 @@ import { installedRoot, writeShims } from './shim.mjs';
 import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
+import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
+import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -679,13 +681,34 @@ const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? 
 // recorded plugin or node path dies at an upgrade. With no node on the session's PATH (a version manager set up only
 // in interactive shells) or no copy, a small sh step blocks any prompt naming a cross-session message and passes the
 // rest, so the owner's answers still arrive; a guard that crashes blocks the prompt (onFailure).
-const workerSettings = join(D, 'worker-settings.json');
+// Sandboxed unless the owner's sandbox switch is off for this repo (owner 2026-11-13: every worker, as a trial; the
+// settings are in lib/sandbox.mjs). The switch is read as safety.mjs reads it, so an off without the owner's yes mark
+// counts as ask, and one that cannot be read leaves the sandbox on. Each kind has its own file, shared by every worker
+// of that kind (nothing in it names a repo), so a start never changes the file a running worker of the other kind
+// reads at a wake. A switch change applies from the next start.
+const sandboxSwitch = (() => {
+  try {
+    const state = readSafety();
+    return effective(state, 'sandbox', scopesFor(repo, {}, state), defaults());
+  } catch (err) {
+    return { value: 'ask', scope: `unread (${String(err.message).split('\n')[0].slice(0, 120)})` };
+  }
+})();
+const sandboxed = sandboxSwitch.value !== 'off';
+const workerSettings = join(D, sandboxed ? 'worker-settings.json' : 'worker-settings-unsandboxed.json');
+const sandboxLine = sandboxed
+  ? ` Sandboxed (the sandbox switch is ${sandboxSwitch.value}, ${sandboxSwitch.scope}): denials are logged to ${join(D, DENIALS_FILE)}.`
+  : ` Not sandboxed: the owner's sandbox switch is off for ${sandboxSwitch.scope}.`;
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
 const peerGuard = join(D, 'peer-guard.mjs');
 const GUARD_SH = `if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; case $(cat) in *cross-session-message*) printf '%s\\n' '{"decision":"block","reason":"onscope: no node on this session PATH (or no peer guard), so a cross-session message was kept from this worker; typed prompts still reach it"}' ;; esac; exit 0`;
 const INBOUND_HOOK = { UserPromptSubmit: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(GUARD_SH)} onscope-peer-guard ${quote(peerGuard)}`, timeout: 10, onFailure: 'block' }] }] };
-const WORKER_SETTINGS = { ...(masterBypass ? {} : { crossSessionInbound: 'accept' }), hooks: INBOUND_HOOK };
+const WORKER_SETTINGS = {
+  ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
+  ...(sandboxed ? workerSandbox({ data: D, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {}),
+  hooks: { ...INBOUND_HOOK, ...(sandboxed ? denialHooks(D) : {}) },
+};
 const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
@@ -725,8 +748,13 @@ if (o['dry-run']) {
 // once (the trust check above runs first). The master's own variables are left out of its environment: a worker
 // must never read as a master (ONSCOPE_MASTER) or as inside the master's cmux surface.
 function startBackground() {
-  copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), `${peerGuard}.${process.pid}`);
-  renameSync(`${peerGuard}.${process.pid}`, peerGuard); // a running worker's hook never reads it half-written
+  // Written beside, then renamed over: a running worker's hook never reads one half-written.
+  const install = (from, to) => {
+    copyFileSync(from, `${to}.${process.pid}`);
+    renameSync(`${to}.${process.pid}`, to);
+  };
+  install(join(ROOT, 'scripts', 'peer-guard.mjs'), peerGuard);
+  install(join(ROOT, 'skills', 'master', 'scripts', 'lib', LOG_SCRIPT), join(D, LOG_SCRIPT));
   writeJsonAtomic(workerSettings, WORKER_SETTINGS);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
   const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env, encoding: 'utf8', timeout: 60000 });
@@ -879,7 +907,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${linked}${oldTerminal}\n`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${sandboxLine}${linked}${oldTerminal}\n`);
 } catch (err) {
   try {
     drop();

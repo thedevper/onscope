@@ -54,15 +54,6 @@ const BUDGET = Number(process.env.ONSCOPE_SCAN_BUDGET_MS) || 20000;
 const deadline = Date.now() + BUDGET;
 class OutOfTime extends Error {}
 
-// Credential hits of this run (secret-scan = ask), kept outside main so a later OutOfTime or error
-// cannot drop them. In bypassPermissions nobody sees a systemMessage in a background worker, so a
-// hit is a deny whose reason Claude reads (F2 of docs/spikes/security-pass.md).
-const credentials = [];
-function denyCredentials(more) {
-  const reason = [...credentials, more, '(bypassPermissions: denied, since nobody would see a warning. Nobody can approve it from here, and the safety switches are the owner\'s alone: never change them yourself. If it is not a secret, tell the owner.)'].filter(Boolean).join('\n');
-  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
-}
-
 const BUILTIN = new Set(
   'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' '),
 );
@@ -448,11 +439,7 @@ function main(input) {
       found.unshift(...inLine);
       if (found.length) {
         const text = `onscope secret scan: ${what} would include what looks like a credential at ${found.slice(0, 10).join(', ')}${found.length > 10 ? ` and ${found.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
-        if (sw.value === 'auto') warnings.push(text);
-        else {
-          asks.push(text);
-          credentials.push(text);
-        }
+        (sw.value === 'auto' ? warnings : asks).push(text);
       }
       if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
       if (tooLarge) asks.push(`onscope secret scan: ${what} is too large to scan in full; approve only if you know it holds no credentials.`);
@@ -464,10 +451,8 @@ function main(input) {
     if (line.value === 'ask' && !nativeAsk) asks.push(`onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
   }
   // Owner decision (2026-11-02): bypassPermissions means no prompt from onscope either. What would be
-  // asked is shown as a warning instead; other modes ask as before. Except a credential hit, which
-  // is denied (see credentials above).
-  if (credentials.length && input.permission_mode === 'bypassPermissions') denyCredentials();
-  else if (asks.length && input.permission_mode === 'bypassPermissions') {
+  // asked is shown as a warning instead; other modes ask as before.
+  if (asks.length && input.permission_mode === 'bypassPermissions') {
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
   } else if (asks.length) {
     const out = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: asks.join('\n') } };
@@ -494,11 +479,8 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
     if (err instanceof OutOfTime) {
       // Asks rather than blocks: a huge repo should not lock git, but nothing unscanned goes out silently.
       const reason = 'onscope secret scan ran out of time before it finished, so this git command was not fully scanned. Approve only if you know it holds no credentials.';
-      if (mode === 'bypassPermissions' && credentials.length) denyCredentials(reason);
-      else if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
+      if (mode === 'bypassPermissions') console.log(JSON.stringify({ systemMessage: `${reason} (bypassPermissions: not asked)` }));
       else console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: reason } }));
-    } else if (mode === 'bypassPermissions' && credentials.length) {
-      denyCredentials(`onscope secret scan could not finish (${err.code ?? err.name}).`);
     } else if (mode === 'bypassPermissions') {
       console.log(JSON.stringify({ systemMessage: `onscope secret scan could not run (${err.code ?? err.name}); not blocked in bypassPermissions.` }));
     } else {

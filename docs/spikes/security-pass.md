@@ -24,7 +24,7 @@ The trust model this pass checks against:
 | F3 | The broker nonce, the safety marks and the queue are plain files the worker itself can write (bypass, no sandbox) | medium |
 | F4 | Approval cards show the command and a model-written "เหตุผล", but no effect or egress class | low |
 | F5 | A ConfigChange hook guarding onscope's settings: works, but guards little | informational, not worth adding alone |
-| F6 | Worker sandbox: works with five exceptions; costs 9 of 738 tests plus a `claude --bg` and `gh` exclusion | owner decision |
+| F6 | Worker sandbox: works with five exceptions; costs 9 of 738 tests plus a `claude --bg` and `gh` exclusion | taken 2026-11-13 as a trial on every worker ([Trial](#f6-trial-every-worker-sandboxed-2026-11-13)) |
 | — | Outside text vs. approval gates (rule 2, safety-confirm, pane nonce, peer guard) | **holds** |
 
 F1 was sent to the master at once as a live hole.
@@ -245,16 +245,16 @@ none of them measured in this pass:
 Excluded commands run with no file or network limits. `allowedDomains` also needs whatever a
 project's tests fetch.
 
-The 9 tests still failing are master and worker tests that spawn scripts writing a scratch
-`master-session.json` / settings copy (`tests/master-handoff.test.mjs:51`,
-`tests/worker.test.mjs:466`, peer-guard and `claude --bg` start tests). The likely cause is the
-sandbox's built-in protection of Claude config files even under `/tmp`; this pass did not isolate
-it. In practice onscope's own `npm test` would run as an excluded command, or the done-check would
-run unsandboxed in the master.
+The 9 tests still failing are master and worker tests (`tests/master-handoff.test.mjs`, the
+crossSessionInbound, peer-guard, unrecorded-master, start-killed, `--end` and cut-off start tests in
+`tests/worker.test.mjs`). This pass guessed at the sandbox's protection of Claude config files; the
+trial below found the cause: `/bin/ps` is setuid root and cannot run inside the sandbox ("ps could
+not list processes"), and these tests check processes through it. The done-check runs unsandboxed in
+the master.
 
 **What it buys:**
-- F3 closes for Bash: the queue, the marks and `safety.json` become unwritable from a worker's
-  shell.
+- F3 narrows for Bash: the queue, the marks and `safety.json` become unwritable from a worker's
+  shell, except through the excluded `gh` and `claude`, which run unconfined.
 - Writes outside the worktree stop.
 - Network goes only to listed hosts, so `curl --data @.env` to an unknown host fails. F1's `gh`
   path stays open, because `gh` must be excluded.
@@ -278,6 +278,53 @@ most. Then try the sandbox on *one* worker kind (docs and spike workers, which n
 `map.mjs`) for a week before making it the default. That buys F3's closure where it's cheapest,
 and the log shows the real breakage. The owner decides: sandbox all workers now / one kind on
 trial / not now.
+
+## F6 trial: every worker sandboxed (2026-11-13)
+
+The owner took F6 for every worker, as a trial while onscope is developed. `worker.mjs` writes the
+settings from `skills/master/scripts/lib/sandbox.mjs`: the tuned settings above, plus `claude` and
+`claude *` in excludedCommands, `<config>/onscope/domains` in allowWrite and
+`permissions.blockWritesOutsideWorkingDirectories`. Of the npm cache only `_cacache` (hash-checked on
+read) and `_logs` are writable: `_npx` holds installed trees that a later `npx` runs again without a
+check, outside the sandbox too (the owner's own `npx` calls and MCP servers started by `npx`), so a
+writable `_npx` would let a worker plant code that runs unsandboxed (found in review, 2026-11-13). The paths that differ per machine (npm cache, SSH
+agent socket) are found at each start. The owner's `sandbox` safety switch at off (repo, project or
+global, with the owner's yes mark) starts workers from `worker-settings-unsandboxed.json` instead.
+An async PostToolUse and PostToolUseFailure hook on Bash logs each call that met a denial to
+`<config>/onscope/sandbox-denials.jsonl`; Claude Code keeps no log of its own.
+
+**Measured** with Claude Code 2.1.323: first a `claude -p` session in a scratch clone and worktree, then a real
+`claude --bg` worker with the generated settings, peer guard included, in a scratch worktree of the
+onscope clone. The worker was woken three times (stop, then `claude --resume <id> --bg`, as `--wake`
+does). Each wake reported "woke session … with its saved options (… --settings …)", so the sandbox held.
+
+| Check | Result |
+|---|---|
+| ssh-signed commit in the worktree (`%G?`) | **G** |
+| new branch, commit: writes to the main clone's shared `.git` | ok (no `.git` in allowWrite needed) |
+| `.git/config`: `git switch -c <b> origin/main` (tracking), `git push -u` | **denied** (`could not lock config file`); `--no-track` and `git push origin <b>` work |
+| push of a Markdown-only scratch branch over https (gh credential helper) | ok, branch on GitHub |
+| push of a code change through a pre-push hook that runs `npm test` | stopped: the same 9 tests fail inside the hook |
+| `npm ci` | ok (also re-measured with only `_cacache` and `_logs` writable) |
+| `npx -y <pkg>` not yet installed, a write into `_npx` | denied |
+| map thread write (`<config>/onscope/domains`), before and after a wake | ok |
+| write the queue, `safety.json`, `safety.confirmed.json`, `worker-settings.json` from Bash | **denied** (Operation not permitted) |
+| Write tool outside the worktree | refused (blockWritesOutsideWorkingDirectories) |
+| `curl example.com` | denied (`not on the allow list`) |
+| denial log | 5 lines for the 5 Bash denials (4 `file`, 1 `sandbox`); the Write refusal is not a Bash call |
+| `npm test` inside the sandbox | 729 of 738 pass, the 9 above fail |
+
+**What follows for the workflow:**
+- The done-check `npm test` runs in the master, unsandboxed, on the PR head, as the master's Done step
+  already does.
+- When a pre-push hook stops a worker's push in onscope, the master pushes that branch from its own
+  folder, and the hook's run there is the check on that head.
+- Workers push with `git push origin <branch>`, never `-u`.
+
+**Still open:**
+- The 9 process tests could pass inside the sandbox only if the process checks stopped calling `/bin/ps`
+  (a change outside the worker files; carded).
+- A host list per repo for projects whose tests fetch more.
 
 ## Probe scripts
 
@@ -305,6 +352,9 @@ secrets.
   - `npm view`.
 
   Commits went to the scratch clone and were never pushed. `claude --bg` did not start.
+- **F6 trial:** one scratch branch holding a single Markdown file in `docs/` was pushed to onscope's
+  own repo; the code-change push was stopped by the hook before it left. The denial log of the
+  probe went to a scratch folder, so the owner's count starts clean.
 - **F5:** a local settings file in a scratch repo. The only network was the haiku sessions' own
   model calls.
 
