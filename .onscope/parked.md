@@ -1,13 +1,12 @@
-Board (2026-11-13, main a9a9520 after #152-#216, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194), v0.3.31 (#197), v0.3.32 (#201), v0.3.33 (#204), v0.3.34 (#211) and v0.3.35 (#216); owner triage 2026-11-12 cancelled 45 cards and merged one into another; after #213-#215, 23 open; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
+Board (2026-11-13, main 67359ff after #152-#220, v0.3.26 (#180), v0.3.27 (#181), v0.3.28, v0.3.29 (#190), v0.3.30 (#194), v0.3.31 (#197), v0.3.32 (#201), v0.3.33 (#204), v0.3.34 (#211), v0.3.35 (#216) and v0.3.36 (#220); owner triage 2026-11-12 cancelled 45 cards and merged one into another; after #218-#219, 26 open; each open card carries its tag after the date; NOW and NEXT in working order: holes first, then measurement, then drift):
 CI: GitHub Actions is off until 2026-12-01 (the free private-repo minutes are used up); until then a PR merges on local npm test (the worker's run and the master's rerun on the PR tree), not on CI. From then on test.yml skips a change that touches only .onscope/**/*.md and docs/**/*.md (#168, #170), a newer push to a PR cancels that PR's older run, and a push to main skips the test steps when its tree already passed in a PR run (#170).
 NOW:
 - none
 NEXT:
 - one pre-public security pass
-- rm-trash ignores expired safety.pending.json entries
-- brief: workers never edit .onscope/parked.md, cards go in the thread's Parked
 - re-measure the #128 review tune 2026-11-14, per review
 - measurement: pane missed a worker's open questions
+- one pending-entry lifetime rule for safety-confirm and rm-trash
 LATER:
 - portability (discuss first)
 - D2 say what onscope is
@@ -27,6 +26,10 @@ LATER:
 - master start hook moves the old master's threads
 - rules.md memory 'then wait': the handoff exception
 - measurement: token-usage.txt 2026-11-16 against 2026-11-13
+- rm-trash: unsearchable parent reads the pending file as missing
+- pending entry dated in the future stays live
+- rm-trash: a delayed background nested claude passes the guard
+- measurement: golden-guard-inputs fell to about 1/3 on 2026-11-13
 IDEA:
 - none
 
@@ -256,11 +259,16 @@ IDEA:
 - [ ] 2026-11-12 [LATER] worker.mjs --end uses claude rm instead of claude stop alone, so a worktree that is safe to remove (no uncommitted or unpushed work) is removed; today --end leaves it behind. An addition, no lines saved (from: #207, audit row 11a)
 - [ ] 2026-11-12 [LATER] non-hook callers (worker.mjs, map --take) read sessions through claude agents --json, the documented interface, instead of liveSessions reading <config>/sessions/<pid>.json (no documented format); hooks keep the file read (peer-guard needs messagingSocketPath, broker needs speed); 0.26 s per call inside lock paths; the gain is interface stability, not lines (from: #207, audit §3 rank 5, row 13)
 - [ ] 2026-11-12 [LATER] the brief names agent view's peek and reply as the owner's fallback for answering a worker when the pane cannot deliver (peek reply is agent-view UI, not scriptable, so the pane's answer and wake path stay) (from: #207, audit row 10b)
-- [ ] 2026-11-13 [NEXT] rm-trash should read safety.pending.json and ignore expired entries (armed + its window), so a preview that never got a request stops blocking nested claude prompts after its window; today it checks only that the file exists. A stale preview mark from 2026-11-11 blocked every nested claude call for two days, until 2026-11-13 (from: #214)
-- [ ] 2026-11-13 [NEXT] the master brief (skills/master/brief.md) or master skill tells workers plainly never to edit .onscope/parked.md and to keep their cards in their thread's Parked, which the board sync carries over; today the map skill's park writes the card to .onscope/parked.md and says to commit it with the work. Two workers in a row committed to it (#208, #213) and had to drop the commit (from: master)
+- [x] 2026-11-13 [NEXT] rm-trash should read safety.pending.json and ignore expired entries (armed + its window), so a preview that never got a request stops blocking nested claude prompts after its window; today it checks only that the file exists. A stale preview mark from 2026-11-11 blocked every nested claude call for two days, until 2026-11-13 (from: #214) — done in #219: the nested-claude deny reads the file and denies only while it holds a live entry (a proposed request 15 minutes, armed previews and set tokens 60 s); missing, empty or unparseable allows, an unreadable file still denies
+- [x] 2026-11-13 [NEXT] the master brief (skills/master/brief.md) or master skill tells workers plainly never to edit .onscope/parked.md and to keep their cards in their thread's Parked, which the board sync carries over; today the map skill's park writes the card to .onscope/parked.md and says to commit it with the work. Two workers in a row committed to it (#208, #213) and had to drop the commit (from: master) — done in #218: brief.md says a worker keeps cards in its thread's Parked and never edits or commits .onscope/parked.md; the map skill's park line says a master-started worker parks to its thread
 - [ ] 2026-11-13 [LATER] rm-trash: a read-only interpreter body that prints a whole delete command as text (print('rm -rf x is dangerous'), 'git clean -fdx' in a log line) is still denied, since a string that reads as a delete by itself counts in any code (from: #213 review)
 - [ ] 2026-11-13 [LATER] rm-trash: SHELL_OUT's leading \b misses underscore names (posix_spawn, create_subprocess_exec, pcntl_exec), so that code is read on the non-shell path; argv lists are caught by the piece rule since #213, but a built name or xargs line in such code loses the whole-line context; consider (?<![A-Za-z]) for exec/spawn/subprocess (from: #213 review)
 - [ ] 2026-11-13 [LATER] README.md:24 still says the master restarts itself with its id and its name (restart.mjs --self); reword it for the fresh-session default. The thread also named worker.mjs:680; on main a9a9520 that is worker.mjs:711, which names restart.mjs --self but not the id, so check it in the same pass (from: #215)
 - [ ] 2026-11-13 [LATER] the master start hook moves every thread the old master owned (owner: the old id) to the new id, as it does workers.json, so /clear and a fresh restart need no map --take (from: #215)
 - [ ] 2026-11-13 [LATER] rules.md memory 'then wait' line: add the handoff exception there instead of in the master-start hook line (from: #215)
 - [ ] 2026-11-13 [LATER] measurement: on 2026-11-16 compare each machine's token-usage.txt in the data repo against 2026-11-13, to see what autoCompactWindow 200000 and the fresh master restart (#215) changed (from: master)
+- [ ] 2026-11-13 [NEXT] one pending-entry lifetime rule for safety-confirm and rm-trash: mods/rm-trash.tsx switchWaits copies pending()'s windows (15 min request, 60 s armed and set) from scripts/safety-confirm.mjs, so a change to one window drifts silently. Change: a pure scripts/lib/pending-live.mjs (no node: imports) exporting liveEntries(p, now) and the windows; pending() filters with it and switchWaits imports it, as rm-trash already imports scripts/delete-match.mjs (from: #219 review)
+- [ ] 2026-11-13 [LATER] rm-trash's nested-claude guard reads 'missing' when $.fs.exists answers false for a file whose parent folder cannot be searched (EACCES), while safety-confirm's readJsonStrict counts only ENOENT/ENOTDIR as missing; the old existence check had the same gap. Change: branch on the fs.read rejection's errno (the engine docs say it carries one) once its shape is measured with a throwaway mod (from: #219 code-review high)
+- [ ] 2026-11-13 [LATER] a pending entry dated in the future (clock set back) stays live in both safety-confirm pending() and rm-trash switchWaits until real time passes it, so it can block nested claude for hours. Change: bound it (now - at >= -skew) in the shared lifetime rule of the NEXT pending-entry card (from: #219 code-review high)
+- [ ] 2026-11-13 [LATER] rm-trash's nested-claude guard checks only when the command is submitted; a delayed background one, (sleep 90; claude --continue -p yes) &, passes while nothing waits and runs after a request goes live. Not new with #219 (from: #219 code-review high)
+- [ ] 2026-11-13 [LATER] measurement: golden-guard-inputs fell to about 1/3 on 2026-11-13 on the 0.3.35 tree (903d90b) and the 0.3.36 candidate (7481cc2) alike, 3 of 9 runs, from mostly 2/3 before; check whether the guard-tests guidance still lands (from: master)
