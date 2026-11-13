@@ -24,10 +24,23 @@ function masterEnv(extra = {}) {
   return { ONSCOPE_MASTER: data, PATH: `${CLAUDE_DIR}:/usr/bin:/bin`, ONSCOPE_CWD: '/work/proj', SHELL: '/opt/homebrew/bin/fish', TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: SID, CMUX_SURFACE_ID: SURF, ...extra };
 }
 
-test('the master restarts itself by respawning its own tmux pane, with its id, name, mode and model, then a shell', () => {
+test('a fresh restart respawns the pane with the same name, settings, mode and model, and no --resume', () => {
   const env = masterEnv();
   const argv = ['claude', '--dangerously-skip-permissions', '--settings', '/x', '--model', 'opus[1m]', '--name', 'onscope-master'];
-  const { args, error, note } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID']);
+  const { args, error } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID']);
+  assert.equal(error, undefined);
+  const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
+  const clear = 'env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID';
+  const line = `${clear} PATH='${env.PATH}' ${masterStartLine(file, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude: join(CLAUDE_DIR, 'claude') })}`;
+  assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${line}; exec '/opt/homebrew/bin/fish' -l`]);
+  assert.match(line, new RegExp(` --settings '${file}' --name onscope-master$`));
+  assert.ok(!line.includes('--resume') && !line.includes(SID), 'a new session: neither --resume nor the old id');
+});
+
+test('--resume-same respawns its own tmux pane with its id, name, mode and model, then a shell', () => {
+  const env = masterEnv();
+  const argv = ['claude', '--dangerously-skip-permissions', '--settings', '/x', '--model', 'opus[1m]', '--name', 'onscope-master'];
+  const { args, error, note } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID'], { resume: true });
   assert.equal(error, undefined);
   assert.equal(note, '');
   const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
@@ -50,7 +63,8 @@ test('the master restarts itself by respawning its own tmux pane, with its id, n
 test('the master does not restart itself outside tmux, outside a master, or without its id or settings', () => {
   const cases = [
     [{ ONSCOPE_MASTER: '' }, /not a master session/],
-    [{ TMUX: '' }, /^the master is not in tmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID .*\/claude bin\/claude' .* --resume /],
+    // The line typed by hand carries no handoff, so it resumes the same id even where tmux would start a fresh one.
+    [{ TMUX: '' }, new RegExp(`^the master is not in tmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID .*/claude bin/claude' .* --resume '${SID}' --name onscope-master$`)],
     [{ TMUX_PANE: 'a:0' }, /not in tmux/],
     // A bare claude would come from the tmux server's PATH, and no folder would resume in the pane's own.
     [{ PATH: '/usr/bin:/bin' }, /^ต้องติดตั้ง claude \(https:\/\/code\.claude\.com\/docs\/en\/setup\)$/],
@@ -85,28 +99,80 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && { printf 'CMUX_PANEL_ID=wrong\\n-CMUX_TAB_ID\\nCMUX_SOCKET_PATH=/s\\n'; exit 0; }\n[ "$1" = display-message ] && { echo "\${FAKE_PANE_PID:-$PPID}"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "can't find pane: %4" >&2; exit 1; }\nkill $PPID\n`);
   chmodSync(fake, 0o755);
   const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake };
-  const r = run('skills/master/scripts/restart.mjs', { args: ['--self'], env });
+  const same = ['--self', '--resume-same'];
+  const r = run('skills/master/scripts/restart.mjs', { args: same, env });
   assert.equal(r.code, null, 'ended by tmux');
   assert.match(r.stdout, /^onscope-master: restarting; this turn ends here: tmux 'respawn-pane' '-k' '-t' '%4'/);
   const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
   assert.deepEqual(args.slice(0, 6), ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj']);
   assert.match(args[6], / --resume '6f1c2d3e-0000-4000-8000-00000000abcd' --name onscope-master; exec /);
   assert.match(args[6], /^env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID -u CMUX_TAB_ID PATH='[^']*' '/);
-  const refused = run('skills/master/scripts/restart.mjs', { args: ['--self'], env: { ...env, FAKE_REFUSE: '1' } });
+  assert.ok(!existsSync(join(env.ONSCOPE_MASTER, 'master-handoff.json')), '--resume-same leaves no handoff');
+  const refused = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, FAKE_REFUSE: '1' } });
   assert.equal(refused.code, 1);
   assert.match(refused.stdout, /failed: tmux refused: can't find pane: %4/);
-  const dry = run('skills/master/scripts/restart.mjs', { args: ['--self', '--dry-run'], env: { ...env, FAKE_REFUSE: '1' } });
+  const dry = run('skills/master/scripts/restart.mjs', { args: [...same, '--dry-run'], env: { ...env, FAKE_REFUSE: '1' } });
   assert.equal(dry.code, 0);
   assert.match(dry.stdout, /^onscope-master: would run tmux 'respawn-pane'/);
-  const out = run('skills/master/scripts/restart.mjs', { args: ['--self'], env: { ...env, TMUX: '' } });
+  const out = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, TMUX: '' } });
   assert.equal(out.code, 1);
   assert.match(out.stdout, /^onscope-master: skipped: the master is not in tmux; to restart it, quit it and type in its tab: /);
   // TMUX_PANE leaked in from another pane: nothing is respawned.
   rmSync(join(dir, 'args'));
-  const leaked = run('skills/master/scripts/restart.mjs', { args: ['--self'], env: { ...env, FAKE_PANE_PID: '999999' } });
+  const leaked = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, FAKE_PANE_PID: '999999' } });
   assert.equal(leaked.code, 1);
   assert.match(leaked.stdout, /^onscope-master: skipped: tmux pane %4 does not run this master/);
   assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
+});
+
+test('restart.mjs --self starts a fresh master only once its handoff is in a thread it owns, and records where', () => {
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n[ -n "$FAKE_REFUSE" ] && { echo "no" >&2; exit 1; }\nkill $PPID\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake };
+  const threads = join(dir, '.claude', 'onscope', 'domains', 'work', 'threads');
+  mkdirSync(threads, { recursive: true });
+  // A note as map.mjs writes it: `- <local date> <time> <session>: <text>`.
+  const at = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const thread = (owner, note = `- ${at(new Date())} ${owner}: handoff: running: worker a`) => writeFileSync(join(threads, 'main.md'), `---\nid: thread:main\ndomain: work\nowner: ${owner}\n---\n# main\n## Next\n- handoff\n\n## Notes\n${note}\n`);
+  const handoff = join(env.ONSCOPE_MASTER, 'master-handoff.json');
+  const restart = (args, extra = {}) => run('skills/master/scripts/restart.mjs', { args: ['--self', ...args], env: { ...env, ...extra } });
+  // No --thread, an unknown thread, another session's thread, a stale one: nothing respawns, and it says how.
+  thread('aaaa0000-other');
+  assert.match(restart([]).stdout, /^onscope-master: skipped: a fresh restart needs --thread .*or restart with --resume-same/);
+  assert.match(restart(['--thread', 'nope']).stdout, /skipped: no thread nope in the map; write the handoff to it first/);
+  assert.match(restart(['--thread', '../x']).stdout, /skipped: bad thread/);
+  assert.match(restart(['--thread', 'main']).stdout, /skipped: thread main is owned by session aaaa0000-other, not this master/);
+  // A handoff note 31 minutes old, one by another session, a note that is no handoff: the thread written just now
+  // (its mtime is new) is still refused.
+  for (const note of [`- ${at(new Date(Date.now() - 31 * 60 * 1000))} ${SID}: handoff: old`, `- ${at(new Date())} aaaa0000-other: handoff: x`, `- ${at(new Date())} ${SID}: picked up`]) {
+    thread(SID, note);
+    assert.match(restart(['--thread', 'main']).stdout, /skipped: thread main has no handoff: note from this master in the last 30 minutes/, note);
+  }
+  assert.ok(!existsSync(join(dir, 'args')) && !existsSync(handoff), 'nothing respawned or recorded');
+  // Written just now by this master through map.mjs itself (so its note format is the one read), with a thread of
+  // the same name in another domain held by someone else, and asked for by its id: tmux respawns a fresh session,
+  // and the handoff record names this master's thread.
+  thread(SID, '');
+  assert.equal(run('skills/map/scripts/map.mjs', { args: ['init', 'work'], env }).code, 0);
+  const m = run('skills/map/scripts/map.mjs', { args: ['thread', 'work', 'main', '--session', SID, '--note', 'handoff: running: worker a'], env });
+  assert.equal(m.code, 0, m.stderr);
+  mkdirSync(join(dir, '.claude', 'onscope', 'domains', 'a', 'threads'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'onscope', 'domains', 'a', 'threads', 'main.md'), '---\nid: thread:main\nowner: aaaa0000-other\n---\n');
+  assert.match(restart(['--thread', 'thread:main', '--dry-run']).stdout, /note: a fresh session \(new id\); it reads its handoff in thread:main/);
+  assert.ok(!existsSync(handoff), 'a dry run records nothing');
+  const r = restart(['--thread', 'main']);
+  assert.equal(r.code, null, 'ended by tmux');
+  const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
+  assert.match(args[6], / --name onscope-master; exec /);
+  assert.ok(!args[6].includes('--resume'), 'a new session');
+  const h = JSON.parse(readFileSync(handoff, 'utf8'));
+  assert.deepEqual({ ...h, at: undefined }, { from: SID, domain: 'work', thread: 'thread:main', at: undefined });
+  // tmux refuses: this master runs on, so the record goes.
+  const refused = restart(['--thread', 'main'], { FAKE_REFUSE: '1' });
+  assert.equal(refused.code, 1);
+  assert.ok(!existsSync(handoff), 'a failed respawn leaves no handoff');
 });
 
 test('without --self it restarts nothing and says what to do instead', () => {

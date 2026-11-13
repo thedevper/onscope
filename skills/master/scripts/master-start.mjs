@@ -2,11 +2,12 @@
 // the worker claim, the master page and the master settings notes. It prints nothing when it has nothing to say,
 // so a session with no master set up gets no context from it. Every part fails alone, never the hook.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
+import { quote } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
@@ -108,16 +109,63 @@ try {
 // woken from the pane got the master page, 2026-11-06), and one recording its id would lock the master out. Seen in
 // ps 2026-11-08: background sessions run as `claude bg-spare --bg-spare …`, or with plain flags and their own --name.
 const MASTER_ID = /^[A-Za-z0-9-]{8,64}$/;
+const HANDOFF_RECORD_MS = 10 * 60 * 1000; // how long a fresh restart's handoff record counts (handoffLine)
+let handoff = '';
 try {
   const D = dataDir();
   const argv = process.env.ONSCOPE_MASTER ? claudeArgv() : [];
   const named = argv.some((a, i) => a === '--name' && argv[i + 1] === 'onscope-master');
   const foreground = named && !argv.some((a) => a === 'bg-spare' || a.startsWith('--bg') || a === '-p' || a === '--print');
   if (foreground && real(process.env.ONSCOPE_MASTER) === real(D) && MASTER_ID.test(input.session_id ?? '')) {
-    writeJsonAtomic(join(D, 'master-session.json'), { sessionId: input.session_id, at: new Date().toISOString() });
+    const file = join(D, 'master-session.json');
+    let before;
+    try {
+      before = JSON.parse(readFileSync(file, 'utf8')).sessionId;
+    } catch {}
+    writeJsonAtomic(file, { sessionId: input.session_id, at: new Date().toISOString() });
+    if (typeof before === 'string' && before && before !== input.session_id) await handOver(before, input.session_id);
+    handoff = await handoffLine(D, input.session_id);
   }
 } catch (err) {
   process.stderr.write(`onscope master-session: ${err.message}\n`);
+}
+// A master under a new id (a fresh restart, /clear, a master opened again) is the same master: the workers the last
+// one started (workers.json `master`) are moved to it, so the map's --take still sees it as their master. Fails alone.
+async function handOver(from, to) {
+  try {
+    const { readRegistry, updateRegistry } = await import('./registry.mjs');
+    if (!(readRegistry().workers ?? []).some((w) => w?.master === from)) return;
+    updateRegistry((ws) => ws.map((w) => (w.master === from ? { ...w, master: to } : w)));
+  } catch (err) {
+    process.stderr.write(`onscope master hand-over: ${err.message}\n`);
+  }
+}
+// The handoff of a fresh restart (restart.mjs --self writes D/master-handoff.json just before it respawns the pane):
+// one line telling the new master where its note is, read once and removed. Only a record from another session,
+// written in the last 10 minutes, whose thread file is there, counts; anything else is removed unread. The map store
+// (its name rule and folders) loads only when there is a record.
+async function handoffLine(D, id) {
+  const file = join(D, 'master-handoff.json');
+  let h;
+  try {
+    h = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return '';
+  }
+  rmSync(file, { force: true });
+  const { checkName, domainDir } = await import('../../map/scripts/store.mjs');
+  const name = String(h?.thread ?? '').replace(/^thread:/, '');
+  try {
+    if (!String(h?.thread).startsWith('thread:')) return '';
+    checkName(name);
+    checkName(h.domain);
+  } catch {
+    return '';
+  }
+  if (!MASTER_ID.test(h.from ?? '') || h.from === id || !(Date.now() - Date.parse(h.at) < HANDOFF_RECORD_MS)) return '';
+  const note = join(domainDir(h.domain), 'threads', `${name}.md`);
+  if (!existsSync(note)) return '';
+  return `This master was restarted fresh: a new session (${id}); the last one (${h.from}) has ended and its context did not carry over. Its handoff note is in ${h.thread} (domain ${h.domain}): read ${note} now, take the thread over with \`node ${quote(join(D, 'bin', 'map.mjs'))} thread ${h.domain} ${name} --session ${id} --take --note "picked up after a fresh restart"\`, and go on from its Next without waiting for "ต่อ" (the onscope memory's "then wait" does not hold for this handoff).`;
 }
 // Every session start puts the shims in D/bin (shim.mjs writeShims): missing ones, and ones that differ from the
 // installed version's, never an older or dev copy's over it. So `node <D>/bin/map.mjs` works for any session, not
@@ -133,6 +181,7 @@ const parts = [];
 try {
   if (process.env.ONSCOPE_MASTER) parts.push(masterPage(process.env.ONSCOPE_MASTER));
 } catch {}
+if (handoff) parts.push(handoff);
 try {
   const note = masterNotes(input.cwd);
   if (note) parts.push(note);

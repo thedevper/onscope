@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 // The master restarts itself, so it picks up new settings and plugins:
-//   node restart.mjs --self [--dry-run]                   (only inside tmux)
+//   node restart.mjs --self --thread <name> [--dry-run]   (only inside tmux) a fresh session: same name and settings,
+//                                                          a new id, no --resume; its handoff note is in thread <name>
+//   node restart.mjs --self --resume-same [--dry-run]     the old way: --resume <its id>, the whole context carried over
+// Fresh is the default (owner 2026-11-13): a master resumed all day carried about 268k tokens of context into every
+// request, where a fresh one starts near 40k; what it must know goes on in its thread's handoff, memory and the map.
 // Other sessions are not restarted by onscope: a background worker starts afresh, with the new settings and
 // plugins, at its next answer from the pane, and the owner's own sessions take /reload-plugins (Claude Code's own).
 import { spawnSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -13,13 +17,14 @@ import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { configDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
+import { checkName, domainDir, frontmatter, listDomains, sessionSlug } from '../../map/scripts/store.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The master restarting itself (--self), only inside tmux: `tmux respawn-pane -k` on its own pane (TMUX_PANE)
-// ends it and runs, in that same pane and its recorded folder, its start line with --resume <its id> (same
-// id, same name), then the shell, so the pane keeps one. tmux does it all: nothing is typed into any session
+// ends it and runs, in that same pane and its recorded folder, its start line (same name and settings; with
+// `resume`, --resume <its id> too, else a fresh session under a new id), then the shell, so the pane keeps one. tmux does it all: nothing is typed into any session
 // and no cmux id is read (a master's own restart once typed its resume line into another session, because
 // the tmux server's environment carried that session's cmux ids). `env` is the master's own (this script
 // runs under it); `argv` its command line, for its permission mode and model; `tmuxNames` the variable names
@@ -33,7 +38,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // hooks are not added in that pane. Returns { args } for tmux, the start line and a `note` for the owner,
 // or { error } (with the line to start it by hand when there is one). The caller still checks that the pane
 // holds this process (paneHolds): TMUX_PANE can leak in from elsewhere too.
-export function selfRespawn(env, argv, tmuxNames = []) {
+export function selfRespawn(env, argv, tmuxNames = [], { resume = false } = {}) {
   const sid = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || '';
   if (!env.ONSCOPE_MASTER) return { error: 'this is not a master session' };
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown" };
@@ -50,18 +55,50 @@ export function selfRespawn(env, argv, tmuxNames = []) {
   // No command line found (ps gave none, or no claude ancestor within its hops): the settings' default mode.
   const note = argv.length ? '' : "its command line was not found, so it comes back in the master settings' default mode";
   const clear = [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...[...Object.keys(env), ...tmuxNames].filter((n) => /^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH').sort()])];
-  let line;
+  // `manual`, the line the owner types when tmux cannot respawn the pane, always resumes: no handoff record goes
+  // with a line typed by hand, so a fresh session there would start with nothing of the old one.
+  let line, manual;
   try {
     noBackslash([cwd, shell, env.PATH ?? '']);
     // The master's own PATH, not the tmux server's (fixed when the server started, maybe without node): the
     // respawned master runs `node worker.mjs` and `node map.mjs` by bare name.
-    line = `env ${clear.map((n) => `-u ${n}`).join(' ')} PATH=${quote(env.PATH ?? '')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: sid })}`;
+    const start = (r) => `env ${clear.map((n) => `-u ${n}`).join(' ')} PATH=${quote(env.PATH ?? '')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: r })}`;
+    [line, manual] = [start(resume ? sid : undefined), start(sid)];
   } catch (err) {
     return { error: err.message };
   }
-  if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) return { error: `the master is not in tmux; to restart it, quit it and type in its tab: ${line}`, line };
-  return { line, note, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${line}; exec ${quote(shell)} -l`] };
+  if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) return { error: `the master is not in tmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+  return { line, manual, note, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${line}; exec ${quote(shell)} -l`] };
 }
+// The handoff of a fresh restart: thread `name` of any domain (thread ids are one namespace across them), owned in
+// the map by this session (`sid`), with a `handoff:` note this session wrote in the last 30 minutes (map.mjs writes
+// notes as `- <date> <time> <session>: <text>`, local time), so the note the master skill asks for is there before
+// the context goes. Any other write to the thread does not count. Returns { domain, thread } or { error }.
+const HANDOFF_MINUTES = 30;
+const HANDOFF_NOTE = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}) ([A-Za-z0-9_-]+): handoff:/;
+export function findHandoff(name, sid, now = Date.now()) {
+  const how = 'write the handoff to it first (master skill: running, waiting, decided, next), or restart with --resume-same';
+  name = String(name).replace(/^thread:/, ''); // the id form, as the notes print it
+  try {
+    checkName(name, 'thread');
+  } catch (err) {
+    return { error: err.message };
+  }
+  const me = sessionSlug(sid);
+  // The copy this session owns, when two domains hold a thread of that name; else the first, to say whose it is.
+  const found = listDomains().map((d) => [d, join(domainDir(d), 'threads', `${name}.md`)]).filter(([, f]) => existsSync(f)).map(([d, f]) => [d, readFileSync(f, 'utf8')]);
+  const [domain, text] = found.find(([, t]) => frontmatter(t).owner === me) ?? found[0] ?? [];
+  if (!domain) return { error: `no thread ${name} in the map; ${how}` };
+  const owner = frontmatter(text).owner;
+  if (owner !== me) return { error: `thread ${name} is owned by ${typeof owner === 'string' && owner ? `session ${owner}` : 'no session'}, not this master; ${how}` };
+  const fresh = text.split('\n').some((l) => {
+    const m = HANDOFF_NOTE.exec(l);
+    return m?.[6] === me && now - new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5]).getTime() <= HANDOFF_MINUTES * 60 * 1000;
+  });
+  if (!fresh) return { error: `thread ${name} has no handoff: note from this master in the last ${HANDOFF_MINUTES} minutes; ${how}` };
+  return { domain, thread: `thread:${name}` };
+}
+
 // The --model on a command line, quoted.
 function modelOf(argv) {
   const i = argv.findIndex((a, j) => j > 0 && (a === '--model' || a.startsWith('--model=')));
@@ -107,7 +144,7 @@ export function paneHolds(tmux, pane, parentOf, pid = process.pid) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
+  const { values: o } = parseArgs({ options: { 'dry-run': { type: 'boolean' }, self: { type: 'boolean' }, 'resume-same': { type: 'boolean' }, thread: { type: 'string' } }, allowPositionals: true }); // a session name (the form before 0.3.11) gets the line below
   if (!o.self) {
     process.stdout.write('restart.mjs restarts only the master (--self). A background worker loads new settings and plugins at its next answer; in your own sessions, type /reload-plugins.\n');
     process.exit(1);
@@ -116,14 +153,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const tmux = (args) => spawnSync(process.env.ONSCOPE_TMUX || 'tmux', args, { encoding: 'utf8', timeout: 10000 });
   // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
   const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => (tmux(['show-environment', ...a]).stdout ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean));
-  const r = selfRespawn(process.env, claudeArgv(), names);
-  if (r.error) {
-    process.stdout.write(`${MASTER_NAME}: skipped: ${r.error}\n`);
+  const fresh = !o['resume-same'];
+  const r = selfRespawn(process.env, claudeArgv(), names, { resume: !fresh });
+  const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
+  if (r.error || h.error) {
+    process.stdout.write(`${MASTER_NAME}: skipped: ${r.error || h.error}\n`);
     process.exit(1);
   }
   const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim()) || 0;
   if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
-    process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.line}\n`);
+    process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.manual}\n`);
     process.exit(1);
   }
   // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
@@ -139,12 +178,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   try {
     if (!o['dry-run'] && !refreshed && before !== undefined) wrote = statSync(settings);
   } catch {}
-  const notes = [r.note, refreshed].filter(Boolean);
+  // Where the fresh master finds its handoff: master-start.mjs reads it once (docs/formats.md, master-handoff.json).
+  const handoff = join(process.env.ONSCOPE_MASTER, 'master-handoff.json');
+  if (fresh && !o['dry-run']) writeJsonAtomic(handoff, { from: r.sid, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
+  const notes = [r.note, refreshed, fresh ? `a fresh session (new id); it reads its handoff in ${h.thread}` : ''].filter(Boolean);
   process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
   if (o['dry-run']) process.exit(0);
   const t = tmux(r.args);
   // Reached only when tmux did not end this session (given a few seconds to).
   if (t.status === 0) await sleep(5000);
+  // tmux refused: this master runs on, so its next start is no fresh restart. After a respawn tmux carried out (this
+  // process outlived the pane), the fresh master may not have read the record yet; it counts for 10 minutes only.
+  if (fresh && t.status !== 0) rmSync(handoff, { force: true });
   if (wrote) {
     try {
       writeJsonAtomic(settings, before, { unchangedSince: wrote });
