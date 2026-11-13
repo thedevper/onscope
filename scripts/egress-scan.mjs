@@ -374,7 +374,10 @@ async function main(input) {
       const uniq = [...new Set(found)];
       if (uniq.length) {
         const text = `onscope egress scan: ${send.what} would send what looks like a credential at ${uniq.slice(0, 10).join(', ')}${uniq.length > 10 ? ` and ${uniq.length - 10} more` : ''} to ${send.target}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
-        (sw.value === 'auto' ? warnings : credentials).push(text);
+        // A send read only as uncertain asks, so in bypassPermissions it warns: an interpreter code
+        // string, a runner (find -exec, xargs), a pipe- or here-document-fed shell, a program from an
+        // expansion or an unknown wrapper flag. Only a send read with certainty is denied (incident 2026-11-13).
+        (sw.value === 'auto' ? warnings : send.uncertain ? asks : credentials).push(text);
       }
       if (unscannable.length) asks.push(`onscope egress scan: ${send.what} would send files it cannot scan: ${unscannable.slice(0, 10).join(', ')}. Approve only if you know they hold no credentials.`);
     }

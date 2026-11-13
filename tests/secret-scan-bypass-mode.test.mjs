@@ -32,3 +32,19 @@ test('bypassPermissions: a credential in a commit is denied, not asked', () => {
   assert.equal(bypass.out.hookSpecificOutput?.permissionDecision, 'deny', bypass.stdout);
   assert.match(bypass.out.hookSpecificOutput.permissionDecisionReason, /credential/);
 });
+
+// Incident 2026-11-13: a worker's map.mjs call whose quoted note named the upload commands was
+// read as "a git command it could not read with certainty", the whole repo was scanned and an old
+// fake key made it a deny. Only a commit or push read with certainty is denied.
+test('bypassPermissions: a line that only mentions git warns even when the repo holds a credential; default mode still asks', () => {
+  const s = sandbox();
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const note = 'node map.mjs thread onscope t --check "squash, git push origin fix/x, then gh pr create"';
+  const bypass = run(s, note, s.repo, 'bypassPermissions');
+  assert.equal(bypass.code, 0, bypass.stderr);
+  assert.equal(bypass.out.hookSpecificOutput, undefined, bypass.stdout);
+  assert.match(bypass.out.systemMessage ?? '', /could not be read with certainty.*credential[\s\S]*bypassPermissions: not asked/);
+  assert.equal(run(s, note, s.repo, 'default').out.hookSpecificOutput?.permissionDecision, 'ask');
+  // The same credential under a commit read with certainty is still denied.
+  assert.equal(run(s, 'git commit -m x', s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');
+});

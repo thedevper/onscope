@@ -451,7 +451,11 @@ function main(input) {
         if (sw.value === 'auto') warnings.push(text);
         else {
           asks.push(text);
-          credentials.push(text);
+          // Only a commit or push read with certainty is denied in bypassPermissions. Any line it
+          // cannot read with certainty (kind any: one that merely mentions git, but also sh -c, an
+          // expansion or an unknown flag around a real commit) warns there, as before #223
+          // (incident 2026-11-13).
+          if (action.kind !== 'any') credentials.push(text);
         }
       }
       if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
