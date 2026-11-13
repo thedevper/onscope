@@ -791,6 +791,72 @@ test('--end on a background worker open in the owner\'s terminal stops nothing: 
   assert.deepEqual(workers(s), []);
 });
 
+// A worker resumed under a new id while workers.json keeps the old one (card 2026-11-12, #209 review): --end, --rebrief
+// and --rethread find it as --who and --wake do. Before, --end found nothing to stop under the registry id and took a
+// running worker out of the registry, and --rebrief and --rethread said it had no live session.
+test('--end, --rebrief and --rethread find a moved worker that runs under its live id, as --who and --wake do', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  const moved = { id: 'ffff0000', pid: process.pid, sessionId: MOVED, kind: 'background', name: 'refund-2', cwd: w.worktree, status: 'idle', state: 'done', startedAt: Date.now() };
+  listAgents(s, [moved]);
+  s.session(process.pid, { sessionId: MOVED, jobId: 'ffff0000', cwd: w.worktree, kind: 'bg', name: 'refund-2', status: 'idle' });
+  // Listed with its process ended: that id runs nothing, whatever a session file says.
+  listAgents(s, [{ ...moved, pid: undefined, status: undefined, state: 'done' }]);
+  assert.match(run(s, ['--rebrief', 'refund']).stdout, /^refund: brief rewritten; no live session/);
+  listAgents(s, [moved]);
+  assert.match(run(s, ['--rebrief', 'refund']).stdout, /^refund: brief rewritten\. Send with SendMessage to "refund-2"/);
+  const re = run(s, ['--rethread', 'refund', '--thread', 'shop-demo/refund-own']);
+  assert.equal(re.code, 0, re.stderr);
+  assert.match(re.stdout, /Send with SendMessage to "refund-2"/);
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(stops(s), [['stop', 'ffff0000']]);
+  assert.match(res.stdout, /^stopped refund's background session \(job ffff0000; its worktree stays\) and removed refund/);
+  assert.deepEqual(workers(s), []);
+});
+
+// Found by its name alone, outside the worker's worktree: maybe another job of that name, so --end stops nothing.
+test('--end stops no job that shares only the worker\'s name, outside its worktree; an unread listing is said', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const OTHER = 'eeee0000-0000-4000-8000-other';
+  const other = [{ id: 'eeee0000', pid: process.pid, sessionId: OTHER, kind: 'background', name: 'refund', cwd: s.repo, status: 'idle', state: 'done', startedAt: Date.now() }];
+  listAgents(s, other);
+  s.session(process.pid, { sessionId: OTHER, jobId: 'eeee0000', cwd: s.repo, kind: 'bg', name: 'refund', status: 'idle' });
+  assert.match(run(s, ['--rebrief', 'refund']).stdout, /^refund: brief rewritten; no live session, it reads/);
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  assert.match(run(s, ['--rebrief', 'refund']).stdout, /no live session \(claude agents --json could not be read, so a session it moved to was not looked for\)/);
+  assert.match(run(s, ['--rethread', 'refund', '--thread', 'shop-demo/refund-own']).stdout, /It has no live session \(claude agents --json could not be read/);
+  listAgents(s, other);
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(stops(s), []);
+  assert.deepEqual(workers(s), []);
+});
+
+test('--end on a moved worker whose stop does not take keeps it in the registry', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  listAgents(s, [{ id: 'ffff0000', pid: process.pid, sessionId: MOVED, kind: 'background', name: 'refund', cwd: w.worktree, status: 'busy', state: 'working', startedAt: Date.now() }]);
+  s.session(process.pid, { sessionId: MOVED, jobId: 'ffff0000', cwd: w.worktree, kind: 'bg', name: 'refund', status: 'busy' });
+  writeFileSync(join(s.bin, 'mode'), 'nostop');
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /could not stop refund's background session.*it stays in the registry/);
+  assert.equal(workers(s).length, 1);
+  // claude agents --json unreadable: the registry id alone, said so.
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  writeFileSync(join(s.bin, 'mode'), '');
+  const blind = run(s, ['--end', 'refund']);
+  assert.equal(blind.code, 0, blind.stderr);
+  assert.match(blind.stderr, /claude agents --json could not be read, so a session refund moved to was not looked for: stop any job named refund in claude agents by hand/);
+  assert.deepEqual(workers(s), []);
+});
+
 test('--type picks the branch prefix of the git standard; anything else is refused', () => {
   const s = setup();
   assert.equal(start(s, 'login-loop', ['--type', 'fix']).code, 0);

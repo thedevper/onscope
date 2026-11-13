@@ -43,6 +43,7 @@ import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mj
 import { installedRoot, writeShims } from './shim.mjs';
 import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
+import { absDir } from '../../../scripts/lib/posix.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -421,6 +422,25 @@ async function wakeWorker(name, words) {
   throw new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`);
 }
 
+// A worker's running session, found as --who and --wake find it (scripts/lib/live.mjs liveAgents: under its registry
+// id, or under a moved one by its name, then its worktree; one listed with its process ended runs nothing), as its
+// <config>/sessions file (kind, name, jobId); else its registry id's file. `read`: claude agents --json could be read;
+// when it could not, the registry id alone is looked up, and `blind` says so. A moved id counts only in the worker's own
+// worktree: --end stops it, and one matched by its name alone may be another job of that name.
+async function liveOf(reg) {
+  const list = await quiet(() => listAgents(runFor, which('claude'))); // which throws when claude is not on PATH
+  const found = list && liveAgents(reg, list);
+  return {
+    read: Boolean(list),
+    blind: list ? '' : ' (claude agents --json could not be read, so a session it moved to was not looked for)',
+    of: (w) => {
+      const a = found?.get(w.name);
+      const id = a && !ended(a) && (a.sessionId === w.session || (Boolean(absDir(w.worktree)) && absDir(a.cwd) === absDir(w.worktree))) ? a.sessionId : w.session;
+      return id ? liveSessions(CFG).find((s) => s.sessionId === id) : undefined;
+    },
+  };
+}
+
 
 try {
   if (o['master-settings']) {
@@ -433,7 +453,8 @@ try {
   if (o.end) {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
-    const w = (readRegistry().workers ?? []).find((x) => x.name === o.end);
+    const reg = readRegistry().workers ?? [];
+    const w = reg.find((x) => x.name === o.end);
     // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
     let cut = '';
@@ -443,10 +464,17 @@ try {
       if (stopped.length) cut = `stopped what ${o.end}'s cut-off start left running (${stopped.join(', ')}; its worktree stays) and `;
       if (unread.length) cut += `took what ${unread.join(' and ')} could not show as stopped by hand (--stopped) and `;
     }
-    const bgOf = () => (w?.kind === 'bg' && w.session ? liveSessions(CFG).find((s) => s.sessionId === w.session && s.kind === 'bg') : undefined);
+    // Under its live id when it moved (a resume under a new id), as --who and --wake find it.
+    const live = w?.kind === 'bg' && w.session ? await liveOf(reg) : undefined;
+    const bgOf = () => {
+      const s = live?.of(w);
+      return s?.kind === 'bg' ? s : undefined;
+    };
     const run = bgOf();
+    if (live && !live.read && !run) process.stderr.write(`claude agents --json could not be read, so a session ${o.end} moved to was not looked for: stop any job named ${o.end} in claude agents by hand\n`);
+    const job = run && (run.jobId || run.sessionId.slice(0, 8));
     if (run) {
-      const stop = spawnSync(which('claude'), ['stop', run.jobId || w.session.slice(0, 8)], { encoding: 'utf8', timeout: 15000 });
+      const stop = spawnSync(which('claude'), ['stop', job], { encoding: 'utf8', timeout: 15000 });
       for (let i = 0; i < 20 && bgOf(); i++) sleep(250); // gone within a second when measured
       if (bgOf()) fail(`could not stop ${o.end}'s background session (${(stop.stderr || stop.stdout || '').trim().split('\n')[0] || `claude stop exited ${stop.status}`}); it stays in the registry`);
     }
@@ -455,7 +483,7 @@ try {
     // The session goes back to being the owner's own: its marker goes, so the broker leaves its prompts alone.
     const marker = markerPath(ended?.session);
     if (marker) rmSync(marker, { force: true });
-    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${run.jobId || w.session.slice(0, 8)}; its worktree stays) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
+    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}; its worktree stays) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The worker
@@ -505,7 +533,7 @@ try {
     const ws = o.rebrief === 'all' ? all : all.filter((w) => w.name === o.rebrief);
     if (!ws.length) fail(`no worker named ${o.rebrief}`);
     const template = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
-    const live = liveSessions(CFG);
+    const { of, blind } = await liveOf(all);
     for (const w of ws) {
       const file = w.brief || join(D, 'briefs', `${w.name}.md`);
       const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
@@ -520,10 +548,10 @@ try {
       };
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       writeFileSync(file, render(template, fill), { mode: 0o600 });
-      const s = w.session && live.find((x) => x.sessionId === w.session);
+      const s = of(w);
       process.stdout.write(s
         ? `${w.name}: brief rewritten. Send with SendMessage to "${s.name}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
-        : `${w.name}: brief rewritten; no live session, it reads the new one when it resumes.\n`);
+        : `${w.name}: brief rewritten; no live session${blind}, it reads the new one when it resumes.\n`);
     }
     process.exit(0);
   }
@@ -549,9 +577,10 @@ try {
     // Only the thread id changes: a brief may say more on that line (a parent thread to read too).
     const brief = w.thread ? old.replace(`**Thread:** ${w.thread}`, () => `**Thread:** ${thread}`) : old;
     if (brief !== old) writeFileSync(file, brief, { mode: 0o600 });
-    const s = w.session && liveSessions(CFG).find((x) => x.sessionId === w.session);
+    const { of, blind } = await liveOf(readRegistry().workers ?? []);
+    const s = of(w);
     const say = `Your onscope thread is now ${thread}${was ? `, not ${was}` : ''}: only a thread's owner reaches the owner's pane. Read ${file} again. Write your destination, Next, decisions and every open question to ${thread} now, through the onscope map skill, then carry on; your work and destination stay as they are.`;
-    process.stdout.write(`${w.name} moved to ${thread}${brief !== old ? '; its brief says so' : `; its brief (${file}) has no Thread line to change`}. ${s ? `Send with SendMessage to "${s.name}": ${say}` : `It has no live session; when it resumes, send it: ${say}`}\n`);
+    process.stdout.write(`${w.name} moved to ${thread}${brief !== old ? '; its brief says so' : `; its brief (${file}) has no Thread line to change`}. ${s ? `Send with SendMessage to "${s.name}": ${say}` : `It has no live session${blind}; when it resumes, send it: ${say}`}\n`);
     process.exit(0);
   }
   if (o.bind) {

@@ -417,6 +417,7 @@ Append-only, one JSON object per line, written only by `skills/review/scripts/lo
 - `<private>` spans are removed. A finding whose raw text or final row holds a credential shape is dropped.
 - **summary:** prints `{"reviews": n, "checks": {check: {fixed, reported, carded, dismissed, missed, real, kinds: {kind: {the same counts}}}}}`, where `real` = fixed + reported + carded. Lines written before the fixed list (2026-11-07) whose check is free text count under `other`, with that text as their kind.
 - **summary --since:** a date alone (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`) means local midnight; an out-of-range month or day is refused. Rows with a bad date or a non-string check are skipped.
+- **summary --log:** repeatable, a file or a folder (its own review-log.jsonl and each subfolder's, one level); read instead of this machine's log; a line counts as often as the one file holding it most does, so a row copied into two logs counts once; a missing path, a path that is not a file or folder, or a folder with no review-log.jsonl is refused.
 
 ## Setup record: `<config dir>/onscope/setup-state.json`
 The settings entries `/setup` added itself, so switching presets removes only those and never an entry the user had before onscope.
