@@ -20,8 +20,9 @@
 // - Edit, Write and NotebookEdit of a switch file (safety*.json, workers.json, setup-state.json in the
 //   onscope data folder, by resolved path) are denied (isSafetyFile).
 // - `node …/safety.mjs …` runs only with the plugin's own file (plainSafety, ownScript).
-// - While a switch change waits for the owner's yes (safety.pending.json exists), a nested
-//   `claude -p`, `--continue` or `--resume` is denied; one that skips permissions always is.
+// - While a switch change waits for the owner's yes (safety.pending.json holds a live entry, or
+//   cannot be read), a nested `claude -p`, `--continue` or `--resume` is denied; one that skips
+//   permissions always is.
 // Owner decision (2026-11-02): the text guard on the data folder, the config-folder git checks and
 // the runner check are gone. They blocked ordinary commands far more often than they caught anything
 // (rule 7), and a text guard cannot hold the same user anyway. Lines are read through
@@ -158,6 +159,30 @@ async function trashDir($: EngineInterface): Promise<string | undefined> {
   return (await $.fs.exists(`${home}/.Trash`)) ? `${home}/.Trash` : `${home}/.local/share/Trash/files`
 }
 
+// Whether safety.pending.json holds an entry still alive under the lifetimes in docs/formats.md, the same test as
+// pending() in scripts/safety-confirm.mjs (which prunes only on its next write, so a file can outlive its entries:
+// a stale preview once denied every nested claude for two days). A proposed request lives 15 minutes, an armed
+// preview and a set token 60 s. Missing, empty or unparseable: nothing waits (safety-confirm reads it as empty too).
+// A file that exists but cannot be read (EACCES, EPERM) answers 'unreadable': the caller denies, because a hidden
+// file may hold a live request, and safety-confirm also refuses to treat it as empty.
+async function switchWaits($: EngineInterface, data: string): Promise<boolean | 'unreadable'> {
+  const path = `${data}/safety.pending.json`
+  const text = await $.fs.read(path).catch(async () => ((await $.fs.exists(path).catch(() => true)) ? null : ''))
+  if (text === null) return 'unreadable'
+  type Entry = { request?: unknown; at?: unknown; armed?: unknown } | null
+  let p: { sessions?: unknown; sets?: unknown } | null
+  try {
+    p = JSON.parse(text)
+  } catch {
+    return false
+  }
+  const now = Date.now()
+  // The same comparison as pending(), JS coercion included, so a value it counts live ("123", [123]) counts here too.
+  const live = (at: unknown, ms: number) => now - (at as number) < ms
+  const all = (o: unknown): Entry[] => (o && typeof o === 'object' ? Object.values(o) : [])
+  return all(p?.sessions).some(e => (e?.request ? live(e.at, 15 * 60_000) : live(e?.armed, 60_000))) || all(p?.sets).some(t => live(t?.at, 60_000))
+}
+
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
 export const register: Register = on => {
   const pathOf = (e: unknown) => String((e as { file_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
@@ -174,7 +199,9 @@ export const register: Register = on => {
     const data = await dataDir($)
     const nested = nestedClaude(e.command)
     if (nested === 'bypass') return SAFETY_DENY('a nested claude may not skip permissions')
-    if (nested && (!data || (await $.fs.exists(`${data}/safety.pending.json`)))) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
+    const waits = nested && (!data || (await switchWaits($, data)))
+    if (waits === 'unreadable') return SAFETY_DENY(`${data}/safety.pending.json could not be read, so a switch change may be waiting for the owner's yes and a nested claude may not run; ask the owner to check that file`)
+    if (waits) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')

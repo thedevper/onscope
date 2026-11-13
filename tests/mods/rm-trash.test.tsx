@@ -232,7 +232,7 @@ test('a relative Trash folder or no usable HOME denies the rm; the real rm never
 
 test('a nested claude -p, --continue or --resume is denied while a switch change waits for the owner', async ($, on) => {
   const nested = ['claude -p yes', 'claude --print yes', 'claude -p --continue yes', 'claude -c yes', 'claude --resume abc yes', 'claude -r abc yes', 'npx claude -p yes', '/usr/local/bin/claude -p yes', 'env claude -p yes']
-  const waiting = world(on, { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sessions: { s: { request: { line: 'push' } } } }) } })
+  const waiting = world(on, { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sessions: { s: { request: { line: 'push' }, at: Date.now() } } }) } })
   for (const command of nested) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   expect([...waiting]).toEqual([])
 })
@@ -241,6 +241,75 @@ test('with no switch change waiting, a nested claude runs', async ($, on) => {
   const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'claude -p "summarise the log"' })
   expect([...ran]).toEqual(['claude -p "summarise the log"'])
+})
+
+// The lifetimes in docs/formats.md: an armed preview and a set token live 60 s, a proposed request 15 minutes.
+// Incident: a preview mark left in the file kept every nested claude denied for two days.
+const MIN = 60_000
+const PENDING = `${DATA}/safety.pending.json`
+const ago = (ms: number) => Date.now() - ms
+test('a nested claude is denied only while safety.pending.json holds a live entry', async ($, on) => {
+  const live = [
+    { sessions: { s: { request: { line: 'push' }, at: ago(14 * MIN) } } },
+    { sessions: { s: { armed: ago(30_000), args: 'push auto' } } },
+    { sets: { 'push auto': { session: 's', at: ago(30_000) } } },
+    // A time written as text: safety-confirm's pending() compares it by JS coercion and counts it live.
+    { sessions: { s: { request: { line: 'push' }, at: String(ago(MIN)) } } },
+  ]
+  const expired = [
+    { sessions: { s: { request: { line: 'push' }, at: ago(16 * MIN) } } },
+    { sessions: { s: { armed: ago(2 * MIN), args: 'push auto' } } },
+    { sets: { 'push auto': { session: 's', at: ago(2 * MIN) } } },
+    { sessions: { a: { armed: ago(2 * 24 * 60 * MIN), args: 'push auto' }, b: { request: { line: 'push' }, at: ago(20 * MIN) } }, sets: { x: { session: 'a', at: ago(5 * MIN) } } },
+    { sessions: { s: { request: { line: 'push' } } } },
+    {},
+  ]
+  const mixed = { sessions: { a: { armed: ago(2 * 24 * 60 * MIN), args: 'push auto' }, b: { request: { line: 'push' }, at: ago(MIN) } }, sets: { x: { session: 'a', at: ago(5 * MIN) } } }
+  // world() keeps this object, so each case changes it in place.
+  const files: Record<string, string> = {}
+  const ran = world(on, { files })
+  const command = 'claude -p yes'
+  for (const p of [...live, mixed]) {
+    files[PENDING] = JSON.stringify(p)
+    expect(`${JSON.stringify(p)} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('waits for the owner')
+  }
+  expect([...ran]).toEqual([])
+  for (const p of expired) {
+    files[PENDING] = JSON.stringify(p)
+    await $.tool.call({ tool: 'Bash', command })
+  }
+  expect([...ran]).toEqual(expired.map(() => command))
+})
+
+test('a pending file that is empty or not JSON lets a nested claude run; one that cannot be read denies it', async ($, on) => {
+  const files: Record<string, string> = {}
+  const ran = world(on, { files })
+  for (const body of ['', 'not json', 'null', '[]']) {
+    files[PENDING] = body
+    await $.tool.call({ tool: 'Bash', command: 'claude -p yes' })
+  }
+  expect([...ran]).toEqual(['claude -p yes', 'claude -p yes', 'claude -p yes', 'claude -p yes'])
+  // A folder of that name stands for a file that exists but cannot be read (EACCES, EPERM): the read fails.
+  delete files[PENDING]
+  files[`${PENDING}/x`] = ''
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'claude -p yes' }))).toContain('could not be read')
+  expect([...ran]).toHaveLength(4)
+})
+
+test('a pending file whose read fails and whose exists check throws counts as unreadable', async ($, on) => {
+  const ran: string[] = []
+  on('env.get', (_: any, e: any) => ({ value: ENV[e.name] }))
+  on('session.cwd', () => ({ value: CWD }))
+  on('fs.read', () => ({ deny: 'EACCES' }))
+  on('fs.exists', () => {
+    throw new Error('EACCES')
+  })
+  on('tool.call', (_: any, e: any) => {
+    ran.push(e.command)
+    return { result: {} }
+  })
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'claude -p yes' }))).toContain('could not be read')
+  expect(ran).toEqual([])
 })
 
 // Real paths here keep the spelling's case, as on a case-insensitive volume a stat may.
@@ -264,7 +333,7 @@ test('if the check fails, rm is denied and nothing runs; other commands still ru
 
 test('every spelling of a nested claude is denied while a switch change waits; bypass flags always', async ($, on) => {
   const nested = ['claude-code -p yes', '/home/test/.local/share/claude/versions/2.1.0 -p yes', 'npx @anthropic-ai/claude-code -p yes', 'bunx @anthropic-ai/claude-code@latest --continue yes', 'pnpm dlx @anthropic-ai/claude-code -r abc yes', 'npx claude -p yes']
-  const waiting = world(on, { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sessions: { s: { request: { line: 'push' } } } }) } })
+  const waiting = world(on, { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sessions: { s: { request: { line: 'push' }, at: Date.now() } } }) } })
   for (const command of nested) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
   expect([...waiting]).toEqual([])
 })
@@ -286,7 +355,7 @@ test('show --json counts only when it exits 0', async ($, on) => {
 })
 
 test('a program word built from $ counts as claude with -p, --continue, --resume or a permission skip', async ($, on) => {
-  const w: World = { files: { [`${DATA}/safety.pending.json`]: '{}' } }
+  const w: World = { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sets: { 'push auto': { session: 's', at: Date.now() } } }) } }
   const ran = world(on, w)
   for (const command of ['"$(which claude)" -p yes', 'cc=claude; $cc -p yes', '$CLAUDE --resume abc yes', '`which claude` --continue yes']) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
@@ -313,7 +382,7 @@ test('a show --json that exits 1 gives no repo top folder either', async ($, on)
 const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks']
 
 test('a nested claude inside sh -c, bash -c, eval, a here-string or xargs counts too; $0, {} and -pc as well', async ($, on) => {
-  const w: World = { files: { [`${DATA}/safety.pending.json`]: '{}' } }
+  const w: World = { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sets: { 'push auto': { session: 's', at: Date.now() } } }) } }
   const ran = world(on, w)
   for (const command of [`sh -c 'claude -p yes'`, 'bash -c "claude --continue yes"', 'eval claude -p yes', `bash <<< 'claude -p yes'`, 'echo yes | xargs claude -p', `sh -c '$0 -p yes' claude`, 'xargs -I{} {} -p yes < list', '$X -pc yes', `sh -c 'sh -c "claude -r abc yes"'`]) {
     expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('Nothing was changed')
