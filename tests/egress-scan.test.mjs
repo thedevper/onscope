@@ -376,3 +376,27 @@ registerHooks({ resolve(spec, ctx, next) { const r = next(spec, ctx); process.st
   assert.equal(plain.status, 0, plain.stderr);
   assert.doesNotMatch(plain.stderr, /secret-scan\.mjs|safety\.mjs/);
 });
+
+test('gh pr create scans the commits no GitHub remote has, even when a mirror already has them', () => {
+  const w = world();
+  pushed(w);
+  git(w.repo, 'switch', '-q', '-c', 'feat/m');
+  git(w.repo, 'add', '.env');
+  git(w.repo, 'commit', '-q', '-m', 'env');
+  // Pushed to an internal mirror first: only refs/remotes/backup/* has the commit.
+  git(w.repo, 'remote', 'add', 'backup', 'https://gitlab.example.invalid/me/r.git');
+  git(w.repo, 'update-ref', 'refs/remotes/backup/feat/m', 'HEAD');
+  const r = w.hook('gh pr create --fill');
+  assert.equal(r.decision, 'ask');
+  assert.match(r.reason, /credential at \.env:1/);
+  // A mirror named origin/m keeps its refs under refs/remotes/origin/m/: they are not origin's.
+  git(w.repo, 'config', 'remote.origin/m.url', 'https://gitlab.example.invalid/me/m.git');
+  git(w.repo, 'update-ref', 'refs/remotes/origin/m/feat/m', 'HEAD');
+  assert.match(w.hook('gh pr create --fill').reason, /credential at \.env:1/, 'mirror named origin/m');
+  // A commit already on the GitHub remote is not scanned again.
+  git(w.repo, 'update-ref', 'refs/remotes/origin/feat/old', 'HEAD');
+  git(w.repo, 'commit', '-q', '--allow-empty', '-m', 'later');
+  const later = w.hook('gh pr create --fill');
+  assert.match(later.reason, /push = ask/);
+  assert.doesNotMatch(later.reason, /credential/);
+});

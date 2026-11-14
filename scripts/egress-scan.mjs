@@ -274,6 +274,29 @@ const gitIn = (dir, args, max = LOG_MAX) => {
 // owner/repo of a GitHub remote URL, lowercased.
 const slug = (url) => /github\.com[:/]+([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(url ?? '')?.[1].toLowerCase();
 
+// The names of the remotes with a GitHub URL, the remotes gh reads.
+function githubRemotes(dir) {
+  const urls = gitIn(dir, ['config', '--get-regexp', String.raw`^remote\..*\.url$`]).stdout?.split('\n') ?? [];
+  return new Set(urls.map((l) => /^remote\.(.+)\.url (.*)$/.exec(l)).filter((m) => m && slug(m[2])).map((m) => m[1]));
+}
+
+// What GitHub already has: the GitHub remotes' remote-tracking refs, or every remote's when this clone
+// never fetched one. A mirror's refs alone never count, so a commit on an internal mirror is still scanned.
+// A remote named <r>/x (a mirror) keeps its refs under refs/remotes/<r>/x/: those are excluded (git applies
+// --exclude to --glob, not to --remotes=<pattern>). A name with glob characters could match other remotes.
+function githubHas(dir) {
+  const all = gitIn(dir, ['remote']).stdout?.split('\n').filter(Boolean) ?? [];
+  const github = [...githubRemotes(dir)];
+  if (github.some((r) => /[*?[\\]/.test(r))) return ['--remotes'];
+  const has = github.flatMap((r) => {
+    const nested = all.filter((o) => o.startsWith(`${r}/`));
+    const refs = gitIn(dir, ['for-each-ref', '--format=%(refname)', `refs/remotes/${r}/`]).stdout?.split('\n') ?? [];
+    const own = refs.some((ref) => ref && !nested.some((o) => ref.startsWith(`refs/remotes/${o}/`)));
+    return own ? [...nested.map((o) => `--exclude=refs/remotes/${o}/*`), `--glob=refs/remotes/${r}/*`] : [];
+  });
+  return has.length ? has : ['--remotes'];
+}
+
 // For gh pr create: the branch it would push ("branch <name>"), or undefined when a remote-tracking ref of that branch on
 // a GitHub remote (refs/remotes/<remote>/<branch>, or its upstream) is at HEAD, the remotes gh reads.
 // A HEAD that does not resolve, or a detached one, pushes nothing (gh refuses it).
@@ -286,8 +309,7 @@ function prPushBranch(dir) {
   const branch = ref.slice('refs/heads/'.length);
   const atHead = new Set(gitIn(dir, ['for-each-ref', '--points-at=HEAD', '--format=%(refname)', 'refs/remotes']).stdout?.split('\n').filter(Boolean));
   const [upstream, upRemote] = gitIn(dir, ['for-each-ref', '--format=%(upstream) %(upstream:remotename)', ref]).stdout?.trim().split(' ') ?? [];
-  const urls = gitIn(dir, ['config', '--get-regexp', String.raw`^remote\..*\.url$`]).stdout?.split('\n') ?? [];
-  const github = new Set(urls.map((l) => /^remote\.(.+)\.url (.*)$/.exec(l)).filter((m) => m && slug(m[2])).map((m) => m[1]));
+  const github = githubRemotes(dir);
   const pushed = (github.has(upRemote) && atHead.has(upstream)) || [...github].some((r) => atHead.has(`refs/remotes/${r}/${branch}`));
   return pushed ? undefined : `branch ${branch}`;
 }
@@ -404,8 +426,8 @@ async function main(input) {
         if (unknown) unscannable.push('the commits it pushes (the repo it runs in is not known: a cd it cannot follow, pushd, popd, GIT_DIR or a folder not made yet)');
         else if (send.dynSource) unscannable.push('a source folder named by an expansion');
         else {
-          // gh pr create sends only the commits no remote-tracking ref has; a new repo gets the whole history.
-          const range = send.prPush ? ['HEAD', '--not', '--remotes'] : ['HEAD'];
+          // gh pr create sends only the commits GitHub lacks; a new repo gets the whole history.
+          const range = send.prPush ? ['HEAD', '--not', ...githubHas(send.push)] : ['HEAD'];
           const log = gitIn(send.push, ['log', '-p', '--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0', '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...range]);
           if (log.error?.code === 'ENOBUFS') unscannable.push('the history (too large)');
           else if (log.error) throw log.error;

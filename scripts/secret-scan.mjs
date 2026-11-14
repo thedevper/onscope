@@ -413,6 +413,26 @@ function pushRevs(ctx, args) {
   return [...revs];
 }
 
+// What the pushed remote already has: its remote-tracking refs. A remote it cannot name, or one this
+// clone never fetched (or a URL), falls back to every remote's refs. A mirror's refs alone never
+// count: a commit pushed to an internal mirror first is still scanned when it goes to GitHub.
+function targetHas(ctx, args) {
+  const every = ['--remotes'];
+  if (args.some((a) => a.dyn || /^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t))) return every;
+  // No remote named: git's own pick (pushRemote, pushDefault, the branch's remote, origin).
+  const head = () => git(ctx, ['symbolic-ref', '-q', 'HEAD'], [0, 1]).text.trim();
+  const name = args.find((a) => !a.t.startsWith('-'))?.t || git(ctx, ['for-each-ref', '--format=%(push:remotename)', head() || 'refs/heads/-']).text.trim() || 'origin';
+  if (git(ctx, ['config', '--get', `remote.${name}.url`], [0, 1, 2]).status !== 0) return every;
+  // --glob=refs/remotes/<name>/*, the * crossing slashes; a name with glob characters (only a hand-written
+  // config has one) could match other remotes. A remote named <name>/x (a mirror) keeps its refs under
+  // refs/remotes/<name>/x/: those are excluded (git 2.56 applies --exclude to --glob, not to --remotes=<pattern>).
+  if (/[*?[\\]/.test(name)) return every;
+  const nested = git(ctx, ['remote']).text.split('\n').filter((r) => r.startsWith(`${name}/`));
+  const refs = git(ctx, ['for-each-ref', '--format=%(refname)', `refs/remotes/${name}/`]).text.split('\n');
+  const own = refs.some((r) => r && !nested.some((o) => r.startsWith(`refs/remotes/${o}/`)));
+  return own ? [...nested.map((o) => `--exclude=refs/remotes/${o}/*`), `--glob=refs/remotes/${name}/*`] : every;
+}
+
 function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
   const top = git(ctx, ['rev-parse', '--show-toplevel']).text.trim();
   const at = { ...ctx, dir: top };
@@ -450,7 +470,8 @@ function scan(action) {
   if (everything && git(ctx, ['rev-parse', '--git-dir'], [0, 128]).status) return { found, unscannable: ['(no repository in this folder to scan)'], tooLarge };
   if (action.kind === 'push' || everything) {
     const revs = everything ? ['--all'] : pushRevs(ctx, action.args);
-    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', '--remotes']));
+    const has = action.kind === 'push' || action.sure === 'push' ? targetHas(ctx, action.args) : ['--remotes'];
+    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...has]));
   }
   if (action.kind === 'commit' || everything) {
     const add = everything ? { force: action.force, specs: null } : action.added.get(repoKey(ctx));

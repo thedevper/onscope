@@ -368,3 +368,33 @@ test('bypassPermissions: a switch ask or a scan that could not run stays a silen
   assert.equal(gone.decision, undefined);
   assert.match(gone.out.systemMessage, /^onscope secret scan could not run \(.+\); not blocked in bypassPermissions\.$/);
 });
+
+test('git push scans the commits the pushed remote lacks, even when a mirror already has them', () => {
+  const { repo, scan, stage } = pushed();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  // The commit went to an internal mirror first: only refs/remotes/backup/* has it.
+  git(repo, 'remote', 'add', 'backup', 'https://gitlab.example.invalid/me/r.git');
+  git(repo, 'update-ref', 'refs/remotes/backup/main', 'HEAD');
+  for (const cmd of ['git push origin HEAD:main', 'git push origin main', 'git push', 'git config user.name x && git push origin main']) {
+    const res = scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /deploy\.sh:1/, cmd);
+  }
+  // A mirror named origin/m keeps its refs under refs/remotes/origin/m/: they are not origin's
+  // (git remote add refuses that name only once origin exists; a config line or the other order makes it).
+  git(repo, 'config', 'remote.origin/m.url', 'https://gitlab.example.invalid/me/m.git');
+  git(repo, 'update-ref', 'refs/remotes/origin/m/fix/x', 'HEAD');
+  assert.match(scan('git push origin main').reason, /deploy\.sh:1/, 'mirror named origin/m');
+  // The branch's own pushRemote is the target of a plain git push.
+  git(repo, 'config', 'branch.main.pushRemote', 'backup');
+  assert.doesNotMatch(scan('git push').reason, /secret scan/, 'backup already has it');
+  // Pushing to the mirror itself sends nothing new.
+  assert.doesNotMatch(scan('git push backup main').reason, /secret scan/, 'the mirror has it');
+  // Once the pushed remote has the commit, it is not scanned again.
+  git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  assert.doesNotMatch(scan('git push origin main').reason, /secret scan/, 'origin has it');
+  // A remote this clone never fetched (or a URL) stays as conservative as before: --not every remote.
+  git(repo, 'remote', 'add', 'fresh', 'https://example.invalid/x.git');
+  assert.doesNotMatch(scan('git push fresh main').reason, /secret scan/, 'never fetched: as before');
+});
