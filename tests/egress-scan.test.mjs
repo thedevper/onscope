@@ -107,11 +107,101 @@ test('gh issue|pr comment|create --body-file: the file is scanned, a foreign rep
   for (const cmd of ['GH_REPO=other/proj gh issue comment 1 --body-file notes.txt', 'env GH_REPO=other/proj gh pr comment 2 --body-file notes.txt']) assert.match(w.hook(cmd).reason, /other\/proj/, cmd);
 });
 
+// The branch is on the remote at HEAD, as after git push: gh pr create then pushes nothing.
+const pushed = (w, branch = 'main') => git(w.repo, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD');
+
 test('a plain gh pr create to the own repo passes silently', () => {
   const w = world();
+  pushed(w);
   silent(w.hook('gh pr create --fill'), 'gh pr create --fill');
   silent(w.hook('gh pr create --title "fix: x" --body "why and how"'), 'inline body');
   silent(w.hook('gh pr view 3 && gh pr list'), 'reads');
+});
+
+test('gh pr create on a branch not on the remote is a push: the commits it sends are scanned, the push switch asks', () => {
+  const w = world();
+  pushed(w);
+  git(w.repo, 'switch', '-q', '-c', 'feat/x');
+  git(w.repo, 'add', '.env');
+  git(w.repo, 'commit', '-q', '-m', 'env');
+  for (const cmd of ['gh pr create --fill', 'gh pr new --title x --body y', 'gh pr create --web', "sh -c 'gh pr create --fill --dry-run'"]) {
+    const r = w.hook(cmd);
+    assert.equal(r.decision, 'ask', cmd);
+    assert.match(r.reason, /credential at \.env:1/, cmd);
+    assert.match(r.reason, /gh pr create pushes branch feat\/x \(push = ask by default\)/, cmd);
+  }
+  // In bypassPermissions a credential is a deny, as for gh repo create --push.
+  assert.equal(w.hook('gh pr create --fill', { mode: 'bypassPermissions' }).decision, 'deny');
+  // --head names a branch gh does not push.
+  for (const cmd of ['gh pr create --fill --head feat/x', 'gh pr create --fill -H me:feat/x', 'gh pr create --fill --head=feat/x', 'gh pr create --help']) silent(w.hook(cmd), cmd);
+  // Once the branch is on the remote at HEAD, nothing is pushed.
+  pushed(w, 'feat/x');
+  silent(w.hook('gh pr create --fill'), 'branch pushed');
+  // A newer local commit is pushed again: only it is scanned, not the commit already on the remote.
+  git(w.repo, 'add', 'notes.txt');
+  git(w.repo, 'commit', '-q', '-m', 'notes');
+  const again = w.hook('gh pr create --fill');
+  assert.equal(again.decision, 'ask');
+  assert.match(again.reason, /push = ask/);
+  assert.doesNotMatch(again.reason, /credential/);
+  // An upstream under another name counts as pushed when it is at HEAD.
+  git(w.repo, 'switch', '-q', '-c', 'feat/y');
+  git(w.repo, 'update-ref', 'refs/remotes/origin/elsewhere', 'HEAD');
+  git(w.repo, 'config', 'branch.feat/y.remote', 'origin');
+  git(w.repo, 'config', 'branch.feat/y.merge', 'refs/heads/elsewhere');
+  silent(w.hook('gh pr create --fill'), 'upstream at HEAD');
+  // Only that exact branch on a remote counts: not one whose name ends the same, nor a local upstream.
+  git(w.repo, 'switch', '-q', '-c', 'y');
+  git(w.repo, 'commit', '-q', '--allow-empty', '-m', 'y');
+  git(w.repo, 'update-ref', 'refs/remotes/origin/feat/y', 'HEAD');
+  git(w.repo, 'branch', '-f', 'main', 'HEAD');
+  git(w.repo, 'config', 'branch.y.remote', '.');
+  git(w.repo, 'config', 'branch.y.merge', 'refs/heads/main');
+  assert.match(w.hook('gh pr create --fill').reason, /pushes branch y \(push = ask/);
+  // A foreign base repo asks for both: the push and the send outside.
+  git(w.repo, 'switch', '-q', '-c', 'feat/z');
+  git(w.repo, 'commit', '-q', '--allow-empty', '-m', 'z');
+  const foreign = w.hook('gh pr create -R other/proj --fill');
+  assert.match(foreign.reason, /push = ask/);
+  assert.match(foreign.reason, /other\/proj, which is not the owner's own repo/);
+  // A same-named branch on a remote gh does not read (not GitHub) is no push yet.
+  git(w.repo, 'remote', 'add', 'backup', 'https://gitlab.example.invalid/me/r.git');
+  git(w.repo, 'update-ref', 'refs/remotes/backup/feat/z', 'HEAD');
+  assert.match(w.hook('gh pr create --fill').reason, /pushes branch feat\/z \(push = ask/);
+  // A detached HEAD: gh refuses it, nothing is pushed.
+  git(w.repo, 'switch', '-q', '--detach');
+  silent(w.hook('gh pr create --fill'), 'detached HEAD');
+});
+
+test('gh pr create where the hook cannot know the branch it pushes is taken as a push', () => {
+  const w = world();
+  pushed(w);
+  silent(w.hook('gh pr create --fill'), 'main is on the remote');
+  // The repo it runs in is not known: the commits cannot be scanned and the push switch asks.
+  for (const cmd of ['cd "$D" && gh pr create --fill', 'cd - && gh pr create --fill', 'pushd sub && gh pr create --fill', 'GIT_DIR=x/.git gh pr create --fill', `cd "$D" && sh -c 'gh pr create --fill'`, 'cd fresh-clone && gh pr create --fill']) {
+    const r = w.hook(cmd);
+    assert.equal(r.decision, 'ask', cmd);
+    assert.match(r.reason, /cannot scan: the commits it pushes \(the repo it runs in is not known/, cmd);
+    assert.match(r.reason, /gh pr create pushes the current branch \(push = ask/, cmd);
+  }
+  // A git command earlier in the line may switch the branch or commit before gh pushes.
+  for (const cmd of ['git switch -c feat/q && gh pr create --fill', 'git commit -qam y; gh pr create --fill']) {
+    const r = w.hook(cmd);
+    assert.match(r.reason, /gh pr create pushes the current branch \(push = ask/, cmd);
+    assert.doesNotMatch(r.reason, /cannot scan/, cmd);
+  }
+  // cd into a known folder is followed as before.
+  silent(w.hook('cd . && gh pr create --fill'), 'cd .');
+});
+
+test('gh pr create on an unpushed branch with push = auto passes when its commits are clean', () => {
+  const w = world({ safety: (repo) => ({ [`repo:${join(repo, '.git')}`]: { push: 'auto' } }) });
+  git(w.repo, 'switch', '-q', '-c', 'feat/x');
+  git(w.repo, 'commit', '-q', '--allow-empty', '-m', 'x');
+  silent(w.hook('gh pr create --fill'), 'push auto, clean');
+  git(w.repo, 'add', '.env');
+  git(w.repo, 'commit', '-q', '-m', 'env');
+  assert.match(w.hook('gh pr create --fill').reason, /credential at \.env:1/);
 });
 
 test('curl and wget uploads: the files are scanned and the send asks', () => {
@@ -170,6 +260,7 @@ test('commands inside sh -c, eval and node -e are read too', () => {
   assert.equal(node.decision, 'ask');
   assert.match(node.reason, /credential at \.env:1/);
   assert.equal(w.hook("echo 'gh gist create notes.txt' | sh").decision, 'ask');
+  pushed(w);
   silent(w.hook("sh -c 'gh pr create --fill'"), 'own-repo pr inside sh -c');
   // A wrapper flag it cannot read (env -S splits a string into a command) asks; so does csh -c.
   assert.equal(w.hook("env -S 'gh gist create notes.txt'").decision, 'ask');

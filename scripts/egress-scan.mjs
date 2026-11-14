@@ -1,12 +1,13 @@
 // PreToolUse hook on Bash: commands that send local files or commits out through gh, curl or wget,
 // which the secret scan (git commit/push only) never sees. Before such a send it scans the local
-// files the command names for credential shapes, treats `gh repo create … --push` as a push (the
-// history is scanned and the push switch applies), and asks when the target is not the owner's own
+// files the command names for credential shapes, treats `gh repo create … --push` and a `gh pr create`
+// with no --head on a branch not on the remote at HEAD as a push (the commits it would send are
+// scanned and the push switch applies), and asks when the target is not the owner's own
 // repo (rule 2). A credential hit in bypassPermissions is a deny with the reason, so the model reads
 // it; any other ask there only warns. Other commands get no output.
 //
-// The shapes: gh repo create --push; gh gist create; gh api writes (-X POST/PUT/PATCH/DELETE, or
-// fields without -X GET); gh issue|pr comment|create|edit|review (with --body-file / -F scanned);
+// The shapes: gh repo create --push; gh pr create|new with no --head (a push when it would push);
+// gh gist create; gh api writes (-X POST/PUT/PATCH/DELETE, or fields without -X GET); gh issue|pr comment|create|edit|review (with --body-file / -F scanned);
 // gh release create|upload (the assets); curl with -d/--data*/--json/-F/--form/-T, -H @file,
 // --url-query, --expand-*, --variable and -K (a proxy or --connect-to/--resolve is never loopback);
 // wget with --post-*/--body-*. Inside sh -c, bash -lc
@@ -15,7 +16,7 @@
 // The scan and the switch readers are the secret scan's own (scripts/secret-scan.mjs, safety.mjs).
 // The prefix rules (SHELLS, INTERP, WRAPPERS, unwrap) mirror the secret scan's; change both.
 // Any error on an egress command exits 2, which blocks that call.
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin } from './lib/io.mjs';
@@ -57,6 +58,7 @@ function unwrap(words, env) {
   const assign = (t) => {
     const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(t);
     if (m?.[1] === 'GH_REPO') env.GH_REPO = m[2];
+    if (/^GIT_(DIR|WORK_TREE)$/.test(m?.[1] ?? '')) env.gitDir = true;
     if (/_proxy$/i.test(m?.[1] ?? '')) env.proxy = true;
     return m;
   };
@@ -117,7 +119,9 @@ function parse(args, valued) {
 
 // One send: { what, target, files: [word], stdin, dynData, uncertain, cwd } and how its target is
 // judged: own (false: never the owner's), repo (owner/repo or the gh default; null: not a repo),
-// urls (curl/wget), push (the folder gh repo create --push pushes) and dynSource.
+// urls (curl/wget), push (the folder gh repo create --push pushes; set for gh pr create once it would
+// push), prPush (a gh pr create with no --head), dynSource, dirLost (the folder or repo it runs in is
+// not known) and gitBefore (a git command earlier in the line may move HEAD or make commits).
 function gh(args, cwd) {
   const [sub, verb] = [args[0]?.t, args[1]?.t];
   const rest = args.slice(sub === 'api' ? 1 : 2);
@@ -125,7 +129,7 @@ function gh(args, cwd) {
     const p = parse(rest, GH_VALUE.repo);
     if (!p.has(/^--push$/)) return;
     const src = p.get(/^(-s|--source)$/)[0];
-    return { what: 'gh repo create --push', target: p.pos[0]?.t ?? 'a new repo', files: [], push: resolve(cwd, src?.t ?? '.'), dynSource: Boolean(src?.dyn) };
+    return { what: 'gh repo create --push', target: p.pos[0]?.t ?? 'a new repo', own: true, files: [], push: resolve(cwd, src?.t ?? '.'), dynSource: Boolean(src?.dyn) };
   }
   if (sub === 'gist' && (verb === 'create' || verb === 'new' || verb === 'edit')) {
     const p = parse(rest, GH_VALUE.gist);
@@ -159,7 +163,9 @@ function gh(args, cwd) {
     const url = p.pos.map((v) => /^(?:https?:\/\/)?github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\//i.exec(v.t)?.[1]).find(Boolean);
     const repo = url ?? flag;
     const dynData = p.get(/^(-b|--body|-t|--title)$/).some((v) => v.dyn);
-    return { what: `gh ${sub} ${verb}`, target: repo ?? 'this repo', repo: repo ? repoName(repo) : undefined, files: bodyFiles.filter((v) => v.t !== '-'), stdin: bodyFiles.some((v) => v.t === '-'), dynData };
+    // With no --head, gh pr create pushes the current branch when the remote lacks it at HEAD (gh's help).
+    const prPush = sub === 'pr' && (verb === 'create' || verb === 'new') && !p.has(/^(-H|--head|-h|--help)$/);
+    return { what: `gh ${sub} ${verb}`, target: repo ?? 'this repo', repo: repo ? repoName(repo) : undefined, files: bodyFiles.filter((v) => v.t !== '-'), stdin: bodyFiles.some((v) => v.t === '-'), dynData, prPush };
   }
 }
 
@@ -203,6 +209,8 @@ export function sends(command, cwd, depth = 0, outer = false) {
   const segs = shellWords(command);
   const line = outer || segs.some((s) => s.w.some((x) => EGRESS_WORD.test(x.t)) || EGRESS_WORD.test(s.body));
   let dir = cwd;
+  let dirLost = false;
+  let gitBefore = false;
   for (const seg of segs) {
     const env = {};
     const w = unwrap(seg.w, env);
@@ -214,8 +222,13 @@ export function sends(command, cwd, depth = 0, outer = false) {
     const prog = w[0];
     if (!prog) continue;
     const name = basename(prog.t);
-    if (name === 'cd' && w[1] && !w[1].dyn) {
+    if (name === 'cd' && w[1] && !w[1].dyn && !w[1].t.startsWith('-')) {
       dir = resolve(dir, expandHome(w[1].t));
+      continue;
+    }
+    // A folder change it cannot follow (cd "$D", cd -, pushd, popd): the repo a later push reads is unknown.
+    if (/^(cd|pushd|popd)$/.test(name)) {
+      dirLost = true;
       continue;
     }
     const args = w.slice(1);
@@ -225,7 +238,8 @@ export function sends(command, cwd, depth = 0, outer = false) {
     }
     if (SHELLS.test(name) || name === 'eval') {
       const code = name === 'eval' ? args.map((a) => a.t).join(' ') : args.find((a, i) => /^-\w*c\w*$/.test(args[i - 1]?.t ?? ''))?.t;
-      if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line));
+      const mark = { ...(dirLost && { dirLost }), ...(gitBefore && { gitBefore }) };
+      if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line).map((s) => ({ ...s, ...mark })));
       else if ((seg.piped || seg.here) && line) uncertain(`a ${name} fed through a pipe or here-document`);
       continue;
     }
@@ -237,6 +251,7 @@ export function sends(command, cwd, depth = 0, outer = false) {
       if (args.some((a) => EGRESS_WORD.test(a.t))) uncertain(`${name} runs gh, curl or wget`);
       continue;
     }
+    if (name === 'git') gitBefore = true;
     const send = name === 'gh' ? gh(args, dir) : name === 'curl' ? curl(args) : name === 'wget' ? wget(args) : undefined;
     if (!send) continue;
     if (send.urls) {
@@ -245,7 +260,7 @@ export function sends(command, cwd, depth = 0, outer = false) {
       send.target = hosts.length ? [...new Set(hosts)].join(', ') : 'an unknown host';
       send.own = false;
     }
-    out.push({ ...send, cwd: dir, ...(env.GH_REPO !== undefined && { ghRepo: env.GH_REPO }) });
+    out.push({ ...send, cwd: dir, ...(env.GH_REPO !== undefined && { ghRepo: env.GH_REPO }), ...((dirLost || env.gitDir) && { dirLost: true }), ...(gitBefore && { gitBefore }) });
   }
   return out;
 }
@@ -258,6 +273,24 @@ const gitIn = (dir, args, max = LOG_MAX) => {
 
 // owner/repo of a GitHub remote URL, lowercased.
 const slug = (url) => /github\.com[:/]+([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(url ?? '')?.[1].toLowerCase();
+
+// For gh pr create: the branch it would push ("branch <name>"), or undefined when a remote-tracking ref of that branch on
+// a GitHub remote (refs/remotes/<remote>/<branch>, or its upstream) is at HEAD, the remotes gh reads.
+// A HEAD that does not resolve, or a detached one, pushes nothing (gh refuses it).
+function prPushBranch(dir) {
+  const head = gitIn(dir, ['rev-parse', '-q', '--verify', 'HEAD^{commit}']);
+  if (head.error) throw head.error;
+  if (head.status !== 0) return;
+  const ref = gitIn(dir, ['symbolic-ref', '-q', 'HEAD']).stdout?.trim();
+  if (!ref?.startsWith('refs/heads/')) return;
+  const branch = ref.slice('refs/heads/'.length);
+  const atHead = new Set(gitIn(dir, ['for-each-ref', '--points-at=HEAD', '--format=%(refname)', 'refs/remotes']).stdout?.split('\n').filter(Boolean));
+  const [upstream, upRemote] = gitIn(dir, ['for-each-ref', '--format=%(upstream) %(upstream:remotename)', ref]).stdout?.trim().split(' ') ?? [];
+  const urls = gitIn(dir, ['config', '--get-regexp', String.raw`^remote\..*\.url$`]).stdout?.split('\n') ?? [];
+  const github = new Set(urls.map((l) => /^remote\.(.+)\.url (.*)$/.exec(l)).filter((m) => m && slug(m[2])).map((m) => m[1]));
+  const pushed = (github.has(upRemote) && atHead.has(upstream)) || [...github].some((r) => atHead.has(`refs/remotes/${r}/${branch}`));
+  return pushed ? undefined : `branch ${branch}`;
+}
 
 // The gh login for github.com from gh's own hosts.yml (no network), or undefined.
 function ghLogin() {
@@ -350,10 +383,15 @@ async function main(input) {
   const asks = [];
   const inLine = findInDiff(asDiff('the command', command)).length ? ['the command itself'] : [];
   for (const send of list) {
+    // A folder it cannot follow, or one not made yet (cd into a fresh clone), leaves the repo unknown; a git
+    // command earlier in the line may switch the branch or commit: then gh pr create is taken as a push.
+    const unknown = send.dirLost || (send.prPush && !existsSync(send.cwd));
+    const branch = send.prPush ? (unknown || send.gitBefore ? 'the current branch' : prPushBranch(send.cwd)) : undefined;
+    if (branch) send.push = send.cwd;
     const dir = send.push ?? send.cwd;
     const scopes = scopesFor(dir, {}, state);
     const sw = effective(state, 'secret-scan', scopes, defs);
-    const own = Boolean(send.push) || isOwn(send);
+    const own = isOwn(send);
     if (sw.value !== 'off') {
       const found = [...inLine];
       const unscannable = [];
@@ -363,9 +401,12 @@ async function main(input) {
       }
       if (send.uncertain || send.stdin || send.dynData) for (const f of lineFiles(command, send.cwd)) scanFile(resolve(send.cwd, f), f, found, unscannable);
       if (send.push) {
-        if (send.dynSource) unscannable.push('a source folder named by an expansion');
+        if (unknown) unscannable.push('the commits it pushes (the repo it runs in is not known: a cd it cannot follow, pushd, popd, GIT_DIR or a folder not made yet)');
+        else if (send.dynSource) unscannable.push('a source folder named by an expansion');
         else {
-          const log = gitIn(send.push, ['log', '-p', '--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0', '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', 'HEAD']);
+          // gh pr create sends only the commits no remote-tracking ref has; a new repo gets the whole history.
+          const range = send.prPush ? ['HEAD', '--not', '--remotes'] : ['HEAD'];
+          const log = gitIn(send.push, ['log', '-p', '--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0', '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...range]);
           if (log.error?.code === 'ENOBUFS') unscannable.push('the history (too large)');
           else if (log.error) throw log.error;
           else if (log.status === 0) found.push(...findInDiff(log.stdout));
@@ -383,8 +424,10 @@ async function main(input) {
     }
     if (send.push) {
       const line = effective(state, 'push', scopes, defs);
-      if (line.value === 'ask') asks.push(`onscope: gh repo create --push pushes this repo's history (push = ask ${where(line)}). The owner can say "don't ask about push in this repo" to switch it.`);
-    } else if (!own) {
+      const pushes = send.prPush ? `gh pr create pushes ${branch}` : "gh repo create --push pushes this repo's history";
+      if (line.value === 'ask') asks.push(`onscope: ${pushes} (push = ask ${where(line)}). The owner can say "don't ask about push in this repo" to switch it.`);
+    }
+    if (!own) {
       asks.push(`onscope: ${send.what} sends to ${send.target}, which is not the owner's own repo (rule 2: ask before sending outside). Approve only if this send is meant.`);
     }
   }
