@@ -134,6 +134,23 @@ test('a line that cannot be parsed with certainty scans everything; ignored file
   for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) asks(b.scan(cmd), cmd);
 });
 
+// A sh -c body is read like the line around it: a git add before it counts for a commit inside
+// it, and a cd inside it ends with the subshell.
+test('a sh -c body shares the line state, and its cd does not outlast it', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const cwd = tempDir();
+  const acts = gitActions(`sh -c 'cd /elsewhere && git commit -m x'; git push`, cwd);
+  assert.deepEqual(acts.map((a) => [a.kind, a.ctx.dir]), [['commit', '/elsewhere'], ['push', cwd]]);
+  const b = sandbox();
+  writeFileSync(join(b.repo, 'new.txt'), `${AWS}\n`);
+  asks(b.scan(`git add new.txt && bash -c 'git commit -m x'`), 'add outside, commit inside');
+  // Not read as a body, so the whole line stays a scan of everything, never no action: more options
+  // after -c, a shell fed from a pipe or here-string, a GIT_DIR prefix, a -c after a script.
+  for (const cmd of ["sh -c -- 'git push'", "bash -c -e 'git push'", "echo 'git commit -m x' | sh -c 'sh'", "sh -c '. /dev/stdin' <<< 'git commit -m x'", "GIT_DIR=/o/.git sh -c 'git commit -m x'", "bash deploy.sh -c 'git push'"]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => [a.kind, a.sure]), [['any', undefined]], cmd);
+  }
+});
+
 test('.gitattributes cannot hide added lines as binary or through a textconv driver', () => {
   const { repo, stage, scan } = sandbox();
   stage('.gitattributes', '*.txt -diff\n*.cfg diff=hide\n');

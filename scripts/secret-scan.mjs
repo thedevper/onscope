@@ -147,150 +147,196 @@ export function gitActions(command, cwd) {
   let dir = cwd;
   const stack = [];
   let blind = '';
+  // The folder or repo came from an expansion or a GIT_DIR-like variable set earlier, so a "scan
+  // everything" runs in a guessed repo.
+  let dirLost = false;
+  const MOVES_REPO = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE)=/;
   let unsure = false;
   // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
   const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
   let carry = '';
-  const segs = shellWords(command);
-  // Git named anywhere in the line: a word or a here-document or here-string text.
-  const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
-  for (const seg of segs) {
-    // A redirect on a git command writes after it, so it blinds only the steps after that one.
-    blind ||= carry;
-    carry = '';
-    const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
-    const env = {};
-    const u = unwrap(seg.w, env);
-    const ctx = { dir, env };
-    const anyGit = seg.w.some((x) => gitWord(x.t)) || /\bgit\b/.test(seg.body);
-    const uncertain = () => actions.push({ kind: 'any', ctx: { dir, env: {} }, force });
-    if (u.uncertain) {
-      if (anyGit || unsure) uncertain();
-      continue;
-    }
-    if (u.assigned && Object.keys(env).length) {
-      unsure = true;
-      continue;
-    }
-    const w = u.w;
-    const prog = w[0];
-    if (!prog) continue;
-    const name = basename(prog.t);
-    if (name === 'cd' || name === 'pushd' || name === 'popd') {
-      if (w[1]?.dyn) blind ||= 'the line changes folder through an expansion';
-      else if (name === 'popd') dir = stack.pop() ?? dir;
-      else {
-        if (name === 'pushd') stack.push(dir);
-        dir = resolve(dir, (w[1]?.t ?? '~').replace(/^~(?=\/|$)/, process.env.HOME || '~'));
+  // One shell line; a sh -c or bash -c body is read the same way, with the same state, as
+  // egress-scan reads it (depth caps the nesting).
+  const walk = (line, depth) => {
+    const segs = shellWords(line);
+    // Git named anywhere in the line: a word or a here-document or here-string text.
+    const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
+    for (const seg of segs) {
+      // A redirect on a git command writes after it, so it blinds only the steps after that one.
+      blind ||= carry;
+      carry = '';
+      const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
+      const env = {};
+      const u = unwrap(seg.w, env);
+      const ctx = { dir, env };
+      const anyGit = seg.w.some((x) => gitWord(x.t)) || /\bgit\b/.test(seg.body);
+      // sure: the segment is literally git commit or git push, only its arguments (or an earlier
+      // step) are unread, so a credential in what it could send is denied in bypassPermissions like
+      // a commit read in full (see sureScope). Its repo must be known: after a folder or repo change
+      // it cannot follow it stays a warning. args: the push's own words when they were read.
+      const uncertain = (sure, args = []) => {
+        const known = sure && !dirLost;
+        actions.push({ kind: 'any', ctx: known ? ctx : { dir, env: {} }, force, ...(known && { sure, added, args }) });
+      };
+      if (u.uncertain) {
+        if (anyGit || unsure) uncertain();
+        continue;
       }
-      continue;
-    }
-    if (/^(export|declare|typeset|local|readonly)$/.test(name)) {
-      if (w.slice(1).some((x) => x.dyn || /^GIT_/.test(x.t) || gitWord(x.t.slice(x.t.indexOf('=') + 1)))) unsure = true;
-      continue;
-    }
-    if (prog.dyn || name !== 'git') {
-      const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
-      const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
-      if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
-      else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
-      continue;
-    }
-    if (writes) carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
-    let args = w.slice(1);
-    let sub;
-    let bad = false;
-    for (let depth = 0; ; depth++) {
-      let k = 0;
-      for (; k < args.length && args[k].t.startsWith('-'); k++) {
-        const a = args[k];
-        const val = () => (args[++k] ? args[k] : ((bad = true), { t: '', dyn: false }));
-        if (a.dyn) bad = true;
-        else if (a.t === '-C') {
-          const v = val();
-          bad ||= v.dyn;
-          ctx.dir = resolve(ctx.dir, v.t);
-        } else if (a.t === '-c' || a.t === '--config-env') {
-          const v = val();
-          bad ||= v.dyn || RISKY_CONFIG.test(v.t);
-        } else if (/^--config-env=/.test(a.t)) bad ||= RISKY_CONFIG.test(a.t.slice(13));
-        else if (/^--(git-dir|work-tree)(=|$)/.test(a.t)) {
-          const v = a.t.includes('=') ? { t: a.t.slice(a.t.indexOf('=') + 1), dyn: false } : val();
-          bad ||= v.dyn;
-          ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = v.t;
-        } else if (/^--(namespace|exec-path)$/.test(a.t)) val();
-        else if (!/^(--no-pager|-p|-P|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--(namespace|exec-path)=.*)$/.test(a.t)) bad = true;
+      if (u.assigned && Object.keys(env).length) {
+        unsure = true;
+        dirLost ||= Object.entries(env).some(([k, v]) => MOVES_REPO.test(`${k}=${v}`));
+        continue;
       }
-      if (args[k]?.dyn) bad = true;
-      if (bad) break;
-      sub = args[k]?.t;
-      args = args.slice(k + 1);
-      for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (ctx.env[key]) ctx.env[key] = resolve(ctx.dir, ctx.env[key]);
-      if (!sub || BUILTIN.has(sub)) break;
-      const alias = depth < 5 ? git(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim() : '';
-      if (!alias || alias.startsWith('!')) {
-        bad = true;
-        break;
+      const w = u.w;
+      const prog = w[0];
+      if (!prog) continue;
+      const name = basename(prog.t);
+      if (name === 'cd' || name === 'pushd' || name === 'popd') {
+        if (w[1]?.dyn) {
+          blind ||= 'the line changes folder through an expansion';
+          dirLost = true;
+        } else if (name === 'popd') dir = stack.pop() ?? dir;
+        else {
+          if (name === 'pushd') stack.push(dir);
+          dir = resolve(dir, (w[1]?.t ?? '~').replace(/^~(?=\/|$)/, process.env.HOME || '~'));
+        }
+        continue;
       }
-      args = [...(shellWords(alias)[0]?.w ?? []), ...args];
-    }
-    if (bad || (unsure && (sub === 'commit' || sub === 'push'))) {
-      uncertain();
-      continue;
-    }
-    if (sub === 'stage') sub = 'add';
-    if (sub === 'config') {
-      if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
-    } else if (sub === 'add') {
-      let force = false;
-      const specs = [];
-      let all = false;
-      for (const a of args) {
-        if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = true;
-        else if (/^(-f|--force)$/.test(a.t) || /^-[a-zA-Z]*f/.test(a.t)) force = true;
-        else if (/^(-A|--all|-u|--update)$/.test(a.t)) all = true;
-        else if (!a.t.startsWith('-')) specs.push(a.t);
+      if (/^(export|declare|typeset|local|readonly)$/.test(name)) {
+        if (w.slice(1).some((x) => x.dyn || /^GIT_/.test(x.t) || gitWord(x.t.slice(x.t.indexOf('=') + 1)))) unsure = true;
+        dirLost ||= w.slice(1).some((x) => MOVES_REPO.test(x.t) || (x.dyn && !/^[A-Za-z_]\w*=/.test(x.t)));
+        continue;
       }
-      if (specs.some((s) => s.startsWith(':') || s === '.')) all = true;
-      try {
-        const key = repoKey(ctx);
-        const prev = added.get(key) ?? { force: false, specs: [] };
-        added.set(key, { force: prev.force || force, specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
-      } catch (err) {
-        if (err instanceof OutOfTime) throw err;
+      // sh -c 'body': the body runs in a subshell, so a cd inside it does not outlast it. Only the
+      // -c among the shell's own options counts (bash deploy.sh -c prod is the script's argument).
+      // A shell fed from a pipe or here-text may run that too, and a GIT_DIR-like prefix moves the
+      // body's repo: those stay with the reading below.
+      const own = (i) => w.slice(1, i).every((x) => !x.dyn && x.t.startsWith('-'));
+      const read = !prog.dyn && SHELLS.test(name) && depth < 4 && !seg.piped && !seg.here && !Object.entries(env).some(([k, v]) => MOVES_REPO.test(`${k}=${v}`));
+      // More options after -c (sh -c -- 'x', bash -c -e 'x') move the body: read none then.
+      const body = read ? w.find((a, i) => i > 1 && /^-\w*c\w*$/.test(w[i - 1].t) && own(i) && !/^[-+]/.test(a.t)) : undefined;
+      // A $VAR stays in the body's text and is read as an expansion there; a $( ) is not in it.
+      if (body && !body.sub) {
+        const keep = { dir, stack: [...stack], dirLost };
+        const from = actions.length;
+        walk(body.t, depth + 1);
+        // Claude Code's own git push ask matches the outer line, never this body.
+        for (const a of actions.slice(from)) if (a.raw) a.raw = seg.raw;
+        ({ dir, dirLost } = keep);
+        stack.splice(0, Infinity, ...keep.stack);
+        if (writes) carry = `an earlier step in this line (${name}) writes files the scan cannot see yet`;
+        continue;
       }
-    } else if (BLIND.has(sub)) blind ||= `git ${sub} earlier in this line changes what gets committed`;
-    else if (sub === 'commit') {
-      let all = false;
-      const paths = [];
-      const files = [];
-      let ddash = false;
-      let dyn = false;
-      for (let k = 0; k < args.length; k++) {
-        const a = args[k].t;
-        if (args[k].dyn && (ddash || !a.startsWith('-'))) dyn = true;
-        if (ddash || !a.startsWith('-')) paths.push(resolve(ctx.dir, a));
-        else if (a === '--') ddash = true;
-        else if (a === '--all') all = true;
-        else if (a.startsWith('--pathspec-from-file')) all = true;
-        else if (a.startsWith('--file=')) files.push(a.slice(7));
-        else if (a === '--file') files.push(args[++k]?.t ?? '-');
-        else if (/^--(message|reuse-message|reedit-message|author|date|template|fixup|squash|cleanup|trailer)$/.test(a)) k++;
-        else if (/^-[^-]/.test(a)) {
-          for (let j = 1; j < a.length; j++) {
-            if (a[j] === 'a') all = true;
-            if ('mFCct'.includes(a[j])) {
-              const v = j === a.length - 1 ? args[++k]?.t ?? '' : a.slice(j + 1);
-              if (a[j] === 'F') files.push(v);
-              break;
+      if (prog.dyn || name !== 'git') {
+        const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
+        const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
+        if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
+        else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
+        continue;
+      }
+      if (writes) carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
+      let args = w.slice(1);
+      let sub;
+      let bad = false;
+      // lost: an expansion among git's own options (-C "$D", -c "$X", a flag word) hides the repo or
+      // the step; an unknown but literal option leaves both known.
+      let lost = false;
+      for (let hop = 0; ; hop++) {
+        let k = 0;
+        for (; k < args.length && args[k].t.startsWith('-'); k++) {
+          const a = args[k];
+          const val = () => (args[++k] ? args[k] : ((bad = true), { t: '', dyn: false }));
+          if (a.dyn) lost = true;
+          else if (a.t === '-C') {
+            const v = val();
+            lost ||= v.dyn;
+            ctx.dir = resolve(ctx.dir, v.t);
+          } else if (a.t === '-c' || a.t === '--config-env') {
+            const v = val();
+            lost ||= v.dyn;
+            bad ||= RISKY_CONFIG.test(v.t);
+          } else if (/^--config-env=/.test(a.t)) bad ||= RISKY_CONFIG.test(a.t.slice(13));
+          else if (/^--(git-dir|work-tree)(=|$)/.test(a.t)) {
+            const v = a.t.includes('=') ? { t: a.t.slice(a.t.indexOf('=') + 1), dyn: false } : val();
+            lost ||= v.dyn;
+            ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = v.t;
+          } else if (/^--(namespace|exec-path)$/.test(a.t)) val();
+          else if (!/^(--no-pager|-p|-P|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--(namespace|exec-path)=.*)$/.test(a.t)) bad = true;
+        }
+        if (args[k]?.dyn || lost) bad = true;
+        for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (ctx.env[key]) ctx.env[key] = resolve(ctx.dir, ctx.env[key]);
+        sub = args[k]?.dyn ? undefined : args[k]?.t;
+        if (bad) break;
+        args = args.slice(k + 1);
+        if (!sub || BUILTIN.has(sub)) break;
+        const alias = hop < 5 ? git(ctx, ['config', '--get', `alias.${sub}`], [0, 1]).text.trim() : '';
+        if (!alias || alias.startsWith('!')) {
+          bad = true;
+          break;
+        }
+        args = [...(shellWords(alias)[0]?.w ?? []), ...args];
+      }
+      const upload = sub === 'commit' || sub === 'push' ? sub : undefined;
+      if (bad || (unsure && upload)) {
+        uncertain(!lost && upload, bad ? [] : args);
+        continue;
+      }
+      if (sub === 'stage') sub = 'add';
+      if (sub === 'config') {
+        if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
+      } else if (sub === 'add') {
+        let force = false;
+        const specs = [];
+        let all = false;
+        for (const a of args) {
+          if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = true;
+          else if (/^(-f|--force)$/.test(a.t) || /^-[a-zA-Z]*f/.test(a.t)) force = true;
+          else if (/^(-A|--all|-u|--update)$/.test(a.t)) all = true;
+          else if (!a.t.startsWith('-')) specs.push(a.t);
+        }
+        if (specs.some((s) => s.startsWith(':') || s === '.')) all = true;
+        try {
+          const key = repoKey(ctx);
+          const prev = added.get(key) ?? { force: false, specs: [] };
+          added.set(key, { force: prev.force || force, specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
+        } catch (err) {
+          if (err instanceof OutOfTime) throw err;
+        }
+      } else if (BLIND.has(sub)) blind ||= `git ${sub} earlier in this line changes what gets committed`;
+      else if (sub === 'commit') {
+        let all = false;
+        const paths = [];
+        const files = [];
+        let ddash = false;
+        let dyn = false;
+        for (let k = 0; k < args.length; k++) {
+          const a = args[k].t;
+          // A flag from an expansion (-$1 inside sh -c '...' _ a) may be -a; only a message is harmless.
+          if (args[k].dyn && (ddash || !/^(-m|--message=)/.test(a))) dyn = true;
+          if (ddash || !a.startsWith('-')) paths.push(resolve(ctx.dir, a));
+          else if (a === '--') ddash = true;
+          else if (a === '--all') all = true;
+          else if (a.startsWith('--pathspec-from-file')) all = true;
+          else if (a.startsWith('--file=')) files.push(a.slice(7));
+          else if (a === '--file') files.push(args[++k]?.t ?? '-');
+          else if (/^--(message|reuse-message|reedit-message|author|date|template|fixup|squash|cleanup|trailer)$/.test(a)) k++;
+          else if (/^-[^-]/.test(a)) {
+            for (let j = 1; j < a.length; j++) {
+              if (a[j] === 'a') all = true;
+              if ('mFCct'.includes(a[j])) {
+                const v = j === a.length - 1 ? args[++k]?.t ?? '' : a.slice(j + 1);
+                if (a[j] === 'F') files.push(v);
+                break;
+              }
             }
           }
         }
-      }
-      if (dyn) uncertain();
-      else actions.push({ kind: 'commit', ctx, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.dir, f)), added, raw: seg.raw, blind });
-    } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind });
-  }
+        if (dyn) uncertain('commit');
+        else actions.push({ kind: 'commit', ctx, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.dir, f)), added, raw: seg.raw, blind });
+      } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind });
+    }
+  };
+  walk(command, 0);
   return actions;
 }
 
@@ -423,6 +469,12 @@ function scan(action) {
   return { found, unscannable, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
 }
 
+// What a sure upload could send, read as the plain step: a commit's staged and unstaged changes,
+// plus untracked files an add earlier on the line takes; a push's commits as pushRevs reads its own
+// words (none read: what a plain git push sends). Only a credential there is denied; the rest of
+// the scan of everything (other local branches, untracked files no add takes) warns.
+const sureScope = (a) => (a.sure === 'commit' ? { kind: 'commit', ctx: a.ctx, all: true, paths: [], files: [], added: a.added } : { kind: 'push', ctx: a.ctx, args: a.args });
+
 function main(input) {
   const command = input.tool_input?.command;
   if (typeof command !== 'string') return;
@@ -439,23 +491,28 @@ function main(input) {
   const warnings = [];
   const inLine = command.split('\n').flatMap((l, i, all) => (hit(l, all[i - 1]) ? ['the command itself'] : []));
   for (const action of actions) {
-    const what = action.kind === 'any' ? 'this git command (it could not be read with certainty, so everything in the repo was scanned)' : `git ${action.kind}`;
+    const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'} (${action.sure ? 'its arguments or an earlier step in this line' : 'it'} could not be read with certainty, so everything in the repo was scanned)` : `git ${action.kind}`;
     const scopes = scopesFor(action.ctx.dir, action.ctx.env);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
       const { found, unscannable, tooLarge } = scan(action);
       found.unshift(...inLine);
+      const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
-        const text = `onscope secret scan: ${what} would include what looks like a credential at ${found.slice(0, 10).join(', ')}${found.length > 10 ? ` and ${found.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
+        const text = say(what, found);
         if (sw.value === 'auto') warnings.push(text);
         else {
           asks.push(text);
-          // Only a commit or push read with certainty is denied in bypassPermissions. Any line it
-          // cannot read with certainty (kind any: one that merely mentions git, but also sh -c, an
-          // expansion or an unknown flag around a real commit) warns there, as before #223
+          // Only a sure commit or push is denied in bypassPermissions: one read with certainty, or
+          // literally git commit or git push whose arguments it cannot read (sure), and then only on
+          // what it could send. A line that only mentions git (kind any) warns there, as before #223
           // (incident 2026-11-13).
           if (action.kind !== 'any') credentials.push(text);
+          else if (action.sure) {
+            const sent = [...inLine, ...scan(sureScope(action)).found];
+            if (sent.length) credentials.push(say(`this git ${action.sure} (its arguments or an earlier step in this line could not be read with certainty)`, sent));
+          }
         }
       }
       if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
