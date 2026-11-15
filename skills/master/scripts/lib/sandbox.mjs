@@ -1,5 +1,5 @@
-// The sandbox block of a worker's settings (owner 2026-11-13: every worker sandboxed, as a trial while onscope is
-// developed; docs/spikes/security-pass.md F3, F6). Measured on Claude Code 2.1.323 with a haiku session in a scratch
+// The sandbox block of a worker's settings, used only when the owner turns the sandbox switch on (owner 2026-11-15:
+// opt-in; it was every worker, as a trial, from 2026-11-13; docs/spikes/security-pass.md F3, F6). Measured on Claude Code 2.1.323 with a haiku session in a scratch
 // worktree of onscope: with these settings a signed commit, git ls-remote, gh, claude agents, npm ci and map writes
 // run; writes to the queue, safety.json and safety.confirmed.json are denied, and so is any host not listed.
 // - No unsandboxed retry (allowUnsandboxedCommands false): a denial stays a denial.

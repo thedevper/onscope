@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -19,13 +19,13 @@ const node = (script, env, args = [], input = '') => {
 };
 // The Bash call as Claude Code runs it: the PreToolUse entry of hooks.json sees it first.
 const sh = (words) => words.map((w) => `'${w.replace(/'/g, `'\\''`)}'`).join(' ');
-const hookSees = (env, session, command) => runEntry({ env, input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: env.HOME || '/', tool_name: 'Bash', tool_input: { command } }) });
+const hookSees = (env, session, command, transcriptPath) => runEntry({ env, input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: env.HOME || '/', tool_name: 'Bash', tool_input: { command }, ...(transcriptPath ? { transcript_path: transcriptPath } : {}) }) });
 function arm(env, args, session) {
   hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
   return node('safety.mjs', env, ['preview', ...args]);
 }
-function setAs(env, session, args) {
-  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+function setAs(env, session, args, transcriptPath) {
+  hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`, transcriptPath);
   return node('safety.mjs', env, ['set', ...args, '--yes']);
 }
 // A transcript as Claude Code keeps it (JSONL): the owner's request, then Claude's reply `text`.
@@ -35,7 +35,29 @@ function transcript(text) {
   writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   return file;
 }
-const say = (env, session, prompt, transcriptPath) => node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME || '/', prompt, transcript_path: transcriptPath }));
+// The owner's prompt as Claude Code writes it to the transcript (2.1.325): a typed one is origin human,
+// promptSource typed. `as` replaces those fields (a peer's message, a suggestion); null writes no entry.
+const TYPED = { origin: { kind: 'human' }, promptSource: 'typed' };
+const say = (env, session, prompt, transcriptPath, as = TYPED) => {
+  if (transcriptPath && as) appendFileSync(transcriptPath, JSON.stringify({ type: 'user', ...as, message: { role: 'user', content: prompt } }) + '\n');
+  return node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: env.HOME || '/', prompt, transcript_path: transcriptPath }));
+};
+// A pressed AskUserQuestion as the transcript has it: Claude's tool_use (input with only the questions),
+// then the result with the owner's press (permissionDecision source user_temporary); the set call's PreToolUse
+// hook reads it (setAs with the transcript). `decision` and `input` replace those parts.
+let asks = 0;
+function press(transcriptPath, question, answer, { decision = { decision: 'accept', source: 'user_temporary', grantScope: 'once', reasonCode: 'unknown' }, input } = {}) {
+  const id = `toolu_test${++asks}`;
+  const questions = [{ question, header: 'Switch', multiSelect: false, options: [{ label: 'Yes (Recommended)', description: 'apply it' }, { label: 'No', description: 'keep it' }] }];
+  const tool = input ?? { questions };
+  const result = { questions, answers: { [question]: answer }, annotations: {} };
+  appendFileSync(transcriptPath, [
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'AskUserQuestion', input: tool }] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `User has answered your questions: "${question}"="${answer}".` }] }, ...(decision ? { permissionDecision: decision } : {}), toolUseResult: result },
+  ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+}
+// The confirm line a preview printed: what Claude puts in its question.
+const confirmLine = (stdout) => /^ {2}(confirm .+\(request [0-9a-f]{16}\))$/m.exec(stdout)?.[1];
 // Claude shows the owner the preview, the owner answers yes, Claude runs set.
 function ownerSet(env, ...args) {
   const session = `test-session-${++sessions}`;
@@ -532,29 +554,121 @@ test("a yes in another session (a worker, a nested claude) is never used by this
   assert.equal(setAs(env, 'worker', args).code, 0, 'the worker can');
 });
 
-test('a yes typed into a master or worker session never confirms a switch', () => {
+const REGISTRY = JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] });
+const MASTERS = [['the master of a worker', 'master-1', {}], ['a master session (ONSCOPE_MASTER)', 'm', { ONSCOPE_MASTER: '/x' }]];
+
+test('a yes typed into a worker session never confirms a switch', () => {
   const args = ['rm-trash', 'off'];
-  for (const [label, session, extra] of [['a worker in workers.json', 'worker-1', {}], ['the master of a worker', 'master-1', {}], ['a master session (ONSCOPE_MASTER)', 'm', { ONSCOPE_MASTER: '/x' }], ['a worker session (ONSCOPE_CLAIM)', 'w', { ONSCOPE_CLAIM: 'token' }]]) {
+  for (const [label, session, extra] of [['a worker in workers.json', 'worker-1', {}], ['a worker session (ONSCOPE_CLAIM)', 'w', { ONSCOPE_CLAIM: 'token' }]]) {
     const { env } = sandbox();
-    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
     const pre = arm(env, args, session);
     say({ ...env, ...extra }, session, 'yes', transcript(pre.stdout));
     assert.equal(setAs(env, session, args).code, 2, label);
   }
   const { env } = sandbox();
-  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
   const pre = arm(env, args, 'owner');
   say(env, 'owner', 'yes', transcript(pre.stdout));
   assert.equal(setAs(env, 'owner', args).code, 0, 'a session that is neither still confirms');
 });
 
-test('a preview in a master or worker session says at once that a yes there never confirms, and proposes nothing', () => {
+// Owner, 2026-11-15: the owner's own answer in the master counts. The transcript tells it apart.
+test('in the master, a yes the owner typed confirms; one from a peer, a suggestion, a task or a meta prompt, or with no transcript entry, does not', () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of MASTERS) {
+    for (const [what, as] of [['a peer message', { origin: { kind: 'peer', from: 'uds:/tmp/x.sock' }, promptSource: 'system', isMeta: true }], ['an accepted suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }], ['a task notification', { origin: { kind: 'task-notification' } }], ['a meta prompt', { ...TYPED, isMeta: true }], ['no origin at all', {}], ['no transcript entry', null]]) {
+      const { env } = sandbox();
+      writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+      const pre = arm(env, args, session);
+      say({ ...env, ...extra }, session, 'yes', transcript(pre.stdout), as);
+      assert.equal(setAs(env, session, args).code, 2, `${label}: ${what}`);
+    }
+    for (const source of ['typed', 'queued']) {
+      const { env, safetyCli } = sandbox();
+      writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+      const pre = arm({ ...env, ...extra, CLAUDE_CODE_SESSION_ID: session }, args, session);
+      assert.match(pre.stdout, /Show the owner this line exactly/, label);
+      say({ ...env, ...extra }, session, 'ใช่ครับ', transcript(pre.stdout), { origin: { kind: 'human' }, promptSource: source });
+      const ok = setAs(env, session, args);
+      assert.equal(ok.code, 0, `${label}, ${source}: ${ok.stderr}`);
+      assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/);
+    }
+  }
+});
+
+test('in the master, the prompt judged is the one after the confirm reply: an older typed "yes" never stands in, a meta line after it does not hide it', () => {
+  const args = ['rm-trash', 'off'];
+  const [, session, extra] = MASTERS[0];
+  const line = (o) => JSON.stringify(o);
+  for (const [what, before, after, code] of [
+    ['an owner "yes" typed before the confirm reply, none after', [{ type: 'user', ...TYPED, message: { role: 'user', content: 'yes' } }], [], 2],
+    ['the typed "yes", then a meta entry', [], [{ type: 'user', ...TYPED, message: { role: 'user', content: 'yes' } }, { type: 'user', isMeta: true, message: { role: 'user', content: 'hook context' } }], 0],
+  ]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+    const pre = arm(env, args, session);
+    const file = join(tempDir(), 'transcript.jsonl');
+    writeFileSync(file, [...before, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: pre.stdout }] } }, ...after].map(line).join('\n') + '\n');
+    say({ ...env, ...extra }, session, 'yes', file, null);
+    assert.equal(setAs(env, session, args).code, code, what);
+  }
+});
+
+test('outside the master, a yes the transcript shows came from elsewhere is refused; one with no origin fields still counts', () => {
+  const args = ['rm-trash', 'off'];
+  for (const [what, as, code] of [['a peer message', { origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }, 2], ['an accepted suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }, 2], ['an older transcript without the fields', {}, 0]]) {
+    const { env } = sandbox();
+    const pre = arm(env, args, 'owner');
+    say(env, 'owner', 'yes', transcript(pre.stdout), as);
+    assert.equal(setAs(env, 'owner', args).code, code, what);
+  }
+});
+
+test('a yes the owner pressed in AskUserQuestion confirms, in the master too; a filled-in, hook-made or worker answer does not', () => {
+  const args = ['rm-trash', 'off'];
+  const cases = [
+    ['the owner session, pressed', 'owner', {}, {}, 0],
+    ['the master of a worker, pressed', 'master-1', {}, {}, 0],
+    ['an ONSCOPE_MASTER session, pressed', 'm', { ONSCOPE_MASTER: '/x' }, {}, 0],
+    ['the answer "No"', 'owner', {}, { answer: 'No' }, 2],
+    ['a Yes, then a No to the same request asked again', 'owner', {}, { then: 'No' }, 2],
+    ['a question without the request', 'owner', {}, { question: 'Turn rm-trash off?' }, 2],
+    ['an answer a hook gave', 'master-1', {}, { decision: { decision: 'accept', source: 'hook' } }, 2],
+    ['an answer the bypass mode let through', 'master-1', {}, { decision: { decision: 'accept', reasonType: 'mode', source: 'config' } }, 2],
+    ['no permission decision', 'master-1', {}, { decision: null }, 2],
+    ['answers Claude put in the tool input', 'master-1', {}, { filled: true }, 2],
+    ['a worker in workers.json', 'worker-1', {}, {}, 2],
+    ['a worker session (ONSCOPE_CLAIM)', 'w', { ONSCOPE_CLAIM: 'token' }, {}, 2],
+  ];
+  for (const [label, session, extra, opt, code] of cases) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+    const pre = arm(env, args, session);
+    const line = confirmLine(pre.stdout);
+    assert.ok(line, `${label}: ${pre.stdout}`);
+    const question = opt.question ?? `Apply this switch? ${line}`;
+    const answer = opt.answer ?? 'Yes (Recommended)';
+    const file = transcript(pre.stdout);
+    const input = opt.filled ? { questions: [{ question, header: 'Switch', multiSelect: false, options: [{ label: 'Yes', description: '' }, { label: 'No', description: '' }] }], answers: { [question]: answer } } : undefined;
+    press(file, question, answer, { ...('decision' in opt ? { decision: opt.decision } : {}), input });
+    if (opt.then) press(file, question, opt.then);
+    assert.equal(setAs({ ...env, ...extra }, session, args, file).code, code, label);
+  }
+});
+
+test('a preview in a worker session says at once that a yes there never confirms, and proposes nothing; the master gets the confirm line', () => {
   const { env } = sandbox();
-  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-2', session: 'worker-1', master: 'master-1' }] }));
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
   const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' }, ['rm-trash', 'off'], 'worker-1');
   assert.equal(pre.code, 0, pre.stderr);
-  assert.match(lastLine(pre.stdout), /^cannot apply: this session is the onscope master or one of its workers, where a yes never confirms a switch; the owner says "rm-trash off for global"/);
+  assert.match(lastLine(pre.stdout), /^cannot apply: this session is an onscope worker, where a yes never confirms a switch; the owner says "rm-trash off for global" in the master or a session of their own/);
   assert.doesNotMatch(pre.stdout, /Show the owner this line exactly/);
+  for (const [label, session, extra] of MASTERS) {
+    const m = arm({ ...env, ...extra, CLAUDE_CODE_SESSION_ID: session }, ['rm-trash', 'off'], session);
+    assert.doesNotMatch(m.stdout, /never confirms/, label);
+    assert.ok(confirmLine(m.stdout), label);
+  }
   assert.doesNotMatch(arm({ ...env, CLAUDE_CODE_SESSION_ID: 'owner' }, ['rm-trash', 'off'], 'owner').stdout, /never confirms/);
 });
 
@@ -569,7 +683,7 @@ test('an unreadable or malformed workers.json counts as listing every session', 
   }
 });
 
-test("M7's registry: a worker (by registry entry or session marker) and its master never confirm, also after --end or /clear", () => {
+test("M7's registry: a worker (by registry entry or session marker) never confirms, also after --end or /clear, and its master takes no peer's yes", () => {
   const args = ['rm-trash', 'off'];
   const token = 'a'.repeat(32);
   const prep = () => {
@@ -596,7 +710,10 @@ test("M7's registry: a worker (by registry entry or session marker) and its mast
   };
   let s = prep();
   s.refused('w-sess-1', 'the claimed worker session');
-  s.refused('master-sess-1', 'its master');
+  // Its master takes only the owner's typed yes (the master tests above); a peer's never.
+  const peer = arm(s.env, args, 'master-sess-1');
+  say(s.env, 'master-sess-1', 'yes', transcript(peer.stdout), { origin: { kind: 'peer' }, promptSource: 'system', isMeta: true });
+  assert.equal(setAs(s.env, 'master-sess-1', args).code, 2, 'its master, a peer message');
   s.claim('w-sess-2', 'clear');
   s.refused('w-sess-2', 'the worker after /clear');
   s.refused('w-sess-1', 'the worker before /clear (marker only)');
@@ -1355,4 +1472,20 @@ test('show says the yes marks cannot be read, and why, instead of calling every 
   // Readable again: the same switches count, and no marks line is shown.
   writeFileSync(marksFile, marksFor(log));
   assert.doesNotMatch(safetyCli('show', '--cwd', repo).stdout, /cannot be read|not counted|ignored/);
+});
+
+// Owner 2026-11-15: the worker sandbox is opt-in, so with no switch set the line reads off, and turning it on is a
+// tightening (no yes): what show says is what worker.mjs starts.
+test('the sandbox line is off with no switch set; turning it on needs no yes', () => {
+  const { repo, safetyCli } = sandbox();
+  assert.match(safetyCli('show').stdout, /^ *sandbox +off\b/m);
+  assert.match(safetyCli('show').stdout, /^ *rm-trash +ask\b/m, 'the other lines keep ask');
+  const on = safetyCli('set', 'sandbox', 'ask', '--scope', 'repo', '--cwd', repo, '--yes');
+  assert.equal(on.code, 0, on.stderr);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /^ *sandbox +ask +\(repo:/m, 'on for that repo');
+  // auto sandboxes the worker too, so it is a tightening and counts without a yes; off below it still needs one.
+  const auto = safetyCli('set', 'sandbox', 'auto', '--scope', 'global', '--yes');
+  assert.equal(auto.code, 0, auto.stderr);
+  assert.match(safetyCli('show').stdout, /^ *sandbox +auto +\(global\)/m);
+  assert.equal(safetyCli('set', 'sandbox', 'off', '--scope', 'global', '--yes').code, 2, 'turning it off still needs the owner yes');
 });

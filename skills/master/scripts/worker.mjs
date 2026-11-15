@@ -681,11 +681,12 @@ const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? 
 // recorded plugin or node path dies at an upgrade. With no node on the session's PATH (a version manager set up only
 // in interactive shells) or no copy, a small sh step blocks any prompt naming a cross-session message and passes the
 // rest, so the owner's answers still arrive; a guard that crashes blocks the prompt (onFailure).
-// Sandboxed unless the owner's sandbox switch is off for this repo (owner 2026-11-13: every worker, as a trial; the
-// settings are in lib/sandbox.mjs). The switch is read as safety.mjs reads it, so an off without the owner's yes mark
-// counts as ask, and one that cannot be read leaves the sandbox on. Each kind has its own file, shared by every worker
-// of that kind (nothing in it names a repo), so a start never changes the file a running worker of the other kind
-// reads at a wake. A switch change applies from the next start.
+// Sandboxed only when the owner turned the sandbox switch on (ask or auto) for this repo, its project or globally
+// (owner 2026-11-15: opt-in; no switch set, or off, starts the worker unsandboxed; the settings are in
+// lib/sandbox.mjs). The switch is read as safety.mjs reads it, so an off without the owner's yes mark is skipped
+// and the next scope decides; one that cannot be read keeps the sandbox on. Each kind has its own file, shared by
+// every worker of that kind (nothing in it names a repo), so a start never changes the file a running worker of the
+// other kind reads at a wake. A switch change applies from the next start.
 const sandboxSwitch = (() => {
   try {
     const state = readSafety();
@@ -698,7 +699,9 @@ const sandboxed = sandboxSwitch.value !== 'off';
 const workerSettings = join(D, sandboxed ? 'worker-settings.json' : 'worker-settings-unsandboxed.json');
 const sandboxLine = sandboxed
   ? ` Sandboxed (the sandbox switch is ${sandboxSwitch.value}, ${sandboxSwitch.scope}): denials are logged to ${join(D, DENIALS_FILE)}.`
-  : ` Not sandboxed: the owner's sandbox switch is off for ${sandboxSwitch.scope}.`;
+  : sandboxSwitch.scope === 'default'
+    ? ' Not sandboxed: no confirmed sandbox switch is set (the owner turns it on with "sandbox ask" for a repo, project or globally).'
+    : ` Not sandboxed: the owner's sandbox switch is off for ${sandboxSwitch.scope}.`;
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
 const peerGuard = join(D, 'peer-guard.mjs');

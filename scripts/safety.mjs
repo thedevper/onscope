@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
-import { argsKey, bindMark, marked, marksPath, orchestrated, propose, readMarks, takeMark } from './safety-confirm.mjs';
+import { argsKey, bindMark, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
@@ -70,7 +70,7 @@ function readSettings() {
 }
 
 // The value of each line with no switch, /setup's preset as its record names it: commit auto (both presets),
-// push auto in the owner preset, every other line ask. New user (no record): commit auto, push ask. A record older than the preset name says push is the owner's when it lists the push allow rule
+// push auto in the owner preset, sandbox off (the worker sandbox is opt-in, owner 2026-11-15), every other line ask. New user (no record): commit auto, push ask. A record older than the preset name says push is the owner's when it lists the push allow rule
 // as added. Push is auto only while that rule is also still in settings: the rule alone may be one an
 // earlier switch wrote, and the fallback must not keep what it is fixing; the record alone is a file no
 // guard protects from Bash, while settings.json is. A record that cannot be read counts as none, and one
@@ -84,7 +84,7 @@ export function defaults(settings = {}) {
   const named = record && typeof record === 'object' && Object.hasOwn(record, 'preset');
   const wanted = named ? typeof record.preset === 'string' && Object.hasOwn(PRESETS, record.preset) && has(PRESETS[record.preset]['autoMode.allow']) : has(record?.added?.['autoMode.allow']);
   const pushAuto = wanted && has(settings.autoMode?.allow);
-  return Object.fromEntries(LINES.map((l) => [l, l === 'commit' || (l === 'push' && pushAuto) ? 'auto' : 'ask']));
+  return Object.fromEntries(LINES.map((l) => [l, l === 'commit' || (l === 'push' && pushAuto) ? 'auto' : l === 'sandbox' ? 'off' : 'ask']));
 }
 
 const real = (p) => {
@@ -153,8 +153,10 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
 // UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
+// The sandbox line is the other way round: ask and auto both turn the worker sandbox on, so only off loosens it.
+export const loosening = (line, value) => value === 'off' || (value === 'auto' && line !== 'sandbox');
 export function confirmed(state, scope, line, value, marks) {
-  if (value === 'ask') return true;
+  if (!loosening(line, value)) return true;
   const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
   return Boolean(last && last.to === value && marked(last, state.log, marks));
 }
@@ -447,11 +449,11 @@ function setUnlocked(args, write, key) {
   let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
   // project switch can cover a repo), so removing even an "ask" can let a looser value through.
-  const loosens = unset || value !== 'ask';
+  const loosens = unset || loosening(line, value);
   if (write && loosens) {
     const mark = takeMark({ scope, line, to: value }, key);
     if (!mark) {
-      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message. Nothing was written.`);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message or press a yes in an AskUserQuestion whose question holds the confirm line. Nothing was written.`);
     }
     request = mark.request;
     taken = mark;
@@ -477,12 +479,12 @@ function setUnlocked(args, write, key) {
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
     if (!write) {
-      // A master or worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes
-      // that is dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a
-      // message that came in between).
-      if (loosens && orchestrated(process.env.CLAUDE_CODE_SESSION_ID)) {
+      // A worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes that is
+      // dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a message that came
+      // in between). The master takes the owner's own yes (owner, 2026-11-15).
+      if (loosens && worker(process.env.CLAUDE_CODE_SESSION_ID)) {
         console.log(`\nNothing written. Undo after applying: ${undo}.`);
-        return { reason: `this session is the onscope master or one of its workers, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${value} for ${scope}`}" in a session of their own that is not the master or a worker, not even a resumed one` };
+        return { reason: `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${value} for ${scope}`}" in the master or a session of their own` };
       }
       if (loosens) {
         let asked;
@@ -499,7 +501,7 @@ function setUnlocked(args, write, key) {
           console.log(`\nNothing written. Undo after applying: ${undo}.`);
           return { reason: 'nothing can record a yes from this session (it is not a Claude Code session, or its sandbox hides the onscope data folder)' };
         }
-        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message, and only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
+        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
       }
       console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: ${undo} (${cli(line, back, scope)}).`);
       return;

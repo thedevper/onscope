@@ -325,7 +325,7 @@ test('broker.json workerTerminal from 0.3.10 or before is no longer read: the st
   assert.match(res.stdout, /broker\.json "workerTerminal" is no longer read/);
 });
 
-test('starts a background session by default: claude --bg in the repo, bypass, the worker settings, its own worktree', () => {
+test('starts a background session by default: claude --bg in the repo, bypass, the worker settings (unsandboxed: no switch set), its own worktree', () => {
   const s = setup();
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
@@ -335,7 +335,7 @@ test('starts a background session by default: claude --bg in the repo, bypass, t
   assert.equal(bg.length, 1);
   const [{ argv, cwd, env }] = bg;
   assert.equal(realpathSync(cwd), s.repo);
-  const settings = join(realpathSync(s.data), 'worker-settings.json');
+  const settings = join(realpathSync(s.data), 'worker-settings-unsandboxed.json');
   assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', 'refund', '--worktree', 'refund']);
   assert.match(argv.at(-1), /^Read your onscope worker brief at .*briefs\/refund\.md and start\.$/);
   // The master's own variables never reach the worker: it must not read as a master.
@@ -430,7 +430,8 @@ const runUnder = (s, mode, args) => {
 
 test('a master in bypass leaves crossSessionInbound unset (mode parity); one in another mode accepts', () => {
   const s = setup();
-  const settings = join(realpathSync(s.data), 'worker-settings.json');
+  // No sandbox switch set: a start writes the unsandboxed settings file (the sandbox is opt-in, owner 2026-11-15).
+  const settings = join(realpathSync(s.data), 'worker-settings-unsandboxed.json');
   for (const mode of [['--permission-mode', 'bypassPermissions'], ['--dangerously-skip-permissions'], []]) {
     const dry = runUnder(s, mode, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
     assert.equal(dry.code, 0, dry.stderr);
@@ -439,7 +440,7 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
   // A real start writes the same, so Claude Code holds a prompting session's message (its schema; not run here).
   assert.equal(runUnder(s, ['--permission-mode', 'bypassPermissions'], ['--repo', s.repo, '--name', 'refund', ...BASE]).code, 0);
   const written = JSON.parse(readFileSync(settings, 'utf8'));
-  assert.deepEqual(Object.keys(written), ['sandbox', 'permissions', 'hooks']);
+  assert.deepEqual(Object.keys(written), ['hooks']);
   // The hook that keeps a peer's message from the worker, as Claude Code runs a settings hook: one shell line.
   const [hook] = written.hooks.UserPromptSubmit[0].hooks;
   assert.equal(hook.type, 'command');
@@ -467,66 +468,73 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
   assert.deepEqual(accepted.hooks, written.hooks);
 });
 
-// The owner's own yes for a loosening, as safety.mjs set writes it: the log entry and the used mark bound to its time.
-const switchOff = (s, scope, line = 'sandbox') => {
-  const at = '2026-11-13T19:00:00+07:00';
-  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { [scope]: { [line]: 'off' } }, log: [{ at, scope, line, from: 'ask', to: 'off', by: 'owner yes', request: 'r-1' }] }));
-  writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: [{ request: 'r-1', scope, line, to: 'off', session: 'owner', at, used: true, usedAt: at }] }));
-};
+// A tightening needs no yes: turning the sandbox on (ask) is a plain log entry.
+const switchOn = (s, scope) => writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { [scope]: { sandbox: 'ask' } }, log: [{ at: '2026-11-15T09:00:00+07:00', scope, line: 'sandbox', from: 'off', to: 'ask', by: 'owner' }] }));
 
-test('a worker is sandboxed by default: the sandbox block with this machine\'s paths, the denial log hooks, its copy in D', () => {
+// Owner 2026-11-15: the worker sandbox is opt-in.
+test('with no sandbox switch set a worker starts unsandboxed, from its own settings file, and the start line says how to turn it on', () => {
   const s = setup();
   const D = realpathSync(s.data);
-  const env = { npm_config_cache: join(s.home, 'npm-cache'), SSH_AUTH_SOCK: join(s.home, 'agent.sock') };
-  const dry = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run'], env);
+  const dry = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
   assert.equal(dry.code, 0, dry.stderr);
-  const { settings } = JSON.parse(dry.stdout);
-  assert.equal(settings.sandbox.enabled, true);
-  assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
-  const cache = [...new Set([join(s.home, 'npm-cache'), join(realpathSync(s.home), 'npm-cache')])].flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]);
-  assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains')]);
-  assert.deepEqual(settings.sandbox.network.allowUnixSockets, [...new Set([join(s.home, 'agent.sock'), join(realpathSync(s.home), 'agent.sock')])]);
-  assert.equal(settings.sandbox.network.strictAllowlist, true);
-  assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true });
-  assert.deepEqual(settings.hooks.PostToolUse[0].hooks[0].args, [join(D, 'sandbox-log.mjs')]);
-  assert.ok(settings.hooks.UserPromptSubmit, 'the peer guard stays');
-  // Nothing under D but its domains folder is writable: not the queue, safety.json or the marks.
-  assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains')]);
-  const res = start(s, 'refund', []);
-  assert.equal(res.code, 0, res.stderr);
-  const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
-  assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings.json'));
-  assert.equal(JSON.parse(readFileSync(join(D, 'worker-settings.json'), 'utf8')).sandbox.enabled, true);
-  assert.equal(readFileSync(join(D, 'sandbox-log.mjs'), 'utf8'), readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'sandbox-log.mjs'), 'utf8'));
-  assert.match(res.stdout, /Sandboxed \(the sandbox switch is ask, default\): denials are logged to .*sandbox-denials\.jsonl/);
-});
-
-test('the owner\'s sandbox switch off (repo or global) starts workers unsandboxed, from their own settings file; a hand-written off does not', () => {
-  const s = setup();
-  const D = realpathSync(s.data);
-  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { sandbox: 'off' } }, log: [] }));
-  const hand = JSON.parse(run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']).stdout);
-  assert.equal(hand.settings.sandbox.enabled, true, 'no owner yes: still sandboxed');
-  for (const scope of ['global', `repo:${realpathSync(join(s.repo, '.git'))}`]) {
-    switchOff(s, scope);
-    const dry = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
-    assert.equal(dry.code, 0, dry.stderr);
-    const { settings, open } = JSON.parse(dry.stdout);
-    // No sandbox key at all, as before the trial: the owner's own sandbox settings, if any, still apply.
-    assert.equal(settings.sandbox, undefined, scope);
-    assert.equal(settings.permissions, undefined);
-    assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit']);
-    assert.match(open.command, /worker-settings-unsandboxed\.json/);
-  }
+  const { settings, open } = JSON.parse(dry.stdout);
+  // No sandbox key at all: the owner's own sandbox settings, if any, still apply.
+  assert.equal(settings.sandbox, undefined);
+  assert.equal(settings.permissions, undefined);
+  assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit'], 'the peer guard stays, no denial log');
+  assert.match(open.command, /worker-settings-unsandboxed\.json/);
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
   const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
   assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings-unsandboxed.json'));
+  assert.match(res.stdout, /Not sandboxed: no confirmed sandbox switch is set \(the owner turns it on with "sandbox ask" for a repo, project or globally\)\./);
+});
+
+test('the owner\'s sandbox switch on (repo or global) sandboxes the worker: the sandbox block with this machine\'s paths, the denial log hooks, its copy in D', () => {
+  for (const scope of ['global', 'repo']) {
+    const s = setup();
+    const D = realpathSync(s.data);
+    switchOn(s, scope === 'repo' ? `repo:${realpathSync(join(s.repo, '.git'))}` : scope);
+    const env = { npm_config_cache: join(s.home, 'npm-cache'), SSH_AUTH_SOCK: join(s.home, 'agent.sock') };
+    const dry = run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run'], env);
+    assert.equal(dry.code, 0, dry.stderr);
+    const { settings } = JSON.parse(dry.stdout);
+    assert.equal(settings.sandbox.enabled, true, scope);
+    assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
+    const cache = [...new Set([join(s.home, 'npm-cache'), join(realpathSync(s.home), 'npm-cache')])].flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]);
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains')]);
+    assert.deepEqual(settings.sandbox.network.allowUnixSockets, [...new Set([join(s.home, 'agent.sock'), join(realpathSync(s.home), 'agent.sock')])]);
+    assert.equal(settings.sandbox.network.strictAllowlist, true);
+    assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true });
+    assert.deepEqual(settings.hooks.PostToolUse[0].hooks[0].args, [join(D, 'sandbox-log.mjs')]);
+    assert.ok(settings.hooks.UserPromptSubmit, 'the peer guard stays');
+    // Nothing under D but its domains folder is writable: not the queue, safety.json or the marks.
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains')]);
+    const res = start(s, 'refund', []);
+    assert.equal(res.code, 0, res.stderr);
+    const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
+    assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings.json'));
+    assert.equal(JSON.parse(readFileSync(join(D, 'worker-settings.json'), 'utf8')).sandbox.enabled, true);
+    assert.equal(readFileSync(join(D, 'sandbox-log.mjs'), 'utf8'), readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'sandbox-log.mjs'), 'utf8'));
+    assert.match(res.stdout, new RegExp(`Sandboxed \\(the sandbox switch is ask, ${scope === 'global' ? 'global' : 'repo:'}.*\\): denials are logged to .*sandbox-denials\\.jsonl`));
+  }
+});
+
+test('the owner\'s sandbox switch off below an on starts workers unsandboxed; a hand-written off, or another domain\'s on, does not reach the repo', () => {
+  const s = setup();
+  const repoKey = `repo:${realpathSync(join(s.repo, '.git'))}`;
+  const at = '2026-11-13T19:00:00+07:00';
+  const log = [{ at: '2026-11-13T18:00:00+07:00', scope: 'global', line: 'sandbox', from: 'off', to: 'ask', by: 'owner' }];
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { sandbox: 'ask' }, [repoKey]: { sandbox: 'off' } }, log }));
+  assert.equal(JSON.parse(run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']).stdout).settings.sandbox.enabled, true, 'an off without the owner yes: the global on decides');
+  writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { sandbox: 'ask' }, [repoKey]: { sandbox: 'off' } }, log: [...log, { at, scope: repoKey, line: 'sandbox', from: 'ask', to: 'off', by: 'owner yes', request: 'r-1' }] }));
+  writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: [{ request: 'r-1', scope: repoKey, line: 'sandbox', to: 'off', session: 'owner', at, used: true, usedAt: at }] }));
+  const res = start(s, 'refund');
+  assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /Not sandboxed: the owner's sandbox switch is off for repo:/);
-  // Another domain's switch does not reach this repo.
   const t = setup();
-  switchOff(t, 'domain:elsewhere');
-  assert.equal(JSON.parse(run(t, ['--repo', t.repo, '--name', 'refund', ...BASE, '--dry-run']).stdout).settings.sandbox.enabled, true);
+  switchOn(t, 'domain:elsewhere');
+  assert.equal(JSON.parse(run(t, ['--repo', t.repo, '--name', 'refund', ...BASE, '--dry-run']).stdout).settings.sandbox, undefined);
 });
 
 // UserPromptSubmit input as Claude Code 2.1.319 gave it to a settings hook in a background session (probe

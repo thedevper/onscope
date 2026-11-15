@@ -8,11 +8,13 @@
 //      request (`<line> <value> <scope>` and its id). Any prompt clears the pending request.
 //   4. takeMark: `set --yes` for auto or off uses its token's session and needs an unused, recent
 //      mark from that same session for exactly that request.
+//   3b. confirmPressed: note() on the set call reads a yes the owner pressed in AskUserQuestion (below).
 // UserPromptSubmit carries what was typed into the session; a tool result, a file or a subagent's
-// text never arrives there. Only the owner's own message approves, so a yes in a master or worker
-// session of onscope's own master (where the master may type) never marks. Other prompt drivers
-// (tmux send-keys, another orchestrator, the SDK) are not told apart. Same-user code can still
-// write these files.
+// text never arrives there. Only the owner's own message approves: a yes in a worker session (where
+// the master types) never marks; in the master it marks only when the transcript shows it typed by
+// a human (owner, 2026-11-15). Keys sent into the pane (tmux send-keys, cmux) look typed there and
+// are not told apart, nor are other drivers (another orchestrator, the SDK). Same-user code can
+// still write these files.
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
@@ -92,6 +94,11 @@ export function note(input) {
       save(p);
     });
   } catch {} // unreadable or locked from here: the hook records nothing, and preview says why
+  if (w[2] === 'set') {
+    try {
+      confirmPressed(sid, input.transcript_path);
+    } catch {} // as above: no mark, so set refuses and says why
+  }
 }
 
 // True when a session armed this preview (same words) in the last minute, so that session's next
@@ -113,23 +120,11 @@ export const isYes = (prompt) => YES.has(String(prompt ?? '').toLowerCase().repl
 // Claude's last reply in a transcript (JSONL): the text of the assistant entries in the last turn
 // that has any, a turn starting at each prompt typed into the session (not a tool result).
 export function lastReply(path) {
-  let text = '';
-  try {
-    text = readFileSync(path, 'utf8').slice(-4 * 1024 * 1024);
-  } catch {
-    return '';
-  }
   let turn = [];
   let last = [];
-  for (const line of text.split('\n')) {
-    let e;
-    try {
-      e = JSON.parse(line);
-    } catch {
-      continue;
-    }
+  for (const e of entries(path)) {
     const content = e?.message?.content;
-    if (e?.type === 'user' && (typeof content === 'string' || (Array.isArray(content) && !content.some((b) => b?.type === 'tool_result')))) turn = [];
+    if (e?.type === 'user' && (typeof content === 'string' || (Array.isArray(content) && !isResult(e)))) turn = [];
     else if (e?.type === 'assistant' && Array.isArray(content)) {
       turn.push(...content.filter((b) => b?.type === 'text').map((b) => String(b.text)));
       if (turn.length) last = turn;
@@ -138,26 +133,86 @@ export function lastReply(path) {
   return last.join('\n');
 }
 
-// A master or worker session: a prompt there may be typed by the master, never the owner's own
-// message. Known by the env the master and worker settings set (ONSCOPE_MASTER, ONSCOPE_CLAIM),
-// by the session marker a worker's claim writes (D/sessions/<id>, kept as a tombstone after
-// --end, so it covers the id before a /clear too), and by the worker registry (workers.json, an
-// entry's session or master). A marker or registry that cannot be read, or a registry that is not
-// {workers: [objects]}, counts as listed. The files and variables are a contract (docs/formats.md, "The
-// master's data the core reads"): the core imports nothing of the master and honours them without it.
-export function orchestrated(sid) {
-  if (process.env.ONSCOPE_MASTER || process.env.ONSCOPE_CLAIM) return true;
+// A worker session: a prompt there is the master's, never the owner's own message, so a yes there never
+// marks. Known by the env the worker settings set (ONSCOPE_CLAIM), by the session marker a worker's claim
+// writes (D/sessions/<id>, kept as a tombstone after --end, so it covers the id before a /clear too), and
+// by the worker registry (workers.json, an entry's session). A marker or registry that cannot be read, or a
+// registry that is not {workers: [objects]}, counts as listed. The files and variables are a contract
+// (docs/formats.md, "The master's data the core reads"): the core imports nothing of the master and honours
+// them without it.
+export function worker(sid) {
+  if (process.env.ONSCOPE_CLAIM) return true;
   try {
     // The marker name rule of the contract in docs/formats.md ("The master's data the core reads").
     if (/^[A-Za-z0-9-]{1,100}$/.test(sid ?? '') && lstatSync(join(dataDir(), 'sessions', sid), { throwIfNoEntry: false })) return true;
+  } catch {
+    return true;
+  }
+  return listed((w) => w.session === sid);
+}
+// The onscope master (ONSCOPE_MASTER, or an entry's master in workers.json): the owner types there, and so
+// do peers, workers and tools, so a yes there counts only with the transcript's proof that the owner gave it
+// (owner, 2026-11-15: the owner's own answer in the master counts).
+export function master(sid) {
+  return Boolean(process.env.ONSCOPE_MASTER) || listed((w) => w.master === sid);
+}
+function listed(match) {
+  try {
     const file = join(dataDir(), 'workers.json');
     if (!existsSync(file)) return false;
     const workers = readJson(file)?.workers;
-    return !Array.isArray(workers) || workers.some((w) => !w || typeof w !== 'object' || w.session === sid || w.master === sid);
+    return !Array.isArray(workers) || workers.some((w) => !w || typeof w !== 'object' || match(w));
   } catch {
     return true;
   }
 }
+
+// The transcript's entries (JSONL, its last 4 MiB), read again every 100 ms until `found` returns one or `ms`
+// pass: the hooks run async, so the entry they judge may land just after they start.
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function entries(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8').slice(-4 * 1024 * 1024);
+  } catch {
+    return [];
+  }
+  return text.split('\n').flatMap((l) => {
+    try {
+      return [JSON.parse(l)];
+    } catch {
+      return [];
+    }
+  });
+}
+function poll(path, found, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const hit = found(entries(path));
+    if (hit || Date.now() > until) return hit;
+    pause(100);
+  }
+}
+const textOf = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '');
+const isResult = (e, id) => Array.isArray(e?.message?.content) && e.message.content.some((b) => b?.type === 'tool_result' && (id === undefined || id(b.tool_use_id)));
+// A text that holds a request: the `<line> <value> <scope>` of its confirm line and its id.
+const holds = (text, r) => text.includes(`${r.line} ${r.to} ${r.scope}`) && text.includes(r.request);
+// How Claude Code (2.1.325) writes a prompt: one the owner typed (also while Claude was busy) is origin
+// {kind: "human"} with promptSource "typed" or "queued"; a cross-session (peer) message, a task
+// notification, an accepted suggestion (Claude's own text) or a meta prompt carries another origin or source,
+// or isMeta.
+const OWN = new Set(['typed', 'queued']);
+const typedByOwner = (e) => e.isMeta !== true && e.origin?.kind === 'human' && OWN.has(e.promptSource);
+const fromElsewhere = (e) => e.isMeta === true || (e.origin != null && e.origin.kind !== 'human') || (e.promptSource != null && !OWN.has(e.promptSource));
+// The transcript entry of the prompt just submitted: the first prompt entry (not a tool result) after Claude's
+// reply that showed the request, when its text is this prompt. An older prompt with the same text (before that
+// reply) is never taken for it, and entries written after it (a meta line, hook context) do not hide it.
+const promptEntry = (path, prompt, r) =>
+  poll(path, (all) => {
+    const shown = all.findLastIndex((x) => x?.type === 'assistant' && holds(textOf(x.message?.content), r));
+    const e = shown < 0 ? undefined : all.slice(shown + 1).find((x) => x?.type === 'user' && !isResult(x));
+    return e && textOf(e.message?.content).trim() === String(prompt ?? '').trim() ? e : undefined;
+  }, 2000);
 
 export function confirmPrompt(input) {
   const sid = input?.session_id;
@@ -179,8 +234,47 @@ export function confirmPrompt(input) {
 function record(entry, sid, input) {
   const r = entry.request;
   const reply = lastReply(input.transcript_path);
-  if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !reply.includes(`${r.line} ${r.to} ${r.scope}`) || !reply.includes(r.request)) return;
-  if (orchestrated(sid)) return;
+  if (!(Date.now() - entry.at < WINDOW) || !isYes(input.prompt) || !holds(reply, r)) return;
+  if (worker(sid)) return;
+  // The prompt as the transcript has it: in the master it must show the owner's typing; elsewhere a prompt it
+  // shows came from elsewhere is refused (a transcript without these fields, an older Claude Code, still counts).
+  const e = promptEntry(input.transcript_path, input.prompt, r);
+  if (master(sid) ? !e || !typedByOwner(e) : e && fromElsewhere(e)) return;
+  writeMark(r, sid);
+}
+
+// A pressed AskUserQuestion answer, read when Claude runs the set call (note(), PreToolUse, before set runs, so no hook
+// entry of its own; budget B4): a yes when a question holds the request
+// (`<line> <value> <scope>` and its id), the answer chosen for it is a yes, and the transcript shows the owner
+// pressed it (permissionDecision source "user_temporary"; an answer a hook or the tool input filled in is
+// not), in any session but a worker's. A yes clears the session's pending request, as a prompt does.
+const RECOMMENDED = /\s*\((recommended|แนะนำ)\)\s*$/i;
+export function confirmPressed(sid, path) {
+  const entry = withLock(pendingPath(), () => pending().sessions[sid]);
+  if (!entry?.request || !path || !(Date.now() - entry.at < WINDOW) || worker(sid)) return;
+  const r = entry.request;
+  const all = entries(path);
+  // Claude's own questions (no answers filled into the input), by id, then their results.
+  const asked = new Set(all.flatMap((e) => (e?.type === 'assistant' && Array.isArray(e.message?.content) ? e.message.content : []).filter((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion' && b.input && !('answers' in b.input)).map((b) => b.id)));
+  // Only the newest answer about this request counts: a later No undoes an earlier Yes.
+  const about = (e) => {
+    if (e?.type !== 'user' || !isResult(e, (id) => asked.has(id))) return [];
+    const { questions, answers } = e.toolUseResult ?? {};
+    return (Array.isArray(questions) ? questions : []).map((q) => String(q?.question ?? '')).filter((t) => holds(t, r)).map((t) => ({ e, answer: String(answers?.[t] ?? '') }));
+  };
+  const last = all.flatMap(about).at(-1);
+  if (!last) return;
+  const { decision, source } = last.e.permissionDecision ?? {};
+  if (decision !== 'accept' || source !== 'user_temporary' || !isYes(last.answer.replace(RECOMMENDED, ''))) return;
+  writeMark(r, sid);
+  withLock(pendingPath(), () => {
+    const p = pending();
+    if (p.sessions[sid]?.request?.request === r.request) delete p.sessions[sid];
+    save(p);
+  });
+}
+
+function writeMark(r, sid) {
   // A mark is the lasting proof of a switch (safety.mjs confirmed), so it is never trimmed while it is used
   // or a safety.json log entry carries its request; an unused, unlogged mark past the window can no
   // longer be taken and goes. The read-modify-write runs under a lock so no update is lost.
@@ -228,7 +322,7 @@ export function takeMark(request, args) {
       waiting = same(pending().sessions[token.session]?.request, request);
     } catch {} // unreadable now: nothing more to wait for
     if (Date.now() > until || !waiting) return undefined;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    pause(100);
   }
 }
 
