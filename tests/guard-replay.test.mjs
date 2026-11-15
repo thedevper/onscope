@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
-import { collect, readOnly, reasonKey, summarize, verdict } from '../evals/guard-replay/replay.mjs';
+import { collect, modCheck, readOnly, reasonKey, summarize, verdict } from '../evals/guard-replay/replay.mjs';
 
 test('read-only: commands that only read', () => {
   for (const c of [
@@ -145,6 +145,16 @@ test('summarize: a read-only block is a stopper, unless its folder is gone; so i
   assert.deepEqual(s.blocked.map((b) => b.command), ['git status', 'git log', 'find . -delete', 'gh pr view 1', 'git show']);
   assert.match(s.blocked[4].guards[0], /passes in default mode; blocks in bypassPermissions mode/);
   assert.equal(s.counts['rm-trash\trewrite\tplain rm moved to the Trash'], 1);
+});
+
+test("modCheck runs rm-trash in the mod's order: $ names read first, the probe for the deny", () => {
+  const kinds = (command) => modCheck({ command, cwd: '/w' }).map((f) => `${f.kind}: ${f.reason}`);
+  assert.deepEqual(kinds('S=/w/a; rm -rf $S/x'), ['rewrite: plain rm moved to the Trash']);
+  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"'), ['rewrite: rm of a temp path, checked when it runs']);
+  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; rm a'), ['rewrite: plain rm moved to the Trash', 'rewrite: rm of a temp path, checked when it runs']);
+  assert.match(kinds('rm -rf "$TMPDIR/x"; $X -rf /a')[0], /^block: .*paths built from \$/);
+  assert.match(kinds('rm -rf $HOME/x')[0], /^block: .*paths built from \$/);
+  assert.deepEqual(kinds('ls; echo hi'), []);
 });
 
 test('the CLI counts real guard answers, exits 0 with no stopper and writes nothing to the config folder', () => {

@@ -8,7 +8,8 @@
 // The guards run as their own code, never a copy of their rules:
 //   secret-scan   scripts/secret-scan.mjs, the PreToolUse hook, fed the recorded hook input on stdin
 //   egress-scan   scripts/egress-scan.mjs, the same way
-//   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): the delete matcher (trashCommand)
+//   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): $ names read (readVars), then the delete
+//                 matcher (trashCommand); a line with a plain rm and a temp rm counts one rewrite of each kind
 //   safety        the same mod's nested-claude and safety.mjs-path checks (the Bash side of the
 //                 safety-confirm flow: a nested claude that skips permissions, a safety.mjs that is
 //                 not the plugin's own)
@@ -37,6 +38,7 @@ else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { sends } = await import(pathToFileURL(join(ROOT, 'scripts/egress-scan.mjs')).href);
 const { bare, base, trashCommand } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
+const { readVars } = await import(pathToFileURL(join(ROOT, 'mods/lib/rm-vars.mjs')).href);
 // egress-scan.mjs returns at once on a line without its EGRESS_WORD, or with no sends(); the word is read from
 // its source (it is not exported) so the two never drift.
 const EGRESS_SRC = /^const EGRESS_WORD = \/(.+)\/;$/m.exec(readFileSync(join(ROOT, 'scripts/egress-scan.mjs'), 'utf8'));
@@ -57,9 +59,9 @@ async function loadMod() {
   }
   const at = pathToFileURL(join(ROOT, 'mods/rm-trash.tsx'));
   const js = stripped
-    .replace(/from (['"])(\.\.\/[^'"]+\.mjs)\1/g, (_, q, p) => `from ${JSON.stringify(new URL(p, at).href)}`) // the plugin's .mjs scripts
+    .replace(/from (['"])(\.\.?\/[^'"]+\.mjs)\1/g, (_, q, p) => `from ${JSON.stringify(new URL(p, at).href)}`) // the plugin's .mjs scripts and the mod's own lib/*.mjs
     .replace(/^import \{ dataDir \} from '\.\/lib\/paths'$/m, 'const dataDir = async () => undefined');
-  // A mod-only TypeScript import (./lib/…) node cannot load as it is: say so rather than fail on a cryptic import.
+  // A mod-only TypeScript import (./lib/… without .mjs) node cannot load as it is: say so rather than fail on a cryptic import.
   if (/from ['"]\.\.?\//.test(js)) throw new Error('mods/rm-trash.tsx gained a relative import the replay does not map; update loadMod()');
   return import(`data:text/javascript,${encodeURIComponent(js)}`);
 }
@@ -280,14 +282,20 @@ function ownSafety(word, cwd) {
 // a safety.mjs that is not the plugin's own, then the delete matcher. A nested claude while a switch change
 // waits is left out: that depends on a live pending file, not on the command.
 // Like the mod, the first deny answers. A check that throws is counted as an error (the mod would not let the line run).
-function modCheck(call) {
+export function modCheck(call) {
   try {
     if (mod.nestedClaude(call.command) === 'bypass') return [{ guard: 'safety', kind: 'block', reason: 'a nested claude may not skip permissions' }];
     const script = mod.plainSafety(call.command);
     if (script && !ownSafety(script, call.cwd)) return [{ guard: 'safety', kind: 'block', reason: "only the plugin's own scripts/safety.mjs may run" }];
-    const probe = trashCommand(call.command, '/T', 'STAMP');
+    // As register(): $ names read first (lib/rm-vars); the probe, with each temp rm as a plain rm, gives the deny.
+    const vars = readVars(call.command, 'STAMP');
+    const probe = trashCommand(vars.probe, '/T', 'STAMP');
     if (probe.deny) return [{ guard: 'rm-trash', kind: 'block', reason: probe.deny }];
-    return probe.command ? [{ guard: 'rm-trash', kind: 'rewrite', reason: 'plain rm moved to the Trash' }] : [];
+    if (!probe.command) return [];
+    const found = [];
+    if (!vars.temps || trashCommand(vars.command, '/T', 'STAMP').command) found.push({ guard: 'rm-trash', kind: 'rewrite', reason: 'plain rm moved to the Trash' });
+    if (vars.temps) found.push({ guard: 'rm-trash', kind: 'rewrite', reason: 'rm of a temp path, checked when it runs' });
+    return found;
   } catch (err) {
     return [{ guard: 'rm-trash', kind: 'error', reason: `the mod's check threw: ${err.message}` }];
   }

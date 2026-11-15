@@ -8,7 +8,8 @@
 // to a delete, or that read their code from a pipe (or a here-document, after a bare -); --eval=CODE and deno eval;
 // here-documents that delete (an unquoted one read after the shell undoes \$, \` and \\); osascript `do shell script`
 // with rm; a bare $NAME or ${NAME} program in a line where some word reads as a delete (prose that only names rm
-// does not count); paths built from $ or `...`. A program name built at run time ($(…), `…`, ${X}m, ${X:-y}, a glob,
+// does not count); paths built from $ or `...` that lib/rm-vars.mjs cannot read (a $NAME assigned literally earlier in
+// the line goes to the Trash; one below $TMPDIR, $CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty, is removed after a run-time check). A program name built at run time ($(…), `…`, ${X}m, ${X:-y}, a glob,
 // xargs or parallel {}) is denied on any line, delete or not (owner decision 2026-11-10), with its own way out: write
 // the name literally; a path ending in a literal name ($DIR/bin/tool) still runs.
 // The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
@@ -35,6 +36,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import { bare, base, commands, SHELLS, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
 import { dataDir } from './lib/paths'
+import { readVars } from './lib/rm-vars.mjs'
 
 // The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these two from here.
 export { bare, INTERP } from '../scripts/delete-match.mjs'
@@ -205,14 +207,19 @@ export const register: Register = on => {
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
-    const probe = trashCommand(e.command, '/T', stamp)
+    // rm paths built from $ that can be read: literal values put in, temp ones checked when they run (lib/rm-vars).
+    // The probe judges the whole line with each temp rm as a plain rm, so the line's other denies still hold.
+    const vars = readVars(e.command, stamp)
+    const probe = trashCommand(vars.probe, '/T', stamp)
     if (!probe.command && !probe.deny) return next(e)
     const here = await shown($, await $.session.cwd())
     if (here.off) return next(e)
     if (probe.deny) return { deny: probe.deny }
+    // With no temp rm, command is the probe, whose rewrite was just read.
+    if (vars.temps && !trashCommand(vars.command, '/T', stamp).command) return next({ ...e, command: vars.restore(vars.command) })
     const trash = await trashDir($)
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
-    return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
+    return next({ ...e, command: vars.restore(trashCommand(vars.command, trash, stamp, here.top).command as string) })
   }).catch(($, e, next) =>
     next.called || (!plainSafety(e.command) && !nestedClaude(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)

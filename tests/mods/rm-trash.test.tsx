@@ -107,6 +107,26 @@ test('a delete that cannot be rewritten is denied and never runs', async ($, on)
   expect([...ran]).toEqual([])
 })
 
+test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp one is checked when it runs', async ($, on) => {
+  const ran = world(on)
+  await $.tool.call({ tool: 'Bash', command: 'S=/work/shop-demo-api/scratch; rm -rf $S/pr44 && mkdir -p $S/pr44' })
+  expect(ran[0]).toContain(`for f in '/work/shop-demo-api/scratch/pr44'; do trash "$f"; done`)
+  expect(ran[0]).toMatch(/\)\s*&& mkdir -p \$S\/pr44$/)
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; mkdir "$TMPDIR/old"' })
+  expect(ran[1]).toContain('gone "${TMPDIR}"\'/old\'')
+  expect(ran[1]).not.toContain('mv -n')
+  expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
+  // A temp rm still counts as a delete for the line's other denies.
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /a' }))).toContain('paths built from $')
+  expect(ran.length).toBe(2)
+})
+
+test('owner 2026-11-15: with rm-trash off, a temp rm through $ runs as written', async ($, on) => {
+  const off = world(on, { show: { rmTrash: 'off', top: CWD } })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"' })
+  expect(off.at(-1)).toBe('rm -rf "$TMPDIR/old"')
+})
+
 test('owner decision 2026-11-02: commands the old data-folder guard refused by mistake run unchanged', async ($, on) => {
   const ran = world(on, { cwd: CONFIG })
   const runs = [

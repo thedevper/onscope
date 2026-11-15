@@ -29,8 +29,24 @@ const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved 
 const COMPOSED = 'a program name built at run time'
 const composedDenied = { deny: 'onscope rm-trash: the program name in this command is built at run time ($(…), `…`, ${X}m, a glob, or xargs/parallel {}), so the delete check cannot read it and the command did not run. Write the program name literally; a bare $NAME or ${NAME}, or a path ending in a literal name ($DIR/bin/tool), also runs. Or the owner can say "turn rm-trash off".' }
 
-// The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan).
-export const commands = shellWords
+// The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan), less the patterns of
+// a case. shell-words reads each pattern after a |, a ;; or an opening ( as its own command, so a glob pattern read
+// as a program name built at run time (2026-11-15, the guard replay: read-only `for … do case $x in *a*|*b*)` loops
+// denied). A pattern never runs. It is dropped only where the shell parses one: one word followed by ) or | on its
+// line, and after an unquoted `case … in`, a pattern and |, or a ;; / ;& / zsh's ;| (an empty arm's ) before it). A run command
+// in that place has more words, or the line is a syntax error that runs nothing (a ;; outside a case: bash, zsh, sh).
+const CASE_HEAD = /^\s*(?:(?:then|do|else|elif|if|while|until|!|\{)\s+)*case\s/
+const CASE_GAP = { head: /^\s*\(?\s*$/, alt: /^[ \t]*\|[ \t]*$/, arm: /^\s*(?:\)\s*)?(?:;;&?|;&|;\|)\s*\(?\s*$/ }
+export function commands(line) {
+  let prev
+  return shellWords(line).filter(c => {
+    const gap = prev ? line.slice(prev.end, c.start) : ''
+    const pattern = prev && c.w.length === 1 && /^[ \t]*[)|]/.test(line.slice(c.end)) &&
+      ((prev.head && CASE_GAP.head.test(gap)) || ((prev.head || prev.pattern) && CASE_GAP.alt.test(gap)) || CASE_GAP.arm.test(gap))
+    prev = pattern ? { ...c, pattern: true } : CASE_HEAD.test(c.raw) ? { ...c, head: true } : c
+    return !pattern
+  })
+}
 
 // Assignments, keywords and wrappers (with their flags) removed from the front of a command.
 export function bare(words) {
@@ -274,7 +290,8 @@ const namesDelete = whole => {
   if (reading.has(whole)) return true
   reading.add(whole)
   try {
-    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || commands(whole).some(d => textDeletes(hereBody(d)) || [...d.w, ...d.out].some(wordDeletes))
+    // Every word counts here, case patterns too: case "$C" in ls|rm) $C -rf x;; esac names its delete in a pattern.
+    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || shellWords(whole).some(d => textDeletes(hereBody(d)) || [...d.w, ...d.out].some(wordDeletes))
     lastLine = whole
     lastAnswer = r
     return r
