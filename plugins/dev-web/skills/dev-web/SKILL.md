@@ -1,6 +1,6 @@
 ---
 name: dev-web
-description: Build the browser side of a web app - pages, React components, routing, forms, data fetching from an API, SEO, page speed and accessibility - from the acceptance criteria in qa/requirements.md, test first, one vertical slice at a time; and fix the bug reports QA wrote in qa/bugs/. Use whenever the user asks to build, add or change a page, screen, layout, form, component or user flow of a web frontend (Next.js, React, Vite, Astro, SvelteKit, and the like), to fix how it looks or works on mobile, or to fix a QA bug; ทำหน้า, แก้ layout, เพิ่มฟอร์ม, แก้บั๊กจาก QA. Not for a server endpoint, a database or a migration on their own.
+description: Build the browser side of a web app - pages, React components, routing, forms, data fetching from an API, SEO, page speed and accessibility - from the acceptance criteria in qa/requirements.md, test first, one vertical slice at a time; and fix the bug reports QA wrote in qa/bugs/. Use whenever the user asks to build, add or change a page, screen, layout, form, component or user flow of a web frontend (Next.js, React, Vite, Astro, SvelteKit, and the like), to fix how it looks or works on mobile, to set up a site's SEO (metadata, sitemap, robots.txt, AI search crawlers, llms.txt), or to fix a QA bug; ทำหน้า, แก้ layout, เพิ่มฟอร์ม, ทำ SEO, แก้บั๊กจาก QA. Not for a server endpoint, a database or a migration on their own.
 ---
 
 # dev-web
@@ -26,7 +26,7 @@ Facing a design question that reading cannot answer (how a flow feels, whether a
 3. Write the least code that makes it pass. Run it green.
 4. Refactor with the tests green, then the next test.
 
-Done when the slice's criteria pass and the earlier tests still pass. How to pick seams, what to mock and what not: [discipline.md](references/discipline.md#tests). For the stack (Next.js and React, any other frontend, calling the API, build and preview), read [stacks.md](references/stacks.md) before the first slice that touches it. Each step there is tagged with its dated source in [research.md](references/research.md); open that only to check a step.
+Done when the slice's criteria pass and the earlier tests still pass. How to pick seams, what to mock and what not: [discipline.md](references/discipline.md#tests). For the stack (Next.js and React, any other frontend, calling the API, build and preview), read [stacks.md](references/stacks.md) before the first slice that touches it. For robots.txt, AI crawlers, llms.txt, IndexNow or AI visibility, read [ai-search.md](references/ai-search.md) too. Each step there is tagged with its dated source in [research.md](references/research.md); open that only to check a step.
 
 ## 4. Shape the code
 

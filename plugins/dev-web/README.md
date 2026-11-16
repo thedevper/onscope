@@ -13,7 +13,7 @@ It works alone. It needs no other plugin. Server work (endpoints, the database, 
 | Test first at agreed seams | It names the seam (page flow, component, module function) and what it misses, writes a failing test titled with the criterion id, then the least code to pass. |
 | Deep modules | Small interfaces over real work; no interface with a single implementation unless it is a test seam. |
 | Prototype | A throwaway `prototype/` branch answers a design question reading cannot, then the real slice starts from a test. |
-| Stacks | Concrete steps for Next.js and React, any other frontend (SEO, Core Web Vitals, accessibility, mobile layout), calling an API, and build and preview; points to `react-patterns` and `nextjs-turbopack` when you have them. |
+| Stacks | Concrete steps for Next.js and React, any other frontend (technical SEO, Core Web Vitals, accessibility, mobile layout), AI search crawlers and llms.txt, calling an API, and build and preview; points to `react-patterns` and `nextjs-turbopack` when you have them. |
 | Fix QA's bugs | Reads `qa/bugs/`, fixes the code until QA's regression test passes, then removes only its expected-to-fail mark and sets `status: fixed`. |
 | Finish | Runs the repo's own lint, typecheck, build and test scripts from `package.json`. |
 
@@ -41,7 +41,7 @@ dev-web works alone. With onscope installed too, an onscope master can start a b
 ## Files
 
 - [formats.md](formats.md): the requirements file and the bug report it shares with qa-web (qa-web's format, version 1).
-- `skills/dev-web/SKILL.md`: the build flow; `references/discipline.md` (tests, design, prototype) and `references/stacks.md` (Next.js and React, any frontend, calling the API, build and preview, each step tagged with its source) and `references/research.md` (the dated, cited sources behind those steps), read when needed.
+- `skills/dev-web/SKILL.md`: the build flow; `references/discipline.md` (tests, design, prototype) and `references/stacks.md` (Next.js and React, any frontend, calling the API, build and preview, each step tagged with its source) and `references/ai-search.md` (robots.txt for AI crawlers, llms.txt, IndexNow, measuring AI visibility, with what is measured and what is hype) and `references/research.md` (the dated, cited sources behind those steps; the SEO and AI search sources expire six months after reading), read when needed.
 - `scripts/build.mjs`: `check` (the repo's lint, typecheck, build and test scripts, with its package manager) and `bugs` (QA's bug reports and whether each test is still marked to fail). Node's standard library only; `scripts/lib/formats.mjs` is a verbatim copy of qa-web's reader.
 - `onscope-role.json`, `onscope-role.md`: the onscope role file and its rules, read only by onscope.
 
