@@ -32,7 +32,9 @@ One standard for every repo and every teammate. Why: GitHub flow and trunk-based
 ## Commits and PRs
 - Conventional Commits, and the commit type matches the branch type: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`, `ci:` (a `chore/` branch may hold `docs:`, `refactor:` and the like; a `hotfix/` branch takes `fix:`, a `release/` branch `chore(release):`). `!` or a `BREAKING CHANGE:` footer for a breaking change.
 - A non-trivial commit says why, and how it was checked.
-- PR title = the main commit subject. The PR body says what changed, why, and how it was tested.
+- PR title = the main commit subject. The PR body says what changed and why, plus:
+  - **Evidence:** how it was tested, before and after (an output, a test run, a screenshot).
+  - **Door:** one-way (hard to undo: a migration, a release, a public format) or two-way, and the **blast radius**: what breaks, and for whom, if it is wrong.
 - Squash-merge by default, so `main` reads one commit per PR.
 
 ## Check a name

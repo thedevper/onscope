@@ -101,6 +101,15 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project): Deploying and configuring apps on Vercel.
 - [slidev](https://github.com/rhuss/cc-slidev) (MIT, per project): Slide decks written in Markdown with Slidev.
 - [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project): UI design systems: styles, palettes, font pairings, UX checks.
+- [mattpocock-skills](https://github.com/mattpocock/skills) (MIT, everywhere): Matt Pocock's whole skill set: grilling, TDD, codebase design, domain modelling, prototypes, retros and more.
+- [mattpocock-tdd](https://github.com/mattpocock/skills) (MIT, everywhere): Test-first work at seams agreed in advance (tdd, with codebase-design for the seam vocabulary).
+- [mattpocock-codebase-design](https://github.com/mattpocock/skills) (MIT, everywhere): Deep-module design: seams, depth, the deletion test, design it twice.
+- [mattpocock-domain-modeling](https://github.com/mattpocock/skills) (MIT, everywhere): A glossary of the domain's words and ADRs only for hard-to-undo decisions.
+- [mattpocock-improve-architecture](https://github.com/mattpocock/skills) (MIT, everywhere): Modules worth deepening, found from git hot spots, in an HTML report (with the three skills it calls).
+- [mattpocock-prototype](https://github.com/mattpocock/skills) (MIT, everywhere): A throwaway prototype of logic or UI on its own branch, trivial to run.
+- [mattpocock-grilling](https://github.com/mattpocock/skills) (MIT, everywhere): Interviews you, one round of numbered questions at a time, until a plan has no open decision (grill-me and grilling).
+- [mattpocock-retro](https://github.com/mattpocock/skills) (MIT, everywhere): Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls).
+- [mattpocock-teach](https://github.com/mattpocock/skills) (MIT, everywhere): Stateful tutoring: a mission, resources, learning records and short HTML lessons.
 <!-- recommend:end -->
 
 ## Development

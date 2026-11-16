@@ -7,12 +7,13 @@ description: Use whenever the task is a bug to fix - a flaky test (fails on some
 
 A fix without a known cause moves the bug somewhere else. Show the cause first, then change the code.
 
-## 1. Write down the symptom
-One line: what was seen, where, how often, since when. Copy the exact error text, the command that shows it and the version or commit. Unclear what "fixed" looks like: that is part of the symptom; settle it before probing.
+## 1. Write down the symptom, then build the loop
+- One line: what was seen, where, how often, since when. Copy the exact error text and the version or commit. Unclear what "fixed" looks like: that is part of the symptom; settle it before probing.
+- Before any hypothesis, build the loop: one command, already run, that shows this symptom red, gives the same verdict each run (a flake: a pinned, high rate) and is fast enough to rerun after every probe (a test, a curl, a CLI call with a fixture, a replayed payload). Every probe and the fix run on it. Only a step the user alone can do (a hardware key, a login) pauses it.
 
 ## 2. List hypotheses, then probe one at a time
 - Write a short numbered list of possible causes, most likely first. Each says what you would see if it were true and what probe would show it.
-- A **probe** is something that ran and produced output: a repro, a log line or timestamp you added, a measurement, a real data sample, the installed library's own source or docs. Reading code and feeling sure is not a probe; it is where the next hypothesis comes from.
+- A **probe** is something that ran and produced output: a repro, a log line or timestamp you added (each tagged `[DEBUG-<4 hex>]`, one tag per bug), a measurement, a real data sample, the installed library's own source or docs. Reading code and feeling sure is not a probe; it is where the next hypothesis comes from.
 - Mark each hypothesis `confirmed`, `ruled out` (and by which probe) or `open`. Keep the list where it survives a restart: `node "<onscope data>/bin/map.mjs" thread <domain> <thread> --session ${CLAUDE_SESSION_ID} --note "H2 ruled out by <probe>: <one-line gist of the output>"` on the work's own thread (`<onscope data>` is the folder `onscope` in the config folder, CLAUDE_CONFIG_DIR, else `~/.claude`; only when that file is missing, `node "${CLAUDE_PLUGIN_ROOT}/skills/map/scripts/map.mjs"`), one note per probe round with every mark it changed. A note keeps one line of up to 500 characters and refuses credential-like text, so long or secret output goes to the scratchpad and the note names the file.
 - Two fixes that rest on the same premise and both failed: write that premise down as its own hypothesis and probe it before a third.
 
@@ -33,7 +34,8 @@ A test that passes sometimes depends on something other than the code it guards.
 
 ## 5. Test first, then fix
 - Turn the confirming probe into a regression test that fails on the current code for the stated reason. Run it and keep the failing output. If it passes before the fix, it does not test the cause: back to step 2.
-- Fix the cause with the smallest change that removes it (rule 6a). The test passes; run the related suite.
+- No seam a test can reach (only a special case for the test's input or a reach into internals would make it fail): that is the finding, never a reason to bend the test (rule 3). Report `Test: no seam: <why>` and card the seam.
+- Fix the cause with the smallest change that removes it (rule 6a). The test passes, the step 1 loop is green; run the related suite. `grep -rn 'DEBUG-<tag>'` over each place you added one (the repo, an installed library) finds nothing before you report.
 - Size needs no asking: inside your scope and destination the fix goes ahead however many files it touches. A cause outside your scope becomes a card with the evidence (rules 6, 11).
 
 ## 6. Report

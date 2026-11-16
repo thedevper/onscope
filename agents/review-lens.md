@@ -18,7 +18,7 @@ These are onscope's working rules, word for word. The built-in reviewers never s
 - **Park** unrelated good ideas as backlog cards (🅿).
 - **Check** the result against the anchor at the end; write ✅ or ⚠️ with the gap.
 6a. **Least code.** Stop at the first rung that works: not needed → in the repo → stdlib → installed dependency → one line → a well-known package. Before using an API you are unsure of, read the installed version's docs or the code; never guess an API. Make it work first, then trim the diff before "done"; never trade a working fix for fewer lines. The floor: where input crosses a boundary (user, file, network, SQL, HTML), check it is validated and add the check if missing; never cut data-loss handling, security or accessibility code, or anything asked for. Risky changed lines (a branch, a loop, a parser, money, security) run under at least one test; trivial changes need none.
-7. **Every mechanism earns its keep.** Delete a check, hook, test or rule the log shows blocks wrongly more than it catches, or never catches; tune once first if there is a sign it could work. Measure with `/skill-doctor`, `claude plugin details` and `claude plugin eval` first; a tuned rule is judged on later cases, and the old text is kept so it can be restored.
+7. **Every mechanism earns its keep.** Delete a check, hook, test or rule the log shows blocks wrongly more than it catches, or never catches; tune once first if there is a sign it could work. Measure with `/skill-doctor`, `claude plugin details` and `claude plugin eval` first; a tuned rule is judged on later cases, and the old text is kept to restore.
 10. **New gates need a real incident.** Tests never pin other tests.
 
 ## Lenses

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Other authors' skills and plugins, recommended and installed from their own source: plugins unmodified, skills unmodified except for one added .onscope-source file recording the source and ref. Purpose and why lines are onscope's own words. Licences checked with gh api on the date given. Skill entries are pinned: ref is the commit taken with gh api repos/<owner>/<repo>/commits/HEAD on 2026-11-01, and the install checks it out detached. Plugin entries are not pinned: claude plugin marketplace add (2.1.316) has no ref or commit option, so a plugin installs what its marketplace lists on the day. Left out on purpose: oiloil-ui-ux-guide, because its source repository and licence could not be verified.",
+  "note": "Other authors' skills and plugins, recommended and installed from their own source: plugins unmodified, skills unmodified except for one added .onscope-source file recording the source and ref. Purpose and why lines are onscope's own words. Licences checked with gh api on the date given. Skill entries are pinned: ref is the commit taken with gh api repos/<owner>/<repo>/commits/HEAD on 2026-11-01 (the mattpocock entries on 2026-11-16), and the install checks it out detached. Plugin entries are not pinned: claude plugin marketplace add (2.1.316) has no ref or commit option, so a plugin installs what its marketplace lists on the day. Left out on purpose: oiloil-ui-ux-guide, because its source repository and licence could not be verified.",
   "items": [
     {
       "name": "context7",
@@ -246,6 +246,113 @@
       "install": { "marketplace": "nextlevelbuilder/ui-ux-pro-max-skill", "plugin": "ui-ux-pro-max@ui-ux-pro-max-skill" },
       "triggers": { "topics": ["design system", "color palette", "font pairing", "UX review", "ออกแบบ UI"] },
       "why": "A design-heavy project. Per project only."
+    },
+    {
+      "name": "mattpocock-skills",
+      "for": "Matt Pocock's whole skill set: grilling, TDD, codebase design, domain modelling, prototypes, retros and more",
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT; the official marketplace (Apache-2.0) lists it at sha 49dd158, behind the repo",
+      "scope": "user",
+      "install": { "plugin": "mattpocock-skills@claude-plugins-official" },
+      "triggers": { "topics": ["mattpocock skills", "Matt Pocock", "all his skills"] },
+      "why": "It also brings tracker skills (wayfinder, triage, to-spec, to-tickets) that overlap the master and threads; the single skills below are the lighter path."
+    },
+    {
+      "name": "mattpocock-tdd",
+      "for": "Test-first work at seams agreed in advance (tdd, with codebase-design for the seam vocabulary)",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/tdd", "skills/engineering/codebase-design"] },
+      "triggers": { "files": ["package.json", "go.mod", "pyproject.toml", "Cargo.toml"], "topics": ["TDD", "test first", "red green refactor", "เขียนเทสต์ก่อน"] },
+      "why": "Code repo: tdd names the anti-patterns (tests tied to the code, tautologies) that root-cause and the review lens look for after the fact."
+    },
+    {
+      "name": "mattpocock-codebase-design",
+      "for": "Deep-module design: seams, depth, the deletion test, design it twice",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/codebase-design"] },
+      "triggers": { "files": ["package.json", "go.mod", "pyproject.toml", "Cargo.toml"], "topics": ["module design", "interface design", "deep module", "refactor plan", "ออกแบบโมดูล"] },
+      "why": "Code repo: a shared vocabulary for where a seam belongs before the code is written."
+    },
+    {
+      "name": "mattpocock-domain-modeling",
+      "for": "A glossary of the domain's words and ADRs only for hard-to-undo decisions",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/domain-modeling"] },
+      "triggers": { "topics": ["glossary", "domain model", "ADR", "ubiquitous language", "ศัพท์ของระบบ"] },
+      "why": "The map already holds domain facts; this adds a glossary file and ADRs in the repo."
+    },
+    {
+      "name": "mattpocock-improve-architecture",
+      "for": "Modules worth deepening, found from git hot spots, in an HTML report (with the three skills it calls)",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/improve-codebase-architecture", "skills/engineering/codebase-design", "skills/productivity/grilling", "skills/engineering/domain-modeling"] },
+      "triggers": { "topics": ["improve architecture", "tech debt", "hot spots", "refactor candidates", "ปรับโครงสร้างโค้ด"] },
+      "why": "A heavy run that spends much context; worth it before a large refactor."
+    },
+    {
+      "name": "mattpocock-prototype",
+      "for": "A throwaway prototype of logic or UI on its own branch, trivial to run",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/prototype"] },
+      "triggers": { "topics": ["prototype", "spike", "try an idea", "mock-up", "ลองทำต้นแบบ"] },
+      "why": "Settles a design question by running it before the real build."
+    },
+    {
+      "name": "mattpocock-grilling",
+      "for": "Interviews you, one round of numbered questions at a time, until a plan has no open decision (grill-me and grilling)",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/productivity/grill-me", "skills/productivity/grilling"] },
+      "triggers": { "topics": ["grill me", "interview me", "poke holes in my plan", "ถามให้ละเอียด"] },
+      "why": "Rule 6 asks all questions at once; this is for a plan you want questioned in depth."
+    },
+    {
+      "name": "mattpocock-retro",
+      "for": "Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls)",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/engineering/retro", "skills/productivity/writing-for-agents"] },
+      "triggers": { "topics": ["retro", "retrospective", "what went wrong", "improve the setup", "ทบทวนงาน"] },
+      "why": "A project-level retro; onscope's review self-tune covers its own review checks."
+    },
+    {
+      "name": "mattpocock-teach",
+      "for": "Stateful tutoring: a mission, resources, learning records and short HTML lessons",
+      "source": "https://github.com/mattpocock/skills",
+      "ref": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-16 gh api repos/mattpocock/skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/productivity/teach"] },
+      "triggers": { "topics": ["teach me", "learn a topic", "tutor", "quiz me", "สอนหน่อย"] },
+      "why": "Goes past the persona skill's teacher preset when you want to learn a subject over many sessions."
     }
   ]
 }
