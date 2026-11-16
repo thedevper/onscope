@@ -57,7 +57,9 @@ export function threadHolder(thread, { workers = [], except = () => false, isOwn
     const age = Date.now() - (Date.parse(w.started) || 0); // a start in the future (an edited file, a clock step) is no start under way
     return (age > -60e3 && age < START_MS && (w.starter === undefined || alive(w.starter))) || startedJobs(w, sessions()).length > 0 || !!jobs(w);
   };
-  const worker = on.find((w) => (w.session ? w.kind === 'bg' || sessions().some((s) => s.sessionId === w.session) : unbound(w)));
+  // A bg worker and an adopted one hold it until --end: a stopped bg session is woken again, and an adopted session
+  // runs on under a new id after /clear until the master binds it again (--bind --adopt).
+  const worker = on.find((w) => (w.session ? w.kind === 'bg' || w.kind === 'adopted' || sessions().some((s) => s.sessionId === w.session) : unbound(w)));
   if (worker) return { worker };
   const session = isOwner && sessions().find(isOwner);
   return session ? { session } : undefined;

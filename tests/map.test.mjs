@@ -569,6 +569,27 @@ test('--take refuses a live owner (the master, a registered bg worker), takes fr
     writeFileSync(file, readFileSync(file, 'utf8').replace(/^owner: .*$/m, 'owner: gone-sid'));
     assert.match(refused(master.sessionId, 'bg worker on the thread, not its map owner'), new RegExp(`background worker ${worker.name}`));
 
+    // Master review 5: an adopted worker with no live session read as "still running"; it is registered there, and
+    // the master's --end or --bind --adopt frees or rebinds it. While its session runs, it is still running.
+    registry([{ ...worker, kind: 'adopted', thread: 'thread:umbrella' }]);
+    noSessions();
+    assert.match(refused(master.sessionId, 'adopted worker, its session gone'), new RegExp(`adopted worker ${worker.name} \\(session ${bg.sessionId}\\), which is registered on it with no live session: the master's worker\\.mjs --end ${worker.name} frees it, or --bind ${worker.name} --adopt <its new session id> rebinds it`));
+    // Master review 6: its own session after /clear (a new id, in its worktree) is told the bind that lets it write.
+    const own = join(env.HOME, 'tree');
+    mkdirSync(own, { recursive: true });
+    registry([{ ...worker, kind: 'adopted', thread: 'thread:umbrella', worktree: own }]);
+    const NEW = 'a000000a-0000-4000-8000-0000000000c1';
+    live({ ...bg, sessionId: NEW, kind: 'interactive', cwd: join(own, 'sub') });
+    mkdirSync(join(own, 'sub'), { recursive: true });
+    assert.match(refused(NEW, 'adopted worker after /clear'), new RegExp(`adopted worker ${worker.name}, registered under session ${bg.sessionId}, which is gone; this session runs in its worktree under a new id, likely it after /clear: the master binds it with worker\\.mjs --bind ${worker.name} --adopt ${NEW}`));
+    // Another session outside the worktree gets the plain line.
+    assert.match(refused(master.sessionId, 'adopted worker, another taker'), /registered on it with no live session/);
+    noSessions();
+    registry([{ ...worker, kind: 'adopted', thread: 'thread:umbrella' }]);
+    live({ ...bg, kind: 'interactive' });
+    assert.match(refused(master.sessionId, 'adopted worker, its session open'), new RegExp(`worker ${worker.name} \\(session ${bg.sessionId}\\), which is still running`));
+    noSessions();
+
     // As worker.mjs holderOf reads it (one lib): a worker whose start is under way (no session yet, its start's pid
     // alive) holds it; once that start has ended and no job of it runs, it holds nothing (2026-11-06, review of #62).
     const unbound = { ...worker, session: null, thread: 'thread:umbrella', started: new Date().toISOString(), starter: process.pid };

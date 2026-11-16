@@ -21,7 +21,7 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
-import { absDir, configDir, dataDir } from './lib/paths'
+import { absDir, configDir, dataDir, keepAt } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
@@ -354,18 +354,19 @@ async function processLive($: EngineInterface, session: string, fresh = false): 
   return [...read.cwds.values()].some(d => absDir(d) === cwd)
 }
 
-// The folder a session ran in, from the first cwd its transcript records; undefined when not found.
+// The folder a session ran in: of the cwds its transcript records, the one whose project folder holds it, else the
+// last; undefined when not found. Not the first: an adopted session that entered its worktree has its transcript moved
+// under the worktree's folder, so its first cwd is the checkout, where `claude --resume` finds no such conversation
+// (master review 9).
 async function sessionCwd($: EngineInterface, session: string): Promise<string | undefined> {
   const D = await masterData($)
-  if (!D || !/^[A-Za-z0-9-]{1,100}$/.test(session)) return undefined
-  const config = configDir(D)
-  for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
-    const file = `${config}/projects/${d.name}/${session}.jsonl`
-    if (d.kind !== 'dir' || !(await $.fs.exists(file).catch(() => false))) continue
-    const r = await $.process.run(['grep', '-m', '1', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
-    return r?.exitCode === 0 ? /"cwd":"([^"]*)"/.exec(r.stdout)?.[1] : undefined
-  }
-  return undefined
+  const config = D ? configDir(D) : undefined
+  const file = config ? await transcriptById($, config, session) : undefined
+  if (!file) return undefined
+  const r = await $.process.run(['grep', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
+  if (r?.exitCode !== 0) return undefined
+  const cwds = [...r.stdout.matchAll(/"cwd":"([^"]*)"/g)].map(m => m[1]!)
+  return cwds.find(c => transcriptIn(config, session, c) === file) ?? cwds.at(-1)
 }
 
 // Gone: not in GONE_POLLS good listings in a row, and no process runs it.
@@ -497,8 +498,9 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     return {
       name: w.name,
       // A background worker not listed is stopped: its next answer wakes it (lib/wake.ts).
-      // Its turn ended on the usage limit (lib/limit.ts): state limit, whatever the listing says.
-      state: limits[i] ? 'limit' : agent ? stateOf(agent) : w.kind === 'bg' && w.session ? 'stopped' : (statuses.get(w.name)?.state ?? 'not running'),
+      // Its turn ended on the usage limit (lib/limit.ts): state limit, whatever the listing says. An adopted session not
+      // listed is closed: not running, whatever status it last sent (master review 7).
+      state: limits[i] ? 'limit' : agent ? stateOf(agent) : w.kind === 'bg' && w.session ? 'stopped' : w.kind === 'adopted' ? 'not running' : (statuses.get(w.name)?.state ?? 'not running'),
       waitingFor: agent && isWaiting(stateOf(agent)) && typeof agent.waitingFor === 'string' ? clean(agent.waitingFor).slice(0, 40) : undefined,
       threadMs: thread?.mtimeMs ?? 0,
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
@@ -663,7 +665,8 @@ async function answer($: EngineInterface, line: string) {
 
 // A worker is a Claude Code background session (registry kind "bg"), reached by its session id: listed, stopped and
 // woken, never typed into. A registry entry without kind "bg" is a terminal worker from onscope 0.3.10 or before
-// (old): the pane no longer reaches it. A live session that is no worker but owns a thread with open questions (loose)
+// (old): the pane no longer reaches it. One of kind "adopted" is an open session of the owner's that worker.mjs --adopt
+// registered (adopted): never woken nor stopped, answered as a loose thread's session is. A live session that is no worker but owns a thread with open questions (loose)
 // is never woken: an answer with no approval in it goes to it as a cross-session message (sendAnswer), and an
 // approval, or an answer that message did not reach, is copied for the owner to give there.
 // job: a listed background session's short id (claude attach needs it; a stopped one has none).
@@ -672,7 +675,7 @@ async function locateWorker($: EngineInterface, worker: string): Promise<Where |
   return (await findWorker($, worker)).where
 }
 // found: a live session of the worker was listed, whether or not it can be reached.
-async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; old: boolean }> {
+async function findWorker($: EngineInterface, worker: string): Promise<{ where?: Where; found: boolean; agent?: Agent; old: boolean; adopted: boolean }> {
   const found = await liveAgent($, worker, true)
   // A background worker keeps its id across every wake (measured), and one not listed is simply stopped: woken under
   // the last live id listed for it (lib/live.ts remember), else the registry's. One listed is reached under its live
@@ -680,9 +683,10 @@ async function findWorker($: EngineInterface, worker: string): Promise<{ where?:
   const agent = found?.agent
   const bg = found?.entry?.kind === 'bg' && found.entry.session ? found.session : undefined
   const where = bg ? { bg, cwd: agent?.cwd ?? found?.entry?.worktree, job: agent?.id } : undefined
-  const old = Boolean(found?.entry && found.entry.kind !== 'bg')
-  await note($, 'lookup.result', { worker, session: found?.session ?? null, pid: agent?.pid ?? null, where: where ?? null, ...(old ? { old } : {}) })
-  return { where, found: Boolean(agent), agent, old }
+  const adopted = found?.entry?.kind === 'adopted'
+  const old = Boolean(found?.entry && found.entry.kind !== 'bg' && !adopted)
+  await note($, 'lookup.result', { worker, session: found?.session ?? null, pid: agent?.pid ?? null, where: where ?? null, ...(old ? { old } : {}), ...(adopted ? { adopted } : {}) })
+  return { where, found: Boolean(agent), agent, old, adopted }
 }
 
 // The live session of a worker: a bound worker's as the rows find it (lib/live.ts: the registry's id, else one
@@ -734,8 +738,9 @@ async function openView($: EngineInterface, dir: string, line: string): Promise<
 // copy stopped the wake is tried once more by itself, and this is what is left when that one fails too; not retried)
 // and unconfirmed (the session is up again but its transcript does not show the answer: not retried).
 // Why a send was not delivered, for every caller's toast. `old`: a terminal worker from before 0.3.11; `found`: a live
-// session that is no background worker (a loose thread's).
-function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = false, found = false, approval = false } = {}): string {
+// session that is no background worker (a loose thread's); `adopted`: the owner's own open session, adopted as a worker.
+function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = false, found = false, approval = false, adopted = false } = {}): string {
+  if (adopted) return !found ? `${worker} เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่ เปิดกลับมาแล้วตอบที่นั่น ถ้า session นั้นยังเปิดอยู่แต่ได้ id ใหม่ (หลัง /clear) บอก master ให้ผูก ${worker} กับ id ใหม่ (--bind ${worker} --adopt <id>)` : approval ? `${worker} เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง` : `ส่งคำตอบเป็นข้อความถึง ${worker} (session ของคุณที่ master รับเป็น worker) ไม่สำเร็จ ตอบใน session นั้นเอง`
   if (old) return `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11 ซึ่ง pane ส่งให้ไม่ได้แล้ว ตอบใน tab ของมันเอง แล้วกด ปิด worker`
   if (o === 'busy') return `${worker} กำลังทำงานอยู่`
   if (o === 'open') return `${worker} เปิดอยู่ใน terminal`
@@ -1026,18 +1031,18 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // sessions as a peer's, and workers refused or second-guessed those (2026-11-02). So the background worker is woken
   // with it as a user message (stop-then-wake), in the background: the owner stays in the master (owner decisions
   // 2026-11-02: the press is the owner's answer, approvals too).
-  const { where: at, found, agent, old } = await findWorker($, q.worker)
+  const { where: at, found, agent, old, adopted } = await findWorker($, q.worker)
   const target = targetAt($, at)
-  // A loose thread's live session (no worker) is reached by its live id, as a message only: the questions' own
+  // An adopted worker's live session and a loose thread's (no worker) is reached by its live id, as a message only: the questions' own
   // session, never another live one that shares its name (found by name, the last such thread wins; two such
   // threads' questions can share a set, so every one in the message must be that session's).
-  const looseAt = !at && !old && q.loose === 'live' && q.session && agent?.sessionId === q.session && batch.every(x => x.session === q.session) ? q.session : undefined
+  const looseAt = adopted ? agent?.sessionId : !at && !old && q.loose === 'live' && q.session && agent?.sessionId === q.session && batch.every(x => x.session === q.session) ? q.session : undefined
   const { outcome, text, peer, peerFailed } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval, false, looseAt)
   if ((at || peer) && outcome === 'sent') {
     for (const k of keys) drafts.delete(k)
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (session นั้นไม่ใช่ background worker): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
+    toast($, peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (${adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
     return
   }
   // No session found, or a background worker busy (or its wake failed and can be tried again): the answer is kept,
@@ -1046,7 +1051,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // name only while that runs, and an old terminal worker is never reached: neither is kept.
   const open = outcome === 'open'
   const held = outcome === 'busy' || open
-  if ((held || (outcome === 'unreached' && (!found || at))) && !q.loose && !old) {
+  if ((held || (outcome === 'unreached' && (!found || at))) && !q.loose && !old && !adopted) {
     const now = await $.clock.now()
     // from: where the transcript ended when it was kept, so the dedupe reads on from there however long it waits.
     const from = await transcriptSize($, q.worker, agent)
@@ -1066,7 +1071,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  toast($, `onscope: ${peerFailed ? `ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ` : whyNot(outcome, q.worker, at, { old, found, approval })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
+  toast($, `onscope: ${peerFailed ? `ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ` : whyNot(outcome, q.worker, at, { old, found, approval, adopted })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
 }
 
 // Wakes the background worker found at `at` with an answer; once delivered it is recorded under each of `keys`.
@@ -1086,13 +1091,15 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
     return { outcome: 'dropped' as const, text }
   }
   let outcome: WakeOutcome = target ? await target.send(text, stopShell) : 'unreached'
-  await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
+  // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
+  const to = outcome === 'busy' && at && !waking.has(at.bg) ? at.bg : outcome === 'unreached' && !at ? loose : undefined
+  const byPeer = Boolean(to && !approval && (!still || keys.some(still)))
+  // With nothing to wake, only the message is a delivery: one line for it, not an 'unreached' before it (master review 6).
+  if (target || !byPeer) await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome, text })
   let peer = false
   let peerFailed = false
   let from: number | undefined
-  // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
-  const to = outcome === 'busy' && at && !waking.has(at.bg) ? at.bg : outcome === 'unreached' && !at ? loose : undefined
-  if (to && !approval && (!still || keys.some(still))) {
+  if (to && byPeer) {
     from = await transcriptSize($, worker, agent)
     const r = await peerSend($, to, text)
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: 'peer', outcome: r.isDelivered ? 'sent' : 'unreached', text, ...(r.reason ? { reason: r.reason } : {}) })
@@ -1179,7 +1186,7 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
     queuedTried.set(worker, goodPolls)
     const waiting = () => [...answered].filter(([k, s]) => s.queued && workerOf(k) === worker)
     if (!waiting().length) return false
-    const { where: at, found, agent, old } = await findWorker($, worker)
+    const { where: at, found, agent, old, adopted } = await findWorker($, worker)
     const target = targetAt($, at)
     // Dedupe: an answer already in the worker's transcript since it was kept (it reached the worker another way, or a
     // send whose result was lost) is marked delivered and not sent again. Read again only once the transcript grew.
@@ -1202,10 +1209,12 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
         landedHere = true
         continue
       }
-      const { outcome, peerFailed } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell')
+      const { outcome, peerFailed } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell', adopted ? agent?.sessionId : undefined)
       if (outcome === 'dropped') continue
       if ((outcome === 'busy' || outcome === 'open') && !waits) waits = { why: keptWhy(worker, { held: true, open: outcome === 'open' }, outcome === 'busy' && shellHeld.has(worker) && trigger !== 'stop-shell'), since }
       if (at && outcome === 'sent') (sent++, wakeBackoff.delete(worker), shellHeld.delete(worker))
+      // An adopted worker's open session took it as a message, as a press sends it (sendAnswer keeps it as sent).
+      else if (adopted && outcome === 'sent') sent++
       else if (outcome === 'busy' || outcome === 'open' || (at && outcome === 'unreached')) {
         // A background worker busy again or open in a terminal, or a wake to try again: still kept, tried at a later poll.
         for (const k of keys) {
@@ -1217,15 +1226,15 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
           const misses = (wakeBackoff.get(worker)?.misses ?? 0) + 1
           wakeBackoff.set(worker, { at: goodPolls + Math.min(32, 2 ** (misses - 1)), misses })
         }
-      } else if (found || at || old) {
+      } else if (found || at || old || adopted) {
         // Not to be retried (a copy forked, a wake unconfirmed), or found but no background worker (a loose thread's
-        // session, an old terminal worker): as a press there does, the answer is copied for the owner to paste, and it
-        // is kept no more, so the poll never retries it unseen.
+        // session, an old terminal worker, an adopted one open or closed): as a press there does, the answer is copied
+        // for the owner to paste, and it is kept no more, so the poll never retries it unseen.
         for (const k of keys) forget(ANSWERS, k)
         await keepAnswers($)
         $.ui.invalidate('ui.render')
         const copied = await $.ui.copy({ text, surface: lastSurface })
-        toast($, `onscope: ${whyNot(outcome, worker, at, { old, found })}${copied.isCopied ? ' คัดลอกคำตอบที่ค้างไว้แล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
+        toast($, `onscope: ${whyNot(outcome, worker, at, { old, found, adopted, approval })}${copied.isCopied ? ' คัดลอกคำตอบที่ค้างไว้แล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
       }
     }
     if (size !== undefined && tail !== undefined && !landedHere) dedupeAt.set(worker, size)
@@ -1274,15 +1283,20 @@ const aboutOf = (q: Question) => ([...q.text].length > 80 ? `${[...q.text].slice
 async function otherIn($: EngineInterface, q: Question, surface: RenderSurface, asked: Question[]) {
   const picked = asked.filter(x => sameSet(x, q) && x !== q && drafts.has(keyOf(x)))
   const line = [...picked.map(x => `${aboutOf(x)} → ${drafts.get(keyOf(x))}`), `${aboutOf(q)} → `].join(' ;; ')
-  const at = await locateWorker($, q.worker)
-  if (at) await answer($, `@${q.worker} ${line}`)
-  await note($, 'delivery', { what: 'other', worker: q.worker, method: methodOf(at), outcome: at ? 'master-box' : 'copied', text: line })
-  if (at && picked.length) {
+  // An adopted worker is answered as answerOne answers it: open, the reply goes through the master's box and the master
+  // forwards it with SendMessage; an approval (never carried by a message) or a closed session is copied, with why.
+  const { where: at, adopted, found } = await findWorker($, q.worker)
+  const approval = [q, ...picked].some(x => Boolean(x.approval))
+  const box = Boolean(at) || (adopted && found && !approval)
+  if (box) await answer($, `@${q.worker} ${line}`)
+  await note($, 'delivery', { what: 'other', worker: q.worker, method: methodOf(at), outcome: box ? 'master-box' : 'copied', text: line, ...(adopted ? { adopted } : {}) })
+  if (box && picked.length) {
     for (const x of picked) drafts.delete(keyOf(x))
     await keepAnswers($)
   }
-  if (at) return
+  if (box) return
   const copied = await $.ui.copy({ text: line, surface })
+  if (adopted) return void toast($, `onscope: ${whyNot('unreached', q.worker, undefined, { adopted, found, approval })}${copied.isCopied ? ` คัดลอก "${line}" แล้ว วางที่ session นั้นก่อนพิมพ์คำตอบ` : ` พิมพ์ที่ session นั้น: ${line}`}`)
   toast($, copied.isCopied ? `onscope: pane ส่งถึง ${q.worker} ไม่ได้ (ไม่ใช่ background worker หรือยังไม่ได้ผูก session) คัดลอก "${line}" แล้ว วางที่ session ของมันก่อนพิมพ์คำตอบ` : `onscope: pane ส่งถึง ${q.worker} ไม่ได้ (ไม่ใช่ background worker หรือยังไม่ได้ผูก session) พิมพ์ที่ session ของมัน: ${line}`)
 }
 
@@ -1337,10 +1351,16 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
 }
 
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
-  const at = await locateWorker($, worker)
+  const { where: at, adopted, agent } = await findWorker($, worker)
   if (at) {
     if (await targetAt($, at)!.focus()) return
     return void toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach) ${worker} อาจหยุดพักอยู่: จะตื่นเองเมื่อมีคำตอบ`)
+  }
+  // An adopted worker is the owner's own session, under its own name (or id): the pane never opens it.
+  if (adopted) {
+    const session = agent?.name || agent?.sessionId || registry?.find(w => w.name === worker)?.session || worker
+    const copied = await $.ui.copy({ text: session, surface })
+    return void toast($, `onscope: ${worker} เป็น session ของคุณที่ master รับเป็น worker ชื่อ ${session}${agent ? '' : ' (ตอนนี้ปิดอยู่ หรือได้ id ใหม่หลัง /clear: บอก master ให้ผูกใหม่ด้วย --bind)'} ไปที่ session นั้นเอง${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
   }
   const copied = await $.ui.copy({ text: worker, surface })
   toast($, `onscope: เปิด ${worker} ให้ไม่ได้ (ไม่ใช่ background worker หรือยังไม่ได้ผูก session) ไปที่ session ของมันเอง${copied.isCopied ? ' (คัดลอกชื่อแล้ว)' : ''}`)
@@ -1355,15 +1375,54 @@ async function openSession($: EngineInterface, worker: string, surface: RenderSu
 // it (a cut first line does not parse): a busy worker adds 1.2 MB in 10 minutes, past a 3 MB tail (2026-11-04).
 const SINCE_BYTES = 8_000_000
 const BLOCK = 65_536
-// A running worker's transcript: null with no running session.
-async function transcriptPath($: EngineInterface, worker: string, found?: Agent): Promise<string | null> {
+// A running worker's transcript: null with no running session. `entry`: its registry entry, when the caller holds it.
+async function transcriptPath($: EngineInterface, worker: string, found?: Agent, entry?: Worker): Promise<string | null> {
   const D = await masterData($)
   const live = found ? undefined : await liveAgent($, worker)
   const agent = found ?? live?.agent
   // A background worker that is stopped still has its transcript: the session it is woken at (its last live id, else
   // the registry's) in its worktree.
   const stopped = !agent && live?.entry?.kind === 'bg' ? live.entry : undefined
-  return transcriptFile(D, agent?.sessionId ?? (stopped?.session ? live?.session : undefined), agent?.cwd ?? stopped?.worktree)
+  const session = agent?.sessionId ?? (stopped?.session ? live?.session : undefined)
+  const path = transcriptFile(D, session, agent?.cwd ?? stopped?.worktree)
+  if (!path || !D || !session || (await $.fs.stat(path).then(() => true, () => false))) return path
+  // Not under its cwd's folder: an adopted session that entered its worktree (EnterWorktree, as its brief says) has its
+  // whole transcript moved under the worktree's folder (measured 2026-11-16), so it is found by its id. Only an adopted
+  // one: every other worker starts in its worktree, and the scan reads every project folder.
+  const reg = entry ? [entry] : live?.entry ? [live.entry] : await readWorkers($, D)
+  if (typeof reg === 'string' || reg.find(w => w.name === worker)?.kind !== 'adopted') return path
+  return (await transcriptById($, configDir(D), session)) ?? path
+}
+// <config>/projects/*/<session>.jsonl, the newest when two folders hold one. Kept per session id: the poll reads an
+// adopted worker's transcript this way every time, and a Mac can hold hundreds of project folders (master review 5).
+// Scanned again only once the kept file is gone. A session with no transcript yet is scanned again only after
+// MISS_MS (master review 7).
+const byIdFound = new Map<string, string>()
+const byIdMissed = new Map<string, number>()
+const MISS_MS = 30_000
+async function transcriptById($: EngineInterface, config: string, session: string): Promise<string | undefined> {
+  if (!/^[A-Za-z0-9-]{1,100}$/.test(session)) return undefined
+  const kept = byIdFound.get(`${config}\n${session}`)
+  if (kept && (await $.fs.stat(kept).then(() => true, () => false))) return kept
+  const now = await $.clock.now()
+  const missed = byIdMissed.get(`${config}\n${session}`)
+  if (!kept && missed !== undefined && now - missed < MISS_MS) return undefined
+  let best: { path: string; at: number } | undefined
+  for (const d of await $.fs.list(`${config}/projects`).catch(() => [])) {
+    if (d.kind !== 'dir') continue
+    const path = `${config}/projects/${d.name}/${session}.jsonl`
+    const at = await $.fs.stat(path).then(st => st.mtimeMs, () => undefined)
+    if (at !== undefined && (!best || at > best.at)) best = { path, at }
+  }
+  if (best) {
+    // A kept key found again (its file moved) only takes the new path (master review 6).
+    keepAt(byIdFound, `${config}\n${session}`, best.path, 50)
+    byIdMissed.delete(`${config}\n${session}`)
+  } else {
+    byIdFound.delete(`${config}\n${session}`)
+    keepAt(byIdMissed, `${config}\n${session}`, now, 50)
+  }
+  return best?.path
 }
 const transcriptFile = (D: string | null | undefined, session: string | undefined, cwd: string | undefined): string | null => (D ? transcriptIn(configDir(D), session, cwd) : null)
 // Its size now, to look for what is sent next from there; undefined when it cannot be read.
@@ -1431,10 +1490,12 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   if (typeof reg === 'string' || !reg.some(w => w.name === worker)) return next(e)
-  const { where: at, old, agent } = await findWorker($, worker)
+  const { where: at, old, agent, adopted } = await findWorker($, worker)
   const body = text.trim()
   const outcome = at ? await targetAt($, at)!.send(body) : 'unreached'
-  await note($, 'delivery', { what: 'reply', worker, method: methodOf(at), outcome, text: body })
+  // An open adopted session's reply is logged once, by sendAnswer below, which sends it (master review 6).
+  const bySend = Boolean(adopted && !at && agent?.sessionId)
+  if (!bySend) await note($, 'delivery', { what: 'reply', worker, method: methodOf(at), outcome, text: body })
   // A reply that answers an open approval of that worker, busy or open in a terminal (อื่นๆ puts `question → ` in the
   // box), is held, as a press holds one (answerOne), and goes by stop-then-wake once it is idle or closed: the master's SendMessage is a peer's
   // message, which never carries an approval, so forwarded it would stall the approval.
@@ -1467,8 +1528,32 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
     toast($, `onscope: ${worker} กำลังทำงานและมีคำขออนุมัติค้างอยู่ ข้อความนี้ไม่ได้ระบุคำถาม จึงให้ master ส่งต่อเป็นข้อความ ซึ่งใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก`)
     return next(e)
   }
+  // An adopted worker's approval is answered in its own session: the master's SendMessage never carries one.
+  if (adopted) {
+    const { keys, open } = await approvalsAnswered($, reg, worker, body)
+    const why = whyNot(outcome, worker, at, { adopted, found: Boolean(agent), approval: true })
+    if (bySend && (keys.length || open)) await note($, 'delivery', { what: 'reply', worker, method: methodOf(at), outcome, text: body })
+    if (keys.length) return { drop: `onscope: ${why} ข้อความยังอยู่ในช่องพิมพ์` }
+    // One toast: the one below would replace this warning at once.
+    if (open) {
+      toast($, `onscope: ${worker} มีคำขออนุมัติค้างอยู่ ${why} ข้อความนี้ให้ master ส่งต่อเป็นข้อความ ซึ่งใช้อนุมัติไม่ได้`)
+      return next(e)
+    }
+    // No approval in it and its session open: one message to that session, through sendAnswer as a press sends one
+    // (answerOne), never an approval. A closed one, or a send that fails, goes to the master with the toast below
+    // (master review 5).
+    if (agent?.sessionId) {
+      const r = await sendAnswer($, worker, [], body, undefined, undefined, agent, { what: 'reply' }, undefined, false, false, agent.sessionId)
+      if (r.outcome === 'sent') {
+        lastMessages.delete(worker)
+        $.ui.invalidate('ui.render')
+        clearSent($, e.text)
+        return { drop: `onscope: ส่งให้ ${worker} แล้ว` }
+      }
+    }
+  }
   if (outcome !== 'sent') {
-    toast($, `onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${old ? `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11` : whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
+    toast($, `onscope: ส่งตรงเข้า ${worker} ไม่ได้ (${old ? `${worker} เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0.3.11` : adopted ? `${worker} เป็น session ของคุณที่ master รับเป็น worker ซึ่ง pane ไม่ปลุก` : whyNot(outcome, worker, at)}) ให้ master ส่งต่อแทน`)
     return next(e)
   }
   lastMessages.delete(worker)
@@ -1521,8 +1606,8 @@ async function bindWorker($: EngineInterface, worker: string) {
 }
 
 // ปิด worker: stops a background worker's session, then takes it out of workers.json and removes its marker
-// (worker.mjs --end). Found before the end: the registry names it. An old terminal worker (no kind bg) is only taken
-// out: its tab is the owner's to close.
+// (worker.mjs --end). Found before the end: the registry names it. An adopted worker and an old terminal worker (no
+// kind bg) are only taken out: an adopted session stays open as the owner's own, an old one's tab is the owner's to close.
 // Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
 async function endWorker($: EngineInterface, worker: string) {
   if (!WORKER_NAME.test(worker)) return
@@ -1551,7 +1636,7 @@ async function endWorker($: EngineInterface, worker: string) {
   $.ui.invalidate('ui.render')
   if (r?.exitCode !== 0) return toast($, `onscope: ปิด ${worker} ไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
   await note($, 'worker.closed', { worker, where: null, closed: true, why: null })
-  toast($, `onscope: เอา ${worker} ออกจากรายการแล้ว${entry?.kind !== 'bg' ? ' (worker แบบ terminal รุ่นเก่า: ปิด tab ของมันเอง)' : ''}`)
+  toast($, `onscope: เอา ${worker} ออกจากรายการแล้ว${entry?.kind === 'adopted' ? ' (session ที่รับมายังเปิดอยู่ เป็นของคุณตามเดิม ไม่ได้หยุดอะไร)' : entry?.kind !== 'bg' ? ' (worker แบบ terminal รุ่นเก่า: ปิด tab ของมันเอง)' : ''}`)
 }
 
 // A background worker's session, stopped: only while idle (a fresh listing, read again right before the stop, the
@@ -1866,7 +1951,8 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
   const id = session ?? w.name
   const had = limitRead.get(id)
   if (had && !fresh && now - had.checked < RECHECK_MS) return had.stop
-  const path = transcriptFile(D, session, agent?.cwd ?? w.worktree)
+  // A running one's as อ่านล่าสุด finds it: an adopted session's moved under its worktree's folder (master review 8).
+  const path = agent ? await transcriptPath($, w.name, agent, w) : transcriptFile(D, session, w.worktree)
   const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
   if (!path || !st) return (limitRead.set(id, { sig: '', checked: now }), undefined)
   const sig = `${path} ${st.size} ${st.mtimeMs}`
@@ -2115,15 +2201,29 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
   const body = peerBody(o, e.text) ?? ''
   const found = /^ONSCOPE-STATUS (\{.*\})[ \t]*$/m.exec(body)
   const line = found?.[1]
-  if (!sender || !WORKER_NAME.test(sender)) return next(e)
+  if (!sender) return next(e)
   const D = await masterData($)
   if (!D) return next(e)
   if (!registry) {
     const reg = await readWorkers($, D)
     if (typeof reg !== 'string') registry = reg
   }
-  const entry = registry?.find(w => w.name === sender)
+  // An adopted worker's session keeps the owner's name for it (worker.mjs --adopt), so it is found by the
+  // kernel-checked pid of its live session instead, and first: its own name may be another worker's. Never by name: any
+  // session can be named after an adopted worker (master review 4).
+  const lookup = async () => (await adoptedBy($, registry, o.verifiedPeerPid)) ?? (WORKER_NAME.test(sender) ? registry?.find(w => w.name === sender && w.kind !== 'adopted') : undefined)
+  let entry = await lookup()
+  // A worker registered since the registry was kept (an adoption, a start) is missed by it: read it fresh once
+  // (master review 6).
+  if (!entry) {
+    const reg = await readWorkers($, D)
+    if (typeof reg !== 'string') {
+      registry = reg
+      entry = await lookup()
+    }
+  }
   if (!entry) return next(e)
+  const worker = entry.name
   let s: { id?: unknown; worker?: unknown; state?: unknown; next?: unknown } | undefined
   try {
     s = line ? JSON.parse(line) : undefined
@@ -2131,19 +2231,27 @@ async function takeStatus($: EngineInterface, e: SessionReceiveInput, next: Next
   // Any other text is the worker's report or its ล่าสุด note (the รายงาน tab); the master model still gets it. A
   // failure here never keeps the message from the master.
   const rest = (found ? body.replace(found[0], '') : body).trim()
-  if (rest) await keepReport($, registry!, entry, rest, o.verifiedPeerPid, readsAsReport(rest, s?.worker === sender ? s?.state : undefined)).catch(() => undefined)
-  if (!found || !s || s.worker !== sender) return next(e)
+  if (rest) await keepReport($, registry!, entry, rest, o.verifiedPeerPid, readsAsReport(rest, s?.worker === worker ? s?.state : undefined)).catch(() => undefined)
+  if (!found || !s || s.worker !== worker) return next(e)
   // Deduped by sender and message id; a STATUS without an id is taken every time (its body may
   // repeat an earlier one legitimately: A, B, A).
-  const id = typeof s.id === 'string' && s.id ? `${sender} ${s.id}` : undefined
+  const id = typeof s.id === 'string' && s.id ? `${worker} ${s.id}` : undefined
   if (!id || !seenStatus.has(id)) {
     if (id) seenStatus.add(id)
     if (seenStatus.size > 500) seenStatus.delete(seenStatus.values().next().value as string)
-    statuses.set(sender, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
+    statuses.set(worker, { state: typeof s.state === 'string' ? s.state : undefined, next: typeof s.next === 'string' ? s.next : undefined })
     $.ui.invalidate('ui.render')
   }
   if (!rest) return { consumed: 'onscope master pane: worker status' }
   return next({ ...e, text: e.text.replace(`${found[0]}\n`, '').replace(found[0], '') })
+}
+
+// The adopted worker whose live session is the process `pid` (kernel-checked), if any.
+async function adoptedBy($: EngineInterface, reg: Worker[] | undefined, pid: unknown): Promise<Worker | undefined> {
+  const adopted = (reg ?? []).filter(w => w.kind === 'adopted')
+  if (typeof pid !== 'number' || !adopted.length) return undefined
+  const live = liveAgents(reg!, (await readAgents($, await $.clock.now())).list)
+  return adopted.find(w => live.get(w.name)?.pid === pid)
 }
 
 // A row is written only by the worker's own session: the kernel-checked pid of the connecting process

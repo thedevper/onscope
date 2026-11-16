@@ -597,6 +597,29 @@ test('in the master, a yes the owner typed confirms; one from a peer, a suggesti
   }
 });
 
+// An adopted session (worker.mjs --adopt) is the owner's own: the pane sends the owner there to answer its
+// approvals, so the owner's typed or pressed yes counts there, with the master's transcript proof; a yes the
+// master sends in (a peer message) never does (master review of the adopt change, 2026-11-16).
+test("in an adopted worker's session, the owner's typed or pressed yes confirms; a peer's does not", () => {
+  const args = ['rm-trash', 'off'];
+  const reg = JSON.stringify({ version: 1, workers: [{ name: 'worker-3', session: 'adopted-1', master: 'master-1', kind: 'adopted' }] });
+  for (const [what, as, code] of [['typed', TYPED, 0], ['a peer message', { origin: { kind: 'peer', from: 'uds:/tmp/x.sock' }, promptSource: 'system', isMeta: true }, 2], ['no transcript entry', null, 2]]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), reg);
+    const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'adopted-1' }, args, 'adopted-1');
+    assert.match(pre.stdout, /Show the owner this line exactly/, what);
+    say(env, 'adopted-1', 'yes', transcript(pre.stdout), as);
+    assert.equal(setAs(env, 'adopted-1', args).code, code, what);
+  }
+  const { env } = sandbox();
+  writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), reg);
+  const pre = arm(env, args, 'adopted-1');
+  const file = transcript(pre.stdout);
+  const question = `Apply this switch? ${confirmLine(pre.stdout)}`;
+  press(file, question, 'Yes (Recommended)');
+  assert.equal(setAs(env, 'adopted-1', args, file).code, 0, 'pressed');
+});
+
 test('in the master, the prompt judged is the one after the confirm reply: an older typed "yes" never stands in, a meta line after it does not hide it', () => {
   const args = ['rm-trash', 'off'];
   const [, session, extra] = MASTERS[0];

@@ -277,8 +277,10 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
       const f = files[e.argv.at(-1) ?? '']
-      const m = f && 'text' in f ? /"cwd":"[^"]*"/.exec(f.text) : null
-      return { value: m ? { exitCode: 0, stdout: `${m[0]}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+      // -m 1: the first match only; else every one, a line each.
+      const all = f && 'text' in f ? [...f.text.matchAll(/"cwd":"[^"]*"/g)].map(m => m[0]) : []
+      const out = e.argv.includes('-m') ? all.slice(0, 1) : all
+      return { value: out.length ? { exitCode: 0, stdout: `${out.join('\n')}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
     }
     if (e.argv[0] === '/bin/dd') {
       const arg = (k: string) => e.argv.find(a => a.startsWith(`${k}=`))?.slice(k.length + 1) ?? ''
@@ -1327,6 +1329,23 @@ test('reopen resumes the session in cmux with the owner\'s prompt suggestions, t
   await ui.unmount()
 })
 
+// Master review 9: an adopted session that entered its worktree has its transcript moved under the worktree's project
+// folder; its first cwd is the checkout, where --resume finds no such conversation.
+test('reopen resumes a session in the folder whose project holds its transcript, not its first cwd', async ($, on) => {
+  const tree = '/work/old/.claude/worktrees/x'
+  const base = closedSession('/work/old')
+  delete base[`${CONFIG}/projects/-work-old/sess-gone.jsonl`]
+  const lines = ['/work/old', tree, `${tree}/sub`].map(c => `{"type":"user","cwd":"${c}"}`).join('\n')
+  const w = world(on, { ...base, [`${CONFIG}/projects/-work-old--claude-worktrees-x/sess-gone.jsonl`]: { text: `${lines}\n`, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
+  expect(argv[argv.indexOf('--cwd') + 1]).toBe(tree)
+  await ui.unmount()
+})
+
 test('reopen with no claude on PATH opens nothing and says what to install', async ($, on) => {
   const w = world(on, closedSession('/work/old'), { idle: true, cmux: true, env: { ...MASTER_ENV, PATH: '/nowhere' } })
   await $.session.start(START)
@@ -1686,6 +1705,42 @@ test('an answer an older pane kept for a terminal worker from 0.3.10 or before i
   await ui.unmount()
 })
 
+// Master review 4: deliverQueued left out the adopted flag, so the poll said nothing (or a loose session's words).
+test('an answer kept for a worker the master then adopted, its session closed, is copied once by the poll with the adopted why', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+  w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'รอก่อน', at: NOW - 60_000, seen: false, queued: true }]])
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.copies).toEqual(['รอก่อน'])
+  expect(w.toasts.some(t => /worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่.*คัดลอกคำตอบที่ค้างไว้แล้ว/.test(t))).toBe(true)
+  expect(w.toasts.join('\n')).not.toMatch(/ไม่ใช่ background worker|หา session ของ/)
+  expect(w.live.wakes).toEqual([])
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+test('an answer kept for an adopted worker whose session is open goes to it as one message by the poll; an approval is copied', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'รอก่อน', at: NOW - 60_000, seen: false, queued: true, approval: false }]])
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'รอก่อน' }])
+  expect(w.copies).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/)
+})
+
+test('an approval kept for an adopted worker whose session is open is copied by the poll with the adopted why, never sent', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'push เลย', at: NOW - 60_000, seen: false, queued: true }]])
+  await $.session.start(START)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.sends).toEqual([])
+  expect(w.copies).toEqual(['push เลย'])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้/)
+})
+
 test('a choice for a terminal worker from 0.3.10 or before is copied with one line saying why; nothing is sent or kept', async ($, on) => {
   const w = world(on, { ...oldWorkers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') })
   await $.session.start(START)
@@ -1697,6 +1752,294 @@ test('a choice for a terminal worker from 0.3.10 or before is copied with one li
   expect(w.toasts.at(-1)).toMatch(/^onscope: worker-3 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0\.3\.11.*แล้วกด ปิด worker คัดลอกคำตอบแล้ว/)
   expect(await texts(ui)).not.toContain('ยังไม่ถึง')
   await ui.unmount()
+})
+
+// An open session of the owner's that worker.mjs --adopt registered (kind "adopted"): never woken nor stopped, so an
+// answer with no approval in it goes to it as a cross-session message, and an approval is copied for the owner to give
+// there (owner 2026-11-16: the master hands new work only to a registered worker, an adopted one included).
+const adoptedWorld = (on: On, waiting: string, agents: unknown[] = [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }]) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
+  list[1] = { ...list[1], kind: 'adopted' }
+  return world(on, { ...workers(list), ...asking(waiting) }, { idle: true, cmux: true, agents })
+}
+
+test('an answer for an adopted worker goes to its open session as a message; nothing is woken or kept', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'push เลย' }])
+  expect(w.live.wakes).toEqual([])
+  expect(w.live.stops).toEqual([])
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง worker-3 แล้ว \(session ของคุณที่ master รับเป็น worker\): push เลย/)
+  await ui.unmount()
+})
+
+test('an approval for an adopted worker is never sent as a message: it is copied, with why', async ($, on) => {
+  const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.sends).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.copies).toEqual(['push เลย'])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
+  await ui.unmount()
+})
+
+test('an answer for an adopted worker whose session is closed is copied with why, never kept for a wake', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.sends).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(w.copies).toEqual(['push เลย'])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่/)
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+test('an @worker reply to an adopted worker\'s open approval stays in the box with why; another reply goes to the master with a warning', async ($, on) => {
+  const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]')
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  // อื่นๆ copies an approval's line for an adopted worker, with the adopted why (master review 3); the owner may still
+  // type it as @worker-3.
+  expect(w.fills).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอก/)
+  const line = `@worker-3 ${w.copies.at(-1)}`
+  expect(line).toMatch(/^@worker-3 .*push main ได้ไหม → $/)
+  const r = await $.prompt.submit({ text: `${line}push เลย` })
+  expect(JSON.stringify(r)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง ข้อความยังอยู่ในช่องพิมพ์/)
+  expect(passed).toEqual([])
+  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
+  // The warning is the last toast: no second one replaces it (master review).
+  expect(w.toasts.at(-1)).toMatch(/worker-3 มีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้/)
+  expect(w.sends).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  await ui.unmount()
+})
+
+test('a report from an adopted worker, sent under its session\'s own name, is kept by its live pid; another pid writes nothing', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  await $.session.receive(peer('mbp-own', DONE, 13))
+  expect(stored(w).has('worker-3')).toBe(false)
+  await $.session.receive(peer('mbp-own', DONE, PID['worker-3']))
+  expect(stored(w).get('worker-3')?.text).toContain('https://github.com/acme/shop/pull/55')
+})
+
+// Master review 4: the name fallback matched an adopted entry, so any session named after it set its row.
+test('a status under an adopted worker\'s name from a session that is not its own sets no row; its own session\'s does', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  const STATUS = 'ONSCOPE-STATUS {"id":"a1","worker":"worker-3","state":"done","next":"forged"}'
+  const r = await $.session.receive(peer('worker-3', STATUS, 13))
+  expect(JSON.stringify(r)).not.toMatch(/worker status/)
+  expect(stored(w).has('worker-3')).toBe(false)
+  const own = await $.session.receive(peer('mbp-own', STATUS.replace('a1', 'a2'), PID['worker-3']))
+  expect(JSON.stringify(own)).toMatch(/onscope master pane: worker status/)
+})
+
+// Its own name may be another worker's: the pid decides first (master review).
+test('a report from an adopted worker whose session bears another worker\'s name is kept as the adopted one', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  await $.session.receive(peer('worker-2', DONE, PID['worker-3']))
+  expect(stored(w).get('worker-3')?.text).toContain('https://github.com/acme/shop/pull/55')
+  expect(stored(w).has('worker-2')).toBe(false)
+})
+
+// An adopted session opened in the owner's checkout, then entered its worktree: its whole transcript is under the
+// worktree's folder now (measured 2026-11-16), while its listing may still give the checkout.
+test('อ่านล่าสุด finds an adopted worker\'s transcript by its session id once it moved under its worktree\'s folder', async ($, on) => {
+  const tree = '/work/shop-demo-web-workers/worker-3'
+  const moved = `${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/sess-w3.jsonl`
+  const said = JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'said from the worktree' }] } })
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle', cwd: '/work/shop-demo-web' }])
+  w.files[moved] = { text: `${said}\n`, mtimeMs: NOW }
+  w.live.transcriptAt = { [moved]: said }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  await ui.press({ key: 'last-worker-3' })
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').at(-1)?.at(-1)).toBe(moved)
+  expect(await texts(ui)).toContain('said from the worktree')
+  await ui.unmount()
+})
+
+// Master review 7: a closed adopted session kept the last state its ONSCOPE-STATUS gave (working) until --end.
+test('an adopted worker whose session is closed shows not running, whatever status it last sent', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
+  list[1] = { ...list[1], kind: 'adopted' }
+  const w = world(on, { ...workers(list), ...threads() }, { idle: true, cmux: true, agents: [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }] })
+  await $.session.start(START)
+  await $.session.receive(peer('mbp-own', 'ONSCOPE-STATUS {"id":"c7","worker":"worker-3","state":"working","next":"push"}', PID['worker-3']))
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ไม่ได้รัน')
+  w.live.agents = [AGENTS[0]]
+  for (let i = 0; i < 8; i++) await w.clock.advance(5_000)
+  expect(await rowOf(ui, 'worker-3')).toContain('ไม่ได้รัน')
+  await ui.unmount()
+})
+
+// Master review 8: the limit check found the transcript by its cwd only, so an adopted worker's usage-limit stop was
+// missed once its transcript moved under its worktree's folder.
+test('an adopted worker stopped at the usage limit shows so once its transcript moved under its worktree\'s folder', async ($, on) => {
+  const tree = '/work/shop-demo-web-workers/worker-3'
+  const moved = `${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/sess-w3.jsonl`
+  const stop = `${limitLine(NOW - 60_000, NOW + 600_000)}\n`
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
+  list[1] = { ...list[1], kind: 'adopted' }
+  const w = world(on, { ...workers(list), ...threads() }, { idle: true, cmux: true, agents: [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle', cwd: '/work/shop-demo-web' }] })
+  w.files[moved] = { text: stop, mtimeMs: NOW }
+  w.live.transcriptAt = { [moved]: stop }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('หยุดที่ usage limit')
+  await ui.unmount()
+})
+
+// Master review 7: only a hit was kept, so each อ่านล่าสุด on an adopted worker with no transcript listed every project
+// folder again. A miss is kept for 30 s.
+test('a transcript not found by session id is not looked for again for 30 s', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle', cwd: '/work/shop-demo-web' }])
+  w.files[`${CONFIG}/projects/-somewhere-else/other.jsonl`] = { text: '{}\n', mtimeMs: NOW }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  const scans = () => w.listed.filter(p => p === `${CONFIG}/projects`).length
+  // The chip shows the transcript, then hides it: a pair of presses is one read.
+  const read = async () => (await ui.press({ key: 'last-worker-3' }), await ui.press({ key: 'last-worker-3' }))
+  await read()
+  const first = scans()
+  expect(first).toBeGreaterThan(0)
+  await w.clock.advance(10_000)
+  await read()
+  expect(scans()).toBe(first)
+  await w.clock.advance(25_000)
+  await read()
+  expect(scans()).toBeGreaterThan(first)
+  await ui.unmount()
+})
+
+// Master review 3: the scan of every project folder ran for any worker whose transcript was not under its cwd.
+test('อ่านล่าสุด looks a transcript up by session id for an adopted worker only, never for a background one', async ($, on) => {
+  const elsewhere = `${CONFIG}/projects/-somewhere-else/sess-w3.jsonl`
+  const said = JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'said somewhere else' }] } })
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { idle: true, cmux: true })
+  w.files[elsewhere] = { text: `${said}\n`, mtimeMs: NOW }
+  w.live.transcriptAt = { [elsewhere]: said }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  await ui.press({ key: 'last-worker-3' })
+  expect(w.runs.filter(r => r[0] === '/usr/bin/tail').map(r => r.at(-1))).not.toContain(elsewhere)
+  expect(await texts(ui)).not.toContain('said somewhere else')
+  await ui.unmount()
+})
+
+// Master review 3: อื่นๆ on an adopted worker said it was "not a background worker or not bound".
+// Master review 6: the registry was read once, so a worker adopted after that was never found by its pid.
+test('a report from a worker adopted after the pane read the registry is kept: a miss reads it fresh once', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('push ได้ไหม [push เลย | รอก่อน]') }, { idle: true, cmux: true, agents: [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }] })
+  await $.session.start(START)
+  // The pane reads and keeps the registry with worker-3 not yet adopted.
+  await $.session.receive(peer('mbp-own', 'hello', 13))
+  const list = JSON.parse(w.files[`${DATA}/workers.json`].text).workers
+  list[1] = { ...list[1], kind: 'adopted' }
+  Object.assign(w.files, { [`${DATA}/workers.json`]: { ...workers(list)[`${DATA}/workers.json`], mtimeMs: NOW } })
+  await $.session.receive(peer('mbp-own', DONE, PID['worker-3']))
+  expect(stored(w).get('worker-3')?.text).toContain('https://github.com/acme/shop/pull/55')
+})
+
+test('อื่นๆ on an adopted worker\'s open session puts @worker question → in the master box, and the reply goes to that session as one message', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  expect(w.fills.at(-1)).toMatch(/^@worker-3 push ได้ไหม → $/)
+  expect(w.copies).toEqual([])
+  expect(w.toasts.join('\n')).not.toMatch(/ไม่ใช่ background worker/)
+  const r = await $.prompt.submit({ text: `${w.fills.at(-1)}push เลย` })
+  // Master review 5: sent as answerOne sends it, never the "pane ไม่ปลุก" toast.
+  expect(r).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
+  expect(passed).toEqual([])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'push ได้ไหม → push เลย' }])
+  expect(w.toasts.join('\n')).not.toMatch(/pane ไม่ปลุก/)
+  expect(w.live.wakes).toEqual([])
+  await ui.unmount()
+  // One delivery line for it, the message's: no 'unreached' before it (master review 6). The log is written on a timer.
+  await w.clock.advance(7_000)
+  expect(eventsOfKind(w, 'delivery').filter(e => e.what === 'reply').map(e => [e.method, e.outcome])).toEqual([['peer', 'sent']])
+})
+
+test('an @worker reply to an adopted worker whose session is closed goes to the master with the why', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
+  expect(w.sends).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-3 ไม่ได้ .*ให้ master ส่งต่อแทน/)
+})
+
+// Master review 5: every poll scanned all project folders for an adopted worker's transcript.
+test('an adopted worker\'s transcript is looked up by id once; the projects folder is listed again only once that file is gone', async ($, on) => {
+  const tree = '/work/shop-demo-web-workers/worker-3'
+  const moved = `${CONFIG}/projects/${tree.replace(/[^A-Za-z0-9]/g, '-')}/sess-w3.jsonl`
+  const said = JSON.stringify({ type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'said from the worktree' }] } })
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle', cwd: '/work/shop-demo-web' }])
+  w.files[moved] = { text: `${said}\n`, mtimeMs: NOW }
+  w.live.transcriptAt = { [moved]: said }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'view-m' })
+  const scans = () => w.listed.filter(p => p === `${CONFIG}/projects`).length
+  await ui.press({ key: 'last-worker-3' })
+  const first = scans()
+  expect(first).toBeGreaterThan(0)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  await ui.press({ key: 'last-worker-3' })
+  await ui.press({ key: 'last-worker-3' })
+  expect(scans()).toBe(first)
+  delete w.files[moved]
+  await ui.press({ key: 'last-worker-3' })
+  await ui.press({ key: 'last-worker-3' })
+  expect(scans()).toBeGreaterThan(first)
+  await ui.unmount()
+})
+
+test('อื่นๆ on an adopted worker whose session is closed copies the line with the adopted why', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-other' })
+  expect(w.fills).toEqual([])
+  expect(w.copies).toEqual(['push ได้ไหม → '])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่ .*--bind worker-3 --adopt <id>.* คัดลอก "push ได้ไหม → " แล้ว/)
+  expect(w.toasts.join('\n')).not.toMatch(/ไม่ใช่ background worker/)
+  await ui.unmount()
+})
+
+test('เปิด session on an adopted worker copies its own session name and says it is the owner\'s session', async ($, on) => {
+  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.copies).toEqual(['mbp-own'])
+  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker ชื่อ mbp-own ไปที่ session นั้นเอง/)
+  expect(w.runs.some(r => r[0] === 'cmux')).toBe(false)
 })
 
 const journal = (slug: string, lines: string[]) => ({ [`${DATA}/domains/shop-demo/journal/2026-11-01-${slug}.md`]: { text: `${lines.join('\n')}\n`, mtimeMs: NOW - 30_000 } })

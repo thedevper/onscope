@@ -97,6 +97,20 @@ test('a workerâ€™s AskUserQuestion is turned away, unqueued, toward the threadâ€
   assert.ok(!existsSync(s.queue) || readdirSync(s.queue).length === 0, 'nothing queued');
 });
 
+// worker.mjs --adopt registers the owner's own open session with no marker (docs/formats.md): while registered its
+// requests still come to the pane, and its AskUserQuestion is turned away like any worker's.
+test('an adopted session (kind adopted, no marker) has its request queued and its AskUserQuestion turned away', async () => {
+  const s = setup({ config: FAST, workers: { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo', kind: 'adopted' }] } });
+  assert.equal(existsSync(join(s.data, 'sessions', SESSION)), false);
+  const { done } = start(s.env);
+  const req = await pending(s.queue);
+  assert.deepEqual([req.session, req.worker], [SESSION, 'worker-1']);
+  writeFileSync(join(s.queue, `${req.id}.decision`), `allow ${req.nonce}\n`);
+  assert.equal(decisionOf(await done).behavior, 'allow');
+  const ask = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: '/w', tool_name: 'AskUserQuestion', tool_input: { questions: [] } });
+  assert.match(decisionOf(await start(s.env, ask).done).message, /--waiting/);
+});
+
 test('an empty decision file is a write in progress: the broker keeps waiting for the real one', async () => {
   const s = setup({ config: FAST });
   const { done } = start(s.env);

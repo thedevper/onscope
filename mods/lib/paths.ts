@@ -37,3 +37,10 @@ export async function dataDir($: Env): Promise<string | undefined> {
   const home = absDir(await $.env.get('HOME'), true)
   return home && `${home === '/' ? '' : home}/.claude${DATA}`
 }
+
+// Sets `key` in `map`, a cache of at most `max` keys: a new key past it drops the oldest one; a key already there only
+// takes the new value, so nothing else is dropped for it.
+export function keepAt<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (!map.has(key) && map.size >= max) map.delete(map.keys().next().value as K)
+  map.set(key, value)
+}

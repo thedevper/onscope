@@ -136,10 +136,10 @@ export function lastReply(path) {
 // A worker session: a prompt there is the master's, never the owner's own message, so a yes there never
 // marks. Known by the env the worker settings set (ONSCOPE_CLAIM), by the session marker a worker's claim
 // writes (D/sessions/<id>, kept as a tombstone after --end, so it covers the id before a /clear too), and
-// by the worker registry (workers.json, an entry's session). A marker or registry that cannot be read, or a
-// registry that is not {workers: [objects]}, counts as listed. The files and variables are a contract
-// (docs/formats.md, "The master's data the core reads"): the core imports nothing of the master and honours
-// them without it.
+// by the worker registry (workers.json, an entry's session; an entry of kind "adopted" is the owner's own
+// session and is read by master() instead). A marker or registry that cannot be read, or a registry that is
+// not {workers: [objects]}, counts as listed. The files and variables are a contract (docs/formats.md, "The
+// master's data the core reads"): the core imports nothing of the master and honours them without it.
 export function worker(sid) {
   if (process.env.ONSCOPE_CLAIM) return true;
   try {
@@ -148,13 +148,15 @@ export function worker(sid) {
   } catch {
     return true;
   }
-  return listed((w) => w.session === sid);
+  return listed((w) => w.session === sid && w.kind !== 'adopted');
 }
-// The onscope master (ONSCOPE_MASTER, or an entry's master in workers.json): the owner types there, and so
-// do peers, workers and tools, so a yes there counts only with the transcript's proof that the owner gave it
-// (owner, 2026-11-15: the owner's own answer in the master counts).
+// The onscope master (ONSCOPE_MASTER, or an entry's master in workers.json), or an open session of the
+// owner's that the master adopted as a worker (an entry of kind "adopted": no claim, no marker). The owner
+// types there, and so do peers, the master and tools, so a yes there counts only with the transcript's proof
+// that the owner gave it (owner, 2026-11-15: the owner's own answer in the master counts; the pane sends the
+// owner to an adopted session to answer its approvals).
 export function master(sid) {
-  return Boolean(process.env.ONSCOPE_MASTER) || listed((w) => w.master === sid);
+  return Boolean(process.env.ONSCOPE_MASTER) || listed((w) => w.master === sid || (w.kind === 'adopted' && w.session === sid));
 }
 function listed(match) {
   try {

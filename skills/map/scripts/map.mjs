@@ -5,7 +5,7 @@ import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { dataDir, home } from '../../../scripts/lib/paths.mjs';
+import { dataDir, home, real, under } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
 
 const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (brief.md)
@@ -470,6 +470,13 @@ function holderOf(owner, id, me) {
   const w = h?.worker;
   if (w && !w.session) return `worker ${label(w.name)}, whose session is not bound yet while its start or its job runs`;
   if (w?.kind === 'bg') return `background worker ${label(w.name)} (session ${slug(w.session)}), which is registered on it until it is closed`;
+  if (w?.kind === 'adopted' && !live().some((s) => slug(s.sessionId) === slug(w.session))) {
+    // The taker runs in its worktree under another id: likely that worker after the owner's /clear, whose own writes
+    // are refused until the master binds the new id (master review 6). The refusal names that bind.
+    const now = typeof w.worktree === 'string' && w.worktree ? live().find((s) => slug(s.sessionId) === me && typeof s.cwd === 'string' && under(real(s.cwd), real(w.worktree))) : undefined;
+    if (now) return `adopted worker ${label(w.name)}, registered under session ${slug(w.session)}, which is gone; this session runs in its worktree under a new id, likely it after /clear: the master binds it with worker.mjs --bind ${label(w.name)} --adopt ${label(now.sessionId)}`;
+    return `adopted worker ${label(w.name)} (session ${slug(w.session)}), which is registered on it with no live session: the master's worker.mjs --end ${label(w.name)} frees it, or --bind ${label(w.name)} --adopt <its new session id> rebinds it`;
+  }
   if (w) return `worker ${label(w.name)} (session ${slug(w.session)}), which is still running`;
   const mine = ws.filter((x) => slug(x.session) === owner);
   if (mine.length && mine.every((x) => slug(x.master) === me && typeof x.thread === 'string' && threadId(x.thread) !== id)) return '';
