@@ -33,3 +33,15 @@ test('the brief keeps a worker\'s cards in its thread, never in .onscope/parked.
   assert.match(brief, /Never edit or commit `\.onscope\/parked\.md`/);
   assert.doesNotMatch(brief, /`park`, committed with your work|run the onscope map skill's `park`/);
 });
+
+// Owner 2026-11-16: workers sat 24.9 h over two weeks (51 waits) on questions that were no gate. The brief has a worker
+// take its recommended choice and carry on; only a rule 2 gate waits, and the old "do only the parts no open question
+// decides" is gone. The master page says the same for the master's own turn.
+test('a worker and the master never stop for a question that is no gate', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
+  assert.match(brief, /Only a rule 2 gate waits/);
+  assert.match(brief, /take its recommended choice at once, record it as ตัดสินเอง/);
+  assert.doesNotMatch(brief, /do only the parts no open question decides|If it is in your way, ask/);
+  assert.match(rules, /Never end a turn waiting on the owner while there is work you can do/);
+});
