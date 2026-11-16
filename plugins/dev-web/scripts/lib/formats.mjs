@@ -1,8 +1,9 @@
 // Readers for the two hand-off files in formats.md: the requirements file and the bug report. Each returns
 // { data, problems }: problems is a list of plain sentences, empty when the file is valid.
 
-// Front matter: the block between a first line `---` and the next `---`. Flat `key: value` lines, `[a, b]` lists,
-// `#` comments (outside quotes). Anything else is a problem, never guessed at.
+// Front matter: the block between a first line `---` and the next `---`. Flat `key: value` lines, `[a, b]` lists
+// (a comma inside quotes stays in its item), a `key:` line followed by `- item` lines, `#` comments (outside quotes).
+// Anything else is a problem, never guessed at.
 export function frontMatter(text) {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/);
   if (lines[0].trim() !== '---') return { meta: null, body: text, problems: ['no front matter: the file must start with a --- line'] };
@@ -10,11 +11,16 @@ export function frontMatter(text) {
   if (end === -1) return { meta: null, body: text, problems: ['front matter is not closed with a --- line'] };
   const meta = {};
   const problems = [];
+  let block = null; // the key of a `key:` line with no value, whose `- item` lines follow
   for (const [i, raw] of lines.slice(1, end).entries()) {
     const line = stripComment(raw).trim();
     if (!line) continue;
+    const item = /^-\s+(.*)$/.exec(line);
+    if (item && block) { meta[block].push(unquote(item[1].trim())); continue; }
     const m = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
-    if (!m) { problems.push(`front matter line ${i + 2} is not "key: value": ${raw.trim()}`); continue; }
+    if (!m) { problems.push(item ? `front matter line ${i + 2} is a list item with no "key:" line above it: ${raw.trim()}` : `front matter line ${i + 2} is not "key: value": ${raw.trim()}`); block = null; continue; }
+    if (m[2].trim() === '') { meta[m[1]] = []; block = m[1]; continue; }
+    block = null;
     meta[m[1]] = value(m[2]);
   }
   return { meta, body: lines.slice(end + 1).join('\n'), problems };
@@ -33,11 +39,31 @@ function stripComment(line) {
 
 function value(v) {
   v = v.trim();
-  if (/^\[.*\]$/.test(v)) return v.slice(1, -1).split(',').map((s) => unquote(s.trim())).filter(Boolean);
+  if (/^\[.*\]$/.test(v)) return splitList(v.slice(1, -1)).map((s) => unquote(s.trim())).filter(Boolean);
   return unquote(v);
 }
 
+// Split a list on commas outside quotes: ["/book .a, .b", .c] is two items.
+function splitList(v) {
+  const items = [];
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (quote) { if (c === quote) quote = null; }
+    else if (c === '"' || c === "'") quote = c;
+    else if (c === ',') { items.push(v.slice(start, i)); start = i + 1; }
+  }
+  items.push(v.slice(start));
+  return items;
+}
+
 const unquote = (s) => (/^(["']).*\1$/.test(s) ? s.slice(1, -1) : s);
+
+// Where a bug's regression test lives (formats.md): own = qa/bugs/, run only by qa-web; tagged = the repo's e2e folder
+// with @qa-bug in the title; expected-fail = the repo's e2e folder, marked test.fail().
+export const BUG_TESTS = ['own', 'tagged', 'expected-fail'];
+const inRepo = (p) => typeof p === 'string' && p !== '' && !/^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(p);
 
 const REQ = /^##\s+(R\d+)\s+(.+?)\s*$/;
 const AC = /^\s*[-*]\s+(?:\[[ xX]\]\s+)?(~~)?(AC(\d+)\.\d+)\b\s*(.*?)\s*(~~)?\s*$/;
@@ -50,6 +76,16 @@ export function parseRequirements(text) {
   // "//host/x" starts with / too, but a browser reads it as another site.
   for (const p of [].concat(meta?.pages ?? [])) if (!/^\/(?![/\\])/.test(p)) problems.push(`page "${p}" must be a path on the site, starting with one /`);
   if (meta?.url && !/^https?:\/\/[^\s/]+/.test(meta.url)) problems.push(`url "${meta.url}" is not an http(s) address`);
+  // Files the run reads are named from the repo root and stay inside it.
+  for (const k of ['auth', 'storage-state', 'values']) if (meta?.[k] !== undefined && !inRepo(meta[k])) problems.push(`${k} "${meta[k]}" must be one path inside the repo, such as e2e/.auth/user.json`);
+  for (const f of [].concat(meta?.['env-file'] ?? [])) if (!inRepo(f)) problems.push(`env-file "${f}" must be a path inside the repo, such as .env`);
+  for (const e of [].concat(meta?.env ?? [])) if (!/^[A-Za-z_]\w*=/.test(e)) problems.push(`env "${e}" must be NAME=value`);
+  if (meta?.['storage-state'] && !meta.auth) problems.push('storage-state needs auth: the setup that signs in and writes it');
+  if (meta?.clock !== undefined && (Array.isArray(meta.clock) || Number.isNaN(Date.parse(meta.clock)))) problems.push(`clock "${meta.clock}" must be a date and time, such as 2026-01-15T09:00:00`);
+  for (const m of [].concat(meta?.mask ?? [])) if (/^\//.test(m) && !/^\/\S*\s+\S/.test(m)) problems.push(`mask "${m}" names a page but no selector: "/page selector"`);
+  if (meta?.['bug-tests'] !== undefined && !BUG_TESTS.includes(meta['bug-tests'])) problems.push(`bug-tests must be one of ${BUG_TESTS.join(', ')}`);
+  for (const k of ['test', 'start']) if (meta?.[k] !== undefined && (typeof meta[k] !== 'string' || !meta[k])) problems.push(`${k} must be one command on one line, such as npm run e2e --`);
+  for (const [k, eg] of [['env', 'TZ=UTC'], ['mask', '.clock']]) if (typeof meta?.[k] === 'string') problems.push(`${k} must be a list, such as [${eg}]`);
   const requirements = [];
   const seen = new Set();
   let fenced = false; // a heading or list inside a ``` code block is an example, not a requirement
@@ -94,7 +130,7 @@ export function parseBug(text) {
     if (meta.viewport && !['desktop', 'mobile'].includes(meta.viewport)) problems.push('viewport must be desktop or mobile');
     for (const k of ['criteria', 'screenshots']) if (meta[k] !== undefined && !Array.isArray(meta[k])) problems.push(`${k} must be a list, such as [AC1.3]`);
     // Screenshots are uploaded with the PR comment: only files inside the repo, named from its root.
-    for (const s of [].concat(meta.screenshots ?? [])) if (/^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(s)) problems.push(`screenshot "${s}" must be a path inside the repo, such as qa/bugs/BUG-3-1.png`);
+    for (const s of [].concat(meta.screenshots ?? [])) if (!inRepo(s)) problems.push(`screenshot "${s}" must be a path inside the repo, such as qa/bugs/BUG-3-1.png`);
   }
   const sections = {};
   let current = null;

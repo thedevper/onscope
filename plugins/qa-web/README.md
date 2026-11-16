@@ -8,11 +8,12 @@ It works alone. It needs no other plugin.
 
 | Layer | How |
 |---|---|
-| Regression e2e | The repo's own Playwright suite, with its own config and e2e folder. It grows by one failing test for every bug found. |
-| UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7). |
+| Regression e2e | The repo's own Playwright suite, with its own config, e2e folder and sign-in. |
+| Bug tests | One test per bug found, failing until the bug is fixed. By default in `qa/bugs/`, run by qa-web in a run of their own and never by the repo's suite or its CI; the requirements can put them in the repo's e2e folder instead (`bug-tests:`, with the CI risk in [formats.md](formats.md)). |
+| UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7), signed in when the requirements name a sign-in, with the requirements' masks and fixed clock. |
 | UI: accessibility | [axe](https://github.com/dequelabs/axe-core) WCAG A/AA checks when the repo installs `@axe-core/playwright`. Otherwise basic checks: images without alt text, form fields without a label, controls without a name, and a missing `lang`. |
 | UI: fits the screen | No page scrolls sideways, at either size. |
-| Exploratory QA | An agent drives the real site like a person, writes bug reports with screenshots and repro steps, and adds a regression test for each bug. |
+| Exploratory QA | Agents drive the real site like a person, in parallel, write bug reports with screenshots and repro steps, and add a bug test for each bug. |
 | Review | The PR's title, description and commits, read against the requirements. |
 
 ## Where it runs
@@ -23,6 +24,8 @@ It starts the local server in this order:
 1. the repo Playwright config's own `webServer` and `baseURL`;
 2. otherwise, the `url` and `start` in the requirements file;
 3. otherwise, `npm run dev` (or `npm start`) on http://localhost:3000.
+
+The report names what answered: the preview, a server already running, a dev server or a production build. The requirements can set the server's environment (`env:`, `env-file:`) and the repo's own test command (`test:`). Before a run, qa.mjs checks that the browser is installed and says how to install it if not.
 
 ## Install
 
@@ -47,7 +50,7 @@ On the first run, qa-web asks for the requirements if `qa/requirements.md` does 
 
 Commit all of them. Run output goes to `.qa-web/`, which is git-ignored.
 
-Screenshot baselines are specific to an OS and a browser. Make them on the machine or CI image that runs QA.
+Screenshot baselines are specific to an OS and a browser; the report says which OS this run compared and which others have baselines. Make them on the machine or CI image that runs QA. Baselines written in a run with failing checks or server errors are provisional: the report says so, and `--rebaseline` replaces them in a run of the UI checks with no server error.
 
 ## With onscope
 
@@ -55,11 +58,11 @@ qa-web works alone. With onscope installed too, an onscope master can start a QA
 
 ## Files
 
-- [formats.md](formats.md): the requirements file (`qa/requirements.md`) and the bug report (`qa/bugs/BUG-<n>-<slug>.md`).
+- [formats.md](formats.md): the requirements file (`qa/requirements.md`, with its optional run keys) and the bug report (`qa/bugs/BUG-<n>-<slug>.md`).
 - `skills/qa-web/SKILL.md`: the QA flow.
 - `agents/`: the exploratory tester and the requirements reviewer.
 - `onscope-role.json`, `onscope-role.md`: the onscope role file and its rules, read only by onscope.
-- `scripts/qa.mjs`: the mechanical steps (`requirements`, `bugs`, `init`, `target`, `run`, `report`). It uses only Node's standard library plus the repo's Playwright.
+- `scripts/qa.mjs`: the mechanical steps (`requirements`, `bugs`, `init`, `target`, `run`, `bug-test`, `report`). It uses only Node's standard library plus the repo's Playwright.
 
 ## License
 

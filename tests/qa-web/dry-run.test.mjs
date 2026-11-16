@@ -3,7 +3,7 @@
 // playwright install is used) and its Chromium; without them the test is skipped and says why.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -109,6 +109,94 @@ test('dry run: the whole site, both screen sizes, a known bug, a planted accessi
   assert.ok(accepted.length && accepted.every((t) => /^qa-web-/.test(t.project)), 'only qa-web projects ran');
   assert.equal(qa(dir, env, 'run').code, 0);
   assert.match(qa(dir, env, 'report').json.body, /\| UI: screenshots vs last good \| 4 pass \|/);
+});
+
+// The pilot's faults, end to end: signed-in pages, the server's environment through `env:` and the repo's own test
+// command, a page with an id, a mask and a fixed clock, a server error that makes the baselines provisional and a
+// --rebaseline that clears them, bug tests in a run of their own, and one that depends on another's data.
+test('dry run: sign-in, environment, page values, masks and clock, provisional baselines, bug tests apart', { skip, timeout: 600_000 }, async () => {
+  const dir = sandbox();
+  const env = { PORT: String(await freePort()) };
+  const today = new Date().toLocaleDateString('sv-SE');
+  const config = join(dir, 'playwright.config.ts');
+  writeFileSync(config, readFileSync(config, 'utf8').replace('retries: 0,', 'retries: 0,\n  workers: 1,'));
+  writeFileSync(join(dir, 'qa', 'requirements.md'), [
+    '---', 'qa-web: 1', 'pages: [/account, "/visit/{visit.id}", /broken]',
+    'auth: qa/auth.setup.mjs', 'storage-state: qa/.auth/user.json', 'values: qa/values.json',
+    'env: [QA_GREETING=Hello]', 'test: QA_TEST_CMD=yes node node_modules/@playwright/test/cli.js test',
+    'mask: ["/account .now"]', 'clock: 2026-01-15T09:00:00Z', '---',
+    '## R1 Account', '- AC1.1 A signed-in visitor sees their account.', '- AC1.2 Visits keep their count.',
+  ].join('\n'));
+  writeFileSync(join(dir, 'qa', 'values.json'), JSON.stringify({ visit: { id: 42 } }));
+  writeFileSync(join(dir, 'qa', 'auth.setup.mjs'), [
+    "import { test } from '@playwright/test';",
+    "test('sign in', async ({ page }) => {",
+    "  if (!process.env.QA_TEST_CMD) throw new Error('not run through the requirements test: command');",
+    "  await page.goto('/login?u=sam');",
+    "  await page.context().storageState({ path: 'qa/.auth/user.json' });",
+    '});',
+  ].join('\n'));
+  const bug = (n, slug, body) => {
+    writeFileSync(join(dir, 'qa', 'bugs', `BUG-${n}-${slug}.qa.mjs`), `import { expect, test } from '@playwright/test';\n${body}\n`);
+    writeFileSync(join(dir, 'qa', 'bugs', `BUG-${n}-${slug}.md`), ['---', 'qa-web-bug: 1', `id: BUG-${n}`, `title: ${slug}`, 'severity: low', 'status: open', 'criteria: [AC1.2]',
+      `found: ${today}`, `test: qa/bugs/BUG-${n}-${slug}.qa.mjs`, '---', '## Steps', '1. a', '## Expected', 'e', '## Actual', 'a'].join('\n'));
+  };
+  // BUG-2 changes the shared count; BUG-3 needs it untouched before its check, so it fails early in the full bug run
+  // (one worker, file order) and at its check alone.
+  bug(2, 'bump', "test('BUG-2 AC1.2 a bump is not counted', async ({ request }) => {\n  await request.get('/bump');\n  await test.step('check', async () => expect(await (await request.get('/count')).text()).toBe('0'));\n});");
+  bug(3, 'fresh', "test('BUG-3 AC1.2 a fresh count', async ({ request }) => {\n  expect(await (await request.get('/count')).text(), 'needs an untouched count').toBe('0');\n  await test.step('check', async () => expect('no').toBe('yes'));\n});");
+
+  // First run with a server fault: the broken page's checks fail on a 5xx and the baselines written are provisional.
+  const first = qa(dir, { ...env, BROKEN: '1' }, 'run');
+  assert.equal(first.code, 0, first.stderr);
+  const main = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8')));
+  const of = (re) => main.filter((t) => re.test(t.title) && /^qa-web-/.test(t.project));
+  assert.ok(main.some((t) => t.title === 'sign in' && t.status === 'passed'), 'the sign-in ran through the test: command');
+  assert.deepEqual(of(/ \/account$/).map((t) => t.status).sort(), ['baseline', 'baseline', 'passed', 'passed', 'passed', 'passed'], 'signed in, with the env: greeting');
+  assert.equal(of(/^screenshot \/visit\/\{visit\.id\}$/).length, 2);
+  assert.ok(of(/\/visit\//).every((t) => t.status !== 'failed'), 'the page value filled in /visit/42');
+  assert.ok(of(/ \/broken$/).every((t) => t.status === 'failed' && /server answered 5xx on \/broken/.test(t.error)));
+  assert.equal(first.json.run.serverErrors, 6);
+  assert.equal(first.json.run.provisional.serverErrors, 6);
+  assert.match(first.json.run.server.servers[0].command, /node server\.mjs/);
+
+  // The bug tests ran apart, after; BUG-3 failed before its check there and at its check alone.
+  const bugRun = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'bugs.json'), 'utf8')));
+  assert.deepEqual(bugRun.filter((t) => t.layer === 'bugs').map((t) => [t.title.slice(0, 5), t.failedAt]), [['BUG-2', 'check'], ['BUG-3', 'before-check']]);
+  assert.ok(!main.some((t) => t.project === 'qa-web-bugs'), 'no bug test in the main run');
+  assert.deepEqual(first.json.run.odd.map((o) => [o.id, o.alone]), [['BUG-3', 'fails at its check']]);
+  const serverNote = readFileSync(join(dir, '.qa-web', 'server.json'), 'utf8');
+  writeFileSync(join(dir, '.qa-web', 'server.json'), '{"mark":1}');
+  const alone = qa(dir, env, 'bug-test', 'qa/bugs/BUG-3-fresh.qa.mjs');
+  assert.equal(alone.code, 0, alone.stderr);
+  assert.deepEqual(alone.json.tests.map((t) => [t.status, t.failedAt]), [['failed', 'check']]);
+  assert.equal(readFileSync(join(dir, '.qa-web', 'server.json'), 'utf8'), '{"mark":1}', "a bug-test call writes its own server note, not the run's");
+  assert.deepEqual(readdirSync(join(dir, '.qa-web')).filter((f) => f.startsWith('bug-test-')), [], 'it leaves no files behind');
+  writeFileSync(join(dir, '.qa-web', 'server.json'), serverNote);
+
+  const report = qa(dir, env, 'report').json.body;
+  assert.match(report, /Ran against the local server at http:\/\/127\.0\.0\.1:\d+ \(`node server\.mjs`\)/);
+  assert.match(report, /6 checks failed on a server error/);
+  assert.match(report, /baselines written on .* are provisional/);
+  assert.match(report, /BUG-3's test .* fails before its check: .*needs an untouched count.* in the full bug run and fails at its check alone/);
+  assert.match(report, /\| Bug tests \(fail until fixed\) \| 2 fail \|/);
+  assert.match(report, new RegExp(`Screenshot baselines are per OS: this run compared ${process.platform}'s`));
+
+  // The fault fixed: --rebaseline rewrites the baselines and they stop being provisional; the next run compares
+  // clean, with the changing number masked and the browser's date fixed.
+  const re = qa(dir, env, 'run', '--rebaseline');
+  assert.equal(re.code, 0, re.stderr);
+  assert.equal(re.json.run.provisional, null);
+  const third = qa(dir, env, 'run');
+  assert.equal(third.code, 0, third.stderr);
+  const shots = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8'))).filter((t) => t.layer === 'screenshot');
+  assert.deepEqual(shots.map((t) => t.status), Array(6).fill('passed'), shots.map((t) => t.error).join('\n'));
+
+  // A browser that is not there fails before any test, in one message.
+  const none = qa(dir, { ...env, PLAYWRIGHT_BROWSERS_PATH: tempDir('onscope-qa-web-nobrowser-') }, 'run');
+  assert.equal(none.code, 3);
+  assert.match(none.json.message, /browser is not installed for the version this repo uses\. Installing it is a setup step/);
+  assert.ok(!existsSync(join(dir, '.qa-web', 'results.json')) || none.stderr.length < 2000, 'no full run before saying so');
 });
 
 test('dry run: a preview address replaces the local server, which is then never started', { skip, timeout: 300_000 }, async () => {

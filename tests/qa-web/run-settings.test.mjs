@@ -1,0 +1,215 @@
+// qa-web's run settings without a browser: the front matter keys for sign-in, environment, masks, clock and bug tests,
+// the generated config that reads them, the report lines about what ran, and the CLI's refusals around baselines.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parseRequirements } from '../../plugins/qa-web/scripts/lib/formats.mjs';
+import { compose, flatten, platforms, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
+import { envFor, scriptHint, shellQuote } from '../../plugins/qa-web/scripts/lib/target.mjs';
+import { run, tempDir } from '../helpers.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SAMPLE = join(HERE, 'fixtures', 'sample-app');
+const tmp = () => tempDir('onscope-qa-web-');
+const cli = (cwd, ...args) => {
+  const r = run('plugins/qa-web/scripts/qa.mjs', { args, cwd, env: { HOME: tmp() } });
+  return { code: r.code, json: JSON.parse(r.stdout), stderr: r.stderr };
+};
+
+test('requirements: the run keys (sign-in, environment, masks, clock, page values, where bug tests live) are checked', () => {
+  const req = (lines) => parseRequirements(['---', 'qa-web: 1', ...lines, '---', '## R1 x', '- AC1.1 y'].join('\n')).problems;
+  assert.deepEqual(req(['auth: e2e/auth.setup.ts', 'storage-state: e2e/.auth/user.json', 'env: [TZ=UTC, "FLAG=a b"]', 'env-file: [.env]',
+    'test: npm run e2e --', 'mask: [.clock, "/app .today"]', 'clock: 2026-01-15T09:00:00', 'values: e2e/.seed.json', 'bug-tests: tagged']), []);
+  const p = req(['auth: ../x.ts', 'storage-state: /tmp/s.json', 'env: [lower case]', 'env-file: [~/.env]', 'mask: ["/app"]', 'clock: someday', 'bug-tests: never', 'values: C:/v.json']).join('\n');
+  for (const want of [/auth "\.\.\/x\.ts" must be one path inside the repo/, /storage-state "\/tmp\/s\.json"/, /env "lower case" must be NAME=value/, /env-file "~\/\.env"/,
+    /mask "\/app" names a page but no selector/, /clock "someday" must be a date/, /bug-tests must be one of own, tagged, expected-fail/, /values "C:\/v\.json"/]) assert.match(p, want);
+  assert.match(req(['storage-state: e2e/.auth/user.json']).join(), /storage-state needs auth/);
+  assert.match(req(['env: TZ=UTC', 'mask: .clock']).join(), /env must be a list, such as \[TZ=UTC\].*mask must be a list/);
+  assert.match(req(['test: [npm, run, e2e]', 'start: [a]']).join('\n'), /test must be one command on one line[\s\S]*start must be one command/);
+});
+
+test('front matter lists: a comma inside quotes stays in its item; "- item" lines under a "key:" line are a list', () => {
+  const meta = (lines) => { const r = parseRequirements(['---', 'qa-web: 1', ...lines, '---', '## R1 x', '- AC1.1 y'].join('\n')); return { meta: r.data.meta, problems: r.problems }; };
+  const q = meta(['mask: ["/book .a, .b", .c]', 'env: ["IDS=a,b", TZ=UTC]']);
+  assert.deepEqual(q.problems, []);
+  assert.deepEqual(q.meta.mask, ['/book .a, .b', '.c'], 'one page mask with two selectors, not a site-wide ".b"');
+  assert.deepEqual(q.meta.env, ['IDS=a,b', 'TZ=UTC']);
+  const b = meta(['mask:', '  - "/book .a, .b"', '  - .c # the clock', 'clock: 2026-01-15T09:00:00']);
+  assert.deepEqual(b.problems, []);
+  assert.deepEqual([b.meta.mask, b.meta.clock], [['/book .a, .b', '.c'], '2026-01-15T09:00:00']);
+  assert.match(meta(['clock: 2026-01-15T09:00:00', '- .c']).problems.join(), /line 4 is a list item with no "key:" line above it/);
+  assert.match(meta(['- .c']).problems.join(), /list item with no "key:" line/);
+});
+
+test('environment: env files under the shell, env: lines over both; a missing env file is named; a script that sets up its own is pointed out', () => {
+  const dir = tmp();
+  writeFileSync(join(dir, '.env'), 'A=file\nB=file\n# note\nC="quoted value"\n');
+  assert.deepEqual(envFor(dir, { 'env-file': ['.env'], env: ['B=line', 'D=x=y'] }, { A: 'shell', B: 'shell' }), { A: 'shell', B: 'line', C: 'quoted value', D: 'x=y' });
+  assert.deepEqual(envFor(dir, {}, { A: '1' }), { A: '1' });
+  assert.throws(() => envFor(dir, { 'env-file': '.env.test' }), /env-file \.env\.test named in the requirements does not exist/);
+
+  assert.equal(scriptHint(dir), null, 'no package.json');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'playwright test', lint: 'dotenv eslint' } }));
+  assert.equal(scriptHint(dir), null, 'a bare playwright test, or env set up for something else');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { e2e: 'node --env-file=.env node_modules/.bin/playwright test' } }));
+  assert.match(scriptHint(dir), /"e2e" script sets up an environment for Playwright.*test: npm run e2e --/);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { e2e: 'TZ=UTC playwright test' } }));
+  assert.match(scriptHint(dir), /"e2e" script/);
+
+  assert.equal(shellQuote('--config'), '--config');
+  assert.equal(shellQuote('/a b/c.mjs'), "'/a b/c.mjs'");
+  assert.equal(shellQuote("it's"), "'it'\\''s'");
+});
+
+test('flatten: a failed test says whether its "check" step failed; the bug project is its own layer and names criteria too', () => {
+  const step = (title, error, steps) => ({ title, ...(error && { error: { message: error } }), ...(steps && { steps }) });
+  const bug = (status, steps) => ({ title: 'BUG-4 AC1.2 x', tests: [{ projectName: 'qa-web-bugs', status, results: [{ error: status === 'unexpected' ? { message: 'boom' } : undefined, steps }] }] });
+  const t = flatten({ suites: [{ file: 'qa/bugs/BUG-4-x.qa.ts', specs: [
+    bug('unexpected', [step('sign in'), step('check', 'expected 1')]),
+    bug('unexpected', [step('sign in', 'timeout')]),
+    bug('unexpected', [step('outer', null, [step('check', 'nested')])]),
+    bug('expected', [step('check')]),
+  ] }] });
+  assert.deepEqual(t.map((x) => [x.layer, x.status, x.failedAt]), [['bugs', 'failed', 'check'], ['bugs', 'failed', 'before-check'], ['bugs', 'failed', 'check'], ['bugs', 'passed', undefined]]);
+  assert.deepEqual(untested([{ id: 'AC1.2' }], t), [], 'a bug test names the criterion it checks');
+});
+
+test('compose: what answered, first run, provisional and per-OS baselines, server errors, a bug test odd in the full run', () => {
+  const shot = (status) => ({ layer: 'screenshot', status, title: 'screenshot /', project: 'qa-web-desktop', file: 'qa/x', error: '', images: [] });
+  const body = (r, tests = [], extra = {}) => compose({ run: r, tests, criteria: [], bugs: [], root: '/repo', ...extra }).body;
+  const local = (command) => ({ kind: 'local', url: 'http://localhost:3000', server: { baseURL: 'http://127.0.0.1:3100', servers: command ? [{ command }] : [] } });
+  assert.match(body(local('npm run dev')), /Ran against the local dev server at http:\/\/127\.0\.0\.1:3100 \(`npm run dev`\)/);
+  assert.match(body(local('npm run build && next start -p 3100')), /local production build at/);
+  assert.match(body(local('make serve')), /the local server at .*`make serve`/);
+  assert.match(body(local(null)), /the server already running at http:\/\/127\.0\.0\.1:3100/);
+  const reused = local('npm run dev');
+  reused.server.servers[0].reuse = true;
+  assert.match(body(reused), /\(`npm run dev`, or a server already running there\)/);
+  assert.doesNotMatch(body(local('npm run dev')), /already running there/);
+  assert.match(body({ kind: 'local', url: 'http://localhost:3000' }), /the server already running at http:\/\/localhost:3000/);
+
+  assert.match(body({ kind: 'local', platform: 'darwin' }, [shot('baseline'), shot('baseline')]), /First run: no screenshot was compared\. Baselines were written for 2 page views/);
+  const mixed = body({ kind: 'local', platform: 'linux' }, [shot('baseline'), shot('passed')], { snapshots: ['darwin', 'linux'] });
+  assert.match(mixed, /New screenshot baselines were written for 1 page view;/);
+  assert.match(mixed, /baselines are per OS: this run compared linux's; baselines for darwin are kept apart/);
+  assert.doesNotMatch(body({ kind: 'local', platform: 'linux' }), /per OS/, 'no screenshot, no OS line');
+
+  const prov = body({ kind: 'local', provisional: { date: '2026-11-17', failing: 7, serverErrors: 1 } });
+  assert.match(prov, /provisional: 7 regression checks failed and 1 server error came up/);
+  assert.match(prov, /--rebaseline/);
+  assert.match(body({ kind: 'local', serverErrors: 3 }), /3 checks failed on a server error \(5xx\)/);
+  assert.match(body({ kind: 'local', odd: [{ id: 'BUG-7', test: 'qa/bugs/BUG-7-x.qa.ts', full: 'fails before its check: no bill', alone: 'fails at its check' }] }),
+    /BUG-7's test \(`qa\/bugs\/BUG-7-x\.qa\.ts`\) fails before its check: no bill in the full bug run and fails at its check alone: it depends on data the other bug tests change/);
+
+  // An open bug's own test failing at its check is the bug, not one more failing check; failing before it is shown.
+  const bt = (failedAt) => ({ layer: 'bugs', status: 'failed', failedAt, title: 'BUG-1 x', project: 'qa-web-bugs', file: 'qa/bugs/BUG-1-x.qa.ts', error: 'Error: setup', images: [] });
+  const b1 = (status) => [{ file: '/repo/qa/bugs/BUG-1.md', meta: { id: 'BUG-1', title: 'x', severity: 'low', status, criteria: ['AC1.1'], test: 'qa/bugs/BUG-1-x.qa.ts' }, sections: {} }];
+  const openRun = body({ kind: 'local' }, [bt('check')], { bugs: b1('open') });
+  assert.match(openRun, /\| Bug tests \(fail until fixed\) \| 1 fail \|/);
+  assert.doesNotMatch(openRun, /Failing checks/);
+  assert.match(body({ kind: 'local' }, [bt('check')], { bugs: b1('fixed') }), /1 failing check[\s\S]*### Failing checks\n\n- \*\*BUG-1 x\*\*/, 'a fixed bug failing again is a failing check');
+  assert.match(body({ kind: 'local' }, [bt('check')]), /### Failing checks/, 'a failing bug test with no open bug is a failing check');
+  assert.match(body({ kind: 'local' }, [bt('before-check')]), /1 failing check[\s\S]*### Failing checks\n\n- \*\*BUG-1 x\*\* \(qa-web-bugs\)/);
+  assert.doesNotMatch(body({ kind: 'local' }), /Bug tests/, 'no bug tests, no row');
+});
+
+test('platforms: the OSes a -snapshots folder holds baselines for', () => {
+  const dir = tmp();
+  assert.deepEqual(platforms(join(dir, 'none')), []);
+  for (const f of ['home-1a2b3c-qa-web-desktop-darwin.png', 'home-1a2b3c-qa-web-mobile-linux.png', 'notes.txt']) writeFileSync(join(dir, f), '');
+  assert.deepEqual(platforms(dir), ['darwin', 'linux']);
+});
+
+// A stand-in @playwright/test: defineConfig returns the config as is; a cli.js so qa.mjs takes Playwright as installed.
+function standIn(dir) {
+  const pkg = join(dir, 'node_modules', '@playwright', 'test');
+  mkdirSync(pkg, { recursive: true });
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@playwright/test', type: 'module', version: '1.55.0', bin: { playwright: 'cli.js' }, exports: { '.': './index.js', './package.json': './package.json' } }));
+  writeFileSync(join(pkg, 'index.js'), "export const defineConfig = (c) => c; export const devices = { 'Desktop Chrome': { d: 1 }, 'Pixel 7': { m: 1 } };\n");
+  writeFileSync(join(pkg, 'cli.js'), '');
+  writeFileSync(join(dir, 'show.mjs'), "const { default: c } = await import('./playwright.qa-web.config.mjs'); process.stdout.write(JSON.stringify(c, (k, v) => (v instanceof RegExp ? String(v) : v)));\n");
+}
+
+test('the generated config: sign-in before the UI checks, bug tests in a run of their own, tagged ones left out of the suite, what will answer', () => {
+  const dir = tmp();
+  standIn(dir);
+  writeFileSync(join(dir, 'playwright.config.mjs'), `export default ${JSON.stringify({ testDir: 'e2e', webServer: { command: 'npm run start', url: 'http://127.0.0.1:4173' }, projects: [{ name: 'setup', testMatch: 'auth.setup.ts' }, { name: 'chromium', use: { locale: 'en-GB' } }] })};`);
+  cli(dir, 'init');
+  const real = realpathSync(dir);
+  const show = (settings) => {
+    const r = spawnSync(process.execPath, ['show.mjs'], { cwd: dir, env: { PATH: process.env.PATH, HOME: tmp(), QA_WEB_SETTINGS: JSON.stringify(settings) }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    const c = JSON.parse(r.stdout);
+    return { c, p: Object.fromEntries(c.projects.map((x) => [x.name, x])) };
+  };
+  const server = join(dir, '.qa-web', 'server.json');
+  const main = show({ auth: 'setup', storageState: 'e2e/.auth/user.json', phase: 'main', bugTests: 'own', serverFile: server, results: join(dir, 'r.json'), output: join(dir, 'o') });
+  assert.deepEqual(Object.keys(main.p), ['setup', 'chromium', 'qa-web-desktop', 'qa-web-mobile'], 'no bug project in the main run; the repo setup project is used, not a second one');
+  assert.deepEqual(main.p['qa-web-desktop'].dependencies, ['setup']);
+  assert.equal(main.p['qa-web-mobile'].use.storageState, join(real, 'e2e', '.auth', 'user.json'));
+  assert.equal(main.p.chromium.grepInvert, undefined, 'own bug tests need no tag');
+  assert.deepEqual([main.c.outputDir, main.c.reporter[1][1].outputFile], [join(dir, 'o'), join(dir, 'r.json')]);
+  assert.deepEqual(JSON.parse(readFileSync(server, 'utf8')).servers, [{ command: 'npm run start', url: 'http://127.0.0.1:4173', reuse: false }]);
+
+  const bugs = show({ auth: 'setup', phase: 'bugs', bugTests: 'own' });
+  assert.deepEqual(Object.keys(bugs.p), ['setup', 'qa-web-bugs']);
+  assert.deepEqual(bugs.p['qa-web-bugs'].dependencies, ['setup']);
+  assert.equal(bugs.p['qa-web-bugs'].testDir, join(real, 'qa', 'bugs'));
+  assert.equal(bugs.p['qa-web-bugs'].use.locale, 'en-GB', "the repo's first test project's settings, not the sign-in's");
+
+  const tagged = show({ phase: 'main', bugTests: 'tagged' });
+  assert.equal(tagged.p.chromium.grepInvert.length, 1, 'tagged bug tests stay out of the regression suite');
+  assert.ok(show({ phase: 'bugs', bugTests: 'tagged' }).p['qa-web-bugs'].grep, 'the bug run picks them by their tag');
+
+  // An auth setup file of qa-web's own (not a repo project) runs as qa-web-auth before the UI checks.
+  mkdirSync(join(dir, 'qa'), { recursive: true });
+  writeFileSync(join(dir, 'qa', 'auth.setup.ts'), '');
+  const own = show({ auth: 'qa/auth.setup.ts', phase: 'main' });
+  assert.deepEqual(own.p['qa-web-desktop'].dependencies, ['qa-web-auth']);
+  assert.equal(own.p['qa-web-auth'].testDir, join(real, 'qa'));
+  const setupFile = (p) => p.testIgnore.filter((r) => r.includes('auth\\.setup\\.ts'));
+  assert.equal(setupFile(own.p.chromium).length, 1, 'the setup file runs only as qa-web-auth, not again in a repo project');
+  assert.equal(setupFile(show({ auth: 'qa/auth.setup.ts', phase: 'bugs' }).p['qa-web-bugs']).length, 1);
+  assert.equal(setupFile(main.p.chromium).length, 0, 'a repo sign-in project is left as it is');
+});
+
+test('the generated config: the sign-in brings its own setup and teardown to the bug run; tagged bugs keep the repo match; a missing auth stops; only the runner writes what answers', () => {
+  const dir = tmp();
+  standIn(dir);
+  writeFileSync(join(dir, 'playwright.config.mjs'), `export default ${JSON.stringify({ testDir: 'e2e', projects: [{ name: 'db', testMatch: 'db.setup.ts', teardown: 'clean' }, { name: 'clean', testMatch: 'db.teardown.ts' }, { name: 'login', testMatch: 'auth.setup.ts', dependencies: ['db'] }, { name: 'app', testMatch: '**/*.e2e.ts', dependencies: ['login'] }] })};`);
+  cli(dir, 'init');
+  const load = (settings, env = {}) => spawnSync(process.execPath, ['show.mjs'], { cwd: dir, env: { PATH: process.env.PATH, HOME: tmp(), QA_WEB_SETTINGS: JSON.stringify(settings), ...env }, encoding: 'utf8' });
+  const names = (settings) => { const r = load(settings); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout).projects; };
+
+  assert.deepEqual(names({ auth: 'login', phase: 'bugs' }).map((p) => p.name), ['login', 'db', 'clean', 'qa-web-bugs'], 'the sign-in project, what it needs and its teardown');
+  const tagged = names({ auth: 'login', phase: 'bugs', bugTests: 'tagged' }).find((p) => p.name === 'qa-web-bugs');
+  assert.equal(tagged.testMatch, '**/*.e2e.ts', "tagged bug tests are found by the repo project's own match");
+
+  const missing = load({ auth: 'e2e/no-such.setup.ts', phase: 'main' });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /auth "e2e\/no-such\.setup\.ts" in the requirements is neither a project/);
+
+  const server = join(dir, '.qa-web', 'server.json');
+  assert.equal(load({ phase: 'main', serverFile: server }, { TEST_WORKER_INDEX: '0' }).status, 0);
+  assert.equal(existsSync(server), false, 'a worker loading the config does not write it');
+  assert.equal(load({ phase: 'main', serverFile: server }).status, 0);
+  assert.equal(existsSync(server), true);
+});
+
+test('CLI: --rebaseline only after a provisional run and never with --accept-ui; an older generated config is refused; bug-test needs files', () => {
+  const dir = tmp();
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  assert.match(cli(dir, 'run', '--accept-ui', '--rebaseline').json.message, /two different reasons/);
+  const re = cli(dir, 'run', '--rebaseline');
+  assert.equal(re.code, 1);
+  assert.match(re.json.message, /no provisional baselines here/);
+  assert.match(cli(dir, 'bug-test').json.message, /usage: qa\.mjs bug-test/);
+  standIn(dir);
+  writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// written by an older qa-web\nexport default {};\n');
+  const old = cli(dir, 'run');
+  assert.equal(old.code, 1);
+  assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 2\)/);
+});

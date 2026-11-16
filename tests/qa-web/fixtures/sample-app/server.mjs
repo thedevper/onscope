@@ -25,9 +25,35 @@ document.getElementById('f').addEventListener('submit', (e) => {
 </script>`),
 };
 
+// For the signed-in dry run: /login?u=x signs in; /account needs it and the server's QA_GREETING, and shows a value
+// that changes every load (masked by the requirements) and the browser's date (fixed by the clock); /visit/42 is the
+// one visit there is; /broken answers 500 while BROKEN is set; /bump and /count are data the bug tests share.
+let count = 0;
+const html = (res, status, body) => { res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' }); res.end(body); };
+const more = {
+  '/login': (req, res, url) => {
+    if (!url.searchParams.get('u')) return html(res, 200, page('Sign in', '<h1>Sign in</h1><a href="/login?u=sam">Sign in as Sam</a>'));
+    res.writeHead(302, { 'set-cookie': 'session=sam; Path=/; HttpOnly', location: '/account' });
+    res.end();
+  },
+  '/account': (req, res) => {
+    if (!/\bsession=sam\b/.test(req.headers.cookie ?? '')) { res.writeHead(302, { location: '/login' }); return res.end(); }
+    if (!process.env.QA_GREETING) return html(res, 500, page('Error', '<h1>Server error</h1>'));
+    html(res, 200, page('Account', `<h1>${process.env.QA_GREETING}, Sam</h1><p class="now">Loaded ${process.hrtime.bigint()}</p>
+<p>Today is <span id="d"></span></p><script>document.getElementById('d').textContent = new Date().toString();</script>`));
+  },
+  '/visit/42': (req, res) => html(res, 200, page('Visit', '<h1>Visit 42</h1>')),
+  '/broken': (req, res) => html(res, process.env.BROKEN ? 500 : 200, page('Maybe', '<h1>Works now</h1>')),
+  '/bump': (req, res) => { count += 1; html(res, 200, String(count)); },
+  '/count': (req, res) => html(res, 200, String(count)),
+};
+
 const port = Number(process.env.PORT || 4173);
 createServer((req, res) => {
-  const body = pages[new URL(req.url, 'http://x').pathname];
+  const url = new URL(req.url, 'http://x');
+  if (more[url.pathname]) return more[url.pathname](req, res, url);
+  if (url.pathname.startsWith('/visit/')) return html(res, 500, page('Error', '<h1>No such visit</h1>'));
+  const body = pages[url.pathname];
   res.writeHead(body ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
   res.end(body ?? page('Not found', '<h1>Not found</h1>'));
 }).listen(port, '127.0.0.1', () => console.log(`sample booking site on http://127.0.0.1:${port}`));

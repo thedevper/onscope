@@ -4,30 +4,36 @@
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report
 //   qa.mjs init                                      write playwright.qa-web.config.mjs and qa/qa-web-ui.spec.mjs if missing
 //   qa.mjs target [--pr N | --preview URL]           where QA runs: preview deploy, else the local dev server
-//   qa.mjs run [--pr N | --preview URL] [--accept-ui] run the repo's Playwright suite plus the UI checks
+//   qa.mjs run [--pr N | --preview URL] [--accept-ui | --rebaseline]
+//                                                    run the repo's Playwright suite plus the UI checks, then the bug tests
+//   qa.mjs bug-test <file>…                          run bug regression tests alone (an explorer's check)
 //   qa.mjs report [--pr N]                           write .qa-web/comment.md; print it and the images to attach
 // Every command prints JSON on stdout. A failing check is a finding, never an error: run exits 0 when Playwright ran.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { compose, count, flatten } from './lib/report.mjs';
-import { findPreview, localTarget, playwrightAtLeast, playwrightCli, repoConfig } from './lib/target.mjs';
+import { compose, count, flatten, platforms } from './lib/report.mjs';
+import { envFor, findPreview, localTarget, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { positionals, values: opt } = parseArgs({
   allowPositionals: true,
-  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' } },
+  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' }, rebaseline: { type: 'boolean' } },
 });
 const root = resolve(opt.root ?? process.cwd());
 const out = join(root, '.qa-web');
 const print = (v) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
 const fail = (code, message, extra = {}) => { print({ ok: false, message, ...extra }); process.exit(code); };
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD, the local date an explorer writes
 
 const CONFIG = 'playwright.qa-web.config.mjs';
+const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
+// The generated files carry a version on their first line; an older one lacks what this qa-web passes to it.
+const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
+const CURRENT = 2;
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 
 function requirements() {
@@ -102,42 +108,150 @@ function target(meta) {
   return { kind: 'local', ...localTarget(root, meta), sha: head, ...(sha && sha !== head && { prHead: sha }), pr: opt.pr };
 }
 
-function run() {
+// The settings the generated config and UI spec read (QA_WEB_SETTINGS), from the requirements front matter.
+const settings = (meta) => ({
+  auth: meta.auth,
+  storageState: meta['storage-state'],
+  values: meta.values && join(root, meta.values),
+  mask: meta.mask && [].concat(meta.mask),
+  clock: meta.clock,
+  bugTests: meta['bug-tests'] ?? 'own',
+  serverFile: join(out, 'server.json'),
+});
+
+// Everything run and bug-test share: the checked requirements, Playwright, current generated files, the target, the
+// environment, and a browser that starts.
+function prepare() {
   const req = requirements();
   if (req.problems.length) fail(1, 'the requirements file has problems; fix them first', { problems: req.problems });
   const cli = playwrightCli(root);
-  if (!cli) fail(3, 'Playwright is not installed in this repo. qa-web uses the repo\'s own: ask the user, then `npm i -D @playwright/test` and `npx playwright install chromium`.');
+  if (!cli) fail(3, 'Playwright is not installed in this repo. Adding it is a new dependency: ask the user, then `npm i -D @playwright/test` and `npx playwright install chromium`.');
   init();
+  for (const [file, re] of Object.entries(VERSION)) {
+    const v = Number(re.exec(readFileSync(join(root, file), 'utf8').slice(0, 300))?.[1] ?? 1);
+    if (v < CURRENT) fail(1, `${file} was written by an older qa-web (version ${v}; this one writes ${CURRENT}). Move any hand edits into the requirements front matter (auth, env, mask, clock: formats.md), delete the file and run again.`);
+  }
   const where = target(req.meta);
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
-  mkdirSync(out, { recursive: true });
-  // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
-  const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
-  rmSync(join(out, 'results.json'), { force: true });
-  if (before && String(before.pr ?? '') !== String(where.pr ?? '')) for (const f of ['review.md', 'explore.md']) rmSync(join(out, f), { force: true });
-  const env ={ ...process.env, QA_WEB_PAGES: JSON.stringify(req.meta.pages ?? ['/']) };
+  let env;
+  try { env = envFor(root, req.meta, process.env); } catch (e) { fail(1, e.message); }
+  env.QA_WEB_PAGES = JSON.stringify(req.meta.pages ?? ['/']);
   if (where.kind === 'preview') env.QA_WEB_PREVIEW_URL = where.url;
   else {
     if (where.url) env.QA_WEB_URL = where.url;
     if (where.start) env.QA_WEB_START = where.start;
   }
-  const args = [cli, 'test', '--config', join(root, CONFIG)];
-  // Accepting a UI change rewrites only qa-web's own baselines, never a screenshot the repo's e2e suite compares.
-  // "=changed" came in Playwright 1.50; before it, a bare --update-snapshots rewrote the failing ones, much the same.
-  if (opt['accept-ui']) args.push(playwrightAtLeast(root, 1, 50) ? '--update-snapshots=changed' : '--update-snapshots', '--project', 'qa-web-desktop', '--project', 'qa-web-mobile');
-  const r = spawnSync(process.execPath, args, { cwd: root, env, stdio: ['ignore', 2, 2] });
-  const record = { ...where, date: today(), exitCode: r.status, results: join(out, 'results.json') };
-  writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
-  if (!existsSync(record.results)) fail(1, `Playwright wrote no results (exit ${r.status}); its output is above`, { run: record });
-  const tests = flatten(JSON.parse(readFileSync(record.results, 'utf8')));
-  // No browser is a setup fault, not a site bug: report it as one instead of a comment full of false failures. The UI
-  // checks always launch Chromium, so one test that could not is enough to know.
-  if (tests.some((t) => t.status === 'failed' && /browserType\.launch: Executable doesn't exist/.test(t.error))) {
-    fail(3, 'Playwright\'s browser is not installed for the version this repo uses: ask the user, then run `npx playwright install chromium`', { run: record });
-  }
-  return { ok: true, run: record, summary: count(tests) };
+  mkdirSync(out, { recursive: true });
+  preflight(env);
+  return { req, meta: req.meta, cli, where, env, qa: settings(req.meta) };
 }
 
+// One Chromium launch before the run: a missing browser fails here in a second, not once per test after a full run.
+function preflight(env) {
+  const mod = playwrightModule(root);
+  const code = `const m = await import(${JSON.stringify(pathToFileURL(mod).href)}); const b = await (m.chromium ?? m.default.chromium).launch(); await b.close();`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: root, env, encoding: 'utf8', timeout: 120_000 });
+  if (r.status === 0) return;
+  const why = (r.stderr || r.error?.message || '').split('\n').find((l) => /\S/.test(l) && !/^\s+at /.test(l))?.trim() ?? `exit ${r.status}`;
+  if (/Executable doesn't exist/.test(r.stderr ?? '')) {
+    fail(3, 'Playwright\'s browser is not installed for the version this repo uses. Installing it is a setup step like `npm ci`: run `npx playwright install chromium`, then run QA again.', { error: why });
+  }
+  fail(3, `Chromium does not start, so no check can run: ${why}`, { error: why });
+}
+
+// One Playwright run of the qa-web config. Phase main runs the repo's suite and the UI checks; bugs the bug tests.
+// The repo's own test command (`test:` in the requirements) runs it when given, so whatever that command sets up
+// (an env file, a wrapper) is there.
+function playwright({ cli, env, qa, meta }, { phase, name, args = [], serverFile = qa.serverFile }) {
+  const results = join(out, `${name}.json`);
+  const output = join(out, name === 'results' ? 'test-results' : name);
+  rmSync(results, { force: true });
+  const more = ['--config', join(root, CONFIG), ...args];
+  const e = { ...env, QA_WEB_SETTINGS: JSON.stringify({ ...qa, phase, results, output, serverFile }) };
+  // `test:` is a command that already runs `playwright test` and takes more arguments, such as `npm run e2e --`.
+  const r = meta.test
+    ? spawnSync(`${meta.test} ${more.map(shellQuote).join(' ')}`, { cwd: root, env: e, stdio: ['ignore', 2, 2], shell: true })
+    : spawnSync(process.execPath, [cli, 'test', ...more], { cwd: root, env: e, stdio: ['ignore', 2, 2] });
+  if (!existsSync(results)) fail(1, `Playwright wrote no results for the ${phase} run (exit ${r.status}); its output is above`);
+  return { exitCode: r.status, results, tests: flatten(JSON.parse(readFileSync(results, 'utf8'))) };
+}
+
+const SERVER_ERROR = /server answered 5xx|\b5\d\d (Internal Server Error|Bad Gateway|Service Unavailable)|status(?: code)?:? 5\d\d/i;
+const ownBugTests = () => existsSync(join(root, 'qa', 'bugs')) && readdirSync(join(root, 'qa', 'bugs')).some((f) => /\.qa\.[cm]?[jt]sx?$/.test(f));
+
+function run() {
+  if (opt['accept-ui'] && opt.rebaseline) fail(1, '--accept-ui and --rebaseline are two different reasons; pass one');
+  const provisional = join(out, 'provisional.json');
+  if (opt.rebaseline && !existsSync(provisional)) fail(1, 'no provisional baselines here: --rebaseline only replaces baselines written in a run with failing checks or server errors. For an intended change, use --accept-ui after the user confirms it.');
+  const ctx = prepare();
+  const { where, qa } = ctx;
+  // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
+  const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
+  for (const f of ['run.json', 'results.json', 'bugs.json', 'bugs-alone.json', 'server.json']) rmSync(join(out, f), { force: true });
+  if (before && String(before.pr ?? '') !== String(where.pr ?? '')) for (const f of ['review.md', 'explore.md']) rmSync(join(out, f), { force: true });
+
+  // Accepting a UI change rewrites only qa-web's own baselines, never a screenshot the repo's e2e suite compares.
+  // "=changed" and "=all" came in Playwright 1.50; before it, a bare --update-snapshots rewrote the ones it compared.
+  const modern = playwrightAtLeast(root, 1, 50);
+  const update = opt['accept-ui'] ? (modern ? '--update-snapshots=changed' : '--update-snapshots')
+    : opt.rebaseline ? (modern ? '--update-snapshots=all' : '--update-snapshots') : null;
+  const main = playwright(ctx, { phase: 'main', name: 'results', args: update ? [update, '--project', 'qa-web-desktop', '--project', 'qa-web-mobile'] : [] });
+  // The bug tests run on their own, after: a failure in one run never skips the other, and their writes never reach
+  // the repo's suite or the screenshots. expected-fail keeps them in the repo's suite, so there is no second run.
+  const bugRun = !update && qa.bugTests !== 'expected-fail' && (qa.bugTests === 'tagged' || ownBugTests())
+    ? playwright(ctx, { phase: 'bugs', name: 'bugs', args: ['--pass-with-no-tests'] })
+    : null;
+
+  // A new bug's test that passes in the full bug run, or fails there before its check step, is run again alone: if it
+  // then fails at its check, it depends on data the other bug tests changed.
+  const fresh = bugs().filter((b) => !b.problems.length && b.meta.status === 'open' && b.meta.test && (b.meta.found === today() || (where.pr && String(b.meta.pr) === String(where.pr))));
+  const how = (t) => (!t ? 'not run' : t.status === 'passed' ? 'passes' : t.status !== 'failed' ? t.status : t.failedAt === 'check' ? 'fails at its check' : 'fails before its check');
+  const odd = !bugRun ? [] : fresh.flatMap((b) => {
+    const off = bugRun.tests.find((t) => t.file === b.meta.test && (t.status === 'passed' || (t.status === 'failed' && t.failedAt !== 'check')));
+    return off ? [{ id: b.meta.id, test: b.meta.test, full: off.status === 'passed' ? how(off) : `${how(off)}: ${off.error.split('\n')[0].slice(0, 200)}` }] : [];
+  });
+  if (odd.length) {
+    const alone = playwright(ctx, { phase: 'bugs', name: 'bugs-alone', args: [...new Set(odd.map((o) => o.test))] });
+    for (const o of odd) o.alone = how(alone.tests.find((x) => x.file === o.test));
+  }
+
+  const all = [...main.tests, ...(bugRun?.tests ?? []).filter((t) => t.layer === 'bugs')];
+  const serverError = (t) => t.status === 'failed' && SERVER_ERROR.test(t.error);
+  const serverErrors = all.filter(serverError).length;
+  const written = main.tests.filter((t) => t.status === 'baseline').length;
+  const failing = main.tests.filter((t) => t.layer === 'regression' && t.status === 'failed').length;
+  // Baselines written while the site was failing may show a broken state: provisional until a --rebaseline run with no
+  // server error (it runs only the UI checks). A bug test failing on a 500 is that bug, not a broken setup.
+  const mainErrors = main.tests.filter(serverError).length;
+  if (opt.rebaseline && !mainErrors) rmSync(provisional, { force: true });
+  else if (!update && written && (failing || mainErrors)) writeFileSync(provisional, JSON.stringify({ date: today(), baselines: written, failing, serverErrors: mainErrors }, null, 2));
+
+  const server = existsSync(join(out, 'server.json')) ? JSON.parse(readFileSync(join(out, 'server.json'), 'utf8')) : null;
+  const record = {
+    ...where, date: today(), platform: process.platform, server, exitCode: main.exitCode, results: main.results,
+    ...(bugRun && { bugResults: bugRun.results, bugExitCode: bugRun.exitCode }),
+    bugTests: qa.bugTests, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd,
+  };
+  writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
+  const hint = ctx.meta.test || ctx.meta['env-file'] ? null : scriptHint(root);
+  return { ok: true, run: record, summary: count(all), ...(hint && { notes: [hint] }) };
+}
+
+// An explorer's check of the bug tests it wrote, alone: each test's status and whether it failed at its check step.
+function bugTest() {
+  const files = positionals.slice(1);
+  if (!files.length) fail(1, 'usage: qa.mjs bug-test <test file>…');
+  const ctx = prepare();
+  // Each call has its own results, output and server note, so explorers working side by side never read or write
+  // each other's; all three go when it ends, however it ends.
+  const name = `bug-test-${process.pid}`;
+  const own = [`${name}.json`, `${name}-server.json`, name].map((f) => join(out, f));
+  process.on('exit', () => { for (const f of own) rmSync(f, { recursive: true, force: true }); });
+  const r = playwright(ctx, { phase: ctx.qa.bugTests === 'expected-fail' ? 'main' : 'bugs', name, args: files, serverFile: own[1] });
+  // The sign-in the tests depend on runs too; it is not one of them (a failure there shows as their skip).
+  const signIn = [ctx.meta.auth, 'qa-web-auth'];
+  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n') })) };
+}
 
 function report() {
   const runFile = join(out, 'run.json');
@@ -145,10 +259,12 @@ function report() {
   const record = JSON.parse(readFileSync(runFile, 'utf8'));
   if (opt.pr && record.pr && String(record.pr) !== String(opt.pr)) fail(1, `the last QA run was for PR ${record.pr}, not ${opt.pr}: run \`qa.mjs run --pr ${opt.pr}\` first`);
   if (opt.pr) record.pr = opt.pr;
-  const tests = existsSync(record.results) ? flatten(JSON.parse(readFileSync(record.results, 'utf8'))) : [];
+  // The bug run also ran the sign-in, already counted in the main run.
+  const read1 = (f) => (f && existsSync(f) ? flatten(JSON.parse(readFileSync(f, 'utf8'))) : []);
+  const tests = [...read1(record.results), ...read1(record.bugResults).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
-  const { body, attach, missing } = compose({ run: record, tests, criteria: requirements().criteria, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), root, exists: existsSync });
+  const { body, attach, missing } = compose({ run: record, tests, criteria: requirements().criteria, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync });
   const file = join(out, 'comment.md');
   writeFileSync(file, body);
   return { ok: true, comment: file, attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };
@@ -160,6 +276,7 @@ const commands = {
   init,
   target: () => target(existsSync(reqFile) ? requirements().meta : {}),
   run,
+  'bug-test': bugTest,
   report,
 };
 const cmd = commands[positionals[0]];

@@ -39,7 +39,30 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 - **Ids are stable.** Never renumber; a dropped criterion is struck (`- ~~AC1.4 …~~`) and skipped.
 - **Tests name the criteria they check** in their title, such as `test('AC1.2 booking shows a number', …)`. That
   is how QA knows which criteria have no test yet.
+- **Accessibility** faults break no listed criterion: cite `criteria: [a11y]`, a site-wide id for WCAG A and AA
+  faults that needs no line in the requirements file.
+- **`## QA notes`** (optional): what a tester needs and cannot learn from the site, such as the server's
+  environment, the seed data, the sign-in flow and test accounts. Test accounts only, never a real password or
+  secret: put those in the env file `env-file:` names.
 - Everything else in the file (notes, tables, pictures) is kept and read by people, not by the scripts.
+
+### How QA runs (optional front matter keys)
+
+| Key | Example | What it does |
+|---|---|---|
+| `auth` | `e2e/auth.setup.ts` or `setup` | Signs in before the UI checks and the bug tests: a setup file, or the name of a project in the repo's Playwright config. |
+| `storage-state` | `e2e/.auth/user.json` | The signed-in state that setup saves; the UI checks and bug tests start from it. Needs `auth`. |
+| `env` | `[TZ=UTC, FILES=local]` | Environment for Playwright and the server it starts, over the shell's. A value with a comma is quoted: `["IDS=a,b"]`. |
+| `env-file` | `[.env]` | Env files read first, under the shell's environment and `env`. |
+| `test` | `npm run e2e --` | The repo's own command that runs `playwright test`; qa-web adds its arguments after it, so whatever the command sets up is there. Without it, qa-web runs Playwright itself. |
+| `mask` | `[.today, "/app .queue"]` | Covered in every screenshot: a selector for every page, or `"/page selector"` for one page. Content marked `data-qa-web-mask` is covered too. |
+| `clock` | `2026-01-15T09:00:00` | The browser's clock is fixed at this time, so dates the page prints stay the same. |
+| `values` | `e2e/.seed.json` | A JSON file of values for pages with an id: `pages: ["/customers/{customer.id}"]` reads `customer.id` from it (else from the environment) when the test runs. |
+| `bug-tests` | `own` | Where bugs' regression tests live. `own` (default): `qa/bugs/`, run only by qa-web, never by the repo's suite or its CI. `tagged`: the repo's e2e folder with `@qa-bug` in the title; the repo's CI must `--grep-invert @qa-bug` or it fails on every open bug. `expected-fail`: the repo's e2e folder marked `test.fail()`, so the suite stays green and turns red when a bug is fixed until the mark is removed. |
+
+Paths are from the repo root and stay inside it. Lists can also be written as a `key:` line followed by `- item` lines.
+
+`start` and `test` are commands taken from this file and run with a shell, and `auth` runs a setup file from the repo. Run qa-web only on a branch whose requirements file you trust, never on an untrusted outside pull request.
 
 ## Bug report: `qa/bugs/BUG-<n>-<slug>.md`
 
@@ -55,7 +78,7 @@ found: 2026-11-16              # date found
 pr: 42                         # the pull request it was found on, when there is one
 url: http://localhost:3000/book
 viewport: mobile               # desktop | mobile
-test: qa/e2e/bug-3.spec.mjs    # the regression test that now guards it
+test: qa/bugs/BUG-3-no-phone.qa.ts   # the regression test that now guards it
 screenshots: [qa/bugs/BUG-3-1.png]
 ---
 
@@ -76,5 +99,11 @@ The booking is confirmed with booking number 1042.
 - **Severity:** critical = data loss, security, or the main flow cannot be done; high = a criterion fails;
   medium = works with a workaround, or a clear accessibility fault; low = cosmetic.
 - **One bug, one file.** The developer sets `status: fixed` in the fix; QA confirms it on the next run.
-- **Every bug gets a regression test** in the e2e folder, titled with the bug id and the criterion
-  (`BUG-3 AC1.3 refuses a booking with no phone`), so it can never come back unseen.
+- **Every bug gets a regression test**, titled with the bug id and the criterion
+  (`BUG-3 AC1.3 refuses a booking with no phone`), so it can never come back unseen. Where it lives follows
+  `bug-tests:`; by default `qa/bugs/BUG-<n>-<slug>.qa.ts` beside its report. Steps shared by several tests go in
+  `qa/bugs/fixtures.ts` once and are imported after; it is only added to, never rewritten.
+- **The test's assertion of the bug sits in a step named `check`**: `await test.step('check', async () => { … })`.
+  qa-web then tells a test that fails at its check (the bug is there) from one that fails before it (its setup
+  broke, often on data another test changed). The test makes the records it changes itself rather than using the
+  shared seed, and waits for the page, not for the shape of an id.

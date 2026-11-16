@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { parseEnv } from 'node:util';
 
 const gh = (args, cwd) => execFileSync('gh', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -49,6 +50,33 @@ export function playwrightCli(root) {
   const bin = JSON.parse(readFileSync(pkg, 'utf8')).bin?.playwright;
   return bin ? join(dirname(pkg), bin) : null;
 }
+
+// The module the repo's @playwright/test resolves to, for the browser pre-flight.
+export const playwrightModule = (root) => createRequire(join(root, 'package.json')).resolve('@playwright/test');
+
+// The environment Playwright and the server it starts get: the requirements' env files under the shell's environment
+// (as `node --env-file` does), and its `env:` lines over both, so a run is the same whatever the shell holds.
+export function envFor(root, meta = {}, base = process.env) {
+  const files = {};
+  for (const f of [].concat(meta['env-file'] ?? [])) {
+    if (!existsSync(join(root, f))) throw new Error(`env-file ${f} named in the requirements does not exist`);
+    Object.assign(files, parseEnv(readFileSync(join(root, f), 'utf8')));
+  }
+  const own = Object.fromEntries([].concat(meta.env ?? []).map((e) => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]));
+  return { ...files, ...base, ...own };
+}
+
+// A package.json script that runs Playwright with its own environment (an env file, dotenv, cross-env): qa-web runs
+// Playwright itself, so it would miss that environment. Returns a sentence to show, or null.
+export function scriptHint(root) {
+  let scripts;
+  try { scripts = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).scripts ?? {}; } catch { return null; }
+  const hit = Object.entries(scripts).find(([, s]) => /\bplaywright\s+test\b/.test(s) && /--env-file|\bdotenv\b|\bcross-env\b|^\s*env\s|\b[A-Z_]{2,}=\S/.test(s));
+  return hit ? `the repo's "${hit[0]}" script sets up an environment for Playwright (${hit[1]}); qa-web runs Playwright itself: add "test: npm run ${hit[0]} --" (or env-file: / env:) to the requirements front matter, or setup faults will read as site bugs` : null;
+}
+
+// One argument for a POSIX shell.
+export const shellQuote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
 
 // Whether the repo's @playwright/test is at least major.minor; false when it cannot tell.
 export function playwrightAtLeast(root, major, minor) {
