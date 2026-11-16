@@ -1,0 +1,272 @@
+// qa-web's scripts without a browser: the two file formats, where QA runs, the report, and the CLI's refusals.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { frontMatter, parseBug, parseRequirements } from '../../plugins/qa-web/scripts/lib/formats.mjs';
+import { compose, count, flatten, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
+import { findPreview, localTarget, playwrightAtLeast, playwrightCli, repoConfig } from '../../plugins/qa-web/scripts/lib/target.mjs';
+import { run, tempDir } from '../helpers.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PLUGIN = join(HERE, '..', '..', 'plugins', 'qa-web');
+const SAMPLE = join(HERE, 'fixtures', 'sample-app');
+const tmp = () => tempDir('onscope-qa-web-');
+
+test('front matter: key: value, lists, comments outside quotes; a bad line is named, never guessed', () => {
+  const { meta, body, problems } = frontMatter('---\na: 1 # note\nb: [x, "y z", ]\nc: "#not a comment"\nd: []\nnot a pair\n---\nbody');
+  assert.deepEqual(meta, { a: '1', b: ['x', 'y z'], c: '#not a comment', d: [] });
+  assert.equal(body, 'body');
+  assert.match(problems[0], /line 6 is not "key: value": not a pair/);
+  assert.match(frontMatter('no block').problems[0], /must start with a --- line/);
+  assert.match(frontMatter('---\na: 1\n').problems[0], /not closed/);
+});
+
+test('the sample requirements file reads clean: ids, struck criteria skipped, a checkbox ignored, pages a list', () => {
+  const { data, problems } = parseRequirements(readFileSync(join(SAMPLE, 'qa', 'requirements.md'), 'utf8'));
+  assert.deepEqual(problems, []);
+  assert.deepEqual(data.meta.pages, ['/', '/book']);
+  assert.deepEqual(data.requirements.map((r) => r.id), ['R1', 'R2']);
+  assert.deepEqual(data.criteria.map((c) => c.id), ['AC1.1', 'AC1.2', 'AC1.3', 'AC2.1']);
+  assert.equal(data.criteria[3].text, 'The home page links to /book.');
+});
+
+test('the example in formats.md is itself a valid requirements file and a valid bug report', () => {
+  const blocks = [...readFileSync(join(PLUGIN, 'formats.md'), 'utf8').matchAll(/```markdown\n([\s\S]*?)```/g)].map((m) => m[1]);
+  assert.equal(blocks.length, 2);
+  const req = parseRequirements(blocks[0].replace('- AC2.1 …', '- AC2.1 A visitor signs in.'));
+  assert.deepEqual(req.problems, []);
+  assert.equal(req.data.meta.start, 'npm run dev');
+  assert.deepEqual(parseBug(blocks[1]).problems, []);
+});
+
+test('requirements problems are plain sentences: version, numbering, duplicates, empty requirement, bad page and url', () => {
+  const text = ['---', 'qa-web: 2', 'pages: /book', 'url: localhost', '---', '- AC1.1 orphan', '## R1 One', '- AC2.1 wrong number', '- AC1.1', '## R1 Again', '## R2 Empty'].join('\n');
+  const p = parseRequirements(text).problems.join('\n');
+  for (const want of [/qa-web: 1/, /pages must be a list/, /not an http\(s\) address/, /AC1\.1 comes before any/, /AC2\.1 sits under R1/, /AC1\.1 has no text/, /R1 is used twice/, /R2 has no acceptance criteria/]) assert.match(p, want);
+  for (const bad of ['book', '//evil.example/x', '/\\evil.example', 'https://evil.example/']) {
+    assert.match(parseRequirements(`---\nqa-web: 1\npages: [${bad}]\n---\n## R1 x\n- AC1.1 y`).problems.join(), /must be a path on the site/, bad);
+  }
+  assert.deepEqual(parseRequirements('---\nqa-web: 1\npages: [/, /book?x=1, /a/b/]\n---\n## R1 x\n- AC1.1 y').problems, []);
+  assert.match(parseRequirements('---\nqa-web: 1\n---\n').problems.join(), /no requirements/);
+  assert.match(parseRequirements('---\nqa-web: 1\npages: []\n---\n## R1 x\n- AC1.1 y').problems.join(), /pages must be a list of one page or more/);
+});
+
+test('requirements: Windows line ends read the same; a heading inside a code block is an example, not a requirement', () => {
+  const crlf = parseRequirements('---\r\nqa-web: 1\r\npages: [/]\r\n---\r\n## R1 One\r\n- AC1.1 works\r\n');
+  assert.deepEqual([crlf.problems, crlf.data.criteria], [[], [{ id: 'AC1.1', text: 'works' }]]);
+  const fenced = parseRequirements('---\nqa-web: 1\n---\n## R1 One\n- AC1.1 x\n```markdown\n## R9 an example\n- AC9.1 shown, not asked\n```\n');
+  assert.deepEqual(fenced.problems, []);
+  assert.deepEqual(fenced.data.requirements.map((r) => r.id), ['R1']);
+});
+
+test('a bug report needs its keys, known values and the three sections, Steps numbered', () => {
+  assert.deepEqual(parseBug(readFileSync(join(SAMPLE, 'qa', 'bugs', 'BUG-1-empty-phone.md'), 'utf8')).problems, []);
+  const bad = parseBug('---\nqa-web-bug: 1\nid: bug3\nseverity: huge\nstatus: done\nviewport: tv\ncriteria: AC1.1\n---\n## Steps\nclick it\n## Expected\nok\n').problems.join('\n');
+  for (const want of [/needs title/, /id "bug3"/, /severity must be/, /status must be/, /viewport must be/, /criteria must be a list/, /"## Actual" section/, /numbered list/]) assert.match(bad, want);
+  // Screenshots are uploaded with the comment, so a path that leaves the repo is refused.
+  const shot = (s) => parseBug(`---\nqa-web-bug: 1\nid: BUG-1\ntitle: t\nseverity: low\nstatus: open\nscreenshots: [${s}]\n---\n## Steps\n1. a\n## Expected\ne\n## Actual\na\n`).problems;
+  for (const bad of ['../secret.png', 'qa/../../x.png', '/etc/passwd', '~/x.png', 'C:/x.png', 'qa\\..\\x.png']) assert.match(shot(bad).join(), /must be a path inside the repo/, bad);
+  for (const good of ['qa/bugs/BUG-1-1.png', 'qa/bugs/a..b.png']) assert.deepEqual(shot(good), [], good);
+});
+
+test('preview: the newest successful deployment of the PR head with an address; none gives just the sha', () => {
+  const sha = 'a'.repeat(40);
+  const calls = [];
+  const fake = (deployments, statuses) => (args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'pr') return JSON.stringify({ headRefOid: sha });
+    if (/statuses/.test(args[1])) return JSON.stringify(statuses[/deployments\/(\d+)/.exec(args[1])[1]] ?? []);
+    return JSON.stringify(deployments);
+  };
+  const deps = [{ id: 1, created_at: '2026-11-15T00:00:00Z', environment: 'Preview' }, { id: 2, created_at: '2026-11-16T00:00:00Z', environment: 'Preview' }];
+  const found = findPreview(42, '.', fake(deps, { 1: [{ state: 'success', environment_url: 'https://old.example.dev' }], 2: [{ state: 'failure', environment_url: 'https://new.example.dev' }] }));
+  assert.deepEqual(found, { url: 'https://old.example.dev', sha, environment: 'Preview' });
+  assert.equal(calls[0], 'pr view 42 --json headRefOid');
+  assert.match(calls[1], new RegExp(`deployments\\?sha=${sha}`));
+  assert.deepEqual(findPreview('7', '.', fake([], {})), { sha });
+  // Statuses come newest first: a preview torn down after it succeeded is not used.
+  assert.deepEqual(findPreview(7, '.', fake(deps.slice(0, 1), { 1: [{ state: 'inactive' }, { state: 'success', environment_url: 'https://gone.example.dev' }] })), { sha });
+  for (const bad of ['7; rm -rf /', '0', '-1', '7.5', ' 7', '']) assert.throws(() => findPreview(bad, '.', fake([], {})), /pull request number/, bad);
+  assert.throws(() => findPreview(7, '.', () => '{}'), /no head commit/);
+  assert.throws(() => findPreview(7, '.', fake({ message: 'Not Found' }, {})), /did not return a list of deployments/);
+});
+
+test('local target: requirements first; a repo config keeps its own; else localhost:3000 and the dev or start script', () => {
+  const dir = tmp();
+  assert.deepEqual(localTarget(dir, { url: 'http://127.0.0.1:5000', start: 'make serve' }), { url: 'http://127.0.0.1:5000', start: 'make serve' });
+  assert.deepEqual(localTarget(dir), { url: 'http://localhost:3000', start: null });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { start: 'node s.js' } }));
+  assert.equal(localTarget(dir).start, 'npm start');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { start: 'node s.js', dev: 'vite' } }));
+  assert.equal(localTarget(dir).start, 'npm run dev');
+  assert.equal(repoConfig(dir), null);
+  writeFileSync(join(dir, 'playwright.config.ts'), 'export default {}');
+  assert.equal(repoConfig(dir), 'playwright.config.ts');
+  assert.deepEqual(localTarget(dir), { url: null, start: null });
+  assert.equal(playwrightCli(dir), null, 'no Playwright installed in the repo');
+  const pkg = (name) => {
+    mkdirSync(join(dir, 'node_modules', name), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, bin: { playwright: 'cli.js' }, exports: { './package.json': './package.json' } }));
+  };
+  pkg('playwright');
+  assert.equal(playwrightCli(dir), null, 'playwright alone is not enough: the config and the UI spec import @playwright/test');
+  pkg('@playwright/test');
+  assert.equal(playwrightCli(dir), join(realpathSync(dir), 'node_modules', '@playwright', 'test', 'cli.js'));
+  assert.equal(playwrightAtLeast(dir, 1, 50), false, 'no version: cannot tell, so the older flag');
+  const version = (v) => writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'package.json'), JSON.stringify({ name: '@playwright/test', version: v, exports: { './package.json': './package.json' } }));
+  for (const [v, want] of [['1.49.1', false], ['1.50.0', true], ['1.64.0-alpha', true], ['2.0.0', true], ['0.99.0', false]]) { version(v); assert.equal(playwrightAtLeast(dir, 1, 50), want, v); }
+});
+
+const result = (projectName, title, status, error, attachments = []) => ({ title, tests: [{ projectName, status, results: [{ error: error && { message: error }, attachments }] }] });
+const RESULTS = {
+  suites: [{ file: 'e2e/a.spec.ts', specs: [result('regression', 'AC1.1 works', 'expected'), result('regression', 'BUG-2 AC1.2 breaks', 'unexpected', '\u001b[31mError: nope\u001b[39m\n  - Expected\n  + Received\n    at foo (x.js:1)')] },
+    { file: 'qa/qa-web-ui.spec.mjs', specs: [], suites: [{ specs: [
+      result('qa-web-desktop', 'screenshot /', 'unexpected', "A snapshot doesn't exist at /x/home.png, writing actual."),
+      result('qa-web-mobile', 'screenshot /', 'unexpected', 'Screenshot comparison failed', [{ name: 'home-diff.png', contentType: 'image/png', path: '/repo/.qa-web/r/home-diff.png' }, { name: 'trace', contentType: 'application/zip', path: '/repo/t.zip' }]),
+      result('qa-web-mobile', 'accessibility /', 'flaky'),
+      result('qa-web-mobile', 'layout /', 'skipped')] }] }],
+};
+
+test('flatten: layers from the project and title, a missing first screenshot counts as a new baseline, colours stripped', () => {
+  const t = flatten(RESULTS);
+  assert.deepEqual(t.map((x) => [x.layer, x.status]), [['regression', 'passed'], ['regression', 'failed'], ['screenshot', 'baseline'], ['screenshot', 'failed'], ['accessibility', 'flaky'], ['layout', 'skipped']]);
+  assert.equal(t[1].error.startsWith('Error: nope'), true);
+  assert.deepEqual(t[3].images, [{ name: 'home-diff.png', path: '/repo/.qa-web/r/home-diff.png' }]);
+  assert.deepEqual(flatten({}), []);
+});
+
+test('untested: a criterion counts as tested only when a regression title names its exact id', () => {
+  const crit = [{ id: 'AC1.1' }, { id: 'AC1.2' }, { id: 'AC1.10' }, { id: 'AC3.1' }];
+  const tests = [{ layer: 'regression', title: 'AC1.1 works' }, { layer: 'regression', title: 'BUG-2 AC1.2 breaks' }, { layer: 'accessibility', title: 'AC3.1 in a UI title' }];
+  assert.deepEqual(untested(crit, tests).map((c) => c.id), ['AC1.10', 'AC3.1']);
+});
+
+test('compose: headline, layer table, bugs by severity, failing checks with pictures to attach, gaps, notes; a clean run says so', () => {
+  const bug = (id, severity, extra = {}) => ({ file: `/repo/qa/bugs/${id}.md`, meta: { id, title: `${id} title`, severity, status: 'open', criteria: ['AC1.2'], ...extra }, sections: { steps: '1. go', expected: 'e', actual: 'a' } });
+  const bugs = [bug('BUG-1', 'low'), bug('BUG-2', 'critical', { pr: '9', screenshots: ['qa/bugs/BUG-2-1.png'] }), { ...bug('BUG-3', 'high'), meta: { ...bug('BUG-3', 'high').meta, status: 'fixed' } }];
+  const { body, attach } = compose({ run: { kind: 'preview', url: 'https://pr-9.example.dev', sha: 'b'.repeat(40), pr: '9' }, tests: flatten(RESULTS), criteria: [{ id: 'AC1.1', text: 'one' }, { id: 'AC2.1', text: 'two' }], bugs, review: '- R2 is not in the PR description', explore: 'Booked twice on mobile.', root: '/repo' });
+  assert.match(body, /^## qa-web: ❌ 2 open bugs, 2 failing checks \(this comment does not block the merge\)/);
+  assert.match(body, /preview deploy https:\/\/pr-9\.example\.dev at bbbbbbb/);
+  assert.match(body, /\| Regression e2e \| 1 pass, 1 fail \|/);
+  assert.match(body, /\| UI: screenshots vs last good \| 1 fail, 1 new baseline \|/);
+  assert.match(body, /\| UI: accessibility \| 1 flaky \|/);
+  assert.match(body, /\| UI: fits the screen \| 1 skipped \|/);
+  assert.match(body, /\| Exploratory QA \| 1 new bug \|/);
+  assert.ok(body.indexOf('BUG-2 (critical)') < body.indexOf('BUG-1 (low)'), 'critical first');
+  assert.doesNotMatch(body, /BUG-3/, 'a fixed bug is not reported again');
+  assert.match(body, /- \*\*BUG-2 AC1\.2 breaks\*\* \(regression\) `e2e\/a\.spec\.ts`: Error: nope\n\n  ```\n    - Expected\n    \+ Received\n  ```/);
+  assert.doesNotMatch(body, /at foo/, 'stack lines are left out');
+  assert.match(body, /### Acceptance criteria with no test yet\n\n- AC2\.1 two/);
+  assert.match(body, /What exploratory QA covered[\s\S]*Booked twice on mobile\./);
+  assert.match(body, /### Review against the requirements\n\n- R2 is not in the PR description/);
+  assert.deepEqual(attach, ['qa/bugs/BUG-2-1.png', '.qa-web/r/home-diff.png']);
+  assert.match(body, /!\[BUG-2 screenshot\]\(\.\/qa\/bugs\/BUG-2-1\.png\)/);
+
+  const clean = compose({ run: { kind: 'local', url: 'http://localhost:3000' }, tests: [], criteria: [], bugs: [], root: '/repo' });
+  assert.match(clean.body, /^## qa-web: ✅ no problems found/);
+  assert.match(clean.body, /\| Regression e2e \| not run \|/);
+  assert.match(clean.body, /\| Exploratory QA \| not run \|/);
+  assert.deepEqual(clean.attach, []);
+  assert.match(compose({ run: { kind: 'local' }, tests: [], criteria: [], bugs: bugs.slice(0, 1), root: '/repo' }).body, /^## qa-web: ❌ 1 open bug \(/);
+  assert.equal(compose({ run: { kind: 'local' }, tests: flatten(RESULTS), criteria: [], bugs, root: '/repo', maxImages: 1 }).attach.length, 1);
+  // A screenshot named but not on disk is left out and listed: one missing --attach file stops gh posting at all.
+  const gone = compose({ run: { kind: 'local' }, tests: flatten(RESULTS), criteria: [], bugs, root: '/repo', exists: (p) => !/BUG-2-1/.test(p) });
+  assert.deepEqual([gone.attach, gone.missing], [['.qa-web/r/home-diff.png'], ['qa/bugs/BUG-2-1.png']]);
+  assert.doesNotMatch(gone.body, /BUG-2-1\.png/);
+});
+
+test('count: every status present, zero when none', () => {
+  assert.deepEqual(count(flatten(RESULTS)), { passed: 1, failed: 2, flaky: 1, baseline: 1, skipped: 1 });
+  assert.deepEqual(count([]), { passed: 0, failed: 0, flaky: 0, baseline: 0, skipped: 0 });
+});
+
+const cli = (cwd, ...args) => {
+  const r = run('plugins/qa-web/scripts/qa.mjs', { args, cwd, env: { HOME: tmp() } });
+  return { code: r.code, json: JSON.parse(r.stdout), stderr: r.stderr };
+};
+
+test('CLI: no requirements file says to ask the user (exit 2); run refuses without Playwright; report needs a run', () => {
+  const dir = tmp();
+  const none = cli(dir, 'requirements');
+  assert.equal(none.code, 2);
+  assert.match(none.json.message, /ask the user for the requirements and acceptance criteria/);
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  const ok = cli(dir, 'requirements');
+  assert.equal(ok.code, 0);
+  assert.equal(ok.json.criteria.length, 4);
+  assert.equal(cli(dir, 'bugs').json.ok, true);
+  const noPlaywright = cli(dir, 'run');
+  assert.equal(noPlaywright.code, 3);
+  assert.match(noPlaywright.json.message, /Playwright is not installed in this repo/);
+  assert.equal(cli(dir, 'report').code, 1);
+  assert.equal(cli(dir, 'run', '--preview', 'not a url').code, 3, 'Playwright is checked before the address');
+  assert.equal(cli(dir, 'target', '--preview', 'javascript:alert(1)').code, 1);
+  assert.equal(cli(dir, 'target', '--preview', 'https://pr-1.example.dev').json.kind, 'preview');
+  assert.equal(cli(dir, 'nope').code, 1);
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-9-x.md'), 'no front matter');
+  const bugs = cli(dir, 'bugs');
+  assert.equal(bugs.code, 1);
+  assert.match(bugs.json.bugs.find((b) => /BUG-9/.test(b.file)).problems[0], /no front matter/);
+
+  // Numbers sort as numbers, so the next free one is past BUG-10; a reused id or one unlike its file name is a problem.
+  const sample = readFileSync(join(SAMPLE, 'qa', 'bugs', 'BUG-1-empty-phone.md'), 'utf8');
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-10-a.md'), sample.replace('id: BUG-1', 'id: BUG-10'));
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-10-b.md'), sample.replace('id: BUG-1', 'id: BUG-10'));
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-c.md'), sample);
+  const more = cli(dir, 'bugs').json;
+  assert.equal(more.next, 'BUG-11');
+  assert.deepEqual(more.bugs.map((b) => b.file.split('/').pop()), ['BUG-1-empty-phone.md', 'BUG-2-c.md', 'BUG-9-x.md', 'BUG-10-a.md', 'BUG-10-b.md']);
+  assert.match(more.bugs[1].problems.join(), /id BUG-1 does not match the file name BUG-2-c\.md/);
+  assert.match(more.bugs[4].problems.join(), /BUG-10 is also used by BUG-10-a\.md/);
+  assert.deepEqual(more.bugs[3].problems, []);
+
+  // A report for another PR than the last run is refused, never relabelled.
+  mkdirSync(join(dir, '.qa-web'), { recursive: true });
+  writeFileSync(join(dir, '.qa-web', 'run.json'), JSON.stringify({ kind: 'local', pr: '12', results: join(dir, '.qa-web', 'results.json') }));
+  const other = cli(dir, 'report', '--pr', '13');
+  assert.equal(other.code, 1);
+  assert.match(other.json.message, /last QA run was for PR 12, not 13/);
+});
+
+test('the generated config: the repo server\'s address wins over the requirements url; a preview wins over both', () => {
+  const dir = tmp();
+  // A stand-in for @playwright/test: defineConfig returns the config as is, so it can be read back.
+  mkdirSync(join(dir, 'node_modules', '@playwright', 'test'), { recursive: true });
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'package.json'), JSON.stringify({ name: '@playwright/test', type: 'module', exports: './index.js' }));
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'index.js'), "export const defineConfig = (c) => c; export const devices = { 'Desktop Chrome': { d: 1 }, 'Pixel 7': { m: 1 } };\n");
+  const config = (repo, env) => {
+    writeFileSync(join(dir, 'playwright.config.mjs'), `export default ${JSON.stringify(repo)};`);
+    rmSync(join(dir, 'playwright.qa-web.config.mjs'), { force: true });
+    cli(dir, 'init');
+    const r = spawnSync(process.execPath, ['show.mjs'], { cwd: dir, env: { PATH: process.env.PATH, HOME: tmp(), ...env }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return Object.fromEntries(JSON.parse(r.stdout).projects.map((p) => [p.name, p.use.baseURL ?? null]));
+  };
+  writeFileSync(join(dir, 'show.mjs'), "const { default: c } = await import('./playwright.qa-web.config.mjs'); process.stdout.write(JSON.stringify(c));\n");
+  const served = { webServer: { command: 'serve', url: 'http://127.0.0.1:4173' }, projects: [{ name: 'chromium', use: { baseURL: 'http://127.0.0.1:4173' } }] };
+  assert.deepEqual(config(served, { QA_WEB_URL: 'http://localhost:3000' }), { chromium: 'http://127.0.0.1:4173', 'qa-web-desktop': 'http://127.0.0.1:4173', 'qa-web-mobile': 'http://127.0.0.1:4173' }, 'a per-project baseURL reaches the UI checks; the requirements url does not override the repo server');
+  assert.deepEqual(config(served, { QA_WEB_PREVIEW_URL: 'https://pr-1.example.dev' }), { chromium: 'https://pr-1.example.dev', 'qa-web-desktop': 'https://pr-1.example.dev', 'qa-web-mobile': 'https://pr-1.example.dev' });
+  assert.deepEqual(config({ use: { baseURL: 'http://127.0.0.1:9000' } }, { QA_WEB_URL: 'http://localhost:3000' }), { regression: 'http://localhost:3000', 'qa-web-desktop': 'http://localhost:3000', 'qa-web-mobile': 'http://localhost:3000' }, 'no repo server: the requirements url is used');
+});
+
+test('CLI init: the config wrapper beside the repo config (its paths keep their meaning), the UI spec and the ignore line, once', () => {
+  const dir = tmp();
+  cpSync(SAMPLE, dir, { recursive: true });
+  writeFileSync(join(dir, '.gitignore'), 'node_modules/');
+  const first = cli(dir, 'init');
+  assert.equal(first.json.written.length, 3);
+  const config = readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8');
+  assert.match(config, /^import base from "\.\/playwright\.config\.ts";$/m);
+  assert.match(config, /base\.testDir \?\? "\."/, "a repo config without testDir means Playwright's default, its own folder");
+  assert.doesNotMatch(config, /\/\*[A-Z_]+\*\//, 'every placeholder is filled');
+  assert.equal(readFileSync(join(dir, '.gitignore'), 'utf8'), 'node_modules/\n.qa-web/\n');
+  assert.deepEqual(cli(dir, 'init').json.written, [], 'a second init changes nothing');
+  const bare = tmp();
+  cli(bare, 'init');
+  const bareConfig = readFileSync(join(bare, 'playwright.qa-web.config.mjs'), 'utf8');
+  assert.match(bareConfig, /^const base = \{\};$/m);
+  assert.match(bareConfig, /\?\? "qa\/e2e"/);
+});

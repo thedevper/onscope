@@ -1,0 +1,33 @@
+// A tiny booking site for qa-web's dry run. It has two planted faults: the home page logo has no alt text, and a
+// booking with no phone number is confirmed (AC1.3 says it must be refused).
+import { createServer } from 'node:http';
+
+const page = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+<style>body{font:16px sans-serif;margin:0 auto;max-width:40rem;padding:1rem}label{display:block;margin:.5rem 0}</style>
+</head><body><nav><a href="/">Home</a> · <a href="/book">Book</a></nav>${body}</body></html>`;
+
+const pages = {
+  '/': page('Home', `<h1>Book a visit</h1><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40">
+<p>Open every weekday. <a href="/book">Book a slot</a></p>`),
+  '/book': page('Book', `<h1>Book a slot</h1><form id="f">
+<fieldset><legend>Open slots</legend>
+<label><input type="radio" name="slot" value="mon-9" required> Monday 9:00</label>
+<label><input type="radio" name="slot" value="tue-10"> Tuesday 10:00</label></fieldset>
+<label>Name <input name="name" required></label>
+<label>Phone <input name="phone" type="tel"></label>
+<button>Book</button></form><p id="result" role="status"></p>
+<script>
+document.getElementById('f').addEventListener('submit', (e) => {
+  e.preventDefault();
+  document.getElementById('result').textContent = 'Booked. Your booking number is 1042.';
+});
+</script>`),
+};
+
+const port = Number(process.env.PORT || 4173);
+createServer((req, res) => {
+  const body = pages[new URL(req.url, 'http://x').pathname];
+  res.writeHead(body ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
+  res.end(body ?? page('Not found', '<h1>Not found</h1>'));
+}).listen(port, '127.0.0.1', () => console.log(`sample booking site on http://127.0.0.1:${port}`));

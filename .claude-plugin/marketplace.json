@@ -9,6 +9,11 @@
       "description": "Working rules, safe settings setup and session memory for Claude Code."
     },
     {
+      "name": "qa-web",
+      "source": "./plugins/qa-web",
+      "description": "QA for web apps against the requirements, not the code: Playwright regression, screenshot and accessibility checks at mobile and desktop sizes, exploratory testing, one PR comment that never blocks."
+    },
+    {
       "name": "rodu",
       "source": { "source": "github", "repo": "thedevper/rodu" },
       "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."
