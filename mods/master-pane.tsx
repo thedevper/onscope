@@ -22,6 +22,7 @@ import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
 import { deliveryLine, PANE_DELIVERIES } from './lib/pane-delivery.mjs'
+import { isGate, isReview, MARKS } from './lib/marks.mjs'
 import { absDir, configDir, dataDir, keepAt } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
@@ -75,7 +76,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
 // kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
 type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
@@ -382,13 +383,17 @@ async function markGone($: EngineInterface, qs: Question[]): Promise<string[]> {
 
 // A thread's waiting_on_owner line as a question: options are a trailing `[a | b | c]`. A leading
 // `[อนุมัติ]` marks an approval (money, push, production, a permanent delete); the pane labels it so.
-const APPROVAL = /^\s*\[อนุมัติ\]\s*/
-export function parseQuestion(line: string): { text: string; options: string[]; approval: boolean; bare?: boolean } {
-  const approval = APPROVAL.test(line)
-  const rest = line.replace(APPROVAL, '')
+// A leading `[รีวิว]` marks a review item (brief.md): already acted on, its ตัดสินเอง recorded, so it holds no step.
+// It shows apart, as รีวิวทีหลัง, and never puts its worker in รอคุณ or keeps it from a stall (owner 2026-11-16).
+// The marks (lib/marks.mjs, shared with map.mjs): a gate whatever mark comes first; every leading mark is stripped,
+// doubled ones too, so the text reads clean.
+export function parseQuestion(line: string): { text: string; options: string[]; approval: boolean; review: boolean; bare?: boolean } {
+  const approval = isGate(line)
+  const review = isReview(line)
+  const rest = line.replace(MARKS, '')
   const m = /^(.*?)\s*\[([^\]]*)\]\s*$/.exec(rest)
-  if (!m) return { text: rest, options: [], approval, bare: true } // no [..] at all, not an open []
-  return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6), approval }
+  if (!m) return { text: rest, options: [], approval, review, bare: true } // no [..] at all, not an open []
+  return { text: m[1] ?? '', options: (m[2] ?? '').split('|').map(o => o.trim()).filter(Boolean).slice(0, 6), approval, review }
 }
 
 // Every open question of a waiting_on_owner line, joined by ` ;; ` (map.mjs --waiting, one per question). `stamps`:
@@ -399,7 +404,7 @@ function questionsOf(line: string | null | undefined, base: Pick<Question, 'work
   const lines = waitingLines(line)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
   const qs = lines.map((l, i) => ({ ...parseQuestion(l), at: stamps[i] })).filter(q => clean(q.text).trim())
-  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, index, count: qs.length, bare: q.bare }))
+  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, review: q.review, index, count: qs.length, bare: q.bare }))
 }
 
 // The threads each worker holds: its registered one, and any other open thread its session writes that is
@@ -421,9 +426,12 @@ function heldThreads(list: Worker[], threads: Thread[], agentsList: Agent[]): Ma
 // itself (owner 2026-11-05, #44), but a worker's merge approval in its done thread once never reached the owner (PR
 // #55), so: an approval always shows; another question shows when written (waiting_at) after the poll saw its thread
 // turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show.
+// A review item shows too once the poll saw its thread turn done (map.mjs lets a thread be done with one open, for the
+// owner to review later); a loose or long-done thread's review items stay hidden, so they never pile up.
 function hiddenBy(q: Question, t: Thread, doneAt: number | undefined): string | undefined {
   if (t.status !== 'done' || q.approval) return undefined
   if (doneAt === undefined) return 'done thread; the pane never saw it turn done'
+  if (q.review) return undefined
   return t.waitingAt > doneAt ? undefined : 'asked before its thread turned done'
 }
 // A question's set (map.mjs waiting_set): its worker, its thread and the set's id. A thread written before sets has
@@ -433,10 +441,10 @@ const setOf = (worker: string, t: Thread) => (t.waitingSet ? `${worker}\n${t.id}
 // not sent yet: one sent and not yet seen in the transcript counts as answered, so a question added after a send
 // never waits for it (before, that set was held for good).
 const sameSet = (a: Question, b: Question) => a.set === b.set
-// A thread's questions, each in its set. An approval of a thread with sets is a set of its own (master review
-// 2026-11-05, as map.mjs keeps it out of waiting_set): answered alone, it never holds the design questions back.
+// A thread's questions, each in its set. An approval or a review item of a thread with sets is a set of its own (master
+// review 2026-11-05, as map.mjs keeps both out of waiting_set): answered alone, neither holds another question back.
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
-  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamps).map(q => (q.approval && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
+  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamps).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
 const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped by its own
@@ -846,8 +854,11 @@ function toast($: EngineInterface, text: string) {
 
 const methodOf = (at: Where | undefined) => (at ? 'background' : 'none')
 
-const keyOf = (q: Question) => `${q.worker}\n${q.text}`
+// A review item's key carries its mark, so a gate and a review item with the same words never share an answer.
+const REVIEW_KEY = '[รีวิว] '
+const keyOf = (q: Question) => `${q.worker}\n${q.review ? REVIEW_KEY : ''}${q.text}`
 const workerOf = (key: string) => key.slice(0, key.indexOf('\n')) // the worker of a keyOf key
+const textOf = (key: string) => key.slice(key.indexOf('\n') + 1).replace(REVIEW_KEY, '') // the words of a keyOf key, as q.text
 
 // Answers to questions gone are dropped, and so are picks. An answered question whose own stamp (waiting_stamps:
 // new when the worker took it out and asked it again, or reworded it) is newer than the answer's landing in the
@@ -2233,7 +2244,7 @@ async function tickNow($: EngineInterface) {
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live) : liveAgents(list, live.list)
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.map(q => q.worker)))
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.filter(q => !q.review).map(q => q.worker)))
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
@@ -2255,7 +2266,7 @@ async function tickNow($: EngineInterface) {
     const asked = new Set(qs.map(keyOf))
     for (const k of [...seenQuestions]) if (!asked.has(k)) {
       seenQuestions.delete(k)
-      await note($, 'question.gone', { worker: workerOf(k), question: k.slice(k.indexOf('\n') + 1) })
+      await note($, 'question.gone', { worker: workerOf(k), question: textOf(k) })
     }
     for (const k of [...slots.keys()]) if (!asked.has(k)) slots.delete(k)
     // A question of a done thread left out (hiddenBy) is logged once per hiding, so a missing one leaves a trace.
@@ -2293,9 +2304,12 @@ async function tickNow($: EngineInterface) {
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
   if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads)
-  const sentTo = new Set([...answered].filter(([, s]) => s.seen !== false).map(([k]) => workerOf(k)))
+  // A worker counts while one of its gates is open: not answered, or answered and not yet seen. Per question, not per
+  // worker (master review of #260, ตัดสินเอง): one answered gate no longer hides its worker's other open gate. A
+  // review item never counts.
+  const seen = (q: Question) => { const s = answered.get(keyOf(q)); return s !== undefined && s.seen !== false }
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
-  const asking = list.filter(w => !sentTo.has(w.name) && shownQs.some(q => q.worker === w.name)).length
+  const asking = list.filter(w => shownQs.some(q => q.worker === w.name && !q.review && !seen(q))).length
   const clock = await $.clock.now()
   const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
   const open = [...stems].filter(k => !decided.has(k) && !dropped(`req\n${k}`, 0)).length
@@ -2504,7 +2518,7 @@ export const register: Register = on => {
     let open: Drawn | undefined
     const item = (id: string, kind: string, text: string, why?: string) => void items.push((open = { id, kind, text, actions: [], ...(why ? { why } : {}) }))
     const shut = <T,>(drawnBox: T): T => ((open = undefined), drawnBox)
-    const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker)).map(q => q.worker))
+    const done = new Set(snap.questions.filter(q => !asked.some(a => a.worker === q.worker && !a.review)).map(q => q.worker))
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
     const exact = (a: Question, b: Question) => a.worker !== b.worker && a.text === b.text && a.options.join('|') === b.options.join('|')
     const joined = (a: Question, b: Question) => merges.get(`${keyOf(a)}\n\n${keyOf(b)}`) === true
@@ -2513,7 +2527,10 @@ export const register: Register = on => {
     suggestMerges($, shown)
     const suggested = (q: Question) => (hints?.sig === shown.map(keyOf).join('\n\n') ? hints.pairs : []).filter(p => p.startsWith(`${keyOf(q)}\n\n`) && !merges.has(p))
       .map(p => ({ pair: p, other: shown.find(x => p === `${keyOf(q)}\n\n${keyOf(x)}`) })).filter(s => s.other)
-    const waiting = cards.length + shown.length
+    // Review items ([รีวิว]) hold no step: they go in their own box below, never counted as waiting on the owner.
+    const reviews = shown.filter(q => q.review)
+    const gates = shown.filter(q => !q.review)
+    const waiting = cards.length + gates.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
@@ -2588,7 +2605,7 @@ export const register: Register = on => {
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
         {counter('ว่าง', count('ว่าง'), P.dim)}
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
-        {counter('รอคุณ', count('รอคุณ') + asked.filter(q => !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+        {counter('รอคุณ', count('รอคุณ') + asked.filter(q => !q.review && !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
         <Box key="count-parked" flexDirection="column">
           <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
@@ -2732,7 +2749,7 @@ export const register: Register = on => {
         )}
         {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : q.gone ? 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้' : q.session && missedPolls(q.session) === 0 ? 'session ของคำถามนี้ยังเปิดอยู่ (ไม่ได้เป็น worker) ตอบใน session นั้นได้เลย' : 'session ของคำถามนี้ไม่ได้อยู่ในรายการ กำลังตรวจว่าปิดไปจริงไหม'}</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
-        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
+        <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
             <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
@@ -2795,7 +2812,9 @@ export const register: Register = on => {
     // so a new one of either comes in below the item being read (owner 2026-11-05). Drawn in this order, so the
     // number keys (nextKey) of the items above never change.
     const arrived = (c: Card) => ('req' in c ? c.req.createdMs : Number(c.stem.split('-')[0]) || 0)
-    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...shown.map(q => ({ at: qStamp(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
+    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...gates.map(q => ({ at: qStamp(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
+    // A hairline between items, so each one reads on its own.
+    const ruled = <T extends { key: string | null }>(drawn: T[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${item.key}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" justifyContent="space-between">
@@ -2805,12 +2824,19 @@ export const register: Register = on => {
             <Text color={P.dim}>1-8 กดตอบ</Text>
           </Box>
         </Box>
-        {/* A hairline between requests and questions, so each one reads on its own. */}
-        {queue.map(x => x.draw()).flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${item.key}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])}
+        {ruled(queue.map(x => x.draw()))}
         {cards.length > MAX_CARDS && <Text key="more-cards" dimColor>อีก {cards.length - MAX_CARDS} คำขอ ขึ้นมาเมื่อคำขอด้านบนออกจากคิว</Text>}
       </Box>
     ) : (
       <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1} flexDirection="row" justifyContent="space-between">{empty}{restore}</Box>
+    )
+
+    // Review items: already acted on (each a ตัดสินเอง), answered whenever the owner likes; an answer can still change one.
+    const reviewBox = reviews.length > 0 && (
+      <Box key="reviews" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
+        <Text bold color={P.text}>รีวิวทีหลัง {reviews.length} <Text color={P.dim}>ทำไปแล้ว ไม่ได้รอคุณ</Text></Text>
+        {ruled(reviews.map(q => question(q)))}
+      </Box>
     )
 
     // The parked ideas of every worker's thread, opened from the พักไว้ counter (p). Each is also a
@@ -2834,7 +2860,7 @@ export const register: Register = on => {
       r.unbound
         ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
-        : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name).length)} ข้อ รอคำตอบ</Text>
+        : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name && !q.review).length)} ข้อ รอคำตอบ</Text>
         : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}</Text>
         : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>
     // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,
@@ -2997,6 +3023,7 @@ export const register: Register = on => {
         {cockpit}
         {parkedBox}
         {waitBox}
+        {reviewBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>

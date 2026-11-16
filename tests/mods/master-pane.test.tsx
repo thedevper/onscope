@@ -1037,6 +1037,24 @@ test('a question added to an open set joins the held picks and sends nothing; th
   await again.unmount()
 })
 
+test('a review item is a set of its own: a question beside it is sent at once, and a review item alone marks no row as asking', async ($, on) => {
+  const review = '[รีวิว] เก็บ route เก่าไว้ไหม [เก็บไว้ (แนะนำ) | ลบทิ้ง]'
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(`${review} ;; ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่]`, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await rowOf(ui, 'worker-3')).toContain('คำถาม 1 ข้อ รอคำตอบ')
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w)).toHaveLength(1)
+  expect(await texts(ui)).not.toContain('ตอบแล้ว 1/2')
+  await ui.unmount()
+  w.files[CHECKOUT] = { text: inSet(review, SET, NOW + 5_000), mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/รีวิวทีหลัง 1/)
+  expect(await rowOf(ui, 'worker-3')).not.toContain('รอคำตอบ')
+  await ui.unmount()
+})
+
 test('ส่งเท่าที่ตอบ sends the picks so far, marked partial; the rest of the set stays open and is sent together', async ($, on) => {
   const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า] ;; ลงวันไหน? [ศุกร์ | จันทร์]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
@@ -2717,6 +2735,110 @@ test('an idle worker is stalled too; not while it has a pending approval or ques
   ui = await $.ui.mount(pane('terminal'))
   expect(await rowOf(ui, 'worker-2')).not.toContain('ค้าง') // its journal moved
   expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง') // its branch head moved
+  await ui.unmount()
+})
+
+// A review item ([รีวิว], brief.md) is already acted on (owner 2026-11-16: work never stops for a question that is no
+// gate): it shows apart as รีวิวทีหลัง, never as รอคุณ, and leaves the worker to stall like one asking nothing.
+test('a review item shows as รีวิวทีหลัง apart from a gate, never counts as รอคุณ, and does not hold off a stall', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const review = '[รีวิว] เก็บ route เก่าไว้ไหม เลือกเก็บไว้แล้ว (ตัดสินเอง) [เก็บไว้ (แนะนำ) | ลบทิ้ง]'
+  const w = world(on, stale({ [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD }, [file]: { text: thread('thread:checkout', 'new checkout page', review), mtimeMs: OLD } }), { agents: AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  let all = await texts(ui)
+  expect(all).toContain('ไม่มีอะไรรอคุณ')
+  expect(all).toMatch(/รีวิวทีหลัง 1/)
+  expect(all).toMatch(/worker-3 รีวิวทีหลัง เก็บ route เก่าไว้ไหม/)
+  expect(all).not.toContain('[รีวิว]')
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('ans-worker-3-0') // still answerable
+  expect(await rowOf(ui, 'worker-3')).toContain('ค้าง') // idle with nothing that holds it
+  expect(w.statuses.some(s => s?.includes('รอคุณ'))).toBe(false)
+  await ui.unmount()
+  // A gate beside it is รอคุณ, and holds off the stall; the review item stays in its own box.
+  w.files[file] = { text: thread('thread:checkout', 'new checkout page', `${review} ;; [อนุมัติ] merge PR #9? [merge | รอก่อน]`), mtimeMs: OLD }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(all).toMatch(/รอคุณ 1/)
+  expect(all).toMatch(/รีวิวทีหลัง 1/)
+  expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  expect(await rowOf(ui, 'worker-3')).toContain('คำถาม 1 ข้อ รอคำตอบ')
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  await ui.unmount()
+  // A done thread keeps its review item on show (map.mjs lets it be done with one open).
+  w.files[file] = { text: doneAsking('thread:checkout', review, NOW - 120_000), mtimeMs: NOW - 60_000 }
+  await w.clock.advance(1_000)
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/รีวิวทีหลัง 1/)
+  await ui.unmount()
+})
+
+// Master review of #260: `[รีวิว] [อนุมัติ] q` counted as a review item, so a gate hid in the รีวิวทีหลัง box.
+test('two review items and two gates in one thread: a line with [อนุมัติ] is a gate whatever comes first, in order, counted apart', async ($, on) => {
+  const file = `${DATA}/domains/shop-demo/threads/checkout.md`
+  const reviews = '[รีวิว] ข้อหนึ่ง เก็บ route เก่า [เก็บไว้ | ลบทิ้ง] ;; [รีวิว] [รีวิว] ข้อสอง ใช้สีเดิม [ใช้ | เปลี่ยน]'
+  const gates = '[รีวิว] [อนุมัติ] merge PR #9? [merge | รอก่อน] ;; [อนุมัติ] [รีวิว] [รีวิว] push main? [push | รอก่อน]'
+  const w = world(on, stale({ [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD }, [file]: { text: thread('thread:checkout', 'new checkout page', `${reviews} ;; ${gates}`), mtimeMs: OLD } }), { agents: AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' })) })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  let all = await texts(ui)
+  expect(all).toMatch(/รอคุณ 2/)
+  expect(all).toMatch(/รีวิวทีหลัง 2/)
+  expect(all).not.toMatch(/\[(รีวิว|อนุมัติ)\]/)
+  const at = (s: string) => all.indexOf(s)
+  expect(at('merge PR #9?')).toBeGreaterThan(-1)
+  expect(at('merge PR #9?')).toBeLessThan(at('push main?'))
+  expect(at('push main?')).toBeLessThan(at('รีวิวทีหลัง 2'))
+  expect(at('รีวิวทีหลัง 2')).toBeLessThan(at('ข้อหนึ่ง เก็บ route เก่า'))
+  expect(at('ข้อหนึ่ง เก็บ route เก่า')).toBeLessThan(at('ข้อสอง ใช้สีเดิม'))
+  expect(await rowOf(ui, 'worker-3')).toContain('คำถาม 2 ข้อ รอคำตอบ')
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  await ui.unmount()
+  // The gates answered and gone, the thread done: the two review items stay on show and hold nothing.
+  w.files[file] = { text: doneAsking('thread:checkout', reviews, NOW + 2_000), mtimeMs: NOW + 2_000 }
+  await w.clock.advance(3_000)
+  ui = await $.ui.mount(pane('terminal'))
+  all = await texts(ui)
+  expect(all).toContain('ไม่มีอะไรรอคุณ')
+  expect(all).toMatch(/รีวิวทีหลัง 2/)
+  expect(await rowOf(ui, 'worker-3')).not.toContain('รอคำตอบ')
+  expect(w.statuses.at(-1) ?? '').not.toContain('รอคุณ')
+  await ui.unmount()
+})
+
+// Master review of #260: a review item and a gate with the same words shared one answer key.
+test('a review item and a gate with the same words keep their own answers', async ($, on) => {
+  const words = 'เก็บ route เก่าไว้ไหม [เก็บไว้ | ลบทิ้ง]'
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet(`${words} ;; [รีวิว] ${words}`, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const keys = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  expect(sends(w)).toHaveLength(1)
+  const all = await texts(ui)
+  expect(all).toMatch(/รอคุณ 1/) // the gate is still open, alone
+  expect(all).not.toMatch(/รีวิวทีหลัง/)
+  expect(await keys()).toContain('ans-worker-3-1')
+  await ui.unmount()
+})
+
+// Master review of #260 (ตัดสินเอง): the 🔔 count is per question, so one answered gate never hides its worker's other.
+test('a worker with one gate answered and another still open stays counted in 🔔 until that one is answered too', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: inSet('[อนุมัติ] merge PR #9? [merge | รอก่อน] ;; [อนุมัติ] push main? [push | รอก่อน]', SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  await $.session.start(START)
+  await w.clock.advance(1_000)
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(sends(w)).toHaveLength(1)
+  await w.clock.advance(1_000)
+  expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  await w.clock.advance(1_000)
+  expect(w.statuses.at(-1) ?? '').not.toContain('รอคุณ')
   await ui.unmount()
 })
 

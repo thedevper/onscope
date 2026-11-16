@@ -7,8 +7,10 @@ import { readJson } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { dataDir, home, real, under } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
+import { isGate, isReview, MARKS, oneMark } from '../../../mods/lib/marks.mjs';
 
-const APPROVAL = /^\[อนุมัติ\]/; // an approval question's mark (brief.md)
+// Marks (mods/lib/marks.mjs, brief.md): [อนุมัติ] a gate; [รีวิว] a review item the worker already acted on (its
+// ตัดสินเอง recorded), which waits for no answer and never keeps a thread from done (owner 2026-11-16).
 
 // Flags that may be given several times keep every value, in order (a thread write with three --decision
 // flags kept only the last, 2026-11-07); any other flag given twice is refused below, not silently dropped.
@@ -234,7 +236,7 @@ const cmds = {
       // button per choice (owner 2026-11-03: four questions came with no choices, so the owner had to type).
       // A "question" with no words before its brackets (`[]`, 2026-11-03: a worker cleared with it) asks
       // nothing: it is dropped, so `--waiting "[]"` clears like `--waiting ""`.
-      const qs = (o.waiting ?? []).map((q) => S.oneLine(q, 1200).replaceAll(';;', ';')).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(APPROVAL, '').trim());
+      const qs = (o.waiting ?? []).map((q) => oneMark(S.oneLine(q, 1200).replaceAll(';;', ';'))).filter((q) => q.replace(/\[[^\]]*\]\s*$/, '').replace(MARKS, '').trim());
       const bare = qs.find((q) => !/\[[^\]]*\]\s*$/.test(q));
       if (bare) fail(`--waiting "${bare.slice(0, 80)}…" has no choices: end each question with its choices in brackets, [choice 1 | choice 2]; a question is at most 200 characters and each choice at most 60 (or [] for an open question with none). Nothing was written.`);
       // One question set at a time (owner 2026-11-05): the pane sends a set's answers together, once every
@@ -249,9 +251,10 @@ const cmds = {
         const was = raw('waiting_on_owner').split(' ;; ');
         const open = raw('waiting_set').replace(/^null$/, '');
         const at = new Date().toISOString();
-        const asks = qs.filter((q) => !APPROVAL.test(q));
-        // Approvals alone still get an id (a new one each write), so the pane knows the thread writes sets
-        // and answers each approval alone; with no id it would group them as an older thread's questions.
+        const asks = qs.filter((q) => !isGate(q) && !isReview(q));
+        // Approvals and review items ([รีวิว]) are in no set: each is answered alone, so none holds another back.
+        // Alone they still get an id (a new one each write), so the pane knows the thread writes sets
+        // and answers each alone; with no id it would group them as an older thread's questions.
         const set = !qs.length ? 'null' : asks.length && open && asks.some((q) => was.includes(q)) ? open : at;
         // waiting_stamps: one stamp per question, in its order. A question kept word for word keeps its stamp; a new or
         // reworded one (or one asked again after it was taken out) gets this write's, so the pane can keep question
@@ -275,7 +278,9 @@ const cmds = {
       // stores done: an asked --status done is refused (nothing written); a question written into a thread already
       // done turns it waiting, said below. --status done with --waiting "" in the same call is fine.
       // Only the owner's write (or a take-over) changes status: another session's --note leaves it.
-      if ((!owner || owner === me || o.take) && !/^(null|\[\])?$/.test(raw('waiting_on_owner')) && S.frontmatter(t).status === 'done') {
+      // A review item ([รีวิว]) waits for nothing: one left open keeps the thread done; the pane shows it as รีวิวทีหลัง.
+      const holds = raw('waiting_on_owner').split(' ;; ').some((q) => !/^(null|\[\])?$/.test(q) && !isReview(q));
+      if ((!owner || owner === me || o.take) && holds && S.frontmatter(t).status === 'done') {
         if (o.status === 'done') fail(`thread ${name}: a question is still open, so it cannot be done (set --status waiting while you wait); clear it with --waiting "" first (or in the same call), then set --status done. Nothing was written.`);
         t = S.setFrontmatter(t, 'status', 'waiting');
         reopened = true;

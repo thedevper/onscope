@@ -163,6 +163,40 @@ test('thread never stores done with a question open: --status done is refused, a
   assert.match(file(), /^status: done$/m);
 });
 
+// A review item ([รีวิว], brief.md) was already acted on: it waits for no answer, so it never holds done (owner 2026-11-16).
+test('thread: a review item left open lets --status done through and never turns a done thread waiting; a real question beside it does', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = () => readFileSync(dom('threads', 'bots.md'), 'utf8');
+  const review = '[รีวิว] keep the old route? took keep (ตัดสินเอง) [keep (แนะนำ) | drop it]';
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', review, '--status', 'done', '--session', 'sess-t']);
+  assert.match(file(), /^status: done$/m);
+  assert.match(file(), /^waiting_on_owner: \[รีวิว\] keep the old route\?/m);
+  assert.doesNotMatch(ok(['thread', 'shop-demo', 'bots', '--next', 'done', '--session', 'sess-t']), /status set to waiting/);
+  assert.match(file(), /^status: done$/m);
+  assert.notEqual(map(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', review, '--waiting', '[อนุมัติ] merge? [merge | wait]', '--status', 'done', '--session', 'sess-t']).code, 0, 'an approval beside it still holds done');
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '[รีวิว] [a | b]', '--session', 'sess-t']);
+  assert.match(file(), /^waiting_on_owner: null$/m, 'a mark with no question asks nothing');
+});
+
+// Master review of #260: a review mark before an approval mark hid a gate from the done rule.
+test('thread: a line whose leading marks carry [อนุมัติ] is a gate whatever mark comes first, a choice named อนุมัติ is not; a run of marks is written as the one that wins', () => {
+  const { ok, map, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const file = () => readFileSync(dom('threads', 'bots.md'), 'utf8');
+  assert.notEqual(map(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', '[รีวิว] [อนุมัติ] merge? [merge | wait]', '--status', 'done', '--session', 'sess-t']).code, 0, 'the gate holds done');
+  ok(['thread', 'shop-demo', 'bots', '--title', 'Bots', '--waiting', '[รีวิว] [อนุมัติ] merge? [merge | wait]', '--session', 'sess-t']);
+  assert.match(file(), /^waiting_on_owner: \[อนุมัติ\] merge\? \[merge \| wait\]$/m);
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '[อนุมัติ] [รีวิว] [รีวิว] push? [push | wait]', '--waiting', '[รีวิว][รีวิว] kept it [ok]', '--session', 'sess-t']);
+  assert.match(file(), /^waiting_on_owner: \[อนุมัติ\] push\? \[push \| wait\] ;; \[รีวิว\] kept it \[ok\]$/m);
+  // A line written by hand, not through --waiting, still holds done.
+  writeFileSync(dom('threads', 'bots.md'), file().replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: [รีวิว] [อนุมัติ] merge? [merge | wait]'));
+  assert.notEqual(map(['thread', 'shop-demo', 'bots', '--status', 'done', '--session', 'sess-t']).code, 0, 'a hand-written gate holds done');
+  // A choice named อนุมัติ is no mark: the review item still lets the thread be done.
+  ok(['thread', 'shop-demo', 'bots', '--waiting', '[รีวิว] kept the old colour [อนุมัติ]', '--status', 'done', '--session', 'sess-t']);
+  assert.match(file(), /^status: done$/m);
+});
+
 test('thread --waiting stamps waiting_at to the millisecond each time, the same words too; other edits leave it', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);
