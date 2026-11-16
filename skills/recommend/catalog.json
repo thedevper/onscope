@@ -353,6 +353,17 @@
       "install": { "skills": ["skills/productivity/teach"] },
       "triggers": { "topics": ["teach me", "learn a topic", "tutor", "quiz me", "สอนหน่อย"] },
       "why": "Goes past the persona skill's teacher preset when you want to learn a subject over many sessions."
+    },
+    {
+      "name": "exa",
+      "for": "Exa web search, page reading and multi-step deep research, used by the research skill when present",
+      "source": "https://github.com/exa-labs/exa-mcp-server",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/exa-labs/exa-mcp-server: MIT",
+      "scope": "user",
+      "install": { "plugin": "exa@claude-plugins-official" },
+      "triggers": { "topics": ["research", "deep research", "หาข้อมูล", "competitor analysis", "literature review"] },
+      "why": "Rule 6b research; the plugin needs one browser sign-in to Exa, and the free monthly credit covers light use. Privacy: Exa trains on query data (zero retention is Enterprise only), so the research skill sends it public words only, never a client, project or person's name or code; agent_run past the free credit costs money."
     }
   ]
 }

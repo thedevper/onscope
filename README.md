@@ -110,6 +110,7 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [mattpocock-grilling](https://github.com/mattpocock/skills) (MIT, everywhere): Interviews you, one round of numbered questions at a time, until a plan has no open decision (grill-me and grilling).
 - [mattpocock-retro](https://github.com/mattpocock/skills) (MIT, everywhere): Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls).
 - [mattpocock-teach](https://github.com/mattpocock/skills) (MIT, everywhere): Stateful tutoring: a mission, resources, learning records and short HTML lessons.
+- [exa](https://github.com/exa-labs/exa-mcp-server) (MIT, everywhere): Exa web search, page reading and multi-step deep research, used by the research skill when present.
 <!-- recommend:end -->
 
 ## Development

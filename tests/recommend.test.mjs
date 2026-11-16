@@ -55,6 +55,18 @@ test('catalog: every entry has name, purpose, source, licence verified with a da
   for (const want of ['rodu', 'frontend-design', 'context7', 'golang-samber']) assert.ok(names.has(want), want);
 });
 
+test('catalog: the exa plugin is offered for research topics and carries its privacy note', () => {
+  const exa = catalog.items.find((i) => i.name === 'exa');
+  assert.ok(exa, 'exa entry');
+  assert.equal(exa.install.plugin, 'exa@claude-plugins-official');
+  assert.equal(exa.source, 'https://github.com/exa-labs/exa-mcp-server');
+  assert.equal(exa.licence, 'MIT');
+  assert.equal(exa.scope, 'user');
+  for (const t of ['research', 'deep research', 'หาข้อมูล', 'competitor analysis', 'literature review']) assert.ok(exa.triggers.topics.includes(t), t);
+  assert.match(exa.why, /trains on query data/);
+  assert.match(exa.why, /never a client, project or person's name or code/);
+});
+
 test('command prints an unmodified install from the source and runs nothing', () => {
   const { config, rec } = sandbox();
   for (const n of ['golang-samber', 'rodu']) assert.equal(rec('answer', n, 'yes', '--global').code, 0);
