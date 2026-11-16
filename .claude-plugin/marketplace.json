@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, plus rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, dev-web, dev-backend, dev-ops), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
