@@ -14,6 +14,11 @@
       "description": "QA for web apps against the requirements, not the code: Playwright regression, screenshot and accessibility checks at mobile and desktop sizes, exploratory testing, one PR comment that never blocks."
     },
     {
+      "name": "dev-web",
+      "source": "./plugins/dev-web",
+      "description": "Builds the browser side of web apps from the acceptance criteria qa-web tests against: test first, one vertical slice at a time, fixes qa-web's bug reports, finishes on the repo's own lint, typecheck, build and tests."
+    },
+    {
       "name": "rodu",
       "source": { "source": "github", "repo": "thedevper/rodu" },
       "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."

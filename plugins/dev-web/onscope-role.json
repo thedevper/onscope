@@ -1,0 +1,28 @@
+{
+  "$comment": "dev-web's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role dev-web; dev-web itself never reads it.",
+  "role": "dev-web",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "dev-web"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/build.mjs check",
+    "pass": "it exits 0 with failed 0: every lint, typecheck, build and test script the repo's package.json has passed on the PR head",
+    "blocks": true,
+    "onFail": "fix the code the failing step's tail points to and run it again; the scripts, their configs and the tests stay as strict as you found them"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "SEO: does every new or changed page have its own title and meta description, one h1, a canonical URL where the same content has two addresses, and its content in the server-rendered HTML (not only after client JavaScript)?",
+      "Page speed and Core Web Vitals: does the change keep LCP at 2.5 s or less, INP at 200 ms or less and CLS at 0.1 or less, with images sized (width and height), the largest image never lazy and given fetchpriority high, the rest lazy below the first screen, no new render-blocking script and no large library added to the client bundle?",
+      "Accessibility: under WCAG 2.2 AA, do new controls use native elements with a visible label or name, work by keyboard with a visible focus ring that a sticky header never hides, have tap targets of at least 24 by 24 px, meet AA contrast, and show form errors as text next to their field, announced?",
+      "Input and data from the API: is input from the user validated in the browser before it is sent (required fields, formats, lengths, the error next to its field, one submit per click), and does every page that fetches data show a loading, an empty and an error state instead of a blank or a crash?",
+      "Secrets in the client bundle: is there no secret in client code: no key, token or database URL in a NEXT_PUBLIC_, VITE_ or PUBLIC_ variable, a client component, the built JavaScript, a committed .env or a log line, with every secret read only on the server?"
+    ]
+  }
+}
