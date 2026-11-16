@@ -723,13 +723,20 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
 // window (skills/master/scripts/terminal.mjs open). cmux takes commands only from processes it started, so a master
 // in cmux's local-tmux is refused. The window opens only when cmux answered and refused: a run cut off by its
 // timeout may still open the workspace, and a second one would run the same session twice. `why`: cmux's first line.
-async function openView($: EngineInterface, dir: string, line: string): Promise<{ opened?: 'cmux' | 'terminal'; why: string }> {
-  const r = await $.process.run(['cmux', 'new-workspace', '--cwd', dir, '--command', line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined)
-  if (r?.exitCode === 0) return { opened: 'cmux', why: '' }
+// close (เปิด session): the view goes when `line` ends. cmux types the line into the login shell and closes the
+// workspace when that shell exits, so `; exit` is added; Terminal.app leaves the window open on its default profile
+// (shellExitAction unset, measured 2026-11-16), so terminal.mjs --close adds it and closes the window. `ref`: cmux's workspace:N.
+async function openView($: EngineInterface, dir: string, line: string, close = false): Promise<{ opened?: 'cmux' | 'terminal'; why: string; ref?: string }> {
+  const r = await $.process.run(['cmux', 'new-workspace', '--cwd', dir, '--command', close ? `${line}; exit` : line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined)
+  if (r?.exitCode === 0) return { opened: 'cmux', why: '', ref: r.stdout.match(/\bworkspace:\d+\b/)?.[0] }
   const why = clean(r?.stderr || r?.stdout || '').trim().split('\n')[0]?.slice(0, 120) ?? ''
-  const window = r !== undefined && (await runScript($, 'terminal.mjs', ['open', dir, line], 20_000))?.exitCode === 0
+  const window = r !== undefined && (await runScript($, 'terminal.mjs', ['open', dir, line, ...(close ? ['--close'] : [])], 20_000))?.exitCode === 0
   return { opened: window ? 'terminal' : undefined, why }
 }
+// The cmux workspaces เปิด session opened, per worker: ปิด worker closes them (cmux close-workspace --force: cmux asks
+// for --force while a process runs there, the attach the pane opened). One its attach already left has closed
+// itself; closing it again only fails. Kept for this load of the pane.
+const views = new Map<string, string[]>()
 
 // How a send ended: sent (the worker was woken with it), or not delivered: unreached (no background session to wake,
 // or its wake failed), busy (not idle: the answer is held until it is), open (the owner has its session open in a
@@ -755,7 +762,7 @@ function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = f
 // --session-id and --settings make every wake fork a copy, spike). One wake per session at a time: a second press
 // meanwhile is held as busy. focus opens `claude attach <job>` in a new cmux workspace, else a Terminal window, for
 // the owner to watch; a stopped worker has nothing to attach to.
-type Target = { send: (text: string, stopShell?: boolean) => Promise<WakeOutcome>; focus: () => Promise<boolean> }
+type Target = { send: (text: string, stopShell?: boolean) => Promise<WakeOutcome>; focus: (worker: string) => Promise<boolean> }
 const targetAt = ($: EngineInterface, at: Where | undefined): Target | undefined => (at ? bgTarget($, at.bg, at.cwd, at.job) : undefined)
 const waking = new Set<string>()
 // Why an answer is kept (queued), in the toast at the press and on its question alike. shell: its session's turn has
@@ -816,16 +823,18 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         waking.delete(session)
       }
     },
-    focus: async () => {
+    focus: async worker => {
       const claude = await findTool($, 'claude')
       if (!claude || !job) return false
-      return Boolean((await openView($, absDir(cwd) ?? '/', `${quote(claude)} attach ${quote(job)}`)).opened)
+      const { opened, ref } = await openView($, absDir(cwd) ?? '/', `${quote(claude)} attach ${quote(job)}`, true)
+      if (ref) views.set(worker, [...(views.get(worker) ?? []), ref])
+      return Boolean(opened)
     },
   }
 }
 
 async function focusWorker($: EngineInterface, worker: string): Promise<boolean> {
-  return (await targetAt($, await locateWorker($, worker))?.focus()) ?? false
+  return (await targetAt($, await locateWorker($, worker))?.focus(worker)) ?? false
 }
 
 // Every toast is logged too: it is what the owner was told.
@@ -1353,7 +1362,7 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
   const { where: at, adopted, agent } = await findWorker($, worker)
   if (at) {
-    if (await targetAt($, at)!.focus()) return
+    if (await targetAt($, at)!.focus(worker)) return
     return void toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach) ${worker} อาจหยุดพักอยู่: จะตื่นเองเมื่อมีคำตอบ`)
   }
   // An adopted worker is the owner's own session, under its own name (or id): the pane never opens it.
@@ -1606,7 +1615,7 @@ async function bindWorker($: EngineInterface, worker: string) {
 }
 
 // ปิด worker: stops a background worker's session, then takes it out of workers.json and removes its marker
-// (worker.mjs --end). Found before the end: the registry names it. An adopted worker and an old terminal worker (no
+// (worker.mjs --end), then closes the cmux workspaces its เปิด session opened. Found before the end: the registry names it. An adopted worker and an old terminal worker (no
 // kind bg) are only taken out: an adopted session stays open as the owner's own, an old one's tab is the owner's to close.
 // Pressed by the owner only, from the ว่าง box, once the worker's thread is done.
 async function endWorker($: EngineInterface, worker: string) {
@@ -1625,6 +1634,8 @@ async function endWorker($: EngineInterface, worker: string) {
     if (why === undefined) {
       const r = await runScript($, 'worker.mjs', ['--end', worker], 10_000)
       if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
+      for (const ref of views.get(worker) ?? []) await $.process.run(['cmux', 'close-workspace', '--workspace', ref, '--force'], { timeoutMs: 5_000 }).catch(() => undefined)
+      views.delete(worker)
     }
     lastMessages.delete(worker)
     $.ui.invalidate('ui.render')

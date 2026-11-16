@@ -274,7 +274,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
-    if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: 'OK', stderr: '' } } as never
+    if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: e.argv[1] === 'new-workspace' ? 'OK workspace:7\n' : 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
       const f = files[e.argv.at(-1) ?? '']
       // -m 1: the first match only; else every one, a line each.
@@ -5155,7 +5155,46 @@ test('a worker resumed under a new session id is opened to watch by its live job
   await ui.press({ key: 'open-worker-3' })
   await ui.unmount()
   const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
-  expect(argv[argv.indexOf('--command') + 1]).toMatch(/ attach 'a9'$/)
+  expect(argv[argv.indexOf('--command') + 1]).toMatch(/ attach 'a9'; exit$/)
+})
+
+// เปิด session's view goes when attach ends: its line ends with `; exit` (cmux closes a workspace whose shell exits),
+// and a Terminal window is opened with --close (Terminal's default profile leaves a dead window). ปิด worker closes
+// the cmux workspaces it opened, by the ref cmux printed, and only once the worker is stopped and out of the registry.
+test('เปิด session in cmux exits with attach, and ปิด worker closes that workspace', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], IDLE_W3], cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  const argv = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []
+  expect(argv[argv.indexOf('--command') + 1]).toBe("'/usr/local/bin/claude' attach 'a2'; exit")
+  expect(w.runs.some(r => r[1] === 'close-workspace')).toBe(false)
+  await ui.press({ key: 'end-worker-3' })
+  await ui.unmount()
+  const close = w.runs.findIndex(r => r[0] === 'cmux' && r[1] === 'close-workspace')
+  expect(w.runs[close]).toEqual(['cmux', 'close-workspace', '--workspace', 'workspace:7', '--force'])
+  expect(close).toBeGreaterThan(w.runs.findIndex(r => r[0] === 'node' && r.includes('--end')))
+})
+
+test('ปิด worker that could not stop the worker closes no workspace', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], AGENTS[1]], cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.press({ key: 'end-worker-3' })
+  await ui.unmount()
+  expect(w.toasts.at(-1)).toMatch(/ยังไม่ปิด worker-3/)
+  expect(w.runs.some(r => r[1] === 'close-workspace')).toBe(false)
+})
+
+test('เปิด session refused by cmux opens a Terminal window that closes itself when attach ends', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], IDLE_W3], termOpen: 0 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  const open = w.runs.find(r => r[0] === 'node' && r[2] === 'open') ?? []
+  expect(open.slice(3)).toEqual(['/work/shop-demo-web-workers/worker-3', "'/usr/local/bin/claude' attach 'a2'", '--close'])
 })
 
 test('a report from a worker resumed under a new session id is kept: its pid is checked against its live session', async ($, on) => {
