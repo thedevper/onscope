@@ -3,8 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
-import { paneHolds, selfRespawn } from '../skills/master/scripts/restart.mjs';
-import { run, tempDir } from './helpers.mjs';
+import { spawnSync } from 'node:child_process';
+import { endOld, masterProcess, paneHolds, selfRespawn } from '../skills/master/scripts/restart.mjs';
+import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
 const SURF = '0F0F0F0F-0000-0000-0000-000000000000';
@@ -17,6 +18,17 @@ function claudeIn(name) {
   return dir;
 }
 const CLAUDE_DIR = claudeIn('claude bin');
+// The master's own claude, as masterProcess reads it.
+const OLD = { pid: 4242, start: 'Mon Nov 16 10:00:00 2026' };
+// restart.mjs run as the master's Bash tool runs it: under a process whose command line is claude (a /bin/sh given
+// argv[0] claude by bash's exec -a). With `idle` that claude lives on after restart.mjs ends and lives through
+// SIGHUP, as a master did when respawn-pane -k hung its pane up (2026-11-15); it ends only when something ends it.
+function underClaude(args, env, { idle = false } = {}) {
+  if (!env.HOME) throw new Error('tests must pass a temp HOME');
+  const body = idle ? 'trap "" HUP; "$@"; while :; do sleep 1; done' : '"$@"; exit $?';
+  const r = spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '${body}' sh "$@"`, 'bash', process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), ...args], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 20000 });
+  return { code: r.status, signal: r.signal, stdout: r.stdout, error: r.error };
+}
 function masterEnv(extra = {}) {
   const data = tempDir();
   writeFileSync(join(data, 'master-settings.json'), '{}');
@@ -27,12 +39,12 @@ function masterEnv(extra = {}) {
 test('a fresh restart respawns the pane with the same name, settings, mode and model, and no --resume', () => {
   const env = masterEnv();
   const argv = ['claude', '--dangerously-skip-permissions', '--settings', '/x', '--model', 'opus[1m]', '--name', 'onscope-master'];
-  const { args, error } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID']);
+  const { args, error } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID'], { old: OLD });
   assert.equal(error, undefined);
   const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
   const clear = 'env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID';
   const line = `${clear} PATH='${env.PATH}' ${masterStartLine(file, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude: join(CLAUDE_DIR, 'claude') })}`;
-  assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${line}; exec '/opt/homebrew/bin/fish' -l`]);
+  assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${endOld(OLD)}; ${line}; exec '/opt/homebrew/bin/fish' -l`]);
   assert.match(line, new RegExp(` --settings '${file}' --name onscope-master$`));
   assert.ok(!line.includes('--resume') && !line.includes(SID), 'a new session: neither --resume nor the old id');
 });
@@ -40,24 +52,19 @@ test('a fresh restart respawns the pane with the same name, settings, mode and m
 test('--resume-same respawns its own tmux pane with its id, name, mode and model, then a shell', () => {
   const env = masterEnv();
   const argv = ['claude', '--dangerously-skip-permissions', '--settings', '/x', '--model', 'opus[1m]', '--name', 'onscope-master'];
-  const { args, error, note } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID'], { resume: true });
+  const { args, error } = selfRespawn(env, argv, ['PATH', 'CMUX_PANEL_ID', 'CMUX_SOCKET_PATH', 'CMUX_SURFACE_ID'], { resume: true, old: OLD });
   assert.equal(error, undefined);
-  assert.equal(note, '');
   const file = join(env.ONSCOPE_MASTER, 'master-settings.json');
   // The pane gets tmux's environment: another session's id and cmux ids are cleared, cmux's socket is kept.
   const clear = 'env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID';
   // The master's own PATH goes into the line: the tmux server's may have no node for `node worker.mjs`.
   const line = `${clear} PATH='${env.PATH}' ${masterStartLine(file, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude: join(CLAUDE_DIR, 'claude'), resume: SID })}`;
-  assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${line}; exec '/opt/homebrew/bin/fish' -l`]);
+  assert.deepEqual(args, ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj', `${endOld(OLD)}; ${line}; exec '/opt/homebrew/bin/fish' -l`]);
   assert.match(line, new RegExp(`^${clear} PATH='[^']*' '${CLAUDE_DIR}/claude' --dangerously-skip-permissions --model 'opus\\[1m\\]' --strict-mcp-config .* --settings '${file}' --resume '${SID}' --name onscope-master$`));
   assert.ok(!args.join(' ').includes(SURF), 'no cmux id is used');
-  assert.match(selfRespawn(env, ['claude', '--model=sonnet']).args.at(-1), / '--model=sonnet' --strict-mcp-config /);
+  assert.match(selfRespawn(env, ['claude', '--model=sonnet'], [], { old: OLD }).args.at(-1), / '--model=sonnet' --strict-mcp-config /);
   // A SHELL that is not an absolute path: /bin/sh keeps the pane.
-  assert.match(selfRespawn(masterEnv({ SHELL: 'fish' }), ['claude']).args.at(-1), /; exec '\/bin\/sh' -l$/);
-  // No command line found (a claude path with a space): it still restarts, in the settings' default mode, and says so.
-  const blind = selfRespawn(env, []);
-  assert.ok(blind.args);
-  assert.match(blind.note, /comes back in the master settings' default mode/);
+  assert.match(selfRespawn(masterEnv({ SHELL: 'fish' }), ['claude'], [], { old: OLD }).args.at(-1), /; exec '\/bin\/sh' -l$/);
 });
 
 test('the master does not restart itself outside tmux, outside a master, or without its id or settings', () => {
@@ -90,6 +97,44 @@ test('the pane holds this process only when its first process is this one or an 
   assert.equal(paneHolds(tmux('', 1), '%4', parentOf, 50), false, 'no such pane');
 });
 
+test('the old master is found as the nearest claude above this script, and ended only while its start time holds', () => {
+  const table = { 50: '40 /bin/zsh -c node restart.mjs', 40: '30 claude --dangerously-skip-permissions --continue', 30: '1 -fish' };
+  const ps = (args) => (args.includes('lstart=') ? 'Mon Nov 16  9:05:00 2026\n' : `${table[args.at(-1)] ?? ''}\n`);
+  assert.deepEqual(masterProcess(ps, 50), { pid: 40, start: 'Mon Nov 16  9:05:00 2026', argv: ['claude', '--dangerously-skip-permissions', '--continue'] });
+  assert.equal(masterProcess((args) => (args.includes('lstart=') ? 'x\n' : '1 node x\n'), 50), undefined, 'no claude above it');
+  assert.match(selfRespawn(masterEnv(), ['claude']).error ?? '', /claude process was not found.*type in its tab: env -u /, 'no old master to end: it refuses with the manual line');
+  for (const bad of [undefined, { pid: 1, start: 'Mon' }, { pid: 7.5, start: 'Mon' }, { pid: 40, start: '' }, { pid: 40, start: "Mon'; rm x" }, { pid: 40, start: 'a$(b)' }]) assert.equal(endOld(bad), '', JSON.stringify(bad));
+  // The start time is matched with its spaces normalised, and the script carries no quote or backslash for fish.
+  const step = endOld({ pid: 40, start: 'Mon Nov 16  9:05:00 2026' });
+  assert.match(step, /^\/bin\/sh -c '.*\[ "\$\*" = "Mon Nov 16 9:05:00 2026" \] \|\| exit 0; kill -TERM 40 .*kill -0 40 2>\/dev\/null && kill -KILL 40; exit 0'$/);
+  assert.ok(!/\\/.test(step) && step.split("'").length === 3, step);
+  // A live process of another start time (a reused pid) is left alone; its own start time ends it.
+  const sleeper = spawnSync('/bin/sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' });
+  const pid = Number(sleeper.stdout.trim());
+  const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout;
+  const alive = () => spawnSync('kill', ['-0', String(pid)]).status === 0;
+  spawnSync('/bin/sh', ['-c', endOld({ pid, start: 'Thu Jan  1 00:00:00 1970' })]);
+  assert.ok(alive(), 'another start time: not ended');
+  // Read as masterProcess reads it, run in a pane whose TZ differs (the pane gets tmux's environment).
+  spawnSync('/bin/sh', ['-c', endOld({ pid, start })], { env: { ...process.env, TZ: 'Asia/Bangkok' } });
+  assert.ok(!alive(), 'its own start time: ended');
+});
+
+test('restart.mjs --self ends the old master in the respawned pane even when it lives through the hang-up', () => {
+  // The failing shape: tmux hangs the pane up (SIGHUP to the old claude, which ignores it), the tool call running
+  // restart.mjs dies, and the respawned pane runs its line. A fake tmux does those three in that order. Before the
+  // fix the old claude stayed up beside the new master (here: until the 20 s timeout); now the line ends it first.
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\nold=$(ps -o ppid= -p $PPID | tr -d ' ')\nkill -HUP $old\nkill $PPID\nexec /bin/sh -c "$7" >/dev/null 2>&1\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...masterEnv({ SHELL: '/bin/true' }), HOME: dir, ONSCOPE_TMUX: fake };
+  const r = underClaude(['--self', '--resume-same'], env, { idle: true });
+  assert.equal(r.error?.code, undefined, 'the old claude was ended, not left running until the timeout');
+  assert.equal(r.signal, 'SIGTERM', 'ended by the respawned line');
+  assert.match(readFileSync(join(dir, 'args'), 'utf8'), /^\/bin\/sh -c 'set -- .*kill -TERM \d+ .*'; env -u CLAUDE_CODE_SESSION_ID /m);
+});
+
 test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses or is not in tmux', () => {
   const dir = tempDir();
   const fake = join(dir, 'tmux');
@@ -100,26 +145,26 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   chmodSync(fake, 0o755);
   const env = { ...masterEnv(), HOME: dir, ONSCOPE_TMUX: fake };
   const same = ['--self', '--resume-same'];
-  const r = run('skills/master/scripts/restart.mjs', { args: same, env });
-  assert.equal(r.code, null, 'ended by tmux');
+  const r = underClaude(same, env);
+  assert.equal(r.code, 143, 'restart.mjs ended by tmux (SIGTERM)');
   assert.match(r.stdout, /^onscope-master: restarting; this turn ends here: tmux 'respawn-pane' '-k' '-t' '%4'/);
   const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
   assert.deepEqual(args.slice(0, 6), ['respawn-pane', '-k', '-t', '%4', '-c', '/work/proj']);
   assert.match(args[6], / --resume '6f1c2d3e-0000-4000-8000-00000000abcd' --name onscope-master; exec /);
-  assert.match(args[6], /^env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID -u CMUX_TAB_ID PATH='[^']*' '/);
+  assert.match(args[6], /^\/bin\/sh -c '[^']*'; env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_PANEL_ID -u CMUX_SURFACE_ID -u CMUX_TAB_ID PATH='[^']*' '/);
   assert.ok(!existsSync(join(env.ONSCOPE_MASTER, 'master-handoff.json')), '--resume-same leaves no handoff');
-  const refused = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, FAKE_REFUSE: '1' } });
+  const refused = underClaude(same, { ...env, FAKE_REFUSE: '1' });
   assert.equal(refused.code, 1);
   assert.match(refused.stdout, /failed: tmux refused: can't find pane: %4/);
-  const dry = run('skills/master/scripts/restart.mjs', { args: [...same, '--dry-run'], env: { ...env, FAKE_REFUSE: '1' } });
+  const dry = underClaude([...same, '--dry-run'], { ...env, FAKE_REFUSE: '1' });
   assert.equal(dry.code, 0);
   assert.match(dry.stdout, /^onscope-master: would run tmux 'respawn-pane'/);
-  const out = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, TMUX: '' } });
+  const out = underClaude(same, { ...env, TMUX: '' });
   assert.equal(out.code, 1);
   assert.match(out.stdout, /^onscope-master: skipped: the master is not in tmux; to restart it, quit it and type in its tab: /);
   // TMUX_PANE leaked in from another pane: nothing is respawned.
   rmSync(join(dir, 'args'));
-  const leaked = run('skills/master/scripts/restart.mjs', { args: same, env: { ...env, FAKE_PANE_PID: '999999' } });
+  const leaked = underClaude(same, { ...env, FAKE_PANE_PID: '999999' });
   assert.equal(leaked.code, 1);
   assert.match(leaked.stdout, /^onscope-master: skipped: tmux pane %4 does not run this master/);
   assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
@@ -137,7 +182,7 @@ test('restart.mjs --self starts a fresh master only once its handoff is in a thr
   const at = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   const thread = (owner, note = `- ${at(new Date())} ${owner}: handoff: running: worker a`) => writeFileSync(join(threads, 'main.md'), `---\nid: thread:main\ndomain: work\nowner: ${owner}\n---\n# main\n## Next\n- handoff\n\n## Notes\n${note}\n`);
   const handoff = join(env.ONSCOPE_MASTER, 'master-handoff.json');
-  const restart = (args, extra = {}) => run('skills/master/scripts/restart.mjs', { args: ['--self', ...args], env: { ...env, ...extra } });
+  const restart = (args, extra = {}) => underClaude(['--self', ...args], { ...env, ...extra });
   // No --thread, an unknown thread, another session's thread, a stale one: nothing respawns, and it says how.
   thread('aaaa0000-other');
   assert.match(restart([]).stdout, /^onscope-master: skipped: a fresh restart needs --thread .*or restart with --resume-same/);
@@ -163,7 +208,7 @@ test('restart.mjs --self starts a fresh master only once its handoff is in a thr
   assert.match(restart(['--thread', 'thread:main', '--dry-run']).stdout, /note: a fresh session \(new id\); it reads its handoff in thread:main/);
   assert.ok(!existsSync(handoff), 'a dry run records nothing');
   const r = restart(['--thread', 'main']);
-  assert.equal(r.code, null, 'ended by tmux');
+  assert.equal(r.code, 143, 'restart.mjs ended by tmux (SIGTERM)');
   const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
   assert.match(args[6], / --name onscope-master; exec /);
   assert.ok(!args[6].includes('--resume'), 'a new session');

@@ -13,7 +13,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
-import { claudeArgv } from '../../../scripts/lib/caller.mjs';
+import { splitCommand } from '../../../scripts/lib/caller.mjs';
 import { MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { configDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
@@ -35,10 +35,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID and every CMUX_* but CMUX_SOCKET_PATH, from the master's
 // environment or tmux's (respawn-pane -e can only set a variable, never unset one; `env -u` is in BSD and
 // GNU env). The trade-off: that claude is not cmux's shim, so cmux's own status and notification
-// hooks are not added in that pane. Returns { args } for tmux, the start line and a `note` for the owner,
+// hooks are not added in that pane. Returns { args } for tmux and the start line,
 // or { error } (with the line to start it by hand when there is one). The caller still checks that the pane
 // holds this process (paneHolds): TMUX_PANE can leak in from elsewhere too.
-export function selfRespawn(env, argv, tmuxNames = [], { resume = false } = {}) {
+// `old` is the master's own claude ({ pid, start }, masterProcess): the pane ends it before the new one starts.
+// respawn-pane -k only hangs the pane up, and a claude that lives through SIGHUP stayed on, idle beside the new
+// master and still holding its thread, while its tool call (this script) was the one killed (2026-11-15).
+export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } = {}) {
   const sid = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || '';
   if (!env.ONSCOPE_MASTER) return { error: 'this is not a master session' };
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown" };
@@ -52,8 +55,6 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false } = {}) 
   } catch (err) {
     return { error: err.message };
   }
-  // No command line found (ps gave none, or no claude ancestor within its hops): the settings' default mode.
-  const note = argv.length ? '' : "its command line was not found, so it comes back in the master settings' default mode";
   const clear = [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...[...Object.keys(env), ...tmuxNames].filter((n) => /^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH').sort()])];
   // `manual`, the line the owner types when tmux cannot respawn the pane, always resumes: no handoff record goes
   // with a line typed by hand, so a fresh session there would start with nothing of the old one.
@@ -68,8 +69,42 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false } = {}) 
     return { error: err.message };
   }
   if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) return { error: `the master is not in tmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
-  return { line, manual, note, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${line}; exec ${quote(shell)} -l`] };
+  const end = endOld(old);
+  if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+  return { line, manual, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${end}; ${line}; exec ${quote(shell)} -l`] };
 }
+
+// The step that ends the old master in the respawned pane, or '' when `old` is not a pid with a start time. Only
+// that process: the pid must still have the start time read before the respawn (ps lstart, words joined by one
+// space, read with LC_ALL=C TZ=UTC0 both times: the pane gets tmux's environment, whose TZ may differ from the
+// master's), so a pid reused meanwhile is left alone. SIGTERM, then SIGKILL if it still runs after 5 seconds. Run by
+// /bin/sh: the line itself may be read by fish (tmux's default-shell), which has no while or $((…)); the script
+// holds no single quote and no backslash, so one pair of single quotes carries it through either shell.
+export function endOld(old) {
+  const start = String(old?.start ?? '').trim().split(/\s+/).join(' ');
+  if (!Number.isInteger(old?.pid) || old.pid <= 1 || !/^[A-Za-z0-9: ]+$/.test(start)) return '';
+  const p = old.pid;
+  return `/bin/sh -c ${quote(`set -- $(LC_ALL=C TZ=UTC0 ps -o lstart= -p ${p}); [ "$*" = "${start}" ] || exit 0; kill -TERM ${p} 2>/dev/null; n=0; while [ $n -lt 50 ] && kill -0 ${p} 2>/dev/null; do sleep 0.1; n=$((n+1)); done; kill -0 ${p} 2>/dev/null && kill -KILL ${p}; exit 0`)}`;
+}
+
+// The master's own claude: the nearest ancestor of this script whose command line is claude (as claudeArgv reads
+// it), with that command line (`argv`) and its start time (read as endOld reads it back), so the line that
+// restarts it and the process it ends are one. `ps` runs ps with the given arguments and returns its stdout (a test
+// seam). Undefined when none is found within 12 hops.
+export function masterProcess(ps = psOut, pid = process.ppid) {
+  for (let hop = 0; hop < 12 && pid > 1; hop++) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(ps(['-ww', '-o', 'ppid=', '-o', 'command=', '-p', String(pid)]).trim());
+    if (!m) return undefined;
+    const argv = splitCommand(m[2]);
+    if (argv) {
+      const start = ps(['-o', 'lstart=', '-p', String(pid)]).trim();
+      return start ? { pid, start, argv } : undefined;
+    }
+    pid = Number(m[1]);
+  }
+  return undefined;
+}
+const psOut = (args) => spawnSync('ps', args, { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout ?? '';
 // The handoff of a fresh restart: thread `name` of any domain (thread ids are one namespace across them), owned in
 // the map by this session (`sid`), with a `handoff:` note this session wrote in the last 30 minutes (map.mjs writes
 // notes as `- <date> <time> <session>: <text>`, local time), so the note the master skill asks for is there before
@@ -134,7 +169,8 @@ export function refreshSettings(env, dry, worker = installedWorker()) {
 }
 
 // Whether tmux pane `pane` runs this process: its first process (#{pane_pid}) is this one or an ancestor.
-// `tmux` runs tmux with the given arguments; `parentOf` gives a pid's parent pid.
+// `tmux` runs tmux with the given arguments; `parentOf` gives a pid's parent pid. The pane is looked up on the
+// server TMUX names; a pane of the same id on another server has another first process, so it is refused too.
 export function paneHolds(tmux, pane, parentOf, pid = process.pid) {
   const r = tmux(['display-message', '-p', '-t', pane, '#{pane_pid}']);
   const panePid = r.status === 0 ? Number(String(r.stdout).trim()) : NaN;
@@ -154,13 +190,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
   const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => (tmux(['show-environment', ...a]).stdout ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean));
   const fresh = !o['resume-same'];
-  const r = selfRespawn(process.env, claudeArgv(), names, { resume: !fresh });
+  const master = masterProcess();
+  const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master });
   const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
   if (r.error || h.error) {
     process.stdout.write(`${MASTER_NAME}: skipped: ${r.error || h.error}\n`);
     process.exit(1);
   }
-  const parentOf = (pid) => Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim()) || 0;
+  const parentOf = (pid) => Number(psOut(['-o', 'ppid=', '-p', String(pid)]).trim()) || 0;
   if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
     process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.manual}\n`);
     process.exit(1);
@@ -181,7 +218,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   // Where the fresh master finds its handoff: master-start.mjs reads it once (docs/formats.md, master-handoff.json).
   const handoff = join(process.env.ONSCOPE_MASTER, 'master-handoff.json');
   if (fresh && !o['dry-run']) writeJsonAtomic(handoff, { from: r.sid, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
-  const notes = [r.note, refreshed, fresh ? `a fresh session (new id); it reads its handoff in ${h.thread}` : ''].filter(Boolean);
+  const notes = [refreshed, fresh ? `a fresh session (new id); it reads its handoff in ${h.thread}` : ''].filter(Boolean);
   process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
   if (o['dry-run']) process.exit(0);
   const t = tmux(r.args);
