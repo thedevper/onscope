@@ -49,11 +49,16 @@ Commit all of them. Run output goes to `.qa-web/`, which is git-ignored.
 
 Screenshot baselines are specific to an OS and a browser. Make them on the machine or CI image that runs QA.
 
+## With onscope
+
+qa-web works alone. With onscope installed too, an onscope master can start a QA worker with `--role qa-web`: [onscope-role.json](onscope-role.json) declares what that worker's brief gets (the QA rules in [onscope-role.md](onscope-role.md), the whole-site run on the PR head as a report-only done-check, and review questions). Without onscope the two files are never read.
+
 ## Files
 
 - [formats.md](formats.md): the requirements file (`qa/requirements.md`) and the bug report (`qa/bugs/BUG-<n>-<slug>.md`).
 - `skills/qa-web/SKILL.md`: the QA flow.
 - `agents/`: the exploratory tester and the requirements reviewer.
+- `onscope-role.json`, `onscope-role.md`: the onscope role file and its rules, read only by onscope.
 - `scripts/qa.mjs`: the mechanical steps (`requirements`, `bugs`, `init`, `target`, `run`, `report`). It uses only Node's standard library plus the repo's Playwright.
 
 ## License

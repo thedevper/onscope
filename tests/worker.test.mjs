@@ -2986,3 +2986,194 @@ test('the master is told to relay every approval in its chat with --pending and 
   assert.match(rule, /worker\.mjs --pending/);
   assert.match(rule, /Never send the owner to a worker's session to approve/);
 });
+
+// --role (0.4.0): a role plugin's connection points, read from its onscope-role.json (docs/formats.md, Role file).
+const QA_WEB = join(ROOT, 'plugins', 'qa-web');
+const rolePlugins = (s, record, settings) => {
+  mkdirSync(join(s.cfg, 'plugins'), { recursive: true });
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: record }));
+  if (settings) writeFileSync(join(s.cfg, 'settings.json'), JSON.stringify(settings));
+};
+const qaWeb = (s, settings) => rolePlugins(s, { 'qa-web@onscope': [{ scope: 'user', installPath: QA_WEB, version: '0.1.0' }] }, settings);
+// A role plugin of the test's own, with the given role file.
+const fakeRole = (s, id, file) => {
+  const dir = join(s.home, 'plugin-cache', id);
+  mkdirSync(join(dir, 'skills', 'probe'), { recursive: true });
+  writeFileSync(join(dir, 'skills', 'probe', 'SKILL.md'), '---\nname: probe\n---\n');
+  writeFileSync(join(dir, 'rules.md'), 'Probe rule: say PROBE-RULE.\n');
+  writeFileSync(join(dir, 'onscope-role.json'), JSON.stringify(file));
+  return { [id]: [{ scope: 'user', installPath: dir, version: '9.9.9' }] };
+};
+const roleStart = (s, name, role, extra = []) => {
+  const res = start(s, name, ['--role', role, '--dry-run', ...extra]);
+  return { ...res, out: res.code === 0 ? JSON.parse(res.stdout) : null };
+};
+const reEscape = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('--role qa-web: the brief carries its skill and rules (point 1), its report-only done-check (point 2) and its review questions (point 3)', () => {
+  const s = setup();
+  qaWeb(s);
+  const { code, stderr, out } = roleStart(s, 'qa-one', 'qa-web');
+  assert.equal(code, 0, stderr);
+  const { brief, entry, role } = out;
+  // 1: its skill, as plugin:skill, and the rules file's text as written.
+  assert.match(brief, /^\*\*Role: qa-web\*\* \(from the qa-web plugin 0\.1\.0\)\. Use its skills: qa-web:qa-web\.$/m);
+  const rules = readFileSync(join(QA_WEB, 'onscope-role.md'), 'utf8').trim();
+  assert.ok(brief.includes(rules), 'the rules file is in the brief as written');
+  // 2: the whole-site run on the PR head, with the plugin's own path, and report-only.
+  const done = brief.split('\n').find((l) => l.startsWith('**Role done-check (qa-web):**'));
+  assert.ok(done, brief);
+  assert.ok(done.includes(`node '${QA_WEB}'/scripts/qa.mjs run --pr <PR>`), done);
+  assert.match(done, /gh pr comment <PR> --body-file \.qa-web\/comment\.md/);
+  assert.match(done, /report-only: a failure never holds the PR, the merge or your report/);
+  // 3: every question of the role file, numbered, for the lens's role lens.
+  const review = brief.split('\n').find((l) => l.startsWith('**Role review questions (qa-web):**'));
+  assert.ok(review, brief);
+  const qs = JSON.parse(readFileSync(join(QA_WEB, 'onscope-role.json'), 'utf8')).review.questions;
+  qs.forEach((q, i) => assert.ok(review.includes(`${i + 1}. ${q}`), `question ${i + 1}`));
+  assert.match(review, /its `role` lens/);
+  // The role is recorded, so --rebrief reads it again; nothing is left unfilled.
+  assert.equal(entry.role, 'qa-web');
+  assert.deepEqual(role, { name: 'qa-web', plugin: 'qa-web', version: '0.1.0', points: ['brief', 'doneCheck', 'review'], notes: [] });
+  assert.doesNotMatch(brief, /\{\{\w+\}\}/);
+});
+
+test('no --role: the brief has no role part and the entry no role', () => {
+  const s = setup();
+  qaWeb(s);
+  const res = start(s, 'plain-one', ['--dry-run']);
+  assert.equal(res.code, 0, res.stderr);
+  const { brief, entry } = JSON.parse(res.stdout);
+  assert.doesNotMatch(brief, /\*\*Role/);
+  assert.equal(entry.role, undefined);
+  assert.ok(!brief.includes('\n\n\n'), 'the empty role line leaves no gap');
+});
+
+test('--role: a role not installed, turned off or only in another repo stops the start, naming how to install it', () => {
+  const s = setup();
+  rolePlugins(s, {});
+  let r = roleStart(s, 'qa-none', 'qa-web');
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /--role qa-web: no installed and enabled plugin declares the role qa-web.*claude plugin install qa-web@onscope/);
+  qaWeb(s, { enabledPlugins: { 'qa-web@onscope': false } });
+  r = roleStart(s, 'qa-off', 'qa-web');
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /no installed and enabled plugin declares the role qa-web/);
+  rolePlugins(s, { 'qa-web@onscope': [{ scope: 'project', projectPath: join(s.home, 'other'), installPath: QA_WEB }] }, {});
+  r = roleStart(s, 'qa-elsewhere', 'qa-web');
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /no installed and enabled plugin declares the role qa-web/);
+  // Another role's plugin is named, so a typo is easy to see.
+  rolePlugins(s, fakeRole(s, 'probe@x', { role: 'probe', review: { v: 1, questions: ['Q?'] } }), {});
+  r = roleStart(s, 'qa-typo', 'qa-web');
+  assert.match(r.stderr, /installed roles: probe/);
+  r = roleStart(s, 'qa-bad', 'QA web');
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /--role must be lowercase/);
+  assert.deepEqual(workers(s), []);
+});
+
+test('--role version skew: a newer point or an unknown one is skipped with a note; a missing point is simply absent', () => {
+  const s = setup();
+  rolePlugins(s, fakeRole(s, 'probe@x', {
+    role: 'probe',
+    brief: { v: 1, skills: ['probe', 'gone'], rules: 'rules.md' },
+    doneCheck: { v: 2, run: 'never read', blocks: true, newShape: {} },
+    hooks: { v: 1, anything: true },
+  }));
+  const { code, stderr, out } = roleStart(s, 'probe-one', 'probe');
+  assert.equal(code, 0, stderr);
+  assert.match(out.brief, /^\*\*Role: probe\*\* \(from the probe plugin 9\.9\.9\)\. Use its skills: probe:probe\.$/m);
+  assert.match(out.brief, /^Probe rule: say PROBE-RULE\.$/m);
+  assert.doesNotMatch(out.brief, /Role done-check|Role review questions|never read/);
+  assert.deepEqual(out.role.points, ['brief']);
+  assert.deepEqual(out.role.notes, [
+    'skill gone is named but probe has no skills/gone/SKILL.md: left out of the brief',
+    'point doneCheck is version 2, newer than this onscope reads (1): skipped (update onscope to use it)',
+    'point hooks is not one this onscope knows: skipped (update onscope to use it)',
+  ]);
+});
+
+test('--role: a blocking done-check says a failure means not done', () => {
+  const s = setup();
+  rolePlugins(s, fakeRole(s, 'probe@x', { role: 'probe', doneCheck: { v: 1, run: 'node {{plugin}}/check.mjs', blocks: true } }));
+  const { code, stderr, out } = roleStart(s, 'probe-block', 'probe');
+  assert.equal(code, 0, stderr);
+  const dir = join(s.home, 'plugin-cache', 'probe@x');
+  assert.match(out.brief, new RegExp(`^\\*\\*Role done-check \\(probe\\):\\*\\* \`node '${reEscape(dir)}'/check\\.mjs\`, on the PR head\\. It is part of done: a failure means not done\\.$`, 'm'));
+});
+
+test('--role: a role file in a shape this onscope cannot read stops the start with the reason', () => {
+  const cases = [
+    [{ role: 'probe', brief: { v: 1, rules: '../../outside.md' } }, /rules: \.\.\/\.\.\/outside\.md is outside the plugin/],
+    [{ role: 'probe', brief: { v: 1, rules: '/etc/hosts' } }, /rules must be a path inside the plugin/],
+    [{ role: 'probe', brief: { v: 1, rules: 'none.md' } }, /rules: none\.md is not there/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'a\nb', blocks: false } }, /doneCheck\.run must be one line/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x' } }, /doneCheck\.blocks must be true/],
+    [{ role: 'probe', review: { v: 1, questions: [] } }, /questions must list 1 to 10/],
+    [{ role: 'probe', review: { questions: ['Q?'] } }, /point review needs a version/],
+    [{ role: 'probe', brief: { v: 1, skills: ['../x'] } }, /not a skill folder name/],
+    [{ role: 'probe', brief: { v: 1, skills: 'probe' } }, /skills must be a list/],
+    [{ role: 'probe', brief: { v: 1, rules: 'skills' } }, /rules: skills is not a file/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x `date`', blocks: false } }, /run must not hold a backtick/],
+  ];
+  for (const [file, re] of cases) {
+    const s = setup();
+    writeFileSync(join(s.home, 'outside.md'), 'secret\n');
+    rolePlugins(s, fakeRole(s, 'probe@x', file));
+    const r = roleStart(s, 'probe-bad', 'probe');
+    assert.equal(r.code, 1, JSON.stringify(file));
+    assert.match(r.stderr, re, JSON.stringify(file));
+    assert.deepEqual(workers(s), []);
+  }
+  // A link out of the plugin is refused by its real path.
+  const s = setup();
+  writeFileSync(join(s.home, 'outside.md'), 'secret\n');
+  const rec = fakeRole(s, 'probe@x', { role: 'probe', brief: { v: 1, rules: 'link.md' } });
+  symlinkSync(join(s.home, 'outside.md'), join(s.home, 'plugin-cache', 'probe@x', 'link.md'));
+  rolePlugins(s, rec);
+  const r = roleStart(s, 'probe-link', 'probe');
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /rules: link\.md is outside the plugin/);
+});
+
+test('--rebrief reads a worker\'s role again: a role plugin update reaches its brief, and a role gone is said', () => {
+  const s = setup();
+  rolePlugins(s, fakeRole(s, 'probe@x', { role: 'probe', review: { v: 1, questions: ['First question?'] } }));
+  const res = start(s, 'probe-re', ['--role', 'probe']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Role probe from probe 9\.9\.9: review\./);
+  assert.equal(workers(s)[0].role, 'probe');
+  const file = workers(s)[0].brief;
+  assert.match(readFileSync(file, 'utf8'), /1\. First question\?/);
+  writeFileSync(join(s.home, 'plugin-cache', 'probe@x', 'onscope-role.json'), JSON.stringify({ role: 'probe', review: { v: 1, questions: ['Second question?'] } }));
+  let r = run(s, ['--rebrief', 'probe-re']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(readFileSync(file, 'utf8'), /1\. Second question\?/);
+  rolePlugins(s, {});
+  r = run(s, ['--rebrief', 'probe-re']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /Its role probe could not be read \(no installed and enabled plugin declares the role probe/);
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /\*\*Role/);
+});
+
+test('--role: two enabled plugins on one role: the first listed is read and the other is named in a note', () => {
+  const s = setup();
+  const a = fakeRole(s, 'probe@a', { role: 'probe', review: { v: 1, questions: ['From A?'] } });
+  const b = fakeRole(s, 'probe@b', { role: 'probe', review: { v: 1, questions: ['From B?'] } });
+  rolePlugins(s, { ...a, ...b });
+  const { code, stderr, out } = roleStart(s, 'probe-two', 'probe');
+  assert.equal(code, 0, stderr);
+  assert.match(out.brief, /1\. From A\?/);
+  assert.doesNotMatch(out.brief, /From B/);
+  assert.deepEqual(out.role.notes, ['probe@b declares the role probe too: probe@a was read']);
+});
+
+test('--role outside a start or an adoption stops instead of being ignored', () => {
+  const s = setup();
+  rolePlugins(s, fakeRole(s, 'probe@x', { role: 'probe', review: { v: 1, questions: ['Q?'] } }));
+  assert.equal(start(s, 'probe-mode', []).code, 0);
+  const r = run(s, ['--rebrief', 'probe-mode', '--role', 'probe']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /--role is read only when a worker starts or is adopted/);
+});

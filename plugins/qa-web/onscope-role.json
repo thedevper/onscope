@@ -1,0 +1,21 @@
+{
+  "$comment": "qa-web's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role qa-web; qa-web itself never reads it.",
+  "role": "qa-web",
+  "brief": { "v": 1, "skills": ["qa-web"], "rules": "onscope-role.md" },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/qa.mjs run --pr <PR>",
+    "pass": "its summary shows failed 0, run with the PR head checked out (gh pr checkout <PR>)",
+    "blocks": false,
+    "onFail": "run node {{plugin}}/scripts/qa.mjs report --pr <PR> and post .qa-web/comment.md on the PR with gh pr comment <PR> --body-file .qa-web/comment.md, one --attach per image it lists"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Does every acceptance criterion in qa/requirements.md that this change touches have a regression test naming it, and does every bug found add one?",
+      "Does the diff change a screenshot baseline (qa/qa-web-ui.spec.mjs-snapshots/)? Only after the owner confirmed the UI change was intended; a baseline updated to make the run pass is a weakened check.",
+      "Were expected-to-fail marks (test.fail, test.failing, xfail, todo) removed only where the code now passes, with no assertion changed and no test renamed or deleted?",
+      "Does the change hold at both the desktop and the mobile size, with no sideways scroll, and keep accessibility (labels, alt text, control names, lang)?"
+    ]
+  }
+}

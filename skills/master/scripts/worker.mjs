@@ -1,7 +1,9 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--check <command>]
-//                   [--out-of-scope <text>] [--master <session id>] [--dry-run]
+//                   [--out-of-scope <text>] [--role <role>] [--master <session id>] [--dry-run]
+//                                       --role: a role plugin's skills, rules, done-check and review questions
+//                                       (its onscope-role.json, lib/role.mjs) go into the brief
 //   node worker.mjs --adopt <session id or name> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type …] [--owns <files>] [--check <command>] [--out-of-scope <text>]
 //                   [--master <session id>] [--dry-run]
@@ -63,6 +65,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
+import { findRole, POINTS, readRole, roleBrief } from './lib/role.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -192,7 +195,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'role'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
     ),
   });
@@ -220,7 +223,7 @@ const ownsOf = (v) => {
 // only when known.
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
 // Workers reached only for the skills the brief made them think of, so the brief names the installed skills
@@ -236,6 +239,28 @@ const MIGRATIONS = ['migrations', 'db/migrations', 'prisma/migrations', 'supabas
 // A file or folder that cannot be read counts as not there (quiet): a brief is never held up by it.
 const isDir = (p) => quiet(() => statSync(p).isDirectory(), false);
 const skillDirs = (dir) => quiet(() => readdirSync(dir).filter((n) => existsSync(join(dir, n, 'SKILL.md'))), []);
+// The plugins installed for this user or this repo, and `on(id)`: the entry of one that loads in repoDir, or nothing.
+function pluginsFor(repoDir) {
+  const plugins = quiet(() => readJson(join(CFG, 'plugins', 'installed_plugins.json'))?.plugins, {});
+  // Turned off in the user's or the repo's settings (enabledPlugins id: false): its skills do not load.
+  const off = (id) => [join(CFG, 'settings.json'), join(repoDir, '.claude', 'settings.json')].some((f) => quiet(() => readJson(f)?.enabledPlugins?.[id], null) === false);
+  const here = real(repoDir);
+  const on = (id) => !off(id) && (Array.isArray(plugins[id]) ? plugins[id] : []).find((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === here));
+  return { plugins, on };
+}
+// A role's connection points (lib/role.mjs) for a worker in repoDir; throws with the reason when none can be read.
+function roleFor(role, repoDir) {
+  const { plugins, on } = pluginsFor(repoDir);
+  return readRole(findRole(role, plugins, on));
+}
+// What the start says of a role: the plugin, the points it took and the notes (a point skipped as newer, a skill left out).
+const rolePoints = (r) => Object.keys(POINTS).filter((k) => r[k]);
+const roleSummary = (r) => r ? { name: r.role, plugin: r.plugin, version: r.version, points: rolePoints(r), notes: r.notes } : undefined;
+const roleLine = (r) => {
+  if (!r) return '';
+  const points = rolePoints(r);
+  return ` Role ${r.role} from ${r.plugin}${r.version ? ` ${r.version}` : ''}: ${points.length ? points.join(', ') : 'no point this onscope reads'}${r.notes.length ? `; note: ${r.notes.join('; ')}` : ''}.`;
+};
 function fitSkills(repoDir) {
   if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
   // A monorepo keeps its stacks one level down (apps/web/package.json, services/api/go.mod): the root, each
@@ -250,11 +275,7 @@ function fitSkills(repoDir) {
   });
   const deps = new Set([...pkgNames, ...pkgNames.map((d) => ALIAS[d]).filter(Boolean)]);
   const own = new Set([...skillDirs(join(CFG, 'skills')), ...skillDirs(join(repoDir, '.claude', 'skills'))]);
-  const plugins = quiet(() => readJson(join(CFG, 'plugins', 'installed_plugins.json'))?.plugins, {});
-  // Turned off in the user's or the repo's settings (enabledPlugins id: false): its skills do not load.
-  const off = (id) => [join(CFG, 'settings.json'), join(repoDir, '.claude', 'settings.json')].some((f) => quiet(() => readJson(f)?.enabledPlugins?.[id], null) === false);
-  const here = real(repoDir);
-  const pluginOn = (id) => !off(id) && (Array.isArray(plugins[id]) ? plugins[id] : []).find((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === here));
+  const { on: pluginOn } = pluginsFor(repoDir);
   const names = new Set();
   let docs = false;
   for (const it of quiet(() => readJson(join(ROOT, 'skills', 'recommend', 'catalog.json'))?.items, [])) {
@@ -601,6 +622,7 @@ try {
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
+  if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
   if (o.end) {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
@@ -692,10 +714,22 @@ try {
     for (const w of ws) {
       const file = w.brief || join(D, 'briefs', `${w.name}.md`);
       const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      // Its role is read again, so a role plugin's update reaches it too; one that cannot be read is said.
+      let roleText = '';
+      let roleNote = '';
+      if (typeof w.role === 'string') {
+        try {
+          const r = roleFor(w.role, w.repoPath);
+          roleText = roleBrief(r);
+          roleNote = roleLine(r);
+        } catch (err) {
+          roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
+        }
+      }
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
+        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath), role: roleText,
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -705,8 +739,8 @@ try {
       writeFileSync(file, render(template, fill), { mode: 0o600 });
       const s = of(w);
       process.stdout.write(s
-        ? `${w.name}: brief rewritten. Send with SendMessage to "${sendTo(s, running)}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
-        : `${w.name}: brief rewritten; no live session${blind}, it reads the new one when it resumes.\n`);
+        ? `${w.name}: brief rewritten.${roleNote} Send with SendMessage to "${sendTo(s, running)}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
+        : `${w.name}: brief rewritten;${roleNote} no live session${blind}, it reads the new one when it resumes.\n`);
     }
     process.exit(0);
   }
@@ -781,7 +815,7 @@ try {
     process.stdout.write(`bound ${o.bind} to session ${s.sessionId}\n`);
     process.exit(0);
   }
-  if (o.trust !== undefined && (o.repo !== undefined || o.name !== undefined)) fail('--trust takes only the folder; start the worker without it');
+  if (o.trust !== undefined && (o.repo !== undefined || o.name !== undefined || o.role !== undefined)) fail('--trust takes only the folder; start the worker without it');
   if (o.trust === undefined) {
     if (o.adopt !== undefined && o.repo !== undefined) fail("--adopt finds the repo from the session's own folder: leave out --repo");
     for (const k of [o.adopt === undefined ? 'repo' : 'adopt', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
@@ -816,6 +850,17 @@ try {
 }
 // Workers start only in a folder the owner mapped (a map domain binds it) or registered in broker.json.
 if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${repo} is neither bound to a map domain nor registered for workers. Bind it with the map skill, or the owner adds it to "repos" in ${join(D, 'broker.json')}.`);
+// --role: the role plugin's connection points (lib/role.mjs), read before anything is written, so a role that cannot
+// be read starts nothing.
+let role = null;
+if (o.role !== undefined) {
+  const name = o.role.trim();
+  try {
+    role = roleFor(name, repo);
+  } catch (err) {
+    fail(`--role ${name}: ${err.message}`);
+  }
+}
 if (o.adopted) await adopt(o.adopted);
 
 // A trust dialog the owner has not accepted for this folder stops a new session at its first screen, in a
@@ -894,7 +939,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -908,7 +953,7 @@ if (!trusted) {
 recordedMaster();
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, brief, entry }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, brief, entry, role: roleSummary(role) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -1035,7 +1080,7 @@ function heldFor(kind) {
 // Worker o.name's brief from brief.md, working in `where`: one fill for a new worker and an adopted one.
 function briefFor(where, kind) {
   const held = heldFor(kind);
-  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where };
+  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), role: roleBrief(role), where };
   return { fill, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
 }
 
@@ -1217,7 +1262,7 @@ async function adopt(s) {
   const tree = join(repo, '.claude', 'worktrees', o.name);
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const { fill, brief, briefFile } = briefFor(`your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${masterCheck(recordedMaster())}`, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;
@@ -1247,7 +1292,7 @@ async function adopt(s) {
       : `session ${who} is on ${branch || 'a detached HEAD'} in ${top}, ${ahead} commit${ahead > 1 ? 's' : ''} ahead of ${base.ref} whose changes it lacks: the worker's worktree starts from ${base.ref}, so ${ahead > 1 ? 'they' : 'it'} would be missing there. Its work may already be in ${base.ref} with later edits there: the owner can check that before pushing. Nothing adopted.${stale} Ask the owner in one line: ${way}, then adopt it again, or start a new worker instead`);
   }
   if (o['dry-run']) {
-    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ dryRun: true, adopt: { session: s.sessionId, cwd: top, worktree: tree, branch: o.branch, base: base.ref, ...(base.failed ? { fetchFailed: base.failed } : {}), sendTo: to }, brief, entry, role: roleSummary(role) }, null, 2) + '\n');
     process.exit(0);
   }
   // As a start does: once reserved, a step that throws or a stop signal takes the entry back out.
@@ -1303,7 +1348,7 @@ async function adopt(s) {
   }
   bound = true;
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}`);
   process.exit(0);
 }
 
@@ -1366,7 +1411,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${sandboxLine}${linked}${oldTerminal}\n`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${sandboxLine}${roleLine(role)}${linked}${oldTerminal}\n`);
 } catch (err) {
   try {
     drop();
