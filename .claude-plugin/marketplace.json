@@ -24,6 +24,11 @@
       "description": "Builds, ships, runs and keeps a service reliable: CI/CD, containers, IaC, deploy and rollback, observability, SLOs with error budgets and burn-rate alerts, incidents and postmortems, backup and DR. Never touches production or spends money without the owner's yes."
     },
     {
+      "name": "dev-backend",
+      "source": "./plugins/dev-backend",
+      "description": "Builds the server side in any language from the acceptance criteria qa-web tests against: the API contract first, test first, one vertical slice at a time, safe reversible migrations, fixes QA's bug reports, finishes on the repo's own lint, typecheck, build and tests."
+    },
+    {
       "name": "rodu",
       "source": { "source": "github", "repo": "thedevper/rodu" },
       "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."

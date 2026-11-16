@@ -1,0 +1,30 @@
+{
+  "$comment": "dev-backend's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role dev-backend; dev-backend itself never reads it.",
+  "role": "dev-backend",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "dev-backend"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/backend.mjs check",
+    "pass": "it exits 0 with failed 0: every lint, typecheck, build and test step the repo has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml) passed on the PR head with at least one test run, and every changed migration has a down step (heuristic) or a comment forward-only: <why>",
+    "blocks": true,
+    "onFail": "exit 1: fix the code or migration the failing step names, keeping tools, configs and tests as strict as found. Exit 3: no test ran; write the tests first. Exit 2: stack not automated (Java, Kotlin, .NET, Ruby, Elixir; migrations still checked): run its checks by hand as references/stacks.md lists and report each result in the PR"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Authorization: does every new or changed endpoint, resolver or RPC authenticate the caller (401) and check the caller's right to the specific row or tenant before reading or writing it (403 or 404), denying by default, with a test that another user's row is refused?",
+      "Input at the boundary: is every input (path, query, body, headers, job arguments) parsed with a schema before use, with size limits, only allow-listed fields bound to the model, and bad input refused with 400 or 422 naming the field?",
+      "Queries: is there no N+1 (related rows loaded with a join or one query per relation, not one per row), no unbounded query (every list has a LIMIT and a maximum page size), and no SQL built from strings?",
+      "Migration safety: on a table that may be large, does each migration avoid a long ACCESS EXCLUSIVE lock (nullable or constant-default columns, CONCURRENTLY indexes, NOT VALID then VALIDATE, a lock_timeout, expand-contract for a rename or type change), and does it have a down step or say forward-only with the reason?",
+      "Contract: is the contract file (OpenAPI, GraphQL schema or .proto) changed with the code, and does every response use the contract's error shape and status codes by meaning, with no stack trace, SQL text or internal id leaking?",
+      "Logs and secrets: are passwords, tokens, keys, connection strings and personal data never logged or returned, and every secret read at runtime, never from code or a committed file?",
+      "Breaking changes: does any change remove, rename or retype a field, endpoint or status a client uses, or add a required input? If so, is it a new version beside the old one, which keeps working?"
+    ]
+  }
+}

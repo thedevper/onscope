@@ -1,0 +1,367 @@
+// dev-backend's scripts/backend.mjs: the repo's own checks in each ecosystem (check) and the migrations check
+// (migrations), against throwaway repos. Go, Python, PHP and Rust tools are fakes on PATH that log their arguments.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { findEcosystems, isMigration, migrationProblem, nodeManager } from '../../plugins/dev-backend/scripts/backend.mjs';
+import { run, tempDir } from '../helpers.mjs';
+
+const write = (dir, files) => {
+  for (const [f, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, f)), { recursive: true });
+    writeFileSync(join(dir, f), body);
+  }
+  return dir;
+};
+const repo = (files = {}) => write(tempDir('onscope-dev-backend-'), files);
+const node = (code) => `node -e ${JSON.stringify(code)}`;
+const gitIn = (cwd) => (...a) => spawnSync('git', ['-c', 'user.email=test@example.test', '-c', 'user.name=test', ...a], { cwd, encoding: 'utf8' });
+
+// Fake tools: each appends "<name> <args>" to log.txt, prints OUT_<name> (the tool's own report), exits 1 when its
+// arguments match FAIL_<name>, else exits EXIT_<name> (0 when unset).
+const fakes = (...names) => {
+  const bin = tempDir('onscope-dev-backend-bin-');
+  for (const n of names) {
+    writeFileSync(join(bin, n), `#!/bin/sh\necho "${n} $*" >> "${bin}/log.txt"\n[ -n "$OUT_${n}" ] && printf '%b\\n' "$OUT_${n}"\ncase "$*" in *"$FAIL_${n}"*) [ -n "$FAIL_${n}" ] && { echo "${n} broke" >&2; exit 1; };; esac\nexit \${EXIT_${n}:-0}\n`);
+    chmodSync(join(bin, n), 0o755);
+  }
+  return { bin, log: () => readFileSync(join(bin, 'log.txt'), 'utf8').trim().split('\n') };
+};
+
+const backend = (cwd, args, env = {}, bin) => {
+  const home = tempDir('onscope-dev-backend-home-');
+  const r = run('plugins/dev-backend/scripts/backend.mjs', { args, cwd, env: { HOME: home, npm_config_cache: join(home, '.npm'), ...(bin ? { PATH: `${bin}:${process.env.PATH}` } : {}), ...env } });
+  return { code: r.code, json: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+};
+
+test('node: scripts found by name, run with CI=1 through the repo\'s package manager; a failing one fails with its tail', () => {
+  const dir = repo({ 'package.json': JSON.stringify({ name: 'api', private: true, scripts: {
+    lint: node("if (process.env.CI !== '1') process.exit(9)"),
+    build: node("console.error('TS2322: Type string is not assignable'); process.exit(2)"),
+    test: node("console.log('ok')"),
+  } }) });
+  const r = backend(dir, ['check']);
+  assert.equal(r.code, 1, r.stderr);
+  assert.equal(r.json.failed, 1);
+  assert.deepEqual(r.json.missing, ['node:typecheck']);
+  const by = Object.fromEntries(r.json.steps.map((s) => [`${s.ecosystem}:${s.step}`, s]));
+  assert.equal(by['node:lint'].status, 'passed');
+  assert.equal(by['node:build'].status, 'failed');
+  assert.match(by['node:build'].tail, /TS2322/);
+  assert.equal(by['node:test'].command, 'npm run test');
+  assert.equal(by['migrations:reversible'].status, 'none');
+  assert.equal(nodeManager(dir, { packageManager: 'pnpm@9.0.0' }), 'pnpm');
+  writeFileSync(join(dir, 'bun.lock'), '');
+  assert.equal(nodeManager(dir, {}), 'bun');
+});
+
+test('go: golangci-lint when configured, else go vet; then build and test; all pass exits 0', () => {
+  const { bin, log } = fakes('go', 'golangci-lint');
+  const dir = repo({ 'go.mod': 'module example.test/api\n\ngo 1.24\n' });
+  let r = backend(dir, ['check'], { OUT_go: 'ok  \\texample.test/api\\t0.2s' }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.deepEqual(r.json.ecosystems, ['go']);
+  assert.deepEqual(log(), ['go vet ./...', 'go build ./...', 'go test ./...']);
+  writeFileSync(join(dir, '.golangci.yml'), 'version: "2"\n');
+  r = backend(dir, ['check'], { FAIL_go: 'test' }, bin);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.steps[0].command, 'golangci-lint run');
+  assert.match(r.json.steps.find((s) => s.step === 'test').tail, /go broke/);
+});
+
+test('python: ruff, mypy and pytest from pyproject, through uv when uv.lock is there; Django falls back to manage.py test', () => {
+  const { bin, log } = fakes('uv', 'python');
+  const dir = repo({ 'pyproject.toml': '[tool.ruff]\nline-length = 100\n\n[tool.mypy]\nstrict = true\n\n[tool.pytest.ini_options]\naddopts = "-q"\n', 'uv.lock': '' });
+  const r = backend(dir, ['check'], {}, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.deepEqual(log(), ['uv run ruff check .', 'uv run mypy .', 'uv run pytest']);
+  const django = repo({ 'pyproject.toml': '[project]\nname = "site"\n', 'manage.py': '' });
+  assert.deepEqual(findEcosystems(django)[0].steps.map((s) => s.command?.join(' ') ?? null), [null, null, 'python manage.py test']);
+});
+
+test('php: composer scripts by name, a missing step named; rust: clippy with warnings as errors, build, test', () => {
+  const { bin, log } = fakes('composer', 'cargo');
+  const dir = repo({ 'composer.json': JSON.stringify({ scripts: { lint: 'pint --test', test: 'pest' } }), 'Cargo.toml': '[package]\nname = "api"\n' });
+  const r = backend(dir, ['check'], { OUT_cargo: 'running 3 tests\\nrunning 0 tests' }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.deepEqual(r.json.ecosystems, ['php', 'rust']);
+  assert.deepEqual(r.json.missing, ['php:typecheck']);
+  assert.deepEqual(log(), ['composer run-script lint', 'composer run-script test', 'cargo clippy --all-targets -- -D warnings', 'cargo build', 'cargo test']);
+});
+
+test('go and rust: a test step that passes with no tests in it proves nothing and exits 3, like a missing one', () => {
+  const { bin } = fakes('go', 'cargo');
+  const go = repo({ 'go.mod': 'module example.test/api\n\ngo 1.24\n', 'main.go': 'package main\n\nfunc main() {}\n' });
+  for (const out of ['?   \\texample.test/api\\t[no test files]', 'ok  \\texample.test/api\\t0.1s [no tests to run]']) {
+    const r = backend(go, ['check'], { OUT_go: out }, bin);
+    assert.equal(r.code, 3, JSON.stringify(r.json));
+    assert.equal(r.json.ok, false);
+    assert.match(r.json.message, /ran no tests: nothing proves the change/);
+    assert.ok(r.json.missing.includes('go:test (ran no tests)'));
+  }
+  const rust = repo({ 'Cargo.toml': '[package]\nname = "api"\n' });
+  assert.equal(backend(rust, ['check'], { OUT_cargo: 'running 0 tests\\n\\n   Doc-tests api\\nrunning 0 tests' }, bin).code, 3);
+  assert.equal(backend(rust, ['check'], { OUT_cargo: 'running 0 tests\\nrunning 2 tests' }, bin).code, 0);
+  // A failing step still says 1, not 3.
+  assert.equal(backend(rust, ['check'], { OUT_cargo: 'running 0 tests', FAIL_cargo: 'clippy' }, bin).code, 1);
+  // Output it does not recognise (a wrapper, a quiet flag) counts as tests run, never as none.
+  assert.equal(backend(go, ['check'], {}, bin).code, 0);
+  assert.equal(backend(rust, ['check'], {}, bin).code, 0);
+});
+
+test('python and php: pytest\'s exit 5, unittest\'s "Ran 0 tests" and PHPUnit\'s "No tests executed!" count as no tests', () => {
+  const { bin } = fakes('pytest', 'python', 'composer');
+  const py = repo({ 'pyproject.toml': '[tool.pytest.ini_options]\naddopts = "-q"\n' });
+  const r = backend(py, ['check'], { EXIT_pytest: '5' }, bin);
+  assert.equal(r.code, 3, JSON.stringify(r.json));
+  assert.deepEqual(r.json.steps.find((x) => x.step === 'test'), { ...r.json.steps.find((x) => x.step === 'test'), status: 'passed', code: 5, tests: 0 });
+  assert.equal(backend(py, ['check'], { EXIT_pytest: '1' }, bin).code, 1, 'any other failing exit is a failure');
+  const django = repo({ 'pyproject.toml': '[project]\nname = "site"\n', 'manage.py': '' });
+  assert.equal(backend(django, ['check'], { OUT_python: 'Ran 0 tests in 0.000s\n\nNO TESTS RAN' }, bin).code, 3);
+  assert.equal(backend(django, ['check'], { OUT_python: 'Ran 4 tests in 0.010s\n\nOK' }, bin).code, 0);
+  const php = repo({ 'composer.json': JSON.stringify({ scripts: { test: 'phpunit' } }) });
+  assert.equal(backend(php, ['check'], { OUT_composer: 'No tests executed!' }, bin).code, 3);
+  // node --test with no test files passes with "tests 0".
+  const empty = repo({ 'package.json': JSON.stringify({ scripts: { test: 'node --test' } }) });
+  assert.equal(backend(empty, ['check']).code, 3);
+  write(empty, { 'a.test.mjs': "import { test } from 'node:test';\ntest('a', () => {});\n" });
+  assert.equal(backend(empty, ['check']).code, 0);
+});
+
+test('a stack check does not automate exits 2 and says to run its checks by hand; its migrations are still checked', () => {
+  const java = backend(repo({ 'pom.xml': '<project/>' }), ['check']);
+  assert.equal(java.code, 2);
+  assert.match(java.json.message, /stack not automated.*run the checks for this stack by hand, as stacks\.md lists, and report each one/);
+  assert.equal(java.json.steps[0].status, 'none');
+  const rails = backend(repo({ Gemfile: "source 'https://rubygems.org'\n", 'db/migrate/20261117_fill.rb': 'class Fill < ActiveRecord::Migration[8.0]\n  def up\n    execute "UPDATE t SET c = 1"\n  end\nend\n' }), ['check']);
+  assert.equal(rails.code, 1, JSON.stringify(rails.json));
+  assert.match(rails.json.steps[0].problems[0].problem, /def up with no def down/);
+  assert.equal(rails.json.automated, false);
+  assert.match(rails.json.message, /a migration has no way back.*run the checks for this stack by hand/);
+});
+
+test('a stack check does not automate beside one it does (Rails with a package.json for assets) exits 2 once the rest passes', () => {
+  const pkg = JSON.stringify({ scripts: { test: 'true' } });
+  const rails = backend(repo({ 'package.json': pkg, Gemfile: '', 'config/application.rb': '' }), ['check']);
+  assert.equal(rails.code, 2, JSON.stringify(rails.json));
+  assert.deepEqual(rails.json.manual, ['ruby']);
+  assert.match(rails.json.message, /ruby not automated: run the checks for this stack by hand/);
+  assert.equal(rails.json.steps.find((x) => x.step === 'test').status, 'passed', 'the automated part still ran');
+  assert.equal(backend(repo({ 'package.json': pkg, 'build.gradle.kts': '' }), ['check']).code, 2);
+  assert.equal(backend(repo({ 'package.json': pkg, 'Api.csproj': '' }), ['check']).code, 2);
+  // A failure in the automated part still says 1.
+  assert.equal(backend(repo({ 'package.json': JSON.stringify({ scripts: { test: 'exit 1' } }), 'mix.exs': '' }), ['check']).code, 1);
+  // A Gemfile alone is tooling (fastlane), not a Ruby server.
+  assert.equal(backend(repo({ 'package.json': pkg, Gemfile: '' }), ['check']).code, 0);
+});
+
+test('a tool that is not installed fails its step and says to install the repo\'s tools', () => {
+  const dir = repo({ 'Cargo.toml': '[package]\nname = "api"\n' });
+  const r = backend(dir, ['check'], { PATH: '/nonexistent' });
+  assert.equal(r.code, 1);
+  assert.match(r.json.steps[0].why, /cargo not found: install the repo's tools/);
+});
+
+test('check exits 2 with no project file, 1 with an unreadable one, 3 with no test step, 64 on a wrong command', () => {
+  assert.equal(backend(repo(), ['check']).code, 2);
+  const bad = backend(repo({ 'package.json': '{ nope' }), ['check']);
+  assert.equal(bad.code, 1);
+  assert.equal(bad.json.failed, 1);
+  assert.match(bad.json.message, /package\.json cannot be read.*fix the file/);
+  assert.equal(backend(repo({ 'composer.json': '' }), ['check']).code, 1);
+  const none = backend(repo({ 'package.json': JSON.stringify({ scripts: { lint: 'true', test: 'echo "Error: no test specified" && exit 1' } }) }), ['check']);
+  assert.equal(none.code, 3);
+  assert.equal(none.json.failed, 0);
+  assert.match(none.json.message, /no test step/);
+  assert.equal(backend(repo(), ['deploy']).code, 64);
+  assert.equal(backend(repo(), ['check', '--timeout', 'x']).code, 64);
+});
+
+test('migration paths: the tools\' folders count; tests, __init__ and vendored files do not', () => {
+  for (const p of ['db/migrate/20261117_add_status.rb', 'database/migrations/2026_11_17_000000_add_status.php', 'app/migrations/0002_status.py', 'alembic/versions/ab12_status.py', 'prisma/migrations/20261117_status/migration.sql', 'drizzle/0001_status.sql', 'migrations/0001_status.up.sql', 'src/db/migration/V2__status.sql', 'migrations/20261117_status.ts']) assert.ok(isMigration(p), p);
+  for (const p of ['app/migrations/__init__.py', 'migrations/status.test.ts', 'drizzle/meta/_journal.json', 'node_modules/x/migrations/1.js', 'src/migrate.ts', 'README.md']) assert.ok(!isMigration(p), p);
+});
+
+test('migration reversibility: each tool\'s down or reverse form passes, its absence is named, forward-only passes', () => {
+  const none = () => false;
+  const cases = [
+    // [path, text, passes]
+    ['m/1.up.sql', 'ALTER TABLE t ADD c int;', false],
+    ['m/1.down.sql', 'ALTER TABLE t DROP c;', true],
+    ['m/1.sql', '-- +goose Up\nALTER TABLE t ADD c int;\n-- +goose Down\nALTER TABLE t DROP c;\n', true],
+    ['m/1.sql', '-- +goose Up\nALTER TABLE t ADD c int;\n-- +goose Down\n', false],
+    ['m/1.sql', '-- migrate:up\nALTER TABLE t ADD c int;\n-- migrate:down\nALTER TABLE t DROP c;\n', true],
+    ['prisma/migrations/1/migration.sql', 'ALTER TABLE t ADD c int;', false],
+    ['prisma/migrations/1/migration.sql', '-- forward-only: drops a column nobody reads since v3\nALTER TABLE t DROP c;', true],
+    ['a/versions/1.py', 'def upgrade():\n    op.add_column("t", c)\n\ndef downgrade():\n    op.drop_column("t", "c")\n', true],
+    ['a/versions/1.py', 'def upgrade():\n    op.add_column("t", c)\n\ndef downgrade():\n    pass\n', false],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill, migrations.RunPython.noop)]\n', true],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill)]\n', false],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunSQL("UPDATE t SET c = 1", reverse_sql=migrations.RunSQL.noop)]\n', true],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.AddField("t", "c", models.IntegerField(null=True))]\n', true],
+    ['db/migrate/1.rb', 'class AddC < ActiveRecord::Migration[8.0]\n  def change\n    add_column :t, :c, :integer\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class AddC < ActiveRecord::Migration[8.0]\n  def up\n    execute "UPDATE t SET c = 1"\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'def down\n  raise ActiveRecord::IrreversibleMigration\nend\n', false],
+    ['database/migrations/1.php', 'return new class extends Migration {\n  public function up(): void { Schema::table("t", fn ($t) => $t->integer("c")); }\n  public function down(): void { Schema::table("t", fn ($t) => $t->dropColumn("c")); }\n};\n', true],
+    ['database/migrations/1.php', 'return new class extends Migration {\n  public function up(): void { Schema::table("t", fn ($t) => $t->integer("c")); }\n  public function down(): void {\n    // nothing\n  }\n};\n', false],
+    ['migrations/1.js', 'exports.up = (knex) => knex.schema.alterTable("t", (t) => t.integer("c"));\n', false],
+    ['migrations/1.ts', 'export class AddC implements MigrationInterface {\n  async up(q) { await q.query("ALTER TABLE t ADD c int"); }\n  async down(q) { await q.query("ALTER TABLE t DROP c"); }\n}\n', true],
+    ['migrations/1.go', 'func init() { goose.AddMigrationContext(upAddC, nil) }\n', false],
+    ['migrations/1.go', 'func init() { goose.AddMigrationContext(upAddC, downAddC) }\n', true],
+    // Alembic's own template: two blank lines between the defs, and annotations.
+    ['a/versions/1.py', 'def upgrade() -> None:\n    op.add_column("t", c)\n\n\ndef downgrade() -> None:\n    op.drop_column("t", "c")\n', true],
+    ['db/migration/V2__add_c.sql', 'ALTER TABLE t ADD c int;', false],
+    ['db/migration/R__views.sql', 'CREATE OR REPLACE VIEW v AS SELECT 1;', true],
+    ['migrations/1.mjs', 'export const up = async (knex) => {};\nexport const down = async (knex) => { await knex.schema.dropTable("t"); };\n', true],
+    ['migrations/1.mjs', 'export const up = async (knex) => {};\nexport const down = async () => {};\n', false],
+    ['migrations/1.js', 'exports.up = (k) => k.schema.createTable("t");\nexports.down = (k) => k.schema.dropTable("t");\nexports.config = {};\n', true],
+    ['migrations/1.js', 'module.exports = {\n  up: async (q) => { await q.bulkInsert("t", [{ markdown: null }]); },\n  down: async (q) => { await q.bulkDelete("t"); },\n};\n', true],
+    ['migrations/1.sql', '-- this is NOT forward-only\nALTER TABLE t ADD c int;', false],
+    // forward-only counts only in a comment, never in a string literal.
+    ['prisma/migrations/1/migration.sql', "INSERT INTO notes (body) VALUES ('forward-only: no');\nALTER TABLE t DROP c;", false],
+    ['prisma/migrations/1/migration.sql', "INSERT INTO a SELECT * FROM b WHERE note = 'forward-only: no';\nALTER TABLE t DROP c;", false],
+    ['database/migrations/1.php', '/**\n * forward-only: the old table is archived\n */\nreturn new class extends Migration {\n  public function up(): void { Schema::drop("t"); }\n};\n', true],
+    ['db/migrate/1.rb', '# forward-only: the backfill cannot be undone\nclass Fill < ActiveRecord::Migration[8.0]\n  def up\n    execute "UPDATE t SET c = 1"\n  end\nend\n', true],
+    // A downgrade that only raises has no way back.
+    ['a/versions/1.py', 'def upgrade():\n    op.drop_column("t", "c")\n\ndef downgrade():\n    raise NotImplementedError("no way back")\n', false],
+    ['a/versions/1.py', 'def upgrade():\n    op.drop_column("t", "c")\n\ndef downgrade():\n    raise NotImplementedError\n', false],
+    ['a/versions/1.py', 'def upgrade():\n    op.add_column("t", c)\n\ndef downgrade():\n    if dialect() == "sqlite":\n        raise NotImplementedError\n    op.drop_column("t", "c")\n', true],
+    // Django: a reverse of None, or a second argument that is only a keyword, is none.
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill, reverse_code=None)]\n', false],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill, elidable=True)]\n', false],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill, reverse_code=unfill, elidable=True)]\n', true],
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunSQL("UPDATE t SET c = 1", None)]\n', false],
+    // Rails change: what Rails itself cannot reverse.
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  def change\n    execute "UPDATE t SET c = 1"\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  def change\n    reversible do |dir|\n      dir.up { execute "UPDATE t SET c = 1" }\n      dir.down { execute "UPDATE t SET c = NULL" }\n    end\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  def change\n    reversible do |dir|\n      dir.up do\n        execute "UPDATE t SET c = 1"\n      end\n      dir.down do\n        execute "UPDATE t SET c = NULL"\n      end\n    end\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c, :integer, null: true\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column(:t, :c, type: :integer)\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class WidenC < ActiveRecord::Migration[8.0]\n  def change\n    change_column :t, :c, :bigint\n  end\nend\n', false],
+    // forward-only alone on a line of a block comment or docstring counts; one after code on its line does not.
+    ['migrations/1.sql', '/*\n  forward-only: the old rows are gone\n*/\nALTER TABLE t DROP c;', true],
+    ['a/versions/1.py', '"""Drop c.\n\nforward-only: nobody reads c since v3\n"""\ndef upgrade():\n    op.drop_column("t", "c")\n', true],
+    ['prisma/migrations/1/migration.sql', "INSERT INTO notes (body) VALUES ('x -- forward-only: no');\nALTER TABLE t DROP c;", false],
+    ['prisma/migrations/1/migration.sql', "INSERT INTO notes (body) VALUES ('a #forward-only: x');\nALTER TABLE t DROP c;", false],
+    ['prisma/migrations/1/migration.sql', 'ALTER TABLE t DROP c; -- forward-only: x', false],
+    // Rails: an option is no type; a trailing comment is no argument; remove_columns needs type:, drop_table a block.
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c, null: true\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c, default: 1\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c # unused, since v2\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_column :t, :c, :string # unused\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_columns :t, :c, :d\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropC < ActiveRecord::Migration[8.0]\n  def change\n    remove_columns :t, :c, :d, type: :string\n  end\nend\n', true],
+    ['db/migrate/1.rb', 'class DropT < ActiveRecord::Migration[8.0]\n  def change\n    drop_table :t\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class DropT < ActiveRecord::Migration[8.0]\n  def change\n    drop_table :t do |t|\n      t.string :c\n    end\n  end\nend\n', true],
+    // Only a real reversible or up_only block covers execute, and only the execute inside it.
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  # not reversible, sorry\n  def change\n    execute "UPDATE t SET c = 1"\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  def change\n    reversible do |dir|\n      dir.up { execute "UPDATE t SET c = 1" }\n      dir.down { execute "UPDATE t SET c = NULL" }\n    end\n    execute "DELETE FROM t"\n  end\nend\n', false],
+    ['db/migrate/1.rb', 'class Fill < ActiveRecord::Migration[8.0]\n  def change\n    add_column :t, :c, :integer\n    up_only do\n      execute "UPDATE t SET c = 1"\n    end\n  end\nend\n', true],
+    // A comma inside a string literal is no argument separator.
+    ['app/migrations/2.py', 'class Migration(migrations.Migration):\n    operations = [migrations.RunSQL("SELECT 1, 2")]\n', false],
+  ];
+  for (const [path, text, passes] of cases) {
+    const why = migrationProblem(path, text, none);
+    assert.equal(why === null, passes, `${path}: ${text.slice(0, 60)} -> ${why}`);
+    if (why) assert.match(why, /forward-only: <why>/, 'every problem says both ways out');
+  }
+  assert.equal(migrationProblem('m/1.up.sql', 'ALTER TABLE t ADD c int;', (p) => p === 'm/1.down.sql'), null);
+  const flyway = repo({ 'db/migration/V2__add_c.sql': 'ALTER TABLE t ADD c int;', 'db/migration/U2__add_c.sql': 'ALTER TABLE t DROP c;' });
+  assert.equal(migrationProblem(join(flyway, 'db/migration/V2__add_c.sql'), 'ALTER TABLE t ADD c int;'), null, 'Flyway: a U file of the same version');
+});
+
+test('migrations during a merge conflict: a conflicted file is checked once, not once per stage', () => {
+  const dir = repo({ 'README.md': 'x\n' });
+  const git = gitIn(dir);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  git('switch', '-qc', 'a');
+  write(dir, { 'migrations/0002_c.up.sql': 'ALTER TABLE t ADD c int;\n' });
+  git('add', '.');
+  git('commit', '-qm', 'a');
+  git('switch', '-qc', 'b', 'main');
+  write(dir, { 'migrations/0002_c.up.sql': 'ALTER TABLE t ADD c bigint;\n' });
+  git('add', '.');
+  git('commit', '-qm', 'b');
+  git('merge', '-q', 'a');
+  const r = backend(dir, ['migrations', '--all']);
+  assert.deepEqual(r.json.files, ['migrations/0002_c.up.sql']);
+  assert.equal(r.json.problems.length, 1);
+});
+
+test('migrations with no default branch (trunk, a shallow clone): every one is checked, and the output says why', () => {
+  const dir = repo({ 'migrations/0001_old.up.sql': 'CREATE TABLE t (id int);\n' });
+  const git = gitIn(dir);
+  git('init', '-q', '-b', 'trunk');
+  git('add', '.');
+  git('commit', '-qm', 'old');
+  const r = backend(dir, ['migrations']);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.against, 'all');
+  assert.match(r.json.note, /no default branch found.*--base/);
+});
+
+test('migrations: only files changed since the default branch are checked; check fails on them, forward-only passes', () => {
+  const dir = repo({ 'package.json': JSON.stringify({ scripts: { test: node('') } }), 'migrations/0001_old.up.sql': 'CREATE TABLE t (id int);\n' });
+  const git = gitIn(dir);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'old');
+  git('switch', '-qc', 'feat');
+  write(dir, { 'migrations/0002_status.up.sql': 'ALTER TABLE t ADD status text;\n', 'migrations/0003_drop.sql': '-- forward-only: the column held nothing since v2\nALTER TABLE t DROP legacy;\n' });
+  let r = backend(dir, ['migrations']);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.against, 'main');
+  assert.deepEqual(r.json.files, ['migrations/0002_status.up.sql', 'migrations/0003_drop.sql'], 'the old one on main is not checked');
+  assert.deepEqual(r.json.problems.map((p) => p.file), ['migrations/0002_status.up.sql']);
+  r = backend(dir, ['check']);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.steps.at(-1).status, 'failed');
+  write(dir, { 'migrations/0002_status.down.sql': 'ALTER TABLE t DROP status;\n' });
+  git('add', '.');
+  git('commit', '-qm', 'status');
+  r = backend(dir, ['check']);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.equal(r.json.steps.at(-1).files, 3);
+  assert.equal(backend(dir, ['migrations', '--all']).json.problems.length, 1, '--all checks the old one too');
+});
+
+test('migrations in a monorepo: a root below the repo top checks its own changed files, by paths from itself', () => {
+  const top = repo({ 'README.md': 'mono\n' });
+  const git = gitIn(top);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  git('switch', '-qc', 'feat');
+  write(top, { 'services/api/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'services/other/migrations/0001_b.up.sql': 'CREATE TABLE b (id int);\n' });
+  git('add', '.');
+  git('commit', '-qm', 'two services');
+  const r = backend(join(top, 'services', 'api'), ['migrations']);
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.json.files, ['migrations/0001_a.up.sql']);
+  assert.deepEqual(r.json.problems.map((p) => p.file), ['migrations/0001_a.up.sql']);
+});
+
+test('every migration (no git, or --all): installed packages, build output and .gitignored files are not the repo\'s', () => {
+  const files = {
+    'app/migrations/0001_a.py': 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(fill)]\n',
+    '.venv/lib/python3.13/site-packages/django/contrib/auth/migrations/0001_initial.py': 'class Migration(migrations.Migration):\n    operations = [migrations.RunPython(f)]\n',
+    'target/debug/migrations/0001.sql': 'DROP TABLE t;',
+    'dist/migrations/0001.js': 'exports.up = () => {};',
+    '.cache/migrations/0001.sql': 'DROP TABLE t;',
+    'app/migrations/0002_café.py': 'class Migration(migrations.Migration):\n    operations = []\n',
+  };
+  const ours = ['app/migrations/0001_a.py', 'app/migrations/0002_café.py'];
+  const plain = repo(files);
+  assert.deepEqual(backend(plain, ['migrations']).json.files, ours, 'no git: a walk that skips them');
+  // No .gitignore for .venv, target or dist here (older virtualenvs, pip --target): git lists them, the filter drops them.
+  const tracked = repo({ ...files, '.gitignore': 'tmp/\n', 'tmp/migrations/0001.sql': 'DROP TABLE t;' });
+  const git = gitIn(tracked);
+  git('init', '-q', '-b', 'main');
+  const r = backend(tracked, ['migrations', '--all']);
+  assert.deepEqual(r.json.files, ours, 'git: .gitignore honoured, a non-ASCII name kept unquoted');
+});

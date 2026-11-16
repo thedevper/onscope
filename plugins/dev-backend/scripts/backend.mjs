@@ -1,0 +1,402 @@
+#!/usr/bin/env node
+// dev-backend's mechanical steps. Run from the server's repo root (or pass --root):
+//   backend.mjs check [--timeout <minutes>] [--base <ref>]  the repo's own lint, typecheck, build and tests in every
+//       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below
+//   backend.mjs migrations [--base <ref> | --all]            each migration changed since the default branch (or every
+//       one with --all) has a down step (a heuristic: it does not prove the step reverses the change), or a comment
+//       `forward-only: <why>`
+// Each prints JSON on stdout. check exits 0 when every step found passed, 1 when one failed (or a project file cannot be
+// read), 2 when the root has a stack it does not automate (Java, Kotlin, .NET, Ruby, Elixir) and nothing failed: its
+// checks are run by hand (migrations are still checked), 3 when no ecosystem has a test step or every test step ran no
+// tests (nothing proves the change). migrations exits 0 or 1.
+// A wrong option exits 64.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const TAIL = 30;
+const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
+const has = (root, ...files) => files.some((f) => existsSync(join(root, f)));
+
+// The script names each step answers to in package.json or composer.json, first found wins.
+const NODE_STEPS = [['lint', ['lint']], ['typecheck', ['typecheck', 'type-check', 'check-types', 'types', 'tsc']], ['build', ['build']], ['test', ['test', 'test:unit', 'test:ci']]];
+const PHP_STEPS = [['lint', ['lint', 'cs', 'phpcs', 'cs:check']], ['typecheck', ['phpstan', 'analyse', 'analyze', 'stan', 'psalm']], ['test', ['test', 'tests', 'phpunit', 'pest']]];
+// npm init's placeholder test script fails by design: it is no test.
+const PLACEHOLDER = /no test specified/;
+const pick = (scripts, names) => names.find((n) => (typeof scripts?.[n] === 'string' ? scripts[n].trim() && !(n === 'test' && PLACEHOLDER.test(scripts[n])) : Array.isArray(scripts?.[n]) && scripts[n].length));
+
+export function nodeManager(root, pkg) {
+  const declared = /^(npm|pnpm|yarn|bun)@/.exec(pkg.packageManager ?? '')?.[1];
+  if (declared) return declared;
+  for (const [file, pm] of [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lock', 'bun'], ['bun.lockb', 'bun']]) if (existsSync(join(root, file))) return pm;
+  return 'npm';
+}
+
+// Python tools run through the project's own runner when its lockfile says which, else from .venv, else from PATH.
+function pyRun(root, tool) {
+  if (has(root, 'uv.lock')) return ['uv', 'run', tool];
+  if (has(root, 'poetry.lock')) return ['poetry', 'run', tool];
+  if (has(root, 'pdm.lock')) return ['pdm', 'run', tool];
+  const venv = join(root, '.venv', 'bin', tool);
+  return [existsSync(venv) ? venv : tool];
+}
+
+// Each ecosystem at the root, and the command for each of its steps (null: the repo has none for that step).
+// A step is found from the repo's own config, never invented: a tool the repo does not configure is not run. The one
+// exception is a toolchain's own checker that needs no config (go vet, cargo clippy).
+export function findEcosystems(root) {
+  const out = [];
+  if (has(root, 'package.json')) {
+    let pkg = null;
+    try { pkg = JSON.parse(read(join(root, 'package.json'))); } catch (e) { out.push({ ecosystem: 'node', error: `package.json cannot be read: ${e.message}` }); }
+    if (pkg) {
+      const pm = nodeManager(root, pkg);
+      // node --test passes with "tests 0" when it finds no files; Jest, Vitest and Mocha fail on their own.
+      const ranNone = (o) => /^(?:#|ℹ) tests 0\s*$/m.test(o);
+      out.push({ ecosystem: 'node', steps: NODE_STEPS.map(([step, names]) => { const s = pick(pkg.scripts, names); return { step, command: s ? [pm, 'run', s] : null, ...(step === 'test' ? { ranNone } : {}) }; }) });
+    }
+  }
+  if (has(root, 'go.mod')) {
+    const golangci = has(root, '.golangci.yml', '.golangci.yaml', '.golangci.toml', '.golangci.json');
+    out.push({ ecosystem: 'go', steps: [
+      { step: 'lint', command: golangci ? ['golangci-lint', 'run'] : ['go', 'vet', './...'] },
+      { step: 'build', command: ['go', 'build', './...'] },
+      // `go test ./...` passes with only "[no test files]" or "[no tests to run]": that proves nothing. Output it does not
+      // recognise counts as tests run.
+      { step: 'test', command: ['go', 'test', './...'], ranNone: (out) => /\[no (?:test files|tests to run)\]/.test(out) && !out.split('\n').some((l) => /^ok\s/.test(l) && !/\[no tests to run\]/.test(l)) },
+    ] });
+  }
+  // A Django app often has only requirements.txt beside manage.py.
+  if (has(root, 'pyproject.toml', 'setup.py', 'setup.cfg') || (has(root, 'requirements.txt') && has(root, 'manage.py'))) {
+    const cfg = ['pyproject.toml', 'setup.cfg', 'tox.ini'].map((f) => read(join(root, f))).join('\n');
+    const lint = /^\[tool\.ruff\b/m.test(cfg) || has(root, 'ruff.toml', '.ruff.toml') ? pyRun(root, 'ruff').concat('check', '.')
+      : /^\[flake8\]/m.test(cfg) || has(root, '.flake8') ? pyRun(root, 'flake8') : null;
+    const typecheck = /^\[(tool\.)?mypy\b/m.test(cfg) || has(root, 'mypy.ini', '.mypy.ini') ? pyRun(root, 'mypy').concat('.')
+      : /^\[tool\.pyright\b/m.test(cfg) || has(root, 'pyrightconfig.json') ? pyRun(root, 'pyright') : null;
+    const test = /^\[(tool\.pytest|tool:pytest)\b/m.test(cfg) || has(root, 'pytest.ini', 'conftest.py', 'tests', 'test') ? pyRun(root, 'pytest')
+      : has(root, 'manage.py') ? pyRun(root, 'python').concat('manage.py', 'test') : null;
+    // pytest exits 5 when it collected no tests; unittest (manage.py test) prints "Ran 0 tests".
+    out.push({ ecosystem: 'python', steps: [{ step: 'lint', command: lint }, { step: 'typecheck', command: typecheck }, { step: 'test', command: test, noneCode: 5, ranNone: (o) => /^Ran 0 tests\b/m.test(o) }] });
+  }
+  if (has(root, 'composer.json')) {
+    let c = null;
+    try { c = JSON.parse(read(join(root, 'composer.json'))); } catch (e) { out.push({ ecosystem: 'php', error: `composer.json cannot be read: ${e.message}` }); }
+    if (c) {
+      const bin = (t) => (existsSync(join(root, 'vendor', 'bin', t)) ? [join('vendor', 'bin', t)] : null);
+      const steps = PHP_STEPS.map(([step, names]) => { const s = pick(c.scripts, names); return { step, command: s ? ['composer', 'run-script', s] : null }; });
+      // No composer script for a step, but the tool is installed and configured: run it directly.
+      if (!steps[1].command && has(root, 'phpstan.neon', 'phpstan.neon.dist', 'phpstan.dist.neon') && bin('phpstan')) steps[1].command = [...bin('phpstan'), 'analyse'];
+      if (!steps[2].command && has(root, 'phpunit.xml', 'phpunit.xml.dist', 'phpunit.dist.xml')) steps[2].command = bin('pest') ?? bin('phpunit');
+      steps[2].ranNone = (o) => /No tests executed!/.test(o);
+      out.push({ ecosystem: 'php', steps });
+    }
+  }
+  if (has(root, 'Cargo.toml')) {
+    out.push({ ecosystem: 'rust', steps: [
+      { step: 'lint', command: ['cargo', 'clippy', '--all-targets', '--', '-D', 'warnings'] },
+      { step: 'build', command: ['cargo', 'build'] },
+      // `cargo test` passes with "running 0 tests" for every target (doc-tests included): that proves nothing.
+      { step: 'test', command: ['cargo', 'test'], ranNone: (out) => { const n = [...out.matchAll(/running (\d+) tests?/g)]; return n.length > 0 && n.every((m) => m[1] === '0'); } },
+    ] });
+  }
+  return out;
+}
+
+function runStep(root, ecosystem, { step, command, ranNone, noneCode }, minutes) {
+  const t = Date.now();
+  // CI=1 makes watch-by-default runners (vitest, jest under some configs) run once.
+  const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+  // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
+  const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
+  const why = r.error?.code === 'ENOENT' ? `${command[0]} not found: install the repo's tools (its own setup step) and run again`
+    : r.error?.code === 'ETIMEDOUT' ? `timed out after ${minutes} min` : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : undefined;
+  const none = noneCode !== undefined && r.status === noneCode;
+  const entry = { ecosystem, step, command: command.join(' '), status: r.status === 0 || none ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
+  if (why) entry.why = why;
+  if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
+  if (entry.status === 'failed') entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
+  return entry;
+}
+
+const NO_TESTS = 'nothing proves the change; add the repo\'s tests and its test command (dev-backend is test first), then run check again';
+
+function migrationStep(root, base) {
+  const m = migrations(root, base, false);
+  return { ecosystem: 'migrations', step: 'reversible', status: m.problems.length ? 'failed' : m.files.length ? 'passed' : 'none', files: m.files.length, ...(m.problems.length ? { problems: m.problems } : {}), ...(m.note ? { note: m.note } : {}) };
+}
+
+// The stacks check does not automate, by their project files. A Ruby app is a Gemfile with a Rack or Rails app beside
+// it (a Gemfile alone is often only tooling, such as fastlane).
+export function manualStacks(root) {
+  const names = readdirSafe(root);
+  return [
+    ['java or kotlin', names.some((n) => /^(?:pom\.xml|build\.gradle(?:\.kts)?)$/.test(n))],
+    ['.net', names.some((n) => /\.(?:csproj|fsproj|sln)$/.test(n))],
+    ['ruby', has(root, 'Gemfile') && has(root, 'config.ru', join('config', 'application.rb'))],
+    ['elixir', has(root, 'mix.exs')],
+  ].filter(([, on]) => on).map(([n]) => n);
+}
+const BY_HAND = 'run the checks for this stack by hand, as stacks.md lists, and report each one with its result';
+
+function check(root, minutes, base) {
+  const found = findEcosystems(root);
+  const manual = manualStacks(root);
+  if (!found.length) {
+    // Its migrations (Rails) are still checked; one that fails is a failure to fix, as anywhere.
+    const step = migrationStep(root, base);
+    const message = `stack not automated (${manual.length ? manual.join(', ') : 'no package.json, go.mod, pyproject.toml, composer.json or Cargo.toml'} at ${root}): ${BY_HAND}; if the server is in a subfolder, pass --root`;
+    if (step.status === 'failed') return done(1, { ok: false, automated: false, ecosystems: [], failed: 1, steps: [step], message: `a migration has no way back (fix it first); then ${message}` });
+    return done(2, { ok: false, automated: false, steps: [step], message });
+  }
+  const broken = found.filter((e) => e.error);
+  if (broken.length) return done(1, { ok: false, ecosystems: found.map((e) => e.ecosystem), failed: broken.length, steps: broken.map((e) => ({ ecosystem: e.ecosystem, step: 'read', status: 'failed', why: e.error })), message: `${broken.map((e) => e.error).join('; ')}: fix the file and run check again` });
+  const missing = found.flatMap((e) => e.steps.filter((s) => !s.command).map((s) => `${e.ecosystem}:${s.step}`));
+  if (!found.some((e) => e.steps.some((s) => s.step === 'test' && s.command))) {
+    return done(3, { ok: false, ecosystems: found.map((e) => e.ecosystem), failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });
+  }
+  const steps = [];
+  for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.ecosystem, s, minutes) : { ecosystem: e.ecosystem, step: s.step, status: 'missing' });
+  steps.push(migrationStep(root, base));
+  for (const s of steps) if (s.tests === 0) missing.push(`${s.ecosystem}:test (ran no tests)`);
+  const failed = steps.filter((s) => s.status === 'failed').length;
+  const value = { ok: !failed, ecosystems: found.map((e) => e.ecosystem), failed, missing, steps };
+  // A test step that passed with no tests in it (go's "[no test files]", cargo's "running 0 tests") counts as none.
+  if (!failed && !steps.some((s) => s.step === 'test' && s.status === 'passed' && s.tests !== 0)) {
+    return done(3, { ...value, ok: false, message: `the test steps ran no tests: ${NO_TESTS}` });
+  }
+  // A Rails or Java app with a package.json for its assets: the automated part passed, the server's own checks did not run.
+  if (!failed && manual.length) return done(2, { ...value, ok: false, automated: false, manual, message: `${manual.join(', ')} not automated: ${BY_HAND}` });
+  return done(failed ? 1 : 0, value);
+}
+
+// ---- migrations ----
+
+// Folders migration tools write to: Rails db/migrate, Laravel database/migrations, Django <app>/migrations,
+// Alembic alembic/versions or migrations/versions, Prisma prisma/migrations, Drizzle drizzle/, golang-migrate, goose,
+// dbmate, Knex, TypeORM, Sequelize and Flyway (db/migration, sql/migrations and the like).
+const MIGRATION_PATH = /(?:^|\/)(?:migrations?|migrate|alembic\/versions|drizzle)\/(?:.*\/)?[^/]+\.(?:sql|py|php|js|cjs|mjs|ts|rb|go)$/;
+// Folders that are not the repo's own code: dot-folders (.venv, .git), installed packages and build output.
+const NOT_OURS = /^(?:\..+|node_modules|vendor|site-packages|target|dist|build|__pycache__)$/;
+const NOT_MIGRATION = /(?:^|\/)(?:__init__\.py|.*\.(?:test|spec|d)\.[jt]s)$/;
+export const isMigration = (path) => MIGRATION_PATH.test(path) && !NOT_MIGRATION.test(path) && !path.split('/').slice(0, -1).some((d) => NOT_OURS.test(d));
+// The escape is the comment form the message asks for, `forward-only: <why>`, on a line of its own: after a comment
+// mark (-- # // /* or a docblock's *) that starts the line, or alone on a line inside a block comment or docstring.
+// A mere mention ("NOT forward-only") or a line of code (a string literal, a trailing comment) is none.
+const FORWARD_ONLY = /^[ \t]*(?:(?:--|#|\/\/|\/\*|\*)[^\n]*?)?\bforward[- ]only\s*:/im;
+
+// The body of a brace-delimited block starting at the first { at or after i, without comments.
+function braceBody(text, i) {
+  const open = text.indexOf('{', i);
+  if (open < 0) return null;
+  let depth = 0;
+  for (let j = open; j < text.length; j++) {
+    if (text[j] === '{') depth++;
+    else if (text[j] === '}' && --depth === 0) return text.slice(open + 1, j).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(?:\/\/|#)[^\n]*/g, '').trim();
+  }
+  return null;
+}
+
+// The body of a Python def starting on the line at i: the indented lines after it, without comments, docstrings or pass.
+function pyBody(text, i) {
+  const lines = text.slice(i).split('\n');
+  const own = /^\s*/.exec(lines[0])[0].length;
+  const body = [];
+  for (const l of lines.slice(1)) {
+    if (l.trim() && /^\s*/.exec(l)[0].length <= own) break;
+    body.push(l);
+  }
+  return body.join('\n').replace(/("""|''')[\s\S]*?\1/g, '').replace(/#[^\n]*/g, '').replace(/^\s*pass\s*$/gm, '').trim();
+}
+
+// The text of each call to fn(…), balanced parentheses.
+function calls(text, fn) {
+  const out = [];
+  for (const m of text.matchAll(new RegExp(`\\b${fn}\\s*\\(`, 'g'))) {
+    let depth = 0;
+    for (let j = m.index + m[0].length - 1; j < text.length; j++) {
+      if (text[j] === '(') depth++;
+      else if (text[j] === ')' && --depth === 0) { out.push(text.slice(m.index + m[0].length, j)); break; }
+    }
+  }
+  return out;
+}
+// A call's argument text split at its top-level commas.
+const topArgs = (args) => {
+  const out = [''];
+  let d = 0;
+  let q = null; // the quote of the string literal we are in
+  for (let i = 0; i < args.length; i++) {
+    const c = args[i];
+    if (q) {
+      if (c === '\\') { out[out.length - 1] += c + (args[++i] ?? ''); continue; }
+      if (c === q) q = null;
+    } else if ('\'"`'.includes(c)) q = c;
+    else if ('([{'.includes(c)) d++;
+    else if (')]}'.includes(c)) d--;
+    if (c === ',' && d === 0 && !q) out.push(''); else out[out.length - 1] += c;
+  }
+  return out.map((a) => a.trim()).filter(Boolean);
+};
+// The reverse argument of a Django RunPython or RunSQL call: the keyword, else the second positional argument.
+const reverseOf = (args, kw) => {
+  const all = topArgs(args);
+  const named = all.find((a) => new RegExp(`^${kw}\\s*=`).test(a));
+  if (named) return named.replace(/^\w+\s*=\s*/, '');
+  return all[1] && !/^\w+\s*=(?!=)/.test(all[1]) ? all[1] : null;
+};
+
+// Why a migration has no way back, or null when it has one (or says it is forward-only).
+export function migrationProblem(path, text, exists = (p) => existsSync(p)) {
+  if (FORWARD_ONLY.test(text)) return null;
+  const name = basename(path);
+  const say = (what) => `${what}; write the reverse step, or a comment \`forward-only: <why>\` when there can be none`;
+  if (name.endsWith('.sql')) {
+    if (/\.down\.sql$/.test(name) || /^U\d/.test(name)) return null; // the reverse files themselves
+    if (/^R__/.test(name)) return null; // Flyway repeatable: rerun whole on each change, no version to undo
+    if (/\.up\.sql$/.test(name)) return exists(join(dirname(path), name.replace(/\.up\.sql$/, '.down.sql'))) ? null : say(`no ${name.replace(/\.up\.sql$/, '.down.sql')} beside it`);
+    if (/\+goose\s+Up/i.test(text)) return /\+goose\s+Down[\s\S]*?^\s*(?!--)\S/im.test(text) ? null : say('its `-- +goose Down` section is missing or empty');
+    if (/--\s*migrate:up/i.test(text)) return /--\s*migrate:down[\s\S]*?^\s*(?!--)\S/im.test(text) ? null : say('its `-- migrate:down` section is missing or empty');
+    const flyway = /^V([\d._]+)__/.exec(name);
+    if (flyway) return readdirSafe(dirname(path)).some((f) => f.startsWith(`U${flyway[1]}__`)) ? null : say(`no U${flyway[1]}__ undo file beside it`);
+    // Prisma (migration.sql in its own folder), Drizzle and plain SQL have no down step of their own.
+    return exists(join(dirname(path), 'down.sql')) ? null : say('plain SQL with no down step (Prisma and Drizzle generate none): no down.sql beside it');
+  }
+  if (name.endsWith('.py')) {
+    const up = /^[ \t]*def\s+upgrade\s*\(/m.exec(text);
+    if (up) {
+      const down = /^[ \t]*def\s+downgrade\s*\(/m.exec(text);
+      const body = down && pyBody(text, down.index);
+      if (!body) return say('downgrade() is missing or empty');
+      return /^raise\b[^\n]*(?:\([\s\S]*\))?$/.test(body) ? say('downgrade() only raises') : null;
+    }
+    if (/class\s+Migration\b/.test(text)) {
+      const none = (r) => !r || r === 'None';
+      if (calls(text, 'RunPython').some((a) => none(reverseOf(a, 'reverse_code')))) return say('RunPython without reverse_code');
+      if (calls(text, 'RunSQL').some((a) => none(reverseOf(a, 'reverse_sql')))) return say('RunSQL without reverse_sql');
+    }
+    return null; // Django's other operations reverse themselves
+  }
+  if (name.endsWith('.rb')) {
+    if (/IrreversibleMigration/.test(text)) return say('it raises IrreversibleMigration');
+    if (/^\s*def\s+change\b/m.test(text)) return railsChange(text, say);
+    return /^\s*def\s+down\b/m.test(text) ? null : say('def up with no def down');
+  }
+  if (name.endsWith('.go')) return /AddMigration\w*\(\s*[\w.]+\s*,\s*nil\s*\)/.test(text) ? say('its down function is nil') : null;
+  // PHP (Laravel, Phinx), JS and TS (Knex, TypeORM, Sequelize, node-pg-migrate): an up needs a down with a body.
+  if (!/\bup\s*[(:=]/.test(text)) return null;
+  if (/^\s*(?:public\s+)?function\s+change\s*\(/m.test(text)) return null; // Phinx's reversible change()
+  const down = /\b(?:function\s+down|exports\.down\s*=|(?:async\s+)?down\s*[(:=])/.exec(text);
+  if (!down) return say('no down step');
+  if (/\bdown\s*[:=]\s*(?:null|undefined)\b/.test(text)) return say('its down step is empty');
+  // An arrow with an expression body (`down = (knex) => knex.schema.dropTable('t')`) has no braces of its own.
+  if (/^[^{;]*?=>\s*(?!\{)\S/.test(text.slice(down.index + down[0].length))) return null;
+  const body = braceBody(text, down.index);
+  return body === null || body ? null : say('its down step is empty');
+}
+
+// Rails cannot reverse these inside change: raw SQL outside a reversible or up_only block, a column removed without its
+// type, a table dropped with nothing to rebuild it from, or a column changed in place.
+function railsChange(text, say) {
+  const lines = text.split('\n');
+  // A call's arguments: the rest of its line without parentheses or a trailing comment.
+  const argsOf = (l, fn) => topArgs(l.replace(new RegExp(`^\\s*${fn}\\b\\(?`), '').replace(/\s#[^'"]*$/, '').replace(/\)\s*$/, ''));
+  const isType = (a) => /^:?type\s*(?::|=>)/.test(a);
+  const positional = (args) => args.filter((a) => !/^:?\w+\s*(?::\s|=>)/.test(a));
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const block = /^(\s*)(?:reversible|up_only)\b/.exec(l);
+    if (block) {
+      // Skip the block: to the `end` at its own indent, or only its line when it closes there.
+      if (/\bdo\b/.test(l) && !/\bend\s*$/.test(l)) while (i + 1 < lines.length && !new RegExp(`^${block[1]}end\\b`).test(lines[i + 1])) i++;
+      continue;
+    }
+    if (/^\s*execute\b/.test(l)) return say('def change runs execute outside a reversible or up_only block');
+    if (/^\s*remove_column\b/.test(l)) {
+      const a = argsOf(l, 'remove_column');
+      if (positional(a).length < 3 && !a.some(isType)) return say('def change calls remove_column without the column type');
+    }
+    if (/^\s*remove_columns\b/.test(l) && !argsOf(l, 'remove_columns').some(isType)) return say('def change calls remove_columns without type:');
+    if (/^\s*drop_table\b/.test(l) && argsOf(l, 'drop_table').length < 2 && !/\b(?:do|\{)/.test(l.replace(/^\s*drop_table\b/, ''))) return say('def change calls drop_table with no block or options to rebuild it from');
+    if (/^\s*change_column\b/.test(l)) return say('def change calls change_column');
+  }
+  return null;
+}
+
+function readdirSafe(dir, options) {
+  try { return readdirSync(dir, options); } catch { return []; }
+}
+
+const git = (root, ...args) => spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+// A path list from git: -z keeps non-ASCII names unquoted; a failed or cut-off list is an error, never a short list.
+const gitPaths = (root, ...args) => {
+  const r = git(root, ...args, '-z');
+  if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${(r.error?.message ?? r.stderr).trim()}`);
+  return r.stdout.split('\0').filter(Boolean);
+};
+
+// The migration files to check: those changed against the merge base with the default branch (committed, staged,
+// unstaged and untracked), or all of them when there is no git or no default branch, or when asked.
+function migrationFiles(root, base, all) {
+  // Every file: git's own list when there is git (it honours .gitignore), else a walk that prunes the folders that are
+  // not the repo's own; isMigration drops those from git's list too. Dirents never follow a symlink.
+  const walk = (d, rel = '') => readdirSafe(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory()
+    ? (NOT_OURS.test(e.name) ? [] : walk(join(d, e.name), `${rel}${e.name}/`)) : [`${rel}${e.name}`]));
+  const inGit = git(root, 'rev-parse', '--git-dir').status === 0;
+  const every = () => (inGit ? gitPaths(root, 'ls-files', '--cached', '--others', '--exclude-standard') : walk(root));
+  const list = (files) => [...new Set(files)].filter(isMigration).sort(); // ls-files lists a conflicted path once per stage
+  if (!all && inGit) {
+    const ref = (base ? [base] : ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']).find((r) => git(root, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
+    const mb = ref && git(root, 'merge-base', 'HEAD', ref);
+    if (mb?.status === 0) {
+      // --relative: a root below the repo's top (services/api in a monorepo) gets paths from itself, only its own.
+      const changed = gitPaths(root, 'diff', '--relative', '--name-only', '--diff-filter=AMR', mb.stdout.trim());
+      return { files: list([...changed, ...gitPaths(root, 'ls-files', '--others', '--exclude-standard')]), against: ref };
+    }
+    if (base) return { files: [], note: `base ${base} not found` };
+    // A shallow CI clone, or a default branch named otherwise (trunk, develop): say why old migrations are checked too.
+    return { files: list(every()), against: 'all', note: 'no default branch found (origin/HEAD, origin/main, origin/master, main, master): every migration was checked; pass --base <ref> to check only the changed ones' };
+  }
+  return { files: list(every()), against: 'all' };
+}
+
+export function migrations(root, base, all) {
+  const { files, against, note } = migrationFiles(root, base, all);
+  const problems = [];
+  for (const f of files) {
+    const p = join(root, f);
+    if (!existsSync(p)) continue;
+    const why = migrationProblem(p, read(p));
+    if (why) problems.push({ file: f, problem: why });
+  }
+  return { against, files, problems, ...(note ? { note } : {}) };
+}
+
+function done(code, value) {
+  process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+  process.exitCode = code;
+}
+
+const USAGE = 'usage: backend.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] | backend.mjs migrations [--root <dir>] [--base <ref> | --all]\n';
+
+// realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  let positionals = [];
+  let o = {};
+  try {
+    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' }, all: { type: 'boolean' } } }));
+  } catch (e) {
+    process.stderr.write(`${e.message}\n`);
+  }
+  const root = resolve(o.root ?? process.cwd());
+  const minutes = Number(o.timeout ?? 20);
+  if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) check(root, minutes, o.base);
+  else if (positionals[0] === 'migrations') {
+    const m = migrations(root, o.base, o.all);
+    done(m.problems.length ? 1 : 0, { ok: !m.problems.length, ...m });
+  } else {
+    process.stderr.write(USAGE);
+    process.exitCode = 64;
+  }
+}
