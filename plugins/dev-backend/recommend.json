@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "note": "dev-backend's recommend catalog, read by onscope's recommend skill while dev-backend is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged.",
+  "items": [
+    {
+      "name": "golang-samber",
+      "for": "Go concurrency and testing patterns (golang-concurrency, golang-testing)",
+      "source": "https://github.com/samber/cc-skills-golang",
+      "ref": "246b6c4c1ab3077dee114beb9ade3bb0527dfebc",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/samber/cc-skills-golang: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/golang-concurrency", "skills/golang-testing"] },
+      "triggers": { "files": ["go.mod"], "topics": ["goroutine", "channel", "Go test", "table-driven test"] },
+      "why": "Go repo: concurrency and tests are where Go code most often goes wrong."
+    },
+    {
+      "name": "golang-eduardo",
+      "for": "Go error handling and observability (go-error-handling, go-observability)",
+      "source": "https://github.com/eduardo-sl/go-agent-skills",
+      "ref": "e25b517bbd0c11db35f75a83a14f18848c1abdb0",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/eduardo-sl/go-agent-skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/(code-quality)/go-error-handling", "skills/(safety)/go-observability"] },
+      "triggers": { "files": ["go.mod"], "topics": ["Go errors", "wrapping errors", "logging", "tracing", "metrics"] },
+      "why": "Go repo: consistent error wrapping and logs make failures findable."
+    },
+    {
+      "name": "ecc-go",
+      "for": "Idiomatic Go structure and conventions (golang-patterns)",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT (formerly affaan-m/everything-claude-code)",
+      "scope": "user",
+      "install": { "skills": ["skills/golang-patterns"] },
+      "triggers": { "files": ["go.mod"], "topics": ["idiomatic Go", "Go project layout"] },
+      "why": "Go repo: one short reference for idiomatic structure."
+    },
+    {
+      "name": "ecc-backend",
+      "for": "REST API design, safe database migrations and Postgres patterns",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/api-design", "skills/database-migrations", "skills/postgres-patterns"] },
+      "triggers": { "packages": ["pg", "postgres", "prisma", "drizzle-orm", "@neondatabase/serverless", "express", "fastify"], "topics": ["REST endpoint", "migration", "Postgres", "index", "schema"] },
+      "why": "Backend work: endpoints, schema changes and queries are hard to undo later."
+    }
+  ]
+}

@@ -25,89 +25,6 @@
       "why": "Rule 6 parks unrelated good ideas as cards; rodu gives them one home across projects."
     },
     {
-      "name": "frontend-design",
-      "for": "Distinctive, production-grade web UI instead of generic layouts",
-      "source": "https://github.com/anthropics/claude-plugins-official",
-      "licence": "Apache-2.0",
-      "licenceVerified": "2026-11-01 gh api repos/anthropics/claude-plugins-official: Apache-2.0 (plugins/frontend-design ships its LICENSE)",
-      "scope": "user",
-      "install": { "plugin": "frontend-design@claude-plugins-official" },
-      "triggers": { "packages": ["react", "next", "vue", "svelte", "astro"], "topics": ["web UI", "landing page", "component design", "หน้าเว็บ", "ออกแบบหน้า"] },
-      "why": "Web front-end work; Anthropic's own skill, from the official marketplace."
-    },
-    {
-      "name": "golang-samber",
-      "for": "Go concurrency and testing patterns (golang-concurrency, golang-testing)",
-      "source": "https://github.com/samber/cc-skills-golang",
-      "ref": "246b6c4c1ab3077dee114beb9ade3bb0527dfebc",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/samber/cc-skills-golang: MIT",
-      "scope": "user",
-      "install": { "skills": ["skills/golang-concurrency", "skills/golang-testing"] },
-      "triggers": { "files": ["go.mod"], "topics": ["goroutine", "channel", "Go test", "table-driven test"] },
-      "why": "Go repo: concurrency and tests are where Go code most often goes wrong."
-    },
-    {
-      "name": "golang-eduardo",
-      "for": "Go error handling and observability (go-error-handling, go-observability)",
-      "source": "https://github.com/eduardo-sl/go-agent-skills",
-      "ref": "e25b517bbd0c11db35f75a83a14f18848c1abdb0",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/eduardo-sl/go-agent-skills: MIT",
-      "scope": "user",
-      "install": { "skills": ["skills/(code-quality)/go-error-handling", "skills/(safety)/go-observability"] },
-      "triggers": { "files": ["go.mod"], "topics": ["Go errors", "wrapping errors", "logging", "tracing", "metrics"] },
-      "why": "Go repo: consistent error wrapping and logs make failures findable."
-    },
-    {
-      "name": "ecc-go",
-      "for": "Idiomatic Go structure and conventions (golang-patterns)",
-      "source": "https://github.com/affaan-m/ECC",
-      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT (formerly affaan-m/everything-claude-code)",
-      "scope": "user",
-      "install": { "skills": ["skills/golang-patterns"] },
-      "triggers": { "files": ["go.mod"], "topics": ["idiomatic Go", "Go project layout"] },
-      "why": "Go repo: one short reference for idiomatic structure."
-    },
-    {
-      "name": "ecc-web",
-      "for": "React and Next.js patterns (react-patterns, nextjs-turbopack)",
-      "source": "https://github.com/affaan-m/ECC",
-      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
-      "scope": "user",
-      "install": { "skills": ["skills/react-patterns", "skills/nextjs-turbopack"] },
-      "triggers": { "packages": ["next", "react"], "topics": ["React component", "Next.js app router", "hooks"] },
-      "why": "React or Next.js repo: current patterns instead of guessed ones."
-    },
-    {
-      "name": "ecc-backend",
-      "for": "REST API design, safe database migrations and Postgres patterns",
-      "source": "https://github.com/affaan-m/ECC",
-      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
-      "scope": "user",
-      "install": { "skills": ["skills/api-design", "skills/database-migrations", "skills/postgres-patterns"] },
-      "triggers": { "packages": ["pg", "postgres", "prisma", "drizzle-orm", "@neondatabase/serverless", "express", "fastify"], "topics": ["REST endpoint", "migration", "Postgres", "index", "schema"] },
-      "why": "Backend work: endpoints, schema changes and queries are hard to undo later."
-    },
-    {
-      "name": "ecc-terminal-ops",
-      "for": "Running commands and fixing CI failures with proof of what ran",
-      "source": "https://github.com/affaan-m/ECC",
-      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
-      "scope": "user",
-      "install": { "skills": ["skills/terminal-ops"] },
-      "triggers": { "topics": ["CI failure", "failing build", "run this command", "CI พัง"] },
-      "why": "Evidence-first command runs fit rule 3, report truthfully."
-    },
-    {
       "name": "ecc-council",
       "for": "Weighing a hard decision from several independent viewpoints",
       "source": "https://github.com/affaan-m/ECC",
@@ -142,18 +59,6 @@
       "install": { "skills": ["skills/security-audit"] },
       "triggers": { "topics": ["security review", "security audit", "pen test", "vulnerability", "ตรวจความปลอดภัย"] },
       "why": "Guidance by default; the full six-phase audit runs only when asked, and target code runs only in a sandbox."
-    },
-    {
-      "name": "nothing-design",
-      "for": "Monochrome, typographic UI in the Nothing design language",
-      "source": "https://github.com/dominikmartn/nothing-design-skill",
-      "ref": "74affbb786af098b18503467b205c10a7df30126",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/dominikmartn/nothing-design-skill: MIT",
-      "scope": "user",
-      "install": { "skills": ["nothing-design"] },
-      "triggers": { "topics": ["Nothing style", "monochrome UI", "dot matrix", "minimal design"] },
-      "why": "A clear visual direction when the user wants that look."
     },
     {
       "name": "pm-product-on-purpose",
@@ -215,17 +120,6 @@
       "why": "A marketing project. Per project only: a large pack."
     },
     {
-      "name": "vercel",
-      "for": "Deploying and configuring apps on Vercel",
-      "source": "https://github.com/vercel/vercel-plugin",
-      "licence": "Apache-2.0",
-      "licenceVerified": "2026-11-01 gh api repos/vercel/vercel-plugin: spdx NOASSERTION; its LICENSE file read: Apache License 2.0, Vercel Inc.",
-      "scope": "project",
-      "install": { "plugin": "vercel@claude-plugins-official" },
-      "triggers": { "files": ["vercel.json", ".vercel"], "topics": ["Vercel", "deploy to Vercel"] },
-      "why": "A repo deployed on Vercel. Per project only."
-    },
-    {
       "name": "slidev",
       "for": "Slide decks written in Markdown with Slidev",
       "source": "https://github.com/rhuss/cc-slidev",
@@ -235,17 +129,6 @@
       "install": { "marketplace": "rhuss/cc-rhuss-marketplace", "plugin": "slidev@cc-rhuss-marketplace" },
       "triggers": { "packages": ["@slidev/cli"], "files": ["slides.md"], "topics": ["slides", "presentation", "deck", "สไลด์"] },
       "why": "A slides folder. Per project only."
-    },
-    {
-      "name": "ui-ux-pro-max",
-      "for": "UI design systems: styles, palettes, font pairings, UX checks",
-      "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
-      "licence": "MIT",
-      "licenceVerified": "2026-11-01 gh api repos/nextlevelbuilder/ui-ux-pro-max-skill: MIT",
-      "scope": "project",
-      "install": { "marketplace": "nextlevelbuilder/ui-ux-pro-max-skill", "plugin": "ui-ux-pro-max@ui-ux-pro-max-skill" },
-      "triggers": { "topics": ["design system", "color palette", "font pairing", "UX review", "ออกแบบ UI"] },
-      "why": "A design-heavy project. Per project only."
     },
     {
       "name": "mattpocock-skills",

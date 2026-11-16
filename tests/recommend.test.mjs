@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
+// The role plugins this repo ships, each with the catalog its role file's recommend point names.
+const ROLES = ['dev-backend', 'dev-ops', 'dev-web'];
+const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
+const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
+const record = (config, plugins) => {
+  mkdirSync(join(config, 'plugins'), { recursive: true });
+  writeFileSync(join(config, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins }));
+};
+const shipped = (...names) => Object.fromEntries(names.map((n) => [`${n}@onscope`, [{ scope: 'user', installPath: join(ROOT, 'plugins', n) }]]));
 
 function sandbox() {
   const home = tempDir();
@@ -14,6 +24,7 @@ function sandbox() {
   const goRepo = join(home, 'go-shop');
   const webRepo = join(home, 'web-shop');
   mkdirSync(config);
+  record(config, shipped(...ROLES)); // onscope's role plugins installed for the user: their catalogs count
   mkdirSync(join(goRepo, '.git'), { recursive: true });
   writeFileSync(join(goRepo, 'go.mod'), 'module example.test/shop\n');
   mkdirSync(join(webRepo, '.git'), { recursive: true });
@@ -28,10 +39,10 @@ function sandbox() {
   return { home, config, data, goRepo, webRepo, rec, match };
 }
 
-test('catalog: every entry has name, purpose, source, licence verified with a date, install, triggers and why', () => {
+test('catalog: every entry, in onscope and each role catalog, has name, purpose, source, licence verified with a date, install, triggers and why', () => {
   assert.ok(catalog.items.length >= 15);
   const names = new Set();
-  for (const it of catalog.items) {
+  for (const it of allItems) {
     assert.match(it.name, /^[a-z0-9-]+$/, JSON.stringify(it));
     assert.ok(!names.has(it.name), `duplicate ${it.name}`);
     names.add(it.name);
@@ -52,7 +63,7 @@ test('catalog: every entry has name, purpose, source, licence verified with a da
   }
   assert.match(catalog.note, /plugin entries are not pinned/i, 'the plugin pin limit is recorded');
   assert.match(catalog.note, /oiloil-ui-ux-guide/, 'the left-out item and its reason are recorded');
-  for (const want of ['rodu', 'frontend-design', 'context7', 'golang-samber']) assert.ok(names.has(want), want);
+  for (const want of ['rodu', 'context7', 'ddd']) assert.ok(catalog.items.some((i) => i.name === want), want);
 });
 
 test('catalog: the exa plugin is offered for research topics and carries its privacy note', () => {
@@ -99,8 +110,8 @@ test('list --scope user gives only the everywhere items, each with its source an
   const res = rec('list', '--scope', 'user');
   assert.equal(res.code, 0, res.stderr);
   const lines = res.stdout.trim().split('\n');
-  assert.equal(lines.length, catalog.items.filter((i) => i.scope === 'user').length);
-  for (const l of lines) assert.match(l, /\(everywhere\).*Source: https:\/\/github\.com\/\S+ \((MIT|Apache-2\.0)\)\.$/);
+  assert.equal(lines.length, allItems.filter((i) => i.scope === 'user').length);
+  for (const l of lines) assert.match(l, /\(everywhere; from (onscope|dev-[a-z]+)\).*Source: https:\/\/github\.com\/\S+ \((MIT|Apache-2\.0)\)\.$/);
 });
 
 test('match offers the Go items in a Go repo and the web items in a Next repo', () => {
@@ -561,4 +572,147 @@ test('answer is a locked read-modify-write: an answer recorded meanwhile survive
   const held = run('scripts/recommend.mjs', { args: ['answer', 'frontend-design', 'yes', '--global'], env: { ...env, ONSCOPE_LOCK_WAIT_MS: '300' } });
   assert.notEqual(held.code, 0);
   assert.equal(JSON.parse(readFileSync(join(data, 'recommend.json'), 'utf8')).answers['*']['frontend-design'], undefined);
+});
+
+// A role plugin of the test's own, with a role file whose recommend point names its catalog (written as given).
+function rolePlugin(home, name, catalog, point = { v: 1, catalog: 'recommend.json' }) {
+  const dir = join(home, 'plugins', name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'onscope-role.json'), JSON.stringify({ role: name, recommend: point }));
+  if (catalog !== undefined) writeFileSync(join(dir, 'recommend.json'), typeof catalog === 'string' ? catalog : JSON.stringify(catalog));
+  return { [`${name}@test`]: [{ scope: 'user', installPath: dir }] };
+}
+const entry = (name, extra = {}) => ({ name, for: 'A test item', source: 'https://github.com/example/x', licence: 'MIT', scope: 'user', install: { plugin: `${name}@example` }, triggers: { files: ['go.mod'], topics: ['test'] }, why: 'A test.', ...extra });
+const named = (r) => [...r.offer, ...r.candidates].map((o) => o.name);
+
+test('a role catalog is read while its plugin is installed and enabled, each item says where it is from, and is ignored when turned off', () => {
+  const { config, goRepo, match, rec } = sandbox();
+  const on = match(goRepo);
+  assert.equal(on.offer.find((o) => o.name === 'golang-samber')?.from, 'dev-backend');
+  assert.equal(on.offer.find((o) => o.name === 'context7')?.from, 'onscope');
+  assert.match(rec('list').stdout, /^- \*\*golang-samber\*\* \(everywhere; from dev-backend\)/m);
+  // Turned off for the user: dev-backend's items are gone, with nothing said.
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev-backend@onscope': false } }));
+  const off = rec('match', '--dir', goRepo);
+  assert.equal(off.code, 0, off.stderr);
+  assert.equal(off.stderr, '');
+  assert.ok(!named(JSON.parse(off.stdout)).some((n) => ['golang-samber', 'golang-eduardo', 'ecc-go', 'ecc-backend'].includes(n)));
+  assert.notEqual(rec('command', 'golang-samber', '--dir', goRepo).code, 0, 'an item of a plugin turned off is unknown');
+  // Turned off in the project's own settings only: off there, on outside it.
+  writeFileSync(join(config, 'settings.json'), '{}');
+  mkdirSync(join(goRepo, '.claude'), { recursive: true });
+  writeFileSync(join(goRepo, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'dev-backend@onscope': false } }));
+  assert.ok(!named(match(goRepo)).includes('golang-samber'));
+  assert.ok(rec('list').stdout.includes('**golang-samber**'), 'list outside the project still has it');
+});
+
+test('a role plugin installed only for another project adds nothing here', () => {
+  const { config, home, goRepo, match } = sandbox();
+  record(config, { 'dev-backend@onscope': [{ scope: 'project', projectPath: join(home, 'elsewhere'), installPath: join(ROOT, 'plugins', 'dev-backend') }] });
+  assert.ok(!named(match(goRepo)).includes('golang-samber'));
+});
+
+test('no role plugin installed: only onscope catalog items, and nothing on stderr', () => {
+  const { config, goRepo, rec } = sandbox();
+  record(config, {});
+  const res = rec('match', '--dir', goRepo);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stderr, '');
+  const out = JSON.parse(res.stdout);
+  for (const o of [...out.offer, ...out.candidates]) assert.equal(o.from, 'onscope', o.name);
+  const list = rec('list');
+  assert.equal(list.stderr, '');
+  assert.equal(list.stdout.trim().split('\n').length, catalog.items.length);
+});
+
+test('a malformed or newer role catalog is skipped with one note; the rest still works', () => {
+  const { config, home, goRepo, rec } = sandbox();
+  const cases = [
+    ['not JSON', '{ nope', /broken's recommend\.json cannot be read: .*: skipped/],
+    ['no items', { version: 1 }, /broken's recommend\.json has no items list: skipped/],
+    ['an item without why', { version: 1, items: [{ ...entry('half'), why: undefined }] }, /broken's recommend\.json: half has no why: skipped/],
+    ['a newer catalog', { version: 2, items: [entry('later')] }, /broken's recommend\.json is version 2, newer than this onscope reads \(1\): skipped/],
+    ['no catalog file', undefined, /recommend\.catalog: recommend\.json is not there: skipped/],
+    ['a plugin id that is no string', { version: 1, items: [entry('odd', { install: { plugin: 5, skills: ['a'] } })] }, /odd: install needs a plugin or a list of skills: skipped/],
+  ];
+  for (const [label, cat, note] of cases) {
+    rmSync(join(home, 'plugins'), { recursive: true, force: true });
+    record(config, { ...shipped('dev-backend'), ...rolePlugin(home, 'broken', cat) });
+    const res = rec('match', '--dir', goRepo);
+    assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    assert.equal(res.stderr.trim().split('\n').length, 1, `${label}: ${res.stderr}`);
+    assert.match(res.stderr, note, label);
+    assert.doesNotMatch(res.stderr, /\n\s+at /, label);
+    assert.ok(JSON.parse(res.stdout).offer.some((o) => o.name === 'golang-samber'), `${label}: dev-backend still read`);
+  }
+  // A newer recommend point, or one with no version: skipped and named, never fatal.
+  for (const [point, note] of [[{ v: 2, catalog: 'recommend.json' }, /recommend is version 2, newer than this onscope reads \(1\): skipped/], [{ catalog: 'recommend.json' }, /recommend needs a version/]]) {
+    rmSync(join(home, 'plugins'), { recursive: true, force: true });
+    record(config, rolePlugin(home, 'broken', { version: 1, items: [entry('fine')] }, point));
+    const res = rec('list');
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stderr, note);
+    assert.doesNotMatch(res.stdout, /\*\*fine\*\*/);
+  }
+  // A role file that cannot be read is named too, not passed over in silence.
+  rmSync(join(home, 'plugins'), { recursive: true, force: true });
+  record(config, rolePlugin(home, 'broken', { version: 1, items: [entry('fine')] }));
+  writeFileSync(join(home, 'plugins', 'broken', 'onscope-role.json'), '{ nope');
+  const bad = rec('list');
+  assert.equal(bad.code, 0, bad.stderr);
+  assert.match(bad.stderr, /onscope-role\.json of broken@test cannot be read \(EPARSE\): its recommend catalog is skipped/);
+  // The same name twice in one catalog: the first is used, and the note says so.
+  rmSync(join(home, 'plugins'), { recursive: true, force: true });
+  record(config, rolePlugin(home, 'broken', { version: 1, items: [entry('twin'), entry('twin', { for: 'B' })] }));
+  const twin = rec('list');
+  assert.equal(twin.stderr, "recommend: twin is in broken's catalog twice: the first is used\n");
+  assert.equal(twin.stdout.match(/\*\*twin\*\*/g).length, 1);
+  // A catalog outside the plugin is refused.
+  rmSync(join(home, 'plugins'), { recursive: true, force: true });
+  writeFileSync(join(home, 'outside.json'), JSON.stringify({ version: 1, items: [entry('stray')] }));
+  record(config, rolePlugin(home, 'broken', undefined, { v: 1, catalog: '../../outside.json' }));
+  const out = rec('list');
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stderr, /is outside the plugin: skipped/);
+  assert.doesNotMatch(out.stdout, /\*\*stray\*\*/);
+});
+
+test("a name in onscope's and a role's catalog: onscope's is used, named once; a role's own item says its plugin", () => {
+  const { config, home, goRepo, rec } = sandbox();
+  record(config, rolePlugin(home, 'extra', { version: 1, items: [entry('context7', { for: 'A copy' }), entry('extra-go')] }));
+  const res = rec('match', '--dir', goRepo);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stderr, "recommend: context7 is in onscope's catalog and extra's: onscope's is used\n");
+  const offer = JSON.parse(res.stdout).offer;
+  assert.equal(offer.find((o) => o.name === 'context7').for, catalog.items.find((i) => i.name === 'context7').for);
+  assert.equal(offer.find((o) => o.name === 'extra-go').from, 'extra');
+});
+
+test('moved entries keep their exact fields: each is the entry onscope 0.3 shipped, byte for byte as JSON', () => {
+  // sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex.
+  const before = {
+    'dev-backend': { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548' },
+    'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },
+    'dev-web': { 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
+  };
+  for (const [role, items] of Object.entries(before)) {
+    const got = roleCatalog(role).items;
+    assert.deepEqual(got.map((i) => i.name), Object.keys(items), role);
+    for (const it of got) {
+      assert.equal(createHash('sha256').update(JSON.stringify(it)).digest('hex').slice(0, 16), items[it.name], `${role}: ${it.name}`);
+      assert.ok(!catalog.items.some((i) => i.name === it.name), `${it.name} left onscope's catalog`);
+    }
+  }
+});
+
+test('an answer recorded before the move still counts under the moved name', () => {
+  const { config, goRepo, rec, match } = sandbox();
+  const data = join(config, 'onscope');
+  mkdirSync(data, { recursive: true });
+  const at = '2026-11-01T00:00:00.000Z';
+  writeFileSync(join(data, 'recommend.json'), JSON.stringify({ version: 1, answers: { [goRepo]: { 'golang-samber': { answer: 'no', at } }, '*': { 'ecc-web': { answer: 'yes', at } } } }));
+  const out = match(goRepo);
+  assert.ok(!named(out).includes('golang-samber'), 'the no holds');
+  assert.equal(out.offer.find((o) => o.name === 'ecc-web')?.reason, 'answered yes, not installed yet');
+  assert.equal(rec('command', 'ecc-web', '--dir', goRepo).code, 0, 'the yes still prints the install');
 });

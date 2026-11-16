@@ -26,5 +26,6 @@
       "Logs and secrets: are passwords, tokens, keys, connection strings and personal data never logged or returned, and every secret read at runtime, never from code or a committed file?",
       "Breaking changes: does any change remove, rename or retype a field, endpoint or status a client uses, or add a required input? If so, is it a new version beside the old one, which keeps working?"
     ]
-  }
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
 }

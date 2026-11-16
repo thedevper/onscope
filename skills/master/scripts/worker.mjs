@@ -65,7 +65,7 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
-import { findRole, POINTS, readRole, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -275,10 +275,12 @@ function fitSkills(repoDir) {
   });
   const deps = new Set([...pkgNames, ...pkgNames.map((d) => ALIAS[d]).filter(Boolean)]);
   const own = new Set([...skillDirs(join(CFG, 'skills')), ...skillDirs(join(repoDir, '.claude', 'skills'))]);
-  const { on: pluginOn } = pluginsFor(repoDir);
+  const { plugins } = pluginsFor(repoDir);
+  const pluginOn = loadsIn(plugins, CFG, repoDir); // the one rule recommend.mjs uses too
   const names = new Set();
   let docs = false;
-  for (const it of quiet(() => readJson(join(ROOT, 'skills', 'recommend', 'catalog.json'))?.items, [])) {
+  // onscope's catalog plus the catalogs of role plugins that load here, as the recommend skill reads them.
+  for (const it of quiet(() => catalogItems(ROOT, plugins, pluginOn).items, [])) {
     const t = it.triggers ?? {};
     if (!(t.files ?? []).some((f) => files.has(f.toLowerCase())) && !(t.packages ?? []).some((p) => deps.has(p))) continue;
     if (it.install?.plugin) {

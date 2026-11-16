@@ -13,7 +13,7 @@ const file = JSON.parse(readFileSync(join(DEV_BACKEND, ROLE_FILE), 'utf8'));
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 
 test('dev-backend declares all three points at versions this onscope reads, and they read with no note', () => {
-  for (const k of ['brief', 'doneCheck', 'review']) assert.ok(file[k]?.v <= POINTS[k], `${k} v${file[k]?.v}`);
+  for (const k of ['brief', 'doneCheck', 'review', 'recommend']) assert.ok(file[k]?.v <= POINTS[k], `${k} v${file[k]?.v}`);
   const r = readRole({ id: 'dev-backend@onscope', dir: DEV_BACKEND, version: '0.1.0', file });
   assert.deepEqual(r.notes, []);
   assert.deepEqual(r.brief.skills, ['dev-backend:dev-backend']);
@@ -101,6 +101,6 @@ test('--role dev-backend --dry-run: the brief carries its skill and rules, its b
   assert.ok(review, brief);
   file.review.questions.forEach((q, i) => assert.ok(review.includes(`${i + 1}. ${q}`), `question ${i + 1}`));
   assert.equal(entry.role, 'dev-backend');
-  assert.deepEqual(role, { name: 'dev-backend', plugin: 'dev-backend', version: '0.1.0', points: ['brief', 'doneCheck', 'review'], notes: [] });
+  assert.deepEqual(role, { name: 'dev-backend', plugin: 'dev-backend', version: '0.1.0', points: ['brief', 'doneCheck', 'review', 'recommend'], notes: [] });
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
 });

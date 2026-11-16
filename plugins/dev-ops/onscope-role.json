@@ -19,5 +19,6 @@
       "Least privilege: does every job, role and token get only the permissions and resources it needs, with no wildcard left unexplained?",
       "Was production changed, or money spent, by this work? Only with the owner's yes or FULL CONTROL for the project, recorded."
     ]
-  }
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
 }

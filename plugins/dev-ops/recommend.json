@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "note": "dev-ops's recommend catalog, read by onscope's recommend skill while dev-ops is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged.",
+  "items": [
+    {
+      "name": "ecc-terminal-ops",
+      "for": "Running commands and fixing CI failures with proof of what ran",
+      "source": "https://github.com/affaan-m/ECC",
+      "ref": "b38be6a7f6350964d59328b52f0624e1d1d552d1",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/terminal-ops"] },
+      "triggers": { "topics": ["CI failure", "failing build", "run this command", "CI พัง"] },
+      "why": "Evidence-first command runs fit rule 3, report truthfully."
+    }
+  ]
+}

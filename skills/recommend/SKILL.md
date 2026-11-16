@@ -5,7 +5,7 @@ description: Suggest other authors' skills, plugins or MCPs for this project, in
 
 # recommend
 
-onscope ships only its own skills. Good skills by other people are recommended from `${CLAUDE_PLUGIN_ROOT}/skills/recommend/catalog.json`, installed by the user from the original source, under the author's own licence. Plugins install unmodified; a skill install is unmodified except for one added `.onscope-source` file that records its source and commit.
+onscope ships only its own skills. Good skills by other people are recommended from `${CLAUDE_PLUGIN_ROOT}/skills/recommend/catalog.json`, plus the catalog of each installed and enabled role plugin (dev-web, dev-backend, dev-ops: each item's `from` names it), installed by the user from the original source, under the author's own licence. A `recommend:` line on stderr names a role catalog skipped or a name kept from onscope's; say it in one line only if the user asks what is missing. Plugins install unmodified; a skill install is unmodified except for one added `.onscope-source` file that records its source and commit.
 
 1. **Find what fits:** `node "${CLAUDE_PLUGIN_ROOT}/scripts/recommend.mjs" match --dir "$PWD"`.
    - `offer`: items the project's files point to (go.mod, package.json deps, …), not yet installed and never answered in this project, plus any item answered yes that is still not installed (reason "answered yes, not installed yet").

@@ -1,11 +1,12 @@
 // recommend: which catalog items fit a project, what the user answered, and the exact install
 // command. It never installs anything itself and starts no process: Claude runs the printed
-// command only after the user's yes.
+// command only after the user's yes. The items are onscope's catalog plus each installed and enabled
+// role plugin's own (scripts/lib/recommend-catalog.mjs); each says where it is from.
 //
 //   node scripts/recommend.mjs match [--dir <project>]
 //   node scripts/recommend.mjs answer <name> yes|no [--dir <project> | --global]
 //   node scripts/recommend.mjs command <name> [--scope user|project] [--dir <project>]
-//   node scripts/recommend.mjs list [--scope user|project]
+//   node scripts/recommend.mjs list [--scope user|project] [--dir <project>]
 //   node scripts/recommend.mjs readme
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
@@ -15,6 +16,7 @@ import { parseArgs } from 'node:util';
 import { failUncaught, readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, projectRoot, real } from './lib/paths.mjs';
 import { withLock } from './lib/lock.mjs';
+import { catalogItems, pluginOn, shippedRoles } from './lib/recommend-catalog.mjs';
 import { MARK, quote, skillInstall } from './install-command.mjs';
 
 failUncaught(fail);
@@ -29,16 +31,22 @@ function fail(msg) {
   process.exit(1);
 }
 
-const items = readJson(join(pluginRoot(), 'skills', 'recommend', 'catalog.json')).items;
 const statePath = join(dataDir(), 'recommend.json');
 const state = readJsonStrict(statePath) ?? { version: 1, answers: {} };
-const item = (n) => items.find((i) => i.name === n) ?? fail(`unknown item "${n}"`);
 
 const root = () => {
   try {
     return projectRoot(opt.dir);
   } catch (e) {
     fail(e.message);
+  }
+};
+// The project when there is one, for the commands that work without one too.
+const maybeRoot = () => {
+  try {
+    return projectRoot(opt.dir);
+  } catch {
+    return null;
   }
 };
 
@@ -59,6 +67,20 @@ function plugins() {
   }
   return pluginRecord;
 }
+
+// The items for a project (or none: user and managed installs only). A role plugin's catalog is read while the
+// plugin loads there (pluginOn, the rule the worker brief's fitting skills use too). A note (a catalog skipped, a
+// name kept from an earlier catalog) is said once on stderr. The list is kept for the project it was read for.
+const loaded = new Map();
+function catalog(dir) {
+  if (!loaded.has(dir)) {
+    const { items, notes } = catalogItems(pluginRoot(), plugins(), pluginOn(plugins(), configDir(), dir));
+    for (const n of notes) console.error(`recommend: ${n}`);
+    loaded.set(dir, items);
+  }
+  return loaded.get(dir);
+}
+const item = (n, dir) => catalog(dir).find((i) => i.name === n) ?? fail(`unknown item "${n}"`);
 
 // lstat, so a dangling symlink counts as a folder that is there.
 const present = (p) => {
@@ -126,7 +148,7 @@ if (cmd === 'match') {
   const offer = [];
   const candidates = [];
   const conflicts = [];
-  for (const it of items) {
+  for (const it of catalog(dir)) {
     const said = answered[it.name]?.answer;
     if (said === 'no' || installed(it, dir)) continue;
     const blocked = conflict(it, dir);
@@ -135,18 +157,18 @@ if (cmd === 'match') {
       continue;
     }
     const hits = [...(it.triggers.files ?? []).filter((f) => files.has(f.toLowerCase())), ...(it.triggers.packages ?? []).filter((p) => deps.has(p))];
-    const { name: n, for: what, source, licence, scope, why } = it;
+    const { name: n, for: what, source, licence, scope, why, from } = it;
     // A yes that never got installed is offered again rather than forgotten.
     const reason = said === 'yes' ? 'answered yes, not installed yet' : hits.length ? `found ${hits.join(', ')}` : null;
-    if (reason) offer.push({ name: n, for: what, source, licence, scope, why, reason });
-    else candidates.push({ name: n, for: what, topics: it.triggers.topics });
+    if (reason) offer.push({ name: n, for: what, source, licence, scope, why, from, reason });
+    else candidates.push({ name: n, for: what, from, topics: it.triggers.topics });
   }
   console.log(JSON.stringify({ project: dir, offer, candidates, conflicts }, null, 2));
 } else if (cmd === 'answer') {
   // The model types this command, so the record is a reminder of what the user said, not
   // consent. The consent is the user's own reply in chat, and /setup's ask rules put each
   // install through Claude Code's own permission dialog.
-  item(name);
+  item(name, opt.global ? maybeRoot() : root());
   if (!['yes', 'no'].includes(answer)) fail('the answer must be yes or no');
   const key = opt.global ? '*' : root();
   // Read again under the lock: an answer recorded since the read at the top must not be lost.
@@ -160,7 +182,7 @@ if (cmd === 'match') {
 } else if (cmd === 'command') {
   // The install line is printed only once a yes is recorded, for this project or for every
   // project. That record is a reminder, not consent: see answer above.
-  const it = item(name);
+  const it = item(name, maybeRoot());
   const scope = opt.scope ?? it.scope;
   if (!['user', 'project'].includes(scope)) fail('--scope must be user or project');
   const globalYes = state.answers['*']?.[it.name]?.answer === 'yes';
@@ -168,10 +190,14 @@ if (cmd === 'match') {
   if (!globalYes && state.answers[dir]?.[it.name]?.answer !== 'yes') fail(`no yes recorded for ${it.name}: ask the user, then run answer ${it.name} yes`);
   console.log(command(it, scope, dir));
 } else if (cmd === 'list') {
-  for (const it of items.filter((i) => !opt.scope || i.scope === opt.scope)) console.log(`- **${it.name}** (${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}. Source: ${it.source} (${it.licence}).`);
+  for (const it of catalog(maybeRoot()).filter((i) => !opt.scope || i.scope === opt.scope)) console.log(`- **${it.name}** (${it.scope === 'project' ? 'per project' : 'everywhere'}; from ${it.from}): ${it.for}. Source: ${it.source} (${it.licence}).`);
 } else if (cmd === 'readme') {
-  const lines = items.map((it) => `- [${it.name}](${it.source}) (${it.licence}, ${it.scope === 'project' ? 'per project' : 'everywhere'}): ${it.for}.`);
-  const intro = 'onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.';
+  // The README documents what this marketplace ships, so every role plugin in it counts here (never in an offer).
+  const roles = shippedRoles(pluginRoot());
+  const { items, notes } = catalogItems(pluginRoot(), roles, (id) => roles[id][0]);
+  if (notes.length) fail(notes.join('; '));
+  const lines = items.map((it) => `- [${it.name}](${it.source}) (${it.licence}, ${it.scope === 'project' ? 'per project' : 'everywhere'}${it.from === 'onscope' ? '' : `, with the ${it.from} role`}): ${it.for}.`);
+  const intro = "onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme`.";
   console.log(['<!-- recommend:start -->', '## Recommended, not carried', '', intro, '', ...lines, '<!-- recommend:end -->'].join('\n'));
 } else {
   fail('usage: recommend.mjs match | answer <name> yes|no | command <name> | list | readme');

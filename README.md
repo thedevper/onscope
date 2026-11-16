@@ -78,29 +78,19 @@ At the end of a code change the `review` skill picks a depth from the diff (0 se
 <!-- recommend:start -->
 ## Recommended, not carried
 
-onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. This list is generated from skills/recommend/catalog.json by `node scripts/recommend.mjs readme`.
+onscope ships only its own skills. These skills and plugins by other authors are offered by /setup and the recommend skill. Each is installed from its own source, under its own licence, and only after you say yes. Plugins install unmodified; a skill install is unmodified except for one added .onscope-source file that records its source and commit. An item marked with a role is offered only while that role plugin is installed and enabled. This list is generated from skills/recommend/catalog.json and each role plugin's recommend.json by `node scripts/recommend.mjs readme`.
 
 - [context7](https://github.com/upstash/context7) (MIT, everywhere): Current, version-specific library docs looked up before code uses an API.
 - [rodu](https://github.com/thedevper/rodu) (Apache-2.0, everywhere): Backlog cards for the ideas parked outside the current task.
-- [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere): Distinctive, production-grade web UI instead of generic layouts.
-- [golang-samber](https://github.com/samber/cc-skills-golang) (MIT, everywhere): Go concurrency and testing patterns (golang-concurrency, golang-testing).
-- [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere): Go error handling and observability (go-error-handling, go-observability).
-- [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere): Idiomatic Go structure and conventions (golang-patterns).
-- [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere): React and Next.js patterns (react-patterns, nextjs-turbopack).
-- [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere): REST API design, safe database migrations and Postgres patterns.
-- [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere): Running commands and fixing CI failures with proof of what ran.
 - [ecc-council](https://github.com/affaan-m/ECC) (MIT, everywhere): Weighing a hard decision from several independent viewpoints.
 - [prompt-master](https://github.com/nidhinjs/prompt-master) (MIT, everywhere): Writing and tightening prompts for AI tools.
 - [security-audit](https://github.com/cloudflare/security-audit-skill) (MIT, everywhere): Security reviews and full audits with independently verified, machine-readable findings.
-- [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere): Monochrome, typographic UI in the Nothing design language.
 - [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project): PRDs, experiment design, OKRs and lean canvas.
 - [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
 - [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project): Mapping user flows screen by screen.
 - [ddd](https://github.com/svngoku/coding-agents-skills) (MIT, per project): Domain-driven design: bounded contexts, aggregates, ubiquitous language.
 - [marketing-skills](https://github.com/coreyhaines31/marketingskills) (MIT, per project): Marketing work: copy, SEO, CRO, launches, email and ads.
-- [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project): Deploying and configuring apps on Vercel.
 - [slidev](https://github.com/rhuss/cc-slidev) (MIT, per project): Slide decks written in Markdown with Slidev.
-- [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project): UI design systems: styles, palettes, font pairings, UX checks.
 - [mattpocock-skills](https://github.com/mattpocock/skills) (MIT, everywhere): Matt Pocock's whole skill set: grilling, TDD, codebase design, domain modelling, prototypes, retros and more.
 - [mattpocock-tdd](https://github.com/mattpocock/skills) (MIT, everywhere): Test-first work at seams agreed in advance (tdd, with codebase-design for the seam vocabulary).
 - [mattpocock-codebase-design](https://github.com/mattpocock/skills) (MIT, everywhere): Deep-module design: seams, depth, the deletion test, design it twice.
@@ -111,6 +101,16 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [mattpocock-retro](https://github.com/mattpocock/skills) (MIT, everywhere): Turns what went wrong in a session into checks and leaner steering files (with writing-for-agents, which it calls).
 - [mattpocock-teach](https://github.com/mattpocock/skills) (MIT, everywhere): Stateful tutoring: a mission, resources, learning records and short HTML lessons.
 - [exa](https://github.com/exa-labs/exa-mcp-server) (MIT, everywhere): Exa web search, page reading and multi-step deep research, used by the research skill when present.
+- [golang-samber](https://github.com/samber/cc-skills-golang) (MIT, everywhere, with the dev-backend role): Go concurrency and testing patterns (golang-concurrency, golang-testing).
+- [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere, with the dev-backend role): Go error handling and observability (go-error-handling, go-observability).
+- [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): Idiomatic Go structure and conventions (golang-patterns).
+- [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): REST API design, safe database migrations and Postgres patterns.
+- [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-ops role): Running commands and fixing CI failures with proof of what ran.
+- [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere, with the dev-web role): Distinctive, production-grade web UI instead of generic layouts.
+- [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-web role): React and Next.js patterns (react-patterns, nextjs-turbopack).
+- [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev-web role): Monochrome, typographic UI in the Nothing design language.
+- [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev-web role): UI design systems: styles, palettes, font pairings, UX checks.
+- [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev-web role): Deploying and configuring apps on Vercel.
 <!-- recommend:end -->
 
 ## Development

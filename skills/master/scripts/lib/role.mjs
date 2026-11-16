@@ -1,6 +1,7 @@
 // A role plugin's connection points with onscope (docs/formats.md, "Role file"): worker.mjs --role <role> reads
 // the onscope-role.json of the installed, enabled plugin that declares that role, and puts what it declares into the
-// worker's brief: (1) its skills and rules, (2) its own done-check, (3) its own review questions.
+// worker's brief: (1) its skills and rules, (2) its own done-check, (3) its own review questions. The fourth point,
+// (4) recommend, names the role's own recommend catalog; scripts/recommend.mjs reads it (scripts/lib/recommend-catalog.mjs).
 // Each point carries its own version (v). This onscope reads each point up to the version in POINTS; a newer one, or a
 // point it does not know, is skipped with a note, so a newer role works with an older onscope and the other way round.
 // Nothing in a role plugin reads this file: without onscope the role file is inert and the plugin works alone.
@@ -8,10 +9,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { real, under } from '../../../../scripts/lib/paths.mjs';
 import { quote } from '../../../../scripts/lib/quote.mjs';
+import { catalogItems, pluginOn, readRecommend, RECOMMEND_V, ROLE_FILE } from '../../../../scripts/lib/recommend-catalog.mjs';
 
-export const ROLE_FILE = 'onscope-role.json';
+export { catalogItems, pluginOn, ROLE_FILE };
+
 // The highest version of each point this onscope reads.
-export const POINTS = { brief: 1, doneCheck: 1, review: 1 };
+export const POINTS = { brief: 1, doneCheck: 1, review: 1, recommend: RECOMMEND_V };
 const RULES_MAX = 8000;
 const LINE_MAX = 400;
 const QUESTIONS_MAX = 10;
@@ -67,6 +70,13 @@ export function readRole({ id, dir, version, file, also = [] }) {
       continue;
     }
     const p = file[key];
+    if (key === 'recommend') {
+      // Never fatal: a catalog the recommend skill cannot take only leaves the role's items out of it.
+      const got = readRecommend(p, dir, id);
+      if (got.note) notes.push(got.note);
+      else out.recommend = { catalog: got.catalog, items: got.items.length };
+      continue;
+    }
     if (!p || typeof p !== 'object' || !Number.isInteger(p.v) || p.v < 1) throw new Error(`${ROLE_FILE} of ${id}: point ${key} needs a version, "v": 1 or more`);
     if (p.v > POINTS[key]) {
       notes.push(`point ${key} is version ${p.v}, newer than this onscope reads (${POINTS[key]}): skipped (update onscope to use it)`);

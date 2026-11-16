@@ -1,9 +1,9 @@
 // qa-web's role file against this onscope (skills/master/scripts/lib/role.mjs), and qa-web without onscope.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
-import { ROOT } from './helpers.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
 import { POINTS, readRole, ROLE_FILE } from '../skills/master/scripts/lib/role.mjs';
 
 const QA_WEB = join(ROOT, 'plugins', 'qa-web');
@@ -40,4 +40,37 @@ test('qa-web works alone: none of its files reads the role file or imports from 
       assert.ok(!relative(QA_WEB, resolve(dirname(f), spec)).startsWith('..'), `${relative(ROOT, f)} imports ${spec}`);
     }
   }
+});
+
+test('each shipped role with a recommend point reads it with no note, and counts its catalog items', () => {
+  for (const name of ['dev-backend', 'dev-ops', 'dev-web']) {
+    const dir = join(ROOT, 'plugins', name);
+    const role = JSON.parse(readFileSync(join(dir, ROLE_FILE), 'utf8'));
+    const r = readRole({ id: `${name}@onscope`, dir, version: '0.1.0', file: role });
+    assert.deepEqual(r.notes, [], name);
+    assert.equal(r.recommend.items, JSON.parse(readFileSync(join(dir, role.recommend.catalog), 'utf8')).items.length, name);
+  }
+});
+
+test('a recommend point that cannot be read is skipped with a note, never fatal, and the other points still read', () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'bad.json'), '{ nope');
+  writeFileSync(join(dir, 'ok.json'), JSON.stringify({ version: 1, items: [] }));
+  const read = (recommend) => readRole({ id: 'x@test', dir, version: '', file: { role: 'x', review: { v: 1, questions: ['Is it right?'] }, recommend } });
+  const cases = [
+    [{ v: 1, catalog: 'bad.json' }, /x's bad\.json cannot be read: .*: skipped$/],
+    [{ v: 1, catalog: 'missing.json' }, /recommend\.catalog: missing\.json is not there: skipped$/],
+    [{ v: 1, catalog: '../outside.json' }, /is outside the plugin: skipped$/],
+    [{ v: 1 }, /recommend\.catalog must be a path inside the plugin: skipped$/],
+    [{ catalog: 'ok.json' }, /point recommend needs a version, "v": 1 or more: skipped$/],
+    [{ v: 2, catalog: 'ok.json' }, /point recommend is version 2, newer than this onscope reads \(1\): skipped/],
+  ];
+  for (const [point, note] of cases) {
+    const r = read(point);
+    assert.equal(r.notes.length, 1, JSON.stringify(point));
+    assert.match(r.notes[0], note, JSON.stringify(point));
+    assert.equal(r.recommend, undefined);
+    assert.equal(r.review.questions.length, 1);
+  }
+  assert.deepEqual(read({ v: 1, catalog: 'ok.json' }).recommend, { catalog: realpathSync(join(dir, 'ok.json')), items: 0 });
 });

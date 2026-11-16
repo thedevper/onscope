@@ -24,5 +24,6 @@
       "Input and data from the API: is input from the user validated in the browser before it is sent (required fields, formats, lengths, the error next to its field, one submit per click), and does every page that fetches data show a loading, an empty and an error state instead of a blank or a crash?",
       "Secrets in the client bundle: is there no secret in client code: no key, token or database URL in a NEXT_PUBLIC_, VITE_ or PUBLIC_ variable, a client component, the built JavaScript, a committed .env or a log line, with every secret read only on the server?"
     ]
-  }
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
 }
