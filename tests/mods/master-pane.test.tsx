@@ -111,12 +111,12 @@ const bytes = (t: string) => new TextEncoder().encode(t)
 
 type Entry = { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }
 
-function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; idle?: boolean; termOpen?: number; cmuxHangs?: boolean; cmux?: boolean } = {}) {
+function world(on: On, files: Files, o: { env?: Record<string, string>; agents?: unknown; storeHangs?: boolean; hideDecisions?: boolean; draft?: string; undelivered?: boolean; idle?: boolean; termOpen?: number; cmuxHangs?: boolean; cmux?: boolean; olderTarget?: boolean } = {}) {
   // missing: programs that cannot start (not on PATH); the engine's run then rejects.
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0 }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -131,6 +131,9 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const statuses: (string | undefined)[] = []
   const fills: string[] = []
   const sends: { to: unknown; text: string }[] = []
+  // What the target session's onscope took from a handover (`ONSCOPE-ANSWER <nonce>`): its record, taken at the send,
+  // as that session's takeAnswer does; none with o.olderTarget (an onscope that takes no handover).
+  const handed: { to: unknown; text: string }[] = []
   const delivered: string[] = [] // what reached a worker, in order: each wake's text and each cross-session message
   const copies: string[] = []
   const store = new Map<string, unknown>()
@@ -166,7 +169,14 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   on('session.send', (_, e) => {
     sends.push({ to: e.to, text: e.text })
-    if (!o.undelivered) delivered.push(e.text)
+    const nonce = /^ONSCOPE-ANSWER (\S+)/.exec(e.text)?.[1]
+    const rec = nonce && files[`${DATA}/deliveries/${nonce}.json`]
+    if (!o.undelivered && !o.olderTarget && rec && 'text' in rec) {
+      const r = JSON.parse(rec.text) as { to: string; text: string }
+      delete files[`${DATA}/deliveries/${nonce}.json`]
+      handed.push({ to: r.to, text: r.text })
+      delivered.push(r.text)
+    } else if (!o.undelivered) delivered.push(e.text)
     return o.undelivered ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('prompt.read', () => ({ value: { text: o.draft ?? '', cursor: (o.draft ?? '').length } }) as never)
@@ -274,6 +284,8 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
+    // viewLag: the mocked ms a cmux workspace takes to open (the clock moves on meanwhile).
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmux && live.viewLag) return kitClock.advance(live.viewLag).then(() => ({ value: { exitCode: 0, stdout: 'OK workspace:7\n', stderr: '' } })) as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: e.argv[1] === 'new-workspace' ? 'OK workspace:7\n' : 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
       const f = files[e.argv.at(-1) ?? '']
@@ -332,7 +344,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, copies, fillModes, live, invalidates: () => invalidates }
+  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, handed, copies, fillModes, live, invalidates: () => invalidates }
 }
 
 test('a test that advances more mocked time than its budget fails, naming itself and the time used', { mockedBudgetMs: 2_000 }, async ($, on) => {
@@ -1190,7 +1202,7 @@ test('a worker whose registry thread lacks the thread: prefix still gets its que
   await ui.unmount()
 })
 
-test('questions in a thread no worker holds are shown: sent to its session as a message while it runs, without buttons once it is closed', async ($, on) => {
+test('questions in a thread no worker holds are shown: handed to its session while it runs, without buttons once it is closed', async ($, on) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const core = thread('thread:core', 'push core', 'push main to the new repo? [push now | wait]').replace('session: sess-x', 'session: sess-core')
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
@@ -1212,11 +1224,13 @@ test('questions in a thread no worker holds are shown: sent to its session as a 
   expect(keys.some(k => k?.startsWith('ans-core-mono-'))).toBe(true)
   expect(keys.some(k => k?.includes('thread:old'))).toBe(false)
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reopen-thread:old')
-  // No background worker to wake: an answer with no approval in it goes to that live session as a message.
+  // No background worker to wake: the answer is handed over to that live session, whose onscope submits it as the
+  // owner's own prompt; only the handover line goes as the message.
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(w.sends).toEqual([{ to: 'sess-core', text: 'push now' }])
+  expect(w.sends).toEqual([{ to: 'sess-core', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-core', text: 'push now' }])
   expect(w.copies).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง core-mono แล้ว .*: push now/)
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบถึง core-mono แล้ว เข้าเป็นข้อความของคุณใน session นั้น .*: push now/)
   await ui.unmount()
 })
 
@@ -1229,28 +1243,57 @@ function looseAsking(line: string) {
 }
 
 // Only a user-role message carries an approval; a cross-session message never launders one.
-test('an approval for a loose session is never sent as a message: it is copied, with why', async ($, on) => {
+test('an approval for a loose session is handed over as the owner\'s own prompt, never copied', async ($, on) => {
   const { files, agents } = looseAsking('[อนุมัติ] push main to the new repo? [push now | wait]')
   const w = world(on, files, { idle: true, cmux: true, agents })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(w.sends).toEqual([])
+  expect(w.sends).toEqual([{ to: 'sess-core', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-core', text: 'push now' }])
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบถึง core-mono แล้ว เข้าเป็นข้อความของคุณใน session นั้น/)
+  await ui.unmount()
+})
+
+// An onscope from before the handover passes the line on and takes no record: no ack.
+test('to a session whose onscope takes no handover, an approval is copied saying so and its record withdrawn; another answer goes as a plain message', async ($, on) => {
+  const { files, agents } = looseAsking('[อนุมัติ] push main to the new repo? [push now | wait]')
+  const w = world(on, files, { idle: true, cmux: true, agents, olderTarget: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /)])
   expect(w.copies).toEqual(['push now'])
-  expect(w.toasts.at(-1)).toMatch(/core-mono ไม่ใช่ background worker และคำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
+  expect(w.toasts.at(-1)).toMatch(/session ของ core-mono ใช้ onscope รุ่นเก่าที่ยังรับคำตอบจาก pane ไม่ได้ .*คัดลอกคำตอบแล้ว/)
+  expect(Object.keys(w.files).filter(p => p.includes('/deliveries/'))).toEqual([])
+  await ui.unmount()
+})
+
+test('to a session whose onscope takes no handover, an answer with no approval in it goes as a plain message, said so', async ($, on) => {
+  const { files, agents } = looseAsking('push main to the new repo? [push now | wait]')
+  const w = world(on, files, { idle: true, cmux: true, agents, olderTarget: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-core-mono-0' })
+  await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /), 'push now'])
+  expect(w.copies).toEqual([])
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง core-mono แล้ว \(session ของ core-mono ใช้ onscope รุ่นเก่า.*จึงส่งเป็นข้อความธรรมดา\): push now/)
   await ui.unmount()
 })
 
 // The message is queued in the loose session, not yet read: the poll looks for it in that session's transcript,
 // as it does for a busy worker's.
-test('an answer sent as a message to a loose session comes back until its transcript holds it', async ($, on) => {
+test('an answer handed over to a loose session comes back until its transcript holds it', async ($, on) => {
   const { files, agents } = looseAsking('push main to the new repo? [push now | wait]')
   const w = world(on, files, { idle: true, cmux: true, agents })
   w.live.transcript = ''
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(w.sends).toEqual([{ to: 'sess-core', text: 'push now' }])
+  expect(w.handed).toEqual([{ to: 'sess-core', text: 'push now' }])
   await ui.unmount()
   await w.clock.advance(6_000)
   ui = await $.ui.mount(pane('terminal'))
@@ -1290,7 +1333,8 @@ test('a message the loose session did not get is copied, saying the send failed;
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-core-mono-0' })
-  expect(w.sends.map(x => x.text)).toEqual(['push now'])
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /)])
+  expect(Object.keys(w.files).filter(p => p.includes('/deliveries/'))).toEqual([])
   expect(w.copies).toEqual(['push now'])
   expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง core-mono ไม่สำเร็จ คัดลอกคำตอบแล้ว/)
   await w.clock.advance(6_000)
@@ -1720,25 +1764,26 @@ test('an answer kept for a worker the master then adopted, its session closed, i
   await ui.unmount()
 })
 
-test('an answer kept for an adopted worker whose session is open goes to it as one message by the poll; an approval is copied', async ($, on) => {
+test('an answer kept for an adopted worker whose session is open is handed over by the poll', async ($, on) => {
   const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
   w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'รอก่อน', at: NOW - 60_000, seen: false, queued: true, approval: false }]])
   await $.session.start(START)
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'รอก่อน' }])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'รอก่อน' }])
   expect(w.copies).toEqual([])
   expect(w.live.wakes).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/)
 })
 
-test('an approval kept for an adopted worker whose session is open is copied by the poll with the adopted why, never sent', async ($, on) => {
+test('an approval kept for an adopted worker whose session is open is handed over by the poll, never copied', async ($, on) => {
   const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
   w.store.set('masterPaneAnswered', [['worker-3\npush ได้ไหม', { text: 'push เลย', at: NOW - 60_000, seen: false, queued: true }]])
   await $.session.start(START)
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  expect(w.sends).toEqual([])
-  expect(w.copies).toEqual(['push เลย'])
-  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้/)
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'push เลย' }])
+  expect(w.copies).toEqual([])
 })
 
 test('a choice for a terminal worker from 0.3.10 or before is copied with one line saying why; nothing is sent or kept', async ($, on) => {
@@ -1757,71 +1802,238 @@ test('a choice for a terminal worker from 0.3.10 or before is copied with one li
 // An open session of the owner's that worker.mjs --adopt registered (kind "adopted"): never woken nor stopped, so an
 // answer with no approval in it goes to it as a cross-session message, and an approval is copied for the owner to give
 // there (owner 2026-11-16: the master hands new work only to a registered worker, an adopted one included).
-const adoptedWorld = (on: On, waiting: string, agents: unknown[] = [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }]) => {
+const adoptedWorld = (on: On, waiting: string, agents: unknown[] = [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }], o: { olderTarget?: boolean; undelivered?: boolean } = {}) => {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers
   list[1] = { ...list[1], kind: 'adopted' }
-  return world(on, { ...workers(list), ...asking(waiting) }, { idle: true, cmux: true, agents })
+  return world(on, { ...workers(list), ...asking(waiting) }, { idle: true, cmux: true, agents, ...o })
 }
 
-test('an answer for an adopted worker goes to its open session as a message; nothing is woken or kept', async ($, on) => {
+test('an answer for an adopted worker is handed over to its open session; nothing is woken or kept', async ($, on) => {
   const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'push เลย' }])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'push เลย' }])
   expect(w.live.wakes).toEqual([])
   expect(w.live.stops).toEqual([])
   expect(w.copies).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง worker-3 แล้ว \(session ของคุณที่ master รับเป็น worker\): push เลย/)
+  expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบถึง worker-3 แล้ว เข้าเป็นข้อความของคุณใน session นั้น \(session ของคุณที่ master รับเป็น worker\): push เลย/)
   await ui.unmount()
 })
 
-test('an approval for an adopted worker is never sent as a message: it is copied, with why', async ($, on) => {
+test('an approval for an adopted worker is handed over to its open session as the owner\'s own prompt', async ($, on) => {
   const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]')
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
-  expect(w.sends).toEqual([])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'push เลย' }])
   expect(w.live.wakes).toEqual([])
-  expect(w.copies).toEqual(['push เลย'])
-  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอกคำตอบแล้ว/)
+  expect(w.copies).toEqual([])
   await ui.unmount()
 })
 
-test('an answer for an adopted worker whose session is closed is copied with why, never kept for a wake', async ($, on) => {
-  const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+const w3Closed = (on: On, waiting: string, olderTarget = false) => {
+  const w = adoptedWorld(on, waiting, [AGENTS[0]], { olderTarget })
+  Object.assign(w.files, {
+    [`${CONFIG}/projects/-work-w3/sess-w3.jsonl`]: { text: '{"type":"user","cwd":"/work/w3"}\n', mtimeMs: NOW - 60_000 },
+    '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW },
+  })
+  return w
+}
+const resumed = (w: ReturnType<typeof world>) => { const a = w.runs.find(r => r[0] === 'cmux' && r[1] === 'new-workspace') ?? []; return a[a.indexOf('--command') + 1] }
+
+// Closed: the session is resumed in the owner's terminal with the answer as its first prompt, the owner's own words.
+test('an answer for an adopted worker whose session is closed reopens it with the answer as its first prompt', async ($, on) => {
+  const w = w3Closed(on, 'push ได้ไหม [push เลย | รอก่อน]')
   await $.session.start(START)
+  await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-0' })
+  expect(resumed(w)).toBe("'/usr/local/bin/claude' --permission-mode bypassPermissions --resume 'sess-w3' 'push เลย'")
   expect(w.sends).toEqual([])
+  expect(w.copies).toEqual([])
   expect(w.live.wakes).toEqual([])
-  expect(w.copies).toEqual(['push เลย'])
-  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่/)
+  expect(w.toasts.at(-1)).toMatch(/เปิด session sess-w3 กลับมาแล้ว พร้อมคำตอบของคุณใน \/work\/w3/)
+  expect(Object.keys(w.files).filter(p => p.includes('/deliveries/'))).toEqual([])
   expect(await texts(ui)).not.toContain('ยังไม่ถึง')
   await ui.unmount()
 })
 
-test('an @worker reply to an adopted worker\'s open approval stays in the box with why; another reply goes to the master with a warning', async ($, on) => {
+// Listed again only in reopen's fresh listing, and the handover there is not taken: the answer is copied, never
+// dropped behind a focus.
+test('an answer for a closed adopted session found running at the press, whose handover is not taken, is copied', async ($, on) => {
+  const w = w3Closed(on, 'push ได้ไหม [push เลย | รอก่อน]', true)
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  w.live.agents = [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }]
+  await ui.press({ key: 'ans-worker-3-0' })
+  await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /)])
+  expect(resumed(w)).toBeUndefined()
+  expect(w.copies).toEqual(['push เลย'])
+  expect(w.toasts.at(-1)).toMatch(/session sess-w3 เปิดอยู่แล้วแต่รับคำตอบจาก pane ไม่ได้ คัดลอกคำตอบแล้ว/)
+  await ui.unmount()
+})
+
+// A handover waits up to 5 s for its ack: a second press meanwhile is refused, not a second owner's prompt.
+test('a second press on a question while its handover waits for the ack hands over nothing more', async ($, on) => {
+  const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', undefined, { olderTarget: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.toasts.at(-1)).toContain('คำสั่งก่อนหน้าของคำขอนี้ยังทำอยู่')
+  await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /)])
+  expect(w.copies).toEqual(['push เลย'])
+  await ui.unmount()
+})
+
+// An older onscope takes no handover, so the reply goes as a plain message, which cannot answer the approval it
+// does not name: said so, not a bare "sent".
+test('an @worker reply sent as a plain message to an adopted worker with an open approval says it cannot approve', async ($, on) => {
+  const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', undefined, { olderTarget: true })
+  await $.session.start(START)
+  const r = $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
+  expect(await r).toEqual({ drop: expect.stringMatching(/^onscope: ส่งให้ worker-3 แล้ว แต่ session ของ worker-3 ใช้ onscope รุ่นเก่า.*ใช้อนุมัติคำขอที่ค้างอยู่ไม่ได้$/) })
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /), 'เช็ค CI ด้วย'])
+})
+
+// The resumed session may write the answer while its view still opens: the answer is looked for from the press on.
+test('an answer a reopened adopted session writes while its view still opens counts as arrived', async ($, on) => {
+  const w = w3Closed(on, 'push ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  await missPolls(w)
+  const pressed = w.clock.now()
+  const ui = await $.ui.mount(pane('terminal'))
+  w.live.viewLag = 3_000
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(resumed(w)).toMatch(/'push เลย'$/)
+  // Written 1 s into the 3 s the view took; the session is listed running again.
+  const said = JSON.stringify({ type: 'user', timestamp: new Date(pressed + 1_000).toISOString(), message: { content: 'push เลย' } })
+  w.files[`${CONFIG}/projects/-work-w3/sess-w3.jsonl`] = { text: `{"type":"user","cwd":"/work/w3"}\n${said}\n`, mtimeMs: pressed + 1_000 }
+  w.live.transcript = `${said}\n`
+  w.live.agents = [AGENTS[0], { ...AGENTS[1], kind: 'interactive', name: 'mbp-own', status: 'idle', state: 'idle' }]
+  await w.clock.advance(7_000)
+  expect(eventsOfKind(w, 'transcript.check').filter(e => e.what === 'answer').map(e => e.found)).toEqual([true])
+  await ui.unmount()
+})
+
+// An approval's first prompt goes with a `.taken` record, so that session's confirm gate can match it.
+test('an approval for an adopted worker whose session is closed reopens it with the answer and a taken record for it', async ($, on) => {
+  const w = w3Closed(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]')
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(resumed(w)).toMatch(/--resume 'sess-w3' 'push เลย'$/)
+  const recs = Object.entries(w.files).filter(([p]) => /\/deliveries\/[0-9a-f-]{36}\.taken$/.test(p))
+  expect(recs.map(([, f]) => JSON.parse((f as { text: string }).text))).toEqual([{ v: 1, to: 'sess-w3', text: 'push เลย', at: expect.any(Number), by: 'master-pane' }])
+  expect(w.copies).toEqual([])
+  await ui.unmount()
+})
+
+// fish reads \' as an escape inside single quotes: an answer with a backslash never goes on the resume line.
+test('an answer with a backslash for a closed adopted session is not put on the resume line', async ($, on) => {
+  const w = w3Closed(on, "push ได้ไหม [ok\\'; touch /tmp/x # | รอก่อน]")
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(resumed(w)).toBeUndefined()
+  expect(w.toasts.at(-1)).toMatch(/คำตอบนี้มี \\ ซึ่ง shell บางตัว \(fish\)/)
+  expect(Object.keys(w.files).filter(p => p.includes('/deliveries/'))).toEqual([])
+  await ui.unmount()
+})
+test('an answer starting with - for a closed adopted session is not put on the resume line', async ($, on) => {
+  const w = w3Closed(on, 'push ได้ไหม [--dangerously-skip-permissions | รอก่อน]')
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(resumed(w)).toBeUndefined()
+  expect(w.toasts.at(-1)).toMatch(/คำตอบนี้ขึ้นต้นด้วย - ซึ่ง claude อ่านเป็นตัวเลือกคำสั่ง/)
+  await ui.unmount()
+})
+
+// The receiving side: a session's own onscope takes a handover addressed to it and submits the text as the owner's prompt.
+const handover = (w: ReturnType<typeof world>, nonce: string, rec: object) => (w.files[`${DATA}/deliveries/${nonce}.json`] = { text: JSON.stringify(rec), mtimeMs: NOW })
+const N = '0f8fad5b-d9cb-469f-a165-70867728950e'
+// The receiver's worker: its own session in workers.json (an adopted worker), or none (a loose session).
+for (const [what, list, worker] of [
+  ['an adopted worker', [{ name: 'worker-9', kind: 'adopted', session: 'sess-master', master: 'm-1' }], 'worker-9'],
+  ['a loose session', undefined, null],
+] as const) {
+  test(`a handover addressed to this session (${what}) is taken: its record renamed taken, its delivery line written, its text submitted as the owner's prompt, then removed`, async ($, on) => {
+    const w = world(on, { ...workers(list && [...list]), ...threads() })
+    const submitted: unknown[] = []
+    // What safety-confirm will read when this prompt reaches its hook: the delivery line is there before the submit.
+    const deliveries = `${DATA}/pane-deliveries.jsonl`
+    const seen: (string | undefined)[] = []
+    on('prompt.submit', (_, e) => (submitted.push(e), seen.push(w.files[deliveries]?.text), { text: e.text }))
+    await $.session.start(START)
+    w.files[deliveries] = { text: '{"earlier":1}\n', mtimeMs: NOW }
+    handover(w, N, { v: 1, to: 'sess-master', text: 'push เลย', at: NOW, by: 'master-pane' })
+    const r = await $.session.receive(peer('mbp-own', `ONSCOPE-ANSWER ${N} (an answer from the onscope master pane)`, 13))
+    expect(r).toEqual({ consumed: expect.stringMatching(/submitted as the owner's prompt/) })
+    await w.clock.advance(10)
+    expect(submitted).toEqual([expect.objectContaining({ text: 'push เลย', origin: expect.objectContaining({ asUser: true }) })])
+    const line = { at: new Date(NOW).toISOString(), session: 'sess-master', text: 'push เลย', worker, by: 'pane' }
+    expect(seen).toEqual([`{"earlier":1}\n${JSON.stringify(line)}\n`])
+    expect(w.runs.find(x => x[0] === '/bin/sh' && x[4] === deliveries)?.[2]).toMatch(/^umask 077 .*cat >> /)
+    expect(w.runs).toContainEqual(['/bin/mv', `${DATA}/deliveries/${N}.json`, `${DATA}/deliveries/${N}.taken`])
+    expect(Object.keys(w.files).filter(p => p.includes('/deliveries/'))).toEqual([])
+  })
+}
+
+test('a handover whose delivery line cannot be written is still submitted', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  const submitted: unknown[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e), { text: e.text }))
+  await $.session.start(START)
+  w.live.failPaths.add(`${DATA}/pane-deliveries.jsonl`)
+  handover(w, N, { v: 1, to: 'sess-master', text: 'push เลย', at: NOW, by: 'master-pane' })
+  expect(await $.session.receive(peer('mbp-own', `ONSCOPE-ANSWER ${N} (an answer from the onscope master pane)`, 13))).toEqual({ consumed: expect.any(String) })
+  await w.clock.advance(10)
+  expect(submitted).toEqual([expect.objectContaining({ text: 'push เลย' })])
+  expect(w.files[`${DATA}/pane-deliveries.jsonl`]).toBeUndefined()
+})
+
+test('a handover for another session, past its window or with no record is passed on, never submitted', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  const submitted: unknown[] = []
+  on('prompt.submit', (_, e) => (submitted.push(e), { text: e.text }))
+  await $.session.start(START)
+  const line = (n: string) => peer('mbp-own', `ONSCOPE-ANSWER ${n} (an answer from the onscope master pane)`, 13)
+  handover(w, N, { v: 1, to: 'sess-other', text: 'push เลย', at: NOW, by: 'master-pane' })
+  expect(JSON.stringify(await $.session.receive(line(N)))).not.toContain('consumed')
+  handover(w, N, { v: 1, to: 'sess-master', text: 'push เลย', at: NOW - 61_000, by: 'master-pane' })
+  expect(JSON.stringify(await $.session.receive(line(N)))).not.toContain('consumed')
+  expect(JSON.stringify(await $.session.receive(line('1f8fad5b-d9cb-469f-a165-70867728950e')))).not.toContain('consumed')
+  await w.clock.advance(10)
+  expect(submitted).toEqual([])
+  expect(w.runs.some(r => r[0] === '/bin/mv' && r[1]?.includes('/deliveries/'))).toBe(false)
+  expect(w.files[`${DATA}/pane-deliveries.jsonl`]).toBeUndefined()
+})
+
+test('อื่นๆ on an adopted worker\'s open approval puts @worker question → in the box, and the reply is handed over as the owner\'s prompt', async ($, on) => {
   const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]')
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-other' })
-  // อื่นๆ copies an approval's line for an adopted worker, with the adopted why (master review 3); the owner may still
-  // type it as @worker-3.
-  expect(w.fills).toEqual([])
-  expect(w.toasts.at(-1)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง คัดลอก/)
-  const line = `@worker-3 ${w.copies.at(-1)}`
-  expect(line).toMatch(/^@worker-3 .*push main ได้ไหม → $/)
-  const r = await $.prompt.submit({ text: `${line}push เลย` })
-  expect(JSON.stringify(r)).toMatch(/worker-3 เป็น session ของคุณที่ master รับเป็น worker คำตอบอนุมัติส่งเป็นข้อความข้าม session ไม่ได้ ตอบใน session นั้นเอง ข้อความยังอยู่ในช่องพิมพ์/)
+  expect(w.copies).toEqual([])
+  expect(w.fills.at(-1)).toMatch(/^@worker-3 .*push main ได้ไหม → $/)
+  const r = await $.prompt.submit({ text: `${w.fills.at(-1)}push เลย` })
+  expect(r).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
   expect(passed).toEqual([])
-  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
-  expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
-  // The warning is the last toast: no second one replaces it (master review).
-  expect(w.toasts.at(-1)).toMatch(/worker-3 มีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้/)
-  expect(w.sends).toEqual([])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/push main ได้ไหม → push เลย$/) }])
   expect(w.live.wakes).toEqual([])
   await ui.unmount()
 })
@@ -1959,7 +2171,7 @@ test('a report from a worker adopted after the pane read the registry is kept: a
   expect(stored(w).get('worker-3')?.text).toContain('https://github.com/acme/shop/pull/55')
 })
 
-test('อื่นๆ on an adopted worker\'s open session puts @worker question → in the master box, and the reply goes to that session as one message', async ($, on) => {
+test('อื่นๆ on an adopted worker\'s open session puts @worker question → in the master box, and the reply is handed over to that session', async ($, on) => {
   const w = adoptedWorld(on, 'push ได้ไหม [push เลย | รอก่อน]')
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
@@ -1973,13 +2185,14 @@ test('อื่นๆ on an adopted worker\'s open session puts @worker question
   // Master review 5: sent as answerOne sends it, never the "pane ไม่ปลุก" toast.
   expect(r).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
   expect(passed).toEqual([])
-  expect(w.sends).toEqual([{ to: 'sess-w3', text: 'push ได้ไหม → push เลย' }])
+  expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER /) }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'push ได้ไหม → push เลย' }])
   expect(w.toasts.join('\n')).not.toMatch(/pane ไม่ปลุก/)
   expect(w.live.wakes).toEqual([])
   await ui.unmount()
   // One delivery line for it, the message's: no 'unreached' before it (master review 6). The log is written on a timer.
   await w.clock.advance(7_000)
-  expect(eventsOfKind(w, 'delivery').filter(e => e.what === 'reply').map(e => [e.method, e.outcome])).toEqual([['peer', 'sent']])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.what === 'reply').map(e => [e.method, e.outcome])).toEqual([['handover', 'sent']])
 })
 
 test('an @worker reply to an adopted worker whose session is closed goes to the master with the why', async ($, on) => {
@@ -1991,6 +2204,26 @@ test('an @worker reply to an adopted worker whose session is closed goes to the 
   expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
   expect(w.sends).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-3 ไม่ได้ .*ให้ master ส่งต่อแทน/)
+})
+
+// The master's SendMessage never carries an approval: an @worker reply answering one stays in the box.
+test('an @worker reply answering an approval of an adopted worker whose session is closed stays in the box', async ($, on) => {
+  const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', [AGENTS[0]])
+  const passed: string[] = []
+  on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
+  await $.session.start(START)
+  const r = await $.prompt.submit({ text: '@worker-3 push main ได้ไหม → push เลย' })
+  expect(r).toEqual({ drop: expect.stringMatching(/worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่ .*ข้อความยังอยู่ในช่องพิมพ์$/) })
+  expect(passed).toEqual([])
+  expect(w.sends).toEqual([])
+})
+
+// Approvals are handed over now: one that fails to send says the send failed, not that approvals cannot be sent.
+test('an @worker reply answering an approval of an adopted worker whose open session the send misses says the send failed', async ($, on) => {
+  adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', undefined, { undelivered: true })
+  await $.session.start(START)
+  const r = await $.prompt.submit({ text: '@worker-3 push main ได้ไหม → push เลย' })
+  expect(r).toEqual({ drop: 'onscope: ส่งคำตอบเป็นข้อความถึง worker-3 (session ของคุณที่ master รับเป็น worker) ไม่สำเร็จ ตอบใน session นั้นเอง ข้อความยังอยู่ในช่องพิมพ์' })
 })
 
 // Master review 5: every poll scanned all project folders for an adopted worker's transcript.

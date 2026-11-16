@@ -28,13 +28,18 @@ function body(src, name) {
 // Lines that call `name`, with // comments cut off first (a comment may name the function).
 const calls = (src, name) => src.split('\n').map((l) => l.replace(/\s\/\/ .*$/, '')).filter((l) => l.includes(`${name}(`) && !l.includes(`function ${name}(`) && !l.trimStart().startsWith('//'));
 
-test('master pane lint: one file write, one no-clobber link and one temp removal, all inside decide()', () => {
+test('master pane lint: one file write, one no-clobber link and one temp removal inside decide(); handover records moved only by moveRecord()', () => {
   assert.equal((SRC.match(/\$\.fs\.write\(/g) ?? []).length, 1);
   // link(2), not ln: ln given a directory as the target exits 0 with the link inside it.
   assert.equal((SRC.match(/'\/bin\/link'/g) ?? []).length, 1);
   assert.doesNotMatch(SRC, /'\/bin\/ln'/);
-  assert.equal((SRC.match(/'\/bin\/rm'/g) ?? []).length, 1);
-  assert.doesNotMatch(SRC, /'\/bin\/mv'|'-f', tmp, target/);
+  // One rm in decide() (its temp), one rm and the one mv in moveRecord(), which moves only <data>/deliveries records.
+  assert.equal((SRC.match(/'\/bin\/rm'/g) ?? []).length, 2);
+  assert.equal((SRC.match(/'\/bin\/mv'/g) ?? []).length, 1);
+  assert.doesNotMatch(SRC, /'-f', tmp, target/);
+  const move = body(SRC, 'moveRecord');
+  assert.match(move, /^\{\n\s*if \(!\[from, to \?\? from\]\.every\(p => p\.includes\(`\/\$\{HANDOVER\}\/`\) && !p\.includes\('\.\.'\)\)\) return false\n/);
+  assert.match(move, /\['\/bin\/mv', from, to\] : \['\/bin\/rm', '-f', from\]/);
   const decide = body(SRC, 'decide');
   assert.match(decide, /\$\.fs\.write\(tmp, text\)/);
   assert.match(decide, /\['\/bin\/link', tmp, target\]/);
@@ -64,19 +69,37 @@ test('master pane lint: the timer, the hooks and the command never reach the wri
   assert.doesNotMatch(outsideRender, /decide\(|pressAllow\(|\$\.fs\.write/);
 });
 
-test('master pane lint: the mod gives the model no tool, agent or model call, and never submits a prompt', () => {
+test('master pane lint: the mod gives the model no tool, agent or model call, and submits a prompt only for a checked handover', () => {
   // One exception (owner 2026-11-03): suggestMerges asks haiku which questions are one decision; it only
   // suggests, and nothing is joined without the owner's press.
   assert.equal((SRC.match(/\$\.model\.complete\(/g) ?? []).length, 1);
   assert.match(body(SRC, 'suggestMerges'), /\$\.model\.complete\(/);
-  for (const src of [SRC.replace('$.model.complete(', ''), LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
-  // One send across sessions (owner 2026-11-06): peerSend, an answer to a busy background worker, never an approval
-  // (a peer's word never carries one: sendAnswer sends it only when the answer holds no approval). Any other answer is
-  // typed, or woken, in the worker's own session.
+  // One prompt submit (owner 2026-11-16: an answer through the master is the owner's own): takeAnswer, the receiver of
+  // a handover, submits a record's text as the owner's, only after checking the record names this session and is in
+  // its window.
+  assert.equal((SRC.match(/\$\.prompt\.submit\(/g) ?? []).length, 1);
+  // To its closing line: its return type holds a brace body() would stop at.
+  const at = SRC.indexOf('async function takeAnswer(');
+  const take = SRC.slice(at, SRC.indexOf('\n}\n', at));
+  const checked = take.search(/rec\.to !== \(await \$\.session\.id\(\)\)[^\n]*age <= HANDOVER_TTL_MS\)\) return undefined$/m);
+  assert.ok(checked >= 0, 'takeAnswer checks the session and the window');
+  assert.ok(take.indexOf('$.prompt.submit({ text: rec.text, asUser: true })') > checked, 'submitted only after the checks');
+  // safety-confirm counts the submitted prompt as the owner's yes only with its delivery line (docs/formats.md, "Pane
+  // delivery record"), so the line is appended, and awaited, before the submit; the mock engine cannot show the order.
+  const logged = take.search(/^ {2}await writePrivate\(\$, `\$\{D\}\/\$\{PANE_DELIVERIES\}`, line, true\)\.catch\(/m);
+  assert.ok(logged > checked && logged < take.indexOf('$.prompt.submit('), 'the delivery line is written before the submit');
+  for (const src of [SRC.replace('$.model.complete(', '').replace('$.prompt.submit(', ''), LIB, SCOPE]) assert.doesNotMatch(src, /\$\.(tool|agent|model)\b|\$\.prompt\.(?!fill\(|read\(\))|\$\.command\.run\(/);
+  // One send across sessions (owner 2026-11-06): peerSend. A plain message never carries an approval (sendAnswer
+  // sends one only when the answer holds none); an approval goes only as a handover's ONSCOPE-ANSWER line (handOver),
+  // its text in the record. Any other answer is typed, or woken, in the worker's own session.
   assert.equal((SRC.match(/\$\.session\.send\(/g) ?? []).length, 1);
   assert.match(body(SRC, 'peerSend'), /\$\.session\.send\(/);
-  assert.equal((SRC.match(/\bpeerSend\(/g) ?? []).length, 2); // its definition and the one call, in sendAnswer
-  assert.match(body(SRC, 'sendAnswer'), /&& !approval &&[\s\S]*peerSend\(/);
+  assert.equal((SRC.match(/\bpeerSend\(/g) ?? []).length, 4); // its definition, two calls in sendAnswer, one in handOver
+  const send = body(SRC, 'sendAnswer');
+  assert.match(send, /const byPeer = hand \|\| Boolean\(to && !approval && /);
+  assert.match(send, /hand \? await handOver\(\$, to, text\) : await peerSend\(\$, to, text\)/);
+  assert.match(send, /approval \? \{ isDelivered: false \} : await peerSend\(\$, to, text\)/);
+  assert.match(body(SRC, 'handOver'), /peerSend\(\$, session, `ONSCOPE-ANSWER \$\{nonce\} /);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.session\./);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.prompt\./);
 });
@@ -109,5 +132,5 @@ test('master pane lint: the session.receive hook falls back to next(e) when it t
   const at = SRC.indexOf("on('session.receive'");
   assert.ok(at >= 0);
   const reg = SRC.slice(at, SRC.indexOf('\n', at));
-  assert.match(reg, /on\('session\.receive', \(\$, e, next\) => takeStatus\(\$, e, next\)\)\.catch\(\(\$, e, next\) => next\(e\)\)$/);
+  assert.match(reg, /on\('session\.receive', async \(\$, e, next\) => \(await takeAnswer\(\$, e\)\) \?\? takeStatus\(\$, e, next\)\)\.catch\(\(\$, e, next\) => next\(e\)\)$/);
 });

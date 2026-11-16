@@ -218,8 +218,9 @@ const promptEntry = (path, prompt, r) =>
     return e && textOf(e.message?.content).trim() === String(prompt ?? '').trim() ? e : undefined;
   }, 2000);
 
-// The owner's answer the master pane delivered into a session ($.prompt.submit asUser, after its session.receive
-// hook checked the sender is the master): the transcript shows the onscope plugin's origin, not a human's. It
+// The owner's answer the master pane delivered into a session ($.prompt.submit asUser, by that session's onscope
+// once it took the pane's handover record; no sender is checked: the trust is same-user access to the onscope
+// data folder, which can write that record and this file alike): the transcript shows the onscope plugin's origin, not a human's. It
 // counts only with the pane's delivery record (docs/formats.md, "Pane delivery record"): the same session, the
 // same text, written at most 2 minutes before the prompt. A plugin prompt with no such record never counts.
 const deliveriesPath = () => join(dataDir(), 'pane-deliveries.jsonl');
