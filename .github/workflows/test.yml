@@ -1,12 +1,21 @@
 name: test
 
+# Runs on a self-hosted runner on the owner's Mac (labels self-hosted, onscope): the account's
+# free GitHub-hosted minutes ran out for the month (2026-11-16), so ubuntu-latest jobs stopped
+# starting. The runner is the owner's own machine and runs as the owner's macOS user, so the job
+# keeps off the owner's files: every step runs under a throwaway HOME in the runner's temp
+# folder, Claude Code installs into a job-local npm prefix there with its auto-updater off (put
+# first on PATH, so the owner's own claude is never used or replaced), and the npm cache lives
+# in the runner's work folder. A HOME is not a sandbox (the Keychain and anything that reads the
+# user account still reach the owner's), so fork PRs are skipped.
 # A change that touches only Markdown in the board (.onscope/) or under docs/ skips this
 # workflow; one that also touches any other file still runs it. Nothing CI runs (npm test,
 # plugin validate, budget-check) reads that Markdown. A code file in either folder still runs
 # it: tests/core-imports.test.mjs checks code files anywhere. Root *.md is not skipped: README
 # ships in the plugin and CREDITS.md is read by the policy lint in tests/broker-writers.test.mjs.
 # Never make this a required status check: a skipped run reports nothing, so such a PR would
-# wait on it forever.
+# wait on it forever. A fork PR's job is skipped by its if: and reports "skipped", which counts
+# as passing, so a fork PR needs a local npm test instead.
 on:
   pull_request:
     paths-ignore: ['.onscope/**/*.md', 'docs/**/*.md']
@@ -33,9 +42,27 @@ permissions:
 # recorded, or whose lookup fails, runs the full job.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # A fork PR is skipped, not run: its code would run on the owner's Mac. This is a backstop;
+    # the boundary is the repo's Actions settings (approval for outside contributors' runs).
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, onscope]
     timeout-minutes: 15
     steps:
+      # A throwaway HOME, Claude config folder and TMPDIR for every later step (validate, gh, npm,
+      # the tests' temp dirs), never the owner's; the job's claude never updates itself (an update
+      # would install outside the job-local prefix); and npm's cache in the runner's work folder,
+      # kept between jobs. TMPDIR is under /tmp, not RUNNER_TEMP: the rm-trash guard (and its
+      # tests) trusts a TMPDIR only below /tmp or /var/folders. It is this runner's own folder,
+      # emptied here first, so a cancelled or timed-out run's leftovers go at the next run.
+      - run: |
+          mkdir -p "$RUNNER_TEMP/home/.claude"
+          tmp="/tmp/onscope-ci-$RUNNER_NAME"
+          rm -rf "$tmp" && mkdir "$tmp"
+          echo "HOME=$RUNNER_TEMP/home" >> "$GITHUB_ENV"
+          echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/home/.claude" >> "$GITHUB_ENV"
+          echo "TMPDIR=$tmp" >> "$GITHUB_ENV"
+          echo "DISABLE_AUTOUPDATER=1" >> "$GITHUB_ENV"
+          echo "npm_config_cache=$RUNNER_WORKSPACE/.npm-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - id: tree
         run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
@@ -56,12 +83,22 @@ jobs:
         with:
           node-version: '26'
       # The mod tests and validate run in Claude Code's own engine; no login is needed for them.
+      # --prefix keeps the global install job-local (this Mac's own npm prefix holds the owner's
+      # claude); its bin goes first on PATH for the steps below.
       - if: steps.tested.outputs.hit != 'true'
-        run: npm install -g @anthropic-ai/claude-code@2.1.317
+        run: |
+          prefix="$RUNNER_TEMP/npm-global"
+          npm install -g --prefix "$prefix" @anthropic-ai/claude-code@2.1.317
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+      - if: steps.tested.outputs.hit != 'true'
+        run: |
+          case "$(command -v claude)" in "$RUNNER_TEMP"/*) ;; *) echo "claude is not the job-local one: $(command -v claude)"; exit 1 ;; esac
+          claude --version
+          echo "HOME=$HOME CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR TMPDIR=$TMPDIR"
       # The devDependencies the tests import (fast-check); the plugin itself ships none.
       - if: steps.tested.outputs.hit != 'true'
         run: npm ci
-      # Node tests, then mod tests, under a throwaway HOME; fails if any test wrote the onscope data folder.
+      # Node tests, then mod tests, under their own throwaway HOME; fails if any test wrote the onscope data folder.
       - name: node and mod tests
         if: steps.tested.outputs.hit != 'true'
         run: npm test
@@ -71,7 +108,8 @@ jobs:
       - name: budgets
         if: steps.tested.outputs.hit != 'true'
         run: node scripts/budget-check.mjs
-      # Reached only when every step above passed. A fork PR uploads too; the lookup ignores it.
+      # Reached only when every step above passed. A fork PR never gets here (skipped above); the
+      # lookup ignores one from another repo anyway.
       - name: record the tested tree
         if: github.event_name == 'pull_request'
         run: echo "${{ steps.tree.outputs.tree }}" > tested-tree.txt
@@ -81,3 +119,7 @@ jobs:
           name: tested-tree-${{ steps.tree.outputs.tree }}
           path: tested-tree.txt
           overwrite: true # a re-run of the same run uploads the same name again
+      # By its own name, never "$TMPDIR": if the first step failed, TMPDIR is still the owner's.
+      - name: remove the job's TMPDIR
+        if: always()
+        run: rm -rf "/tmp/onscope-ci-$RUNNER_NAME"
