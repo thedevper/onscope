@@ -16,6 +16,11 @@
 //                                       or claude agents --end could not read counts as nothing left
 //   node worker.mjs --wake <name> "<message>"   the master's message to a background worker whose process has ended
 //                                       (stop-then-wake, as the pane does); one that runs is left for SendMessage
+//   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id
+//   node worker.mjs --approve <worker> <id> allow|deny ["<choice>"]   decide one, on the owner's own word in the master chat
+//                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
+//   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
+//                                       owner's allow for it
 //   node worker.mjs --scope <name> --owns <files>   set the files an existing worker owns
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -36,7 +41,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -52,10 +57,11 @@ import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
-import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, userMessageIn } from '../../../scripts/lib/wake.mjs';
+import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 
 const fail = (msg) => {
@@ -80,6 +86,8 @@ const settingsFile = join(D, 'master-settings.json');
 const SHIMS = join(dataDir(), 'bin');
 const WORKER_CMD = join(SHIMS, 'worker.mjs');
 const MAP_CMD = join(SHIMS, 'map.mjs');
+// The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
+const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const startLine = () => masterStartLine(settingsFile);
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
@@ -184,8 +192,8 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -195,9 +203,9 @@ try {
 const { values: o, positionals } = parsed;
 const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
-// Only --wake takes a word that is no option's value: its message.
-if (positionals.length && o.wake === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>" takes one`);
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+// Only --wake, --approve and --approved take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (mods/lib/scope.ts), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -283,7 +291,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.approve !== undefined || o.pending || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes.
     const { file, stale } = withoutStale(readJson(settingsFile));
@@ -359,12 +367,8 @@ function holderOf(thread, except, workers = readRegistry().workers ?? [], self =
 // The map's owner session of a thread (its file's `owner:`), '' when no thread file has that id. Thread ids are
 // one namespace across domains (the pane matches `id:`), so every domain's threads/<name>.md is read.
 function mapOwner(thread) {
-  const name = quiet(() => checkName(thread.slice('thread:'.length)), ''); // '': no map thread can have this id
-  for (const d of name ? quiet(() => listDomains(), []) : []) {
-    const fm = frontmatter(readText(join(domainDir(d), 'threads', `${name}.md`)));
-    if (fm.id === thread && typeof fm.owner === 'string' && fm.owner) return fm.owner;
-  }
-  return '';
+  const { owner } = threadFront(thread);
+  return typeof owner === 'string' ? owner : '';
 }
 // Does an unbound entry's start still run a job no session file shows: its claude --bg still starting (ps), or a job of
 // its name started since and not done (claude agents --json; a background session stopped between answers has no live
@@ -410,8 +414,11 @@ const rebindHint = (name) => `If the owner's session runs on under a new id (aft
 // (exit 3). The text goes in as a user message, so it is wrapped to say it is the master's, never the owner's
 // approval. Exit 0: woken; 1: not woken, or it may have reached the worker (forked, unconfirmed: never sent again).
 const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake because your session had stopped. It is the master's message, not the owner's, and never an approval:\n\n`;
-async function wakeWorker(name, words) {
+// relay: the master passes the owner's approval (--approve): no WAKE_FROM head, and a SendMessage carries the same words.
+async function wakeWorker(name, words, { relay = false } = {}) {
   const said = words.join(' ').trim();
+  const head = relay ? '' : WAKE_FROM;
+  const sendWords = relay ? `, word for word: ${said}` : '';
   if (!said || words.length > 1) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
   const reg = readRegistry().workers ?? [];
   const w = reg.find((x) => x.name === name);
@@ -420,7 +427,7 @@ async function wakeWorker(name, words) {
   if (w.kind === 'adopted') {
     const s = liveSessions(CFG).find((x) => x.sessionId === w.session);
     if (!s) throw new Error(`${name} is an open session the master adopted, and session ${w.session} is no longer open: nothing wakes it. Tell the owner in one line; they reopen it, or close it with --end ${name}. ${rebindHint(name)}`);
-    process.stdout.write(`${name} is an open session the master adopted: not woken. Send it with SendMessage to "${sendTo(s)}" instead.\n`);
+    process.stdout.write(`${name} is an open session the master adopted: not woken. Send it with SendMessage to "${sendTo(s)}" instead${sendWords}.\n`);
     process.exit(3);
   }
   if (w.kind !== 'bg') throw new Error(`${name} is a terminal worker from onscope 0.3.10 or before: nothing can wake it; the owner answers in its tab`);
@@ -433,14 +440,14 @@ async function wakeWorker(name, words) {
   const moved = lastLiveIds();
   // Running: left for SendMessage, to the name it is listed under (a resume without --name renames it).
   const notWoken = (why) => {
-    process.stdout.write(`${name} is ${why}: not woken. Send it with SendMessage to "${live ? sendTo(live, list.filter((x) => !ended(x))) : name}" instead.\n`);
+    process.stdout.write(`${name} is ${why}: not woken. Send it with SendMessage to "${live ? sendTo(live, list.filter((x) => !ended(x))) : name}" instead${sendWords}.\n`);
     process.exit(3);
   };
   if (live && !ended(live)) notWoken(`running (session ${live.sessionId}, ${stateOf(live)})`);
   // Ended, still listed: its own id. Not listed: the last live id the pane listed for it while the registry still
   // names the same id (a moved worker stopped since), else the registry's.
   const session = live?.sessionId ?? lastLive(moved, w) ?? w.session;
-  const text = `${WAKE_FROM}${said}`;
+  const text = `${head}${said}`;
   const has = userMessageIn(runFor, configDir(), text);
   const r = await stopAndWake(runFor, claude, session, text, {
     pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -457,6 +464,111 @@ async function wakeWorker(name, words) {
   if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
   if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}; nothing was sent. Try once more later, then tell the owner`);
   throw new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`);
+}
+
+// --pending, --approve, --approved (lib/approve.mjs): the owner approves from the master chat (owner 2026-11-16).
+// A thread's file text, by its id, read in every domain; '' when none has that id (a name no map thread can have too).
+function threadText(thread) {
+  const name = quiet(() => checkName(String(thread ?? '').slice('thread:'.length)), '');
+  for (const d of name ? quiet(() => listDomains(), []) : []) {
+    const text = readText(join(domainDir(d), 'threads', `${name}.md`));
+    if (frontmatter(text).id === thread) return text;
+  }
+  return '';
+}
+const threadFront = (thread) => frontmatter(threadText(thread));
+// One front-matter line as written: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one
+// (map.mjs reads waiting_on_owner the same way).
+const rawLine = (text, k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
+// Everything one worker waits on the owner's approval for: its broker requests and its thread's [อนุมัติ] questions.
+const requestsOf = (w, all) => all.filter((r) => r.worker === w.name || (w.session && r.session === w.session));
+const questionsOf = (w) => approvalsOf(rawLine(threadText(w.thread), 'waiting_on_owner'));
+function pendingList() {
+  const reg = readRegistry().workers ?? [];
+  const all = queued(D);
+  const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+  const lines = reg.flatMap((w) => [
+    ...requestsOf(w, all).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)})`),
+    ...questionsOf(w).map((q) => `${w.name} ${questionId(q)} question ${q}`),
+  ]);
+  process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
+  process.exit(0);
+}
+// The master's own transcript: <config>/projects/<its cwd's folder>/<session>.jsonl, else any folder (a session moved by
+// EnterWorktree writes under another one); null for an id that cannot be a session's.
+function transcriptOf(sid) {
+  const own = transcriptFile(CFG, sid, process.cwd());
+  if (!own) return null;
+  if (existsSync(own)) return own;
+  const dir = join(CFG, 'projects');
+  for (const d of quiet(() => readdirSync(dir), [])) {
+    const f = join(dir, d, `${sid}.jsonl`);
+    if (existsSync(f)) return f;
+  }
+  return null;
+}
+async function approve(name, [id, verdict, choice, ...more]) {
+  if (!id || !/^(allow|deny)$/.test(verdict ?? '') || more.length) throw new Error('--approve takes the worker, an id --pending printed and allow or deny: --approve <worker> <id> allow|deny ["<choice>"]');
+  const reg = readRegistry().workers ?? [];
+  const w = reg.find((x) => x.name === name);
+  if (!w) throw new Error(`no worker named ${name}`);
+  const all = queued(D);
+  const req = requestsOf(w, all).find((r) => r.id === id);
+  const q = req ? undefined : questionsOf(w).find((x) => questionId(x) === id);
+  if (!req && !q) throw new Error(`${name} has no open request or [อนุมัติ] question ${id} (decided, expired, answered in the pane, or reworded): run --pending for the ids now`);
+  if (req && choice !== undefined) throw new Error('a choice goes only with an [อนุมัติ] question; a request is allow or deny');
+  const choices = q ? choicesOf(q) : [];
+  if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${choices.length ? choices.map((c) => `"${c}"`).join(' or ') : 'no choices'}; "${choice}" is none of them`);
+  const allow = verdict === 'allow';
+  const sid = allow ? recordedMaster() : quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null;
+  const others = reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]).filter((x) => x !== id);
+  const file = allow ? transcriptOf(sid) : null;
+  const proof = !allow ? { ok: false } : file ? ownerProof(transcriptEntries(file), id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. Show the owner ${name}'s ${id} in your reply and ask; run this again after the owner's own yes`);
+  const at = new Date().toISOString();
+  const rec = {
+    at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
+    by: proof.ok ? 'owner' : 'master', via: 'master', master: sid,
+    ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource } : {}),
+  };
+  if (req) {
+    // As the pane writes it: a temp file linked into place, so the broker never reads a half-written decision and
+    // link(2) refuses one already there (the pane's press, another run).
+    const target = join(D, 'queue', `${id}.decision`);
+    const tmp = join(D, 'queue', `.${id}.${process.pid}-${Date.now().toString(36)}.tmp`);
+    try {
+      writeFileSync(tmp, allow ? `allow ${req.nonce}` : 'deny', { mode: 0o600 });
+      linkSync(tmp, target);
+    } catch (err) {
+      throw new Error(err.code === 'EEXIST' ? `${id} was decided meanwhile (the pane, or another run): nothing changed` : `could not write the decision: ${err.message}`);
+    } finally {
+      quiet(() => rmSync(tmp, { force: true }));
+    }
+    try {
+      recordApproval(D, rec);
+    } catch (err) {
+      throw new Error(`${id} is ${allow ? 'allowed' : 'denied'} (its decision is written), but ${join(D, APPROVALS_FILE)} could not record it: ${err.message}. Tell the owner in one line`);
+    }
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} ${name}'s ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}. The broker answers the worker within a second.\n`);
+    process.exit(0);
+  }
+  recordApproval(D, rec);
+  const asked = unTagged(q);
+  const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
+  await wakeWorker(name, [`${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`], { relay: true });
+}
+// Run by a worker, before it acts on a relayed approval: the record, not the message, is the proof.
+function approvedCheck(name, [id, ...more]) {
+  if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
+  const r = lastDecision(D, name, id);
+  const recent = r && Date.now() - Date.parse(r.at) < RELAY_MS;
+  const ok = recent && r.decision === 'allow' && r.by === 'owner';
+  if (recent && r.decision === 'deny') {
+    process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);
+    process.exit(2);
+  }
+  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}\n`);
+  process.exit(ok ? 0 : 1);
 }
 
 // A worker's running session, found as --who and --wake find it (scripts/lib/live.mjs liveAgents: under its registry
@@ -565,6 +677,9 @@ try {
     process.exit(0);
   }
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
+  if (o.approved !== undefined) approvedCheck(o.approved, positionals);
+  if (o.pending) pendingList();
+  if (o.approve !== undefined) await approve(o.approve, positionals);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said
@@ -580,7 +695,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
+        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -920,7 +1035,7 @@ function heldFor(kind) {
 // Worker o.name's brief from brief.md, working in `where`: one fill for a new worker and an adopted one.
 function briefFor(where, kind) {
   const held = heldFor(kind);
-  const fill = { held, name: o.name, master: MASTER_NAME, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where };
+  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo), where };
   return { fill, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
 }
 
@@ -928,7 +1043,7 @@ function briefFor(where, kind) {
 // and an adoption both fail without it.
 function recordedMaster() {
   const file = join(D, 'master-session.json');
-  const what = o.bind ? `--bind ${o.bind} --adopt ${o.adopt}` : o.name;
+  const what = o.bind ? `--bind ${o.bind} --adopt ${o.adopt}` : o.approve !== undefined ? `--approve ${o.approve}` : o.name;
   let recorded;
   try {
     recorded = readJson(file)?.sessionId;

@@ -12,7 +12,7 @@
 // UserPromptSubmit carries what was typed into the session; a tool result, a file or a subagent's
 // text never arrives there. Only the owner's own message approves: a yes in a worker session (where
 // the master types) never marks; in the master it marks only when the transcript shows it typed by
-// a human (owner, 2026-11-15). Keys sent into the pane (tmux send-keys, cmux) look typed there and
+// a human (owner, 2026-11-15), or delivered by the master pane with its delivery record (paneDelivered). Keys sent into the pane (tmux send-keys, cmux) look typed there and
 // are not told apart, nor are other drivers (another orchestrator, the SDK). Same-user code can
 // still write these files.
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
@@ -115,7 +115,9 @@ export function propose(request, args) {
 }
 
 const YES = new Set(['yes', 'y', 'yep', 'yeah', 'ok', 'okay', 'sure', 'confirm', 'confirmed', 'apply', 'apply it', 'do it', 'go ahead', 'yes please', 'ใช่', 'ยืนยัน', 'ตกลง', 'โอเค', 'ได้', 'ได้เลย', 'เอา', 'เอาเลย']);
-export const isYes = (prompt) => YES.has(String(prompt ?? '').toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim());
+// A short answer as isYes compares it: lowercased, Thai polite endings and trailing punctuation taken off.
+export const plainAnswer = (prompt) => String(prompt ?? '').toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim();
+export const isYes = (prompt) => YES.has(plainAnswer(prompt));
 
 // Claude's last reply in a transcript (JSONL): the text of the assistant entries in the last turn
 // that has any, a turn starting at each prompt typed into the session (not a tool result).
@@ -172,7 +174,7 @@ function listed(match) {
 // The transcript's entries (JSONL, its last 4 MiB), read again every 100 ms until `found` returns one or `ms`
 // pass: the hooks run async, so the entry they judge may land just after they start.
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-function entries(path) {
+export function entries(path) {
   let text;
   try {
     text = readFileSync(path, 'utf8').slice(-4 * 1024 * 1024);
@@ -195,8 +197,8 @@ function poll(path, found, ms) {
     pause(100);
   }
 }
-const textOf = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '');
-const isResult = (e, id) => Array.isArray(e?.message?.content) && e.message.content.some((b) => b?.type === 'tool_result' && (id === undefined || id(b.tool_use_id)));
+export const textOf = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n') : '');
+export const isResult = (e, id) => Array.isArray(e?.message?.content) && e.message.content.some((b) => b?.type === 'tool_result' && (id === undefined || id(b.tool_use_id)));
 // A text that holds a request: the `<line> <value> <scope>` of its confirm line and its id.
 const holds = (text, r) => text.includes(`${r.line} ${r.to} ${r.scope}`) && text.includes(r.request);
 // How Claude Code (2.1.325) writes a prompt: one the owner typed (also while Claude was busy) is origin
@@ -204,7 +206,7 @@ const holds = (text, r) => text.includes(`${r.line} ${r.to} ${r.scope}`) && text
 // notification, an accepted suggestion (Claude's own text) or a meta prompt carries another origin or source,
 // or isMeta.
 const OWN = new Set(['typed', 'queued']);
-const typedByOwner = (e) => e.isMeta !== true && e.origin?.kind === 'human' && OWN.has(e.promptSource);
+export const typedByOwner = (e) => e.isMeta !== true && e.origin?.kind === 'human' && OWN.has(e.promptSource);
 const fromElsewhere = (e) => e.isMeta === true || (e.origin != null && e.origin.kind !== 'human') || (e.promptSource != null && !OWN.has(e.promptSource));
 // The transcript entry of the prompt just submitted: the first prompt entry (not a tool result) after Claude's
 // reply that showed the request, when its text is this prompt. An older prompt with the same text (before that
@@ -215,6 +217,25 @@ const promptEntry = (path, prompt, r) =>
     const e = shown < 0 ? undefined : all.slice(shown + 1).find((x) => x?.type === 'user' && !isResult(x));
     return e && textOf(e.message?.content).trim() === String(prompt ?? '').trim() ? e : undefined;
   }, 2000);
+
+// The owner's answer the master pane delivered into a session ($.prompt.submit asUser, after its session.receive
+// hook checked the sender is the master): the transcript shows the onscope plugin's origin, not a human's. It
+// counts only with the pane's delivery record (docs/formats.md, "Pane delivery record"): the same session, the
+// same text, written at most 2 minutes before the prompt. A plugin prompt with no such record never counts.
+const deliveriesPath = () => join(dataDir(), 'pane-deliveries.jsonl');
+const PANE_WINDOW = 2 * 60 * 1000;
+// Claude Code writes it as origin {kind: 'plugin', name: <plugin name>, asUser: true}, promptSource 'system'
+// (a probe plugin's real transcript, 2026-11-16).
+const byPane = (e) => e.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true;
+function paneDelivered(sid, prompt, e) {
+  const t = Date.parse(e.timestamp);
+  if (!byPane(e) || !Number.isFinite(t)) return false;
+  const text = String(prompt ?? '').trim();
+  return entries(deliveriesPath()).some((d) => {
+    const at = Date.parse(d?.at);
+    return d?.by === 'pane' && d.session === sid && String(d.text ?? '').trim() === text && at <= t + 1000 && t - at < PANE_WINDOW;
+  });
+}
 
 export function confirmPrompt(input) {
   const sid = input?.session_id;
@@ -241,7 +262,8 @@ function record(entry, sid, input) {
   // The prompt as the transcript has it: in the master it must show the owner's typing; elsewhere a prompt it
   // shows came from elsewhere is refused (a transcript without these fields, an older Claude Code, still counts).
   const e = promptEntry(input.transcript_path, input.prompt, r);
-  if (master(sid) ? !e || !typedByOwner(e) : e && fromElsewhere(e)) return;
+  const pane = e && paneDelivered(sid, input.prompt, e);
+  if (master(sid) ? !e || !(typedByOwner(e) || pane) : e && fromElsewhere(e) && !pane) return;
   writeMark(r, sid);
 }
 
