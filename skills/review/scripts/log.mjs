@@ -1,9 +1,10 @@
 // The review log: one JSONL line per finding in <config dir>/onscope/review-log.jsonl (dataDir()).
 //   add --repo <name> --depth <0|1|2>   stdin: [{"check","kind"?,"finding","outcome"}, ...]
-//   summary [--since <date>] [--log <file or folder>]...
+//   summary [--since <date>] [--until <date>] [--log <file or folder>]...   (--until: before that date)
 //                                       prints {"reviews", "checks": {check: {<each outcome>, real, kinds}}}
 //     --log, repeatable: read these logs instead of this machine's; a folder means its own
-//     review-log.jsonl and each subfolder's (one per machine). A line found in two files counts once.
+//     review-log.jsonl and each one up to two levels below it (<data>/<machine>/ or
+//     <data>/machines/<machine>/). A line found in two files counts once.
 // Checks, outcomes and their meaning: docs/formats.md (Review log). real = fixed + reported + carded.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -51,7 +52,7 @@ let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, log: { type: 'string', multiple: true } },
+    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, until: { type: 'string' }, log: { type: 'string', multiple: true } },
   });
 } catch (err) {
   fail(err.message);
@@ -131,8 +132,9 @@ function add() {
   console.log(`review log: ${rows.length} finding(s) written to ${file}`);
 }
 
-// The logs summary reads: each --log file; each --log folder's own review-log.jsonl and its
-// subfolders' (one level, so a broad or looping tree is never walked); or, with none given, this
+// The logs summary reads: each --log file; each --log folder's own review-log.jsonl and those up to
+// two levels below it (bounded, so a broad or looping tree is never walked; one level missed a
+// data repo's machines/<machine>/ logs and silently summed only its stale top file); or, with none given, this
 // machine's log (absent: none yet). A --log path that is missing or not a file or folder is an error.
 function logFiles() {
   if (!values.log) return existsSync(file) ? [file] : [];
@@ -149,7 +151,23 @@ function logFiles() {
       const st = statSync(p);
       if (st.isFile()) return [p];
       if (!st.isDirectory()) fail(`--log ${p}: not a file or folder`);
-      found = ['.', ...readdirSync(p)].map((d) => join(p, d, 'review-log.jsonl')).filter(isFile);
+      const isDir = (d) => {
+        try {
+          return statSync(d).isDirectory(); // follows a symlinked machine folder
+        } catch {
+          return false;
+        }
+      };
+      const dirsIn = (d) => readdirSync(d).map((n) => join(d, n)).filter(isDir);
+      const one = dirsIn(p); // the folder given must itself be readable
+      const subdirs = (d) => {
+        try {
+          return dirsIn(d);
+        } catch {
+          return []; // an unreadable subfolder is skipped, not an error
+        }
+      };
+      found = [p, ...one, ...one.flatMap(subdirs)].map((d) => join(d, 'review-log.jsonl')).filter(isFile);
     } catch (err) {
       fail(`--log ${p}: ${err.code === 'ENOENT' ? 'no such file or folder' : err.code || err.message}`);
     }
@@ -158,14 +176,21 @@ function logFiles() {
   });
 }
 
-function summary() {
+function dateOption(name) {
+  const given = values[name];
   // A date alone (YYYY, YYYY-MM or YYYY-MM-DD) means local midnight; new Date('2026-11-01') is UTC.
-  const ymd = /^(\d{4})(?:-(\d\d))?(?:-(\d\d))?$/.exec(values.since ?? '');
+  const ymd = /^(\d{4})(?:-(\d\d))?(?:-(\d\d))?$/.exec(given ?? '');
   const [y, m, d] = ymd ? [+ymd[1], +(ymd[2] ?? 1), +(ymd[3] ?? 1)] : [];
-  const since = ymd ? new Date(y, m - 1, d) : values.since ? new Date(values.since) : null;
-  if (since && Number.isNaN(since.getTime())) fail('--since must be a date');
+  const at = ymd ? new Date(y, m - 1, d) : given ? new Date(given) : null;
+  if (at && Number.isNaN(at.getTime())) fail(`--${name} must be a date`);
   // Date rolls 2026-13 or 2026-02-31 over into the next month; a round trip catches it.
-  if (ymd && (since.getFullYear() !== y || since.getMonth() !== m - 1 || since.getDate() !== d)) fail(`--since ${values.since} is not a real date`);
+  if (ymd && (at.getFullYear() !== y || at.getMonth() !== m - 1 || at.getDate() !== d)) fail(`--${name} ${given} is not a real date`);
+  return at;
+}
+
+function summary() {
+  const since = dateOption('since');
+  const until = dateOption('until');
   const reviews = new Set();
   const counts = () => Object.fromEntries([...OUTCOMES, 'real'].map((o) => [o, 0]));
   const checks = Object.create(null); // a check named 'constructor' or '__proto__' is a plain key
@@ -192,7 +217,7 @@ function summary() {
     }
     const at = new Date(r?.date);
     if (!r || !OUTCOMES.includes(r.outcome) || typeof r.check !== 'string' || Number.isNaN(at.getTime())) continue;
-    if (since && at < since) continue;
+    if ((since && at < since) || (until && at >= until)) continue;
     // shortcut: a review is one add call (a shared date + repo), so a review with no findings is
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);
@@ -211,4 +236,4 @@ function summary() {
 
 if (positionals[0] === 'add') add();
 else if (positionals[0] === 'summary') summary();
-else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>] [--log <file or folder>]...');
+else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>] [--until <date>] [--log <file or folder>]...');

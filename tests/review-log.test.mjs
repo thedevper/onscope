@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
@@ -310,14 +310,15 @@ test('summary --log counts several machines\' logs together, a line found in two
   const twin = row('2026-11-10T10:00:00.000+07:00', 'guards', 'b', 'dismissed');
   const other = row('2026-11-12T09:00:00.000+07:00', 'simplify', 'd', 'fixed');
   const dir = tempDir();
-  const [a, b, deep] = ['a', 'b', join('c', 'd')].map((m) => join(dir, m));
-  for (const d of [a, b, deep]) mkdirSync(d, { recursive: true });
+  const [a, b, deep] = ['a', join('machines', 'b'), join('c', 'd', 'e')].map((m) => join(dir, m));
+  for (const d of [a, deep, join(dir, 'machines')]) mkdirSync(d, { recursive: true });
+  symlinkSync(tempDir(), b); // a machine folder that is a symlink is read too
   // twin twice in one file is two findings of one review; the shared row is copied into every log.
   writeFileSync(join(a, 'review-log.jsonl'), [shared, twin, twin].join('\n') + '\n');
   writeFileSync(join(b, 'review-log.jsonl'), [shared, twin, row('2026-11-11T09:00:00.000+07:00', 'code-review', 'c', 'missed')].join('\n') + '\n');
   writeFileSync(join(dir, 'review-log.jsonl'), shared + '\n');
   writeFileSync(join(dir, 'other.jsonl'), other + '\n');
-  writeFileSync(join(deep, 'review-log.jsonl'), other + '\n'); // two levels down: not read
+  writeFileSync(join(deep, 'review-log.jsonl'), other + '\n'); // three levels down: not read
   const { env } = setup();
   add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'simplify', finding: 'here', outcome: 'fixed' }]);
   const sum = (...args) => {
@@ -328,8 +329,9 @@ test('summary --log counts several machines\' logs together, a line found in two
   const zero = { fixed: 0, reported: 0, carded: 0, dismissed: 0, missed: 0, real: 0, kinds: {} };
   const both = { reviews: 2, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 }, 'code-review': { ...zero, missed: 1 } } };
   assert.deepEqual(sum('--log', join(a, 'review-log.jsonl'), '--log', join(b, 'review-log.jsonl')), both);
-  assert.deepEqual(sum('--log', dir), both, 'a folder reads its own and its subfolders\' review-log.jsonl, nothing else');
+  assert.deepEqual(sum('--log', dir), both, 'a folder reads its own review-log.jsonl and those up to two levels below (machines/<machine>/), nothing deeper');
   assert.deepEqual(sum('--log', dir, '--log', join(a, 'review-log.jsonl')), both, 'a file given twice counts once');
+  assert.deepEqual(sum('--log', dir, '--until', '2026-11-11'), { reviews: 1, checks: { guards: { ...zero, fixed: 1, real: 1, dismissed: 2 } } }, '--until reads rows before that date only');
   assert.equal(sum('--log', join(b, 'review-log.jsonl')).checks.guards.dismissed, 1);
   const mine = sum();
   assert.equal(mine.reviews, 1, 'without --log this machine\'s log is read, alone');
