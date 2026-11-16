@@ -1,0 +1,20 @@
+{
+  "name": "dev-ops",
+  "version": "0.1.0",
+  "description": "Build, ship, run and keep a service reliable: CI/CD, containers, IaC, config and secrets, deploy and rollback, observability, SRE (SLOs, error budgets, burn-rate alerts), incidents and postmortems, backup, DR, capacity and cost. Never touches production or spends money without the owner's yes.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "devops",
+    "sre",
+    "ci-cd",
+    "slo",
+    "observability",
+    "incident-response",
+    "terraform",
+    "docker"
+  ]
+}

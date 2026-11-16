@@ -1,0 +1,335 @@
+// dev-ops: ops.mjs check runs only the validators that are installed (fake ones on PATH here), on the files it finds or
+// the ones a branch changed, and never a command that deploys; budget's numbers; the role file onscope reads; the skill.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { readRole } from '../../skills/master/scripts/lib/role.mjs';
+import { budget, detect } from '../../plugins/dev-ops/scripts/ops.mjs';
+import { frontmatter, ROOT, tempDir } from '../helpers.mjs';
+import { git } from '../secret-scan-helpers.mjs';
+
+const PLUGIN = join(ROOT, 'plugins', 'dev-ops');
+const OPS = join(PLUGIN, 'scripts', 'ops.mjs');
+const GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+
+// A folder of fake tools: each logs its arguments and fails when one of them holds "bad" (or for `docker info`, when
+// DOCKER_DOWN is set). PATH holds only it, with a link to git, so the machine's real tools never run.
+function fakes(tools) {
+  const bin = tempDir('onscope-dev-ops-bin-');
+  const log = join(bin, 'calls.log');
+  for (const t of tools) {
+    writeFileSync(join(bin, t), `#!/bin/sh
+echo "${t} $*" >> "${log}"
+[ "$1" = "--version" ] && exit 0
+[ "${t}" = docker ] && [ "$1" = info ] && [ -n "$DOCKER_DOWN" ] && { echo "Cannot connect to the Docker daemon"; exit 1; }
+case " $* " in *bad*) echo "${t}: problem in a bad file"; exit 1;; esac
+[ "${t}" = terraform ] || [ "${t}" = tofu ] && case "$PWD" in *bad*) echo "${t}: invalid"; exit 1;; esac
+[ "$1" = init ] && { case "$*" in *readonly*) ;; *) echo lock >> .terraform.lock.hcl;; esac; [ -n "$TF_DATA_DIR" ] || echo providers > .terraform; }
+case "$*" in *" needs-root") echo "COPY failed: file not found in build context"; exit 1;; esac
+exit 0
+`);
+    chmodSync(join(bin, t), 0o755);
+  }
+  symlinkSync(GIT, join(bin, 'git'));
+  return { bin, calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter((l) => !l.endsWith(' --version')) : []) };
+}
+
+function repo(files) {
+  const root = tempDir('onscope-dev-ops-repo-');
+  for (const [f, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, f)), { recursive: true });
+    writeFileSync(join(root, f), body);
+  }
+  return root;
+}
+
+const g = git;
+
+function ops(root, args, { bin, env = {} } = {}) {
+  const PATH = bin ?? fakes([]).bin;
+  const r = spawnSync(process.execPath, [OPS, ...args], { cwd: root, env: { PATH, HOME: tempDir(), ...env }, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
+}
+
+const SAMPLE = {
+  '.github/workflows/ci.yml': 'on: push\n',
+  '.github/workflows/notes.txt': 'not a workflow\n',
+  'Dockerfile': 'FROM scratch\n',
+  'api/Containerfile.prod': 'FROM scratch\n',
+  'compose.yaml': 'services: {}\n',
+  'infra/main.tf': '',
+  'infra/vars.tf': '',
+  'scripts/deploy.sh': 'echo hi\n',
+  'charts/app/Chart.yaml': 'name: app\n',
+  'node_modules/x/Dockerfile': 'FROM scratch\n',
+  'Dockerfile.dockerignore': 'node_modules\n',
+  'api/Dockerfile.md': '# notes\n',
+  'docs/Containerfile.txt': 'notes\n',
+};
+
+test('detect sorts a repo\'s files by the validator that reads them', () => {
+  const found = detect(Object.keys(SAMPLE).filter((f) => !f.startsWith('node_modules')));
+  assert.deepEqual(found, {
+    workflows: ['.github/workflows/ci.yml'],
+    dockerfiles: ['Dockerfile', 'api/Containerfile.prod'],
+    compose: ['compose.yaml'],
+    terraform: ['infra'],
+    shell: ['scripts/deploy.sh'],
+    helm: ['charts/app'],
+  });
+});
+
+test('no tools installed: every check is skipped and named with how to get it, and the run passes', () => {
+  const { bin } = fakes([]);
+  const { code, out } = ops(repo(SAMPLE), ['check'], { bin });
+  assert.equal(code, 0);
+  assert.equal(out.failed, 0);
+  assert.equal(out.passed, 0);
+  assert.deepEqual(out.checks.map((c) => [c.check, c.status]), [
+    ['workflows', 'skipped'], ['dockerfile lint', 'skipped'], ['shell', 'skipped'], ['helm', 'skipped'], ['compose', 'skipped'], ['docker build', 'skipped'], ['terraform', 'skipped'],
+  ]);
+  assert.match(out.checks[0].note, /actionlint is not installed \(brew install actionlint\)/);
+  assert.match(out.checks.at(-1).note, /neither terraform nor tofu/);
+});
+
+test('with --trusted every installed validator runs on what it reads, outside git too, and nothing deploys, applies or pushes', () => {
+  const { bin, calls } = fakes(['actionlint', 'hadolint', 'shellcheck', 'helm', 'docker', 'terraform']);
+  const { code, out } = ops(repo(SAMPLE), ['check', '--trusted'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.equal(out.failed, 0);
+  assert.equal(out.skipped, 0);
+  const log = calls();
+  for (const want of [
+    'actionlint .github/workflows/ci.yml',
+    'hadolint Dockerfile api/Containerfile.prod',
+    'shellcheck --severity=warning scripts/deploy.sh',
+    'helm lint charts/app',
+    'docker compose -f compose.yaml config --quiet',
+    'docker build --quiet -f Dockerfile .',
+    'docker build --quiet -f api/Containerfile.prod api',
+    'terraform fmt -check -diff',
+    'terraform init -backend=false -input=false -no-color',
+    'terraform validate -no-color',
+  ]) assert.ok(log.includes(want), `${want} not in:\n${log.join('\n')}`);
+  assert.ok(!log.some((l) => /node_modules|notes\.txt/.test(l)), 'a vendored or non-workflow file was checked');
+  assert.ok(!log.some((l) => /(^| )(apply|destroy|plan|push|deploy|-t|--tag)( |$)/.test(l.replace('scripts/deploy.sh', ''))), log.join('\n'));
+});
+
+test('a failing check fails the run with its output; tofu stands in for terraform; without --trusted no repo code runs; a stopped daemon skips the build', () => {
+  const { bin } = fakes(['hadolint', 'docker', 'tofu']);
+  const root = repo({ 'bad.Dockerfile': 'FROM scratch\n', 'bad/main.tf': '', 'ok/main.tf': '' });
+  const { code, out } = ops(root, ['check', '--trusted'], { bin });
+  assert.equal(code, 1);
+  const by = Object.fromEntries(out.checks.map((c) => [`${c.check} ${c.target}`, c]));
+  assert.equal(by['dockerfile lint bad.Dockerfile'].status, 'fail');
+  assert.match(by['dockerfile lint bad.Dockerfile'].output, /problem in a bad file/);
+  assert.equal(by['terraform fmt bad'].status, 'fail');
+  assert.equal(by['terraform fmt bad'].tool, 'tofu');
+  assert.equal(by['terraform validate ok'].status, 'pass');
+
+  // Untrusted (the default): the Dockerfile's RUN steps and Terraform's provider binaries never run; lint and fmt still do.
+  const fresh = fakes(['hadolint', 'docker', 'tofu']);
+  const plain = ops(root, ['check'], { bin: fresh.bin });
+  const plainBy = Object.fromEntries(plain.out.checks.map((c) => [`${c.check} ${c.target}`, c]));
+  assert.equal(plainBy['docker build bad.Dockerfile'].status, 'skipped');
+  assert.match(plainBy['docker build bad.Dockerfile'].note, /--trusted/);
+  assert.equal(plainBy['terraform fmt ok'].status, 'pass');
+  assert.equal(plainBy['terraform validate ok'].status, 'skipped');
+  assert.ok(!fresh.calls().some((l) => /^(docker build|tofu init|tofu validate)/.test(l)), fresh.calls().join('\n'));
+  assert.equal(ops(root, ['check', '--trusted'], { bin, env: { DOCKER_DOWN: '1' } }).out.checks.find((c) => c.check === 'docker build').note, 'the docker daemon is not running');
+});
+
+test('--changed checks only what the branch changed since main: committed, uncommitted and untracked, not deleted', () => {
+  const { bin, calls } = fakes(['actionlint', 'shellcheck']);
+  const root = repo({ '.github/workflows/a.yml': 'on: push\n', '.github/workflows/b.yml': 'on: push\n', 'old.sh': 'echo\n', 'keep.sh': 'echo\n' });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  g(root, 'switch', '-qc', 'feat/x');
+  writeFileSync(join(root, '.github/workflows/a.yml'), 'on: [push]\n');
+  g(root, 'commit', '-qam', 'change a');
+  g(root, 'rm', '-q', 'old.sh');
+  writeFileSync(join(root, 'new.sh'), 'echo\n');
+
+  const { code, out } = ops(root, ['check', '--changed'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.equal(out.changedSince, 'main');
+  assert.deepEqual(calls(), ['actionlint .github/workflows/a.yml', 'shellcheck --severity=warning new.sh']);
+
+  g(root, 'add', '-A');
+  g(root, 'commit', '-qm', 'rest');
+  assert.match(ops(root, ['check', '--changed', '--base', 'HEAD'], { bin }).out.note, /no ops files changed since HEAD/);
+  const bare = ops(repo({ 'x.sh': '' }), ['check', '--changed'], { bin });
+  assert.equal(bare.code, 2);
+  assert.match(bare.out.message, /--changed/);
+  assert.match(ops(root, ['check', '--base', 'main'], { bin }).out.message, /--base goes with --changed/);
+  assert.match(ops(root, ['check', '--changed', '--base=--output=x'], { bin }).out.message, /not an option/);
+});
+
+test('--changed reaches a folder target through any file inside it; a name starting with "-" goes as ./name', () => {
+  const { bin, calls } = fakes(['helm', 'terraform', 'docker', 'hadolint', 'shellcheck']);
+  const root = repo({
+    'charts/app/Chart.yaml': 'name: app\n', 'charts/app/templates/deploy.yaml': 'a\n', 'charts/other/Chart.yaml': 'name: o\n',
+    'infra/main.tf': '', 'infra/prod.tfvars': 'a = 1\n', 'net/main.tf': '',
+    'api/Dockerfile': 'FROM scratch\n', 'api/src/app.js': '1\n', 'web/Dockerfile': 'FROM scratch\n',
+    '-rf.sh': 'echo\n',
+  });
+  g(root, 'init', '-q');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  g(root, 'switch', '-qc', 'feat/x');
+  for (const f of ['charts/app/templates/deploy.yaml', 'infra/prod.tfvars', 'api/src/app.js', '-rf.sh']) writeFileSync(join(root, f), 'changed\n');
+
+  const { code, out } = ops(root, ['check', '--changed', '--trusted'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.deepEqual(out.checks.map((c) => `${c.check} ${c.target}`), ['shell ./-rf.sh', 'helm charts/app', 'docker build api/Dockerfile', 'terraform validate infra']);
+  assert.equal(out.found.builds, 1, 'the build context changed, so it builds; its unchanged Dockerfile is not linted');
+  const log = calls();
+  assert.ok(log.includes('shellcheck --severity=warning ./-rf.sh'), log.join('\n'));
+  assert.ok(!log.some((l) => /charts\/other|net|web/.test(l)), log.join('\n'));
+
+  // --root a subfolder: git diff names files from the repo top, so they are read relative to that folder.
+  const sub = ops(root, ['check', '--changed', '--trusted', '--root', 'infra'], { bin });
+  assert.deepEqual(sub.out.checks.map((c) => `${c.check} ${c.target}`), ['terraform validate .'], JSON.stringify(sub.out));
+  // A tracked file deleted in the tree (not git rm) is not handed to a tool.
+  rmSync(join(root, 'web/Dockerfile'));
+  const full = ops(root, ['check'], { bin });
+  assert.equal(full.code, 0, JSON.stringify(full.out));
+  assert.ok(!calls().some((l) => l.includes("web/Dockerfile")), calls().join("\n"));
+});
+
+test('--changed: a branch that only deletes a .tf, a chart template or a COPY source still checks its module, chart and build', () => {
+  const { bin, calls } = fakes(['helm', 'terraform', 'docker', 'shellcheck']);
+  const root = repo({
+    'mod/a.tf': '', 'mod/b.tf': '', 'charts/app/Chart.yaml': 'name: app\n', 'charts/app/templates/old.yaml': 'a\n',
+    'api/Dockerfile': 'FROM scratch\n', 'api/src/gone.js': '1\n', 'gone.sh': 'echo\n',
+  });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  g(root, 'switch', '-qc', 'feat/x');
+  g(root, 'rm', '-q', 'mod/b.tf', 'charts/app/templates/old.yaml', 'api/src/gone.js', 'gone.sh');
+  g(root, 'commit', '-qm', 'delete');
+  const { code, out } = ops(root, ['check', '--changed', '--trusted'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.deepEqual(out.checks.map((c) => `${c.check} ${c.target}`), ['helm charts/app', 'docker build api/Dockerfile', 'terraform validate mod']);
+  assert.ok(!calls().some((l) => /gone|b\.tf|old\.yaml/.test(l)), 'a deleted file reached a tool:\n' + calls().join('\n'));
+});
+
+test('a script whose #! names another shell (zsh, fish) is named and skipped; sh, bash (through env too) and no #! go to shellcheck', () => {
+  const { bin, calls } = fakes(['shellcheck']);
+  const root = repo({ 'a.sh': '#!/usr/bin/env bash\necho\n', 'b.sh': 'echo\n', 'c.sh': '#!/bin/sh\n', 'z.sh': '#!/bin/zsh\nsetopt x\n', 'f.sh': '#!/usr/bin/env -S fish -l\n' });
+  const { code, out } = ops(root, ['check'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.deepEqual(calls(), ['shellcheck --severity=warning a.sh b.sh c.sh']);
+  const skipped = out.checks.filter((c) => c.status === 'skipped').map((c) => [c.target, c.note]);
+  assert.deepEqual(skipped, [['f.sh', 'a fish script: shellcheck reads only sh, bash, dash and ksh'], ['z.sh', 'a zsh script: shellcheck reads only sh, bash, dash and ksh']]);
+});
+
+test('a hung tool fails its check at the timeout instead of hanging the run', () => {
+  const { bin } = fakes(['shellcheck']);
+  // exec, so the timeout's kill reaches the sleep itself.
+  writeFileSync(join(bin, 'shellcheck'), '#!/bin/sh\n[ "$1" = "--version" ] && exit 0\nexec /bin/sleep 20\n');
+  const started = Date.now();
+  const { code, out } = ops(repo({ 'a.sh': 'echo\n' }), ['check'], { bin, env: { OPS_TIMEOUT_SECONDS: '1' } });
+  assert.equal(code, 1, JSON.stringify(out));
+  assert.equal(out.checks[0].status, 'fail');
+  assert.match(out.checks[0].output, /timed out after 1s/);
+  assert.ok(Date.now() - started < 15_000, 'the run waited for the tool');
+});
+
+test('a symlinked ops file is named and skipped, never handed to a tool or built: it can point outside the repo', () => {
+  const { bin, calls } = fakes(['shellcheck', 'hadolint', 'docker']);
+  const outside = repo({ 'secret.sh': 'echo\n', 'Dockerfile': 'FROM scratch\n' });
+  const root = repo({ 'ok.sh': 'echo\n' });
+  symlinkSync(join(outside, 'secret.sh'), join(root, 'linked.sh'));
+  symlinkSync(join(outside, 'Dockerfile'), join(root, 'Dockerfile'));
+  g(root, 'init', '-q');
+  g(root, 'add', '.');
+  for (const r of [ops(root, ['check', '--trusted'], { bin }), ops(root, ['check', '--trusted', '--root', '.'], { bin, env: { GIT_DIR: '/nonexistent' } })]) {
+    assert.equal(r.code, 0, JSON.stringify(r.out));
+    assert.deepEqual(r.out.checks.filter((c) => c.check === 'symlink').map((c) => c.target).sort(), ['Dockerfile', 'linked.sh']);
+    assert.match(r.out.checks.find((c) => c.check === 'symlink').note, /can point outside the repo/);
+  }
+  assert.ok(!calls().some((l) => /linked|Dockerfile|docker build/.test(l)), calls().join('\n'));
+  assert.ok(calls().includes('shellcheck --severity=warning ok.sh'), calls().join('\n'));
+});
+
+test('budget: 99.9% over 30 days is 43.2 bad minutes, and the 14.4/6/1 burn-rate tiers with their error rates', () => {
+  const b = budget(99.9);
+  assert.equal(b.allowedBadMinutes, 43.2);
+  assert.equal(b.allowedBadPerMillion, 1000);
+  assert.deepEqual(b.alerts.map((a) => [a.severity, a.longWindow, a.shortWindow, a.burnRate, a.budgetSpent, a.errorRateAbove]), [
+    ['page', '1h', '5m', 14.4, '2%', '1.44%'],
+    ['page', '6h', '30m', 6, '5%', '0.6%'],
+    ['ticket', '3d', '6h', 1, '10%', '0.1%'],
+  ]);
+  // A 28-day window scales the page rates so each still spends its share; the 3-day ticket's 0.93 would fire with the
+  // SLO on track, so it is raised to 1 (the pace that empties the budget at the window's end) and named.
+  const b28 = budget(99.95, 28);
+  assert.deepEqual(b28.alerts.map((a) => [a.longWindow, a.burnRate, a.budgetSpent]), [['1h', 13.44, '2%'], ['6h', 5.6, '5%'], ['3d', 1, '10.71%']]);
+  assert.equal(b28.note, 'raised 3d (burn rate 0.9333) to 1: a burn rate below 1 fires while the SLO is on track');
+  assert.equal(b.note, undefined);
+  // Short windows: a page tier below 1 goes (days 1: 0.48 and 0.2); the ticket stays at 1 once its 3 days fit in the
+  // window (3 and 4 days), and goes when they do not; the 1h page comes in at 3 days (1.44), the 6h at 5 (1).
+  assert.deepEqual([1, 2, 3, 4, 5].map((d) => budget(99, d).alerts.map((a) => `${a.longWindow} ${a.burnRate}`)),
+    [[], [], ['1h 1.44', '3d 1'], ['1h 1.92', '3d 1'], ['1h 2.4', '6h 1', '3d 1']]);
+  assert.match(budget(99, 1).note, /^dropped 1h \(burn rate 0\.48\); dropped 6h \(burn rate 0\.2\); dropped 3d/);
+  assert.match(budget(99, 4).note, /dropped 6h \(burn rate 0\.8\); raised 3d \(burn rate 0\.1333\) to 1/);
+  // At 95% the 1h tier would need a 72% error rate; at 90% it would need over 100%, so it can never fire.
+  assert.deepEqual(budget(90).alerts.map((a) => a.errorRateAbove), ['never (it would need over 100%)', '60%', '10%']);
+  for (const bad of [0, 100, -1, Number.NaN]) assert.throws(() => budget(bad), /--slo must be/);
+  assert.throws(() => budget(99.9, 0), /--days/);
+  const cli = ops(tempDir(), ['budget', '--slo', 'x'], {});
+  assert.equal(cli.code, 2);
+  assert.match(cli.out.message, /--slo must be/);
+});
+
+test('a check leaves the module as it was: providers go to a temp dir, a lock file it made is removed, one already there is read-only', () => {
+  const { bin, calls } = fakes(['terraform', 'docker']);
+  const root = repo({ 'new/main.tf': '', 'kept/main.tf': '', 'kept/.terraform.lock.hcl': 'orig\n', 'needs-root/Dockerfile': 'FROM scratch\n' });
+  const { code, out } = ops(root, ['check', '--trusted'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  assert.equal(existsSync(join(root, 'new/.terraform.lock.hcl')), false, 'the lock file init made is removed');
+  assert.equal(readFileSync(join(root, 'kept/.terraform.lock.hcl'), 'utf8'), 'orig\n');
+  assert.ok(!existsSync(join(root, 'new/.terraform')) && !existsSync(join(root, 'kept/.terraform')), 'providers stay out of the module');
+  assert.ok(calls().includes('terraform init -backend=false -input=false -no-color -lockfile=readonly'), calls().join('\n'));
+  assert.ok(calls().includes('terraform init -backend=false -input=false -no-color'), calls().join('\n'));
+  // docker/Dockerfile built from the repo top: its own folder fails as the context, the root passes.
+  const build = out.checks.find((c) => c.check === 'docker build');
+  assert.deepEqual([build.status, build.note], ['pass', 'context .']);
+});
+
+test('onscope reads the role file: the skill, the rules, a blocking done-check on changed files, six review questions', () => {
+  const file = JSON.parse(readFileSync(join(PLUGIN, 'onscope-role.json'), 'utf8'));
+  const r = readRole({ id: 'dev-ops@onscope', dir: PLUGIN, version: '0.1.0', file });
+  assert.deepEqual(r.notes, []);
+  assert.equal(r.role, 'dev-ops');
+  assert.deepEqual(r.brief.skills, ['dev-ops:dev-ops']);
+  assert.match(r.brief.rules, /\[อนุมัติ\]/);
+  assert.equal(r.doneCheck.blocks, true);
+  assert.match(r.doneCheck.run, /scripts\/ops\.mjs['"]? check --changed --trusted$/);
+  assert.equal(r.review.questions.length, 6);
+});
+
+test('the skill: short, names the production and money gate, and every reference it routes to exists and points to the dated research', () => {
+  const skill = readFileSync(join(PLUGIN, 'skills', 'dev-ops', 'SKILL.md'), 'utf8');
+  const { fm } = frontmatter(skill);
+  assert.equal(fm.name, 'dev-ops');
+  const { description } = fm;
+  assert.ok(description.length <= 1024, `description is ${description.length} chars`);
+  assert.ok(skill.split('\n').length <= 80, 'SKILL.md stays short; depth goes in references/');
+  assert.match(skill, /## The gate: production and money wait for the owner/);
+  assert.match(skill, /FULL CONTROL <project>/);
+  const refs = [...skill.matchAll(/\]\((references\/[\w-]+\.md)\)/g)].map((m) => m[1]);
+  assert.equal(new Set(refs).size, 7);
+  // research.test.mjs checks each practice's tag and date; here each reference points to research.md.
+  for (const ref of refs.filter((r) => r !== 'references/research.md')) {
+    const body = readFileSync(join(PLUGIN, 'skills', 'dev-ops', ref), 'utf8');
+    assert.match(body, /\]\(research\.md\)/, `${ref} does not point to research.md`);
+  }
+  for (const f of ['LICENSE', 'CREDITS.md', 'README.md']) assert.ok(existsSync(join(PLUGIN, f)), f);
+  assert.equal(JSON.parse(readFileSync(join(PLUGIN, '.claude-plugin', 'plugin.json'), 'utf8')).name, 'dev-ops');
+});
