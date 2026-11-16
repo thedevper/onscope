@@ -556,9 +556,27 @@ async function stdinText() {
   return s;
 }
 
+// Each command's positionals and the form it takes; one past the count is refused before anything runs, never
+// dropped ('park onscope "<text>"' saved 'onscope' as the idea and lost the text, 2026-11-17). search, asked and
+// answer take any number of words or ids and are not listed.
+const FORMS = {
+  domains: [0, 'domains'],
+  init: [1, 'init <domain> [--kind tech|non-tech] [--folder <path>] [--alias <name>]'],
+  unbind: [1, 'unbind <domain> --folder <path>'],
+  bind: [1, 'bind <domain> --session <id>'],
+  overview: [1, 'overview <domain>'],
+  show: [2, 'show <domain> <node>'],
+  thread: [2, 'thread <domain> <name> --session <id> [--next "<text>"] [--decision "<text>"] … (each value goes after its flag, quoted)'],
+  propose: [1, 'propose <domain> (the items as JSON on stdin or --items)'],
+  inbox: [1, 'inbox <domain>'],
+  park: [1, 'park "<idea>" [--domain <domain>] [--thread <name>] [--from "<text>"] (the idea is one quoted argument; the domain goes in --domain)'],
+};
+
 try {
   if (twice) fail(`--${twice} was given more than once; it takes one value (only --${MANY.join(', --')} may repeat). Nothing was written.`);
   if (!cmds[cmd]) fail(`usage: map.mjs <${Object.keys(cmds).join('|')}> … (see skills/map/SKILL.md)`);
+  const [max, form] = Object.hasOwn(FORMS, cmd) ? FORMS[cmd] : [Infinity];
+  if (pos.length > max) fail(`${cmd} got ${pos.length - max} extra argument(s) (${pos.slice(max).map((p) => JSON.stringify(S.oneLine(p, 60))).join(' ')}). Nothing was written.\nusage: map.mjs ${form}`);
   await cmds[cmd]();
 } catch (err) {
   console.error(`map: ${err.message}`);

@@ -707,6 +707,45 @@ test('park --thread without --domain is refused before anything is written (revi
   assert.equal(existsSync(join(repo, '.onscope')), false);
 });
 
+test('park with an extra positional (the domain before the idea) is refused, and nothing is written (2026-11-17)', () => {
+  const { home, map, ok } = setup();
+  const repo = join(home, 'repo');
+  gitInit(repo);
+  ok(['init', 'shop-demo']);
+  // 'park onscope "<text>"' saved the domain as the idea and dropped the text, leaving empty cards.
+  const res = map(['park', 'shop-demo', 'the real idea', '--cwd', repo]);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /usage: map\.mjs park "<idea>"/);
+  assert.match(res.stderr, /--domain/);
+  assert.equal(existsSync(join(repo, '.onscope')), false);
+});
+
+test('every command that takes positionals refuses extra ones with its usage line, and writes nothing', () => {
+  const { home, data, map, ok } = setup();
+  ok(['init', 'shop-demo']);
+  const before = execFileSync('find', [data], { encoding: 'utf8' });
+  const table = [
+    [['domains', 'extra'], /usage: map\.mjs domains$/m],
+    [['init', 'shop-demo', 'extra'], /usage: map\.mjs init <domain>/],
+    [['unbind', 'shop-demo', 'extra', '--folder', home], /usage: map\.mjs unbind <domain> --folder/],
+    [['bind', 'shop-demo', 'extra', '--session', 's1'], /usage: map\.mjs bind <domain> --session/],
+    [['overview', 'shop-demo', 'extra'], /usage: map\.mjs overview <domain>$/m],
+    [['show', 'shop-demo', 'table:orders', 'extra'], /usage: map\.mjs show <domain> <node>$/m],
+    [['thread', 'shop-demo', 'promo', 'Wire the endpoint', '--session', 's1'], /usage: map\.mjs thread <domain> <name> --/],
+    [['propose', 'shop-demo', 'extra'], /usage: map\.mjs propose <domain>/],
+    [['inbox', 'shop-demo', 'extra'], /usage: map\.mjs inbox <domain>$/m],
+  ];
+  for (const [args, usage] of table) {
+    const res = map(args, '[]');
+    assert.notEqual(res.code, 0, args.join(' '));
+    assert.match(res.stderr, /extra argument/, args.join(' '));
+    assert.match(res.stderr, usage, args.join(' '));
+  }
+  assert.equal(execFileSync('find', [data], { encoding: 'utf8' }), before, 'nothing written');
+  // search, asked and answer take any number of words or ids: an extra one is no error.
+  assert.equal(map(['search', 'shop-demo', 'two', 'words']).code, 0);
+});
+
 test('bind moves only this session\'s journal, not one whose slug ends the same (M3 sweep)', () => {
   const { data, ok, dom } = setup();
   ok(['init', 'shop-demo']);
