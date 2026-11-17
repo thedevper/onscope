@@ -42,7 +42,24 @@ export const count = (tests) => Object.fromEntries(Object.keys(STATUS_WORD).map(
 // The criteria no regression test names in its title (formats.md: tests name the criteria they check).
 export function untested(criteria, tests) {
   const titles = tests.filter((t) => t.layer === 'regression' || t.layer === 'bugs').map((t) => t.title);
-  return criteria.filter((c) => !titles.some((t) => new RegExp(`(^|\\W)${c.id.replace('.', '\\.')}(\\W|$)`).test(t)));
+  return criteria.filter((c) => !titles.some((t) => names(c.id, t)));
+}
+const names = (id, title) => new RegExp(`(^|\\W)${id.replace('.', '\\.')}(\\W|$)`).test(title);
+
+// What the regression suite (the repo's tests and the checks qa-web kept) replayed of each criterion this run:
+// passed = every test naming it that ran passed (one skipped on a browser is no failure), so a person need not check
+// it again by hand unless it changed; failing = one failed or was flaky, or every one was skipped; none = no test
+// names it, so it is checked by hand. Bug tests do not count: they fail until a fix, and pass only for the bug they
+// guard; expected-fail ones sit in the repo's suite, known by their BUG-<n> title (formats.md).
+export function replayed(criteria, tests) {
+  const out = { passed: [], failing: [], none: [] };
+  const suite = tests.filter((t) => t.layer === 'regression' && !/(^|\W)BUG-\d+\b/.test(t.title));
+  for (const c of criteria) {
+    const mine = suite.filter((t) => names(c.id, t.title));
+    const ran = mine.filter((t) => t.status !== 'skipped');
+    out[!mine.length ? 'none' : ran.length && ran.every((t) => t.status === 'passed') ? 'passed' : 'failing'].push(c.id);
+  }
+  return out;
 }
 
 // The OSes that have screenshot baselines in a -snapshots folder (Playwright ends each name with -<platform>.png).

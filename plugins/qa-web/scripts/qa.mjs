@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // qa-web's mechanical steps. Run from the web app's repo root (or pass --root):
 //   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
-//   qa.mjs bugs [--dir qa/bugs]                      check every bug report
-//   qa.mjs init                                      write playwright.qa-web.config.mjs and qa/qa-web-ui.spec.mjs if missing
+//   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each one's test
+//   qa.mjs init [--refresh]                          write playwright.qa-web.config.mjs and qa/qa-web-ui.spec.mjs if missing;
+//                                                    --refresh replaces older ones, keeping each under .qa-web/old/
 //   qa.mjs target [--pr N | --preview URL]           where QA runs: preview deploy, else the local dev server
 //   qa.mjs run [--pr N | --preview URL] [--accept-ui | --rebaseline]
 //                                                    run the repo's Playwright suite plus the UI checks, then the bug tests
@@ -10,18 +11,18 @@
 //   qa.mjs report [--pr N]                           write .qa-web/comment.md; print it and the images to attach
 // Every command prints JSON on stdout. A failing check is a finding, never an error: run exits 0 when Playwright ran.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { compose, count, flatten, platforms } from './lib/report.mjs';
+import { compose, count, flatten, platforms, replayed } from './lib/report.mjs';
 import { envFor, findPreview, localTarget, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { positionals, values: opt } = parseArgs({
   allowPositionals: true,
-  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' }, rebaseline: { type: 'boolean' } },
+  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' }, rebaseline: { type: 'boolean' }, refresh: { type: 'boolean' } },
 });
 const root = resolve(opt.root ?? process.cwd());
 const out = join(root, '.qa-web');
@@ -54,15 +55,40 @@ function bugs() {
     if (id && id !== `BUG-${num(f)}`) problems.push(`id ${id} does not match the file name ${f}`);
     if (id && seen.has(id)) problems.push(`${id} is also used by ${seen.get(id)}`);
     if (id) seen.set(id, f);
+    // A report stands on its regression test: an open one naming a test that was never written guards nothing. A fixed
+    // or wontfix report may have had its test renamed or dropped since.
+    const t = data.meta.test;
+    if (t !== undefined && typeof t !== 'string') problems.push('test must be one path, such as qa/bugs/BUG-3-no-phone.qa.ts');
+    else if (typeof t === 'string') {
+      // formats.mjs's rule for paths in a report (kept byte-equal with dev-web's copy, so not exported from there).
+      if (!t || /^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(t)) problems.push(`test "${t}" must be a path inside the repo, such as qa/bugs/BUG-3-no-phone.qa.ts`);
+      else if (data.meta.status === 'open' && (!existsSync(join(root, t)) || !statSync(join(root, t)).isFile())) problems.push(`test ${t} does not exist: write the regression test (formats.md) before the report, or fix the path`);
+    }
     return { file: join(dir, f), ...data, problems };
   });
 }
 // The next free bug number, from the file names (a report with a broken front matter still holds its number).
 const nextBug = (list) => Math.max(0, ...list.map((b) => Number(/BUG-(\d+)/.exec(b.file.split(/[/\\]/).pop())[1]))) + 1;
 
+// The generated files older than this qa-web writes.
+const older = () => Object.entries(VERSION).flatMap(([file, re]) => {
+  const p = join(root, file);
+  if (!existsSync(p)) return [];
+  const v = Number(re.exec(readFileSync(p, 'utf8').slice(0, 300))?.[1] ?? 1);
+  return v < CURRENT ? [{ file, version: v }] : [];
+});
+
 function init() {
   const qa = join(root, 'qa');
   mkdirSync(qa, { recursive: true });
+  // init --refresh: an older generated file moves to .qa-web/old/v<its version>/ (kept to read its hand edits from) and
+  // is written anew. Only init refreshes: a run must stop at an older file, so its hand edits are moved first.
+  const replaced = opt.refresh && positionals[0] === 'init' && older().map(({ file, version }) => {
+    const old = join(out, 'old', `v${version}`, file);
+    mkdirSync(dirname(old), { recursive: true });
+    renameSync(join(root, file), old);
+    return { file: join(root, file), old };
+  });
   const written = [];
   const config = join(root, CONFIG);
   if (!existsSync(config)) {
@@ -84,7 +110,7 @@ function init() {
     appendFileSync(ignore, `${cur && !cur.endsWith('\n') ? '\n' : ''}.qa-web/\n`);
     written.push(ignore);
   }
-  return { written, baseConfig: repoConfig(root) };
+  return { written, ...(replaced && { replaced }), baseConfig: repoConfig(root) };
 }
 
 function target(meta) {
@@ -127,9 +153,12 @@ function prepare() {
   const cli = playwrightCli(root);
   if (!cli) fail(3, 'Playwright is not installed in this repo. Adding it is a new dependency: ask the user, then `npm i -D @playwright/test` and `npx playwright install chromium`.');
   init();
-  for (const [file, re] of Object.entries(VERSION)) {
-    const v = Number(re.exec(readFileSync(join(root, file), 'utf8').slice(0, 300))?.[1] ?? 1);
-    if (v < CURRENT) fail(1, `${file} was written by an older qa-web (version ${v}; this one writes ${CURRENT}). Move any hand edits into the requirements front matter (auth, env, mask, clock: formats.md), delete the file and run again.`);
+  // A version 1 config seen on a real project had a sign-in project and a bug project added by hand, both of which the
+  // front matter now covers: the refusal says what replaces each and the one command that refreshes the files.
+  const stale = older();
+  if (stale.length) {
+    const { file, version } = stale[0];
+    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests:; environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
   }
   const where = target(req.meta);
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
@@ -177,7 +206,8 @@ function playwright({ cli, env, qa, meta }, { phase, name, args = [], serverFile
 }
 
 const SERVER_ERROR = /server answered 5xx|\b5\d\d (Internal Server Error|Bad Gateway|Service Unavailable)|status(?: code)?:? 5\d\d/i;
-const ownBugTests = () => existsSync(join(root, 'qa', 'bugs')) && readdirSync(join(root, 'qa', 'bugs')).some((f) => /\.qa\.[cm]?[jt]sx?$/.test(f));
+const OWN_BUG = /\.qa\.[cm]?[jt]sx?$/; // the bug project's testMatch in qa/bugs/ (templates/qa-web.config.mjs)
+const ownBugTests = () => existsSync(join(root, 'qa', 'bugs')) && readdirSync(join(root, 'qa', 'bugs')).some((f) => OWN_BUG.test(f));
 
 function run() {
   if (opt['accept-ui'] && opt.rebaseline) fail(1, '--accept-ui and --rebaseline are two different reasons; pass one');
@@ -234,20 +264,35 @@ function run() {
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
   const hint = ctx.meta.test || ctx.meta['env-file'] ? null : scriptHint(root);
-  return { ok: true, run: record, summary: count(all), ...(hint && { notes: [hint] }) };
+  // The explorer checks by hand only what the suite did not replay (replayed.none), what failed (replayed.failing),
+  // and what is new or changed since.
+  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.criteria, main.tests) }), ...(hint && { notes: [hint] }) };
 }
 
-// An explorer's check of the bug tests it wrote, alone: each test's status and whether it failed at its check step.
+// An explorer's check of the tests it wrote, alone: each test's status and whether it failed at its check step. A
+// bug's test must fail at its check; a kept check of a criterion must pass.
 function bugTest() {
-  const files = positionals.slice(1);
+  // Each file as a path from the repo root, links resolved: Playwright finds no test by a path through a link, and the
+  // bug folder is known by that path.
+  const real = (p) => (existsSync(p) ? realpathSync(p) : p);
+  const files = positionals.slice(1).map((f) => relative(real(root), real(resolve(root, f))) || f);
   if (!files.length) fail(1, 'usage: qa.mjs bug-test <test file>…');
   const ctx = prepare();
+  // A bug's test runs in the bug run; a kept check (a criterion's spec in the repo's suite) in the main run, where it
+  // must pass. expected-fail bug tests live in the repo's suite, so everything runs in the main run there.
+  // tagged: a file whose text names @qa-bug (the bug project greps titles; a file is one kind or the other).
+  const isBug = (f) => (ctx.qa.bugTests === 'tagged'
+    ? existsSync(join(root, f)) && /@qa-bug\b/.test(readFileSync(join(root, f), 'utf8'))
+    : /^qa[/\\]bugs[/\\]/.test(f) && OWN_BUG.test(f));
+  const bugFiles = ctx.qa.bugTests === 'expected-fail' ? 0 : files.filter(isBug).length;
+  if (bugFiles && bugFiles < files.length) fail(1, 'pass bug tests and kept checks in separate calls: they run in different Playwright runs');
+  const phase = bugFiles ? 'bugs' : 'main';
   // Each call has its own results, output and server note, so explorers working side by side never read or write
   // each other's; all three go when it ends, however it ends.
   const name = `bug-test-${process.pid}`;
   const own = [`${name}.json`, `${name}-server.json`, name].map((f) => join(out, f));
   process.on('exit', () => { for (const f of own) rmSync(f, { recursive: true, force: true }); });
-  const r = playwright(ctx, { phase: ctx.qa.bugTests === 'expected-fail' ? 'main' : 'bugs', name, args: files, serverFile: own[1] });
+  const r = playwright(ctx, { phase, name, args: files, serverFile: own[1] });
   // The sign-in the tests depend on runs too; it is not one of them (a failure there shows as their skip).
   const signIn = [ctx.meta.auth, 'qa-web-auth'];
   return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n') })) };
@@ -270,9 +315,12 @@ function report() {
   return { ok: true, comment: file, attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };
 }
 
+const SELF = fileURLToPath(import.meta.url);
 const commands = {
   requirements: () => { const r = requirements(); return { ok: !r.problems.length, ...r }; },
-  bugs: () => { const b = bugs(); return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems })) }; },
+  // rerun: the line that runs a bug's test as qa-web does (its config, settings, sign-in and bug project), for a
+  // developer's done-check; a bare `playwright test <file>`, even with `-c playwright.qa-web.config.mjs`, lacks them.
+  bugs: () => { const b = bugs(); return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(typeof meta.test === 'string' && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) }; },
   init,
   target: () => target(existsSync(reqFile) ? requirements().meta : {}),
   run,

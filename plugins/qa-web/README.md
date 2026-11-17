@@ -9,6 +9,7 @@ It works alone. It needs no other plugin.
 | Layer | How |
 |---|---|
 | Regression e2e | The repo's own Playwright suite, with its own config, e2e folder and sign-in. |
+| Kept checks | Each hand check that passed for a criterion no test named yet, kept as a spec in the repo's suite (`e2e/ac1.2-<short>.spec.ts`), so the next run replays it and checks by hand only what is new or changed. |
 | Bug tests | One test per bug found, failing until the bug is fixed. By default in `qa/bugs/`, run by qa-web in a run of their own and never by the repo's suite or its CI; the requirements can put them in the repo's e2e folder instead (`bug-tests:`, with the CI risk in [formats.md](formats.md)). |
 | UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7), signed in when the requirements name a sign-in, with the requirements' masks and fixed clock. |
 | UI: accessibility | [axe](https://github.com/dequelabs/axe-core) WCAG A/AA checks when the repo installs `@axe-core/playwright`. Otherwise basic checks: images without alt text, form fields without a label, controls without a name, and a missing `lang`. |

@@ -39,6 +39,13 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 - **Ids are stable.** Never renumber; a dropped criterion is struck (`- ~~AC1.4 …~~`) and skipped.
 - **Tests name the criteria they check** in their title, such as `test('AC1.2 booking shows a number', …)`. That
   is how QA knows which criteria have no test yet.
+- **Kept checks.** A check QA did by hand that passed, tied to a criterion no test names yet, is kept as a spec in
+  the repo's regression suite (its Playwright `testDir`, else `qa/e2e/`), named after the criterion
+  (`e2e/ac1.2-booking-number.spec.ts`) with the criterion id first in its title. A QA run replays the suite first
+  and checks by hand only the criteria no passing test names and those new or changed since the last run. Clicks
+  tied to no criterion are not kept. A kept check that fails or is flaky with no change on the site is fixed or
+  deleted, never skipped (`test.skip`, `test.fixme`, more retries); one that fails because the site broke its
+  criterion is a bug.
 - **Accessibility** faults break no listed criterion: cite `criteria: [a11y]`, a site-wide id for WCAG A and AA
   faults that needs no line in the requirements file.
 - **`## QA notes`** (optional): what a tester needs and cannot learn from the site, such as the server's
@@ -100,7 +107,9 @@ The booking is confirmed with booking number 1042.
   medium = works with a workaround, or a clear accessibility fault; low = cosmetic.
 - **One bug, one file.** The developer sets `status: fixed` in the fix; QA confirms it on the next run.
 - **Every bug gets a regression test**, titled with the bug id and the criterion
-  (`BUG-3 AC1.3 refuses a booking with no phone`), so it can never come back unseen. Where it lives follows
+  (`BUG-3 AC1.3 refuses a booking with no phone`), so it can never come back unseen. The test is written before
+  the report: `qa.mjs bugs` refuses a report whose `test` file is not in the tree, and prints `rerun`, the line
+  that runs it with qa-web's config and settings (a bare `playwright test <file>` does not). Where it lives follows
   `bug-tests:`; by default `qa/bugs/BUG-<n>-<slug>.qa.ts` beside its report. Steps shared by several tests go in
   `qa/bugs/fixtures.ts` once and are imported after; it is only added to, never rewritten.
 - **The test's assertion of the bug sits in a step named `check`**: `await test.step('check', async () => { … })`.

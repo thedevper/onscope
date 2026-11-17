@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { frontMatter, parseBug, parseRequirements } from '../../plugins/qa-web/scripts/lib/formats.mjs';
-import { compose, count, flatten, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
+import { compose, count, flatten, replayed, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
 import { findPreview, localTarget, playwrightAtLeast, playwrightCli, repoConfig } from '../../plugins/qa-web/scripts/lib/target.mjs';
 import { run, tempDir } from '../helpers.mjs';
 
@@ -144,6 +144,21 @@ test('untested: a criterion counts as tested only when a regression title names 
   assert.deepEqual(untested(crit, tests).map((c) => c.id), ['AC1.10', 'AC3.1']);
 });
 
+test('replayed: a criterion is replayed only when every suite test naming it passed; bug tests and UI checks never count', () => {
+  const crit = [{ id: 'AC1.1' }, { id: 'AC1.2' }, { id: 'AC1.3' }, { id: 'AC2.1' }, { id: 'AC2.10' }];
+  const tests = [
+    { layer: 'regression', title: 'AC1.1 shows slots', status: 'passed' },
+    { layer: 'regression', title: 'AC1.2 books', status: 'passed' },
+    { layer: 'regression', title: 'AC1.2 books on mobile', status: 'flaky' },
+    { layer: 'regression', title: 'AC1.3 refuses', status: 'skipped' },
+    { layer: 'regression', title: 'AC1.1 shows slots (skipped on one browser)', status: 'skipped' },
+    { layer: 'bugs', title: 'BUG-4 AC2.1 signs in', status: 'passed' },
+    { layer: 'regression', title: 'BUG-5 AC2.1 keeps the name (expected to fail, in the repo suite)', status: 'passed' },
+    { layer: 'accessibility', title: 'AC2.10 in a UI title', status: 'passed' },
+  ];
+  assert.deepEqual(replayed(crit, tests), { passed: ['AC1.1'], failing: ['AC1.2', 'AC1.3'], none: ['AC2.1', 'AC2.10'] });
+});
+
 test('compose: headline, layer table, bugs by severity, failing checks with pictures to attach, gaps, notes; a clean run says so', () => {
   const bug = (id, severity, extra = {}) => ({ file: `/repo/qa/bugs/${id}.md`, meta: { id, title: `${id} title`, severity, status: 'open', criteria: ['AC1.2'], ...extra }, sections: { steps: '1. go', expected: 'e', actual: 'a' } });
   const bugs = [bug('BUG-1', 'low'), bug('BUG-2', 'critical', { pr: '9', screenshots: ['qa/bugs/BUG-2-1.png'] }), { ...bug('BUG-3', 'high'), meta: { ...bug('BUG-3', 'high').meta, status: 'fixed' } }];
@@ -194,6 +209,7 @@ test('CLI: no requirements file says to ask the user (exit 2); run refuses witho
   assert.equal(none.code, 2);
   assert.match(none.json.message, /ask the user for the requirements and acceptance criteria/);
   cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  cpSync(join(SAMPLE, 'e2e'), join(dir, 'e2e'), { recursive: true }); // the sample bug's test
   const ok = cli(dir, 'requirements');
   assert.equal(ok.code, 0);
   assert.equal(ok.json.criteria.length, 4);
@@ -269,4 +285,33 @@ test('CLI init: the config wrapper beside the repo config (its paths keep their 
   const bareConfig = readFileSync(join(bare, 'playwright.qa-web.config.mjs'), 'utf8');
   assert.match(bareConfig, /^const base = \{\};$/m);
   assert.match(bareConfig, /\?\? "qa\/e2e"/);
+});
+
+test('CLI bugs: a report whose test: file is not in the tree is refused; each report carries the line that reruns its test', () => {
+  const dir = tmp();
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  const sample = readFileSync(join(SAMPLE, 'qa', 'bugs', 'BUG-1-empty-phone.md'), 'utf8');
+  // A real run filed reports naming specs it never wrote: a report must not stand without its test.
+  const missing = cli(dir, 'bugs');
+  assert.equal(missing.code, 1);
+  assert.match(missing.json.bugs[0].problems.join(), /test e2e\/booking\.spec\.ts does not exist/);
+  mkdirSync(join(dir, 'e2e'), { recursive: true });
+  writeFileSync(join(dir, 'e2e', 'booking.spec.ts'), '');
+  const there = cli(dir, 'bugs');
+  assert.equal(there.code, 0);
+  assert.deepEqual(there.json.bugs[0].problems, []);
+  // A bug test runs only with qa-web's config and its settings (the bug project, the sign-in); a bare
+  // `playwright test <file>` runs the repo's config, and `-c playwright.qa-web.config.mjs` alone lacks the settings.
+  assert.match(there.json.bugs[0].rerun, /^node \S.*qa\.mjs'? bug-test e2e\/booking\.spec\.ts$/);
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('test: e2e/booking.spec.ts', 'test: ../elsewhere.spec.ts'));
+  const out = cli(dir, 'bugs').json.bugs[1];
+  assert.match(out.problems.join(), /test "\.\.\/elsewhere\.spec\.ts" must be a path inside the repo/);
+  assert.equal(out.rerun, undefined, 'no rerun line for a test path that was refused');
+  for (const bad of ['.', 'e2e', '[e2e/booking.spec.ts]']) {
+    writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('test: e2e/booking.spec.ts', `test: ${bad}`));
+    assert.notDeepEqual(cli(dir, 'bugs').json.bugs[1].problems, [], `test: ${bad} is no test file`);
+  }
+  // A fixed or wontfix report may have had its test renamed or dropped since: only an open one must stand on it.
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('status: open', 'status: fixed').replace('test: e2e/booking.spec.ts', 'test: e2e/renamed.spec.ts'));
+  assert.deepEqual(cli(dir, 'bugs').json.bugs[1].problems, []);
 });

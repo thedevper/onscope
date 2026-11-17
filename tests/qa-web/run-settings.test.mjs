@@ -212,4 +212,18 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   const old = cli(dir, 'run');
   assert.equal(old.code, 1);
   assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 2\)/);
+  // A real project's version 1 config had a sign-in project and a bug project added by hand: the refusal names the
+  // front matter keys that replace them and the one command that refreshes the file, keeping the old one to read.
+  for (const want of [/qa\.mjs init --refresh/, /auth:/, /storage-state:/, /bug-tests:/]) assert.match(old.json.message, want);
+  // Only init refreshes: a run with --refresh still stops, so the hand edits are moved before the file is replaced.
+  assert.match(cli(dir, 'run', '--refresh').json.message, /older qa-web/);
+  const refreshed = cli(dir, 'init', '--refresh');
+  assert.equal(refreshed.code, 0);
+  // Kept by the version it had, so a later refresh (2 to 3) never overwrites this one.
+  const kept = join(realpathSync(dir), '.qa-web', 'old', 'v1', 'playwright.qa-web.config.mjs');
+  assert.deepEqual(refreshed.json.replaced, [{ file: join(realpathSync(dir), 'playwright.qa-web.config.mjs'), old: kept }]);
+  assert.equal(readFileSync(kept, 'utf8'), '// written by an older qa-web\nexport default {};\n');
+  assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 2\./);
+  assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
+  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
 });

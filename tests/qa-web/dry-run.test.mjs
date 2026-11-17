@@ -67,6 +67,13 @@ test('dry run: the whole site, both screen sizes, a known bug, a planted accessi
   assert.ok(r1.suites.length, 'Playwright wrote its JSON results');
   assert.equal(first.json.summary.baseline, 4, 'two pages at two sizes: four first screenshots');
   assert.ok(existsSync(join(dir, 'qa', 'qa-web-ui.spec.mjs-snapshots')), 'the baselines sit beside the UI spec, to be committed');
+  // The suite replayed AC1.1 and AC1.2 (passing tests name them); only BUG-1's test names AC1.3, and a bug test is no
+  // replay, so AC1.3 is checked by hand with AC2.1, which no test names.
+  assert.deepEqual(first.json.replayed, { passed: ['AC1.1', 'AC1.2'], failing: [], none: ['AC1.3', 'AC2.1'] });
+  // A kept check in the repo's suite is checked alone in the main run, where it passes.
+  const kept = qa(dir, env, 'bug-test', 'e2e/booking.spec.ts');
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.deepEqual(kept.json.tests.map((t) => [t.title.slice(0, 5), t.status]), [['AC1.1', 'passed'], ['AC1.2', 'passed'], ['BUG-1', 'failed']]);
 
   // Second run compares against them; nothing on the site changed, so the screenshots pass.
   const second = qa(dir, env, 'run');
@@ -172,6 +179,11 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
   assert.deepEqual(alone.json.tests.map((t) => [t.status, t.failedAt]), [['failed', 'check']]);
   assert.equal(readFileSync(join(dir, '.qa-web', 'server.json'), 'utf8'), '{"mark":1}', "a bug-test call writes its own server note, not the run's");
   assert.deepEqual(readdirSync(join(dir, '.qa-web')).filter((f) => f.startsWith('bug-test-')), [], 'it leaves no files behind');
+  // Named by a full path through a link to the repo (as /var is to /private/var on macOS), it is still a bug test.
+  const link = join(tempDir('onscope-qa-web-link-'), 'repo');
+  symlinkSync(dir, link, 'dir');
+  const byPath = qa(dir, env, 'bug-test', join(link, 'qa', 'bugs', 'BUG-3-fresh.qa.mjs'));
+  assert.deepEqual(byPath.json.tests?.map((t) => [t.status, t.failedAt]), [['failed', 'check']], byPath.stderr);
   writeFileSync(join(dir, '.qa-web', 'server.json'), serverNote);
 
   const report = qa(dir, env, 'report').json.body;
