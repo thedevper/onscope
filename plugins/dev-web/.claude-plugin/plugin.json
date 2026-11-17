@@ -1,6 +1,6 @@
 {
   "name": "dev-web",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Build the browser side of web apps (pages, components, forms, data fetching, SEO, page speed, accessibility) from the acceptance criteria in qa/requirements.md: test first at agreed seams, one vertical slice at a time, deep modules, a throwaway prototype for a design question. Fixes QA's bug reports and finishes on the repo's own lint, typecheck, build and tests.",
   "author": {
     "name": "thedevper"
