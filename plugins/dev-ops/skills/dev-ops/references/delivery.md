@@ -7,10 +7,13 @@
 - **Serialize what shares state.** Jobs that deploy one environment or touch one Terraform state run one at a time (`concurrency:` in GitHub Actions, `resource_group` in GitLab). [R-ci-8] [R-ci-9]
 - **GitHub Actions hardening:**
   - set `permissions:` at the workflow top to the least it needs (`contents: read`), and widen per job; [R-ci-10]
-  - lock third-party actions with a workflow dependency lockfile where the repo can adopt one; otherwise pin each to a full commit SHA, with the tag in a comment, and let Dependabot or Renovate bump them (a tag can be moved: tj-actions, CVE-2025-30066); [R-ci-11] [R-ci-15]
+  - lock third-party actions with a workflow dependency lockfile, `.github/workflows/actions.lock`, made with `gh actions-lock` and checked in CI with `gh actions-lock --verify` (never `--accept-moved` in automation). Dependabot updates the lock in the same PR, and an org can require it. The lock does not cover reusable workflows called from another repo or container images, and says nothing about whether the action is safe; [R-ci-11] [R-ci-16] [R-ci-17]
+  - without a lockfile, pin each action to a full commit SHA, with the tag in a comment, and let Dependabot or Renovate bump them (a tag can be moved: tj-actions, CVE-2025-30066); [R-ci-11] [R-ci-15]
   - use OIDC (`id-token: write`) to reach the cloud instead of stored keys; [R-ci-14]
   - never put `${{ github.event.* }}` text straight into `run:`; pass it through `env:` and quote it; [R-ci-12]
-  - `pull_request_target` never checks out and runs the PR's code with secrets. [R-ci-13]
+  - prefer `pull_request` to `pull_request_target`. Where the target trigger is kept, never run the PR's code in it: read it as data at most. `actions/checkout` v7 refuses fork code there unless `allow-unsafe-pr-checkout` is set; treat that input, and any `run:` step that fetches the PR with `git` or `gh`, as a finding. From 2026-12-02 public repos on GitHub.com need an Actions event policy allowing the trigger, or the workflow stops running; [R-ci-13] [R-ci-18] [R-ci-19]
+  - audit workflows with zizmor when it is installed (`zizmor --offline .`); actionlint checks syntax and types, not security. [R-ci-20]
+- **Supply chain:** sign what you release, not test builds, with artifact attestations (`actions/attest`, checked with `gh attestation verify`): SLSA Build L2 on its own, L3 from a shared reusable build workflow. An attestation says where an artifact came from, not that it is safe. A Dependabot `cooldown` (the default is 3 days for version updates; security updates do not wait) keeps a just-published, possibly hijacked release out for a while. [R-ci-21] [R-ci-22]
 - Measure delivery with the DORA metrics: deployment frequency, change lead time, change fail rate, failed deployment recovery time, and deployment rework rate (unplanned deploys caused by a production incident). [R-ci-1]
 
 ## Containers
@@ -28,6 +31,16 @@
 - Pin provider and module versions; commit `.terraform.lock.hcl`. [R-iac-9]
 - Small states per environment and per area (network, data, app) so one `apply` cannot reach everything; `prevent_destroy` on data stores (it does not help once the resource block is deleted). [R-iac-11] [R-iac-10]
 - Policy checks where the repo has them (tflint, Checkov, OPA/Conftest). [R-iac-12]
+- **Secrets in state:** `sensitive = true` only hides a value in output; it is still in state. On Terraform 1.10+ read secrets through `ephemeral` resources, and on 1.11+ pass them to write-only `*_wo` arguments, which never reach state or plan files. [R-iac-4]
+- **Version first.** Read `terraform version` (or `tofu version`) and the provider versions before suggesting a version-gated feature, and say the floor: S3 `use_lockfile` and `ephemeral` need 1.10, `*_wo` 1.11, `moved` 1.1. [R-iac-16] [R-iac-3] [R-iac-14]
+- **Reading a plan ("ช่วยดู plan นี้").** The owner runs `terraform plan -out=tfplan` with their credentials, then `terraform show -json tfplan > plan.json`; you read the JSON, never the state. [R-iac-1] [R-iac-13]
+  - list what is lost: `jq -r '.resource_changes[] | select(.change.actions | index("delete")) | "\(.change.actions | join("/")) \(.address) \(.action_reason // "")"' plan.json`; a replace shows as `delete/create` or `create/delete`, and `.change.replace_paths` names the attribute that forced it; [R-iac-13]
+  - rank each finding. **High:** a database, volume, bucket or other stateful resource destroyed or replaced; IAM widened (`*`, `iam:PassRole`, a new trust principal); `0.0.0.0/0` or `::/0` opened; encryption, logging or backups turned off; a provider major bump that also changes resources. **Medium:** a stateless replace that will cause a short outage, or a changed default. **Low:** tags, descriptions. [R-iac-15]
+  - a rename that plans as destroy plus create is fixed with a `moved {}` block, not accepted; [R-iac-14]
+  - end with a verdict: go, go after the named fixes, or stop. A High finding on production is the owner's call in the gate. [R-iac-15]
+- **Destroy:** never `terraform destroy` before `terraform plan -destroy` has been shown, listing every resource it would remove, including the dependents; never `-auto-approve` on a destroy. [R-iac-16]
+- **Kubernetes manifests** that are not a Helm chart are checked with `kubeconform -strict -ignore-missing-schemas -summary` (CRDs need their schemas; a PrometheusRule is checked only as a manifest, so run `promtool check rules` on its `spec` yourself); it does not run admission or server-side checks, which need `kubectl apply --dry-run=server` against a cluster and so the owner's credentials. [R-iac-17]
+- **A connected cloud, Kubernetes or Terraform MCP** starts read-only (kubernetes-mcp-server `read_only = true`, Terraform's operations left off), and the identity behind it is read-only too: the RBAC or IAM role is the real control, the flag a best-effort guard. [R-iac-18] [R-access-6]
 
 ## Environments and config
 - The twelve-factor rule: config that differs per environment comes from the environment, never from code branches. [R-config-1]

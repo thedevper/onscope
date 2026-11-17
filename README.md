@@ -104,6 +104,17 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): Idiomatic Go structure and conventions (golang-patterns).
 - [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): REST API design, safe database migrations and Postgres patterns.
 - [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-ops role): Running commands and fixing CI failures with proof of what ran.
+- [terraform-skill](https://github.com/antonbabenko/terraform-skill) (Apache-2.0, per project, with the dev-ops role): Terraform and OpenTofu module, testing, CI and security practice, read before writing or reviewing IaC.
+- [aws-core](https://github.com/aws/agent-toolkit-for-aws) (Apache-2.0, per project, with the dev-ops role): AWS docs, IaC authoring and read-only account views from AWS's own agent toolkit.
+- [azure](https://github.com/microsoft/azure-skills) (MIT, per project, with the dev-ops role): Azure docs and resource views through Microsoft's Azure MCP server and skills.
+- [grafana-mcp](https://github.com/grafana/ai-marketplace) (Apache-2.0, per project, with the dev-ops role): Grafana dashboards, data sources, alert rules and incidents queried from the session.
+- [datadog](https://github.com/datadog-labs/claude-code-plugin) (Apache-2.0, per project, with the dev-ops role): Datadog logs, metrics, traces and monitors queried from the session.
+- [sentry](https://github.com/getsentry/plugin-claude) (MIT, per project, with the dev-ops role): Sentry issues, stack traces and releases read while fixing an error.
+- [pagerduty](https://github.com/PagerDuty/claude-code-plugins) (Apache-2.0, per project, with the dev-ops role): PagerDuty incidents, on-call schedules and services through PagerDuty's hosted MCP.
+- [incident-io](https://github.com/incident-io/skills) (MIT, per project, with the dev-ops role): incident.io incidents, on-call and follow-ups from the session.
+- [honeycomb](https://github.com/honeycombio/agent-skill) (MIT, per project, with the dev-ops role): Honeycomb queries, traces and SLOs for production investigation.
+- [dynatrace](https://github.com/Dynatrace/dynatrace-for-ai) (Apache-2.0, per project, with the dev-ops role): Dynatrace DQL queries and application and infrastructure monitoring views.
+- [github](https://github.com/github/github-mcp-server) (MIT, everywhere, with the dev-ops role): GitHub issues, pull requests, Actions runs and logs through GitHub's official MCP server.
 - [frontend-design](https://github.com/anthropics/claude-plugins-official) (Apache-2.0, everywhere, with the dev-web role): Distinctive, production-grade web UI instead of generic layouts.
 - [ecc-web](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-web role): React and Next.js patterns (react-patterns, nextjs-turbopack).
 - [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev-web role): Monochrome, typographic UI in the Nothing design language.

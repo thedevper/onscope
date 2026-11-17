@@ -33,4 +33,26 @@ An alert fires when the error rate over both its windows exceeds burn rate × (1
 - Every alert names its runbook (references/incidents.md) and has a human action; an alert nobody acts on is deleted or made a ticket. [R-incident-3] [R-obs-4]
 - Low-traffic services: a few failures can burn the budget at once; use longer windows, synthetic traffic, or a count threshold too. [R-sre-7]
 
+## Writing the rules (Prometheus)
+- **Generate rather than hand-write** when the stack is Prometheus: Sloth (multiwindow page and ticket alerts, OpenSLO specs too) or Pyrra (4 burn-rate alerts) turn a short SLO file into the recording and alert rules. Either is fine; pick the one the team will run. [R-sre-12]
+- **By hand**, one alert per page tier, using the `budget` numbers. For 99.9% and the 1 h / 5 min tier: [R-sre-5] [R-sre-6] [R-sre-11]
+  ```yaml
+  groups:
+  - name: checkout-slo
+    rules:
+    - alert: CheckoutErrorBudgetBurnFast
+      expr: |
+        (sum(rate(http_requests_total{job="checkout",code=~"5.."}[1h])) / sum(rate(http_requests_total{job="checkout"}[1h]))) > (14.4 * 0.001)
+        and
+        (sum(rate(http_requests_total{job="checkout",code=~"5.."}[5m])) / sum(rate(http_requests_total{job="checkout"}[5m]))) > (14.4 * 0.001)
+      for: 2m
+      labels:
+        severity: page
+      annotations:
+        summary: Checkout is burning its 30-day error budget 14.4 times too fast
+        runbook_url: https://example.invalid/runbooks/checkout-error-budget
+  ```
+- **Every alert has** a `severity` label (page or ticket), a `runbook_url` annotation, and a `for:` long enough to ride out one scrape blip; one without a runbook is not ready. [R-sre-11] [R-incident-3]
+- **Check the file** with `promtool check rules --lint=all --lint-fatal <file>` (`ops.mjs check` runs it on rule files when promtool is installed), and for a new alert add a `promtool test rules` case: input series that should fire it and series that should not. [R-sre-10]
+
 Sources: each practice's tag points to its dated source in [research.md](research.md).

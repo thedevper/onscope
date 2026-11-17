@@ -28,4 +28,19 @@ Rows: rolling [R-release-12], blue-green [R-release-5], canary [R-release-6] [R-
 4. If production is down because of the deploy, roll back first (the owner's yes), then find the cause. [R-incident-2]
 5. Fix in the repo, run `ops.mjs check`, redeploy through the pipeline. [R-ci-2]
 
+## CI is red ("CI แดง", "test fails only in CI")
+Give a verdict before a fix: **regression**, **flaky** or **infra**. [R-ci-23]
+1. Is main red too, on the same job (`gh run list --branch main`)? Then the PR did not cause it. [R-ci-23]
+2. Does the failing test or step sit in code the change touched? Then a regression is most likely; fix it in the PR. [R-ci-23]
+3. Did a floating input move under it: `runs-on: ubuntu-latest`, an image `:latest`, an unpinned action, a tool fetched without a version? Then infra; pin it. [R-ci-23] [R-ci-11]
+4. Only after the above, re-run just the failed jobs (`gh run rerun <id> --failed`) to test for flakiness; a re-run costs CI minutes, so it waits for a yes. Passing on re-run means flaky: name the test and card it; never mark it skipped to go green. [R-ci-23] [R-ci-3]
+
+## A Kubernetes workload misbehaves
+Read-only, in this order, each with `kubectl get` or `describe` and the namespace's events: [R-release-14] [R-release-13]
+- Pods (crash loops, `OOMKilled`, image pull errors) and their previous logs; [R-release-14] [R-release-13]
+- the Deployment, ReplicaSet or StatefulSet rollout status, and the Service's endpoints (a selector that matches nothing); [R-release-14] [R-release-12]
+- PVCs stuck pending, nodes not ready or under pressure, Jobs and CronJobs failing; [R-release-14]
+- Ingress backends, ConfigMaps and Secrets a Pod mounts (names only, never values); [R-release-14] [R-access-5]
+- HPAs at their max, PodDisruptionBudgets that block a drain, NetworkPolicies that cut a path, and admission webhooks that reject or time out. [R-release-14]
+
 Sources: each practice's tag points to its dated source in [research.md](research.md).

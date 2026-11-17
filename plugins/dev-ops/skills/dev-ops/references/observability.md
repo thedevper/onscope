@@ -21,5 +21,11 @@ The table follows Kubernetes' probe rules [R-obs-10]. A liveness check that call
 - One dashboard per service, top row the SLIs against their SLO (references/sre.md), then the golden signals, then dependencies. [R-obs-1] [R-sre-1]
 - Alert on symptoms users feel (SLO burn), page only for what needs a human now; causes (CPU high, a pod restarted) go on the dashboard or a ticket. Every page links its runbook. [R-obs-4] [R-obs-1] [R-incident-3]
 - Synthetic checks (an outside probe of the main user path) catch what internal metrics miss, such as DNS or TLS expiry. [R-obs-1] [R-obs-12]
+- **Expiry audit:** list each TLS certificate, domain registration and secret or key with a rotation date, sorted by days left, and flag 30, 14 and 7 days. Read metadata only (`openssl x509 -enddate`, the registrar's or secret manager's dates), never a secret's value. [R-obs-15] [R-access-1]
+
+## OpenTelemetry Collector
+- A receiver, processor or exporter does nothing until a pipeline under `service.pipelines` names it; a component only defined is a silent gap. [R-obs-13]
+- Processors run in the order listed: `memory_limiter` first, then filtering or sampling, then `batch` near the end; set `GOMEMLIMIT` to 80% of the memory limit. [R-obs-13] [R-obs-14]
+- Check a config with `otelcol validate --config=<file>` (or the distribution's binary, such as `otelcol-contrib`) before it ships. [R-obs-13]
 
 Sources: each practice's tag points to its dated source in [research.md](research.md).

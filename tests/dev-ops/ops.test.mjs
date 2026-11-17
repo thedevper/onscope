@@ -67,17 +67,44 @@ const SAMPLE = {
   'Dockerfile.dockerignore': 'node_modules\n',
   'api/Dockerfile.md': '# notes\n',
   'docs/Containerfile.txt': 'notes\n',
+  'ops/alerts.yml': 'groups:\n- name: api\n  rules:\n  - alert: ApiDown\n    expr: up == 0\n',
+  'deploy/api.yaml': 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n',
+  'k8s/patch.yaml': 'apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 3\n',
+  'deploy/svc.yaml.template': 'apiVersion: v1\nkind: Service\nspec:\n  ports:\n  - port: ${PORT}\n',
+  'loki/rules.yaml': 'groups:\n- name: logs\n  rules:\n  - alert: Errors\n    expr: sum(rate({app="x"} |= "error" [5m])) > 0\n',
+  'charts/app/templates/svc.yaml': 'apiVersion: v1\nkind: Service\n',
+  'cfn/stack.yaml': 'AWSTemplateFormatVersion: "2010-09-09"\nResources:\n  B:\n    Type: AWS::S3::Bucket\n',
+  'k8s/kustomization.yaml': 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n',
+  '.gitlab-ci.yml': 'test:\n  script: echo\n',
+  'config/app.json': '{"port": 8080}\n',
 };
 
+test('detect: a chart at the repo root keeps its templates out, and a manifest that only mentions CloudFormation stays a manifest', () => {
+  const chart = { 'Chart.yaml': 'name: app\n', 'templates/dep.yaml': 'apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: {{ .Values.n }}\n' };
+  const atRoot = detect(Object.keys(chart), (f) => chart[f]);
+  assert.deepEqual([atRoot.helm, atRoot.manifests], [['.'], []]);
+  const min = { 'stack.json': '{"AWSTemplateFormatVersion":"2010-09-09","Resources":{"B":{"Type":"AWS::S3::Bucket"}}}', 'note.json': '{"text":"{\\"AWSTemplateFormatVersion\\":\\"x\\"}"}' };
+  assert.deepEqual(detect(Object.keys(min), (f) => min[f]).cloudformation, ['stack.json'], 'a minified template is found; an escaped mention is not');
+  const cm = { 'cm.yaml': 'apiVersion: v1\nkind: ConfigMap\ndata:\n  t: |\n    AWSTemplateFormatVersion: "2010-09-09"\n' };
+  const mention = detect(Object.keys(cm), (f) => cm[f]);
+  assert.deepEqual([mention.manifests, mention.cloudformation], [['cm.yaml'], []]);
+});
+
 test('detect sorts a repo\'s files by the validator that reads them', () => {
-  const found = detect(Object.keys(SAMPLE).filter((f) => !f.startsWith('node_modules')));
+  const found = detect(Object.keys(SAMPLE).filter((f) => !f.startsWith('node_modules')), (f) => SAMPLE[f]);
   assert.deepEqual(found, {
     workflows: ['.github/workflows/ci.yml'],
+    actionsLock: [],
     dockerfiles: ['Dockerfile', 'api/Containerfile.prod'],
     compose: ['compose.yaml'],
     terraform: ['infra'],
     shell: ['scripts/deploy.sh'],
     helm: ['charts/app'],
+    // Known by what they hold; a Helm template, a Kustomization and plain JSON config are not manifests.
+    rules: ['ops/alerts.yml'],
+    manifests: ['deploy/api.yaml'],
+    cloudformation: ['cfn/stack.yaml'],
+    unvalidated: ['k8s/kustomization.yaml', '.gitlab-ci.yml'],
   });
 });
 
@@ -88,21 +115,28 @@ test('no tools installed: every check is skipped and named with how to get it, a
   assert.equal(out.failed, 0);
   assert.equal(out.passed, 0);
   assert.deepEqual(out.checks.map((c) => [c.check, c.status]), [
-    ['workflows', 'skipped'], ['dockerfile lint', 'skipped'], ['shell', 'skipped'], ['helm', 'skipped'], ['compose', 'skipped'], ['docker build', 'skipped'], ['terraform', 'skipped'],
+    ['workflows', 'skipped'], ['workflow security', 'skipped'], ['alert rules', 'skipped'], ['kubernetes manifests', 'skipped'], ['cloudformation', 'skipped'],
+    ['no validator', 'skipped'], ['no validator', 'skipped'],
+    ['dockerfile lint', 'skipped'], ['shell', 'skipped'], ['helm', 'skipped'], ['compose', 'skipped'], ['docker build', 'skipped'], ['terraform', 'skipped'],
   ]);
   assert.match(out.checks[0].note, /actionlint is not installed \(brew install actionlint\)/);
   assert.match(out.checks.at(-1).note, /neither terraform nor tofu/);
 });
 
 test('with --trusted every installed validator runs on what it reads, outside git too, and nothing deploys, applies or pushes', () => {
-  const { bin, calls } = fakes(['actionlint', 'hadolint', 'shellcheck', 'helm', 'docker', 'terraform']);
+  const { bin, calls } = fakes(['actionlint', 'zizmor', 'promtool', 'kubeconform', 'cfn-lint', 'hadolint', 'shellcheck', 'helm', 'docker', 'terraform']);
   const { code, out } = ops(repo(SAMPLE), ['check', '--trusted'], { bin });
   assert.equal(code, 0, JSON.stringify(out));
   assert.equal(out.failed, 0);
-  assert.equal(out.skipped, 0);
+  // Only the two formats with no validator here are skipped, each named.
+  assert.deepEqual(out.checks.filter((c) => c.status === 'skipped').map((c) => c.target).sort(), ['.gitlab-ci.yml', 'k8s/kustomization.yaml']);
   const log = calls();
   for (const want of [
     'actionlint .github/workflows/ci.yml',
+    'zizmor --offline --no-progress --min-severity=medium .github/workflows/ci.yml',
+    'promtool check rules --lint=all --lint-fatal ops/alerts.yml',
+    'kubeconform -strict -ignore-missing-schemas -summary deploy/api.yaml',
+    'cfn-lint cfn/stack.yaml',
     'hadolint Dockerfile api/Containerfile.prod',
     'shellcheck --severity=warning scripts/deploy.sh',
     'helm lint charts/app',
@@ -113,13 +147,13 @@ test('with --trusted every installed validator runs on what it reads, outside gi
     'terraform init -backend=false -input=false -no-color',
     'terraform validate -no-color',
   ]) assert.ok(log.includes(want), `${want} not in:\n${log.join('\n')}`);
-  assert.ok(!log.some((l) => /node_modules|notes\.txt/.test(l)), 'a vendored or non-workflow file was checked');
+  assert.ok(!log.some((l) => /node_modules|notes\.txt|templates\/svc|kustomization|gitlab-ci|app\.json|patch|\.template|loki/.test(l)), 'a vendored, template or unvalidated file was checked');
   assert.ok(!log.some((l) => /(^| )(apply|destroy|plan|push|deploy|-t|--tag)( |$)/.test(l.replace('scripts/deploy.sh', ''))), log.join('\n'));
 });
 
 test('a failing check fails the run with its output; tofu stands in for terraform; without --trusted no repo code runs; a stopped daemon skips the build', () => {
-  const { bin } = fakes(['hadolint', 'docker', 'tofu']);
-  const root = repo({ 'bad.Dockerfile': 'FROM scratch\n', 'bad/main.tf': '', 'ok/main.tf': '' });
+  const { bin } = fakes(['hadolint', 'docker', 'tofu', 'cfn-lint']);
+  const root = repo({ 'bad.Dockerfile': 'FROM scratch\n', 'bad/main.tf': '', 'ok/main.tf': '', 'stack.yaml': 'AWSTemplateFormatVersion: "2010-09-09"\n' });
   const { code, out } = ops(root, ['check', '--trusted'], { bin });
   assert.equal(code, 1);
   const by = Object.fromEntries(out.checks.map((c) => [`${c.check} ${c.target}`, c]));
@@ -128,16 +162,20 @@ test('a failing check fails the run with its output; tofu stands in for terrafor
   assert.equal(by['terraform fmt bad'].status, 'fail');
   assert.equal(by['terraform fmt bad'].tool, 'tofu');
   assert.equal(by['terraform validate ok'].status, 'pass');
+  assert.equal(by['cloudformation stack.yaml'].status, 'pass');
 
-  // Untrusted (the default): the Dockerfile's RUN steps and Terraform's provider binaries never run; lint and fmt still do.
-  const fresh = fakes(['hadolint', 'docker', 'tofu']);
+  // Untrusted (the default): the Dockerfile's RUN steps, Terraform's provider binaries and cfn-lint (which loads Python
+  // rules a repo's .cfnlintrc names) never run; lint and fmt still do.
+  const fresh = fakes(['hadolint', 'docker', 'tofu', 'cfn-lint']);
   const plain = ops(root, ['check'], { bin: fresh.bin });
   const plainBy = Object.fromEntries(plain.out.checks.map((c) => [`${c.check} ${c.target}`, c]));
   assert.equal(plainBy['docker build bad.Dockerfile'].status, 'skipped');
   assert.match(plainBy['docker build bad.Dockerfile'].note, /--trusted/);
   assert.equal(plainBy['terraform fmt ok'].status, 'pass');
   assert.equal(plainBy['terraform validate ok'].status, 'skipped');
-  assert.ok(!fresh.calls().some((l) => /^(docker build|tofu init|tofu validate)/.test(l)), fresh.calls().join('\n'));
+  assert.equal(plainBy['cloudformation stack.yaml'].status, 'skipped');
+  assert.match(plainBy['cloudformation stack.yaml'].note, /\.cfnlintrc.*--trusted/);
+  assert.ok(!fresh.calls().some((l) => /^(docker build|tofu init|tofu validate|cfn-lint)/.test(l)), fresh.calls().join('\n'));
   assert.equal(ops(root, ['check', '--trusted'], { bin, env: { DOCKER_DOWN: '1' } }).out.checks.find((c) => c.check === 'docker build').note, 'the docker daemon is not running');
 });
 
@@ -216,6 +254,60 @@ test('--changed: a branch that only deletes a .tf, a chart template or a COPY so
   assert.equal(code, 0, JSON.stringify(out));
   assert.deepEqual(out.checks.map((c) => `${c.check} ${c.target}`), ['helm charts/app', 'docker build api/Dockerfile', 'terraform validate mod']);
   assert.ok(!calls().some((l) => /gone|b\.tf|old\.yaml/.test(l)), 'a deleted file reached a tool:\n' + calls().join('\n'));
+});
+
+test('gh actions-lock --verify-local runs when the lockfile exists and a workflow or the lock changed; missing extension is named', () => {
+  const { bin, calls } = fakes(['gh']);
+  const root = repo({ '.github/workflows/ci.yml': 'on: push\n', '.github/workflows/actions.lock': '{}\n', 'a.sh': 'echo\n' });
+  const { code, out } = ops(root, ['check'], { bin });
+  assert.equal(code, 0, JSON.stringify(out));
+  const lock = out.checks.find((c) => c.check === 'actions lock');
+  assert.deepEqual([lock.status, lock.target], ['pass', '.github/workflows/actions.lock']);
+  assert.match(lock.note, /coverage only; gh actions-lock --verify in CI/);
+  assert.ok(calls().includes('gh actions-lock --verify-local'), calls().join('\n'));
+  // Never a mode that writes, re-resolves or calls GitHub.
+  assert.ok(!calls().some((l) => /--verify( |$)|--relock|--accept-moved|--no-fix/.test(l)), calls().join('\n'));
+
+  // gh present, extension missing: named with how to get it.
+  writeFileSync(join(bin, 'gh'), '#!/bin/sh\n[ "$1" = "--version" ] && exit 0\necho "unknown command for gh"; exit 1\n');
+  const none = ops(root, ['check'], { bin });
+  assert.equal(none.code, 0);
+  assert.match(none.out.checks.find((c) => c.check === 'actions lock').note, /gh extension install github\/gh-actions-lock/);
+});
+
+test('--changed checks the actions lock only when the lock or a workflow changed', () => {
+  const { bin } = fakes(['gh']);
+  const root = repo({ '.github/workflows/ci.yml': 'on: push\n', '.github/workflows/actions.lock': '{}\n', 'a.sh': 'echo\n' });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  writeFileSync(join(root, 'a.sh'), 'echo 2\n');
+  assert.equal(ops(root, ['check', '--changed'], { bin }).out.checks.some((c) => c.check === 'actions lock'), false);
+  writeFileSync(join(root, '.github/workflows/ci.yml'), 'on: [push]\n');
+  assert.equal(ops(root, ['check', '--changed'], { bin }).out.checks.some((c) => c.check === 'actions lock'), true);
+});
+
+test('--changed checks the actions lock when only a local action under .github/actions changed', () => {
+  const { bin } = fakes(['gh']);
+  const root = repo({ '.github/workflows/ci.yml': 'on: push\n', '.github/workflows/actions.lock': '{}\n', '.github/actions/setup/action.yml': 'runs: {}\n' });
+  g(root, 'init', '-q', '-b', 'main');
+  g(root, 'add', '.');
+  g(root, 'commit', '-qm', 'base');
+  writeFileSync(join(root, '.github/actions/setup/action.yml'), 'runs: { using: composite }\n');
+  assert.equal(ops(root, ['check', '--changed'], { bin }).out.checks.some((c) => c.check === 'actions lock'), true);
+});
+
+test('a failing alert rule file, manifest or workflow audit fails the run with its output', () => {
+  const { bin } = fakes(['promtool', 'kubeconform', 'zizmor']);
+  const root = repo({
+    'bad-alerts.yml': 'groups:\n- name: x\n  rules:\n  - record: job:up:sum\n    expr: sum(up)\n',
+    'bad-deploy.yaml': 'apiVersion: apps/v1\nkind: Deployment\n',
+    '.github/workflows/bad.yml': 'on: pull_request_target\n',
+  });
+  const { code, out } = ops(root, ['check'], { bin });
+  assert.equal(code, 1, JSON.stringify(out));
+  assert.deepEqual(out.checks.map((c) => [c.check, c.status]), [['workflows', 'skipped'], ['workflow security', 'fail'], ['alert rules', 'fail'], ['kubernetes manifests', 'fail']]);
+  for (const c of out.checks.filter((x) => x.status === 'fail')) assert.match(c.output, /problem in a bad file/);
 });
 
 test('a script whose #! names another shell (zsh, fish) is named and skipped; sh, bash (through env too) and no #! go to shellcheck', () => {

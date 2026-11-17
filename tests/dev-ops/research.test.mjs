@@ -16,9 +16,12 @@ test('every practice bullet in the reference files names a research tag, and eve
   const untagged = [];
   const used = [];
   for (const f of practices) {
-    const text = readFileSync(join(REFS, f), 'utf8');
+    // A fenced code block (a YAML list in an example) is code: neither practice bullets nor tags.
+    const text = readFileSync(join(REFS, f), 'utf8').replace(/^\s*```[\s\S]*?^\s*```/gm, '');
     // A heading bullet whose sub-bullets carry the tags ("- **Setting an SLO:**") needs none of its own.
-    for (const l of text.split('\n')) if (/^\s*- /.test(l) && !/\[R-[\w-]+\]/.test(l) && !/:\*\*\s*$/.test(l)) untagged.push(`${f}: ${l}`);
+    for (const l of text.split('\n')) {
+      if (/^\s*- /.test(l) && !/\[R-[\w-]+\]/.test(l) && !/:\*\*\s*$/.test(l)) untagged.push(`${f}: ${l}`);
+    }
     used.push(...[...text.matchAll(/\[(R-[\w-]+)\]/g)].map((m) => m[1]));
   }
   assert.deepEqual(untagged, []);

@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // dev-ops's mechanical steps. Run from the repo root (or pass --root):
 //   ops.mjs check [--changed [--base B]] [--trusted]  run each installed validator on the repo's ops files;
-//                                       --trusted: also the checks that run the repo's own code (docker build, terraform init and validate)
+//                                       --trusted: also the checks that run the repo's own code (docker build, terraform init and validate, cfn-lint)
 //                                       --changed: only the files changed since the branch left B (default: origin's default branch)
 //   ops.mjs budget --slo 99.9 [--days 30] the error budget and the multi-window burn-rate alert thresholds
 // Both print JSON. check exits 1 when a validator that ran failed, else 0; a tool that is not installed is skipped and
-// named, never a failure. Nothing here deploys, applies, pushes or calls a cloud API: terraform runs init with
+// named, never a failure; a format found with no validator here (GitLab CI, Pulumi, CDK, Kustomize) is named too.
+// Nothing here deploys, applies, pushes or calls a cloud API (kubeconform fetches public schemas): terraform runs init with
 // -backend=false and validate only, docker builds without a tag or a push. Those two run code the repo names (RUN steps,
-// provider binaries), so they run only with --trusted: never on a PR or a repo from someone the owner does not trust.
+// provider binaries), and cfn-lint loads Python rules a repo's .cfnlintrc names, so they run only with --trusted: never
+// on a PR or a repo from someone the owner does not trust.
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -72,33 +74,80 @@ const isWorkflow = (f) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(f);
 const isDockerfile = (f) => /^(Dockerfile|Containerfile)(\.[\w.-]+)?$|\.(Dockerfile|dockerfile)$/.test(basename(f)) && !/\.(dockerignore|md|txt|rst|adoc)$/i.test(f);
 const isCompose = (f) => /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/.test(basename(f));
 const dirsOf = (files) => [...new Set(files.map((f) => dirname(f)))].sort();
+const LOCK = '.github/workflows/actions.lock';
 
-// The ops files in a repo, grouped by the validator that reads them.
-export function detect(files) {
+// Ops files found by name that no validator here reads, so the skip is said, not silent.
+const UNVALIDATED = [
+  [(f) => basename(f) === '.gitlab-ci.yml', 'GitLab CI: no local validator (glab ci lint checks it against GitLab with your login)'],
+  [(f) => /^Pulumi\.ya?ml$/.test(basename(f)), 'Pulumi: no local validator (pulumi preview runs the program and needs credentials)'],
+  [(f) => basename(f) === 'cdk.json', 'AWS CDK: no local validator (cdk synth runs the app\'s code; cfn-lint can read its output)'],
+  [(f) => /^kustomization\.ya?ml$/i.test(basename(f)), 'Kustomize: no local validator here, and the YAML beside it (patches, partial resources) is not checked either (kubectl kustomize <dir> | kubeconform -strict - checks the output)'],
+];
+const noValidator = (f) => UNVALIDATED.find(([is]) => is(f))?.[1];
+
+// A LogQL line filter or parser after a stream selector: a Loki ruler file, which promtool (PromQL only) cannot read.
+const LOGQL = /\}\s*(\|[=~]|![=~]\s*["`]|\|\s*(json|logfmt|pattern|regexp|line_format|label_format|unpack)\b)/;
+
+// What a YAML or JSON file `f` is, from its start `t`: a Kubernetes manifest, CloudFormation, Prometheus rules, or none.
+function kindOf(t, f) {
+  const manifest = /^apiVersion:\s*\S/m.test(t) && /^kind:\s*\S/m.test(t);
+  // A key, not a mention: a manifest that embeds a template as a string stays a manifest. JSON may be one line
+  // (minified), so there the key counts anywhere, quoted (an escaped mention inside a string does not match).
+  const json = /^\s*\{/.test(t);
+  const key = (k) => (json ? new RegExp(`"${k}"\\s*:`) : new RegExp(`^\\s*["']?${k}["']?\\s*:`, 'm')).test(t);
+  if (!manifest && (key('AWSTemplateFormatVersion') || (key('Resources') && /Type["']?\s*:\s*['"]?AWS::/.test(t)))) return 'cloudformation';
+  // A .template file is CloudFormation or one filled in before use (envsubst, sed): only CloudFormation is checked.
+  if (f.endsWith('.template')) return null;
+  if (manifest) return 'manifests';
+  if (/^groups:/m.test(t) && /^\s*(- )?(alert|record):\s*\S/m.test(t) && !LOGQL.test(t)) return 'rules';
+  return null;
+}
+
+// The ops files in a repo, grouped by the validator that reads them. `read(f)` gives the start of a file, for the
+// formats known only by what they hold: Prometheus rule files, Kubernetes manifests, CloudFormation templates.
+export function detect(files, read = () => '') {
   files = files.map(safe);
+  const helm = dirsOf(files.filter((f) => basename(f) === 'Chart.yaml'));
+  const kustomize = new Set(dirsOf(files.filter((f) => /^kustomization\.ya?ml$/i.test(basename(f)))));
+  // YAML or JSON that is not under .github/ (workflows), a compose file, a Helm chart file (a chart at the root
+  // too), a file beside a kustomization, or a name-known format above.
+  const data = files.filter((f) => /\.(ya?ml|json|template)$/.test(f) && !isCompose(f) && !f.startsWith('.github/')
+    && !helm.some((d) => d === '.' || f.startsWith(`${d}/`)) && !kustomize.has(dirname(f)) && !noValidator(f));
+  const kind = new Map(data.map((f) => [f, kindOf(read(f), f)]));
+  const ofKind = (k) => data.filter((f) => kind.get(f) === k);
   return {
     workflows: files.filter(isWorkflow),
+    actionsLock: files.filter((f) => f === LOCK),
     dockerfiles: files.filter(isDockerfile),
     compose: files.filter(isCompose),
     terraform: dirsOf(files.filter((f) => f.endsWith('.tf'))),
     shell: files.filter((f) => /\.(sh|bash)$/.test(f)),
-    helm: dirsOf(files.filter((f) => basename(f) === 'Chart.yaml')),
+    helm,
+    rules: ofKind('rules'),
+    manifests: ofKind('manifests'),
+    cloudformation: ofKind('cloudformation'),
+    unvalidated: files.filter(noValidator),
   };
+}
+
+// The first bytes of a file (64 KiB: enough to tell what a YAML or JSON file is), or '' when it cannot be read.
+function head(root, f, bytes = 64 * 1024) {
+  let fd;
+  try {
+    fd = openSync(join(root, f), 'r');
+    const buf = Buffer.allocUnsafe(bytes);
+    return buf.toString('utf8', 0, readSync(fd, buf, 0, bytes, 0));
+  } catch { return ''; } finally { if (fd !== undefined) closeSync(fd); }
 }
 
 // The shell a script's #! line names (through env too), or '' with none. shellcheck reads sh, bash, dash and ksh only.
 const SHELLCHECKED = new Set(['sh', 'bash', 'dash', 'ksh']);
 function shebang(root, f) {
-  let fd;
-  try {
-    fd = openSync(join(root, f), 'r');
-    const buf = Buffer.alloc(256);
-    const line = buf.toString('utf8', 0, readSync(fd, buf, 0, 256, 0)).split('\n')[0];
-    if (!line.startsWith('#!')) return '';
-    const words = line.slice(2).trim().split(/\s+/);
-    const prog = basename(words[0] ?? '');
-    return prog === 'env' ? basename(words.slice(1).find((w) => !w.startsWith('-')) ?? '') : prog;
-  } catch { return ''; } finally { if (fd !== undefined) closeSync(fd); }
+  const line = head(root, f, 256).split('\n')[0];
+  if (!line.startsWith('#!')) return '';
+  const words = line.slice(2).trim().split(/\s+/);
+  const prog = basename(words[0] ?? '');
+  return prog === 'env' ? basename(words.slice(1).find((w) => !w.startsWith('-')) ?? '') : prog;
 }
 
 const has = (tool, env) => spawnSync(tool, ['--version'], { env, stdio: 'ignore' }).error === undefined;
@@ -119,18 +168,20 @@ function exec(cmd, args, cwd, env, timeout = 5 * 60_000) {
 function reached(found, changedList) {
   const files = new Set(changedList.map(safe));
   const inside = (dir) => [...files].some((f) => dir === '.' || f.startsWith(`${dir}/`));
+  // Each key keeps the files that changed, except the folders and the lock below.
+  const out = Object.fromEntries(Object.entries(found).map(([k, v]) => [k, v.filter((f) => files.has(f))]));
   return {
-    workflows: found.workflows.filter((f) => files.has(f)),
-    dockerfiles: found.dockerfiles.filter((f) => files.has(f)),
+    ...out,
+    // The lock is checked when it changed or a workflow or local action it covers did.
+    actionsLock: files.has(LOCK) || out.workflows.length || [...files].some((f) => f.startsWith('.github/actions/')) ? found.actionsLock : [],
     builds: found.dockerfiles.filter((f) => inside(dirname(f))),
-    compose: found.compose.filter((f) => files.has(f)),
     terraform: found.terraform.filter(inside),
-    shell: found.shell.filter((f) => files.has(f)),
     helm: found.helm.filter(inside),
   };
 }
 
 const UNTRUSTED = 'runs the repo\'s own code (Dockerfile RUN steps, Terraform provider binaries): pass --trusted for a repo you trust';
+const CFN_UNTRUSTED = 'cfn-lint loads Python rules a repo\'s .cfnlintrc names: pass --trusted for a repo you trust';
 
 // The checks for what was found: { check, tool, target, status: pass|fail|skipped, note?, output? }.
 // With `changed` (a base branch), only what the files changed since the branch left it reach.
@@ -139,8 +190,10 @@ function check(root, { trusted = false, env: given = process.env, changed } = {}
   const env = { CHECKPOINT_DISABLE: '1', ...given };
   const listed = listFiles(root);
   const links = new Set(listed.filter((f) => isLink(root, f)));
-  const all = detect(listed.filter((f) => !links.has(f)));
   const changedList = changed && changedFiles(root, changed);
+  // With --changed only a changed file is read: reached() drops the rest anyway.
+  const toRead = changedList && new Set(changedList.map(safe));
+  const all = detect(listed.filter((f) => !links.has(f)), (f) => (!toRead || toRead.has(f) ? head(root, f) : ''));
   const found = changed ? reached(all, changedList) : all;
   const results = [];
   const add = (check, tool, target, r, note) => results.push({ check, tool, target, status: r.ok ? 'pass' : 'fail', note, output: r.ok ? undefined : r.output });
@@ -153,11 +206,29 @@ function check(root, { trusted = false, env: given = process.env, changed } = {}
     add(check, tool, name(targets), exec(tool, [...flags, ...targets], root, env));
   };
 
-  // A symlink can point outside the repo, so no tool gets one; each ops file that is a link is named.
+  // A symlink can point outside the repo, so no tool gets one and none is read; each link to an ops file known by its name
+  // is named (a linked manifest, rule file or template is known only by what it holds, so it is not).
   const linked = Object.values(detect([...links].filter((f) => !changedList || changedList.includes(f)))).flat();
   for (const f of linked) skip('symlink', null, f, 'a symlink is not followed: it can point outside the repo');
 
   lint('workflows', 'actionlint', found.workflows, 'actionlint is not installed (brew install actionlint)');
+  // Security audits that need no network (zizmor goes online when GH_TOKEN is set, so --offline is explicit); low and
+  // informational findings are advice, not a failed check.
+  lint('workflow security', 'zizmor', found.workflows, 'zizmor is not installed (brew install zizmor)', ['--offline', '--no-progress', '--min-severity=medium']);
+  // --verify-local: every action a workflow uses has a lock entry. Offline, no login, writes nothing; whether the
+  // entries are trustworthy is `gh actions-lock --verify`, which calls GitHub and belongs in CI.
+  if (found.actionsLock.length) {
+    const lockTool = has('gh', env) && exec('gh', ['actions-lock', '--help'], root, env, 30_000).ok;
+    if (!lockTool) skip('actions lock', 'gh actions-lock', LOCK, 'the gh actions-lock extension is not installed (gh extension install github/gh-actions-lock)');
+    else add('actions lock', 'gh actions-lock', LOCK, exec('gh', ['actions-lock', '--verify-local'], root, env), 'coverage only; gh actions-lock --verify in CI checks the pins');
+  }
+  lint('alert rules', 'promtool', found.rules, 'promtool is not installed (brew install prometheus)', ['check', 'rules', '--lint=all', '--lint-fatal']);
+  // Schemas come from the public kubeconform schema repo over the network; nothing is sent to a cluster.
+  lint('kubernetes manifests', 'kubeconform', found.manifests, 'kubeconform is not installed (brew install kubeconform)', ['-strict', '-ignore-missing-schemas', '-summary']);
+  // cfn-lint reads the repo's .cfnlintrc, whose append_rules loads Python rule files from the repo: trusted repos only.
+  if (found.cloudformation.length && !trusted && has('cfn-lint', env)) skip('cloudformation', 'cfn-lint', name(found.cloudformation), CFN_UNTRUSTED);
+  else lint('cloudformation', 'cfn-lint', found.cloudformation, 'cfn-lint is not installed (pipx install cfn-lint)');
+  for (const f of found.unvalidated) skip('no validator', null, f, noValidator(f));
   lint('dockerfile lint', 'hadolint', found.dockerfiles, 'hadolint is not installed (brew install hadolint)');
   // Warnings and errors; info and style notes are advice, not a failed check.
   const shells = new Map(found.shell.map((f) => [f, shebang(root, f)]));
@@ -213,7 +284,7 @@ function check(root, { trusted = false, env: given = process.env, changed } = {}
 
   const count = (s) => results.filter((r) => r.status === s).length;
   const summary = { changedSince: changed, found: Object.fromEntries(Object.entries(found).map(([k, v]) => [k, v.length])), passed: count('pass'), failed: count('fail'), skipped: count('skipped'), checks: results };
-  if (!results.length) summary.note = `no ops files ${changed ? `changed since ${changed}` : 'found'} (workflows, Dockerfiles, compose, Terraform, shell scripts, Helm charts): nothing to check`;
+  if (!results.length) summary.note = `no ops files ${changed ? `changed since ${changed}` : 'found'} (workflows, Dockerfiles, compose, Terraform, shell scripts, Helm charts, Kubernetes manifests, alert rules, CloudFormation): nothing to check`;
   return summary;
 }
 

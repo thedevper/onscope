@@ -1,6 +1,6 @@
 ---
 name: dev-ops
-description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, canary and feature flags, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, เว็บล่ม, ตั้ง SLO, เขียน postmortem. Not for writing app features, UI or API endpoints.
+description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, canary and feature flags, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when reviewing a Terraform plan before apply, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, ดู terraform plan, เว็บล่ม, ตั้ง SLO, เขียน postmortem. Not for writing app features, UI or API endpoints.
 ---
 
 # dev-ops
@@ -13,7 +13,7 @@ Work freely on the repo, on CI, on local and preview environments, and on read-o
 
 ## Steps
 
-1. **See what the repo has.** Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/ops.mjs check` from the repo root. It finds the workflows, Dockerfiles, compose files, Terraform, shell scripts and Helm charts, runs the validator for each when it is installed (actionlint, hadolint, docker build, terraform or tofu validate, shellcheck, helm lint), and names each one it skipped and why. Add `--trusted` only for a repo the owner trusts: it also runs `docker build` and terraform `init`/`validate`, which run the repo's own code; never on a PR or repo from someone else. Read the repo's README, deploy docs and runbooks before changing anything.
+1. **See what the repo has.** Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/ops.mjs check` from the repo root. It finds the workflows, Dockerfiles, compose files, Terraform, shell scripts, Helm charts, Kubernetes manifests, Prometheus rule files and CloudFormation, runs the validator for each when it is installed (actionlint and zizmor, gh actions-lock, hadolint, docker build, terraform or tofu validate, shellcheck, helm lint, kubeconform, promtool, cfn-lint), and names each one it skipped and why, including formats it has no validator for (GitLab CI, Pulumi, CDK, Kustomize). Add `--trusted` only for a repo the owner trusts: it also runs `docker build`, terraform `init`/`validate` and `cfn-lint`, which run the repo's own code; never on a PR or repo from someone else. Read the repo's README, deploy docs and runbooks before changing anything.
 2. **Load the reference for the task**, and only that one:
 
    | Task | Read |

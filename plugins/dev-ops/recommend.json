@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "dev-ops's recommend catalog, read by onscope's recommend skill while dev-ops is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged.",
+  "note": "dev-ops's recommend catalog, read by onscope's recommend skill while dev-ops is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged. Added 2026-11-17 from the dev-ops prior-art survey; plugin entries are not pinned (see onscope's catalog note). Left out on purpose: hashicorp/terraform-mcp-server (MPL-2.0; the catalog takes MIT or Apache-2.0 only), wshobson github-actions-templates (tag-pinned actions, EOL Node), archived servers (PagerDuty/pagerduty-mcp-server, Azure/azure-mcp, austenstone/actions-agent-skills, Rootly-AI-Labs/rootly-claude-plugin), newrelic/claude-code-plugin (no licence), skills that install tools themselves, ahmedasmar/devops-claude-skills (no licence: ideas only), and any agent that remediates a production cluster on its own.",
   "items": [
     {
       "name": "ecc-terminal-ops",
@@ -10,9 +10,264 @@
       "licence": "MIT",
       "licenceVerified": "2026-11-01 gh api repos/affaan-m/ECC: MIT",
       "scope": "user",
-      "install": { "skills": ["skills/terminal-ops"] },
-      "triggers": { "topics": ["CI failure", "failing build", "run this command", "CI พัง"] },
+      "install": {
+        "skills": [
+          "skills/terminal-ops"
+        ]
+      },
+      "triggers": {
+        "topics": [
+          "CI failure",
+          "failing build",
+          "run this command",
+          "CI พัง"
+        ]
+      },
       "why": "Evidence-first command runs fit rule 3, report truthfully."
+    },
+    {
+      "name": "terraform-skill",
+      "for": "Terraform and OpenTofu module, testing, CI and security practice, read before writing or reviewing IaC",
+      "source": "https://github.com/antonbabenko/terraform-skill",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/antonbabenko/terraform-skill: NOASSERTION; its LICENSE file is Apache-2.0; the antonbabenko/agent-plugins marketplace (Apache-2.0) pins v1.18.0",
+      "scope": "project",
+      "install": {
+        "marketplace": "antonbabenko/agent-plugins",
+        "plugin": "terraform-skill@antonbabenko"
+      },
+      "triggers": {
+        "files": [
+          "main.tf",
+          "versions.tf",
+          "terragrunt.hcl"
+        ],
+        "topics": [
+          "Terraform module",
+          "OpenTofu",
+          "terraform test",
+          "เขียน terraform"
+        ]
+      },
+      "why": "Deeper Terraform practice than dev-ops carries; its author asks for the agent-plugins marketplace, not the skill repo. Advice only: plan and apply still wait for the owner."
+    },
+    {
+      "name": "aws-core",
+      "for": "AWS docs, IaC authoring and read-only account views from AWS's own agent toolkit",
+      "source": "https://github.com/aws/agent-toolkit-for-aws",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/aws/agent-toolkit-for-aws: Apache-2.0; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "aws-core@claude-plugins-official"
+      },
+      "triggers": {
+        "files": [
+          "cdk.json",
+          "samconfig.toml",
+          "template.yaml"
+        ],
+        "topics": [
+          "AWS",
+          "CloudFormation",
+          "CDK",
+          "Lambda",
+          "ECS"
+        ]
+      },
+      "why": "For a repo on AWS. Give it a read-only role; a change to live AWS is a production step and waits for the owner."
+    },
+    {
+      "name": "azure",
+      "for": "Azure docs and resource views through Microsoft's Azure MCP server and skills",
+      "source": "https://github.com/microsoft/azure-skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/microsoft/azure-skills: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "azure@claude-plugins-official"
+      },
+      "triggers": {
+        "files": [
+          "azure.yaml",
+          "host.json"
+        ],
+        "topics": [
+          "Azure",
+          "Bicep",
+          "AKS",
+          "App Service"
+        ]
+      },
+      "why": "For a repo on Azure. Read-only credentials; a change to live Azure waits for the owner. Not the archived Azure/azure-mcp."
+    },
+    {
+      "name": "grafana-mcp",
+      "for": "Grafana dashboards, data sources, alert rules and incidents queried from the session",
+      "source": "https://github.com/grafana/ai-marketplace",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/grafana/ai-marketplace: Apache-2.0; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "grafana-mcp@claude-plugins-official"
+      },
+      "triggers": {
+        "topics": [
+          "Grafana",
+          "Prometheus dashboard",
+          "Loki",
+          "Tempo",
+          "แดชบอร์ด grafana"
+        ]
+      },
+      "why": "Reads the metrics and logs an incident or SLO needs. Use a Viewer token; editing alert rules or dashboards is a live change for the owner."
+    },
+    {
+      "name": "datadog",
+      "for": "Datadog logs, metrics, traces and monitors queried from the session",
+      "source": "https://github.com/datadog-labs/claude-code-plugin",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/datadog-labs/claude-code-plugin: Apache-2.0; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "datadog@claude-plugins-official"
+      },
+      "triggers": {
+        "packages": [
+          "dd-trace",
+          "@datadog/browser-rum",
+          "@datadog/browser-logs"
+        ],
+        "topics": [
+          "Datadog",
+          "Datadog monitor"
+        ]
+      },
+      "why": "For a team on Datadog. Read scopes only; muting or editing a monitor is a live change for the owner."
+    },
+    {
+      "name": "sentry",
+      "for": "Sentry issues, stack traces and releases read while fixing an error",
+      "source": "https://github.com/getsentry/plugin-claude",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/getsentry/plugin-claude: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "sentry@claude-plugins-official"
+      },
+      "triggers": {
+        "files": [
+          "sentry.properties",
+          ".sentryclirc"
+        ],
+        "packages": [
+          "@sentry/node",
+          "@sentry/nextjs",
+          "@sentry/react",
+          "@sentry/browser"
+        ],
+        "topics": [
+          "Sentry",
+          "error spike"
+        ]
+      },
+      "why": "Real error data before a fix (rule 6b). Resolving or muting issues is the team's call."
+    },
+    {
+      "name": "pagerduty",
+      "for": "PagerDuty incidents, on-call schedules and services through PagerDuty's hosted MCP",
+      "source": "https://github.com/PagerDuty/claude-code-plugins",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/PagerDuty/claude-code-plugins: Apache-2.0; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "pagerduty@claude-plugins-official"
+      },
+      "triggers": {
+        "topics": [
+          "PagerDuty",
+          "on-call schedule",
+          "who is on call",
+          "เวร on-call"
+        ]
+      },
+      "why": "For a team on PagerDuty. Not the archived local PagerDuty/pagerduty-mcp-server. Paging, acknowledging or resolving tells people: ask first (rule 2)."
+    },
+    {
+      "name": "incident-io",
+      "for": "incident.io incidents, on-call and follow-ups from the session",
+      "source": "https://github.com/incident-io/skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/incident-io/skills: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "incident-io@claude-plugins-official"
+      },
+      "triggers": {
+        "topics": [
+          "incident.io",
+          "incident-io"
+        ]
+      },
+      "why": "For a team on incident.io. Declaring an incident or posting updates tells people: ask first (rule 2)."
+    },
+    {
+      "name": "honeycomb",
+      "for": "Honeycomb queries, traces and SLOs for production investigation",
+      "source": "https://github.com/honeycombio/agent-skill",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/honeycombio/agent-skill: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "honeycomb@claude-plugins-official"
+      },
+      "triggers": {
+        "packages": [
+          "@honeycombio/opentelemetry-node",
+          "@honeycombio/opentelemetry-web"
+        ],
+        "topics": [
+          "Honeycomb"
+        ]
+      },
+      "why": "For a team on Honeycomb. Read-only API key."
+    },
+    {
+      "name": "dynatrace",
+      "for": "Dynatrace DQL queries and application and infrastructure monitoring views",
+      "source": "https://github.com/Dynatrace/dynatrace-for-ai",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/Dynatrace/dynatrace-for-ai: Apache-2.0; the official marketplace (Apache-2.0) lists it",
+      "scope": "project",
+      "install": {
+        "plugin": "dynatrace@claude-plugins-official"
+      },
+      "triggers": {
+        "topics": [
+          "Dynatrace",
+          "DQL"
+        ]
+      },
+      "why": "For a team on Dynatrace. Read-only token."
+    },
+    {
+      "name": "github",
+      "for": "GitHub issues, pull requests, Actions runs and logs through GitHub's official MCP server",
+      "source": "https://github.com/github/github-mcp-server",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/github/github-mcp-server: MIT; the official marketplace (Apache-2.0) lists it",
+      "scope": "user",
+      "install": {
+        "plugin": "github@claude-plugins-official"
+      },
+      "triggers": {
+        "topics": [
+          "GitHub Actions run",
+          "failed workflow logs",
+          "CI run logs"
+        ]
+      },
+      "why": "Reads a red run's logs without leaving the session. Prefer read-only toolsets; a comment, merge or release is outward-facing (rule 2)."
     }
   ]
 }
