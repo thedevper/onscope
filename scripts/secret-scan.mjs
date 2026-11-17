@@ -24,16 +24,29 @@ import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 // The vendor-token shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both; the scanner
 // owns the rest: key = value and a YAML key whose value sits on the next, indented line. Env
 // references and placeholders pass. A quoted password or secret needs 8+ characters and is not an ordinary word (lowercase or Capitalised,
-// up to 12 letters); an unquoted value needs 16+ characters with a digit.
+// up to 12 letters) or natural-language text (isText below); an unquoted value needs 16+ characters with a digit.
 const KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key)[A-Za-z0-9_]*["']?\s*`;
 const PW_KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:secret|passw(?:or)?d)[A-Za-z0-9_]*["']?\s*`;
 const VALUE = String.raw`["']?(?!process\.env|\$\{|<)(?=[A-Za-z0-9+/=_.~!@%^*-]*?\d)[A-Za-z0-9+/=_.~!@%^*-]{16,}`;
-const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?![<$%{])[^"'\n]{8,}?\1`;
-const SHAPES = [
-  ...VENDOR_SHAPES,
-  new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i'),
-  new RegExp(`${PW_KEY}[:=]\\s*${QUOTED}`, 'i'),
-];
+const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?![<$%{])([^"'\n]{8,}?)\1`;
+const SHAPES = [...VENDOR_SHAPES, new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i')];
+const PW_QUOTED = new RegExp(`${PW_KEY}[:=]\\s*${QUOTED}`, 'gi');
+// Natural-language text, such as a UI label in a locale catalog (2026-11-17: Thai login labels stopped a commit and a push).
+// Every blank-separated part is a word (letters, joined by a hyphen, with outer punctuation) or a number, words outnumber
+// numbers, and a value with no blank is mostly non-ASCII letters, since Thai writes a phrase without blanks. A mixed part
+// (Acme1!, Xq7#mP2) keeps the value a credential. Plain JS, not regex lookaheads: those backtracked on long values.
+const WORD = /^[(["]?[\p{L}\p{M}]+(?:[-‐–][\p{L}\p{M}]+)*[.,:;!?…)\]]*$/u;
+const NUMBER = /^[(]?\p{Nd}+[.,:;!?…)%]*$/u;
+function isText(value) {
+  const parts = value.split(/[ \t]+/).filter(Boolean);
+  const words = parts.filter((w) => WORD.test(w)).length;
+  const numbers = parts.filter((w) => NUMBER.test(w)).length;
+  if (words + numbers < parts.length || words <= numbers) return false;
+  if (parts.length > 1) return true;
+  const nonAscii = (value.match(/[^\P{L}\x00-\x7F]/gu) ?? []).length;
+  return nonAscii * 2 > (value.match(/\p{L}/gu) ?? []).length;
+}
+const pwHit = (line) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]));
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
@@ -44,7 +57,7 @@ const unpublish = (line) => line?.replace(PUBLISHABLE, ' ');
 const hit = (line, prev) => {
   const l = unpublish(line);
   const p = unpublish(prev);
-  return SHAPES.some((re) => re.test(l)) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l));
+  return SHAPES.some((re) => re.test(l)) || pwHit(l) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l));
 };
 
 const MAX = 32 * 1024 * 1024;

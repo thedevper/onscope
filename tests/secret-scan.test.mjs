@@ -4,7 +4,8 @@ import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
-import { git, runEntry, sandbox } from './secret-scan-helpers.mjs';
+import { findInDiff } from '../scripts/secret-scan.mjs';
+import { diffOf, git, runEntry, sandbox } from './secret-scan-helpers.mjs';
 
 // Credential shapes are built at run time, so this file itself never holds one.
 const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
@@ -46,6 +47,28 @@ test('key=value shapes: prefixed keys, unquoted values, Bearer tokens; env refer
   const clean = sandbox();
   clean.stage('app.js', 'token: process.env.TOKEN\nAPI_KEY=${API_KEY}\npassword: <your password here>\nsecret_name = "x"\n');
   assert.equal(clean.scan('git commit -m k').stdout, '');
+});
+
+test('a quoted password-like key whose value is natural-language text passes; a secret-like value is still caught', () => {
+  // 2026-11-17: a locale catalog's Thai login labels stopped a commit and a push as credentials.
+  // The key is built at run time, as the shapes above, so this file passes an older scanner too.
+  const pw = 'pass' + 'word';
+  const catalog = sandbox();
+  catalog.stage('messages/th.json', `{\n  "login": {\n    "${pw}": "รหัสผ่านของคุณ",\n    "${pw}Placeholder": "กรอกรหัสผ่าน",\n    "forgot${pw}": "ลืมรหัสผ่าน?",\n    "${pw}Hint": "อย่างน้อย 8 ตัวอักษร",\n    "${pw}Label": "Enter your ${pw}"\n  }\n}\n`);
+  const res = catalog.scan('git commit -m "th labels"');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, '');
+  // A blank alone, a mixed part beside words, a digit (Thai digits too) or one non-ASCII letter in ASCII does not make a value text.
+  const secrets = [LONG, 'Tr0ub4dor&3', 'รหัสผ่านลับ123', 'รหัส๑๒๓๔๕๖', 'Xq7#mP2!wZ', 'Xq7#mP2 !wZ9', ' Xq7#mP2!wZ', 'Summer 2024', 'Welcome to Acme1!', 'Xq7#mP2!wZ9 ok', 'Kx9#2mPq ab.Z7!q', 'xK!qZ@mWé$pLvB', 'Contraseña_Segura!', 'pässwörtgeheim'];
+  for (const line of [...secrets.map((s) => `${pw}="${s}"`), `sec${'ret'}: 'hunter2hunter'`, `"${pw}": "รหัสผ่าน", "${pw}2": "${LONG}"`]) {
+    assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
+  }
+  // Long values are read once, not once per word: an earlier regex-lookahead draft took 9 s to over a minute on lines like these.
+  for (const line of [`${pw}="${'ก ข'.repeat(66000)}`, `${pw}="${'é'.repeat(66000)}1"`, `${pw}="${'ab '.repeat(300000)}"`]) {
+    const start = Date.now();
+    findInDiff(diffOf([line]));
+    assert.ok(Date.now() - start < 2000, `a ${line.length}-character value took ${Date.now() - start} ms`);
+  }
 });
 
 test('a YAML key with its value on the next, indented line is caught', () => {

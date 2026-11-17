@@ -5,6 +5,9 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT, tempDir } from './helpers.mjs';
 
+// A unified diff that adds these lines to f.txt, as findInDiff reads it.
+export const diffOf = (lines) => ['diff --git a/f.txt b/f.txt', '--- a/f.txt', '+++ b/f.txt', `@@ -0,0 +1,${lines.length} @@`, ...lines.map((l) => `+${l}`)].join('\n');
+
 // The secret-scan entry of hooks/hooks.json, run the way Claude Code runs it.
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 export const ENTRY = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args.some((a) => a.endsWith('secret-scan.mjs')));

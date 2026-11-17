@@ -15,6 +15,7 @@ import { findInDiff, gitActions } from '../scripts/secret-scan.mjs';
 import { shellWords } from '../scripts/shell-words.mjs';
 import { clean, hasCredential, stripPrivate, VENDOR_SHAPES } from '../scripts/lib/redact.mjs';
 import { tempDir } from './helpers.mjs';
+import { diffOf } from './secret-scan-helpers.mjs';
 
 const words = (line) => shellWords(line).map((c) => c.w.map((x) => x.t));
 const CWD = tempDir();
@@ -177,7 +178,6 @@ const safeText = fc.array(fc.array(safeWord, { maxLength: 6 }).map((ws) => ws.jo
 const edge = fc.constantFrom(' ', '\t', '"', "'", '(', ')', '`', ':', '=', ',', '_', '/', '');
 const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9';
 const GH = 'ghp' + '_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
-const diffOf = (lines) => ['diff --git a/f.txt b/f.txt', '--- a/f.txt', '+++ b/f.txt', `@@ -0,0 +1,${lines.length} @@`, ...lines.map((l) => `+${l}`)].join('\n');
 
 test('every vendor shape has a token here, and the scan and redact both catch every one', () => {
   // The scan and redact share VENDOR_SHAPES; a shape added without a token below fails here, so the edge property
