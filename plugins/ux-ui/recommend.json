@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "ux-ui's recommend catalog, read by onscope's recommend skill while ux-ui is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. frontend-design and ui-ux-pro-max are in dev-web's catalog already; Figma's own plugin carries no licence, so it is named in the skill's research, not recommended here.",
+  "note": "ux-ui's recommend catalog, read by onscope's recommend skill while ux-ui is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. frontend-design and ui-ux-pro-max are in dev-web's catalog already; Figma's own plugin carries no licence, so it is named in the skill's research, not recommended here. chrome-devtools-mcp installs from its author's own marketplace, as its README says (checked 2026-11-18 with gh api: v1.13.0 of 2026-11-11 there; claude-plugins-official lists it too but pins commit a878bca of 2026-10-15).",
   "items": [
     {
       "name": "playwright-mcp",
@@ -15,14 +15,14 @@
     },
     {
       "name": "chrome-devtools-mcp",
-      "for": "Chrome DevTools for the visual check: screenshots, DOM, console, performance",
+      "for": "Chrome DevTools for the visual check and page speed: screenshots, DOM, console, performance traces, Lighthouse",
       "source": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
       "licence": "Apache-2.0",
-      "licenceVerified": "2026-11-17 gh api repos/ChromeDevTools/chrome-devtools-mcp: Apache-2.0",
+      "licenceVerified": "2026-11-18 gh api repos/ChromeDevTools/chrome-devtools-mcp: Apache-2.0",
       "scope": "user",
-      "install": { "plugin": "chrome-devtools-mcp@claude-plugins-official" },
-      "triggers": { "topics": ["inspect the page", "layout shift", "DevTools", "เช็ค layout ในเบราว์เซอร์"] },
-      "why": "An alternative to Playwright when the person already works in Chrome; install one of the two."
+      "install": { "plugin": "chrome-devtools-mcp@chrome-devtools-plugins", "marketplace": "ChromeDevTools/chrome-devtools-mcp" },
+      "triggers": { "topics": ["inspect the page", "layout shift", "DevTools", "page speed", "slow LCP", "เช็ค layout ในเบราว์เซอร์", "เว็บโหลดช้า"] },
+      "why": "An alternative to Playwright for the visual check when the person already works in Chrome; for page speed (traces, LCP, Lighthouse) only this one does it."
     },
     {
       "name": "impeccable",

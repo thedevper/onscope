@@ -134,7 +134,7 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [playwright-cli](https://github.com/microsoft/playwright-cli) (Apache-2.0, everywhere, with the qa-web role): Microsoft's playwright-cli skill: drive a browser from the shell by accessibility-snapshot refs, with tracing and video.
 - [playwright-best-practices](https://github.com/currents-dev/playwright-best-practices-skill) (MIT, per project, with the qa-web role): A large Playwright reference: flaky-test triage, visual thresholds, Docker baselines, axe options, auth, mocking and CI.
 - [playwright-mcp](https://github.com/microsoft/playwright-mcp) (Apache-2.0, everywhere, with the ux-ui role): A real browser for the visual check: resize, screenshot, accessibility tree.
-- [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (Apache-2.0, everywhere, with the ux-ui role): Chrome DevTools for the visual check: screenshots, DOM, console, performance.
+- [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (Apache-2.0, everywhere, with the ux-ui role): Chrome DevTools for the visual check and page speed: screenshots, DOM, console, performance traces, Lighthouse.
 - [impeccable](https://github.com/pbakaus/impeccable) (Apache-2.0, per project, with the ux-ui role): Design critique and audit commands with P0-P3 findings (adds hooks).
 - [taste-skill](https://github.com/Leonxlnx/taste-skill) (MIT, per project, with the ux-ui role): Landing-page visual polish with a real-browser gate (adds a Stop hook).
 - [anthropic-design](https://github.com/anthropics/knowledge-work-plugins) (Apache-2.0, everywhere, with the ux-ui role): Anthropic's design plugin: critique, handoff, UX copy, research synthesis.
