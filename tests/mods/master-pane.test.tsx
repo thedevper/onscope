@@ -38,11 +38,21 @@ const PANE = 'onscope-master'
 // budget, naming it and the time used, so a long timeline fails here with its cause instead of at random on CI. A
 // test whose check needs a longer wait (a pane constant it must wait out) says so with { mockedBudgetMs }.
 const MOCKED_BUDGET_MS = 5 * 60_000
-const running = { name: '', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 } // the kit runs a file's tests one at a time
+// Its wall-clock limit follows that budget at 15 ms per mocked second, where that is over the kit's 5 s. Measured
+// 2026-11-18 at load average 63 on 8 cores: 1-5 ms per mocked second, flat through a test, so the two tests that wait
+// out LIMIT_RETRY_MAX_MS (13 and 17 minutes) took 5.0 s and timed out, while 5 minutes still fits the kit's 5 s.
+const WALL_MS_PER_MOCKED_S = 15
+const KIT_TIMEOUT_MS = 5_000
+// The test now running: a new record per test. A test past the kit's timeout is reported but its body runs on, so
+// world()'s clock charges the record it was made under, and refuses to move once a later test has started.
+let running = { name: '', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 }
+const ended = new WeakSet<object>()
 function test(name: string, ...rest: readonly [body: TestBody] | readonly [options: TestOptions & { mockedBudgetMs?: number }, body: TestBody]) {
   const [{ mockedBudgetMs = MOCKED_BUDGET_MS, ...options } = {}, body] = rest.length === 1 ? [undefined, rest[0]] : rest
-  kitTest(name, options, ($, on) => {
-    Object.assign(running, { name, budgetMs: mockedBudgetMs, usedMs: 0 })
+  const wallMs = (mockedBudgetMs / 1000) * WALL_MS_PER_MOCKED_S
+  kitTest(name, wallMs > KIT_TIMEOUT_MS && options.timeoutMs === undefined ? { ...options, timeoutMs: wallMs } : options, ($, on) => {
+    ended.add(running)
+    running = { name, budgetMs: mockedBudgetMs, usedMs: 0 }
     return body($, on)
   })
 }
@@ -138,11 +148,13 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   const copies: string[] = []
   const store = new Map<string, unknown>()
   const kitClock = mock.clock(on, { now: NOW })
+  const mine = running
   const spend = (move: (ms: number) => Promise<void>) => async (ms: number) => {
+    if (ended.has(mine)) throw new Error(`mocked time: "${mine.name}" has ended (past its timeout?); its clock no longer moves`)
     const before = kitClock.now()
     await move(ms)
-    running.usedMs += kitClock.now() - before
-    if (running.usedMs > running.budgetMs) throw new Error(`mocked time: "${running.name}" advanced ${running.usedMs / 1000} s, over its budget of ${running.budgetMs / 1000} s (each mocked second runs a pane poll; shorten the timeline, or give the test { mockedBudgetMs } naming the pane constant it waits out)`)
+    mine.usedMs += kitClock.now() - before
+    if (mine.usedMs > mine.budgetMs) throw new Error(`mocked time: "${mine.name}" advanced ${mine.usedMs / 1000} s, over its budget of ${mine.budgetMs / 1000} s (each mocked second runs a pane poll; shorten the timeline, or give the test { mockedBudgetMs } naming the pane constant it waits out)`)
   }
   const clock = { ...kitClock, advance: spend(kitClock.advance), set: spend(kitClock.set) }
   on('env.get', (_, e) => ({ value: env[e.name] }))
@@ -357,6 +369,27 @@ test('a test that advances more mocked time than its budget fails, naming itself
 
 test('the next test starts from no mocked time used, with the 5-minute budget', async () => {
   expect(running).toEqual({ name: 'the next test starts from no mocked time used, with the 5-minute budget', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 })
+})
+
+// Seen 2026-11-18 under load: a test past the kit's timeout is reported, but its body runs on and advances its clock;
+// that time was charged to the next test, which failed its budget at 840 s for the 720 s it advances, and its polls
+// ran on beside it. Once a later test starts, the earlier test's clock refuses to move, which ends such a body.
+let leftRunning: { clock: ReturnType<typeof world>['clock']; record: typeof running } | undefined
+test('a test whose body runs on keeps its clock', async ($, on) => {
+  const w = world(on, {})
+  await $.session.start(START)
+  leftRunning = { clock: w.clock, record: running }
+})
+
+test('a clock left running by an earlier test no longer moves, and charges no one', async () => {
+  expect(leftRunning).toBeDefined() // set by the test above
+  const { clock, record } = leftRunning!
+  const at = clock.now()
+  await expect(clock.advance(1_000)).rejects.toThrow('mocked time: "a test whose body runs on keeps its clock" has ended')
+  await expect(clock.set(at + 1_000)).rejects.toThrow('has ended')
+  expect(clock.now()).toBe(at)
+  expect(record.usedMs).toBe(0)
+  expect(running.usedMs).toBe(0)
 })
 
 // The answers that reached a background worker: each wake's text, in order.
