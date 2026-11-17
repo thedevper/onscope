@@ -1,6 +1,6 @@
 {
   "name": "dev-backend",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Build the server side of apps in any language (Node/TypeScript, Go, Python, PHP, Rust): endpoints and their OpenAPI, GraphQL or gRPC contract, input validation and per-row authorization, the database with safe, reversible migrations, background jobs and caching. Builds from the acceptance criteria in qa/requirements.md, test first, one vertical slice at a time, and finishes on the repo's own lint, typecheck, build and tests.",
   "author": {
     "name": "thedevper"

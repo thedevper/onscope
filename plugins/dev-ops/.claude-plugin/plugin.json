@@ -1,6 +1,6 @@
 {
   "name": "dev-ops",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Build, ship, run and keep a service reliable: CI/CD, containers, IaC, config and secrets, deploy and rollback, observability, SRE (SLOs, error budgets, burn-rate alerts), incidents and postmortems, backup, DR, capacity and cost. Never touches production or spends money without the owner's yes.",
   "author": {
     "name": "thedevper"
