@@ -19,9 +19,16 @@ test('dev-web declares all three points at versions this onscope reads, and they
   assert.deepEqual(r.brief.skills, ['dev-web:dev-web']);
   assert.equal(r.doneCheck.blocks, true, "the repo's own checks failing means not done");
   assert.equal(r.review.questions.length, 5);
-  for (const topic of [/^SEO:/, /^Page speed and Core Web Vitals:/, /^Accessibility:/, /^Input and data from the API:/, /^Secrets in the client bundle:/]) {
+  for (const topic of [/^SEO\b/, /^Page speed and Core Web Vitals:/, /^Accessibility:/, /^Input and data from the API:/, /^Secrets in the client bundle:/]) {
     assert.ok(r.review.questions.some((q) => topic.test(q)), String(topic));
   }
+});
+
+// A page behind login is never crawled: the SEO question asked of one made a worker add metadata and a sitemap entry to
+// signed-in screens (two role workers in one web repo, 2026-11-17).
+test('the SEO question applies only to pages served without sign-in', () => {
+  const seo = file.review.questions.find((q) => /^SEO\b/.test(q));
+  assert.match(seo, /^SEO, only for pages served without sign-in:/);
 });
 
 test("dev-web's done-check runs a command its own build.mjs has, and reads the key it prints", () => {

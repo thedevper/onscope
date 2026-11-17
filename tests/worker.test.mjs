@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, ROOT, run as runScript, tempDir } from './helpers.mjs';
 import { alive } from '../scripts/lib/sessions.mjs';
@@ -3200,4 +3200,108 @@ test('--role outside a start or an adoption stops instead of being ignored', () 
   const r = run(s, ['--rebrief', 'probe-mode', '--role', 'probe']);
   assert.equal(r.code, 1);
   assert.match(r.stderr, /--role is read only when a worker starts or is adopted/);
+});
+
+// A web worker's brief named server skills from the server role's catalog and from the migrations-folder rule
+// (2026-11-17): with a role, only onscope's catalog and that role's own are read.
+test("--role: the skills line names only the role's own skills, never another role's; without a role, all of them", () => {
+  const s = setup();
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', pg: '8.13.0' } }));
+  mkdirSync(join(s.repo, 'db', 'migrations'), { recursive: true });
+  for (const n of ['react-patterns', 'api-design', 'database-migrations', 'postgres-patterns']) skill(s, n);
+  roles(s, 'dev-backend', 'dev-web');
+  const serverSkills = /api-design|database-migrations|postgres-patterns/;
+  assert.match(fitLine(briefOf(s, 'plain-one')), serverSkills, 'without a role every role catalog is read');
+  const { code, stderr, out } = roleStart(s, 'web-one', 'dev-web');
+  assert.equal(code, 0, stderr);
+  const web = fitLine(out.brief);
+  assert.doesNotMatch(web, serverSkills);
+  assert.match(web, /react-patterns/);
+  // The server role still gets its own.
+  const back = roleStart(s, 'back-one', 'dev-backend');
+  assert.equal(back.code, 0, back.stderr);
+  assert.match(fitLine(back.out.brief), /api-design, database-migrations, postgres-patterns/);
+  // --rebrief reads the role again and keeps the limit.
+  assert.equal(start(s, 'web-two', ['--role', 'dev-web']).code, 0);
+  assert.equal(run(s, ['--rebrief', 'web-two']).code, 0);
+  assert.doesNotMatch(fitLine(readFileSync(join(s.data, 'briefs', 'web-two.md'), 'utf8')), serverSkills);
+});
+
+// Two workers in one web repo met each other's seed data, port and login rate limit, and one took the other's failing
+// test for a bug (2026-11-17): each brief names the others in the repo, and a later start gives the master the line
+// for the earlier ones.
+test('two workers in one repo: the later brief names the earlier one and the start prints the line for it; --rebrief names both ways', () => {
+  const s = setup();
+  const first = start(s, 'web-a', ['--thread', 'shop-demo/web-a']);
+  assert.equal(first.code, 0, first.stderr);
+  const brief = (n) => readFileSync(join(s.data, 'briefs', `${n}.md`), 'utf8');
+  assert.doesNotMatch(brief('web-a'), /\*\*Shared repo:\*\*/, 'alone in the repo: no line');
+  const a = workers(s).find((w) => w.name === 'web-a');
+  s.session(process.pid, { sessionId: a.session, cwd: a.worktree, kind: 'bg', name: 'web-a' });
+  const second = start(s, 'web-b', ['--thread', 'shop-demo/web-b']);
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(brief('web-b'), /^\*\*Shared repo:\*\* web-a works in this repo too, so you share its local services: the database, seed files, ports and login rate limits\. Run your server on a port of your own, rerun a failing test alone once before you call it a bug, and keep each migration additive and safe while another worker's server runs\.$/m);
+  assert.match(second.stdout, /Tell web-a with SendMessage to "web-a": web-b now works in your repo too, so you share its local services/);
+  assert.equal(run(s, ['--rebrief', 'web-a']).code, 0);
+  assert.match(brief('web-a'), /^\*\*Shared repo:\*\* web-b works in this repo too/m);
+  // An old entry without repoPath is rebriefed as before, with no peers line.
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  delete reg.workers.find((w) => w.name === 'web-a').repoPath;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const old = run(s, ['--rebrief', 'web-a']);
+  assert.equal(old.code, 0, old.stderr);
+  assert.doesNotMatch(brief('web-a'), /\*\*Shared repo:\*\*/);
+});
+
+// A locale catalog every task adds keys to forced one merge order (2026-11-17): --shares lets each worker add its own.
+test('--shares: the brief says how to add to a shared file, the entry keeps it, --scope sets it alone', () => {
+  const s = setup();
+  const res = start(s, 'i18n-a', ['--shares', 'messages/*.json CHANGELOG.md', '--dry-run']);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.match(out.brief, /^\*\*Files you share:\*\* messages\/\*\.json CHANGELOG\.md\. Other workers add to these too: add only your own entries \(keys, lines\), never edit or remove another's, and on a rebase conflict keep both sides' entries\.$/m);
+  assert.equal(out.entry.shares, 'messages/*.json CHANGELOG.md');
+  assert.doesNotMatch(JSON.parse(start(s, 'i18n-b', ['--dry-run']).stdout).brief, /Files you share/);
+  assert.equal(start(s, 'bad-share', ['--shares', 'the catalog']).code, 1);
+  assert.equal(start(s, 'i18n-c').code, 0);
+  const set = run(s, ['--scope', 'i18n-c', '--shares', 'messages/th.json']);
+  assert.equal(set.code, 0, set.stderr);
+  const w = workers(s).find((x) => x.name === 'i18n-c');
+  assert.equal(w.owns, 'api/refunds/**', '--shares alone keeps owns');
+  assert.equal(w.shares, 'messages/th.json');
+  assert.equal(run(s, ['--rebrief', 'i18n-c']).code, 0);
+  assert.match(readFileSync(join(s.data, 'briefs', 'i18n-c.md'), 'utf8'), /^\*\*Files you share:\*\* messages\/th\.json\./m);
+  // --shares is not read by --rebrief: refused, never silently dropped.
+  const re = run(s, ['--rebrief', 'i18n-c', '--shares', 'messages/en.json']);
+  assert.equal(re.code, 1);
+  assert.match(re.stderr, /--shares is read when a worker starts or is adopted, and by --scope/);
+  // --shares "" clears them and keeps owns.
+  assert.equal(run(s, ['--scope', 'i18n-c', '--shares', '']).code, 0);
+  const cleared = workers(s).find((x) => x.name === 'i18n-c');
+  assert.equal(cleared.shares, undefined);
+  assert.equal(cleared.owns, 'api/refunds/**');
+});
+
+// --owns gave a feature's folders and missed two of its tests kept in another folder (2026-11-17): the start and
+// --scope name them, and never widen owns themselves.
+test('tests of owned files outside --owns are named at the start and on --scope, never owned by it', () => {
+  const s = setup();
+  for (const f of ['src/app/orders/refunds-tab.tsx', 'src/app/orders/returns-tab.tsx', 'src/app/orders/summary.tsx', 'tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx', 'tests/app/other.test.tsx', 'src/app/orders/summary.test.tsx']) {
+    mkdirSync(dirname(join(s.repo, f)), { recursive: true });
+    writeFileSync(join(s.repo, f), 'x\n');
+  }
+  gitIn(s.repo, 'add', '.');
+  gitIn(s.repo, 'commit', '-qm', 'app');
+  const dry = start(s, 'ord-a', ['--owns', 'src/app/orders/**', '--dry-run']);
+  assert.equal(dry.code, 0, dry.stderr);
+  const out = JSON.parse(dry.stdout);
+  assert.deepEqual(out.unownedTests, ['tests/app/refunds-tab.test.tsx', 'tests/app/returns-tab.spec.tsx']);
+  assert.equal(out.entry.owns, 'src/app/orders/**', 'owns is never widened');
+  const started = start(s, 'ord-b', ['--owns', 'src/app/orders/**']);
+  assert.equal(started.code, 0, started.stderr);
+  assert.match(started.stdout, /Tests of owned files not owned: tests\/app\/refunds-tab\.test\.tsx, tests\/app\/returns-tab\.spec\.tsx; widen with --scope\./);
+  const narrowed = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/refunds-tab.test.tsx']);
+  assert.match(narrowed.stdout, /Tests of owned files not owned: tests\/app\/returns-tab\.spec\.tsx; widen/);
+  const widened = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/**']);
+  assert.doesNotMatch(widened.stdout, /Tests of owned files not owned/);
 });

@@ -32,6 +32,7 @@ import type { Request } from './lib/requests'
 import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/live'
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
+import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { delivered, ENVELOPE, ended, holds, mayBeShell, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn } from './lib/wake'
@@ -78,7 +79,7 @@ type Card =
   | { stem: string; error: string }
 type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
 // kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
-type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; thread?: string; started?: string; reported?: string }
+type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; shares?: string; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
@@ -534,7 +535,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
     }
   })
-  const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, w.owns, absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
+  const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, scopeGlobs(w), absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
   const problems = [typeof reg === 'string' ? reg : '', live.error ?? ''].filter(Boolean)
   return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length }
 }

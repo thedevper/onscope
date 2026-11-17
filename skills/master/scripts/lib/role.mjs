@@ -62,7 +62,7 @@ export function readRole({ id, dir, version, file, also = [] }) {
   if (!file || typeof file !== 'object' || Array.isArray(file)) throw new Error(`${ROLE_FILE} of ${id} is not a JSON object`);
   const plugin = id.split('@')[0];
   const notes = also.map((other) => `${other} declares the role ${file.role} too: ${id} was read`);
-  const out = { role: file.role, plugin, version, notes };
+  const out = { role: file.role, id, plugin, version, notes };
   for (const key of Object.keys(file)) {
     if (key === 'role' || key.startsWith('$')) continue;
     if (!Object.hasOwn(POINTS, key)) {

@@ -4,20 +4,10 @@
 // files" line to threads, compare against that line instead.
 import type { EngineInterface } from 'claude-code'
 
+import { globsOf, ownsMatcher } from '../../skills/master/scripts/lib/globs.mjs'
 import { sessionSlug } from './threads'
 
 type Fs = Pick<EngineInterface, 'fs'>
-
-// The --owns glob rule of skills/master/scripts/worker.mjs (ownsMatcher), kept identical:
-// **/ any folders or none, ** anything, * a name part, ? one character; comma or space separated.
-const GLOB: Record<string, string> = { '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]' }
-export function ownsMatcher(owns: string): (path: string) => boolean {
-  const res = owns
-    .split(/[\s,]+/)
-    .filter(Boolean)
-    .map(g => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/|\*\*|\*|\?/g, m => GLOB[m] ?? m)}$`))
-  return f => res.some(re => re.test(f))
-}
 
 type Read = { name: string; mtimeMs: number; size: number; edits: string[]; stop: string }
 const cache = new Map<string, Read>()
@@ -74,16 +64,12 @@ export async function journalTimes($: Fs, root: string): Promise<Map<string, num
 
 export type Scope = { name: string; owns: boolean; edited: number; inside: number; outside: string[] }
 
-// owns as workers.json holds it may mix globs with prose: "/abs/shop/** (new repo only)", "blog
-// repo". Only a token with a slash, a wildcard or a file extension names files; prose is skipped, and owns with no such
-// token counts as none (owner 2026-11-02: the strip read every worker as outside).
-const pathy = (t: string) => (/[/*?]/.test(t) || /\.[A-Za-z0-9]+$/.test(t)) && !/^\(|\)$/.test(t)
 
 // One worker's standing: how many edited files fall inside its owns. An absolute glob is matched
 // against the edited path as recorded; a relative one against the path inside the clone. A path
 // outside is shown relative to the clone when it is inside it, else whole.
 export function scopeOf(name: string, owns: string | null | undefined, clone: string | undefined, edits: string[]): Scope {
-  const globs = (owns ?? '').split(/[\s,]+/).filter(pathy).join(' ')
+  const globs = globsOf(owns)
   if (!globs) return { name, owns: false, edited: edits.length, inside: 0, outside: [] }
   const match = ownsMatcher(globs)
   const outside: string[] = []

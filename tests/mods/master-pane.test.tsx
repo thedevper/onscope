@@ -2313,6 +2313,23 @@ test('ON SCOPE strip: files each worker edited against its owns, with what is le
   }
 })
 
+// A file several workers add to (--shares, a locale catalog) is inside each one's scope (2026-11-17).
+test('ON SCOPE strip: an edit to a file the worker shares counts as inside', async ($, on) => {
+  world(on, {
+    ...workers([{ name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', shares: 'messages/*.json', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/messages/th.json`]),
+  })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
+  // The head counts workers: one worker with edits, all of them inside.
+  expect(strip).toMatch(/ON SCOPE1\/1/)
+  expect(strip).toMatch(/ทุก worker อยู่ใน owns/)
+  expect(strip).not.toMatch(/นอก owns/)
+  await ui.unmount()
+})
+
 test('desktop draws two Svg quota rings; the terminal keeps text meters', async ($, on) => {
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)
