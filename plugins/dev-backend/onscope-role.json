@@ -18,13 +18,15 @@
   "review": {
     "v": 1,
     "questions": [
-      "Authorization: does every new or changed endpoint, resolver or RPC authenticate the caller (401) and check the caller's right to the specific row or tenant before reading or writing it (403 or 404), denying by default, with a test that another user's row is refused?",
+      "Authorization: does every new or changed endpoint, resolver or RPC authenticate the caller (401), verifying a token's signature, algorithm, expiry, issuer and audience rather than only decoding it, and check the caller's right to the specific row or tenant before reading or writing it (403 or 404), denying by default, with a test that another user's row is refused?",
       "Input at the boundary: is every input (path, query, body, headers, job arguments) parsed with a schema before use, with size limits, only allow-listed fields bound to the model, and bad input refused with 400 or 422 naming the field?",
       "Queries: is there no N+1 (related rows loaded with a join or one query per relation, not one per row), no unbounded query (every list has a LIMIT and a maximum page size), and no SQL built from strings?",
-      "Migration safety: on a table that may be large, does each migration avoid a long ACCESS EXCLUSIVE lock (nullable or constant-default columns, CONCURRENTLY indexes, NOT VALID then VALIDATE, a lock_timeout, expand-contract for a rename or type change), and does it have a down step or say forward-only with the reason?",
+      "Migration safety: on a table that may be large, does each migration avoid a long ACCESS EXCLUSIVE lock (nullable or constant-default columns, CONCURRENTLY indexes, NOT VALID then VALIDATE, for NOT NULL too on PostgreSQL 18+, a lock_timeout retried rather than raised, expand-contract for a rename), leave every deployed migration unedited, and have a down step or say forward-only with the reason?",
       "Contract: is the contract file (OpenAPI, GraphQL schema or .proto) changed with the code, and does every response use the contract's error shape and status codes by meaning, with no stack trace, SQL text or internal id leaking?",
-      "Logs and secrets: are passwords, tokens, keys, connection strings and personal data never logged or returned, and every secret read at runtime, never from code or a committed file?",
-      "Breaking changes: does any change remove, rename or retype a field, endpoint or status a client uses, or add a required input? If so, is it a new version beside the old one, which keeps working?"
+      "Logs and secrets: are passwords, tokens, keys, connection strings and personal data never logged or returned, and every secret read at runtime, never from code or a committed file, with startup failing when a required secret or setting is missing rather than falling back to a default?",
+      "Breaking changes: does any change remove, rename or retype a field, endpoint or status a client uses, or add a required input? If so, is it a new version beside the old one, which keeps working?",
+      "Running twice: can each write that a retry, a double click, a redelivered webhook or a second instance repeats run twice safely (an idempotency key claimed atomically and scoped to the caller, a unique constraint or a lock), with a test that sends the same request concurrently?",
+      "Webhooks: does each receiver verify the signature over the raw body with a replay window before it parses anything, dedupe on the event id, and have tests for a bad signature, a stale timestamp and a duplicate event?"
     ]
   },
   "recommend": { "v": 1, "catalog": "recommend.json" }

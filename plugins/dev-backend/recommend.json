@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "dev-backend's recommend catalog, read by onscope's recommend skill while dev-backend is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged.",
+  "note": "dev-backend's recommend catalog, read by onscope's recommend skill while dev-backend is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json; these entries moved from it in onscope 0.4.0 with every field unchanged. Added 2026-11-17 from the dev-backend prior-art survey: supabase-postgres, supabase, addy-api-security, pg-aiguide, stripe-best-practices. ECC's api-design and postgres-patterns (in ecc-backend) stay, but dev-backend's steps win where they differ (a global ALTER SYSTEM timeout, no uuidv7, a custom error envelope). Left out on purpose: wshobson's sql-migrations example (its backfill matches no rows), trailofbits skills (CC-BY-SA, outside this catalog's licences), apisec-inc and ahujakush skills (too new or little used), and database MCPs (not an install shape here; never Neon's against production).",
   "items": [
     {
       "name": "golang-samber",
@@ -49,6 +49,65 @@
       "install": { "skills": ["skills/api-design", "skills/database-migrations", "skills/postgres-patterns"] },
       "triggers": { "packages": ["pg", "postgres", "prisma", "drizzle-orm", "@neondatabase/serverless", "express", "fastify"], "topics": ["REST endpoint", "migration", "Postgres", "index", "schema"] },
       "why": "Backend work: endpoints, schema changes and queries are hard to undo later."
+    },
+    {
+      "name": "supabase-postgres",
+      "for": "Postgres performance and security rules from Supabase: indexes, RLS, connections, locking",
+      "source": "https://github.com/supabase/agent-skills",
+      "ref": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/supabase/agent-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/supabase-postgres-best-practices"] },
+      "triggers": { "packages": ["pg", "postgres", "@neondatabase/serverless", "@supabase/supabase-js"], "topics": ["Postgres", "index", "RLS", "slow query"] },
+      "why": "Ranked Postgres rules with examples; its uuidv7 rule is out of date, and dev-backend's steps win where they differ."
+    },
+    {
+      "name": "supabase",
+      "for": "Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients",
+      "source": "https://github.com/supabase/agent-skills",
+      "ref": "c9be0e931b7930f7d02126d04774d904c381e7d7",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/supabase/agent-skills: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/supabase"] },
+      "triggers": { "packages": ["@supabase/supabase-js", "@supabase/ssr"], "topics": ["Supabase", "RLS", "Edge Function"] },
+      "why": "Only for a Supabase project: its own vendor's rules for Auth, RLS and the clients."
+    },
+    {
+      "name": "addy-api-security",
+      "for": "Interface design and security hardening checklists for a service",
+      "source": "https://github.com/addyosmani/agent-skills",
+      "ref": "39b723ceebf81474d0557c1fecd01eddab585563",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/addyosmani/agent-skills: MIT",
+      "scope": "user",
+      "install": { "skills": ["skills/api-and-interface-design", "skills/security-and-hardening"] },
+      "triggers": { "packages": ["express", "fastify", "hono", "@nestjs/core"], "topics": ["API design", "contract", "security hardening"] },
+      "why": "A second view on contracts and hardening; dev-backend's steps win where they differ."
+    },
+    {
+      "name": "pg-aiguide",
+      "for": "Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP",
+      "source": "https://github.com/timescale/pg-aiguide",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/timescale/pg-aiguide: Apache-2.0",
+      "scope": "user",
+      "install": { "marketplace": "timescale/pg-aiguide", "plugin": "pg@aiguide" },
+      "triggers": { "packages": ["pg", "postgres", "@neondatabase/serverless"], "topics": ["Postgres", "PostgreSQL version"] },
+      "why": "Docs for the exact Postgres version; the MCP is hosted by TigerData, and its NOT NULL NOT VALID example is wrong for 18."
+    },
+    {
+      "name": "stripe-best-practices",
+      "for": "Stripe's own rules for payments, webhooks and API versions",
+      "source": "https://github.com/stripe/ai",
+      "ref": "2f0d00c931e70c145f1033113aefde677ab15f87",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/stripe/ai: MIT",
+      "scope": "project",
+      "install": { "skills": ["skills/stripe-best-practices"] },
+      "triggers": { "packages": ["stripe"], "topics": ["Stripe", "payment", "webhook"] },
+      "why": "Only for Stripe work: the vendor's own payment and webhook rules."
     }
   ]
 }

@@ -103,6 +103,11 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [golang-eduardo](https://github.com/eduardo-sl/go-agent-skills) (MIT, everywhere, with the dev-backend role): Go error handling and observability (go-error-handling, go-observability).
 - [ecc-go](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): Idiomatic Go structure and conventions (golang-patterns).
 - [ecc-backend](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-backend role): REST API design, safe database migrations and Postgres patterns.
+- [supabase-postgres](https://github.com/supabase/agent-skills) (MIT, per project, with the dev-backend role): Postgres performance and security rules from Supabase: indexes, RLS, connections, locking.
+- [supabase](https://github.com/supabase/agent-skills) (MIT, per project, with the dev-backend role): Supabase products: Auth, RLS, Storage, Edge Functions and the supabase-js and ssr clients.
+- [addy-api-security](https://github.com/addyosmani/agent-skills) (MIT, everywhere, with the dev-backend role): Interface design and security hardening checklists for a service.
+- [pg-aiguide](https://github.com/timescale/pg-aiguide) (Apache-2.0, everywhere, with the dev-backend role): Searchable PostgreSQL docs by version, plus Postgres skills, through an MCP.
+- [stripe-best-practices](https://github.com/stripe/ai) (MIT, per project, with the dev-backend role): Stripe's own rules for payments, webhooks and API versions.
 - [ecc-terminal-ops](https://github.com/affaan-m/ECC) (MIT, everywhere, with the dev-ops role): Running commands and fixing CI failures with proof of what ran.
 - [terraform-skill](https://github.com/antonbabenko/terraform-skill) (Apache-2.0, per project, with the dev-ops role): Terraform and OpenTofu module, testing, CI and security practice, read before writing or reviewing IaC.
 - [aws-core](https://github.com/aws/agent-toolkit-for-aws) (Apache-2.0, per project, with the dev-ops role): AWS docs, IaC authoring and read-only account views from AWS's own agent toolkit.
