@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { frontMatter, parseBug, parseRequirements } from '../../plugins/qa-web/scripts/lib/formats.mjs';
-import { compose, count, flatten, replayed, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
+import { compose, count, flatten, openBugFailure, replayed, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
 import { findPreview, localTarget, playwrightAtLeast, playwrightCli, repoConfig } from '../../plugins/qa-web/scripts/lib/target.mjs';
 import { run, tempDir } from '../helpers.mjs';
 
@@ -136,6 +136,13 @@ test('flatten: layers from the project and title, a missing first screenshot cou
   assert.deepEqual(t.map((x) => [x.layer, x.status]), [['regression', 'passed'], ['regression', 'failed'], ['screenshot', 'baseline'], ['screenshot', 'failed'], ['accessibility', 'flaky'], ['layout', 'skipped']]);
   assert.equal(t[1].error.startsWith('Error: nope'), true);
   assert.deepEqual(t[3].images, [{ name: 'home-diff.png', path: '/repo/.qa-web/r/home-diff.png' }]);
+  // The trace is kept apart from the pictures: it is read, not attached.
+  assert.equal(t[3].trace, '/repo/t.zip');
+  assert.equal('trace' in t[1], false);
+  // The page-error check is a layer of its own, by its title.
+  const errors = flatten({ suites: [{ file: 'qa/qa-web-ui.spec.mjs', specs: [result('qa-web-desktop', 'errors /book', 'unexpected', 'uncaught script errors on /book')] }] });
+  assert.deepEqual(errors.map((x) => [x.layer, x.status]), [['errors', 'failed']]);
+  assert.match(compose({ run: { kind: 'local' }, tests: errors, criteria: [], bugs: [], root: '/repo' }).body, /\| UI: no script errors \| 1 fail \|/);
   assert.deepEqual(flatten({}), []);
 });
 
@@ -188,6 +195,12 @@ test('compose: headline, layer table, bugs by severity, failing checks with pict
   assert.deepEqual(clean.attach, []);
   assert.match(compose({ run: { kind: 'local' }, tests: [], criteria: [], bugs: bugs.slice(0, 1), root: '/repo' }).body, /^## qa-web: ❌ 1 open bug \(/);
   assert.equal(compose({ run: { kind: 'local' }, tests: flatten(RESULTS), criteria: [], bugs, root: '/repo', maxImages: 1 }).attach.length, 1);
+  // A bug's video is attached and named under its bug, never linked (gh puts an unlinked file at the end, as a player).
+  const filmed = compose({ run: { kind: 'local' }, tests: [], criteria: [], bugs: [bug('BUG-4', 'high', { screenshots: ['qa/bugs/BUG-4-1.png'], video: 'qa/bugs/BUG-4.webm' })], root: '/repo' });
+  assert.deepEqual(filmed.attach, ['qa/bugs/BUG-4-1.png', 'qa/bugs/BUG-4.webm']);
+  assert.match(filmed.body, /!\[BUG-4 screenshot\]\(\.\/qa\/bugs\/BUG-4-1\.png\)\n\nVideo: `BUG-4\.webm`, at the end of this comment\./);
+  assert.doesNotMatch(filmed.body, /\]\(\.\/qa\/bugs\/BUG-4\.webm\)/);
+  assert.doesNotMatch(compose({ run: { kind: 'local' }, tests: [], criteria: [], bugs: [bug('BUG-4', 'high', { video: 'qa/bugs/BUG-4.webm' })], root: '/repo', exists: () => false }).body, /Video:/, 'no line for a video not on disk');
   // A screenshot named but not on disk is left out and listed: one missing --attach file stops gh posting at all.
   const gone = compose({ run: { kind: 'local' }, tests: flatten(RESULTS), criteria: [], bugs, root: '/repo', exists: (p) => !/BUG-2-1/.test(p) });
   assert.deepEqual([gone.attach, gone.missing], [['.qa-web/r/home-diff.png'], ['qa/bugs/BUG-2-1.png']]);
@@ -308,6 +321,10 @@ test('CLI bugs: a report whose test: file is not in the tree is refused; each re
   const out = cli(dir, 'bugs').json.bugs[1];
   assert.match(out.problems.join(), /test "\.\.\/elsewhere\.spec\.ts" must be a path inside the repo/);
   assert.equal(out.rerun, undefined, 'no rerun line for a test path that was refused');
+  for (const [video, ok] of [['qa/bugs/BUG-2.webm', true], ['qa/bugs/BUG-2.MP4', true], ['qa/bugs/BUG-2.gif', false], ['../BUG-2.webm', false], ['[a.webm, b.webm]', false]]) {
+    writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('status: open', `status: open\nvideo: ${video}`));
+    assert.equal(/video must be one \.webm or \.mp4 file inside the repo/.test(cli(dir, 'bugs').json.bugs[1].problems.join()), !ok, `video: ${video}`);
+  }
   for (const bad of ['.', 'e2e', '[e2e/booking.spec.ts]']) {
     writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('test: e2e/booking.spec.ts', `test: ${bad}`));
     assert.notDeepEqual(cli(dir, 'bugs').json.bugs[1].problems, [], `test: ${bad} is no test file`);
@@ -315,4 +332,15 @@ test('CLI bugs: a report whose test: file is not in the tree is refused; each re
   // A fixed or wontfix report may have had its test renamed or dropped since: only an open one must stand on it.
   writeFileSync(join(dir, 'qa', 'bugs', 'BUG-2-out.md'), sample.replace('id: BUG-1', 'id: BUG-2').replace('status: open', 'status: fixed').replace('test: e2e/booking.spec.ts', 'test: e2e/renamed.spec.ts'));
   assert.deepEqual(cli(dir, 'bugs').json.bugs[1].problems, []);
+});
+
+test('openBugFailure: only an open bug\'s own test failing at its check is that bug; the run lists a trace for every other failure', () => {
+  const t = (failedAt, file = 'qa/bugs/BUG-1.qa.ts', layer = 'bugs') => ({ layer, failedAt, file });
+  const bug = (status) => [{ meta: { status, test: 'qa/bugs/BUG-1.qa.ts' } }];
+  assert.equal(openBugFailure(t('check'), bug('open')), true);
+  assert.equal(openBugFailure(t('check'), bug('fixed')), false, 'a fixed bug failing again is the bug back');
+  assert.equal(openBugFailure(t('before-check'), bug('open')), false, 'failing before its check is a setup fault');
+  assert.equal(openBugFailure(t('check', 'qa/bugs/BUG-2.qa.ts'), bug('open')), false, 'another file');
+  assert.equal(openBugFailure(t('check', 'qa/bugs/BUG-1.qa.ts', 'regression'), bug('open')), false, 'not the bug run');
+  assert.equal(openBugFailure(t('check'), []), false);
 });

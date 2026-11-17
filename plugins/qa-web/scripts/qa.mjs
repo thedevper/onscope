@@ -7,7 +7,7 @@
 //   qa.mjs target [--pr N | --preview URL]           where QA runs: preview deploy, else the local dev server
 //   qa.mjs run [--pr N | --preview URL] [--accept-ui | --rebaseline]
 //                                                    run the repo's Playwright suite plus the UI checks, then the bug tests
-//   qa.mjs bug-test <file>…                          run bug regression tests alone (an explorer's check)
+//   qa.mjs bug-test <file>… [--repeat-each N]        run bug regression tests alone (an explorer's check); N times each
 //   qa.mjs report [--pr N]                           write .qa-web/comment.md; print it and the images to attach
 // Every command prints JSON on stdout. A failing check is a finding, never an error: run exits 0 when Playwright ran.
 import { spawnSync } from 'node:child_process';
@@ -16,26 +16,29 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { addHistory, parseHistory, compose, count, flatten, historyEntry, platforms, replayed } from './lib/report.mjs';
+import { addHistory, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed } from './lib/report.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { positionals, values: opt } = parseArgs({
   allowPositionals: true,
-  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' }, rebaseline: { type: 'boolean' }, refresh: { type: 'boolean' } },
+  options: { root: { type: 'string' }, file: { type: 'string' }, dir: { type: 'string' }, pr: { type: 'string' }, preview: { type: 'string' }, 'accept-ui': { type: 'boolean' }, rebaseline: { type: 'boolean' }, refresh: { type: 'boolean' }, 'repeat-each': { type: 'string' } },
 });
 const root = resolve(opt.root ?? process.cwd());
 const out = join(root, '.qa-web');
 const print = (v) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
 const fail = (code, message, extra = {}) => { print({ ok: false, message, ...extra }); process.exit(code); };
+// --repeat-each belongs to bug-test; anywhere else it would be taken and do nothing.
+if (opt['repeat-each'] !== undefined && positionals[0] !== 'bug-test') fail(1, '--repeat-each is for bug-test only: qa.mjs bug-test <file>… --repeat-each N');
 const today = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD, the local date an explorer writes
 
 const CONFIG = 'playwright.qa-web.config.mjs';
 const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
 // The generated files carry a version on their first line; an older one lacks what this qa-web passes to it.
 const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
-// Each file's own version: the UI spec went to 3 with the optional performance and security layers.
-const CURRENT = { [CONFIG]: 2, [UI_SPEC]: 3 };
+// Each file's own version: the UI spec went to 3 with the optional performance and security layers, and to 4 with the
+// page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance; the config to 3 with traces.
+const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 4 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 const historyFile = join(out, 'history.jsonl');
 // The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.
@@ -45,10 +48,16 @@ function requirements() {
   const file = reqFile;
   if (!existsSync(file)) fail(2, `no requirements file at ${file}: ask the user for the requirements and acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
   const { data, problems } = parseRequirements(readFileSync(file, 'utf8'));
+  // Checked here, not in formats.mjs (kept byte-equal with dev-web's copy): the share of a screenshot's pixels that may
+  // differ. Above a tenth, a real change to a page would pass unseen.
+  const tol = data.meta?.['ui-tolerance'];
+  if (tol !== undefined && !(/^(0|0?\.\d+)$/.test(String(tol)) && Number(tol) <= 0.1)) problems.push(`ui-tolerance "${tol}" must be a share of the pixels from 0 to 0.1, such as 0.01`);
   // checks: what a test names in its title and QA tracks one by one, the criteria and the role matrix's cells.
   return { file, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
 
+// formats.mjs's rule for paths in a report (kept byte-equal with dev-web's copy, so not exported from there).
+const inRepo = (p) => typeof p === 'string' && p !== '' && !/^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(p);
 function bugs() {
   const dir = resolve(root, opt.dir ?? 'qa/bugs');
   if (!existsSync(dir)) return [];
@@ -65,10 +74,12 @@ function bugs() {
     const t = data.meta.test;
     if (t !== undefined && typeof t !== 'string') problems.push('test must be one path, such as qa/bugs/BUG-3-no-phone.qa.ts');
     else if (typeof t === 'string') {
-      // formats.mjs's rule for paths in a report (kept byte-equal with dev-web's copy, so not exported from there).
-      if (!t || /^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(t)) problems.push(`test "${t}" must be a path inside the repo, such as qa/bugs/BUG-3-no-phone.qa.ts`);
+      if (!inRepo(t)) problems.push(`test "${t}" must be a path inside the repo, such as qa/bugs/BUG-3-no-phone.qa.ts`);
       else if (data.meta.status === 'open' && (!existsSync(join(root, t)) || !statSync(join(root, t)).isFile())) problems.push(`test ${t} does not exist: write the regression test (formats.md) before the report, or fix the path`);
     }
+    // A video is uploaded with the PR comment like a screenshot: one .webm or .mp4 file inside the repo.
+    const v = data.meta.video;
+    if (v !== undefined && !(inRepo(v) && /\.(webm|mp4)$/i.test(v))) problems.push('video must be one .webm or .mp4 file inside the repo, such as qa/bugs/BUG-3.webm');
     return { file: join(dir, f), ...data, problems };
   });
 }
@@ -146,6 +157,7 @@ const settings = (meta, layers = {}) => ({
   values: meta.values && join(root, meta.values),
   mask: meta.mask && [].concat(meta.mask),
   clock: meta.clock,
+  ...(meta['ui-tolerance'] !== undefined && { uiTolerance: Number(meta['ui-tolerance']) }),
   bugTests: meta['bug-tests'] ?? 'own',
   serverFile: join(out, 'server.json'),
   layers: Object.fromEntries(Object.entries(layers).map(([k, v]) => [k, v.on])),
@@ -241,7 +253,8 @@ function run() {
 
   // A new bug's test that passes in the full bug run, or fails there before its check step, is run again alone: if it
   // then fails at its check, it depends on data the other bug tests changed.
-  const fresh = bugs().filter((b) => !b.problems.length && b.meta.status === 'open' && b.meta.test && (b.meta.found === today() || (where.pr && String(b.meta.pr) === String(where.pr))));
+  const known = bugs().filter((b) => !b.problems.length);
+  const fresh = known.filter((b) => b.meta.status === 'open' && b.meta.test && (b.meta.found === today() || (where.pr && String(b.meta.pr) === String(where.pr))));
   const how = (t) => (!t ? 'not run' : t.status === 'passed' ? 'passes' : t.status !== 'failed' ? t.status : t.failedAt === 'check' ? 'fails at its check' : 'fails before its check');
   const odd = !bugRun ? [] : fresh.flatMap((b) => {
     const off = bugRun.tests.find((t) => t.file === b.meta.test && (t.status === 'passed' || (t.status === 'failed' && t.failedAt !== 'check')));
@@ -275,7 +288,10 @@ function run() {
   const hint = ctx.meta.test || ctx.meta['env-file'] ? null : scriptHint(root);
   // The explorer checks by hand only what the suite did not replay (replayed.none), what failed (replayed.failing),
   // and what is new or changed since.
-  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(hint && { notes: [hint] }) };
+  // Each failed test's trace, to read before calling it a bug or a flake (an open bug's test failing at its check is
+  // that bug, already reported).
+  const traces = all.filter((t) => t.status === 'failed' && t.trace && !openBugFailure(t, known)).map(({ title, project, trace }) => ({ title, project, trace }));
+  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(traces.length && { traces }), ...(hint && { notes: [hint] }) };
 }
 
 // An explorer's check of the tests it wrote, alone: each test's status and whether it failed at its check step. A
@@ -286,6 +302,9 @@ function bugTest() {
   const real = (p) => (existsSync(p) ? realpathSync(p) : p);
   const files = positionals.slice(1).map((f) => relative(real(root), real(resolve(root, f))) || f);
   if (!files.length) fail(1, 'usage: qa.mjs bug-test <test file>…');
+  // --repeat-each: a new test passes (or fails at its check) every time before it is kept, not only twice.
+  const n = opt['repeat-each'];
+  if (n !== undefined && !/^([1-9]|1\d|20)$/.test(n)) fail(1, `--repeat-each takes a count from 1 to 20, got "${n}"`);
   const ctx = prepare();
   // A bug's test runs in the bug run; a kept check (a criterion's spec in the repo's suite) in the main run, where it
   // must pass. expected-fail bug tests live in the repo's suite, so everything runs in the main run there.
@@ -301,10 +320,19 @@ function bugTest() {
   const name = `bug-test-${process.pid}`;
   const own = [`${name}.json`, `${name}-server.json`, name].map((f) => join(out, f));
   process.on('exit', () => { for (const f of own) rmSync(f, { recursive: true, force: true }); });
-  const r = playwright(ctx, { phase, name, args: files, serverFile: own[1] });
+  const r = playwright(ctx, { phase, name, args: [...files, ...(n ? ['--repeat-each', n] : [])], serverFile: own[1] });
   // The sign-in the tests depend on runs too; it is not one of them (a failure there shows as their skip).
   const signIn = [ctx.meta.auth, 'qa-web-auth'];
-  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n') })) };
+  // A failed test's trace is copied out of this call's output folder, which goes when the call ends, to read after.
+  let kept = 0;
+  const keep = (trace) => {
+    if (!existsSync(trace)) return undefined;
+    const to = join(out, 'traces', `${name}-${++kept}.zip`);
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(trace, to);
+    return relative(root, to);
+  };
+  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error, trace }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n'), ...(status === 'failed' && trace && { trace: keep(trace) }) })) };
 }
 
 function report() {

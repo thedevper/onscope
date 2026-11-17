@@ -1,9 +1,10 @@
-// qa-web UI spec 3. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
+// qa-web UI spec 4. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
 // pictures are the last good version every run is compared with, one set per OS (Playwright adds the platform to
 // each name). It runs once per screen size (projects qa-web-desktop and qa-web-mobile). The pages, masks, clock and
 // page values come from the requirements front matter (formats.md); content marked data-qa-web-mask is masked too.
 // Two layers run only when qa.mjs turns them on (QA_WEB_SETTINGS layers): performance when the repo has Lighthouse,
-// a passive security look when the site is served over https.
+// a passive security look when the site is served over https. Why each check is done this way: the qa-web skill's
+// references/research.md.
 import { chromium, expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -28,6 +29,26 @@ function fill(path) {
   });
 }
 
+// Ready for a picture or a scan: web fonts loaded, the images that are not lazy done, nothing marked aria-busy, and the
+// page no longer changing for half a second (a list a script renders once its data arrives). Playwright discourages
+// waiting for network idle (a page that polls never gets there); each wait is capped, and the screenshot itself waits
+// for two pictures in a row to match.
+async function settle(page) {
+  await page.evaluate(() => Promise.race([
+    Promise.all([document.fonts?.ready, ...[...document.images].filter((i) => !i.complete && i.loading !== 'lazy')
+      .map((i) => new Promise((done) => { i.addEventListener('load', done, { once: true }); i.addEventListener('error', done, { once: true }); }))]),
+    new Promise((done) => setTimeout(done, 5000)),
+  ])).catch(() => {});
+  await page.locator('[aria-busy="true"]').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+  await page.evaluate(() => new Promise((done) => {
+    const watch = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(finish, 500); });
+    let quiet = setTimeout(finish, 500);
+    const cap = setTimeout(finish, 3000);
+    function finish() { watch.disconnect(); clearTimeout(quiet); clearTimeout(cap); done(); }
+    watch.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+  })).catch(() => {});
+}
+
 async function open(page, path) {
   if (qa.clock) { // dates the page prints in the browser stay put
     if (!page.clock) throw new Error('clock: in the requirements needs Playwright 1.45 or newer; this repo has an older one');
@@ -36,8 +57,7 @@ async function open(page, path) {
   const errors = [];
   page.on('response', (r) => { if (r.status() >= 500) errors.push(r); });
   const response = await page.goto(fill(path));
-  // A page that polls never goes idle: wait a little, never the whole test timeout.
-  await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
+  await settle(page);
   // The site's own server error is never a good picture: no baseline is written from it, and the report can tell it
   // apart. Another host's error (an analytics script) is not the site's.
   const origin = new URL(page.url()).origin;
@@ -100,6 +120,24 @@ async function securityFindings(page, response) {
   return found;
 }
 
+// The uncaught errors that are the site's own. One whose stack names only other hosts (an analytics or chat widget)
+// is not the site's, as with server errors. Two limits: a site that serves its own scripts from another host (a CDN)
+// has their errors left out too, and an error with no URL in its stack (a browser's bare "Script error." for a script
+// from another host) counts as the site's.
+const stackOrigins = (e) => [...String(e?.stack ?? '').matchAll(/https?:\/\/[^\s)'"]+/g)].map((m) => { try { return new URL(m[0]).origin; } catch { return null; } }).filter(Boolean);
+const siteErrors = (errors, origin) => errors.filter((e) => { const h = stackOrigins(e); return h.length === 0 || h.includes(origin); });
+
+// Lighthouse three times; a run that fails on its own (a slow start, a lost connection) leaves the others to judge,
+// and all three failing fails. The middle score is judged; with two runs, the lower.
+const scoreOf = (r) => Math.round((r.categories.performance.score ?? 0) * 100);
+async function middleRun(measure) {
+  const runs = [];
+  let lastError;
+  for (let i = 0; i < 3; i++) { try { runs.push(await measure()); } catch (e) { lastError = e; } }
+  if (!runs.length) throw lastError;
+  return { runs, lhr: [...runs].sort((a, b) => scoreOf(a) - scoreOf(b))[Math.floor((runs.length - 1) / 2)] };
+}
+
 // Masks from the requirements: a selector for every page, or "/page selector" for one page.
 const masks = (page, path) => [
   page.locator('[data-qa-web-mask]'),
@@ -126,18 +164,31 @@ function basicChecks() {
 for (const path of pages) {
   test(`screenshot ${path}`, async ({ page }) => {
     await open(page, path);
-    await expect(page).toHaveScreenshot(shot(path), { fullPage: true, animations: 'disabled', mask: masks(page, path) });
+    // ui-tolerance in the requirements: the share of pixels that may differ (anti-aliasing), else Playwright's 0.
+    await expect(page).toHaveScreenshot(shot(path), { fullPage: true, animations: 'disabled', mask: masks(page, path), ...(qa.uiTolerance !== undefined && { maxDiffPixelRatio: qa.uiTolerance }) });
   });
 
+  // The WCAG 2.0, 2.1 and 2.2 A and AA rules axe tags [R-a11y-1]; moderate findings and up fail, minor ones are left out
+  // [R-a11y-4]. An automated scan finds only part of what a person with a screen reader or a keyboard meets [R-a11y-2],
+  // so a pass here is no claim of conformance.
   test(`accessibility ${path}`, async ({ page }) => {
     await open(page, path);
     let axe = null;
     try { axe = (await import('@axe-core/playwright')).default; } catch {}
     const found = axe
-      ? (await new axe({ page }).withTags(['wcag2a', 'wcag2aa']).analyze()).violations
-        .filter((v) => ['serious', 'critical'].includes(v.impact)).map((v) => `${v.id}: ${v.help} (${v.nodes.length} on the page)`)
+      ? (await new axe({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa']).analyze()).violations
+        .filter((v) => ['moderate', 'serious', 'critical'].includes(v.impact)).map((v) => `${v.impact} ${v.id}: ${v.help} (${v.nodes.length} on the page)`)
       : await page.evaluate(basicChecks);
-    expect(found, `accessibility on ${path} (${axe ? 'axe, WCAG A and AA' : 'basic checks; add @axe-core/playwright for the full WCAG set'})`).toEqual([]);
+    expect(found, `accessibility on ${path} (${axe ? 'automated WCAG checks by axe, partial' : 'basic checks; add @axe-core/playwright for the automated WCAG rules'})`).toEqual([]);
+  });
+
+  // A script error nobody caught while the page loaded: something on it is broken, whatever the picture shows.
+  test(`errors ${path}`, async ({ page }) => {
+    const seen = [];
+    page.on('pageerror', (e) => seen.push(e));
+    await open(page, path);
+    const found = siteErrors(seen, new URL(page.url()).origin).map((e) => String(e?.message ?? e).split('\n')[0].slice(0, 200));
+    expect(found, `uncaught script errors on ${path}`).toEqual([]);
   });
 
   test(`layout ${path}`, async ({ page }) => {
@@ -146,14 +197,15 @@ for (const path of pages) {
     expect(wide, `the page on ${path} scrolls sideways by ${wide}px at this screen size`).toBeLessThanOrEqual(0);
   });
 
-  // Lighthouse's red band is under 50: a page there is slow for its users, whatever the machine.
+  // Lighthouse's red band is under 50: a page there is slow for its users, whatever the machine. One run varies from
+  // the next, so the page is measured three times and the middle run is judged.
   if (qa.layers?.performance) test(`performance ${path}`, async ({ page, isMobile }) => {
-    test.setTimeout(180_000);
+    test.setTimeout(480_000);
     await open(page, path);
-    const lhr = await lighthouse(page, isMobile);
-    const score = Math.round((lhr.categories.performance.score ?? 0) * 100);
+    const { runs, lhr } = await middleRun(() => lighthouse(page, isMobile));
+    const score = scoreOf(lhr);
     const metrics = ['largest-contentful-paint', 'total-blocking-time', 'cumulative-layout-shift'].map((id) => lhr.audits[id] && `${lhr.audits[id].title} ${lhr.audits[id].displayValue}`).filter(Boolean).join(', ');
-    test.info().annotations.push({ type: 'lighthouse', description: `${score} of 100 (${metrics})` });
+    test.info().annotations.push({ type: 'lighthouse', description: `${score} of 100, the middle of ${runs.map(scoreOf).join(', ')}${runs.length < 3 ? ` (${3 - runs.length} run failed)` : ''} (${metrics})` });
     expect(score, `Lighthouse performance on ${path} at this screen size is ${score} of 100 (${metrics}); under 50 is poor`).toBeGreaterThanOrEqual(50);
   });
 

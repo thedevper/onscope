@@ -11,14 +11,16 @@ It works alone. It needs no other plugin.
 | Regression e2e | The repo's own Playwright suite, with its own config, e2e folder and sign-in. |
 | Kept checks | Each hand check that passed for a criterion no test named yet, kept as a spec in the repo's suite (`e2e/ac1.2-<short>.spec.ts`), so the next run replays it and checks by hand only what is new or changed. |
 | Bug tests | One test per bug found, failing until the bug is fixed. By default in `qa/bugs/`, run by qa-web in a run of their own and never by the repo's suite or its CI; the requirements can put them in the repo's e2e folder instead (`bug-tests:`, with the CI risk in [formats.md](formats.md)). |
-| UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7), signed in when the requirements name a sign-in, with the requirements' masks and fixed clock. |
-| UI: accessibility | [axe](https://github.com/dequelabs/axe-core) WCAG A/AA checks when the repo installs `@axe-core/playwright`. Otherwise basic checks: images without alt text, form fields without a label, controls without a name, and a missing `lang`. |
+| UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7), signed in when the requirements name a sign-in, with the requirements' masks and fixed clock, once fonts and images have loaded. `ui-tolerance:` allows a small share of pixels to differ. |
+| UI: accessibility | Automated WCAG 2.0 to 2.2 A and AA checks by [axe](https://github.com/dequelabs/axe-core) when the repo installs `@axe-core/playwright`; a finding rated `moderate`, `serious` or `critical` fails, a `minor` one is left out. A UI spec written before version 4 checked only WCAG 2.0 and only `serious` and up, so after `qa.mjs init --refresh` a site can show findings the old spec let pass. Otherwise basic checks: images without alt text, form fields without a label, controls without a name, and a missing `lang`. Automated checks find only part of the faults; the exploratory agents check the rest by hand. |
 | UI: fits the screen | No page scrolls sideways, at either size. |
-| Performance (optional) | [Lighthouse](https://github.com/GoogleChrome/lighthouse)'s performance score per page and size, failing under 50, when the repo already installs `lighthouse`. qa-web never installs it. |
+| UI: no script errors | No page throws an uncaught script error from the site's own scripts while it loads. |
+| Performance (optional) | [Lighthouse](https://github.com/GoogleChrome/lighthouse)'s performance score per page and size, the middle of three runs, failing under 50, when the repo already installs `lighthouse`. qa-web never installs it. |
 | Security (optional) | A passive look at each page's response, against an https site only (a preview deploy): `nosniff`, framing refused, HSTS, and session-like cookies that are HttpOnly and Secure. Nothing beyond opening the page is sent. |
 | Roles | Each cell of the requirements' role table (`P1/staff`), allowed and refused alike, is a check of its own. |
 | Trend | The report compares the pass rate, flaky tests and checks with no test with the last run (`.qa-web/history.jsonl`). |
-| Exploratory QA | Agents drive the real site like a person, in parallel, write bug reports with screenshots and repro steps, and add a bug test for each bug. |
+| Exploratory QA | Agents drive the real site like a person, in parallel, guided by named test heuristics, write bug reports with screenshots (and a short video when a still cannot show it) and repro steps, and add a bug test for each bug. A test is repaired only in its locators and waits, never in what it checks. |
+| Bug judge | Critical bugs, and bugs only a person's eye can see, go to a second agent that sees only the report and tries to refute it. A refuted finding is written in `qa/not-bugs.md` so no later run raises it again. |
 | Review | The PR's title, description and commits, read against the requirements. |
 
 ## Where it runs
@@ -65,7 +67,9 @@ qa-web works alone. With onscope installed too, an onscope master can start a QA
 
 - [formats.md](formats.md): the requirements file (`qa/requirements.md`, with its optional run keys) and the bug report (`qa/bugs/BUG-<n>-<slug>.md`).
 - `skills/qa-web/SKILL.md`: the QA flow.
-- `agents/`: the exploratory tester and the requirements reviewer.
+- `agents/`: the exploratory tester, the bug judge and the requirements reviewer.
+- `skills/qa-web/references/`: the exploratory heuristics, and the dated research behind each practice taken from others.
+- [CREDITS.md](CREDITS.md): whose ideas qa-web uses.
 - `onscope-role.json`, `onscope-role.md`: the onscope role file and its rules, read only by onscope.
 - `scripts/qa.mjs`: the mechanical steps (`requirements`, `bugs`, `init`, `target`, `run`, `bug-test`, `report`). It uses only Node's standard library plus the repo's Playwright.
 

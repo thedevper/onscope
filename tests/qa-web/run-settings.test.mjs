@@ -199,6 +199,36 @@ test('the generated config: the sign-in brings its own setup and teardown to the
   assert.equal(existsSync(server), true);
 });
 
+test('bug-test hands Playwright --repeat-each and ui-tolerance, and keeps a failed test\'s trace after its own folder goes', () => {
+  const dir = tmp();
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  const front = readFileSync(join(dir, 'qa', 'requirements.md'), 'utf8');
+  // test: stands in for `playwright test`: it notes what it was given and fails one bug test with a trace.
+  writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', 'qa-web: 1\nui-tolerance: 0.05\ntest: node pw.mjs'));
+  writeFileSync(join(dir, 'pw.mjs'), `import { mkdirSync, writeFileSync } from 'node:fs';
+const qa = JSON.parse(process.env.QA_WEB_SETTINGS);
+writeFileSync('seen.json', JSON.stringify({ args: process.argv.slice(2), qa }));
+mkdirSync(qa.output, { recursive: true });
+writeFileSync(qa.output + '/trace.zip', 'TRACE');
+const test = { projectName: 'qa-web-bugs', status: 'unexpected', results: [{ error: { message: 'Error: expect failed' }, attachments: [{ name: 'trace', path: qa.output + '/trace.zip' }], steps: [] }] };
+writeFileSync(qa.results, JSON.stringify({ suites: [{ file: 'qa/bugs/x.qa.ts', specs: [{ title: 'BUG-1 x', tests: [test] }] }] }));
+`);
+  standIn(dir);
+  // A browser that starts, for the one launch qa-web makes before a run.
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'index.js'), "export const defineConfig = (c) => c; export const devices = {}; export const chromium = { launch: async () => ({ close: async () => {} }) };\n");
+  assert.equal(cli(dir, 'init').code, 0);
+  const r = cli(dir, 'bug-test', 'qa/bugs/x.qa.ts', '--repeat-each', '3', '--preview', 'https://example.test');
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  const seen = JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8'));
+  assert.deepEqual(seen.args.slice(-3), ['qa/bugs/x.qa.ts', '--repeat-each', '3']);
+  assert.equal(seen.qa.uiTolerance, 0.05);
+  const [t] = r.json.tests;
+  assert.equal(t.status, 'failed');
+  assert.match(t.trace, /^\.qa-web[/\\]traces[/\\]bug-test-\d+-1\.zip$/);
+  assert.equal(readFileSync(join(dir, t.trace), 'utf8'), 'TRACE', 'the copy is still there after the call\'s own folder is removed');
+  assert.equal(existsSync(seen.qa.output), false);
+});
+
 test('CLI: --rebaseline only after a provisional run and never with --accept-ui; an older generated config is refused; bug-test needs files', () => {
   const dir = tmp();
   cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
@@ -207,11 +237,20 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   assert.equal(re.code, 1);
   assert.match(re.json.message, /no provisional baselines here/);
   assert.match(cli(dir, 'bug-test').json.message, /usage: qa\.mjs bug-test/);
+  assert.match(cli(dir, 'run', '--repeat-each', '3').json.message, /--repeat-each is for bug-test only/);
+  for (const n of ['0', '21', 'three', '1.5']) assert.match(cli(dir, 'bug-test', 'qa/bugs/x.qa.ts', '--repeat-each', n).json.message, /--repeat-each takes a count from 1 to 20/);
+  // A screenshot tolerance is a small share of the pixels: above a tenth a changed page would pass.
+  const front = readFileSync(join(dir, 'qa', 'requirements.md'), 'utf8');
+  for (const [tol, ok] of [['0.01', true], ['0', true], ['0.1', true], ['.05', true], ['0.2', false], ['1', false], ['1%', false]]) {
+    writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', `qa-web: 1\nui-tolerance: ${tol}`));
+    assert.equal(/ui-tolerance \S+ must be a share of the pixels from 0 to 0\.1/.test(JSON.stringify(cli(dir, 'requirements').json.problems)), !ok, `ui-tolerance: ${tol}`);
+  }
+  writeFileSync(join(dir, 'qa', 'requirements.md'), front);
   standIn(dir);
   writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// written by an older qa-web\nexport default {};\n');
   const old = cli(dir, 'run');
   assert.equal(old.code, 1);
-  assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 2\)/);
+  assert.match(old.json.message, /playwright\.qa-web\.config\.mjs was written by an older qa-web \(version 1; this one writes 3\)/);
   // A real project's version 1 config had a sign-in project and a bug project added by hand: the refusal names the
   // front matter keys that replace them and the one command that refreshes the file, keeping the old one to read.
   for (const want of [/qa\.mjs init --refresh/, /auth:/, /storage-state:/, /bug-tests:/]) assert.match(old.json.message, want);
@@ -219,16 +258,16 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   assert.match(cli(dir, 'run', '--refresh').json.message, /older qa-web/);
   const refreshed = cli(dir, 'init', '--refresh');
   assert.equal(refreshed.code, 0);
-  // Kept by the version it had, so a later refresh (2 to 3) never overwrites this one.
+  // Kept by the version it had, so a later refresh (3 to 4) never overwrites this one.
   const kept = join(realpathSync(dir), '.qa-web', 'old', 'v1', 'playwright.qa-web.config.mjs');
   assert.deepEqual(refreshed.json.replaced, [{ file: join(realpathSync(dir), 'playwright.qa-web.config.mjs'), old: kept }]);
   assert.equal(readFileSync(kept, 'utf8'), '// written by an older qa-web\nexport default {};\n');
-  assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 2\./);
+  assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 3\./);
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
   assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
-  // Each file has its own version: a UI spec from before the optional layers (2) is refused while the config (2) is current.
-  writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), '// qa-web UI spec 2. Written by qa-web\n');
-  assert.match(cli(dir, 'run').json.message, /qa-web-ui\.spec\.mjs was written by an older qa-web \(version 2; this one writes 3\)/);
-  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', 'v2', 'qa', 'qa-web-ui.spec.mjs')]);
-  assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 3\./);
+  // Each file has its own version: a UI spec from before the page-error check (3) is refused while the config (3) is current.
+  writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), '// qa-web UI spec 3. Written by qa-web\n');
+  assert.match(cli(dir, 'run').json.message, /qa-web-ui\.spec\.mjs was written by an older qa-web \(version 3; this one writes 4\)/);
+  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', 'v3', 'qa', 'qa-web-ui.spec.mjs')]);
+  assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 4\./);
 });

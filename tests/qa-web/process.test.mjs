@@ -159,12 +159,13 @@ test('optional layers: performance only when the repo has lighthouse, security o
   assert.match(rewrite.performance.why, /only rewrote screenshot baselines/);
 });
 
-// The UI spec runs only inside Playwright; its security look is plain code, taken from the template and run here.
+// The UI spec runs only inside Playwright; its plain helpers (security look, site errors, Lighthouse's middle run) are
+// taken from the template and run here.
 function templateSecurity() {
   const src = readFileSync(new URL('../../plugins/qa-web/templates/qa-web-ui.spec.mjs', import.meta.url), 'utf8');
   const from = src.indexOf('const sessionLike');
   const body = src.slice(from, src.indexOf('// Masks from the requirements', from));
-  return new Function(`${body}; return { sessionLike, securityFindings };`)();
+  return new Function(`${body}; return { sessionLike, securityFindings, siteErrors, middleRun };`)();
 }
 
 test('UI spec security look: headers, HSTS on https only, session cookies by name, never a CSRF token or a word holding sid', async () => {
@@ -184,4 +185,33 @@ test('UI spec security look: headers, HSTS on https only, session cookies by nam
   ]);
   // Over http, HSTS and Secure are not asked for.
   assert.deepEqual(await look('http://a.dev/', { ...good, 'strict-transport-security': undefined }, [{ name: 'sessionid', httpOnly: true, secure: false, sameSite: 'Lax' }]), []);
+});
+
+test('UI spec errors: an error from the site or with no URL counts; one naming only other hosts is left out, a CDN too', () => {
+  const { siteErrors } = templateSecurity();
+  const err = (name, stack) => ({ name, stack });
+  const errors = [
+    err('own', 'TypeError: x\n    at render (https://a.dev/_next/app.js:1:2)'),
+    err('widget', 'Error: y\n    at send (https://chat.example/w.js:3:4)'),
+    err('mixed', 'Error: z\n    at cb (https://chat.example/w.js:3:4)\n    at main (https://a.dev/app.js:9:9)'),
+    err('bare', 'Script error.'),
+    err('cdn', 'Error: c\n    at f (https://cdn.a-dev.net/app.js:1:1)'),
+  ];
+  assert.deepEqual(siteErrors(errors, 'https://a.dev').map((e) => e.name), ['own', 'mixed', 'bare']);
+  assert.deepEqual(siteErrors(['thrown string'], 'https://a.dev'), ['thrown string']);
+});
+
+test('UI spec Lighthouse: the middle score of three runs, the lower of two when one fails, the last error when all fail', async () => {
+  const { middleRun } = templateSecurity();
+  const lhr = (score) => ({ categories: { performance: { score } } });
+  const runner = (outcomes) => { let i = 0; return async () => { const o = outcomes[i++]; if (o instanceof Error) throw o; return lhr(o); }; };
+  const three = await middleRun(runner([0.9, 0.1, 0.5]));
+  assert.equal(three.lhr.categories.performance.score, 0.5);
+  assert.deepEqual(three.runs.map((r) => r.categories.performance.score), [0.9, 0.1, 0.5]);
+  const two = await middleRun(runner([new Error('slow start'), 0.8, 0.3]));
+  assert.equal(two.runs.length, 2);
+  assert.equal(two.lhr.categories.performance.score, 0.3);
+  const one = await middleRun(runner([new Error('a'), 0.7, new Error('b')]));
+  assert.equal(one.lhr.categories.performance.score, 0.7);
+  await assert.rejects(middleRun(runner([new Error('a'), new Error('b'), new Error('last')])), /last/);
 });

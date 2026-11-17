@@ -159,12 +159,12 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
   const main = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8')));
   const of = (re) => main.filter((t) => re.test(t.title) && /^qa-web-/.test(t.project));
   assert.ok(main.some((t) => t.title === 'sign in' && t.status === 'passed'), 'the sign-in ran through the test: command');
-  assert.deepEqual(of(/ \/account$/).map((t) => t.status).sort(), ['baseline', 'baseline', 'passed', 'passed', 'passed', 'passed'], 'signed in, with the env: greeting');
+  assert.deepEqual(of(/ \/account$/).map((t) => t.status).sort(), ['baseline', 'baseline', 'passed', 'passed', 'passed', 'passed', 'passed', 'passed'], 'signed in, with the env: greeting');
   assert.equal(of(/^screenshot \/visit\/\{visit\.id\}$/).length, 2);
   assert.ok(of(/\/visit\//).every((t) => t.status !== 'failed'), 'the page value filled in /visit/42');
   assert.ok(of(/ \/broken$/).every((t) => t.status === 'failed' && /server answered 5xx on \/broken/.test(t.error)));
-  assert.equal(first.json.run.serverErrors, 6);
-  assert.equal(first.json.run.provisional.serverErrors, 6);
+  assert.equal(first.json.run.serverErrors, 8);
+  assert.equal(first.json.run.provisional.serverErrors, 8);
   assert.match(first.json.run.server.servers[0].command, /node server\.mjs/);
 
   // The bug tests ran apart, after; BUG-3 failed before its check there and at its check alone.
@@ -188,7 +188,7 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
 
   const report = qa(dir, env, 'report').json.body;
   assert.match(report, /Ran against the local server at http:\/\/127\.0\.0\.1:\d+ \(`node server\.mjs`\)/);
-  assert.match(report, /6 checks failed on a server error/);
+  assert.match(report, /8 checks failed on a server error/);
   assert.match(report, /baselines written on .* are provisional/);
   assert.match(report, /BUG-3's test .* fails before its check: .*needs an untouched count.* in the full bug run and fails at its check alone/);
   assert.match(report, /\| Bug tests \(fail until fixed\) \| 2 fail \|/);
@@ -222,7 +222,7 @@ test('dry run: a preview address replaces the local server, which is then never 
     const r = qa(dir, { PORT: String(port) }, 'run', '--preview', `http://127.0.0.1:${port}`);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(r.json.run.kind, 'preview');
-    assert.equal(r.json.summary.passed + r.json.summary.baseline + r.json.summary.failed, 15);
+    assert.equal(r.json.summary.passed + r.json.summary.baseline + r.json.summary.failed, 19);
     assert.doesNotMatch(r.stderr, /is already used/);
   } finally {
     child.kill();

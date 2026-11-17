@@ -3058,7 +3058,7 @@ test('--role qa-web: the brief carries its skill and rules (point 1), its report
   assert.match(review, /its `role` lens/);
   // The role is recorded, so --rebrief reads it again; nothing is left unfilled.
   assert.equal(entry.role, 'qa-web');
-  assert.deepEqual(role, { name: 'qa-web', plugin: 'qa-web', version: '0.1.0', points: ['brief', 'doneCheck', 'review'], notes: [] });
+  assert.deepEqual(role, { name: 'qa-web', plugin: 'qa-web', version: '0.1.0', points: ['brief', 'doneCheck', 'review', 'recommend'], notes: [] });
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
 });
 

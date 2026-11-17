@@ -17,5 +17,6 @@
       "Were expected-to-fail marks (test.fail, test.failing, xfail, todo) removed only where the code now passes, with no assertion changed and no test renamed or deleted?",
       "Does the change hold at both the desktop and the mobile size, with no sideways scroll, and keep accessibility (labels, alt text, control names, lang)?"
     ]
-  }
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
 }

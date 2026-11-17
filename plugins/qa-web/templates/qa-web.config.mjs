@@ -1,4 +1,4 @@
-// qa-web config 2. Written by qa-web (`qa.mjs init`) as playwright.qa-web.config.mjs at the repo root, beside the
+// qa-web config 3. Written by qa-web (`qa.mjs init`) as playwright.qa-web.config.mjs at the repo root, beside the
 // repo's own config, so every relative path in that config (testDir, globalSetup, snapshotDir, webServer.cwd …) means
 // what it meant. Importing a playwright.config.ts from this .mjs file works because Playwright's own loader compiles
 // TypeScript; load this file only through Playwright. Safe to commit; do not edit it by hand: sign-in, environment,
@@ -53,7 +53,10 @@ const auth = qa.auth && !repoAuth
   : [];
 const dependencies = qa.auth ? [repoAuth ? repoAuth.name : 'qa-web-auth'] : [];
 const signedInUse = qa.storageState ? { storageState: at(qa.storageState) } : {};
-const ui = (name, device) => ({ name, testDir: at('qa'), testMatch: UI, dependencies, use: { ...devices[device], baseURL, ...signedInUse } });
+// qa-web's own projects keep a failed test's trace even when the repo records one only on a retry, which a local run
+// with no retries never makes.
+const OWN_TRACE = 'retain-on-failure';
+const ui = (name, device) => ({ name, testDir: at('qa'), testMatch: UI, dependencies, use: { ...devices[device], baseURL, ...signedInUse, trace: OWN_TRACE } });
 
 // The repo's sign-in project with the projects it needs (setup, teardown), for the bug run.
 const withNeeds = (p, seen = new Map()) => {
@@ -69,7 +72,7 @@ const signIn = repoAuth ? withNeeds(repoAuth) : new Map();
 // or a project it needs, and the same sign-in.
 const own = qa.bugTests !== 'tagged';
 const first = regression.find((p) => !signIn.has(p.name)) ?? regression[0];
-const bugs = { name: 'qa-web-bugs', dependencies, testDir: own ? at('qa/bugs') : first.testDir, ...(own ? { testMatch: /\.qa\.[cm]?[jt]sx?$/, testIgnore: authFile } : { grep: TAG, testIgnore: first.testIgnore, ...(first.testMatch && { testMatch: first.testMatch }) }), use: { ...first.use, baseURL, ...signedInUse } };
+const bugs = { name: 'qa-web-bugs', dependencies, testDir: own ? at('qa/bugs') : first.testDir, ...(own ? { testMatch: /\.qa\.[cm]?[jt]sx?$/, testIgnore: authFile } : { grep: TAG, testIgnore: first.testIgnore, ...(first.testMatch && { testMatch: first.testMatch }) }), use: { ...first.use, baseURL, ...signedInUse, trace: OWN_TRACE } };
 
 const server = preview ? [] : list(base.webServer);
 if (!preview && !server.length && process.env.QA_WEB_START) {
@@ -87,7 +90,9 @@ export default defineConfig({
   testDir: root, // every project sets its own; this one only makes reported file paths relative to the repo root
   outputDir: qa.output ?? resolve(out, 'test-results'),
   reporter: [['list'], ['json', { outputFile: qa.results ?? resolve(out, 'results.json') }]],
-  use: { ...base.use, baseURL, screenshot: 'only-on-failure' },
+  // A failed test keeps its trace (every step, the page before and after it, its network and console) to read with
+  // `npx playwright show-trace`; the repo's own trace setting wins for its own suite.
+  use: { ...base.use, baseURL, screenshot: 'only-on-failure', trace: base.use?.trace ?? 'retain-on-failure' },
   projects: qa.phase === 'bugs'
     ? [...(repoAuth ? signIn.values() : auth), bugs]
     : [...regression, ...auth, ui('qa-web-desktop', 'Desktop Chrome'), ui('qa-web-mobile', 'Pixel 7')],

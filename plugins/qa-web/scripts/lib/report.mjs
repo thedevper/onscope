@@ -4,8 +4,8 @@ import { existsSync, readdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { SEVERITY } from './formats.mjs';
 
-const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'performance', 'security', 'bugs'];
-const LAYER_NAME = { regression: 'Regression e2e', screenshot: 'UI: screenshots vs last good', accessibility: 'UI: accessibility', layout: 'UI: fits the screen', performance: 'Performance (Lighthouse)', security: 'Basic security (headers, cookies)', bugs: 'Bug tests (fail until fixed)' };
+const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'errors', 'performance', 'security', 'bugs'];
+const LAYER_NAME = { regression: 'Regression e2e', screenshot: 'UI: screenshots vs last good', accessibility: 'UI: accessibility', layout: 'UI: fits the screen', errors: 'UI: no script errors', performance: 'Performance (Lighthouse)', security: 'Basic security (headers, cookies)', bugs: 'Bug tests (fail until fixed)' };
 // The layers that run only when their tool or target is there (target.mjs optionalLayers). A run.json from before
 // them has no `layers`, and their rows stay out.
 const OPTIONAL = ['performance', 'security'];
@@ -17,7 +17,11 @@ const plain = (s = '') => s.replace(/\u001b\[[0-9;]*m/g, '');
 // setup, which may depend on data other tests changed). formats.md: a bug's test wraps its assertion in that step.
 const failedAt = (steps = []) => (function hit(list) { return list.some((s) => (s.title === 'check' && s.error) || hit(s.steps ?? [])); })(steps) ? 'check' : 'before-check';
 
-// Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, images, failedAt? }.
+// An open bug's own test failing at its check: that bug, reported under Bugs. Any other failure is a failing check (a
+// fixed bug's test failing is the bug back).
+export const openBugFailure = (t, bugs) => t.layer === 'bugs' && t.failedAt === 'check' && bugs.some((b) => b.meta.status === 'open' && b.meta.test === t.file);
+
+// Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, images, failedAt?, trace? }.
 // status: passed | failed | flaky | skipped | baseline (a first screenshot was written, nothing to compare yet).
 export function flatten(results) {
   const out = [];
@@ -30,7 +34,8 @@ export function flatten(results) {
       let status = { expected: 'passed', unexpected: 'failed', flaky: 'flaky', skipped: 'skipped' }[t.status] ?? 'failed';
       if (status === 'failed' && layer === 'screenshot' && NEW_BASELINE.test(error)) status = 'baseline';
       const images = (last.attachments ?? []).filter((a) => a.path && /^image\//.test(a.contentType ?? '')).map((a) => ({ name: a.name, path: a.path }));
-      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, images, ...(status === 'failed' && { failedAt: failedAt(last.steps) }) });
+      const trace = (last.attachments ?? []).find((a) => a.name === 'trace' && a.path)?.path;
+      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, images, ...(status === 'failed' && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
     }
     for (const s of suite.suites ?? []) walk(s, s.file ?? file);
   };
@@ -155,11 +160,12 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
     attach.push(rel);
     return `![${alt.replace(/[[\]]/g, '')}](./${rel})`;
   };
+  // Attached, not linked in the body (gh puts it at the end); true when it will be there.
+  const attachOnly = (path) => Boolean(img(path, ''));
   // An open bug's own test failing at its check is that bug, reported under Bugs. Failing before it is a setup fault,
   // and a fixed bug's test failing is the bug back: both are failing checks.
   const open = bugs.filter((b) => b.meta.status === 'open');
-  const openTests = new Set(open.map((b) => b.meta.test));
-  const failed = tests.filter((t) => t.status === 'failed' && !(t.layer === 'bugs' && t.failedAt === 'check' && openTests.has(t.file)));
+  const failed = tests.filter((t) => t.status === 'failed' && !openBugFailure(t, bugs));
   const gaps = untested(criteria, tests);
   // Bugs and failing checks are counted apart: a bug's own regression test fails until it is fixed, so one sum would
   // count that bug twice.
@@ -189,6 +195,9 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
       out.push('', `<details><summary>Steps, expected, actual</summary>`, '', b.sections.steps, '', `**Expected:** ${b.sections.expected}`, '', `**Actual:** ${b.sections.actual}`, '', '</details>');
       const shots = [].concat(b.meta.screenshots ?? []).map((s) => img(`${root}/${s}`, `${b.meta.id} screenshot`)).filter(Boolean);
       if (shots.length) out.push('', shots.join(' '));
+      // A video (formats.md, video:) shows a flow a still cannot. gh rewrites only the links in the body; an attached
+      // file the body does not link goes at the end of the comment, where GitHub shows a video as a player.
+      if (typeof b.meta.video === 'string' && attachOnly(`${root}/${b.meta.video}`)) out.push('', `Video: \`${b.meta.video.split(/[/\\]/).pop()}\`, at the end of this comment.`);
     }
   }
 

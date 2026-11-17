@@ -53,7 +53,12 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
   deleted, never skipped (`test.skip`, `test.fixme`, more retries); one that fails because the site broke its
   criterion is a bug.
 - **Accessibility** faults break no listed criterion: cite `criteria: [a11y]`, a site-wide id for WCAG A and AA
-  faults that needs no line in the requirements file.
+  faults that needs no line in the requirements file. The automated checks find only part of them (axe finds about
+  half by count); the rest are found by hand, by keyboard and by reading what a control is called.
+- **Known not-bugs** (`qa/not-bugs.md`, optional): one list line per finding that looked wrong and was judged right,
+  so no later run raises it again: what is seen, then why it is right, with the date and who said so:
+  `- /book shows no slots on Sundays: the practice is closed then (the owner, 2026-11-16).` QA reads it before
+  exploring; a rejected bug report (`status: wontfix`) adds its line here.
 - **A criterion is checkable**: it names what a person sees or can do, with numbers where there are any ("shows the
   booking number within 2 seconds", not "is fast"). `qa.mjs requirements` lists under `vague` the criteria with a
   word no test can check (fast, easy, user-friendly, properly …); the file still reads clean. QA never guesses what a
@@ -85,6 +90,7 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 | `env-file` | `[.env]` | Env files read first, under the shell's environment and `env`. |
 | `test` | `npm run e2e --` | The repo's own command that runs `playwright test`; qa-web adds its arguments after it, so whatever the command sets up is there. Without it, qa-web runs Playwright itself. |
 | `mask` | `[.today, "/app .queue"]` | Covered in every screenshot: a selector for every page, or `"/page selector"` for one page. Content marked `data-qa-web-mask` is covered too. |
+| `ui-tolerance` | `0.01` | The share of a screenshot's pixels that may differ from its baseline before the check fails (0 to 0.1; default 0, any pixel). For pages whose text renders a little differently from run to run; a bigger share would let a real change pass. |
 | `clock` | `2026-01-15T09:00:00` | The browser's clock is fixed at this time, so dates the page prints stay the same. |
 | `values` | `e2e/.seed.json` | A JSON file of values for pages with an id: `pages: ["/customers/{customer.id}"]` reads `customer.id` from it (else from the environment) when the test runs. |
 | `bug-tests` | `own` | Where bugs' regression tests live. `own` (default): `qa/bugs/`, run only by qa-web, never by the repo's suite or its CI. `tagged`: the repo's e2e folder with `@qa-bug` in the title; the repo's CI must `--grep-invert @qa-bug` or it fails on every open bug. `expected-fail`: the repo's e2e folder marked `test.fail()`, so the suite stays green and turns red when a bug is fixed until the mark is removed. |
@@ -124,6 +130,7 @@ url: http://localhost:3000/book
 viewport: mobile               # desktop | mobile
 test: qa/bugs/BUG-3-no-phone.qa.ts   # the regression test that now guards it
 screenshots: [qa/bugs/BUG-3-1.png]
+video: qa/bugs/BUG-3.webm      # optional: a short recording, for a flow a still cannot show
 ---
 
 ## Steps
@@ -149,6 +156,9 @@ The booking is confirmed with booking number 1042.
   that runs it with qa-web's config and settings (a bare `playwright test <file>` does not). Where it lives follows
   `bug-tests:`; by default `qa/bugs/BUG-<n>-<slug>.qa.ts` beside its report. Steps shared by several tests go in
   `qa/bugs/fixtures.ts` once and are imported after; it is only added to, never rewritten.
+- **Evidence.** A screenshot of the moment it goes wrong; a `video` (one `.webm` or `.mp4` file in the repo, short:
+  GitHub takes 10 MB on a free plan) only when the fault is in a movement or a sequence. A failing test's Playwright
+  trace is not committed: the run lists it under `traces`, read with `npx playwright show-trace <file>`.
 - **The test's assertion of the bug sits in a step named `check`**: `await test.step('check', async () => { … })`.
   qa-web then tells a test that fails at its check (the bug is there) from one that fails before it (its setup
   broke, often on data another test changed). The test makes the records it changes itself rather than using the
