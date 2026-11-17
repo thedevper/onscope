@@ -680,6 +680,97 @@ test('a yes the owner pressed in AskUserQuestion confirms, in the master too; a 
   }
 });
 
+// A message that is not the owner's reaching the session's prompt hook, as Claude Code 2.1.325 writes it: its own
+// prompt entry, or, absorbed while a tool ran (the owner's AskUserQuestion press), a queued_command attachment
+// (the master's transcript, 2026-11-17: the press and a task notification landed in the same second).
+const NOTICE = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>';
+const PEER_MSG = '<cross-session-message from="uds:/tmp/x.sock" from-name="worker-2">\nPR merged\n</cross-session-message>';
+const OTHERS = [
+  ['a task notification', NOTICE, { origin: { kind: 'task-notification', producer: 'session-task' }, promptSource: 'system' }],
+  ['a cross-session message', PEER_MSG, { origin: { kind: 'peer', from: 'uds:/tmp/x.sock' }, promptSource: 'system', isMeta: true }],
+];
+const arrives = (env, session, prompt, file, as, absorbed) => {
+  const timestamp = as.timestamp ?? new Date().toISOString();
+  if (absorbed) appendFileSync(file, JSON.stringify({ type: 'attachment', timestamp, attachment: { type: 'queued_command', prompt, origin: as.origin, commandMode: 'prompt', timestamp } }) + '\n');
+  return say(env, session, prompt, file, absorbed ? null : as);
+};
+
+test("the owner's pressed yes survives a task notification or a cross-session message that arrives before set; such a message never makes a yes", () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    for (const [what, prompt, as] of OTHERS) {
+      for (const absorbed of [false, true]) {
+        const how = `${label}: ${what}${absorbed ? ' (absorbed mid-turn)' : ''}`;
+        const { env, safetyCli } = sandbox();
+        writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+        const pre = arm(env, args, session);
+        const file = transcript(pre.stdout);
+        press(file, `Apply this switch? ${confirmLine(pre.stdout)}`, 'Yes (Recommended)');
+        arrives({ ...env, ...extra }, session, prompt, file, as, absorbed);
+        const res = setAs({ ...env, ...extra }, session, args, file);
+        assert.equal(res.code, 0, `${how}: ${res.stderr}`);
+        assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+        // The same message saying "yes" right after the confirm reply, with no press: never a yes.
+        const other = sandbox();
+        writeFileSync(join(other.env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+        const shown = arm(other.env, args, session);
+        arrives({ ...other.env, ...extra }, session, 'yes', transcript(shown.stdout), as, absorbed);
+        assert.equal(setAs({ ...other.env, ...extra }, session, args).code, 2, `${how}, saying yes`);
+      }
+    }
+  }
+});
+
+test('a message of the owner after the press that is not a yes, typed, an accepted suggestion or delivered by the pane, still ends the pressed yes', () => {
+  const args = ['rm-trash', 'off'];
+  const at = new Date().toISOString();
+  const PANE = { origin: { kind: 'plugin', name: 'onscope', asUser: true }, promptSource: 'system', timestamp: at };
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    for (const [what, as, absorbed] of [['typed', TYPED], ['an accepted suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }], ['delivered by the pane', PANE], ['delivered by the pane, absorbed mid-turn', PANE, true], ['typed, absorbed mid-turn', TYPED, true]]) {
+      const { env } = sandbox();
+      writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+      writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'pane-deliveries.jsonl'), JSON.stringify({ at, session, text: 'wait, not yet', by: 'pane' }) + '\n');
+      const pre = arm(env, args, session);
+      const file = transcript(pre.stdout);
+      press(file, `Apply this switch? ${confirmLine(pre.stdout)}`, 'Yes (Recommended)');
+      arrives({ ...env, ...extra }, session, NOTICE, file, OTHERS[0][2], true);
+      arrives({ ...env, ...extra }, session, 'wait, not yet', file, as, absorbed);
+      assert.equal(setAs({ ...env, ...extra }, session, args, file).code, 2, `${label}: ${what}`);
+    }
+  }
+});
+
+// The owner's entry may not be in the transcript yet when the async prompt hook reads it (master review of
+// PR #274): an older message of another origin with the same text, before the question, is never taken for it.
+test("an owner non-yes whose entry is not written yet still ends the pressed yes, even when an older peer message had its text", () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    const { env } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+    const pre = arm(env, args, session);
+    const file = transcript(pre.stdout);
+    appendFileSync(file, JSON.stringify({ type: 'user', ...OTHERS[1][2], message: { role: 'user', content: 'wait, not yet' } }) + '\n');
+    press(file, `Apply this switch? ${confirmLine(pre.stdout)}`, 'Yes (Recommended)');
+    say({ ...env, ...extra }, session, 'wait, not yet', file, null);
+    assert.equal(setAs({ ...env, ...extra }, session, args, file).code, 2, label);
+  }
+});
+
+test('a yes the owner types after a notification was absorbed mid-turn still confirms', () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    const { env, safetyCli } = sandbox();
+    writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+    const pre = arm(env, args, session);
+    const file = transcript(pre.stdout);
+    arrives({ ...env, ...extra }, session, NOTICE, file, OTHERS[0][2], true);
+    say({ ...env, ...extra }, session, 'yes', file);
+    const res = setAs({ ...env, ...extra }, session, args);
+    assert.equal(res.code, 0, `${label}: ${res.stderr}`);
+    assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, label);
+  }
+});
+
 test('a preview in a worker session says at once that a yes there never confirms, and proposes nothing; the master gets the confirm line', () => {
   const { env } = sandbox();
   writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);

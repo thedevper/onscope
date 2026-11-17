@@ -5,7 +5,8 @@
 //   2. propose: preview names the request (scope, line, value, id) on the session that armed it.
 //   3. confirmPrompt: the UserPromptSubmit hook (journal.mjs) reads that session's next prompt. It
 //      is a yes only when it is a short yes AND Claude's reply just before it showed that exact
-//      request (`<line> <value> <scope>` and its id). Any prompt clears the pending request.
+//      request (`<line> <value> <scope>` and its id). Any prompt clears the pending request, except one the
+//      transcript shows another origin sent (a task notification, a cross-session message): never a yes, never an end.
 //   4. takeMark: `set --yes` for auto or off uses its token's session and needs an unused, recent
 //      mark from that same session for exactly that request.
 //   3b. confirmPressed: note() on the set call reads a yes the owner pressed in AskUserQuestion (below).
@@ -207,16 +208,38 @@ const holds = (text, r) => text.includes(`${r.line} ${r.to} ${r.scope}`) && text
 // or isMeta.
 const OWN = new Set(['typed', 'queued']);
 export const typedByOwner = (e) => e.isMeta !== true && e.origin?.kind === 'human' && OWN.has(e.promptSource);
-const fromElsewhere = (e) => e.isMeta === true || (e.origin != null && e.origin.kind !== 'human') || (e.promptSource != null && !OWN.has(e.promptSource));
-// The transcript entry of the prompt just submitted: the first prompt entry (not a tool result) after Claude's
-// reply that showed the request, when its text is this prompt. An older prompt with the same text (before that
-// reply) is never taken for it, and entries written after it (a meta line, hook context) do not hide it.
+// Sent by another origin (a task notification, a cross-session message, a plugin), never typed by the owner.
+const byOther = (e) => e?.origin != null && e.origin.kind !== 'human';
+const fromElsewhere = (e) => e.isMeta === true || byOther(e) || (e.promptSource != null && !OWN.has(e.promptSource));
+// A prompt as the transcript has it, with its text: its own prompt entry (not a tool result) or, when it arrived
+// while a tool ran (the owner's AskUserQuestion press), the queued_command attachment it was absorbed as, which
+// carries the origin (the master's transcript, 2026-11-17). Undefined for any other entry.
+const asPrompt = (x) => {
+  if (x?.type === 'user' && !isResult(x)) return { e: x, text: textOf(x.message?.content).trim() };
+  if (x?.type === 'attachment' && x.attachment?.type === 'queued_command') return { e: x.attachment, text: String(x.attachment.prompt ?? '').trim() };
+};
+// The transcript entry of the prompt just submitted: the first prompt (not a tool result) after Claude's reply
+// that showed the request whose text is this prompt. An older prompt with the same text (before that reply) is
+// never taken for it, and prompts with other text around it (a notification absorbed first, a meta line, hook
+// context) do not hide it.
 const promptEntry = (path, prompt, r) =>
   poll(path, (all) => {
     const shown = all.findLastIndex((x) => x?.type === 'assistant' && holds(textOf(x.message?.content), r));
-    const e = shown < 0 ? undefined : all.slice(shown + 1).find((x) => x?.type === 'user' && !isResult(x));
-    return e && textOf(e.message?.content).trim() === String(prompt ?? '').trim() ? e : undefined;
+    const text = String(prompt ?? '').trim();
+    return shown < 0 ? undefined : all.slice(shown + 1).map(asPrompt).find((p) => p?.text === text)?.e;
   }, 2000);
+// The newest entry of a prompt with this text after Claude last showed the request (its reply or its
+// AskUserQuestion), or undefined when none shows up within 2 s. An older prompt with the same text is never
+// taken for it: the async hook can read before this prompt's own entry is written (master review, PR #274).
+const asks = (x, r) => Array.isArray(x.message?.content) && x.message.content.some((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion' && (Array.isArray(b.input?.questions) ? b.input.questions : []).some((q) => holds(String(q?.question ?? ''), r)));
+const sentAs = (path, prompt, r) => {
+  if (!path) return undefined;
+  const text = String(prompt ?? '').trim();
+  return poll(path, (all) => {
+    const shown = all.findLastIndex((x) => x?.type === 'assistant' && (holds(textOf(x.message?.content), r) || asks(x, r)));
+    return shown < 0 ? undefined : all.slice(shown + 1).map(asPrompt).findLast((p) => p?.text === text)?.e;
+  }, 2000);
+};
 
 // The owner's answer the master pane delivered into a session ($.prompt.submit asUser, by that session's onscope
 // once it took the pane's handover record; no sender is checked: the trust is same-user access to the onscope
@@ -244,11 +267,20 @@ export function confirmPrompt(input) {
   if (!entry?.request) return;
   // Any prompt clears the session's pending request, but only after the mark is written: set waits while
   // the request is pending, so clearing first would let it give up in the window before the mark lands.
+  // A prompt the transcript shows another origin sent (a task notification, a cross-session message) is never
+  // the owner's yes and does not end it either: one landing between the owner's press and the set call voided
+  // the press (2026-11-17). The owner's own prompts (typed, a suggestion accepted, a pane delivery) and a prompt
+  // with no such entry end it.
+  let keep = false;
   try {
     record(entry, sid, input);
+    const e = sentAs(input.transcript_path, input.prompt, entry.request);
+    keep = byOther(e) && !paneDelivered(sid, input.prompt, e);
   } finally {
-    withLock(pendingPath(), () => {
+    // Only the request this prompt answered: a newer preview made while the hook polled stays pending.
+    if (!keep) withLock(pendingPath(), () => {
       const p = pending();
+      if (p.sessions[sid]?.request?.request !== entry.request.request) return;
       delete p.sessions[sid];
       save(p);
     });
