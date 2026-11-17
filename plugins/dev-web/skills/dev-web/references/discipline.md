@@ -13,12 +13,13 @@ Ideas adapted from Matt Pocock's skills (`tdd`, `codebase-design`, `prototype`; 
 | Module function | branches, calculations | wiring | logic with many cases (prices, dates, permissions) |
 | Component (Testing Library) | what a user sees and presses | server behaviour | interactive widgets with their own state |
 
-Write the seam and its "misses" into the plan, so the gap is chosen, not found later.
+Write the seam and its "misses" into the plan, so the gap is chosen, not found later. When the seam is a choice (a component test or a page flow, the API mocked or real), say it to the user before the first test: changing seams after the tests exist means rewriting them.
 
 **Tests that earn their keep:**
 - Assert what the user sees (the text, the state of a control, the URL), so a refactor that keeps behaviour keeps the test green.
 - Mock only what you do not own and cannot run locally: another service's API (at the network edge, with its real response shapes), a payment widget, the clock. Run your own modules, and the real local API when the repo has one.
 - Each test must be able to fail: after it goes green, break the line it guards once and see it go red.
+- The expected value is written out, not computed the way the code computes it: `expect(total).toBe(1180)`, not `expect(total).toBe(price * 1.18)` copied from the code, which passes whatever the formula is.
 - Name the criterion or bug in the title: `AC2.1 …`, `BUG-3 AC1.3 …`.
 
 **One slice at a time, vertical.** A slice runs from the screen to the API call for one criterion. Building every page shell first and wiring the data later hides the integration bugs until the end and gives the user nothing to try; a thin working slice shows them early.

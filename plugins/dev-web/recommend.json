@@ -58,6 +58,75 @@
       "install": { "plugin": "vercel@claude-plugins-official" },
       "triggers": { "files": ["vercel.json", ".vercel"], "topics": ["Vercel", "deploy to Vercel"] },
       "why": "A repo deployed on Vercel. Per project only."
+    },
+    {
+      "name": "web-quality-skills",
+      "for": "Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices",
+      "source": "https://github.com/addyosmani/web-quality-skills",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/addyosmani/web-quality-skills: MIT",
+      "scope": "user",
+      "install": {
+        "marketplace": "addyosmani/web-quality-skills",
+        "plugin": "web-quality-skills@addy-web-quality-skills"
+      },
+      "triggers": {
+        "topics": [
+          "web quality audit",
+          "Core Web Vitals",
+          "Lighthouse",
+          "accessibility audit",
+          "SEO audit",
+          "ตรวจคุณภาพเว็บ"
+        ]
+      },
+      "why": "A whole-site quality pass with measured evidence; dev-web's page-speed steps follow its measurement rules."
+    },
+    {
+      "name": "modern-web-guidance",
+      "for": "Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan",
+      "source": "https://github.com/GoogleChrome/modern-web-guidance",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/GoogleChrome/modern-web-guidance: Apache-2.0",
+      "scope": "user",
+      "install": {
+        "marketplace": "GoogleChrome/modern-web-guidance",
+        "plugin": "modern-web-guidance@googlechrome"
+      },
+      "triggers": {
+        "topics": [
+          "Baseline",
+          "browser support",
+          "modern CSS",
+          "web platform feature",
+          "legacy code"
+        ]
+      },
+      "why": "Which platform feature to use today. It fetches guidance with npx at run time, so it needs network access."
+    },
+    {
+      "name": "svelte",
+      "for": "Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team",
+      "source": "https://github.com/sveltejs/ai-tools",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/sveltejs/ai-tools: MIT",
+      "scope": "project",
+      "install": {
+        "marketplace": "sveltejs/ai-tools",
+        "plugin": "svelte@svelte"
+      },
+      "triggers": {
+        "packages": [
+          "svelte",
+          "@sveltejs/kit"
+        ],
+        "topics": [
+          "Svelte",
+          "SvelteKit",
+          "runes"
+        ]
+      },
+      "why": "A Svelte repo: version-matched docs instead of Svelte 4 habits. Per project only."
     }
   ]
 }

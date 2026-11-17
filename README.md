@@ -109,6 +109,9 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev-web role): Monochrome, typographic UI in the Nothing design language.
 - [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev-web role): UI design systems: styles, palettes, font pairings, UX checks.
 - [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev-web role): Deploying and configuring apps on Vercel.
+- [web-quality-skills](https://github.com/addyosmani/web-quality-skills) (MIT, everywhere, with the dev-web role): Lighthouse-style audits: performance, Core Web Vitals, accessibility, SEO, best practices.
+- [modern-web-guidance](https://github.com/GoogleChrome/modern-web-guidance) (Apache-2.0, everywhere, with the dev-web role): Google Chrome's current web platform guidance: Baseline features, forms, legacy-code scan.
+- [svelte](https://github.com/sveltejs/ai-tools) (MIT, per project, with the dev-web role): Svelte 5 and SvelteKit: official docs and the svelte-autofixer from the Svelte team.
 - [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project, with the po-pm role): PRDs, experiment design, OKRs and lean canvas.
 - [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project, with the po-pm role): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
 - [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project, with the po-pm role): Mapping user flows screen by screen.

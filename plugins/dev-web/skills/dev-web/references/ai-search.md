@@ -80,6 +80,7 @@ These are the owner's reports to read; dev-web builds nothing to track them. [R-
 - **Bing Webmaster Tools:** AI Performance shows citations in Copilot and Bing's AI answers. It covers Microsoft surfaces only. [R-ai-13]
 - **Expected size:** AI assistants send about 0.3–0.5% of a site's traffic, and ChatGPT about three quarters to four fifths of that (Ahrefs, 118K sites; SE Ranking, 101K sites). Say so before the owner reads the AI channel as a big number or a failure. [R-ai-17]
 - Third-party AI visibility tools give sampled estimates, not impressions. [R-ai-14]
+- **Lighthouse "Agentic Browsing"** (default config since Lighthouse 13.3) scores how well an AI agent can use the page: the accessibility tree, layout stability, WebMCP. It is informational and says nothing about AI search visibility; bring it up only when the owner asks whether agents can use the site. [R-ai-18]
 
 ## Not dev-web's
 - Content strategy for AI answers (citations, brand mentions, freshness, the GEO paper's findings) is not dev-web's: it belongs to a content or marketing role, still to come.

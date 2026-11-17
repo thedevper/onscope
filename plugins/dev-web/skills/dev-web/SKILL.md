@@ -1,6 +1,6 @@
 ---
 name: dev-web
-description: Build the browser side of a web app - pages, React components, routing, forms, data fetching from an API, SEO, page speed and accessibility - from the acceptance criteria in qa/requirements.md, test first, one vertical slice at a time; and fix the bug reports QA wrote in qa/bugs/. Use whenever the user asks to build, add or change a page, screen, layout, form, component or user flow of a web frontend (Next.js, React, Vite, Astro, SvelteKit, and the like), to fix how it looks or works on mobile, to set up a site's SEO (metadata, sitemap, robots.txt, AI search crawlers, llms.txt), or to fix a QA bug; ทำหน้า, แก้ layout, เพิ่มฟอร์ม, ทำ SEO, แก้บั๊กจาก QA. Not for a server endpoint, a database or a migration on their own.
+description: Build the browser side of a web app - pages, React components, routing, forms, data fetching from an API, SEO, page speed and accessibility - from the acceptance criteria in qa/requirements.md, test first, one vertical slice at a time; and fix the bug reports QA wrote in qa/bugs/. Use whenever the user asks to build, add or change a page, screen, layout, form, component or user flow of a web frontend (Next.js, React, Vite, Astro, SvelteKit, and the like), to fix how it looks or works on mobile, to make a slow page fast (LCP, INP, CLS), to set up a site's SEO (metadata, sitemap, robots.txt, AI search crawlers, llms.txt), or to fix a QA bug; ทำหน้า, แก้ layout, เพิ่มฟอร์ม, หน้าเว็บโหลดช้า, ทำ SEO, แก้บั๊กจาก QA. Not for a server endpoint, a database or a migration on their own.
 ---
 
 # dev-web
@@ -43,6 +43,6 @@ Run `build.mjs bugs`. Each open report (`qa/bugs/BUG-<n>-*.md`) names its broken
 
 ## 6. Finish
 
-Run `build.mjs check`: it runs the repo's own lint, typecheck, build and test scripts from package.json. Done when it exits 0 with `"ok": true`; exit 3 means package.json has no test script, so add one first. A failing step is fixed in the code; the check, its config and the tests stay as strict as you found them. Name any step it reports `missing` in your summary.
+Run `build.mjs check`: it runs the repo's own lint, typecheck, build and test scripts from package.json. Done when it exits 0 with `"ok": true`; exit 3 means package.json has no test script, so add one first. A failing step is fixed in the code; the check, its config and the tests stay as strict as you found them. Name any step it reports `missing` in your summary. The summary also carries the security-release check on a Next.js or React Server Components repo, and the evidence behind any page-speed claim ([stacks.md](references/stacks.md)).
 
 Hand off to QA in one line: the PR, the criteria built (ids), the bugs set fixed. With qa-web installed, the user says "QA PR <n>".
