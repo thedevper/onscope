@@ -8,7 +8,7 @@ import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
 // The role plugins this repo ships, each with the catalog its role file's recommend point names.
-const ROLES = ['dev-backend', 'dev-ops', 'dev-web', 'po-pm'];
+const ROLES = ['dev-backend', 'dev-ops', 'dev-web', 'po-pm', 'ux-ui'];
 const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
 const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
 const record = (config, plugins) => {
@@ -111,7 +111,8 @@ test('list --scope user gives only the everywhere items, each with its source an
   assert.equal(res.code, 0, res.stderr);
   const lines = res.stdout.trim().split('\n');
   assert.equal(lines.length, allItems.filter((i) => i.scope === 'user').length);
-  for (const l of lines) assert.match(l, /\(everywhere; from (onscope|dev-[a-z]+)\).*Source: https:\/\/github\.com\/\S+ \((MIT|Apache-2\.0)\)\.$/);
+  const from = new RegExp(`\\(everywhere; from (onscope|${ROLES.join('|')})\\).*Source: https://github\\.com/\\S+ \\((MIT|Apache-2\\.0)\\)\\.$`);
+  for (const l of lines) assert.match(l, from);
 });
 
 test('match offers the Go items in a Go repo and the web items in a Next repo', () => {

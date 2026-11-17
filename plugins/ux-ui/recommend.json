@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "note": "ux-ui's recommend catalog, read by onscope's recommend skill while ux-ui is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. frontend-design and ui-ux-pro-max are in dev-web's catalog already; Figma's own plugin carries no licence, so it is named in the skill's research, not recommended here.",
+  "items": [
+    {
+      "name": "playwright-mcp",
+      "for": "A real browser for the visual check: resize, screenshot, accessibility tree",
+      "source": "https://github.com/microsoft/playwright-mcp",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/microsoft/playwright-mcp: Apache-2.0 (installed from claude-plugins-official's playwright plugin)",
+      "scope": "user",
+      "install": { "plugin": "playwright@claude-plugins-official" },
+      "triggers": { "topics": ["browser check", "screenshot the page", "how it looks on mobile", "ดูหน้าเว็บจริง", "เช็คหน้าจอมือถือ"] },
+      "why": "The browser check needs a real browser at fixed sizes; without one the skill can only read code."
+    },
+    {
+      "name": "chrome-devtools-mcp",
+      "for": "Chrome DevTools for the visual check: screenshots, DOM, console, performance",
+      "source": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/ChromeDevTools/chrome-devtools-mcp: Apache-2.0",
+      "scope": "user",
+      "install": { "plugin": "chrome-devtools-mcp@claude-plugins-official" },
+      "triggers": { "topics": ["inspect the page", "layout shift", "DevTools", "เช็ค layout ในเบราว์เซอร์"] },
+      "why": "An alternative to Playwright when the person already works in Chrome; install one of the two."
+    },
+    {
+      "name": "impeccable",
+      "for": "Design critique and audit commands with P0-P3 findings (adds hooks)",
+      "source": "https://github.com/pbakaus/impeccable",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/pbakaus/impeccable: Apache-2.0 (ships NOTICE)",
+      "scope": "project",
+      "install": { "plugin": "impeccable@impeccable", "marketplace": "pbakaus/impeccable" },
+      "triggers": { "topics": ["design critique", "polish the UI", "design audit", "รีวิวดีไซน์ละเอียด"] },
+      "why": "Deeper critique tooling than ux-ui's rubric; it installs SessionStart, PostToolUse and Stop hooks, so install per project and say that before the yes."
+    },
+    {
+      "name": "taste-skill",
+      "for": "Landing-page visual polish with a real-browser gate (adds a Stop hook)",
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-17 gh api repos/Leonxlnx/taste-skill: MIT",
+      "scope": "project",
+      "install": { "plugin": "taste-skill@taste-skill", "marketplace": "Leonxlnx/taste-skill" },
+      "triggers": { "topics": ["landing page", "marketing site look", "หน้า landing"] },
+      "why": "Only for a landing page; its Stop hook runs a browser gate of up to 600 s and needs Node and Chrome, so install per project."
+    },
+    {
+      "name": "anthropic-design",
+      "for": "Anthropic's design plugin: critique, handoff, UX copy, research synthesis",
+      "source": "https://github.com/anthropics/knowledge-work-plugins",
+      "licence": "Apache-2.0",
+      "licenceVerified": "2026-11-17 gh api repos/anthropics/knowledge-work-plugins: Apache-2.0",
+      "scope": "user",
+      "install": { "plugin": "design@knowledge-work-plugins", "marketplace": "anthropics/knowledge-work-plugins" },
+      "triggers": { "topics": ["design handoff", "research synthesis", "interview notes", "สรุปผลสัมภาษณ์ผู้ใช้"] },
+      "why": "Its research-synthesis and handoff skills pair with the contract; note that its accessibility audit targets WCAG 2.1, so keep ux-ui's 2.2 check."
+    }
+  ]
+}

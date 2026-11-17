@@ -1,0 +1,72 @@
+{
+  "$description": "Design tokens, DTCG Format Module 2025.10. The values here are a neutral starter: replace them with the project's own. DESIGN.md's colours must match color.* here; contract.mjs check compares them.",
+  "palette": {
+    "$type": "color",
+    "neutral-0": { "$value": { "colorSpace": "srgb", "components": [1, 1, 1], "hex": "#ffffff" } },
+    "neutral-50": { "$value": { "colorSpace": "srgb", "components": [0.965, 0.969, 0.976], "hex": "#f6f7f9" } },
+    "neutral-500": { "$value": { "colorSpace": "srgb", "components": [0.42, 0.447, 0.502], "hex": "#6b7280" } },
+    "neutral-900": { "$value": { "colorSpace": "srgb", "components": [0.067, 0.094, 0.153], "hex": "#111827" } },
+    "blue-700": { "$value": { "colorSpace": "srgb", "components": [0.114, 0.306, 0.847], "hex": "#1d4ed8" } },
+    "red-700": { "$value": { "colorSpace": "srgb", "components": [0.725, 0.11, 0.11], "hex": "#b91c1c" } }
+  },
+  "color": {
+    "$type": "color",
+    "primary": { "$value": "{palette.blue-700}", "$description": "Primary actions and links" },
+    "on-primary": { "$value": "{palette.neutral-0}", "$description": "Text and icons on primary" },
+    "surface": { "$value": "{palette.neutral-0}", "$description": "Page and card background" },
+    "surface-muted": { "$value": "{palette.neutral-50}", "$description": "Disabled and quiet backgrounds" },
+    "text": { "$value": "{palette.neutral-900}", "$description": "Body text" },
+    "text-muted": { "$value": "{palette.neutral-500}", "$description": "Secondary text, at least 4.5:1 on surface" },
+    "border": { "$value": "{palette.neutral-500}", "$description": "Input borders, 3:1 on surface" },
+    "error": { "$value": "{palette.red-700}", "$description": "Error text and borders" },
+    "focus": { "$value": "{palette.blue-700}", "$description": "Focus ring" }
+  },
+  "space": {
+    "$type": "dimension",
+    "1": { "$value": { "value": 4, "unit": "px" } },
+    "2": { "$value": { "value": 8, "unit": "px" } },
+    "3": { "$value": { "value": 12, "unit": "px" } },
+    "4": { "$value": { "value": 16, "unit": "px" } },
+    "6": { "$value": { "value": 24, "unit": "px" } },
+    "8": { "$value": { "value": 32, "unit": "px" } }
+  },
+  "radius": {
+    "$type": "dimension",
+    "sm": { "$value": { "value": 4, "unit": "px" } },
+    "md": { "$value": { "value": 8, "unit": "px" } }
+  },
+  "size": {
+    "$type": "dimension",
+    "target-min": { "$value": { "value": 24, "unit": "px" }, "$description": "WCAG 2.2 2.5.8 pointer target floor" },
+    "target-touch": { "$value": { "value": 44, "unit": "px" }, "$description": "Touch target: 44pt iOS, 48dp Android" }
+  },
+  "font": {
+    "family": {
+      "$type": "fontFamily",
+      "sans": { "$value": ["system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"] }
+    },
+    "weight": {
+      "$type": "fontWeight",
+      "regular": { "$value": 400 },
+      "semibold": { "$value": 600 }
+    }
+  },
+  "type": {
+    "$type": "typography",
+    "body": { "$value": { "fontFamily": "{font.family.sans}", "fontSize": { "value": 1, "unit": "rem" }, "fontWeight": "{font.weight.regular}", "letterSpacing": { "value": 0, "unit": "px" }, "lineHeight": 1.5 } },
+    "label": { "$value": { "fontFamily": "{font.family.sans}", "fontSize": { "value": 0.875, "unit": "rem" }, "fontWeight": "{font.weight.semibold}", "letterSpacing": { "value": 0, "unit": "px" }, "lineHeight": 1.4 } },
+    "heading": { "$value": { "fontFamily": "{font.family.sans}", "fontSize": { "value": 1.5, "unit": "rem" }, "fontWeight": "{font.weight.semibold}", "letterSpacing": { "value": 0, "unit": "px" }, "lineHeight": 1.25 } }
+  },
+  "motion": {
+    "duration": {
+      "$type": "duration",
+      "fast": { "$value": { "value": 120, "unit": "ms" } },
+      "base": { "$value": { "value": 200, "unit": "ms" } }
+    },
+    "easing": {
+      "$type": "cubicBezier",
+      "standard": { "$value": [0.2, 0, 0, 1] },
+      "exit": { "$value": [0.4, 0, 1, 1] }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "ux-ui",
+  "version": "0.1.0",
+  "description": "Design how a product works and looks: UX (usability tests, IA, flows, wireframes, interaction, microcopy), UI (DTCG 2025.10 tokens, components with every state, motion) and WCAG 2.2 AA accessibility, for web, iOS, Android, desktop and game menus. Writes a design contract developers build from, checked by script; never writes product code.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "ux",
+    "ui",
+    "design-system",
+    "design-tokens",
+    "dtcg",
+    "accessibility",
+    "wcag",
+    "usability"
+  ]
+}

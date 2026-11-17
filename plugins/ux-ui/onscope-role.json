@@ -1,0 +1,25 @@
+{
+  "$comment": "ux-ui's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role ux-ui; ux-ui itself never reads it.",
+  "role": "ux-ui",
+  "brief": { "v": 1, "skills": ["ux-ui"], "rules": "onscope-role.md" },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/contract.mjs check",
+    "pass": "it exits 0: design/ holds the five contract files, the tokens parse as DTCG 2025.10, every component accounts for every state, every contrast pair passes WCAG 2.2 AA, and DESIGN.md's colours match the tokens",
+    "blocks": true,
+    "onFail": "fix each problem the output names in design/ (never drop a state or a contrast pair to pass), run it again; a task with no contract to write (a critique only) says so in its report"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Does every flow in flows.md have its error, empty and exit paths, and does every requirement it rests on link back to po-pm's acceptance criteria?",
+      "Does every component list all eight states, or name the missing ones under Not applicable with a reason a developer would accept?",
+      "Are all colours, sizes and durations tokens, with components pointing at system tokens rather than palette values or raw numbers?",
+      "Does every colour pair the screens use appear in DESIGN.md's contrast table, including focus rings, input borders and text on coloured buttons?",
+      "Are research claims marked with their source (a session, data the person gave) or as an assumption to test, with no invented users or quotes?",
+      "Is every interface string in copy.md, with buttons that say what happens and errors that say how to fix them?",
+      "Did the work stay design-only: no product code written, no brand or marketing copy, no change to the acceptance criteria?"
+    ]
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
+}
