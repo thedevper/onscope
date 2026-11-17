@@ -12,7 +12,7 @@ Everything stays small: budgets for rules, hooks, skills and code are checked by
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
 - **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits run freely, pushes ask until you switch them, money and production need your own words, and `rm` moves files to the Trash instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
-- **Role plugins, each usable alone.** qa-web, dev-web, dev-backend and dev-ops are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations.
+- **Role plugins, each usable alone.** qa-web, dev-web, dev-backend, dev-ops and po-pm are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations.
 - **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
 
 ## Built from real incidents
@@ -86,9 +86,6 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [ecc-council](https://github.com/affaan-m/ECC) (MIT, everywhere): Weighing a hard decision from several independent viewpoints.
 - [prompt-master](https://github.com/nidhinjs/prompt-master) (MIT, everywhere): Writing and tightening prompts for AI tools.
 - [security-audit](https://github.com/cloudflare/security-audit-skill) (MIT, everywhere): Security reviews and full audits with independently verified, machine-readable findings.
-- [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project): PRDs, experiment design, OKRs and lean canvas.
-- [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
-- [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project): Mapping user flows screen by screen.
 - [ddd](https://github.com/svngoku/coding-agents-skills) (MIT, per project): Domain-driven design: bounded contexts, aggregates, ubiquitous language.
 - [marketing-skills](https://github.com/coreyhaines31/marketingskills) (MIT, per project): Marketing work: copy, SEO, CRO, launches, email and ads.
 - [slidev](https://github.com/rhuss/cc-slidev) (MIT, per project): Slide decks written in Markdown with Slidev.
@@ -112,6 +109,9 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [nothing-design](https://github.com/dominikmartn/nothing-design-skill) (MIT, everywhere, with the dev-web role): Monochrome, typographic UI in the Nothing design language.
 - [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (MIT, per project, with the dev-web role): UI design systems: styles, palettes, font pairings, UX checks.
 - [vercel](https://github.com/vercel/vercel-plugin) (Apache-2.0, per project, with the dev-web role): Deploying and configuring apps on Vercel.
+- [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project, with the po-pm role): PRDs, experiment design, OKRs and lean canvas.
+- [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project, with the po-pm role): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
+- [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project, with the po-pm role): Mapping user flows screen by screen.
 <!-- recommend:end -->
 
 ## Development

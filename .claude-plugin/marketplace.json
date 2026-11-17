@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, dev-web, dev-backend, dev-ops), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, dev-web, dev-backend, dev-ops, po-pm), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -27,6 +27,11 @@
       "name": "dev-backend",
       "source": "./plugins/dev-backend",
       "description": "Builds the server side in any language from the acceptance criteria qa-web tests against: the API contract first, test first, one vertical slice at a time, safe reversible migrations, fixes QA's bug reports, finishes on the repo's own lint, typecheck, build and tests."
+    },
+    {
+      "name": "po-pm",
+      "source": "./plugins/po-pm",
+      "description": "The product owner and product manager job: discovery (problem, users, jobs to be done, interviews), a PRD with scope and non-goals, user stories with testable acceptance criteria in the qa/requirements.md file dev-web, dev-backend and qa-web build and test from, prioritisation, a roadmap cut into release slices, success metrics and experiment design."
     },
     {
       "name": "rodu",

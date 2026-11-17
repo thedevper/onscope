@@ -8,7 +8,7 @@ import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
 // The role plugins this repo ships, each with the catalog its role file's recommend point names.
-const ROLES = ['dev-backend', 'dev-ops', 'dev-web'];
+const ROLES = ['dev-backend', 'dev-ops', 'dev-web', 'po-pm'];
 const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
 const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
 const record = (config, plugins) => {
@@ -688,21 +688,42 @@ test("a name in onscope's and a role's catalog: onscope's is used, named once; a
   assert.equal(offer.find((o) => o.name === 'extra-go').from, 'extra');
 });
 
-test('moved entries keep their exact fields: each is the entry onscope 0.3 shipped, byte for byte as JSON', () => {
-  // sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex.
-  const before = {
-    'dev-backend': { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548' },
-    'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },
-    'dev-web': { 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
-  };
-  for (const [role, items] of Object.entries(before)) {
-    const got = roleCatalog(role).items;
-    assert.deepEqual(got.map((i) => i.name), Object.keys(items), role);
-    for (const it of got) {
-      assert.equal(createHash('sha256').update(JSON.stringify(it)).digest('hex').slice(0, 16), items[it.name], `${role}: ${it.name}`);
-      assert.ok(!catalog.items.some((i) => i.name === it.name), `${it.name} left onscope's catalog`);
+// sha256 of JSON.stringify(item) as skills/recommend/catalog.json held it before the split, first 16 hex.
+const MOVED = {
+  'dev-backend': { 'golang-samber': '4de18ba1aecbf297', 'golang-eduardo': '00f32c6dd8627c75', 'ecc-go': '59396026def849c1', 'ecc-backend': 'fbb1098fa4807548' },
+  'dev-ops': { 'ecc-terminal-ops': 'a618687014655b92' },
+  'dev-web': { 'frontend-design': 'd8519f0314da8db2', 'ecc-web': 'd9b508c2bed94dd5', 'nothing-design': 'c9235d25cd79d2bc', 'ui-ux-pro-max': '75ca56ffd3b3d080', vercel: '6bff991e04015c3f' },
+  'po-pm': { 'pm-product-on-purpose': '90ba6e6c911bbbb6', 'pm-wondelai': '2d126a81df522915', 'map-user-flow': 'db8439b69703e564' },
+};
+// Every moved entry is still in its role catalog, byte for byte, and gone from onscope's. Other entries a role adds are
+// the catalog-shape test's to judge, not this one's.
+function movedProblems(moved, catalogOf, onscope) {
+  const out = [];
+  for (const [role, items] of Object.entries(moved)) {
+    const got = catalogOf(role).items;
+    for (const name of Object.keys(items)) if (!got.some((i) => i.name === name)) out.push(`${role}: ${name} is missing`);
+    for (const it of got.filter((i) => i.name in items)) {
+      if (createHash('sha256').update(JSON.stringify(it)).digest('hex').slice(0, 16) !== items[it.name]) out.push(`${role}: ${it.name} changed`);
+      if (onscope.items.some((i) => i.name === it.name)) out.push(`${it.name} is still in onscope's catalog`);
     }
   }
+  return out;
+}
+
+test('moved entries keep their exact fields: each is the entry onscope 0.3 shipped, byte for byte as JSON', () => {
+  assert.deepEqual(movedProblems(MOVED, roleCatalog, catalog), []);
+});
+
+test('the moved-entry check lets a role add a well-formed entry, and still fails on one changed field or a missing entry', () => {
+  const real = roleCatalog('po-pm');
+  const only = { 'po-pm': MOVED['po-pm'] };
+  const extra = { ...real, items: [...real.items, { ...real.items[0], name: 'pm-new-entry' }] };
+  assert.deepEqual(movedProblems(only, () => extra, catalog), []);
+  const target = real.items.find((i) => i.name in only['po-pm']);
+  const changed = { ...real, items: real.items.map((i) => (i === target ? { ...i, why: `${i.why} ` } : i)) };
+  assert.deepEqual(movedProblems(only, () => changed, catalog), [`po-pm: ${target.name} changed`]);
+  const missing = { ...real, items: real.items.filter((i) => i !== target) };
+  assert.deepEqual(movedProblems(only, () => missing, catalog), [`po-pm: ${target.name} is missing`]);
 });
 
 test('an answer recorded before the move still counts under the moved name', () => {
