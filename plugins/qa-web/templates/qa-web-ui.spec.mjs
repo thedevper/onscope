@@ -1,10 +1,15 @@
-// qa-web UI spec 2. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
+// qa-web UI spec 3. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
 // pictures are the last good version every run is compared with, one set per OS (Playwright adds the platform to
 // each name). It runs once per screen size (projects qa-web-desktop and qa-web-mobile). The pages, masks, clock and
 // page values come from the requirements front matter (formats.md); content marked data-qa-web-mask is masked too.
-import { expect, test } from '@playwright/test';
+// Two layers run only when qa.mjs turns them on (QA_WEB_SETTINGS layers): performance when the repo has Lighthouse,
+// a passive security look when the site is served over https.
+import { chromium, expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const qa = JSON.parse(process.env.QA_WEB_SETTINGS || '{}');
 const pages = JSON.parse(process.env.QA_WEB_PAGES || '["/"]');
@@ -30,7 +35,7 @@ async function open(page, path) {
   }
   const errors = [];
   page.on('response', (r) => { if (r.status() >= 500) errors.push(r); });
-  await page.goto(fill(path));
+  const response = await page.goto(fill(path));
   // A page that polls never goes idle: wait a little, never the whole test timeout.
   await page.waitForLoadState('networkidle', { timeout: 3000 }).catch(() => {});
   // The site's own server error is never a good picture: no baseline is written from it, and the report can tell it
@@ -38,6 +43,61 @@ async function open(page, path) {
   const origin = new URL(page.url()).origin;
   const own = errors.filter((r) => new URL(r.url()).origin === origin).map((r) => `${r.status()} ${r.url()}`);
   if (own.length) throw new Error(`server answered 5xx on ${path}: ${own.slice(0, 3).join(', ')} (a site bug, or a setup fault such as a missing env: in the requirements)`);
+  return response;
+}
+
+// Lighthouse drives a Chromium of its own through a debugging port. The run's sign-in is put in that browser as it is
+// in the test's: cookies each on its own domain (Lighthouse's extraHeaders would send them with every request the page
+// makes, to any host) and localStorage per origin, which Lighthouse's storage reset leaves alone. Its tab opens in the
+// browser's default context, which only a persistent context lets Playwright fill. Lighthouse's default is a mobile
+// phone; the desktop size uses its desktop settings.
+async function lighthouse(page, mobile) {
+  const run = (await import('lighthouse')).default;
+  const config = mobile ? undefined : (await import('lighthouse/core/config/desktop-config.js')).default;
+  const port = await new Promise((ok, no) => { const s = createServer().on('error', no).listen(0, '127.0.0.1', () => { const { port: p } = s.address(); s.close(() => ok(p)); }); });
+  const profile = mkdtempSync(join(tmpdir(), 'qa-web-lighthouse-'));
+  const browser = await chromium.launchPersistentContext(profile, { args: [`--remote-debugging-port=${port}`] });
+  try {
+    const state = await page.context().storageState();
+    await browser.addCookies(state.cookies);
+    for (const { origin, localStorage: items } of state.origins) {
+      if (!items.length) continue;
+      const tab = await browser.newPage();
+      await tab.route('**/*', (r) => r.fulfill({ body: '' })); // only the origin is needed, never its page
+      await tab.goto(origin);
+      await tab.evaluate((kv) => { for (const { name, value } of kv) localStorage.setItem(name, value); }, items);
+      await tab.close();
+    }
+    const result = await run(page.url(), { port, output: 'json', logLevel: 'error', onlyCategories: ['performance'] }, config);
+    if (result?.lhr?.runtimeError) throw new Error(`Lighthouse could not measure ${page.url()}: ${result.lhr.runtimeError.message}`);
+    return result.lhr;
+  } finally {
+    await browser.close();
+    rmSync(profile, { recursive: true, force: true }); // the throwaway profile made above
+  }
+}
+
+// What a passive look at one response shows: headers that stop the page being sniffed or framed, HSTS on https, and
+// cookies that look like a session but page scripts can read. Nothing is sent to the site beyond opening the page.
+// A session cookie by its name: one holding "sess", or with a part sid, auth, jwt or token (auth_token, access-token,
+// next-auth.session-token). A CSRF token is read by page scripts on purpose, and "sid" inside a word (sidebar) is no
+// session.
+const sessionLike = (name) => !/csrf|xsrf/i.test(name) && (/sess/i.test(name) || name.toLowerCase().split(/[^a-z0-9]+/).some((p) => ['sid', 'auth', 'jwt', 'token'].includes(p)));
+
+async function securityFindings(page, response) {
+  const h = response ? await response.allHeaders() : {};
+  const https = page.url().startsWith('https:');
+  const found = [];
+  if (!/nosniff/i.test(h['x-content-type-options'] ?? '')) found.push('no "X-Content-Type-Options: nosniff" header');
+  if (!h['x-frame-options'] && !/frame-ancestors/i.test(h['content-security-policy'] ?? '')) found.push('no X-Frame-Options or CSP frame-ancestors: any site can frame this page');
+  if (https && !h['strict-transport-security']) found.push('no Strict-Transport-Security header');
+  for (const c of await page.context().cookies(page.url())) {
+    const session = sessionLike(c.name);
+    if (session && !c.httpOnly) found.push(`cookie ${c.name} looks like a session and page scripts can read it (no HttpOnly)`);
+    if (session && https && !c.secure) found.push(`cookie ${c.name} looks like a session and is not Secure`);
+    if (c.sameSite === 'None' && !c.secure) found.push(`cookie ${c.name} is SameSite=None without Secure`);
+  }
+  return found;
 }
 
 // Masks from the requirements: a selector for every page, or "/page selector" for one page.
@@ -84,5 +144,21 @@ for (const path of pages) {
     await open(page, path);
     const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(wide, `the page on ${path} scrolls sideways by ${wide}px at this screen size`).toBeLessThanOrEqual(0);
+  });
+
+  // Lighthouse's red band is under 50: a page there is slow for its users, whatever the machine.
+  if (qa.layers?.performance) test(`performance ${path}`, async ({ page, isMobile }) => {
+    test.setTimeout(180_000);
+    await open(page, path);
+    const lhr = await lighthouse(page, isMobile);
+    const score = Math.round((lhr.categories.performance.score ?? 0) * 100);
+    const metrics = ['largest-contentful-paint', 'total-blocking-time', 'cumulative-layout-shift'].map((id) => lhr.audits[id] && `${lhr.audits[id].title} ${lhr.audits[id].displayValue}`).filter(Boolean).join(', ');
+    test.info().annotations.push({ type: 'lighthouse', description: `${score} of 100 (${metrics})` });
+    expect(score, `Lighthouse performance on ${path} at this screen size is ${score} of 100 (${metrics}); under 50 is poor`).toBeGreaterThanOrEqual(50);
+  });
+
+  if (qa.layers?.security) test(`security ${path}`, async ({ page }) => {
+    const found = await securityFindings(page, await open(page, path));
+    expect(found, `passive security look at ${path} (response headers and cookies)`).toEqual([]);
   });
 }

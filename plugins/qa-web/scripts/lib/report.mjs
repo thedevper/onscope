@@ -4,8 +4,11 @@ import { existsSync, readdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { SEVERITY } from './formats.mjs';
 
-const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'bugs'];
-const LAYER_NAME = { regression: 'Regression e2e', screenshot: 'UI: screenshots vs last good', accessibility: 'UI: accessibility', layout: 'UI: fits the screen', bugs: 'Bug tests (fail until fixed)' };
+const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'performance', 'security', 'bugs'];
+const LAYER_NAME = { regression: 'Regression e2e', screenshot: 'UI: screenshots vs last good', accessibility: 'UI: accessibility', layout: 'UI: fits the screen', performance: 'Performance (Lighthouse)', security: 'Basic security (headers, cookies)', bugs: 'Bug tests (fail until fixed)' };
+// The layers that run only when their tool or target is there (target.mjs optionalLayers). A run.json from before
+// them has no `layers`, and their rows stay out.
+const OPTIONAL = ['performance', 'security'];
 const NEW_BASELINE = /A snapshot doesn't exist at/;
 // Terminal colour codes in Playwright's error text.
 const plain = (s = '') => s.replace(/\u001b\[[0-9;]*m/g, '');
@@ -44,7 +47,8 @@ export function untested(criteria, tests) {
   const titles = tests.filter((t) => t.layer === 'regression' || t.layer === 'bugs').map((t) => t.title);
   return criteria.filter((c) => !titles.some((t) => names(c.id, t)));
 }
-const names = (id, title) => new RegExp(`(^|\\W)${id.replace('.', '\\.')}(\\W|$)`).test(title);
+// A role cell's role may hold a dash (P1/staff-lead), so after a cell id a dash goes on the name.
+const names = (id, title) => new RegExp(`(^|\\W)${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${id.includes('/') ? '(?![\\w-])' : '(\\W|$)'}`).test(title);
 
 // What the regression suite (the repo's tests and the checks qa-web kept) replayed of each criterion this run:
 // passed = every test naming it that ran passed (one skipped on a browser is no failure), so a person need not check
@@ -60,6 +64,59 @@ export function replayed(criteria, tests) {
     out[!mine.length ? 'none' : ran.length && ran.every((t) => t.status === 'passed') ? 'passed' : 'failing'].push(c.id);
   }
   return out;
+}
+
+// One line of .qa-web/history.jsonl for a run: the pass rate over the suite and the UI checks (bug tests fail until
+// their fix by design; a new baseline or a skip ran nothing), the flaky tests, and the criteria and role cells no test
+// names (checks: the criteria plus the matrix cells).
+export function historyEntry(run, tests, checks) {
+  const counted = tests.filter((t) => t.layer !== 'bugs' && ['passed', 'failed', 'flaky'].includes(t.status));
+  return {
+    date: run.date, sha: run.sha ?? null, pr: run.pr ?? null, url: run.url ?? null,
+    passed: counted.filter((t) => t.status === 'passed').length, ran: counted.length,
+    flaky: tests.filter((t) => t.status === 'flaky').map((t) => t.title),
+    untested: untested(checks, tests).map((c) => c.id),
+  };
+}
+
+// history.jsonl's text to its runs: a line that does not read, or reads as something other than a run (another
+// version's shape, a hand edit), is left out, never a crash of the report.
+export function parseHistory(text) {
+  const run = (e) => e && typeof e.ran === 'number' && typeof e.passed === 'number' && Array.isArray(e.flaky) && Array.isArray(e.untested);
+  return text.split('\n').flatMap((l) => { try { const e = l.trim() && JSON.parse(l); return run(e) ? [e] : []; } catch { return []; } });
+}
+
+// The same commit and PR again (the rerun after exploring) replaces its line, so the trend compares runs of different
+// code, not the two runs of one QA pass. A run with no commit (a preview deploy) is known by its address instead.
+export function addHistory(history, entry, keep = 100) {
+  const last = history.at(-1);
+  const key = (e) => e?.sha ?? e?.url ?? null;
+  const same = key(last) !== null && key(last) === key(entry) && String(last.pr ?? '') === String(entry.pr ?? '');
+  return [...(same ? history.slice(0, -1) : history), entry].slice(-keep);
+}
+
+// The trend section: this run (the last entry) against the one before. '' with no history. checks: the criteria and
+// role cells the requirements hold now, so one struck since the last run is not counted as newly tested.
+export function trend(history, checks = null) {
+  const now = history.at(-1);
+  const prev = history.at(-2);
+  if (!now) return '';
+  const rate = (e) => (e.ran ? Math.round((100 * e.passed) / e.ran) : null);
+  const pct = (e) => (rate(e) === null ? 'nothing ran' : `${rate(e)}% (${e.passed} of ${e.ran})`);
+  if (!prev) return `### Trend\n\nPass rate ${pct(now)}, ${now.flaky.length} flaky, ${now.untested.length} criteria and role cells with no test. First run with a history: the next run compares against this one.`;
+  const diff = (a, b, unit = '') => (a === null || b === null ? '' : a === b ? 'same' : `${a > b ? '+' : ''}${a - b}${unit}`);
+  const out = ['### Trend', '', `Against the last run: ${prev.date}${prev.sha ? ` at ${prev.sha.slice(0, 7)}` : ''}${prev.pr ? ` (PR ${prev.pr})` : ''}.`, '',
+    '| | This run | Last run | Change |', '|---|---|---|---|',
+    `| Pass rate | ${pct(now)} | ${pct(prev)} | ${diff(rate(now), rate(prev), ' points')} |`,
+    `| Flaky tests | ${now.flaky.length} | ${prev.flaky.length} | ${diff(now.flaky.length, prev.flaky.length)} |`,
+    `| Criteria and role cells with no test | ${now.untested.length} | ${prev.untested.length} | ${diff(now.untested.length, prev.untested.length)} |`];
+  const again = now.flaky.filter((f) => prev.flaky.includes(f));
+  const fresh = now.flaky.filter((f) => !prev.flaky.includes(f));
+  const current = checks && new Set(checks.map((c) => c.id));
+  const tested = prev.untested.filter((id) => !now.untested.includes(id) && (!current || current.has(id)));
+  const notes = [again.length && `Flaky again: ${again.join(', ')}.`, fresh.length && `Newly flaky: ${fresh.join(', ')}.`, tested.length && `Newly tested: ${tested.join(', ')}.`].filter(Boolean);
+  if (notes.length) out.push('', notes.join(' '));
+  return out.join('\n');
 }
 
 // The OSes that have screenshot baselines in a -snapshots folder (Playwright ends each name with -<platform>.png).
@@ -83,10 +140,11 @@ function answered(run) {
 
 // run: { kind: 'preview' | 'local', url, sha?, pr?, date?, server?, platform?, provisional?, serverErrors?, odd? };
 // snapshots: the OSes with baselines (platforms()); bugs: [{ file, meta, sections }]; review and explore: the
-// reviewer's and the explorer's notes, markdown or ''.
+// reviewer's and the explorer's notes, markdown or ''; history: the lines of .qa-web/history.jsonl, this run last;
+// proposed: the explorer's proposed acceptance criteria (.qa-web/proposed.md), markdown or ''.
 // Returns { body, attach, missing }: attach lists the image files the body references, for `gh pr comment --attach`;
 // missing, the ones named that are not on disk (left out of the body).
-export function compose({ run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true }) {
+export function compose({ run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true, history = [], proposed = '' }) {
   const attach = [];
   const missing = []; // named, but not on disk: gh would refuse the whole comment over one missing --attach file
   const img = (path, alt) => {
@@ -112,7 +170,8 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
     : '## qa-web: ✅ no problems found';
   const where = `Ran against ${answered(run)}${run.sha ? ` at ${run.sha.slice(0, 7)}` : ''}, judged against the requirements, not the code.`;
 
-  const rows = LAYERS.filter((l) => l !== 'bugs' || tests.some((t) => t.layer === 'bugs')).map((l) => {
+  const rows = LAYERS.filter((l) => (l !== 'bugs' || tests.some((t) => t.layer === 'bugs')) && (!OPTIONAL.includes(l) || run.layers?.[l])).map((l) => {
+    if (run.layers?.[l] && !run.layers[l].on) return `| ${LAYER_NAME[l]} | not run: ${run.layers[l].why} |`;
     const n = count(tests.filter((t) => t.layer === l));
     const parts = Object.entries(STATUS_WORD).filter(([s]) => n[s]).map(([s, w]) => `${n[s]} ${w}`);
     return `| ${LAYER_NAME[l]} | ${parts.length ? parts.join(', ') : 'not run'} |`;
@@ -157,6 +216,9 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
     out.push('', `Screenshot baselines are per OS: this run compared ${run.platform}'s${others.length ? `; baselines for ${others.join(', ')} are kept apart` : ''}. A run on another OS (a Linux CI) writes its own baselines the first time; those are not failures.`);
   }
   if (gaps.length) out.push('', '### Acceptance criteria with no test yet', '', ...gaps.map((c) => `- ${c.id} ${c.text}`));
+  if (proposed?.trim()) out.push('', '### Proposed acceptance criteria', '', 'QA met behaviour that no criterion covers, or one too vague to check; instead of guessing what is expected, it proposes a wording. Add each one you agree with to the requirements file.', '', proposed.trim());
+  const tr = trend(history, criteria);
+  if (tr) out.push('', tr);
   if (explore?.trim()) out.push('', '<details><summary>What exploratory QA covered</summary>', '', explore.trim(), '', '</details>');
   if (review?.trim()) out.push('', '### Review against the requirements', '', review.trim());
   out.push('', '<sub>qa-web reads the requirements and tests the running site; it does not read the code or the diff.</sub>');

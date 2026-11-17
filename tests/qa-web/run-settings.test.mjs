@@ -226,4 +226,9 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 2\./);
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
   assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
+  // Each file has its own version: a UI spec from before the optional layers (2) is refused while the config (2) is current.
+  writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), '// qa-web UI spec 2. Written by qa-web\n');
+  assert.match(cli(dir, 'run').json.message, /qa-web-ui\.spec\.mjs was written by an older qa-web \(version 2; this one writes 3\)/);
+  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', 'v2', 'qa', 'qa-web-ui.spec.mjs')]);
+  assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 3\./);
 });

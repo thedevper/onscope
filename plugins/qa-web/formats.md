@@ -30,6 +30,12 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 
 ## R2 Sign in
 - AC2.1 …
+
+## Roles
+| Action | admin | staff | patient |
+|---|---|---|---|
+| P1 refund a payment | yes | no | no |
+| P2 see every booking | yes | yes | no |
 ```
 
 - **A requirement** is a `## R<n> <title>` heading. Under it, quote the asker's own words (`>`) when there are any:
@@ -48,9 +54,25 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
   criterion is a bug.
 - **Accessibility** faults break no listed criterion: cite `criteria: [a11y]`, a site-wide id for WCAG A and AA
   faults that needs no line in the requirements file.
+- **A criterion is checkable**: it names what a person sees or can do, with numbers where there are any ("shows the
+  booking number within 2 seconds", not "is fast"). `qa.mjs requirements` lists under `vague` the criteria with a
+  word no test can check (fast, easy, user-friendly, properly …); the file still reads clean. QA never guesses what a
+  vague or missing criterion means: it proposes a wording (below, "Proposed criteria").
+- **`## Roles`** (optional): who may do what, as a table. The first column is an action with its own id (`P<n>`,
+  stable like a criterion's), one column per role (one word each, as the test accounts in `## QA notes` are named),
+  each cell `yes` (the role may) or `no` (the role is refused: the control is absent, or the server answers no when
+  asked directly), as in the example above. Every cell is checked on its own, allowed and refused alike: a cell's id is the action and the role,
+  `P1/staff`, and a test names it in its title like a criterion (`test('P1/staff cannot refund a payment', …)`); a
+  bug names it in `criteria`. Cells count with the criteria in `replayed` and in "no test yet". An action that a role
+  may do only on its own records is two actions ("P3 cancel own booking", "P4 cancel another patient's booking").
 - **`## QA notes`** (optional): what a tester needs and cannot learn from the site, such as the server's
-  environment, the seed data, the sign-in flow and test accounts. Test accounts only, never a real password or
-  secret: put those in the env file `env-file:` names.
+  environment, the seed data, the sign-in flow and test accounts (one per role in `## Roles`). Test accounts only,
+  never a real password or secret: put those in the env file `env-file:` names.
+- **Proposed criteria** (`.qa-web/proposed.md`, written by QA, read by whoever owns the requirements): one list
+  line per proposal, the id it would take and the wording, marked `(new)` for behaviour no criterion covers or
+  `(reworded)` for a vague one, then why: `- AC1.4 (new) A refund larger than the amount paid is refused with a
+  message. Seen: the form takes any amount.` The report shows them; nothing is added to the requirements file
+  until its owner agrees.
 - Everything else in the file (notes, tables, pictures) is kept and read by people, not by the scripts.
 
 ### How QA runs (optional front matter keys)
@@ -70,6 +92,21 @@ pages: [/, /book, /login]      # pages the UI checks visit (default [/])
 Paths are from the repo root and stay inside it. Lists can also be written as a `key:` line followed by `- item` lines.
 
 `start` and `test` are commands taken from this file and run with a shell, and `auth` runs a setup file from the repo. Run qa-web only on a branch whose requirements file you trust, never on an untrusted outside pull request.
+
+### What a run keeps under `.qa-web/`
+
+- **`history.jsonl`**: one JSON line per run (date, commit, PR, tests passed of those that ran, the flaky ones, the
+  criteria and role cells no test names). A run again on the same commit and PR replaces its line; the last 100 are
+  kept; a run that only rewrote baselines adds none. The report's **Trend** compares the newest line with the one
+  before: pass rate (bug tests, baselines and skips left out), flaky tests, and checks with no test. Keep the file
+  where runs share it (a CI cache, or committed) for the trend to reach across machines.
+- **Optional layers** (`layers` in `run.json`): **performance** runs only when the repo already has `lighthouse`
+  installed (qa-web never installs it: ask the user before `npm i -D lighthouse`) and fails a page whose Lighthouse
+  performance score is under 50. **security** runs only against an https address, so a preview deploy (a local dev
+  server lacks the headers its host adds), and looks at each page's own response: `X-Content-Type-Options: nosniff`,
+  framing refused (`X-Frame-Options` or CSP `frame-ancestors`), `Strict-Transport-Security`, and cookies whose name
+  looks like a session (holding sess, or a part sid, auth, token or jwt; a CSRF token is left out) set HttpOnly and
+  Secure. Lighthouse gets the run's sign-in (its cookies and localStorage), so a signed-in page is measured signed in. The report says why a layer did not run.
 
 ## Bug report: `qa/bugs/BUG-<n>-<slug>.md`
 

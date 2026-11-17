@@ -86,3 +86,20 @@ export function playwrightAtLeast(root, major, minor) {
     return a > major || (a === major && b >= minor);
   } catch { return false; }
 }
+
+// A package the repo installed, found the way Node would look for it from the repo root (its package.json, whatever
+// the package exports).
+const installed = (root, name) => (createRequire(join(root, 'package.json')).resolve.paths(name) ?? []).some((d) => existsSync(join(d, name, 'package.json')));
+
+// The layers that run only when what they need is already there, like axe for accessibility: qa-web never installs a
+// tool for them. performance: Lighthouse, when the repo has it. security: a passive look at the response headers and
+// cookies, only against a site served over https (a local dev server sends none of what the host in front of the real
+// site adds, so its findings would be the dev server's). url: where QA runs, null when the repo config decides.
+// rewrite: the run only rewrites screenshot baselines (--accept-ui, --rebaseline), so it measures nothing else.
+export function optionalLayers(root, url, { rewrite = false } = {}) {
+  if (rewrite) return Object.fromEntries(['performance', 'security'].map((k) => [k, { on: false, why: 'this run only rewrote screenshot baselines' }]));
+  return {
+    performance: installed(root, 'lighthouse') ? { on: true } : { on: false, why: 'lighthouse is not installed in this repo; qa-web never installs it: ask the user before `npm i -D lighthouse`' },
+    security: /^https:\/\//.test(url ?? '') ? { on: true } : { on: false, why: 'the site under test is not served over https (a local dev server lacks the headers its host adds); it runs against a preview deploy' },
+  };
+}

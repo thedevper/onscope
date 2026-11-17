@@ -14,6 +14,10 @@ It works alone. It needs no other plugin.
 | UI: screenshots | Each page in the requirements is compared with the last good screenshot, at a desktop size and a mobile size (Pixel 7), signed in when the requirements name a sign-in, with the requirements' masks and fixed clock. |
 | UI: accessibility | [axe](https://github.com/dequelabs/axe-core) WCAG A/AA checks when the repo installs `@axe-core/playwright`. Otherwise basic checks: images without alt text, form fields without a label, controls without a name, and a missing `lang`. |
 | UI: fits the screen | No page scrolls sideways, at either size. |
+| Performance (optional) | [Lighthouse](https://github.com/GoogleChrome/lighthouse)'s performance score per page and size, failing under 50, when the repo already installs `lighthouse`. qa-web never installs it. |
+| Security (optional) | A passive look at each page's response, against an https site only (a preview deploy): `nosniff`, framing refused, HSTS, and session-like cookies that are HttpOnly and Secure. Nothing beyond opening the page is sent. |
+| Roles | Each cell of the requirements' role table (`P1/staff`), allowed and refused alike, is a check of its own. |
+| Trend | The report compares the pass rate, flaky tests and checks with no test with the last run (`.qa-web/history.jsonl`). |
 | Exploratory QA | Agents drive the real site like a person, in parallel, write bug reports with screenshots and repro steps, and add a bug test for each bug. |
 | Review | The PR's title, description and commits, read against the requirements. |
 

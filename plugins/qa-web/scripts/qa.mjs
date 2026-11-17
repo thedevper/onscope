@@ -16,8 +16,8 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
-import { compose, count, flatten, platforms, replayed } from './lib/report.mjs';
-import { envFor, findPreview, localTarget, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
+import { addHistory, parseHistory, compose, count, flatten, historyEntry, platforms, replayed } from './lib/report.mjs';
+import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
 
 const PLUGIN = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { positionals, values: opt } = parseArgs({
@@ -34,14 +34,19 @@ const CONFIG = 'playwright.qa-web.config.mjs';
 const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
 // The generated files carry a version on their first line; an older one lacks what this qa-web passes to it.
 const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
-const CURRENT = 2;
+// Each file's own version: the UI spec went to 3 with the optional performance and security layers.
+const CURRENT = { [CONFIG]: 2, [UI_SPEC]: 3 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
+const historyFile = join(out, 'history.jsonl');
+// The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.
+const history = () => (existsSync(historyFile) ? parseHistory(readFileSync(historyFile, 'utf8')) : []);
 
 function requirements() {
   const file = reqFile;
   if (!existsSync(file)) fail(2, `no requirements file at ${file}: ask the user for the requirements and acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
   const { data, problems } = parseRequirements(readFileSync(file, 'utf8'));
-  return { file, ...data, problems };
+  // checks: what a test names in its title and QA tracks one by one, the criteria and the role matrix's cells.
+  return { file, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
 
 function bugs() {
@@ -75,7 +80,7 @@ const older = () => Object.entries(VERSION).flatMap(([file, re]) => {
   const p = join(root, file);
   if (!existsSync(p)) return [];
   const v = Number(re.exec(readFileSync(p, 'utf8').slice(0, 300))?.[1] ?? 1);
-  return v < CURRENT ? [{ file, version: v }] : [];
+  return v < CURRENT[file] ? [{ file, version: v }] : [];
 });
 
 function init() {
@@ -135,7 +140,7 @@ function target(meta) {
 }
 
 // The settings the generated config and UI spec read (QA_WEB_SETTINGS), from the requirements front matter.
-const settings = (meta) => ({
+const settings = (meta, layers = {}) => ({
   auth: meta.auth,
   storageState: meta['storage-state'],
   values: meta.values && join(root, meta.values),
@@ -143,6 +148,7 @@ const settings = (meta) => ({
   clock: meta.clock,
   bugTests: meta['bug-tests'] ?? 'own',
   serverFile: join(out, 'server.json'),
+  layers: Object.fromEntries(Object.entries(layers).map(([k, v]) => [k, v.on])),
 });
 
 // Everything run and bug-test share: the checked requirements, Playwright, current generated files, the target, the
@@ -158,7 +164,7 @@ function prepare() {
   const stale = older();
   if (stale.length) {
     const { file, version } = stale[0];
-    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests:; environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
+    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT[file]}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests:; environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
   }
   const where = target(req.meta);
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
@@ -172,7 +178,8 @@ function prepare() {
   }
   mkdirSync(out, { recursive: true });
   preflight(env);
-  return { req, meta: req.meta, cli, where, env, qa: settings(req.meta) };
+  const layers = optionalLayers(root, where.url, { rewrite: Boolean(opt['accept-ui'] || opt.rebaseline) });
+  return { req, meta: req.meta, cli, where, env, layers, qa: settings(req.meta, layers) };
 }
 
 // One Chromium launch before the run: a missing browser fails here in a second, not once per test after a full run.
@@ -218,7 +225,7 @@ function run() {
   // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
   const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
   for (const f of ['run.json', 'results.json', 'bugs.json', 'bugs-alone.json', 'server.json']) rmSync(join(out, f), { force: true });
-  if (before && String(before.pr ?? '') !== String(where.pr ?? '')) for (const f of ['review.md', 'explore.md']) rmSync(join(out, f), { force: true });
+  if (before && String(before.pr ?? '') !== String(where.pr ?? '')) for (const f of ['review.md', 'explore.md', 'proposed.md']) rmSync(join(out, f), { force: true });
 
   // Accepting a UI change rewrites only qa-web's own baselines, never a screenshot the repo's e2e suite compares.
   // "=changed" and "=all" came in Playwright 1.50; before it, a bare --update-snapshots rewrote the ones it compared.
@@ -260,13 +267,15 @@ function run() {
   const record = {
     ...where, date: today(), platform: process.platform, server, exitCode: main.exitCode, results: main.results,
     ...(bugRun && { bugResults: bugRun.results, bugExitCode: bugRun.exitCode }),
-    bugTests: qa.bugTests, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd,
+    bugTests: qa.bugTests, layers: ctx.layers, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd,
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
+  // The trend across runs (report): one line per commit and PR, never for a run that only rewrote baselines.
+  if (!update) writeFileSync(historyFile, addHistory(history(), historyEntry(record, all, ctx.req.checks)).map((e) => JSON.stringify(e)).join('\n') + '\n');
   const hint = ctx.meta.test || ctx.meta['env-file'] ? null : scriptHint(root);
   // The explorer checks by hand only what the suite did not replay (replayed.none), what failed (replayed.failing),
   // and what is new or changed since.
-  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.criteria, main.tests) }), ...(hint && { notes: [hint] }) };
+  return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(hint && { notes: [hint] }) };
 }
 
 // An explorer's check of the tests it wrote, alone: each test's status and whether it failed at its check step. A
@@ -309,7 +318,7 @@ function report() {
   const tests = [...read1(record.results), ...read1(record.bugResults).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
-  const { body, attach, missing } = compose({ run: record, tests, criteria: requirements().criteria, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync });
+  const { body, attach, missing } = compose({ run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync });
   const file = join(out, 'comment.md');
   writeFileSync(file, body);
   return { ok: true, comment: file, attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };

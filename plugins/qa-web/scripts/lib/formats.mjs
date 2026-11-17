@@ -88,10 +88,19 @@ export function parseRequirements(text) {
   for (const [k, eg] of [['env', 'TZ=UTC'], ['mask', '.clock']]) if (typeof meta?.[k] === 'string') problems.push(`${k} must be a list, such as [${eg}]`);
   const requirements = [];
   const seen = new Set();
+  let table = null; // the `## Roles` section's table lines, null with no such section
+  let roles = false; // reading that section now
   let fenced = false; // a heading or list inside a ``` code block is an example, not a requirement
   for (const line of body.split(/\r?\n/)) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
     if (fenced) continue;
+    if (/^##\s/.test(line) && (roles = /^##\s+Roles\s*$/i.test(line))) {
+      // A second one is refused and left unread: its rows under the first table's roles would be wrong cells.
+      if (table) { problems.push('## Roles is used twice: one table holds every role and action'); roles = false; }
+      table ??= [];
+      continue;
+    }
+    if (roles && /^\s*\|/.test(line)) { table.push(line); continue; }
     const r = REQ.exec(line);
     if (r) {
       if (seen.has(r[1])) problems.push(`${r[1]} is used twice`);
@@ -112,8 +121,54 @@ export function parseRequirements(text) {
   }
   if (!requirements.length) problems.push('no requirements: add at least one "## R1 <title>" heading');
   else for (const r of requirements) if (!r.criteria.length) problems.push(`${r.id} has no acceptance criteria ("- AC${r.id.slice(1)}.1 …")`);
-  return { data: { meta: meta ?? {}, requirements, criteria: requirements.flatMap((r) => r.criteria) }, problems };
+  const criteria = requirements.flatMap((r) => r.criteria);
+  const matrix = roleMatrix(table, problems);
+  return { data: { meta: meta ?? {}, requirements, criteria, matrix, vague: vague(criteria) }, problems };
 }
+
+// The role x action matrix (formats.md, "Roles"): a table whose first column is an action with its id (P<n>) and
+// whose other columns are roles, each cell yes (the role may) or no (the role is refused). Every cell is checked on
+// its own, so each has an id a test names in its title, like a criterion: P1/staff.
+function roleMatrix(lines, problems) {
+  const none = { roles: [], actions: [], cells: [] };
+  if (!lines) return none;
+  const row = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  const rows = lines.filter((l) => !/^\s*\|[\s:|-]+\|?\s*$/.test(l)).map(row); // the |---| line is no row
+  if (!rows.length) { problems.push('## Roles has no table: | Action | admin | staff | … |, one row per action'); return none; }
+  const roles = rows[0].slice(1);
+  if (!roles.length) { problems.push('## Roles: the table has no roles: one column per role after the Action column'); return none; }
+  for (const [i, r] of roles.entries()) {
+    if (!/^[\w-]+$/.test(r)) problems.push(`## Roles: role "${r}" must be one word (letters, digits, - or _), such as front-desk`);
+    if (roles.indexOf(r) !== i) problems.push(`## Roles: role "${r}" is used twice`);
+  }
+  const actions = [];
+  const cells = [];
+  const ids = new Set();
+  for (const [first, ...values] of rows.slice(1)) {
+    const a = /^(P\d+)\s+(.+)$/.exec(first);
+    if (!a) { problems.push(`## Roles: row "${first}" must start with an action id, such as "P1 refund a payment"`); continue; }
+    const [, id, text] = a;
+    if (ids.has(id)) problems.push(`## Roles: ${id} is used twice`);
+    ids.add(id);
+    if (values.length !== roles.length) { problems.push(`## Roles: ${id} has ${values.length} cell${values.length === 1 ? '' : 's'} for ${roles.length} roles`); continue; }
+    actions.push({ id, text });
+    roles.forEach((role, i) => {
+      const v = values[i].toLowerCase();
+      if (v !== 'yes' && v !== 'no') { problems.push(`## Roles: ${id}/${role} must be yes or no, found "${values[i]}"`); return; }
+      cells.push({ id: `${id}/${role}`, action: id, role, allowed: v === 'yes', text: `${role} ${v === 'yes' ? 'can' : 'cannot'} ${text}` });
+    });
+  }
+  return { roles, actions, cells };
+}
+
+// Words that name a feeling, not something a test can see. A criterion with one is still read; QA proposes a
+// checkable wording for it (formats.md) instead of guessing what it means.
+const VAGUE = ['fast', 'quick', 'quickly', 'slow', 'easy', 'easily', 'simple', 'simply', 'user-friendly', 'intuitive', 'intuitively', 'properly', 'correctly', 'appropriate', 'appropriately', 'nice', 'nicely', 'good', 'clean', 'seamless', 'seamlessly', 'smooth', 'smoothly', 'robust', 'reasonable', 'as needed', 'if needed', 'etc', 'and so on', 'works well', 'should work'];
+const VAGUE_RE = new RegExp(`(?<![\\w-])(${VAGUE.map((w) => w.replace(/[-\s]/g, (c) => (c === '-' ? '\\-' : '\\s+'))).join('|')})(?![\\w-])`, 'gi');
+const vague = (criteria) => criteria.flatMap((c) => {
+  const words = [...new Set([...c.text.matchAll(VAGUE_RE)].map((m) => m[1].toLowerCase()))];
+  return words.length ? [{ id: c.id, words }] : [];
+});
 
 export const SEVERITY = ['critical', 'high', 'medium', 'low'];
 const STATUS = ['open', 'fixed', 'wontfix'];
