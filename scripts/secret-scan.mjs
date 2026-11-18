@@ -209,8 +209,9 @@ const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osa
 // env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' git push runs the push, #316),
 // as delete-match.mjs reads it (#307). A word with an expansion keeps the NAME= rule: ${A:=git} may expand to no =, a
 // substitution's text and place are not in t ($(echo git push -o)=x origin runs a push), and an unquoted $X may split
-// into the program ('a b'=$X push, X='1 git'). A brace before the = may leave none ({a=1,git}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.pre && !x.t.startsWith('-') && x.t.includes('=') &&
+// into the program ('a b'=$X push, X='1 git'), as an unquoted expansion after the = does (env A=$X push, #323). A brace
+// before the = may leave none ({a=1,git}). A word starting with - is an env flag.
+const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
 // Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
@@ -222,18 +223,24 @@ function unwrap(words, env) {
   while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop();
   if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '');
   let assigned = false;
+  let wrapped = false;
   for (;;) {
     const a = w[0]?.t ?? '';
-    const assign = !w[0]?.pre && /^([A-Za-z_]\w*)=(.*)$/s.exec(a);
-    if (assign) {
-      if (/^GIT_/.test(assign[1]) || gitWord(assign[2])) {
-        if (w[0].dyn) return { uncertain: true };
-        env[assign[1]] = assign[2];
+    // shell-words reads the assignment itself: "X=1" git push and X\=1 git push run the program X=1 (#323). After a
+    // wrapper the word is an argument, which an unquoted expansion after its = splits.
+    if (w[0]?.assign && !(wrapped && w[0].split)) {
+      // An append (GIT_DIR+=/o) or an element adds to a value the line does not show.
+      const assign = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(a);
+      if (assign && (/^GIT_/.test(assign[1]) || gitWord(assign[4]))) {
+        if (w[0].dyn || assign[2] || assign[3]) return { uncertain: true };
+        env[assign[1]] = assign[4];
       }
       assigned = true;
       w.shift();
     } else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return { w: [] };
+      // time is a reserved word: the words after it are read as at the start of a command.
+      wrapped ||= a !== 'time';
       w.shift();
       if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
       const val = WRAPPERS[a];
@@ -309,7 +316,8 @@ export function gitActions(command, cwd) {
     if (!x.dyn || x.sub || !vars.size) return x;
     let ok = true;
     const t = x.t.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a, b) => known(a ?? b, at) ?? ((ok = false), m));
-    return ok && !/[$`]/.test(t) ? { ...x, t, dyn: false } : x;
+    // A value read here has no blank or glob, so it splits into nothing.
+    return ok && !/[$`]/.test(t) ? { ...x, t, dyn: false, split: false } : x;
   };
   // Worktrees a git worktree add on this line makes, by folder (#314). Their folder is not there
   // until the line runs, so a step there is read in the repo that adds it: a push sends the start
@@ -394,7 +402,7 @@ export function gitActions(command, cwd) {
       if (u.assigned && alone && !nested && !depth && !seg.depth && !seg.piped && !line.slice(0, seg.start).includes('||')) {
         for (const x of words) {
           const [, key, value] = /^([A-Za-z_]\w*)=(.*)$/s.exec(x.t) ?? [];
-          if (!key) continue;
+          if (!key || !x.assign) continue;
           const once = (line.match(new RegExp(String.raw`(?<![\w$]|\$\{)${key}(?!\w)`, 'g')) ?? []).length === 1;
           // A value with a blank or a glob splits or expands again when the shell reads $NAME.
           if (!x.dyn && once && !/[\s*?[]/.test(value)) vars.set(key, { t: untilde(value), line, from: seg.start, cond: line.slice(0, seg.start).replaceAll('&&', '\0').split(/[;&\n]|\|\|/).at(-1).includes('\0') });

@@ -265,8 +265,8 @@ test('a substitution before a word\'s = makes it the program, not an assignment:
   for (const cmd of ['export $(echo GIT)_DIR=/o; git push', 'export GIT_DIR=/o; git push']) {
     assert.deepEqual(gitActions(cmd, cwd).map((a) => [a.kind, a.sure]), [['any', undefined]], cmd);
   }
-  // A substitution after the = keeps the assignment, so the push is read as a push.
-  for (const cmd of ['X=$(date) git push', 'env X=$(date) git push', 'X=a$(date)b git push']) {
+  // A substitution after the = keeps the assignment, so the push is read as a push (after env, a quoted one, #323).
+  for (const cmd of ['X=$(date) git push', 'env X="$(date)" git push', 'X=a$(date)b git push']) {
     assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
   }
 });
@@ -618,4 +618,18 @@ test('a push from a worktree the line adds sends that commit, not every unpushed
   clean(`git worktree add -q --detach ${wt} ${sha} && cd ${wt} && ln -s ${repo}/node_modules node_modules && git rebase -q origin/main && git reset -q --soft origin/main && git commit -q -m "fix: x (#1)" && git log --oneline -1 && git diff --stat HEAD~1 && git push origin HEAD:main`);
   // A quoted name before the = is still an assignment, not a crash.
   assert.equal(scan(`A"B"=1; git push origin HEAD:x`).code, 0);
+});
+
+// After env a word is an argument, so an unquoted expansion after its = splits it into the program: env
+// A=$(echo ' git push') runs env A= git push. A quoted or escaped = is no assignment: "X=1" git push runs the program
+// X=1, so the line is no sure push (#323).
+test('an env word split by an expansion after its =, and a quoted =, are no assignment: the line is unsure (#323)', () => {
+  const cwd = tempDir();
+  for (const cmd of [`env A=$(echo ' git push')`, `env A=$X git push`, `env X=$(date) git push`, `"X=1" git push`, `X\\=1 git push`, `'GIT_DIR=/o' git push`, `GIT_DIR+=/o git push`, `GIT_DIR[0]=/o git push`]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
+  // A value read earlier on the line has no blank, so it does not split.
+  for (const cmd of [`X=1; env A=$X git push`, `env A="$X" git push`, `X=1 git push`]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind).filter((k) => k !== 'other'), ['push'], cmd);
+  }
 });

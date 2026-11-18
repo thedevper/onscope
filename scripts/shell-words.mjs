@@ -6,7 +6,10 @@
 //   w      its words, quotes and backslashes removed: { t: text, dyn: holds a $ expansion or a
 //          command substitution, sub: holds a $( ) ` ` <( ) >( ) substitution (its text is not in t),
 //          pre: one of them comes before its first =, so it is no NAME=value assignment,
-//          glob: an unquoted * ? or [, br: an unquoted { }
+//          glob: an unquoted * ? or [, br: an unquoted { }, assign: the shell reads it as an assignment
+//          (a literal unquoted NAME=, NAME+= or NAME[…]= at its start: "X=1" and X\=1 are programs),
+//          split: an unquoted $ or substitution after its first =, which a program's argument splits
+//          on (env A=$X), src: its source text, quotes kept }
 //   out    the words its output redirects write to (> >> >| &> &>> n>), not n>&m duplicates
 //   piped  its input comes from a pipe (| or |&); here: from a here-document or here-string
 //   body   its here-document text; raw, start, end: its source text and span in the line
@@ -57,9 +60,31 @@ export function shellWords(line, depth = 0, offset = 0) {
   let next = '';
   let heredocs = [];
   let group = 0;
-  const at = () => (word ??= { t: '', dyn: false });
+  let k = 0;
+  // Of the open word: from, where it starts; lit, only plain unquoted characters so far; eq, its first unquoted = is
+  // behind.
+  let from = 0;
+  let lit = true;
+  let eq = false;
+  const at = () => {
+    if (!word) {
+      word = { t: '', dyn: false };
+      from = k;
+      lit = true;
+      eq = false;
+    }
+    return word;
+  };
+  // Quoting, an escape or an expansion: before the first = it ends the literal name, after it an unquoted
+  // expansion splits.
+  const mark = (expands) => {
+    at();
+    lit &&= eq;
+    if (expands && !q && eq) word.split = true;
+  };
   const open = (piped) => (cur = { w: [], out: [], piped, here: false, body: '', raw: '', start: 0, end: 0, depth: depth + group });
   const end = () => {
+    if (word) word.src = line.slice(from, k);
     if (word && next === 'here') cur.body += `${word.t}\n`;
     else if (word && next === 'out') cur.out.push(word);
     else if (word && next !== 'skip') cur.w.push(word);
@@ -77,7 +102,7 @@ export function shellWords(line, depth = 0, offset = 0) {
     open(piped);
   };
   open(false);
-  for (let k = 0; k < line.length; k++) {
+  for (; k < line.length; k++) {
     const c = line[k];
     const two = line.slice(k, k + 2);
     if (q === "'") {
@@ -86,15 +111,18 @@ export function shellWords(line, depth = 0, offset = 0) {
     } else if (c === '\\' && k + 1 < line.length) {
       if (line[k + 1] === '\n') k++;
       else {
+        mark(false);
         if (q === '"' && !'"\\$`'.includes(line[k + 1])) at().t += c;
         at().t += line[++k];
       }
     } else if (!q && two === "$'") {
       const [t, j] = ansiC(line, k + 2);
+      mark(false);
       at().t += t;
       k = j;
     } else if (two === '$(' && line[k + 2] === '(') {
       const j = line.indexOf('))', k + 3);
+      mark(true);
       at().dyn = true;
       at().t += line.slice(k, j < 0 ? line.length : j + 2);
       k = j < 0 ? line.length : j + 1;
@@ -106,6 +134,7 @@ export function shellWords(line, depth = 0, offset = 0) {
         if (line[j] === '(') d++;
       }
       out.push(...shellWords(line.slice(from, j), depth + group + 1, offset + from));
+      mark(true);
       at().dyn = true;
       at().sub = true;
       // Before the word's first =, so the shell reads no assignment there ($(echo git push -o)X=1 is the program, #319).
@@ -118,7 +147,7 @@ export function shellWords(line, depth = 0, offset = 0) {
         at().t += c;
       }
     } else if (c === "'" || c === '"') {
-      at();
+      mark(false);
       q = c;
     } else if (c === '#' && !word) {
       while (k + 1 < line.length && line[k + 1] !== '\n') k++;
@@ -182,7 +211,15 @@ export function shellWords(line, depth = 0, offset = 0) {
       }
     } else if (/\s/.test(c)) end();
     else {
-      if (c === '$') at().dyn = true;
+      if (c === '$') {
+        // A lone or trailing $ ($, $"…") expands to nothing new, so it splits nothing.
+        mark(/[\w{@*#?$!-]/.test(line[k + 1] ?? ''));
+        at().dyn = true;
+      }
+      if (c === '=' && (at(), !eq)) {
+        eq = true;
+        word.assign = lit && /^[A-Za-z_]\w*(\[[^\]]*\])?\+?$/.test(word.t);
+      }
       if (c === '*' || c === '?' || c === '[') at().glob = true;
       if (c === '{') at().br = true;
       at().t += c;

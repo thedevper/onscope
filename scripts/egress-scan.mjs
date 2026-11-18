@@ -49,9 +49,9 @@ const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\
 
 // env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' gh gist create runs the gh,
 // #316), the rule of secret-scan.mjs. A word with an expansion keeps the NAME= rule: a substitution's text and place
-// are not in t ($(echo gh gist create)=x .env), and an unquoted $X may split into the program. A brace before the =
-// may leave none ({a=1,gh}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.pre && !x.t.startsWith('-') && x.t.includes('=') &&
+// are not in t ($(echo gh gist create)=x .env), and an unquoted $X may split into the program, after the = too (env
+// A=$X gist create, #323). A brace before the = may leave none ({a=1,gh}). A word starting with - is an env flag.
+const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
 // Strip ( { ) } and the known wrappers with their flags, collecting GH_REPO set on the line; null
@@ -62,24 +62,33 @@ function unwrap(words, env) {
   if (w[0]) w[0].t = w[0].t.replace(/^[({]+/, '');
   while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop();
   if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '');
+  // False for an append or an element (GH_REPO+=x) on a name the scan reads: it adds to a value the line does not show.
   const assign = (t) => {
-    const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(t);
-    if (m?.[1] === 'GH_REPO') env.GH_REPO = m[2];
+    const m = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(t);
+    if ((m?.[2] || m?.[3]) && /^(GH_REPO|GIT_(DIR|WORK_TREE))$|_proxy$/i.test(m[1])) return false;
+    if (m?.[1] === 'GH_REPO') env.GH_REPO = m[4];
     if (/^GIT_(DIR|WORK_TREE)$/.test(m?.[1] ?? '')) env.gitDir = true;
     if (/_proxy$/i.test(m?.[1] ?? '')) env.proxy = true;
-    return m;
+    return true;
   };
+  let wrapped = false;
   for (;;) {
     const a = w[0]?.t ?? '';
-    if (!w[0]?.pre && assign(a)) w.shift();
+    // shell-words reads the assignment itself: "X=1" gh … runs the program X=1 (#323). After a wrapper the word is an
+    // argument, which an unquoted expansion after its = splits.
+    if (w[0]?.assign && !(wrapped && w[0].split)) {
+      if (!assign(a)) return null;
+      w.shift();
+    }
     else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return [];
+      wrapped = true;
       w.shift();
       if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
       while (w[0]?.t.startsWith('-') || (a === 'env' && envSets(w[0]))) {
         const f = w.shift();
         if (a === 'env' && envSets(f)) {
-          assign(f.t);
+          if (!assign(f.t)) return null;
           continue;
         }
         if (WRAPPERS[a]?.test(f.t)) w.shift();

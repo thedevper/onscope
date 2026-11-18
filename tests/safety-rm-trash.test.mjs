@@ -203,3 +203,19 @@ test('a $ name that ends in rm is no delete; one glued to rm in the source still
     assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
   }
 });
+
+// #322: a python3 here-document that edits a source file with str.replace was denied as one that deletes: a
+// JavaScript RE.exec( in its string made every string a shell line, and a ? in one read as a glob program.
+test('a here-document whose string holds a method named exec reads as data; os.exec* still runs a shell line (#322)', () => {
+  const py = (body) => `python3 - <<'EOF'\n${body}\nEOF`;
+  const js = "const has = (v) => (RE.test(v) ? typeof m[RE.exec(v)[1]] === 'string' : existsSync(join(repo, v)));";
+  for (const cmd of [py(`s = \"\"\"${js}\"\"\"`), py(`p = 'src/a.js'\ns = open(p).read()\ns = s.replace('${js}', '')\nopen(p, 'w').write(s)`), `node -e "/x/.exec('a ? b')"`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+  for (const cmd of [py('import os\nos.remove("a.js")'), py(`import os\nos.execvp('sh', ['sh', '-c', '$(echo r)m -rf x'])`), py(`import subprocess\nsubprocess.run('$(echo r)m -rf x', shell=True)`),
+    // An .exec on anything that does not read as a regular expression may be a process module under another name.
+    py(`import os as o\no.execvp('sh', ['sh', '-c', '$(echo r)m -rf x'])`), `node -e 'cp.exec("$(echo r)m -rf x")'`, `node -e 'x.execSync("$(echo r)m -rf x")'`,
+    `node - <<'EOF'\nprocess.execve('/bin/sh', ['sh', '-c', '$(echo r)m -rf x'], process.env)\nEOF`]) {
+    assert.match(trashCommand(cmd, '/T', 'S').deny ?? '', /here-document that deletes|built at run time|built from \$/, cmd);
+  }
+});

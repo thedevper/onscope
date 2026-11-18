@@ -339,9 +339,9 @@ test('a substitution before a word\'s = makes it the program, not an assignment:
     'timeout 5 $(echo rm -rf /w/x)X=1',
   ])
     assert.equal(verdict(line), 'deny', line)
-  // A substitution after the = keeps the assignment.
+  // A substitution after the = keeps the assignment (after env, a quoted one: an unquoted one splits, #323).
   assert.equal(verdict('X=$(date) echo hi'), 'pass')
-  assert.equal(verdict('env X=$(date) echo hi'), 'pass')
+  assert.equal(verdict('env X="$(date)" echo hi'), 'pass')
 })
 
 // Each wrapper's own flags that take a value (#315): env -P/-C/-u/-S and GNU env's long forms, bundled or attached the
@@ -392,5 +392,45 @@ test('a delete after a wrapper flag that takes a value, or after sudo and an odd
     assert.equal(verdict(line), 'deny', line)
   for (const line of ['env -P /bin ls', "env -S'echo hi'", "env -S'-i' ls", 'env --chdir /tmp ls', "sudo 'a b=1' ls", 'sudo -u root ls',
     "script -qc 'ls' /dev/null", 'xargs -i echo {}', 'watch -d ls', '/usr/bin/time -o /tmp/t ls'])
+    assert.equal(verdict(line), 'pass', line)
+})
+
+// After env or sudo a word is an argument, so an unquoted expansion after its = splits it: a real
+// `env A=$(echo ' echo ran')` prints ran. env -S reads the words after it again with their substitutions, and a
+// quoted or escaped = is no assignment for the shell: "X=1" rm and X\\=1 rm run the program X=1 (#323).
+test('an env word split by an expansion after its =, and env -S with a substitution, are denied; a quoted = is the program (#323)', () => {
+  for (const line of [
+    "env A=$(echo ' rm -rf /w/x')",
+    "env A=`echo ' rm -rf /w/x'`",
+    'sudo A=$(echo rm -rf /w/x)',
+    'env A=$X rm -rf /w/x',
+    'env X=$(date) echo hi',
+    // With no blank in $X the words after it are the program, so their delete counts.
+    'env A=$X find . -delete',
+    'sudo A=$X find . -delete',
+    'env A=$X B=1 find . -delete',
+    'env A=$HOME git clean -fdx',
+    'env A=$X/x find /w -delete',
+    // A later split word after env is split too, and a substitution after the = builds the program.
+    "env A=$X B=$(printf ' r%s -rf /w/x' m)",
+    "env A=$(printf ' r%s -rf /w/x' m)/x",
+    "env -S'-i' $(echo rm -rf /w/x)",
+    "env -S'-i' $(echo rm -rf /w/x)X=1",
+    "env -S'-i' `echo rm -rf /w/x`",
+    // A string to split built at run time is a program name built at run time.
+    'env -S"$(echo rm -rf /w/x)"',
+    'env -S "$(echo rm -rf /w/x)"',
+    'env --split-string="$(echo rm -rf /w/x)"',
+    'script -c "$(echo rm -rf /w/x)" log',
+    // One with only $NAME is read again, so its delete counts.
+    'env -S"$D/bin/find /w -delete"',
+  ])
+    assert.equal(verdict(line), 'deny', line)
+  for (const line of ['"X=1" rm -rf /w/x', 'X\\=1 rm -rf /w/x', "'X=1' rm -rf /w/x"])
+    assert.equal(verdict(line), 'pass', line)
+  // A quoted value or a bare $NAME with no delete on the line still runs, as a bare $NAME program does.
+  // So does a $NAME path after the =, a lone $, and an assignment after time, a reserved word that splits nothing.
+  for (const line of ['env A="$(date)" echo hi', 'env NODE_ENV=$E node app.js', "env -S'-i' echo $(date)", 'X=$(date) echo hi',
+    'env PATH=$HOME/bin:$PATH npm test', 'env NODE_ENV=$1 node app.js', 'env A=$ ls', 'time A=$(date) ls'])
     assert.equal(verdict(line), 'pass', line)
 })

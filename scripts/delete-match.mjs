@@ -19,9 +19,10 @@ export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osa
 // env 'a b=1' rm -rf x (#307); sudo the same unless the word starts with / or = (its parse_args.c is_envar, #315). env
 // sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the program. A
 // word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment. A substitution before the = (pre:
-// $(echo rm)=x, its text not in t) makes the word the program too (#319).
-const nameAssign = p => !p.pre && /^[A-Za-z_]\w*=/.test(p.t)
-const anyAssign = p => !p.pre && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
+// $(echo rm)=x, its text not in t) makes the word the program too (#319), and so does an unquoted expansion after the
+// = (split): env A=$(echo ' rm -rf x') runs env A= rm -rf x (#323).
+const nameAssign = p => !p.pre && !p.split && /^[A-Za-z_]\w*=/.test(p.t)
+const anyAssign = p => !p.pre && !p.split && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
 const WRAPPERS = {
   sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
   doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'] },
@@ -52,12 +53,17 @@ const option = (t, spec) => {
     if (spec.short?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) || undefined }
   }
 }
-// A word as the shell would read it again: quoted when it holds no expansion, so a ; or blank in it stays its own.
-const again = x => x.dyn || x.sub || x.glob || x.br ? x.t : quote(x.t)
+// A word as the shell would read it again: its source text, so a substitution in it runs again where it was (env
+// -S'-i' $(echo rm -rf x), #323); quoted when it holds no expansion, for a word with no source.
+const again = x => x.src ?? (x.dyn || x.sub || x.glob || x.br ? x.t : quote(x.t))
 // The builtins that run a string as code: exec, eval, compile and Function, bare or through builtins, __builtins__,
 // globalThis or window. A method of anything else (re.compile(, /x/.exec() runs no code; a shell exec is SHELL_OUT's.
 const RUNS_CODE = /(?<![\w.$])(?:(?:builtins|__builtins__|globalThis|window)\.)?(exec|eval|compile|Function)\s*\(/
 const SHELL_OUT = /\b(system|exec\w*|spawn\w*|popen\w*|subprocess|child_process|Command|qx|shell_exec|passthru)\b/
+// A regular expression's exec method: on a /…/ literal, or on a name that reads as one (RE, re, regex, PATH_RE,
+// nameRe, urlPattern). It runs no process, so JavaScript's RE.exec(v) in a string a python3 here-document writes to a
+// file is no shell-out (#322); any other .exec( (a child_process or os module under another name) still is.
+const REGEX_EXEC = /(?:\/[dgimsuyv]*|(?<![\w$.])(?:[A-Z][A-Z\d_]*_)?(?:RE|re|regexp?|REGEXP?|pattern|PATTERN|rx|RX)|(?<![\w$.])[a-z]\w*(?:Re|Regexp?|Pattern))\.exec\s*\(/g
 const FIND_RUN = /^-(exec|execdir|ok|okdir)$/
 const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/
 const DELETES_IN_CODE = /os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
@@ -103,24 +109,30 @@ const assigns = (a, whole) => {
   if (!m) return ASSIGN.test(a)
   return /^\d+$/.test(m[2]) || (/^[\w.-]+$/.test(m[2]) && new RegExp(`\\b(declare|typeset|local)\\s+(-\\w+\\s+)*-\\w*A\\w*\\s+([-\\w]+\\s+)*${m[1]}\\b`).test(whole))
 }
-export function bare(words, whole = '') {
+export function bare(words, whole = '', wrapped = false) {
   const w = words.filter(x => !KEYWORDS.test(x.t))
-  let wrapped = false
   for (;;) {
     const a = w[0]?.t ?? ''
-    if (!w[0]?.pre && assigns(a, whole)) w.shift()
+    // shell-words reads the assignment itself: "X=1" rm and X\=1 rm run the program X=1 (#323). After a wrapper the
+    // word is an argument, which an unquoted expansion after its = splits.
+    if (w[0]?.assign && !(wrapped && w[0].split) && assigns(a, whole)) w.shift()
     else if (Object.hasOwn(WRAPPERS, base(a))) {
       const name = base(a)
       const spec = WRAPPERS[name]
-      wrapped = true
+      // time is a reserved word: the words after it are read as at the start of a command.
+      wrapped ||= a !== 'time'
       w.shift()
       const setting = spec?.set ?? nameAssign
       while (w.length && (/^-/.test(w[0]?.t ?? '') || setting(w[0]) || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
-        const o = option(w.shift().t, spec)
+        const f = w.shift()
+        const o = option(f.t, spec)
         if (!o) continue
-        const value = o.value ?? w.shift()?.t ?? ''
+        const vw = o.value === undefined ? w.shift() : undefined
+        const value = o.value ?? vw?.t ?? ''
         // env -S splits its string into words that env reads as its own (env -S'-i' rm …), ahead of the words after it;
-        // script -c runs its string, and its next word is the typescript file.
+        // script -c runs its string, and its next word is the typescript file. A string with a substitution
+        // (env -S"$(echo rm -rf x)") is a program name built at run time; one with only $NAME is read again.
+        if (spec.split?.includes(o.name) && (vw ?? f).sub) return { w: [vw ?? { ...f, t: value }, ...w], wrapped }
         if (spec.split?.includes(o.name)) return { w, wrapped, inner: spec.again ? [name, value, ...w.map(again)].join(' ') : value }
       }
       if (name === 'script') w.shift()
@@ -176,13 +188,18 @@ const replacers = whole => {
 // the last segment right after the closing ) or ` ("$(git rev-parse --show-toplevel)/bin/tool").
 const BARE_NAME = /^\$(?:([A-Za-z_]\w*)|\{[A-Za-z_]\w*\})$/
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// A word that env or sudo splits at a $NAME after its = (env A=$X …, env PATH=$HOME/bin:$PATH …): the program is what
+// $X splits into, or, when it holds no blank, the words after it. With a substitution after the = it is built.
+const splitName = p => !!p?.split && !p.sub
 function composed(p, whole, raw) {
   if (!p) return false
   const t = p.t
   const bareName = BARE_NAME.exec(t)
   const n = bareName?.[1]
   if (n && [...raw.matchAll(/\$(\w+)(?:["'\\])+(\w)/g)].some(m => m[1] !== n && n.startsWith(m[1] + m[2]))) return true
-  if (p.dyn && !bareName) {
+  if (p.split && p.sub) return true
+  // A split $NAME word (splitName) is no more built than a bare $NAME.
+  if (p.dyn && !bareName && !splitName(p)) {
     const flat = t.replace(/\$\(\([^)]*\)\)|\$\{[^}]*\}/g, '$')
     const flatLast = base(flat)
     if (!flat.includes('/') || !flatLast || flatLast.includes('$')) return true
@@ -205,13 +222,15 @@ const hereBody = c => {
 }
 
 // What makes one simple command a delete, if anything.
-function form(c, whole) {
-  const { w, wrapped, inner } = bare(c.w, whole)
+function form(c, whole, after = false) {
+  const { w, wrapped, inner } = bare(c.w, whole, after)
   if (inner !== undefined) return deleteForm(inner, whole)
   // A program word put together at run time is denied on any line; a bare $NAME only in a line that names a delete.
   // The xargs in front of this very command counts too when the command comes from a string (sh -c 'xargs -I% %').
   const repl = replaced(c.w)
   if (composed(w[0], whole, c.raw) || (repl && w[0]?.t.includes(repl))) return COMPOSED
+  const next = splitName(w[0]) && form({ ...c, w: w.slice(1) }, whole, true)
+  if (next) return next
   const name = base(w[0]?.t ?? '')
   const args = w.slice(1).map(x => x.t)
   // A shell named by $ given a -c string ($SHELL -c '${Y}m -rf a') runs a built name in it like sh -c does.
@@ -271,7 +290,7 @@ function form(c, whole) {
     // than the last, so the reading ends. Python's own exec( runs Python, not a shell, so it does not make every string
     // a shell line (#290); os.exec*, execvp( (from os), system, popen and subprocess still do.
     const deletes = (s) => {
-      const strict = SHELL_OUT.test(/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s)
+      const strict = SHELL_OUT.test((/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s).replace(REGEX_EXEC, '('))
       const nested = RUNS_CODE.test(s)
       return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
         const x = m[1] ?? m[2] ?? m[3] ?? ''
