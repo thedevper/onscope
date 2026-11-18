@@ -17,7 +17,7 @@ import { readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
-import { shellWords } from './shell-words.mjs';
+import { envSets, leadAssign, shellWords } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
@@ -206,14 +206,6 @@ const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/;
 // Interpreters whose code string (-c, -e, eval) can run git without naming it as a shell word.
 const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
 
-// env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' git push runs the push, #316),
-// as delete-match.mjs reads it (#307). A word with an expansion keeps the NAME= rule: ${A:=git} may expand to no =, a
-// substitution's text and place are not in t ($(echo git push -o)=x origin runs a push), and an unquoted $X may split
-// into the program ('a b'=$X push, X='1 git'), as an unquoted expansion after the = does (env A=$X push, #323). A brace
-// before the = may leave none ({a=1,git}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
-  (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
-
 // Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
 // flag on a wrapper, env -S and similar make the segment uncertain.
 function unwrap(words, env) {
@@ -226,9 +218,7 @@ function unwrap(words, env) {
   let wrapped = false;
   for (;;) {
     const a = w[0]?.t ?? '';
-    // shell-words reads the assignment itself: "X=1" git push and X\=1 git push run the program X=1 (#323). After a
-    // wrapper the word is an argument, which an unquoted expansion after its = splits.
-    if (w[0]?.assign && !(wrapped && w[0].split)) {
+    if (leadAssign(w[0], wrapped)) {
       // An append (GIT_DIR+=/o) or an element adds to a value the line does not show.
       const assign = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(a);
       if (assign && (/^GIT_/.test(assign[1]) || gitWord(assign[4]))) {
@@ -381,6 +371,9 @@ export function gitActions(command, cwd) {
       const u = unwrap(words, env);
       const ctx = { dir, env };
       const anyGit = seg.w.some((x) => gitWord(x.t)) || /\bgit\b/.test(seg.body);
+      // A substitution as the program, after a wrapper the scan cannot read, or in what script runs may build git from
+      // any text, which the segment's own words do not show: $(printf g%sit) push, env -S'-i' $(echo gi''t) push (#328).
+      const subAny = seg.w.some((x) => x.sub);
       // sure: the segment is literally git commit or git push, only its arguments (or an earlier
       // step) are unread, so a credential in what it could send is denied in bypassPermissions like
       // a commit read in full (see sureScope). Its repo must be known: after a folder or repo change
@@ -390,7 +383,7 @@ export function gitActions(command, cwd) {
         actions.push({ kind: 'any', ctx: known ? ctx : { dir, env: {} }, force, ...(known && { sure, added, args }) });
       };
       if (u.uncertain) {
-        if (anyGit || unsure) uncertain();
+        if (anyGit || subAny || unsure) uncertain();
         continue;
       }
       // A plain NAME=value step at the top level is followed while its name is set nowhere else on
@@ -467,7 +460,7 @@ export function gitActions(command, cwd) {
         if (quiet) still = true;
         // Any other program may write into a worktree the line added, by any path (#318 review).
         else for (const t of trees) t.dirty ||= name;
-        if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
+        if ((prog.dyn && (unsure || prog.sub || /\bgit\b/.test(seg.raw))) || (name === 'script' && subAny) || ((anyGit || code) && !safe)) uncertain();
         else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
       }

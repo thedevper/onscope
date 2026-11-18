@@ -4,10 +4,13 @@
 // remove (exempt). The mod's header says what is denied and why. Imports only shell-words.mjs and
 // lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
 import { quote } from './lib/quote.mjs'
-import { shellWords } from './shell-words.mjs'
+import { leadAssign, shellWords } from './shell-words.mjs'
 
 const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
+// The flags that make a run of rm or find delete a tree, read where the program's name is not shown (#329).
+// -r alone is grep -r or ls -R, so a tree delete needs r and f together, or find's -delete.
+const RECURSIVE = /^-(?=[rRfivdI]*[rR])(?=[rRfivdI]*f)[rRfivdI]+$|^-delete$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const QUIET = /\s+2>\s*\/dev\/null\s*$/
 export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
@@ -113,9 +116,7 @@ export function bare(words, whole = '', wrapped = false) {
   const w = words.filter(x => !KEYWORDS.test(x.t))
   for (;;) {
     const a = w[0]?.t ?? ''
-    // shell-words reads the assignment itself: "X=1" rm and X\=1 rm run the program X=1 (#323). After a wrapper the
-    // word is an argument, which an unquoted expansion after its = splits.
-    if (w[0]?.assign && !(wrapped && w[0].split) && assigns(a, whole)) w.shift()
+    if (leadAssign(w[0], wrapped) && assigns(a, whole)) w.shift()
     else if (Object.hasOwn(WRAPPERS, base(a))) {
       const name = base(a)
       const spec = WRAPPERS[name]
@@ -289,13 +290,25 @@ function form(c, whole, after = false) {
     // a string inside it is seen: exec("import os; os.system('rm -rf x')") (#292). Each level's strings are shorter
     // than the last, so the reading ends. Python's own exec( runs Python, not a shell, so it does not make every string
     // a shell line (#290); os.exec*, execvp( (from os), system, popen and subprocess still do.
+    // A shell-out string whose program is a name, glued in front of a delete's tree flags (a + " -rf x", `${a} -rf x`,
+    // f"{a} -delete", "#{a} -rf x"): the name may be rm, read from anywhere (os.environ["T"]), so it is a program name
+    // built at run time (#329). A name set to "ls" in the code counts too: which value it holds when it runs is not read.
+    const builtShellOut = (x, s, at) => {
+      // The name comes in as ${a}, {a}, #{a}, a .format() {} or a % %s, or is joined in front with + (perl, php: .).
+      // find's -delete follows the paths (find . -name z -delete); a later -rf is someone's own flag (pytest -rf). A
+      // string prefix may follow the + (a + f" -rf {p}").
+      const m = /^\s*((?:\$|#)?\{\s*(?:[A-Za-z_]\w*)?\s*\}|%s)?(.*)$/s.exec(x)
+      const words = m[2].trim().split(/\s+/)
+      if (!RECURSIVE.test(words[0]) && !words.includes('-delete')) return false
+      return !!m[1] || /[\w$\])]\s*[+.]\s*[rRbBfFuU]{0,2}$/.test(s.slice(0, at))
+    }
     const deletes = (s) => {
       const strict = SHELL_OUT.test((/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s).replace(REGEX_EXEC, '('))
       const nested = RUNS_CODE.test(s)
       return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
         const x = m[1] ?? m[2] ?? m[3] ?? ''
         if (nested && /["'`]/.test(x) && deletes(x.replace(/\\(["'`\\])/g, '$1'))) return true
-        if (strict) return deleteForm(x, whole)
+        if (strict) return deleteForm(x, whole) || builtShellOut(x, s, m.index)
         return alone(x) || piece(x, s.slice(0, m.index), s.slice(m.index + m[0].length))
       })
     }

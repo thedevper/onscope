@@ -52,6 +52,19 @@ function ansiC(line, k) {
   return [t, k];
 }
 
+// The rules the scans share for a word at the front of a command, kept here so a fix reaches every scan (#330).
+// leadAssign: the word is an assignment the shell sets before the program. The shell reads it itself (assign): "X=1" git
+// push and X\=1 rm run the program X=1 (#323). After a wrapper (wrapped) the word is an argument, which an unquoted
+// expansion after its = splits (split).
+export const leadAssign = (x, wrapped = false) => !!x?.assign && !(wrapped && x.split);
+// envSets: env takes the word as an assignment. env takes any word holding =, a blank in its name too (env 'a b=1' git
+// push runs the push, #316; delete-match.mjs reads it so, #307). A word with an expansion keeps the NAME= rule: ${A:=git}
+// may expand to no =, a substitution's text and place are not in t ($(echo git push -o)=x origin runs a push, pre), and an
+// unquoted $X may split into the program ('a b'=$X push, X='1 git'), as an unquoted expansion after the = does (env A=$X
+// push, #323). A brace before the = may leave none ({a=1,git}). A word starting with - is an env flag.
+export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
+  (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
+
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
   let cur;

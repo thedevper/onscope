@@ -219,3 +219,20 @@ test('a here-document whose string holds a method named exec reads as data; os.e
     assert.match(trashCommand(cmd, '/T', 'S').deny ?? '', /here-document that deletes|built at run time|built from \$/, cmd);
   }
 });
+
+// #329: a shell-out string glued to a name, with a tree delete's flags, runs that name as the program; its value is read
+// at run time (os.environ), so even a name set to "ls" somewhere may hold rm.
+test('a shell-out string built from a name, with tree delete flags, is denied (#329)', () => {
+  for (const cmd of [`python3 -c 'import os, subprocess as s; a=os.environ["T"]; s.run(a + " -rf /w/x", shell=True)'`, "node -e 'x.execSync(`${a} -rf y`)'",
+    `python3 -c 'import os; os.system(cmd + " -Rf x")'`, `python3 -c 'import os; os.system(f"{c} -delete")'`, `ruby -e 'system("#{c} -rf x")'`, `python3 -c 'import os; os.system(a + "-rf x")'`, `python3 -c 'import os, subprocess as s; a = "ls" if c else os.environ["T"]; s.run(a + " -rf x", shell=True)'`,
+    `python3 -c 'import os; os.system("{} -rf x".format(a))'`, `python3 -c 'import os; os.system("%s -fr x" % a)'`, `perl -e 'system($a . " -rf x")'`,
+    `python3 -c 'import os; os.system(a + f" -rf {p}")'`, `python3 -c 'import os; os.system(os.environ["T"] + " -rf x")'`, `python3 -c 'import os; os.system(f"{c} . -name z -delete")'`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+  // Other flags, a literal program, or a string no shell runs stay as they were.
+  for (const cmd of [`python3 -c 'import subprocess as s; s.run(a + " -la", shell=True)'`, "node -e 'x.execSync(`ls ${a} -rf`)'",
+    `python3 -c 'print(a + " -rf x")'`, `python3 -c 'import os; os.system(grep + " -r foo .")'`, `python3 -c 'import os; os.system(f"{ls} -R x")'`,
+    `python3 -c 'import os; os.system(a + " --recursive x")'`, `python3 -c 'import os; os.system(f"{PY} -m pytest -rf")'`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+});

@@ -160,6 +160,13 @@ test('a computed program word or a git-core binary that may run git scans everyt
   for (const cmd of ['$(echo git) commit -m x', '`which git` commit -m x', '"$(which git)" commit -m x', '/usr/libexec/git-core/git-commit -m x', 'git-commit -m x', 'git-push origin main']) asks(scan(cmd), cmd);
 });
 
+// #328: a quote inside a substitution hides git from a reading of the segment's own words and raw text.
+test('a substitution that builds git, after env -S or script -c or as the program, scans everything (#328)', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of ["env -S'-i' $(echo gi''t) push origin", 'env -S"$(echo git) push" origin', `script -c "$(echo gi''t) push" /dev/null`, "script -q /dev/null $(echo gi''t) push", "$(echo gi''t) push origin", `env "$(echo gi''t)" push`, "env -S'-i' $(printf g%sit) push origin", '$(printf g%sit) push origin', '`printf g%sit` push origin']) asks(scan(cmd), cmd);
+});
+
 // A repo whose only secret is in an ignored .env, as in most real repos.
 function ignoredEnv() {
   const s = sandbox();

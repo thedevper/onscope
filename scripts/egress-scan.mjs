@@ -21,7 +21,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
-import { shellWords } from './shell-words.mjs';
+import { envSets, leadAssign, shellWords } from './shell-words.mjs';
 
 // Every Bash call starts this hook, so the scan's modules load only for a line naming gh, curl or wget.
 let findInDiff, spawnSync, GIT_SAFE, safety;
@@ -47,13 +47,6 @@ const expandHome = (p) => p.replace(/^~(?=\/|$)/, home());
 // owner/repo from `owner/repo` or a github.com URL, lowercased.
 const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\.git$/, '').toLowerCase();
 
-// env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' gh gist create runs the gh,
-// #316), the rule of secret-scan.mjs. A word with an expansion keeps the NAME= rule: a substitution's text and place
-// are not in t ($(echo gh gist create)=x .env), and an unquoted $X may split into the program, after the = too (env
-// A=$X gist create, #323). A brace before the = may leave none ({a=1,gh}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
-  (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
-
 // Strip ( { ) } and the known wrappers with their flags, collecting GH_REPO set on the line; null
 // (uncertain) when a wrapper flag is unknown, as the secret scan does (env -S, a flag with a value).
 function unwrap(words, env) {
@@ -74,9 +67,7 @@ function unwrap(words, env) {
   let wrapped = false;
   for (;;) {
     const a = w[0]?.t ?? '';
-    // shell-words reads the assignment itself: "X=1" gh … runs the program X=1 (#323). After a wrapper the word is an
-    // argument, which an unquoted expansion after its = splits.
-    if (w[0]?.assign && !(wrapped && w[0].split)) {
+    if (leadAssign(w[0], wrapped)) {
       if (!assign(a)) return null;
       w.shift();
     }
