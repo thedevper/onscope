@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
-import { findInDiff } from '../scripts/secret-scan.mjs';
+import { findInDiff, gitActions } from '../scripts/secret-scan.mjs';
 import { diffOf, git, runEntry, sandbox } from './secret-scan-helpers.mjs';
 
 // Credential shapes are built at run time, so this file itself never holds one.
@@ -222,6 +222,29 @@ test('git push scans the commits no remote has yet', () => {
   const res = scan('git push origin HEAD:main');
   asks(res, 'push HEAD');
   assert.match(res.reason, /deploy\.sh:1/);
+});
+
+test('env takes a word holding = and a blank as an assignment: the git push after it is scanned (#316)', () => {
+  const { repo, scan, stage } = pushed();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  for (const cmd of ['env X=1 git push origin HEAD:main', "env 'a b=1' git push origin HEAD:main", "env 'a{b=1' git push origin HEAD:main", 'env A="$(date)" git push origin HEAD:main']) {
+    const res = scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /deploy\.sh:1/, cmd);
+  }
+  // Read as a push, not the catch-all scan. A bare push in a folder with no repo runs no git, so the scan's
+  // time budget, counted from this file's import, cannot run out in a long suite.
+  const cwd = tempDir();
+  for (const cmd of ['env X=1 git push', "env 'a b=1' git push", "env 'a{b=1' git push", 'env A="$(date)" git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
+  }
+  // An expansion before the = can leave none, so ${A:=git} is the program, not an assignment; an env flag holding = is no assignment.
+  // A word with an expansion keeps the NAME= rule: a substitution's text is not in the word, and an unquoted $X may
+  // split into the program. A GIT_* value from an expansion is unknown.
+  for (const cmd of ['env ${A:=git} push', 'env --unset=X git push', 'env $(echo git push -o)=x origin', 'env "$(echo git push -o)=x" origin', 'env `echo git push -o`=x origin', "X='1 git'; env 'a b'=$X push", 'env "a b=$HOME" git push', 'env GIT_DIR=$D git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
 });
 
 test('push of another branch, --all, a renaming refspec, --tags and --mirror are scanned', () => {

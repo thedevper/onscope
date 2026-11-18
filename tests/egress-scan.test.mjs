@@ -75,6 +75,21 @@ test('gh gist create scans the files and always asks', () => {
   assert.doesNotMatch(clean.reason, /credential/);
 });
 
+test('env takes a word holding = and a blank as an assignment: the gh after it is scanned (#316)', () => {
+  const w = world();
+  for (const cmd of ['env X=1 gh gist create .env', "env 'a b=1' gh gist create .env", "env 'a{b=1' gh gist create .env", 'env A="$(date)" gh gist create .env']) {
+    const r = w.hook(cmd);
+    assert.equal(r.decision, 'ask', cmd);
+    assert.match(r.reason, /credential at \.env:1/, cmd);
+  }
+  assert.match(w.hook("env 'a b=1' GH_REPO=other/proj gh issue comment 1 --body-file notes.txt").reason, /other\/proj/);
+  // An expansion before the = can leave none, so ${A:=gh} is the program: unknown, it asks.
+  // A word with an expansion keeps the NAME= rule: a substitution's text is not in the word, and an unquoted $X may split into the program.
+  for (const cmd of ['env ${A:=gh} gist create notes.txt', 'env $(echo gh gist create)=x .env', "X='1 gh'; env 'a b'=$X gist create .env", 'env "a b=$HOME" gh gist create .env']) {
+    assert.match(w.hook(cmd).reason, /expansion/, cmd);
+  }
+});
+
 test('gh api writes: file fields are scanned, a foreign repo asks, the own repo passes, reads pass', () => {
   const w = world();
   const put = w.hook('gh api -X PUT repos/o/r/contents/x -F content=@.env');

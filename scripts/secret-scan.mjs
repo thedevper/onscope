@@ -206,6 +206,13 @@ const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/;
 // Interpreters whose code string (-c, -e, eval) can run git without naming it as a shell word.
 const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
 
+// env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' git push runs the push, #316),
+// as delete-match.mjs reads it (#307). A word with an expansion keeps the NAME= rule: ${A:=git} may expand to no =, a
+// substitution's text and place are not in t ($(echo git push -o)=x origin runs a push), and an unquoted $X may split
+// into the program ('a b'=$X push, X='1 git'). A brace before the = may leave none ({a=1,git}). A word starting with - is an env flag.
+const envSets = (x) => !!x && !x.t.startsWith('-') && x.t.includes('=') &&
+  (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
+
 // Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
 // flag on a wrapper, env -S and similar make the segment uncertain.
 function unwrap(words, env) {
@@ -230,10 +237,12 @@ function unwrap(words, env) {
       w.shift();
       if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
       const val = WRAPPERS[a];
-      while (w[0]?.t.startsWith('-') || (a === 'env' && /^[A-Za-z_]\w*=/.test(w[0]?.t ?? ''))) {
+      while (w[0]?.t.startsWith('-') || (a === 'env' && envSets(w[0]))) {
         const f = w.shift();
-        if (a === 'env' && /^[A-Za-z_]\w*=/.test(f.t)) {
-          if (/^GIT_/.test(f.t)) env[f.t.slice(0, f.t.indexOf('='))] = f.t.slice(f.t.indexOf('=') + 1);
+        if (a === 'env' && envSets(f)) {
+          const g = /^(GIT_\w*)=(.*)$/s.exec(f.t);
+          if (g && f.dyn) return { uncertain: true };
+          if (g) env[g[1]] = g[2];
         } else if (val?.test(f.t)) w.shift();
         else if (!/^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || (a === 'env' && f.t !== '-i' && f.t !== '--')) return { uncertain: true };
       }

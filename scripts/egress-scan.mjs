@@ -47,6 +47,13 @@ const expandHome = (p) => p.replace(/^~(?=\/|$)/, home());
 // owner/repo from `owner/repo` or a github.com URL, lowercased.
 const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\.git$/, '').toLowerCase();
 
+// env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' gh gist create runs the gh,
+// #316), the rule of secret-scan.mjs. A word with an expansion keeps the NAME= rule: a substitution's text and place
+// are not in t ($(echo gh gist create)=x .env), and an unquoted $X may split into the program. A brace before the =
+// may leave none ({a=1,gh}). A word starting with - is an env flag.
+const envSets = (x) => !!x && !x.t.startsWith('-') && x.t.includes('=') &&
+  (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
+
 // Strip ( { ) } and the known wrappers with their flags, collecting GH_REPO set on the line; null
 // (uncertain) when a wrapper flag is unknown, as the secret scan does (env -S, a flag with a value).
 function unwrap(words, env) {
@@ -69,9 +76,12 @@ function unwrap(words, env) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return [];
       w.shift();
       if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
-      while (w[0]?.t.startsWith('-') || (a === 'env' && /^[A-Za-z_]\w*=/.test(w[0]?.t ?? ''))) {
+      while (w[0]?.t.startsWith('-') || (a === 'env' && envSets(w[0]))) {
         const f = w.shift();
-        if (a === 'env' && assign(f.t)) continue;
+        if (a === 'env' && envSets(f)) {
+          assign(f.t);
+          continue;
+        }
         if (WRAPPERS[a]?.test(f.t)) w.shift();
         else if (!/^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || (a === 'env' && f.t !== '-i' && f.t !== '--')) return null;
       }
