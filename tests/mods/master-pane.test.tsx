@@ -38,19 +38,25 @@ const PANE = 'onscope-master'
 // budget, naming it and the time used, so a long timeline fails here with its cause instead of at random on CI. A
 // test whose check needs a longer wait (a pane constant it must wait out) says so with { mockedBudgetMs }.
 const MOCKED_BUDGET_MS = 5 * 60_000
-// Its wall-clock limit follows that budget at 15 ms per mocked second, where that is over the kit's 5 s. Measured
-// 2026-11-18 at load average 63 on 8 cores: 1-5 ms per mocked second, flat through a test, so the two tests that wait
-// out LIMIT_RETRY_MAX_MS (13 and 17 minutes) took 5.0 s and timed out, while 5 minutes still fits the kit's 5 s.
+// Its wall-clock limit is WALL_BASE_MS plus 15 ms per mocked second of that budget. Measured 2026-11-18 at load average
+// 63 on 8 cores: 1-5 ms per mocked second, flat through a test, so the two tests that wait out LIMIT_RETRY_MAX_MS (13
+// and 17 minutes) took 5.0 s and timed out. Measured 2026-11-19 at load average 100-130 on 8 cores (other suites
+// running, issue #312): most of a test's wall time is a cost of its own that follows the load, not its mocked time:
+// tests that advance 0-6 mocked seconds took 3.0-3.6 s and two of 33 and 66 s took 7.1-7.2 s, so the kit's 5 s failed
+// 6 tests in one run and 2 in the next, a different set each time. The mocked budget stays the check on a long
+// timeline; the wall limit only ends a test that hangs.
 const WALL_MS_PER_MOCKED_S = 15
-const KIT_TIMEOUT_MS = 5_000
-// The test now running: a new record per test. A test past the kit's timeout is reported but its body runs on, so
+const WALL_BASE_MS = 15_000
+// The test now running: a new record per test. A test past its wall limit is reported but its body runs on, so
 // world()'s clock charges the record it was made under, and refuses to move once a later test has started.
 let running = { name: '', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 }
 const ended = new WeakSet<object>()
+const registered = new Map<string, TestOptions>() // each test's options as given to the kit
 function test(name: string, ...rest: readonly [body: TestBody] | readonly [options: TestOptions & { mockedBudgetMs?: number }, body: TestBody]) {
   const [{ mockedBudgetMs = MOCKED_BUDGET_MS, ...options } = {}, body] = rest.length === 1 ? [undefined, rest[0]] : rest
-  const wallMs = (mockedBudgetMs / 1000) * WALL_MS_PER_MOCKED_S
-  kitTest(name, wallMs > KIT_TIMEOUT_MS && options.timeoutMs === undefined ? { ...options, timeoutMs: wallMs } : options, ($, on) => {
+  const given = { ...options, timeoutMs: options.timeoutMs ?? WALL_BASE_MS + (mockedBudgetMs / 1000) * WALL_MS_PER_MOCKED_S }
+  registered.set(name, given)
+  kitTest(name, given, ($, on) => {
     ended.add(running)
     running = { name, budgetMs: mockedBudgetMs, usedMs: 0 }
     return body($, on)
@@ -371,7 +377,16 @@ test('the next test starts from no mocked time used, with the 5-minute budget', 
   expect(running).toEqual({ name: 'the next test starts from no mocked time used, with the 5-minute budget', budgetMs: MOCKED_BUDGET_MS, usedMs: 0 })
 })
 
-// Seen 2026-11-18 under load: a test past the kit's timeout is reported, but its body runs on and advances its clock;
+// Issue #312: the wall limit leaves room for a test's own cost under load (WALL_BASE_MS), beside its mocked budget.
+test('a test gets a wall limit of 15 s plus 15 ms per mocked second of the 5-minute budget', async () => {
+  expect(registered.get(running.name)?.timeoutMs).toBe(19_500)
+})
+
+test('a test with its own budget gets a wall limit of 15 s plus 15 ms per mocked second of it', { mockedBudgetMs: 17 * 60_000 }, async () => {
+  expect(registered.get(running.name)?.timeoutMs).toBe(30_300)
+})
+
+// Seen 2026-11-18 under load: a test past its wall limit is reported, but its body runs on and advances its clock;
 // that time was charged to the next test, which failed its budget at 840 s for the 720 s it advances, and its polls
 // ran on beside it. Once a later test starts, the earlier test's clock refuses to move, which ends such a body.
 let leftRunning: { clock: ReturnType<typeof world>['clock']; record: typeof running } | undefined
