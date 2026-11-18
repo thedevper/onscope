@@ -36,7 +36,7 @@ Also look for things no criterion names but any user would call broken: errors i
    - It makes the records it changes itself and never relies on, or rewrites, the shared seed: other tests and explorers use it. A kind the site limits (branches, plans) gets one extra record, reused by every test.
    - It waits for the page (a heading, a message), not for an id of today's shape.
    - Steps two tests share go in `qa/bugs/fixtures.ts` once and are imported after; only add to that file.
-   - Check it with `qa.mjs bug-test <file> --repeat-each 3` plus the run's `--pr <N>` or `--preview <url>`, so it hits the same site (beside other explorers, a local server is shared only when the repo's `webServer` sets `reuseExistingServer: true`; if a check fails on a busy port, say so in your report): every run must fail with `failedAt: "check"`, for the reported reason. A test that fails before its check, or only some of the time, is fixed first: read its `trace` (`npx playwright show-trace <file>`) to see where. [R-pw-7] [R-pw-4]
+   - Check it with `qa.mjs bug-test <file> --repeat-each 3` plus the run's `--pr <N>` or `--preview <url>`, so it hits the same site (beside other explorers, a local server is shared only when the repo's `webServer` sets `reuseExistingServer: true`; if a check fails on a busy port, say so in your report): every run must fail with `failedAt: "check"`, for the reported reason (marked expected-to-fail, its status is `known-bug`). A test that fails before its check, or only some of the time, is fixed first: read its `trace` (`npx playwright show-trace <file>`) to see where. [R-pw-7] [R-pw-4]
    - Accessibility faults cite `criteria: [a11y]`.
 5. Use the next number for the next bug.
 

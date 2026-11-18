@@ -332,7 +332,7 @@ function bugTest() {
     copyFileSync(trace, to);
     return relative(root, to);
   };
-  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error, trace }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n'), ...(status === 'failed' && trace && { trace: keep(trace) }) })) };
+  return { ok: true, tests: r.tests.filter((t) => !signIn.includes(t.project)).map(({ title, file, project, status, failedAt, error, trace }) => ({ title, file, project, status, failedAt, error: error.split('\n').slice(0, 6).join('\n'), ...((status === 'failed' || status === 'known-bug') && trace && { trace: keep(trace) }) })) };
 }
 
 function report() {

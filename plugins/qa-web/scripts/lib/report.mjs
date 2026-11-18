@@ -22,7 +22,8 @@ const failedAt = (steps = []) => (function hit(list) { return list.some((s) => (
 export const openBugFailure = (t, bugs) => t.layer === 'bugs' && t.failedAt === 'check' && bugs.some((b) => b.meta.status === 'open' && b.meta.test === t.file);
 
 // Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, images, failedAt?, trace? }.
-// status: passed | failed | flaky | skipped | baseline (a first screenshot was written, nothing to compare yet).
+// status: passed | failed | flaky | skipped | baseline (a first screenshot was written, nothing to compare yet) |
+// known-bug (marked expected-to-fail, test.fail(), and it failed: Playwright's `expected` is no pass then).
 export function flatten(results) {
   const out = [];
   const walk = (suite, file) => {
@@ -33,9 +34,10 @@ export function flatten(results) {
       const layer = ui ? LAYERS.find((l) => spec.title.startsWith(`${l} `)) ?? 'layout' : t.projectName === 'qa-web-bugs' ? 'bugs' : 'regression';
       let status = { expected: 'passed', unexpected: 'failed', flaky: 'flaky', skipped: 'skipped' }[t.status] ?? 'failed';
       if (status === 'failed' && layer === 'screenshot' && NEW_BASELINE.test(error)) status = 'baseline';
+      if (status === 'passed' && t.expectedStatus === 'failed') status = 'known-bug';
       const images = (last.attachments ?? []).filter((a) => a.path && /^image\//.test(a.contentType ?? '')).map((a) => ({ name: a.name, path: a.path }));
       const trace = (last.attachments ?? []).find((a) => a.name === 'trace' && a.path)?.path;
-      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, images, ...(status === 'failed' && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
+      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, images, ...((status === 'failed' || status === 'known-bug') && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
     }
     for (const s of suite.suites ?? []) walk(s, s.file ?? file);
   };
@@ -43,8 +45,8 @@ export function flatten(results) {
   return out;
 }
 
-// Tests per status, every status present: { passed, failed, flaky, baseline, skipped }.
-const STATUS_WORD = { passed: 'pass', failed: 'fail', flaky: 'flaky', baseline: 'new baseline', skipped: 'skipped' };
+// Tests per status, every status present: { passed, failed, flaky, baseline, skipped, known-bug }.
+const STATUS_WORD = { passed: 'pass', failed: 'fail', flaky: 'flaky', baseline: 'new baseline', skipped: 'skipped', 'known-bug': 'known bug (expected to fail)' };
 export const count = (tests) => Object.fromEntries(Object.keys(STATUS_WORD).map((s) => [s, tests.filter((t) => t.status === s).length]));
 
 // The criteria no regression test names in its title (formats.md: tests name the criteria they check).
@@ -57,12 +59,13 @@ const names = (id, title) => new RegExp(`(^|\\W)${id.replace(/[.*+?^${}()|[\]\\]
 
 // What the regression suite (the repo's tests and the checks qa-web kept) replayed of each criterion this run:
 // passed = every test naming it that ran passed (one skipped on a browser is no failure), so a person need not check
-// it again by hand unless it changed; failing = one failed or was flaky, or every one was skipped; none = no test
-// names it, so it is checked by hand. Bug tests do not count: they fail until a fix, and pass only for the bug they
-// guard; expected-fail ones sit in the repo's suite, known by their BUG-<n> title (formats.md).
+// it again by hand unless it changed; failing = one failed, was flaky or is a known bug (expected to fail), or every
+// one was skipped; none = no test names it, so it is checked by hand. Bug tests do not count otherwise: they fail
+// until a fix, and pass only for the bug they guard; expected-fail ones sit in the repo's suite, known by their
+// BUG-<n> title (formats.md).
 export function replayed(criteria, tests) {
   const out = { passed: [], failing: [], none: [] };
-  const suite = tests.filter((t) => t.layer === 'regression' && !/(^|\W)BUG-\d+\b/.test(t.title));
+  const suite = tests.filter((t) => t.layer === 'regression' && (t.status === 'known-bug' || !/(^|\W)BUG-\d+\b/.test(t.title)));
   for (const c of criteria) {
     const mine = suite.filter((t) => names(c.id, t.title));
     const ran = mine.filter((t) => t.status !== 'skipped');
@@ -170,7 +173,11 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
   // Bugs and failing checks are counted apart: a bug's own regression test fails until it is fixed, so one sum would
   // count that bug twice.
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  const found = [open.length && plural(open.length, 'open bug'), failed.length && plural(failed.length, 'failing check')].filter(Boolean);
+  // A test marked expected-to-fail is its criterion's known bug: not a pass. One that is an open report's test (its
+  // `test:` file, as openBugFailure reads it, or its BUG-<n> in the title) is that bug, already counted.
+  const known = tests.filter((t) => t.status === 'known-bug');
+  const unreported = known.filter((t) => !open.some((b) => b.meta.test === t.file || names(b.meta.id, t.title)));
+  const found = [open.length && plural(open.length, 'open bug'), failed.length && plural(failed.length, 'failing check'), unreported.length && plural(unreported.length, 'known bug')].filter(Boolean);
   const head = found.length
     ? `## qa-web: ❌ ${found.join(', ')} (this comment does not block the merge)`
     : '## qa-web: ✅ no problems found';
@@ -209,6 +216,14 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
       if (rest.length) out.push('', '  ```', ...rest.slice(0, 12).map((l) => `  ${l.slice(0, 200).replace(/```/g, "'''")}`), '  ```');
       const diff = t.images.find((i) => /-diff\.png$/.test(i.name)) ?? t.images.find((i) => /-actual\.png$/.test(i.name)) ?? t.images[0];
       if (diff) out.push(`  ${img(diff.path, `${t.title} (${t.project})`)}`);
+    }
+  }
+
+  if (known.length) {
+    out.push('', '### Known bugs (expected to fail)', '', 'Each test is marked expected-to-fail, so the criteria it names count as failing, not passed. Once the code passes, remove the mark; change nothing else in the test.', '');
+    for (const t of known) {
+      const crit = criteria.filter((c) => names(c.id, t.title)).map((c) => c.id);
+      out.push(`- **${t.title}** (${t.project}) \`${t.file}\`${crit.length ? `: ${crit.join(', ')} fails` : ''}`);
     }
   }
 

@@ -118,6 +118,33 @@ test('dry run: the whole site, both screen sizes, a known bug, a planted accessi
   assert.match(qa(dir, env, 'report').json.body, /\| UI: screenshots vs last good \| 4 pass \|/);
 });
 
+// #296: with bug-tests: expected-fail, a criterion whose only test is marked test.fail() (not built yet) is a known
+// bug, never replayed as passed nor counted as a pass in the comment.
+test('dry run: an expected-to-fail test leaves its criterion failing, as a known bug', { skip, timeout: 300_000 }, async () => {
+  const dir = sandbox();
+  const env = { PORT: String(await freePort()) };
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace('qa-web: 1\n', 'qa-web: 1\nbug-tests: expected-fail\n') + '- AC2.2 The home page shows a banner.\n');
+  writeFileSync(join(dir, 'e2e', 'banner.spec.ts'), [
+    "import { expect, test } from '@playwright/test';",
+    "test('AC2.2 the home page shows a banner', async ({ page }) => {",
+    "  test.fail(true, 'not built yet');",
+    "  await page.goto('/');",
+    "  await test.step('check', async () => { await expect(page.getByText('banner')).toBeVisible({ timeout: 1000 }); });",
+    '});',
+  ].join('\n'));
+  const r = qa(dir, env, 'run');
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.replayed, { passed: ['AC1.1', 'AC1.2'], failing: ['AC2.2'], none: ['AC1.3', 'AC2.1'] });
+  assert.equal(r.json.summary['known-bug'], 1);
+  // Checked alone, it still says where it failed: at its check, for the reported reason.
+  const alone = qa(dir, env, 'bug-test', 'e2e/banner.spec.ts');
+  assert.deepEqual(alone.json.tests.map((t) => [t.status, t.failedAt]), [['known-bug', 'check']], alone.stderr);
+  const body = qa(dir, env, 'report').json.body;
+  assert.match(body, /\| Regression e2e \| 2 pass, 1 fail, 1 known bug \(expected to fail\) \|/);
+  assert.match(body, /### Known bugs \(expected to fail\)\n\n[^#]*- \*\*AC2\.2 the home page shows a banner\*\* \(\S+\) `e2e\/banner\.spec\.ts`: AC2\.2 fails/);
+});
+
 // The pilot's faults, end to end: signed-in pages, the server's environment through `env:` and the repo's own test
 // command, a page with an id, a mask and a fixed clock, a server error that makes the baselines provisional and a
 // --rebaseline that clears them, bug tests in a run of their own, and one that depends on another's data.

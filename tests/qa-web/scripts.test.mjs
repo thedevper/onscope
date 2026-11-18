@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { frontMatter, parseBug, parseRequirements } from '../../plugins/qa-web/scripts/lib/formats.mjs';
-import { compose, count, flatten, openBugFailure, replayed, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
+import { compose, count, flatten, historyEntry, openBugFailure, replayed, untested } from '../../plugins/qa-web/scripts/lib/report.mjs';
 import { findPreview, localTarget, playwrightAtLeast, playwrightCli, repoConfig } from '../../plugins/qa-web/scripts/lib/target.mjs';
 import { run, tempDir } from '../helpers.mjs';
 
@@ -167,6 +167,35 @@ test('replayed: a criterion is replayed only when every suite test naming it pas
   assert.deepEqual(replayed(crit, tests), { passed: ['AC1.1'], failing: ['AC1.2', 'AC1.3'], none: ['AC2.1', 'AC2.10'] });
 });
 
+// #296: Playwright reports a test.fail() that fails as status `expected` with expectedStatus `failed`; one whose mark
+// outlived the fix (it passes) is `unexpected`.
+const xfail = (title, status) => ({ title, tests: [{ projectName: 'chromium', status, expectedStatus: 'failed', results: [{ status: status === 'expected' ? 'failed' : 'passed' }] }] });
+const XFAIL = { suites: [{ file: 'e2e/banner.spec.ts', specs: [xfail('AC9.1 the page shows a banner', 'expected'), xfail('BUG-7 AC9.2 the banner closes', 'expected'), xfail('AC9.3 the banner links home', 'unexpected'), result('chromium', 'AC9.4 the banner has a title', 'expected')] }] };
+
+test('an expected-to-fail test is a known bug, never a pass: its criterion fails in replayed, the table and the headline', () => {
+  const t = flatten(XFAIL);
+  assert.deepEqual(t.map((x) => [x.layer, x.status]), [['regression', 'known-bug'], ['regression', 'known-bug'], ['regression', 'failed'], ['regression', 'passed']]);
+  const crit = ['AC9.1', 'AC9.2', 'AC9.3', 'AC9.4'].map((id) => ({ id, text: id }));
+  // A BUG-<n> title keeps a passing or plainly failing bug test out, but an expected failure is its criterion's known bug.
+  assert.deepEqual(replayed(crit, t), { passed: ['AC9.4'], failing: ['AC9.1', 'AC9.2', 'AC9.3'], none: [] });
+  assert.equal(count(t)['known-bug'], 2);
+  const { body } = compose({ run: { kind: 'local' }, tests: t, criteria: crit, bugs: [], root: '/repo' });
+  assert.match(body, /^## qa-web: ❌ 1 failing check, 2 known bugs \(this comment does not block the merge\)/);
+  assert.match(body, /\| Regression e2e \| 1 pass, 1 fail, 2 known bug \(expected to fail\) \|/);
+  assert.match(body, /### Known bugs \(expected to fail\)\n\n[^#]*- \*\*AC9\.1 the page shows a banner\*\* \(chromium\) `e2e\/banner\.spec\.ts`: AC9\.1 fails\n- \*\*BUG-7 AC9\.2 the banner closes\*\* \(chromium\) `e2e\/banner\.spec\.ts`: AC9\.2 fails/);
+  // Only known bugs, none of them with an open report: still not clean.
+  assert.match(compose({ run: { kind: 'local' }, tests: t.slice(0, 1), criteria: crit, bugs: [], root: '/repo' }).body, /^## qa-web: ❌ 1 known bug \(/);
+  // One whose open report is already under Bugs is not counted twice in the headline.
+  const open = [{ file: '/repo/qa/bugs/BUG-7.md', meta: { id: 'BUG-7', title: 't', severity: 'low', status: 'open', criteria: ['AC9.2'] }, sections: { steps: '1. a', expected: 'e', actual: 'a' } }];
+  assert.match(compose({ run: { kind: 'local' }, tests: t.slice(1, 2), criteria: crit, bugs: open, root: '/repo' }).body, /^## qa-web: ❌ 1 open bug \(/);
+  // So is one that is the report's test: file, whatever its title.
+  const byFile = [{ ...open[0], meta: { ...open[0].meta, id: 'BUG-8', test: 'e2e/banner.spec.ts' } }];
+  assert.match(compose({ run: { kind: 'local' }, tests: t.slice(0, 1), criteria: crit, bugs: byFile, root: '/repo' }).body, /^## qa-web: ❌ 1 open bug \(/);
+  // The pass rate leaves them out, as it does bug tests.
+  const h = historyEntry({ date: 'd' }, t, crit);
+  assert.deepEqual([h.passed, h.ran], [1, 2]);
+});
+
 test('compose: headline, layer table, bugs by severity, failing checks with pictures to attach, gaps, notes; a clean run says so', () => {
   const bug = (id, severity, extra = {}) => ({ file: `/repo/qa/bugs/${id}.md`, meta: { id, title: `${id} title`, severity, status: 'open', criteria: ['AC1.2'], ...extra }, sections: { steps: '1. go', expected: 'e', actual: 'a' } });
   const bugs = [bug('BUG-1', 'low'), bug('BUG-2', 'critical', { pr: '9', screenshots: ['qa/bugs/BUG-2-1.png'] }), { ...bug('BUG-3', 'high'), meta: { ...bug('BUG-3', 'high').meta, status: 'fixed' } }];
@@ -208,8 +237,8 @@ test('compose: headline, layer table, bugs by severity, failing checks with pict
 });
 
 test('count: every status present, zero when none', () => {
-  assert.deepEqual(count(flatten(RESULTS)), { passed: 1, failed: 2, flaky: 1, baseline: 1, skipped: 1 });
-  assert.deepEqual(count([]), { passed: 0, failed: 0, flaky: 0, baseline: 0, skipped: 0 });
+  assert.deepEqual(count(flatten(RESULTS)), { passed: 1, failed: 2, flaky: 1, baseline: 1, skipped: 1, 'known-bug': 0 });
+  assert.deepEqual(count([]), { passed: 0, failed: 0, flaky: 0, baseline: 0, skipped: 0, 'known-bug': 0 });
 });
 
 const cli = (cwd, ...args) => {
