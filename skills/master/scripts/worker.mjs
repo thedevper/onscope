@@ -303,7 +303,7 @@ function pluginsFor(repoDir) {
 // A role's connection points (lib/role.mjs) for a worker in repoDir; throws with the reason when none can be read.
 function roleFor(role, repoDir) {
   const { plugins, on } = pluginsFor(repoDir);
-  return readRole(findRole(role, plugins, on));
+  return readRole(findRole(role, plugins, on), repoDir);
 }
 // What the start says of a role: the plugin, the points it took and the notes (a point skipped as newer, a skill left out).
 const rolePoints = (r) => Object.keys(POINTS).filter((k) => r[k]);

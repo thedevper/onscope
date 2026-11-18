@@ -74,3 +74,16 @@ test('a recommend point that cannot be read is skipped with a note, never fatal,
   }
   assert.deepEqual(read({ v: 1, catalog: 'ok.json' }).recommend, { catalog: realpathSync(join(dir, 'ok.json')), items: 0 });
 });
+
+test("qa-web's done-check: not applicable in a repo with none of its markers, kept in one with any, and kept when the repo folder is gone (#311)", () => {
+  const read = (repo) => readRole({ id: 'qa-web@onscope', dir: QA_WEB, version: '', file }, repo).doneCheck;
+  const lib = tempDir();
+  writeFileSync(join(lib, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  assert.match(read(lib).notApplicable, /^`qa\/requirements\.md`, a `dev` script/);
+  writeFileSync(join(lib, 'package.json'), JSON.stringify({ scripts: { start: 'node server.js' } }));
+  assert.equal(read(lib).notApplicable, undefined);
+  // A worker's entry whose clone was moved: nothing can be read, so the check stays rather than being dropped.
+  assert.equal(read(join(lib, 'moved-away')).notApplicable, undefined);
+  // Without a repo (the plugin's own tests), the check is kept.
+  assert.equal(read().notApplicable, undefined);
+});

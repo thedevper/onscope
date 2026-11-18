@@ -3393,6 +3393,9 @@ const reEscape = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 test('--role qa-web: the brief carries its skill and rules (point 1), its report-only done-check (point 2) and its review questions (point 3)', () => {
   const s = setup();
   qaWeb(s);
+  // A repo qa-web tests: it has a requirements file (its appliesWhen).
+  mkdirSync(join(s.repo, 'qa'), { recursive: true });
+  writeFileSync(join(s.repo, 'qa', 'requirements.md'), '# Requirements\n');
   const { code, stderr, out } = roleStart(s, 'qa-one', 'qa-web');
   assert.equal(code, 0, stderr);
   const { brief, entry, role } = out;
@@ -3416,6 +3419,31 @@ test('--role qa-web: the brief carries its skill and rules (point 1), its report
   assert.equal(entry.role, 'qa-web');
   assert.deepEqual(role, { name: 'qa-web', plugin: 'qa-web', version: '0.1.0', points: ['brief', 'doneCheck', 'review', 'recommend'], notes: [] });
   assert.doesNotMatch(brief, /\{\{\w+\}\}/);
+});
+
+test('--role qa-web in a repo it does not test (no qa/requirements.md, no dev or start script): the done-check is said not applicable, with the reason (#311)', () => {
+  const s = setup();
+  qaWeb(s);
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ name: 'example-lib', scripts: { test: 'node --test' } }));
+  const { code, stderr, out } = roleStart(s, 'qa-lib', 'qa-web');
+  assert.equal(code, 0, stderr);
+  const done = out.brief.split('\n').filter((l) => l.startsWith('**Role done-check (qa-web):**'));
+  assert.equal(done.length, 1, out.brief);
+  const missing = '`qa/requirements.md`, a `dev` script in package.json, a `start` script in package.json';
+  assert.ok(done[0].startsWith(`**Role done-check (qa-web):** not applicable in this repo: it has none of ${missing}, so it is not the kind of repo the qa-web check tests. Skip it and say "role done-check: not applicable" in your report.`), done[0]);
+  // Read when the worker starts: the run is named only for a change that adds one of them, never as a step to do here.
+  assert.match(done[0], / Only if your change adds one of them, it applies: `node .*qa\.mjs run --pr <PR>`, on the PR head\./);
+  // The other points still reach the brief, and the start says why the check was left out.
+  assert.match(out.brief, /^\*\*Role review questions \(qa-web\):\*\*/m);
+  assert.deepEqual(out.role.notes, [`doneCheck not applicable: the repo has none of ${missing}`]);
+  // A web app to run (a dev script) is the kind it tests, with no requirements file yet.
+  const app = setup();
+  qaWeb(app);
+  writeFileSync(join(app.repo, 'package.json'), JSON.stringify({ name: 'example-app', scripts: { dev: 'vite' } }));
+  const r = roleStart(app, 'qa-app', 'qa-web');
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.out.brief, /^\*\*Role done-check \(qa-web\):\*\* `node .*qa\.mjs run --pr <PR>`, on the PR head\./m);
+  assert.deepEqual(r.out.role.notes, []);
 });
 
 test('no --role: the brief has no role part and the entry no role', () => {
@@ -3496,6 +3524,11 @@ test('--role: a role file in a shape this onscope cannot read stops the start wi
     [{ role: 'probe', brief: { v: 1, skills: 'probe' } }, /skills must be a list/],
     [{ role: 'probe', brief: { v: 1, rules: 'skills' } }, /rules: skills is not a file/],
     [{ role: 'probe', doneCheck: { v: 1, run: 'x `date`', blocks: false } }, /run must not hold a backtick/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen: [] } }, /appliesWhen must list 1 to 10/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen: 'qa' } }, /appliesWhen must list 1 to 10/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen: ['../x'] } }, /appliesWhen\[0\] must be a path inside the repo/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen: ['/etc/hosts'] } }, /appliesWhen\[0\] must be a path inside the repo/],
+    [{ role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen: ['npm:a b'] } }, /appliesWhen\[0\] must be a path inside the repo or npm:<script>/],
   ];
   for (const [file, re] of cases) {
     const s = setup();

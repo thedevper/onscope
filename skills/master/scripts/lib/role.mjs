@@ -7,7 +7,9 @@
 // Nothing in a role plugin reads this file: without onscope the role file is inert and the plugin works alone.
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { readJson } from '../../../../scripts/lib/io.mjs';
 import { real, under } from '../../../../scripts/lib/paths.mjs';
+import { quiet } from '../../../../scripts/lib/sessions.mjs';
 import { quote } from '../../../../scripts/lib/quote.mjs';
 import { catalogItems, pluginOn, readRecommend, RECOMMEND_V, ROLE_FILE } from '../../../../scripts/lib/recommend-catalog.mjs';
 
@@ -58,7 +60,8 @@ export function findRole(role, plugins, on) {
 
 // What onscope reads of one role file: { role, plugin, version, brief, doneCheck, review, notes }. A point at a
 // version this onscope reads but in a shape it cannot take is an error (the role plugin's bug, said at the start).
-export function readRole({ id, dir, version, file, also = [] }) {
+// `repo`, the worker's repo, is where a done-check's appliesWhen is looked up; without it the check is kept.
+export function readRole({ id, dir, version, file, also = [] }, repo) {
   if (!file || typeof file !== 'object' || Array.isArray(file)) throw new Error(`${ROLE_FILE} of ${id} is not a JSON object`);
   const plugin = id.split('@')[0];
   const notes = also.map((other) => `${other} declares the role ${file.role} too: ${id} was read`);
@@ -84,7 +87,14 @@ export function readRole({ id, dir, version, file, also = [] }) {
     }
     const where = `${ROLE_FILE} of ${id}: ${key}`;
     if (key === 'brief') out.brief = briefPoint(p, dir, plugin, where, notes);
-    if (key === 'doneCheck') out.doneCheck = donePoint(p, dir, where);
+    if (key === 'doneCheck') {
+      out.doneCheck = donePoint(p, dir, where);
+      const missing = repo === undefined ? '' : notApplicable(out.doneCheck.appliesWhen, repo);
+      if (missing) {
+        out.doneCheck.notApplicable = missing;
+        notes.push(`doneCheck not applicable: the repo has none of ${missing}`);
+      }
+    }
     if (key === 'review') out.review = reviewPoint(p, where);
   }
   return out;
@@ -125,7 +135,33 @@ function donePoint(p, dir, where) {
     pass: p.pass === undefined ? '' : line(p.pass, `${where}.pass`),
     blocks: p.blocks,
     onFail: p.onFail === undefined ? '' : fill(line(p.onFail, `${where}.onFail`)),
+    appliesWhen: p.appliesWhen === undefined ? [] : appliesWhen(p.appliesWhen, `${where}.appliesWhen`),
   };
+}
+
+// appliesWhen: what a repo holds when it is the kind the role's check tests (#311): a path inside the repo, or
+// npm:<script> for a script in its package.json. The check goes into the brief when any one is there.
+const SCRIPT = /^npm:([\w:.-]{1,60})$/;
+const APPLIES_MAX = 10;
+function appliesWhen(list, where) {
+  if (!Array.isArray(list) || !list.length || list.length > APPLIES_MAX) throw new Error(`${where} must list 1 to ${APPLIES_MAX} paths or npm:<script> names`);
+  return list.map((v, i) => {
+    const s = noTick(line(v, `${where}[${i}]`), `${where}[${i}]`);
+    if (!SCRIPT.test(s) && (s.startsWith('npm:') || isAbsolute(s) || s.split(/[\\/]/).includes('..'))) throw new Error(`${where}[${i}] must be a path inside the repo or npm:<script>`);
+    return s;
+  });
+}
+
+// '' when the repo holds one of `list` (or the list is empty, or the repo folder is not there to read: the check is
+// kept); else the list in words, for the brief's reason.
+function notApplicable(list, repo) {
+  if (!list.length || !existsSync(repo)) return '';
+  // No package.json, or one that cannot be read: no scripts.
+  const scripts = quiet(() => readJson(join(repo, 'package.json'))?.scripts, {});
+  const script = (v) => SCRIPT.exec(v)?.[1];
+  const has = (v) => (script(v) ? typeof scripts[script(v)] === 'string' : existsSync(join(repo, v)));
+  if (list.some(has)) return '';
+  return list.map((v) => (script(v) ? `a \`${script(v)}\` script in package.json` : `\`${v}\``)).join(', ');
 }
 
 function reviewPoint(p, where) {
@@ -146,7 +182,11 @@ export function roleBrief(r) {
     const weight = d.blocks
       ? 'It is part of done: a failure means not done.'
       : 'It is report-only: a failure never holds the PR, the merge or your report; report its result beside the done-check, as it is.';
-    out.push(`**Role done-check (${r.role}):** \`${d.run}\`, on the PR head.${pass}${fail} ${weight}`);
+    const check = `\`${d.run}\`, on the PR head.${pass}${fail} ${weight}`;
+    // Read in the repo when the worker starts: a change that adds one of the markers makes it apply after all.
+    out.push(d.notApplicable
+      ? `**Role done-check (${r.role}):** not applicable in this repo: it has none of ${d.notApplicable}, so it is not the kind of repo the ${r.role} check tests. Skip it and say "role done-check: not applicable" in your report. Only if your change adds one of them, it applies: ${check}`
+      : `**Role done-check (${r.role}):** ${check}`);
   }
   if (r.review) out.push(`**Role review questions (${r.role}):** when you run the review skill, pass these to the review lens (its \`role\` lens) and ask them yourself too: ${r.review.questions.map((q, i) => `${i + 1}. ${q}`).join(' ')}`);
   return out.join('\n');
