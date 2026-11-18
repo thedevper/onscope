@@ -247,6 +247,30 @@ test('env takes a word holding = and a blank as an assignment: the git push afte
   }
 });
 
+// The shell reads no assignment in a word whose text before the first = comes from a substitution: it expands
+// $(echo git push -o)X=1 origin to git push -oX=1 origin, a push (#319).
+test('a substitution before a word\'s = makes it the program, not an assignment: the push in it is scanned (#319)', () => {
+  const { repo, scan, stage } = pushed();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  const hidden = ['$(echo git push -o)X=1 origin HEAD:main', 'env $(echo git push -o)X=1 origin HEAD:main', '"$(echo git push -o)"X=1 origin HEAD:main', '`echo git push -o`X=1 origin HEAD:main', 'X$(echo)=1 git push origin HEAD:main'];
+  for (const cmd of hidden) {
+    const res = scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /deploy\.sh:1/, cmd);
+  }
+  const cwd = tempDir();
+  for (const cmd of hidden) assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  // An export whose name a substitution starts may set GIT_DIR, so the push after it is no sure push in this folder.
+  for (const cmd of ['export $(echo GIT)_DIR=/o; git push', 'export GIT_DIR=/o; git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => [a.kind, a.sure]), [['any', undefined]], cmd);
+  }
+  // A substitution after the = keeps the assignment, so the push is read as a push.
+  for (const cmd of ['X=$(date) git push', 'env X=$(date) git push', 'X=a$(date)b git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
+  }
+});
+
 test('push of another branch, --all, a renaming refspec, --tags and --mirror are scanned', () => {
   const { repo, scan, stage } = pushed();
   git(repo, 'checkout', '-q', '-b', 'feat');

@@ -18,9 +18,10 @@ export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osa
 // assignments (set; NAME=value when it has none). env and sudo take any word holding a = and run the next word:
 // env 'a b=1' rm -rf x (#307); sudo the same unless the word starts with / or = (its parse_args.c is_envar, #315). env
 // sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the program. A
-// word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment.
-const nameAssign = p => /^[A-Za-z_]\w*=/.test(p.t)
-const anyAssign = p => /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
+// word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment. A substitution before the = (pre:
+// $(echo rm)=x, its text not in t) makes the word the program too (#319).
+const nameAssign = p => !p.pre && /^[A-Za-z_]\w*=/.test(p.t)
+const anyAssign = p => !p.pre && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
 const WRAPPERS = {
   sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
   doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'] },
@@ -107,7 +108,7 @@ export function bare(words, whole = '') {
   let wrapped = false
   for (;;) {
     const a = w[0]?.t ?? ''
-    if (assigns(a, whole)) w.shift()
+    if (!w[0]?.pre && assigns(a, whole)) w.shift()
     else if (Object.hasOwn(WRAPPERS, base(a))) {
       const name = base(a)
       const spec = WRAPPERS[name]

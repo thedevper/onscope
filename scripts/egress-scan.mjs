@@ -51,7 +51,7 @@ const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\
 // #316), the rule of secret-scan.mjs. A word with an expansion keeps the NAME= rule: a substitution's text and place
 // are not in t ($(echo gh gist create)=x .env), and an unquoted $X may split into the program. A brace before the =
 // may leave none ({a=1,gh}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.t.startsWith('-') && x.t.includes('=') &&
+const envSets = (x) => !!x && !x.pre && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
 // Strip ( { ) } and the known wrappers with their flags, collecting GH_REPO set on the line; null
@@ -71,7 +71,7 @@ function unwrap(words, env) {
   };
   for (;;) {
     const a = w[0]?.t ?? '';
-    if (assign(a)) w.shift();
+    if (!w[0]?.pre && assign(a)) w.shift();
     else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return [];
       w.shift();

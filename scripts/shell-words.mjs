@@ -5,6 +5,7 @@
 // shellWords(line) gives the simple commands in run order. Each has:
 //   w      its words, quotes and backslashes removed: { t: text, dyn: holds a $ expansion or a
 //          command substitution, sub: holds a $( ) ` ` <( ) >( ) substitution (its text is not in t),
+//          pre: one of them comes before its first =, so it is no NAME=value assignment,
 //          glob: an unquoted * ? or [, br: an unquoted { }
 //   out    the words its output redirects write to (> >> >| &> &>> n>), not n>&m duplicates
 //   piped  its input comes from a pipe (| or |&); here: from a here-document or here-string
@@ -107,6 +108,8 @@ export function shellWords(line, depth = 0, offset = 0) {
       out.push(...shellWords(line.slice(from, j), depth + group + 1, offset + from));
       at().dyn = true;
       at().sub = true;
+      // Before the word's first =, so the shell reads no assignment there ($(echo git push -o)X=1 is the program, #319).
+      if (!word.t.includes('=')) word.pre = true;
       k = j;
     } else if (q === '"') {
       if (c === '"') q = '';

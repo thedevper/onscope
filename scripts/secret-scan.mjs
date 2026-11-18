@@ -210,7 +210,7 @@ const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osa
 // as delete-match.mjs reads it (#307). A word with an expansion keeps the NAME= rule: ${A:=git} may expand to no =, a
 // substitution's text and place are not in t ($(echo git push -o)=x origin runs a push), and an unquoted $X may split
 // into the program ('a b'=$X push, X='1 git'). A brace before the = may leave none ({a=1,git}). A word starting with - is an env flag.
-const envSets = (x) => !!x && !x.t.startsWith('-') && x.t.includes('=') &&
+const envSets = (x) => !!x && !x.pre && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
 // Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
@@ -224,7 +224,7 @@ function unwrap(words, env) {
   let assigned = false;
   for (;;) {
     const a = w[0]?.t ?? '';
-    const assign = /^([A-Za-z_]\w*)=(.*)$/s.exec(a);
+    const assign = !w[0]?.pre && /^([A-Za-z_]\w*)=(.*)$/s.exec(a);
     if (assign) {
       if (/^GIT_/.test(assign[1]) || gitWord(assign[2])) {
         if (w[0].dyn) return { uncertain: true };
@@ -429,7 +429,7 @@ export function gitActions(command, cwd) {
       }
       if (/^(export|declare|typeset|local|readonly)$/.test(name)) {
         if (w.slice(1).some((x) => x.dyn || /^GIT_/.test(x.t) || gitWord(x.t.slice(x.t.indexOf('=') + 1)))) unsure = true;
-        dirLost ||= w.slice(1).some((x) => MOVES_REPO.test(x.t) || (x.dyn && !/^[A-Za-z_]\w*=/.test(x.t)));
+        dirLost ||= w.slice(1).some((x) => MOVES_REPO.test(x.t) || (x.dyn && (x.pre || !/^[A-Za-z_]\w*=/.test(x.t))));
         continue;
       }
       // sh -c 'body': the body runs in a subshell, so a cd inside it does not outlast it. Only the

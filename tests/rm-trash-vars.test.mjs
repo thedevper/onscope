@@ -324,6 +324,26 @@ test('a delete after env and an assignment whose name holds a blank is denied, a
   assert.equal(verdict("env 'a b=1' echo hi"), 'pass')
 })
 
+// The shell reads no assignment in a word whose text before the first = comes from a substitution: a real
+// `$(echo echo)X=1 ran` prints X=1 ran, so $(echo rm)X=1 -rf /w/x runs a program built at run time (#319).
+test('a substitution before a word\'s = makes it the program, not an assignment: the line is denied (#319)', () => {
+  for (const line of [
+    'env $(echo rm)=x -rf /w/x',
+    'env $(echo rm)X=1 -rf /w/x',
+    'env `echo rm`X=1 -rf /w/x',
+    'env "$(echo rm)"X=1 -rf /w/x',
+    '$(echo rm)X=1 -rf /w/x',
+    '$(echo rm -rf /w/x)X=1',
+    'sudo $(echo rm)X=1 -rf /w/x',
+    'nice $(echo rm -rf /w/x)X=1',
+    'timeout 5 $(echo rm -rf /w/x)X=1',
+  ])
+    assert.equal(verdict(line), 'deny', line)
+  // A substitution after the = keeps the assignment.
+  assert.equal(verdict('X=$(date) echo hi'), 'pass')
+  assert.equal(verdict('env X=$(date) echo hi'), 'pass')
+})
+
 // Each wrapper's own flags that take a value (#315): env -P/-C/-u/-S and GNU env's long forms, bundled or attached the
 // way getopt reads them, and sudo's VAR=value words, which sudo reads as env does (any = not at the start, not a path).
 // A real macOS `env -P /bin echo ran` and `env -S'echo ran'` print ran.
