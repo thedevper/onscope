@@ -474,3 +474,101 @@ test('a tag made earlier on the line is scanned for what origin lacks, not every
   // git tag takes refs/tags/v1 as the name itself (refs/tags/refs/tags/v1): it is not tag v1.
   assert.doesNotMatch(scan('git tag refs/tags/v1 internal && git push origin v1').reason, /credential/);
 });
+
+// #314: a push from a worktree the same line adds, often through a variable (W=…; cd $W), was read
+// in the old checkout: a push word or a tag it could not resolve there scanned every branch and tag.
+test('a push from a worktree the line adds sends that commit, not every unpushed local branch', () => {
+  const { home, repo, scan, stage } = pushed();
+  // A made-up fixture on an old local branch that no push here sends.
+  git(repo, 'checkout', '-q', '-b', 'old-work');
+  stage('tests/fixture.test.mjs', `const key = '${AWS}';\n`);
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  stage('CHANGELOG.md', 'release\n');
+  git(repo, 'commit', '-q', '-m', 'release');
+  const sha = git(repo, 'rev-parse', 'HEAD').trim();
+  const wt = join(home, 'wt');
+  git(repo, 'branch', 'side', 'main');
+  // A worktree there is already, at the old branch.
+  const old = join(home, 'old');
+  git(repo, 'worktree', 'add', '-q', old, 'old-work');
+  const clean = (cmd) => {
+    const res = scan(cmd);
+    assert.equal(res.code, 0, `${cmd}: ${res.stderr}`);
+    assert.doesNotMatch(res.reason, /credential|fixture/, cmd);
+  };
+  clean(`git worktree add --detach ${wt} main && cd ${wt} && git commit --allow-empty -m msg && git push origin HEAD:fix/example`);
+  clean(`git -C ${repo} worktree add -q -b fix/x ${wt} && git -C ${wt} push origin fix/x`);
+  // The release line of the issue: a scratch folder in a variable, pushes, a tag made there.
+  clean(`cd ${repo} && S=${home} && W=$S/m300 && git worktree add -q --detach $W ${sha} && cd $W && git push -q --force-with-lease=release:${sha} origin HEAD:release 2>&1 | tail -2 && git push -q origin HEAD:main 2>&1 | tail -2 && git tag -a v0.0.0-example -m "r 1" HEAD && git tag -l v0.0.0-example | grep -c v0 ; git push -q origin v0.0.0-example 2>&1 | tail -2; cd ${repo} && git worktree remove $W`);
+  // The merge line: the branch name from a command, a rebase and a squash commit in the new worktree.
+  clean(`H=${sha} && git fetch -q origin && B=$(echo fix/x) && git worktree add -q --detach ${home}/m310 $H && cd ${home}/m310 && git rebase -q origin/main && git reset -q --soft origin/main && git commit -q -m "fix: x" && git push --force-with-lease=$B:$H origin HEAD:$B 2>&1 | tail -4`);
+  // What the new worktree does send is still scanned: its own start, a branch merged or rebased in there.
+  const hits = (cmd) => assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
+  hits(`git worktree add --detach ${wt} old-work && cd ${wt} && git push origin HEAD:x`);
+  hits(`W=${wt} && git worktree add --detach $W old-work && cd $W && git push origin HEAD:x`);
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git merge -q old-work && git push origin HEAD:x`);
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git rebase -q --onto old-work main && git push origin HEAD:x`);
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git tag v9 old-work && git push origin v9`);
+  // A branch the worktree checks out, or makes, holds what a step there brings in, by any of its names.
+  hits(`git worktree add ${wt} side && cd ${wt} && git merge -q old-work && git push origin side:x`);
+  clean(`git worktree add -b fix/y ${wt} main && cd ${wt} && git tag v9 refs/heads/fix/y && git push origin v9`);
+  // An add that fails (its folder is there) or may have failed (a ; or || since) leaves the step in the folder it was in.
+  hits(`git worktree add --detach ${old} main && cd ${old} && git push origin HEAD:x`);
+  hits(`cd ${old} && git worktree add --detach ${wt} main ; cd ${wt} && git push origin HEAD:x`);
+  hits(`cd ${old} && git worktree add --detach ${wt} main || true && cd ${wt} && git push origin HEAD:x`);
+  // A step there it cannot read, or a tag that may move after it was made, keeps the wide scan.
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git pull -q && git push origin HEAD:x`);
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git merge $X && git push origin HEAD:x`);
+  hits(`git worktree add --detach ${wt} main && cd ${wt} && git tag v9 && ./retag.sh && git push origin v9`);
+  hits(`git worktree add ${wt} && cd ${wt} && git push origin HEAD:x`);
+  // A variable given two values is not followed: the folder stays unknown, and that asks.
+  const twice = scan(`W=${wt}; W=${repo}2; git worktree add --detach $W main && cd $W && git push origin HEAD:x`);
+  assert.equal(twice.decision, 'ask');
+  assert.match(twice.reason, /expansion/);
+  // So is one set after an && once a ; is past: the shell may have skipped it.
+  assert.match(scan(`true && W=${old}; cd $W && git push origin HEAD:x`).reason, /through an expansion/);
+  hits(`true && W=${old} && cd $W && git push origin HEAD:x`);
+  // A folder the line makes some other way cannot be read before it exists: it asks, it does not pass.
+  for (const make of [`git clone -q ${join(home, 'remote.git')} ${home}/c`, `mkdir -p ${home}/c`]) {
+    const res = scan(`${make} && cd ${home}/c && git push origin HEAD:x`);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(res.decision, 'ask');
+    assert.match(res.reason, /does not exist yet/);
+  }
+  // An older commit of the worktree's HEAD is in what the start commit holds.
+  hits(`git worktree add --detach ${wt} old-work && cd ${wt} && git push origin HEAD~0:x`);
+  // An empty folder takes the add as a new one.
+  const empty = join(home, 'empty');
+  mkdirSync(empty);
+  hits(`git worktree add --detach ${empty} old-work && cd ${empty} && git push origin HEAD:x`);
+  clean(`git worktree add --detach ${empty} main && cd ${empty} && git push origin HEAD:x`);
+  // A cd to a folder not there fails: past a ; the push runs where the shell stayed.
+  hits(`cd ${home}/nope; git push origin old-work:x`);
+  // After a second cd, a failed add leaves the shell where that cd went.
+  hits(`git worktree add --detach ${wt} main; cd ${old}; cd ${wt}; git push origin HEAD:x`);
+  // A 2>&1 is no ; : the add ran, so the push sends only the worktree's commit.
+  clean(`cd ${old} && git worktree add --detach ${wt} main 2>&1 && cd ${wt} && git push origin HEAD:x`);
+  // A value set in a pipe, a background step or a function body is not followed.
+  for (const set of [`W=${old} | cat;`, `W=${old} &`, `f() { W=${old}; };`]) assert.match(scan(`${set} cd $W && git push origin HEAD:x`).reason, /through an expansion/, set);
+  // A value with a blank splits into more words when the shell reads it.
+  hits(`R='origin old-work:x' && git push $R`);
+  // A glob in the worktree's folder may name another folder.
+  assert.match(scan(`git worktree add --detach ${home}/ol? main && cd ${home}/ol? && git push origin HEAD:x`).reason, /fixture\.test\.mjs:1|does not exist yet/);
+  // A sh -c body there is read there too, and where the shell was if the add may have failed.
+  hits(`git worktree add --detach ${wt} main && sh -c 'cd ${wt} && git merge -q old-work' && cd ${wt} && git push origin HEAD:x`);
+  hits(`cd ${old} && git worktree add --detach ${wt} main; sh -c 'cd ${wt} && git push origin HEAD:x'`);
+  // Another program on the line may write a file into the new worktree that a commit there takes: that asks.
+  const key = `"AKIA"+"${AWS.slice(4)}"`;
+  for (const write of [`node -e 'require("fs").writeFileSync("k.txt",${key})'`, `printf x > ${wt}/k.txt`, `git show main:README.md > ${wt}/k.txt`]) {
+    const res = scan(`git worktree add --detach ${wt} HEAD && cd ${wt} && ${write} && git add k.txt && git commit -q -m x && git push origin HEAD:refs/heads/probe`);
+    assert.equal(res.decision, 'ask', write);
+    assert.match(res.reason, /may change the new worktree|writes files the scan cannot see/, write);
+  }
+  // So does a git step there it cannot follow: the commits it makes are not there to read yet.
+  assert.match(scan(`git worktree add --detach ${wt} main && cd ${wt} && git pull -q && git push origin HEAD:x`).reason, /may change the new worktree/);
+  // The master's merge flow: only git there, and a node_modules link.
+  clean(`git worktree add -q --detach ${wt} ${sha} && cd ${wt} && ln -s ${repo}/node_modules node_modules && git rebase -q origin/main && git reset -q --soft origin/main && git commit -q -m "fix: x (#1)" && git log --oneline -1 && git diff --stat HEAD~1 && git push origin HEAD:main`);
+  // A quoted name before the = is still an assignment, not a crash.
+  assert.equal(scan(`A"B"=1; git push origin HEAD:x`).code, 0);
+});

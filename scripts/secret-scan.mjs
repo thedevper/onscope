@@ -10,11 +10,11 @@
 // Any error exits 2, which blocks the call even if the hook entry lost its onFailure: block; a
 // scan that runs out of time asks.
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/io.mjs';
-import { real, settingsPath } from './lib/paths.mjs';
+import { home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
 import { shellWords } from './shell-words.mjs';
@@ -82,6 +82,59 @@ const BUILTIN = new Set(
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
 // git steps that move neither HEAD nor a local branch or tag (a tag step is read on its own).
 const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe']);
+// Programs that move no ref either when they write no file (grep, tail after a push's pipe), and ln
+// when no word of it names a .git folder (a node_modules link in a new worktree).
+const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'cat', 'cut', 'tr', 'pwd', 'ls', 'sleep', 'date', 'ln']);
+// git steps in a worktree the line adds that bring in the commits they name (#314).
+const BRINGS = new Set(['rebase', 'merge', 'cherry-pick', 'reset']);
+
+// git worktree add [options] <path> [<commit-ish>]: the folder, the commit it starts at (undefined
+// when it cannot tell: no commit-ish without --detach, -b or -B, --orphan, an expansion), its new
+// branch, and whether it resets a branch that may exist (-B).
+function worktreeAdd(args) {
+  const pos = [];
+  let branch = '';
+  let resets = false;
+  let detach = false;
+  let unknown = false;
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a.dyn) return undefined;
+    if (/^-[bB]$/.test(a.t)) {
+      resets ||= a.t === '-B';
+      branch = args[++k]?.t ?? '';
+      if (!branch || args[k].dyn) return undefined;
+    } else if (a.t === '--reason') k++;
+    else if (a.t === '--detach' || a.t === '-d') detach = true;
+    else if (/^--orphan(=|$)/.test(a.t)) unknown = true;
+    else if (a.t.startsWith('-')) continue;
+    else pos.push(a.t);
+  }
+  // A glob in the folder may name another one once the shell expands it (cd /tmp/[w]t).
+  if (!pos.length || pos.length > 2 || /[*?[]/.test(pos[0])) return undefined;
+  const start = pos[1] ?? (detach || branch ? 'HEAD' : undefined);
+  // Without --detach or -b, a commit-ish that is a local branch is checked out there: steps there
+  // move that branch, which the rest of the line may name.
+  const shared = Boolean(pos[1] && !detach && !branch);
+  return { path: pos[0], start: unknown ? undefined : start, branch: branch || (shared ? pos[1] : ''), resets: resets || shared };
+}
+
+const untilde = (p) => p.replace(/^~(?=\/|$)/, () => home());
+// A folder git worktree add can make: not there, or an empty folder.
+const free = (p) => {
+  try {
+    return !existsSync(p) || (lstatSync(p).isDirectory() && !readdirSync(p).length);
+  } catch {
+    return false;
+  }
+};
+// HEAD and the branch of a worktree the line adds name the commits it may hold (#314).
+// HEAD~2 or fix/x^ is an older commit of the same: reading from the newest one covers it.
+const ownsRef = (wt, ref) => {
+  if (!wt) return false;
+  const base = ref.replace(/(?:[~^]\d*|\^\{(?:commit)?\})+$/, '');
+  return /^(HEAD|@)$/.test(base) || (Boolean(wt.branch) && (base === wt.branch || base === `refs/heads/${wt.branch}`));
+};
 
 // A push moves this repo's own branches and tags when it pushes to itself (git push . x:refs/tags/v1,
 // or a remote whose URL is this repo or another worktree of it). True only when the push names a
@@ -232,10 +285,71 @@ export function gitActions(command, cwd) {
   // branch and tag, as before. A step's still is read at the next one's start, past the loop's continues.
   let tags = new Map();
   let still = true;
+  // Variables the line sets once, at its top level, to a value it can read (W=$S/m300), by name (#314).
+  const vars = new Map();
+  // A ; & newline or || : the next step runs whether the one before it ran or not.
+  // Quoted text and redirects (2>&1, &>) are left out; && is marked \0.
+  const plain = (s) => s.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '').replace(/\d*[<>]&\d*-?|&>>?/g, '').replaceAll('&&', '\0');
+  const breaks = (s) => /[;&\n]|\|\|/.test(plain(s));
+  // A value set after an && (it may be skipped) is read only before the next break.
+  const known = (key, at) => {
+    const v = vars.get(key);
+    return v && (!v.cond || !breaks(v.line.slice(v.from, at))) ? v.t : undefined;
+  };
+  const expand = (x, at) => {
+    if (!x.dyn || x.sub || !vars.size) return x;
+    let ok = true;
+    const t = x.t.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (m, a, b) => known(a ?? b, at) ?? ((ok = false), m));
+    return ok && !/[$`]/.test(t) ? { ...x, t, dyn: false } : x;
+  };
+  // Worktrees a git worktree add on this line makes, by folder (#314). Their folder is not there
+  // until the line runs, so a step there is read in the repo that adds it: a push sends the start
+  // commit and what a step there brings in (BRINGS); any other step there makes it wide.
+  const trees = [];
+  // cd, pushd and popd steps so far.
+  let cds = 0;
+  // Where the shell stays when a cd names a folder that is not there: that cd fails.
+  let away;
+  // Past a ; or || since the add, a failed add leaves a step there in the folder the shell was in:
+  // such a step is read both ways (also).
+  // A step in a sh -c body there is read both ways too: the outer line decides if the add ran.
+  const treeAt = (d, line, at) => {
+    const t = trees.findLast((x) => d === x.path || d.startsWith(`${x.path}/`));
+    return t && { t, also: t.line !== line || breaks(line.slice(t.from, at)), lost: cds - t.cds > 1 };
+  };
+  // A ref a worktree step names, as a commit: an id, a remote-tracking ref (only a fetch moves one,
+  // and what it fetches is on the remote already), or a local branch or tag no step before has moved.
+  const commitOf = (ctx, t) => {
+    try {
+      if (t.startsWith('-')) return '';
+      const id = /^[0-9a-f]{7,64}$/.test(t);
+      const full = id ? '' : git(ctx, ['rev-parse', '--symbolic-full-name', t], [0, 128]).text.trim();
+      if (!id && !full.startsWith('refs/remotes/') && !(tags && /^(refs\/(heads|tags)\/|HEAD$)/.test(full))) return '';
+      return git(ctx, ['rev-parse', '--verify', '-q', `${t}^{commit}`], [0, 1]).text.trim();
+    } catch (err) {
+      if (err instanceof OutOfTime) throw err;
+      return '';
+    }
+  };
+  // A commit or push in a folder an earlier step makes (git clone, mkdir) and no worktree the line
+  // adds: git cannot read it yet, so it is not scanned and asks (#314).
+  // A cwd that is not there is no step's doing: that stays a git error (exit 2).
+  // In a worktree the line adds, a commit there holds only what git brought in: after another program
+  // (it may write files there) or a git step the scan cannot follow, it cannot be read before the line runs.
+  const gone = (ctx) => (ctx.wt?.dirty || ctx.wt?.wide ? { blind: blind || `a step in this line (${ctx.wt.dirty || 'git'}) may change the new worktree before this runs` } : ctx.wt || ctx.dir === cwd || existsSync(ctx.dir) ? { blind } : { blind: 'the folder this git step runs in does not exist yet', gone: true });
+  // Past a cd elsewhere since the add, the shell may be in a folder neither way names.
+  // A step in a folder not there, past a ; or || since the cd that failed, runs where the shell stayed.
+  const ways = (ctx, at) => {
+    const all = ctx.lost ? [{ ...ctx, wt: undefined, dir: ctx.wt.path }] : ctx.also ? [ctx, { dir: ctx.wt.back, env: ctx.env }] : [ctx];
+    return away && all.some((c) => gone(c).gone) && breaks(away.line.slice(away.from, at)) ? [...all, { dir: away.dir, env: ctx.env }] : all;
+  };
   // One shell line; a sh -c or bash -c body is read the same way, with the same state, as
   // egress-scan reads it (depth caps the nesting).
   const walk = (line, depth) => {
     const segs = shellWords(line);
+    // Past an if, a loop, a case, a { } group or a function, a NAME=value may run never, later or
+    // more than once: no variable is followed after one.
+    let nested = false;
     // Git named anywhere in the line: a word or a here-document or here-string text.
     const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
     for (const seg of segs) {
@@ -246,7 +360,8 @@ export function gitActions(command, cwd) {
       carry = '';
       const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
       const env = {};
-      const u = unwrap(seg.w, env);
+      const words = depth ? seg.w : seg.w.map((x) => expand(x, seg.start));
+      const u = unwrap(words, env);
       const ctx = { dir, env };
       const anyGit = seg.w.some((x) => gitWord(x.t)) || /\bgit\b/.test(seg.body);
       // sure: the segment is literally git commit or git push, only its arguments (or an earlier
@@ -261,6 +376,21 @@ export function gitActions(command, cwd) {
         if (anyGit || unsure) uncertain();
         continue;
       }
+      // A plain NAME=value step at the top level is followed while its name is set nowhere else on
+      // the line (no second NAME=, no read NAME or for NAME) and no || before it can skip it.
+      nested ||= /^(if|then|else|elif|do|while|until|for|select|case|function|[{(!])$/.test(seg.w[0]?.t ?? '');
+      // A NAME=value before a | or a lone & is set in a subshell only.
+      const next = segs[segs.indexOf(seg) + 1];
+      const alone = !/[|&]/.test(plain(line.slice(seg.start, next?.start ?? line.length)));
+      if (u.assigned && alone && !nested && !depth && !seg.depth && !seg.piped && !line.slice(0, seg.start).includes('||')) {
+        for (const x of words) {
+          const [, key, value] = /^([A-Za-z_]\w*)=(.*)$/s.exec(x.t) ?? [];
+          if (!key) continue;
+          const once = (line.match(new RegExp(String.raw`(?<![\w$]|\$\{)${key}(?!\w)`, 'g')) ?? []).length === 1;
+          // A value with a blank or a glob splits or expands again when the shell reads $NAME.
+          if (!x.dyn && once && !/[\s*?[]/.test(value)) vars.set(key, { t: untilde(value), line, from: seg.start, cond: line.slice(0, seg.start).replaceAll('&&', '\0').split(/[;&\n]|\|\|/).at(-1).includes('\0') });
+        }
+      }
       if (u.assigned && Object.keys(env).length) {
         unsure = true;
         dirLost ||= Object.entries(env).some(([k, v]) => MOVES_REPO.test(`${k}=${v}`));
@@ -268,16 +398,23 @@ export function gitActions(command, cwd) {
       }
       const w = u.w;
       const prog = w[0];
-      if (!prog) continue;
+      if (!prog) {
+        still = true;
+        continue;
+      }
       const name = basename(prog.t);
       if (name === 'cd' || name === 'pushd' || name === 'popd') {
+        still = true;
+        cds++;
         if (w[1]?.dyn) {
           blind ||= 'the line changes folder through an expansion';
           dirLost = true;
         } else if (name === 'popd') dir = stack.pop() ?? dir;
         else {
           if (name === 'pushd') stack.push(dir);
-          dir = resolve(dir, (w[1]?.t ?? '~').replace(/^~(?=\/|$)/, process.env.HOME || '~'));
+          const to = resolve(dir, untilde(w[1]?.t ?? '~'));
+          if (!away && !existsSync(to)) away = { dir, line, from: seg.start };
+          dir = to;
         }
         continue;
       }
@@ -296,12 +433,12 @@ export function gitActions(command, cwd) {
       const body = read ? w.find((a, i) => i > 1 && /^-\w*c\w*$/.test(w[i - 1].t) && own(i) && !/^[-+]/.test(a.t)) : undefined;
       // A $VAR stays in the body's text and is read as an expansion there; a $( ) is not in it.
       if (body && !body.sub) {
-        const keep = { dir, stack: [...stack], dirLost };
+        const keep = { dir, stack: [...stack], dirLost, cds, away };
         const from = actions.length;
         walk(body.t, depth + 1);
         // Claude Code's own git push ask matches the outer line, never this body.
         for (const a of actions.slice(from)) if (a.raw) a.raw = seg.raw;
-        ({ dir, dirLost } = keep);
+        ({ dir, dirLost, cds, away } = keep);
         stack.splice(0, Infinity, ...keep.stack);
         if (writes) carry = `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
@@ -309,11 +446,18 @@ export function gitActions(command, cwd) {
       if (prog.dyn || name !== 'git') {
         const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
         const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
+        const quiet = !prog.dyn && QUIET.has(name) && !writes && !anyGit && (name !== 'ln' || !w.some((x) => x.dyn || /(^|\/)\.git(\/|$)/.test(x.t)));
+        if (quiet) still = true;
+        // Any other program may write into a worktree the line added, by any path (#318 review).
+        else for (const t of trees) t.dirty ||= name;
         if ((prog.dyn && (unsure || /\bgit\b/.test(seg.raw))) || ((anyGit || code) && !safe)) uncertain();
         else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
       }
-      if (writes) carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
+      if (writes) {
+        carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
+        for (const t of trees) t.dirty ||= 'git';
+      }
       let args = w.slice(1);
       let sub;
       let bad = false;
@@ -344,6 +488,8 @@ export function gitActions(command, cwd) {
         }
         if (args[k]?.dyn || lost) bad = true;
         for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) if (ctx.env[key]) ctx.env[key] = resolve(ctx.dir, ctx.env[key]);
+        const tree = !ctx.env.GIT_DIR && !ctx.env.GIT_WORK_TREE && treeAt(ctx.dir, line, seg.start);
+        if (tree) Object.assign(ctx, { here: ctx.dir, dir: tree.t.dir, wt: tree.t, also: tree.also, lost: tree.lost });
         sub = args[k]?.dyn ? undefined : args[k]?.t;
         if (bad) break;
         args = args.slice(k + 1);
@@ -362,6 +508,33 @@ export function gitActions(command, cwd) {
       }
       if (sub === 'stage') sub = 'add';
       if (STILL.has(sub) && (sub !== 'push' || (tags && elsewhere(ctx, args)))) still = true;
+      const { wt } = ctx;
+      if (sub === 'worktree' && !wt) {
+        const made = args[0]?.t === 'add' && worktreeAdd(args.slice(1));
+        // A folder there already, unless empty, makes the add fail; steps there then read that folder as it is.
+        if (made && free(resolve(ctx.dir, untilde(made.path)))) {
+          const start = made.start && commitOf(ctx, made.start);
+          trees.push({ path: resolve(ctx.dir, untilde(made.path)), dir: ctx.dir, line, from: seg.start, back: dir, cds, branch: made.branch, srcs: new Set(start ? [start] : []), wide: !start });
+        }
+        // add (without -B), list, remove and prune move no branch or tag there is now.
+        if ((made && !made.resets) || /^(list|remove|prune)$/.test(args[0]?.t ?? '')) still = true;
+      } else if (wt && BRINGS.has(sub)) {
+        // What a rebase, merge, cherry-pick or reset there names is what the worktree may send.
+        for (let k = 0; k < args.length; k++) {
+          const a = args[k];
+          if (a.dyn || a.t === '-' || /^(-x|--exec|-i|--interactive|-p|--patch)(=|$)/.test(a.t)) wt.wide = true;
+          else if (a.t === '--') break;
+          else if (/^(-m|-F|-s|-X|--message|--file|--strategy|--strategy-option|--cleanup)$/.test(a.t)) k++;
+          else if (!a.t.startsWith('-') || a.t.startsWith('--onto=')) {
+            const sha = commitOf(ctx, a.t.replace(/^--onto=/, ''));
+            if (sha) wt.srcs.add(sha);
+            else wt.wide = true;
+          }
+        }
+        // They move only the worktree's own HEAD or its new branch.
+        still = true;
+      } else if (wt && sub === 'commit') still = true;
+      else if (wt && !STILL.has(sub) && !BLIND.has(sub) && !/^(add|config)$/.test(sub)) wt.wide = true;
       if (sub === 'tag') {
         // A tag step it cannot read (or whose commit it cannot find) may move any tag. Its commit
         // counts only when named by HEAD, a local branch or tag, or its id: a push or fetch earlier
@@ -371,23 +544,26 @@ export function gitActions(command, cwd) {
         // commit that step gave it, not the one there is now (git tag -f v1 x && git tag v9 v1).
         const madeHere = (t) => [...tags.keys()].some((k) => k === `${repoKey(ctx)}\0${t.replace(/^(refs\/)?tags\//, '')}`);
         const local = (t) => t === 'HEAD' || (!t.startsWith('-') && (/^[0-9a-f]{7,64}$/.test(t) || /^refs\/(heads|tags)\//.test(git(ctx, ['rev-parse', '--symbolic-full-name', t], [0, 128]).text.trim())));
-        let sha = '';
+        let shas = [];
         try {
-          if (made && !madeHere(made.target) && local(made.target)) sha = git(ctx, ['rev-parse', '--verify', '-q', `${made.target}^{commit}`], [0, 1]).text.trim();
-          if (sha) {
+          if (made && ownsRef(wt, made.target)) shas = wt.wide ? [] : [...wt.srcs];
+          else if (made && !madeHere(made.target) && local(made.target)) shas = [git(ctx, ['rev-parse', '--verify', '-q', `${made.target}^{commit}`], [0, 1]).text.trim()].filter(Boolean);
+          if (shas.length) {
             // Every commit the name was given on this line: a second git tag of it may fail and leave the first.
             const key = `${repoKey(ctx)}\0${made.name}`;
-            tags.set(key, [...(tags.get(key) ?? []), sha]);
+            tags.set(key, [...(tags.get(key) ?? []), ...shas]);
           }
         } catch (err) {
           if (err instanceof OutOfTime) throw err;
-          sha = '';
+          shas = [];
         }
-        if (!sha) still = false;
+        // A list or a verify (git tag, -l, -v) moves no tag.
+        const reads = !args.length || (/^(-l|--list|-v|--verify)$/.test(args[0].t) && !args.some((a) => a.dyn || /^(-d|--delete|-f|--force|-a|-s|-m|-F|-u)$/.test(a.t)));
+        if (!shas.length && !reads) still = false;
       }
       if (sub === 'config') {
         if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
-      } else if (sub === 'add') {
+      } else if (sub === 'add' && !wt) {
         let force = false;
         const specs = [];
         let all = false;
@@ -435,8 +611,8 @@ export function gitActions(command, cwd) {
           }
         }
         if (dyn) uncertain('commit');
-        else actions.push({ kind: 'commit', ctx, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.dir, f)), added, raw: seg.raw, blind });
-      } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind, tags: new Map(tags ?? []) });
+        else for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, raw: seg.raw, ...gone(c) });
+      } else if (sub === 'push') for (const c of ways(ctx, seg.start)) actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...gone(c), tags: new Map(tags ?? []) });
     }
   };
   walk(command, 0);
@@ -489,9 +665,12 @@ function pushRevs(ctx, args, made = new Map()) {
   const positional = [];
   let wide = false;
   let del = false;
+  const { wt } = ctx;
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
-    if (a.dyn) wide = true;
+    // An expansion in a lease or a refspec's destination changes where the commits go, not which.
+    if (a.dyn && /^--force-(with-lease|if-includes)(=|$)/.test(a.t)) continue;
+    if (a.dyn && (a.sub || !a.t.includes(':') || /[$`]/.test(a.t.split(':')[0]))) wide = true;
     else if (/^(--all|--branches)$/.test(a.t)) revs.add('--branches');
     else if (a.t === '--mirror') revs.add('--all');
     else if (/^--(tags|follow-tags)$/.test(a.t)) revs.add('--tags');
@@ -509,6 +688,10 @@ function pushRevs(ctx, args, made = new Map()) {
     // A tag made earlier on the line counts with its new commit, beside whatever the name reads as now.
     const shas = tags.get(src.replace(/^refs\/tags\//, ''));
     for (const sha of shas ?? []) revs.add(sha);
+    if (ownsRef(wt, src)) {
+      for (const s of wt.srcs) revs.add(s);
+      continue;
+    }
     const sha = src.includes('*') ? '' : git(ctx, ['rev-parse', '--verify', '-q', `${src}^{commit}`], [0, 1]).text.trim();
     if (sha) revs.add(sha);
     else if (!shas) wide = true;
@@ -516,8 +699,12 @@ function pushRevs(ctx, args, made = new Map()) {
   if (!specs.length && !del && !revs.has('--branches') && !revs.has('--all')) {
     const configured = git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.push$`], [0, 1]).text.trim();
     if (config('push.default') === 'matching' || configured) wide = true;
+    else if (wt) for (const s of wt.srcs) revs.add(s);
     else if (git(ctx, ['rev-parse', '--verify', '-q', 'HEAD'], [0, 1]).status === 0) revs.add('HEAD');
   }
+  // A worktree step it could not read leaves the old fallback; its commits may be on no branch yet.
+  if (wt?.wide) wide = true;
+  if (wide && wt) for (const s of wt.srcs) revs.add(s);
   if (wide) revs.add('--branches').add('--tags');
   // --tags (and --all) reads the tags there are now; a tag made earlier on the line is sent too.
   if (revs.has('--tags') || revs.has('--all')) for (const shas of tags.values()) for (const sha of shas) revs.add(sha);
@@ -584,18 +771,20 @@ function scan(action) {
     const has = action.kind === 'push' || action.sure === 'push' ? targetHas(ctx, action.args) : ['--remotes'];
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...has]));
   }
-  if (action.kind === 'commit' || everything) {
+  // A commit in a worktree the line adds commits what its start and the steps there brought in (a
+  // push from it scans those); files the line writes there blind it.
+  if ((action.kind === 'commit' && !ctx.wt) || everything) {
     const add = everything ? { force: action.force, specs: null } : action.added.get(repoKey(ctx));
     diffs.push(git(ctx, ['diff', '--cached', ...DIFF]));
     if (everything || action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
     else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
     if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs }, found, unscannable);
-    for (const file of action.files ?? []) {
-      try {
-        const lines = readFileSync(file, 'utf8').split('\n');
-        if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
-      } catch {}
-    }
+  }
+  for (const file of action.files ?? []) {
+    try {
+      const lines = readFileSync(file, 'utf8').split('\n');
+      if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
+    } catch {}
   }
   for (const d of diffs) found.push(...findInDiff(d.text));
   return { found, unscannable, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
@@ -628,7 +817,7 @@ function main(input) {
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
-      const { found, unscannable, tooLarge } = scan(action);
+      const { found, unscannable, tooLarge } = action.gone ? { found: [], unscannable: [] } : scan(action);
       found.unshift(...inLine);
       const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
