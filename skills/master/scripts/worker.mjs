@@ -15,6 +15,8 @@
 //   node worker.mjs --end <name>        stop a worker's background session, then take it out of the registry
 //                                       (an adopted one, and an old terminal worker from 0.3.10 or before, are
 //                                       only taken out: their sessions stay open)
+//   node worker.mjs --end <name> --remove-worktree   also remove its worktree (git worktree remove, its branch kept),
+//                                       only a background worker's, clean and pushed or merged; else nothing ends
 //   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
 //                                       or claude agents --end could not read counts as nothing left
 //   node worker.mjs --wake <name> "<message>"   the master's message to a background worker whose process has ended
@@ -198,7 +200,7 @@ try {
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'role', 'shares'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -208,6 +210,7 @@ try {
 const { values: o, positionals } = parsed;
 const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
+if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
 // Only --wake, --approve and --approved take words that are no option's value.
 if (positionals.length && o.wake === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
 const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
@@ -687,13 +690,17 @@ try {
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
     const reg = readRegistry().workers ?? [];
     const w = reg.find((x) => x.name === o.end);
+    // --remove-worktree (#288): checked before anything stops, so a refusal ends nothing; checked again once stopped.
+    const first = w && o['remove-worktree'] ? treeCheck(w) : undefined;
+    if (first?.keep) fail(`${o.end}'s worktree must stay: ${first.keep}. Nothing ended, ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
+    const stays = o['remove-worktree'] ? '' : '; its worktree stays';
     // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
     let cut = '';
     if (w?.kind === 'bg' && !w.session) {
       const { left, stopped, unread } = stopUnbound(w);
       if (left) fail(`${left}; ${o.end} stays in the registry`);
-      if (stopped.length) cut = `stopped what ${o.end}'s cut-off start left running (${stopped.join(', ')}; its worktree stays) and `;
+      if (stopped.length) cut = `stopped what ${o.end}'s cut-off start left running (${stopped.join(', ')}${stays}) and `;
       if (unread.length) cut += `took what ${unread.join(' and ')} could not show as stopped by hand (--stopped) and `;
     }
     // Under its live id when it moved (a resume under a new id), as --who and --wake find it.
@@ -715,7 +722,12 @@ try {
     // The session goes back to being the owner's own: its marker goes, so the broker leaves its prompts alone.
     const marker = markerPath(ended?.session);
     if (marker) rmSync(marker, { force: true });
-    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}; its worktree stays) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
+    const unsure = live && !live.read ? { keep: 'its session could not be shown as stopped (claude agents --json unreadable)' } : undefined;
+    const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
+    const tree = ended && first ? (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first))) : undefined;
+    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
+    // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
+    if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}; its branch stays\n`);
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The worker
@@ -1206,6 +1218,111 @@ function uncommitted(top) {
     if (!paths.every((p) => p.startsWith('.claude/worktrees/'))) out.push(e.slice(0, 3) + paths.join(' <- '));
   }
   return out;
+}
+
+// Worker w's worktree as --end --remove-worktree reads it before anything stops (#288): { gone } when there is none,
+// { keep: <why> } when it must stay, else { at, head } for the second check. Only a background worker's, under its
+// repo's .claude/worktrees/ and listed by git there: an adopted or terminal worker's session stays open. It goes when
+// it holds no uncommitted or untracked change (ignored files do not count, as for git worktree remove: they go with it) and
+// its HEAD is pushed: no commit ahead of its upstream, or its work already in the default branch by content (a squash or
+// rebase merge, its branch deleted on origin). A lock other than its own session's is someone's on purpose: kept.
+function treeCheck(w) {
+  if (w.kind !== 'bg') return { keep: `${w.name} is ${w.kind === 'adopted' ? 'an adopted session, which stays open and may be working in it' : 'a terminal worker, whose session stays open'}, so its worktree is not removed` };
+  const tree = typeof w.worktree === 'string' ? w.worktree : '';
+  if (!tree || typeof w.repoPath !== 'string') return { keep: `${w.name} has no worktree recorded` };
+  if (!existsSync(tree)) return { gone: true };
+  const at = real(tree);
+  const root = join(real(w.repoPath), '.claude', 'worktrees');
+  if (at === root || !under(at, root)) return { keep: `its worktree ${tree} is not under ${root}/` };
+  const entry = worktreeEntry(w.repoPath, at);
+  if (!entry) return { keep: `git does not list ${tree} as a worktree of ${w.repoPath}` };
+  if (entry.locked !== undefined && !sessionLock(entry.locked, w.name)) return { keep: `it is locked (${entry.locked || 'no reason given'})` };
+  const dirty = dirtyLine(at);
+  if (dirty) return { keep: dirty };
+  // A detached HEAD: no branch keeps its commits once the worktree (and its HEAD's reflog) goes.
+  if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: 'its HEAD is detached, so no branch would keep its commits' };
+  const head = quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '');
+  // Only a remote-tracking upstream counts as pushed: a branch made from local main tracks main, which may be unpushed.
+  const tracked = quiet(() => git(['-C', at, 'rev-parse', '--symbolic-full-name', '@{u}']), '');
+  const up = tracked.startsWith('refs/remotes/') ? tracked.slice(13) : '';
+  if (up && quiet(() => git(['-C', at, 'rev-list', '--count', '@{u}..HEAD']), '') === '0') return { at, head };
+  let base;
+  let missing;
+  try {
+    base = defaultBase(at);
+    missing = missingFrom(at, base.ref);
+  } catch (err) {
+    return { keep: `cannot tell whether its work is pushed (${err.message.split('\n')[0]})` };
+  }
+  if (missing === 0) return { at, head };
+  const stale = base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : '';
+  return { keep: `${up ? `its branch is ahead of ${up}` : 'its branch has no upstream'} and ${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${stale}` };
+}
+
+// After the worker has ended, from treeCheck's { at, head }: no fetch again, only what its session could have changed
+// since (its files, its HEAD, its lock), then plain git worktree remove, never --force, so git itself refuses anything
+// left. Returns {} when removed, else as treeCheck.
+function removeWorktree(w, { at, head }) {
+  if (!existsSync(at)) return { gone: true };
+  const dirty = dirtyLine(at);
+  if (dirty) return { keep: dirty };
+  if (quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '') !== head) return { keep: 'its HEAD moved after the first check' };
+  const locked = worktreeEntry(w.repoPath, at)?.locked;
+  if (locked !== undefined) {
+    const lock = sessionLock(locked, w.name);
+    if (!lock) return { keep: `it is locked (${locked || 'no reason given'})` };
+    for (let i = 0; i < 8 && lockHeld(lock); i++) sleep(250); // a stopped session's own exit may still be clearing it
+    if (lockHeld(lock)) return { keep: `its session's process ${lock.pid} still holds its lock` };
+    try {
+      git(['-C', w.repoPath, 'worktree', 'unlock', at]);
+    } catch {} // cleared by its session's exit meanwhile: the remove says if not
+  }
+  try {
+    git(['-C', w.repoPath, 'worktree', 'remove', at]);
+    return {};
+  } catch (err) {
+    if (locked) quiet(() => git(['-C', w.repoPath, 'worktree', 'lock', '--reason', locked, at])); // its lock back as it was
+    return { keep: err.message.split('\n')[0] };
+  }
+}
+
+function dirtyLine(at) {
+  let dirty;
+  try {
+    dirty = uncommitted(at);
+  } catch (err) {
+    return `its status could not be read (${err.message.split('\n')[0]})`;
+  }
+  return dirty.length ? `it holds ${dirty.length} uncommitted or untracked change${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''})` : '';
+}
+
+// Worktree `at` of repo as git worktree list lists it: { locked: <reason, '' for none> } when locked, {} when not,
+// undefined when not listed.
+function worktreeEntry(repo, at) {
+  let found;
+  let mine = false;
+  for (const f of quiet(() => git(['-C', repo, 'worktree', 'list', '--porcelain', '-z'], true), '').split('\0')) {
+    if (f.startsWith('worktree ')) {
+      if (found) break;
+      mine = real(f.slice(9)) === at;
+      if (mine) found = {};
+    } else if (mine && /^locked(?: |$)/.test(f)) found.locked = f.slice(7);
+  }
+  return found;
+}
+
+// The lock Claude Code puts on a session's worktree while it runs, as read on 2026-11-18:
+// "claude session <name> (pid <pid> start <its start in UTC, as ps lstart prints it>)". One can outlive its session
+// (seen with its pid reused by another program). Only one under the worker's own name counts as its own.
+function sessionLock(reason, name) {
+  const m = /^claude session (\S+) \(pid (\d+) start (.+)\)$/.exec(reason);
+  return m && m[1] === name ? { pid: m[2], start: m[3].replace(/\s+/g, ' ') } : null;
+}
+// Its process still runs: that pid, started at that time (a pid alone may be another program's by now). A start in any
+// other form than ps prints cannot tell a reused pid apart, so a live pid then counts as held.
+function lockHeld({ pid, start }) {
+  const now = quiet(() => spawnSync('ps', ['-p', pid, '-o', 'lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', TZ: 'UTC', LC_ALL: 'C' } }).stdout.trim().replace(/\s+/g, ' '), '');
+  return !!now && (now === start || !/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(start));
 }
 
 // The default branch an adopted worker's own worktree starts from: origin's (fetched first), else the local one.
