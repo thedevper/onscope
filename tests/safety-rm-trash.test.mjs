@@ -182,3 +182,24 @@ test('a Trash path with a quote in it is quoted safely', () => {
   assert.equal(res.status, 0, res.stderr);
   assert.equal(readdirSync(trash).length, 1);
 });
+
+// #287: a $ name that only ends in a delete's name ("$term", "$form") was read as a shorter name glued to rm
+// ($te + rm), so a read-only here-document holding one was denied. A name is glued only where the source shows it.
+test('a $ name that ends in rm is no delete; one glued to rm in the source still is', () => {
+  const py = (body) => `python3 - <<'EOF'\n${body}\nEOF`;
+  for (const cmd of [py('print("$term")'), py('print("$form")'), py('print("$name")'), py(`s = 'echo "$term"'`),
+    py(`text = open("a.sh").read().replace('"$term"', '"$TERM"')`), 'echo "$term"', '$term --version', '"$form" --help', '$X "$term" a',
+    '$EDITOR "$t"emp "$term"', 'echo "$te"; $term a']) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+  for (const cmd of [py('import os\nos.remove("$term")'), py('import shutil\nshutil.rmtree("$form")'), py('import subprocess\nsubprocess.run(["rm", "-rf", "$term"])'),
+    py(`import os\nos.system('"$M"rm -rf "$term"')`), 'X=rm; $X -rf "$term"', 'X=rm; $X a', 'M=; "$M"unlink a', '$M"un"link a', '$te"rm" a', "$te\\rm a",
+    '${X}rm a', '$1rm a', 'X=rm; $term a; $X b',
+    // A $ program in a line whose other word is glued to a delete's name in the source.
+    '$X "$M"unlink a', '$X $te\\rm a', 'X=$P"rm"; $X -rf a',
+    // Glued by parts the word's text drops: $( ), ` `, $'…', and a line continuation before a quote.
+    '$te$(:)rm -rf dir', '$te`:`rm -rf dir', "$te$'r'm -rf dir", "$te$''rm -rf dir", "$te$'\\x72'm -rf dir", "X=$te$'r'm; $X -rf dir",
+    "X=$te$(:)rm; $X -rf dir", "$M$'un'link f", '$P\\\n"rm" -rf a', "$X -rf dir >$te$'r'm", "read X <<< $te$'r'm; $X -rf dir",`bash <<EOF\nX=$te$'r'm; $X -rf dir\nEOF`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+});

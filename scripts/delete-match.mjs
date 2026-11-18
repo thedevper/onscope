@@ -269,11 +269,18 @@ const readsDelete = (seg, whole = seg) => commands(seg).map(c => form(c, whole))
 // guard …'" was denied, since any \brm\b in the line counted).
 const FIELD_NAME = /^(rm|unlink|shred|srm)$/
 const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || readsDelete(t)
-// A word holding $: a name right after a $ part ("$M"unlink, which runs unlink when M is empty) or inside ${…}
-// (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
-const dynDeletes = t =>
-  /\$\{?\w*?\}?(rm|unlink|shred)\b/.test(t) || /\$\{[^}]*\b(rm|unlink|shred)\b[^}]*\}/.test(t) || textDeletes(t.replace(/\$\{[^}]*\}|\$(\w+|.)/g, ' '))
-const wordDeletes = x => (x.dyn ? dynDeletes(x.t) : textDeletes(x.t))
+// A word holding $: a name right after a $ part (${X}rm, $1rm, "$M"unlink, which runs unlink when M is empty) or
+// inside ${…} (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
+// The word's text has lost its quotes and its $( ), ` ` and $'…' parts, so a bare $NAME that ends in a delete's
+// name ($term, $form) may be a shorter name glued to it ("$te"rm, $te$(:)rm, $te$'r'm, $M"un"link). It counts as
+// glued, failing closed, when its command's source ends that shorter $ name anywhere (a $te not followed by a word
+// character): read from the text alone, "$term" was $te + rm (#287: a read-only python3 here-document denied).
+const DEL = '(rm|unlink|shred)'
+const GLUED_NEXT = new RegExp(`\\$(\\{[^}]*\\}|\\d)?${DEL}\\b|\\$\\{[^}]*\\b${DEL}\\b[^}]*\\}`)
+const ENDS_IN_DEL = new RegExp(`\\$(\\w+?)${DEL}\\b`, 'g')
+const glued = (t, raw) => [...t.matchAll(ENDS_IN_DEL)].some(m => new RegExp(`\\$${m[1]}(?!\\w)`).test(raw))
+const dynDeletes = (t, raw) => GLUED_NEXT.test(t) || glued(t, raw) || textDeletes(t.replace(/\$\{[^}]*\}|\$(\w+|.)/g, ' '))
+const wordDeletes = (x, raw) => (x.dyn ? dynDeletes(x.t, raw) : textDeletes(x.t))
 // An expansion operator that cuts, swaps, slices, recases or points elsewhere (${X%-}, ${X#x}, ${X/a/}, ${X,,},
 // ${X^^}, ${X@L}, ${X:0:2}, ${!X}) can turn a longer word into a name (X=rm-; ${X%-}), anywhere in the line, a
 // single-quoted sh -c string too. A line with one is read by the old line-wide name rule, any case (2026-11-10,
@@ -291,7 +298,11 @@ const namesDelete = whole => {
   reading.add(whole)
   try {
     // Every word counts here, case patterns too: case "$C" in ls|rm) $C -rf x;; esac names its delete in a pattern.
-    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || shellWords(whole).some(d => textDeletes(hereBody(d)) || [...d.w, ...d.out].some(wordDeletes))
+    const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || shellWords(whole).some(d => {
+      // A here-string's text has lost its quotes as a word's has (read X <<< $te$'r'm), so it is read as a $ word too.
+      const body = hereBody(d)
+      return textDeletes(body) || (body.includes('$') && dynDeletes(body, `${d.raw}\n${body}`)) || [...d.w, ...d.out].some(x => wordDeletes(x, d.raw))
+    })
     lastLine = whole
     lastAnswer = r
     return r
