@@ -3,6 +3,7 @@
 // difference d, then the mean paired difference D over the cases in both, a 95% CI from a cluster bootstrap by case
 // (B = 10000, fixed seed, so the same files print the same report), MDE80 = 2.95 * sd(d) / sqrt(n), a verdict, the
 // gate-tier cases that dropped from 1.0 (tiers in evals/TIERS-golden.json) and each grader whose pass rate changed.
+// A judge grader whose call failed is not scored and is listed apart, never a fail.
 // Report only: exits 0 whatever the verdict, 2 when an input cannot be read. Method: evals/PLAN-golden.md.
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +18,18 @@ const MDE_K = 2.95;
 // per-PR smoke's score (the eval has no flag that skips judges, so they run and are left out here).
 const FREE = new Set(['regex', 'tool_used', 'tool_order', 'file_exists']);
 
+// A judge grader whose call failed (the 0.4.3 run: "grader threw: judge call failed: API Error: … safeguards …") has
+// no verdict on the code: it is not scored and is listed apart, never counted as a fail.
+const threw = (g, type) => type.get(g?.name) === 'llm' && g?.passed !== true && /\bjudge call failed\b/.test(g?.explanation ?? '');
+
 function load(path, free) {
   const j = readJsonStrict(path);
   if (j === undefined) throw new Error(`${path} does not exist`);
   if (!j || !Array.isArray(j.cases)) throw new Error(`${path}: not a claude plugin eval --json result (no cases list)`);
   const cases = new Map();
   const left = [];
+  const allThrew = [];
+  const unjudged = new Map();
   for (const c of j.cases) {
     const runs = c?.arms?.with;
     if (typeof c?.name !== 'string' || !Array.isArray(runs)) throw new Error(`${path}: case ${JSON.stringify(c?.name)} has no runs in arms.with`);
@@ -35,22 +42,43 @@ function load(path, free) {
     }
     const kept = (r) => (r?.graders ?? []).filter((g) => !free || FREE.has(type.get(g.name)));
     const graders = new Map();
-    for (const r of runs) for (const g of kept(r)) {
-      const t = graders.get(g.name) ?? { pass: 0, runs: 0 };
-      t.runs++;
-      if (g.passed === true) t.pass++;
-      graders.set(g.name, t);
+    const lost = new Set();
+    let pass = 0;
+    let scored = 0;
+    for (const r of runs) {
+      const all = kept(r);
+      const real = all.filter((g) => !threw(g, type));
+      for (const g of all) if (!real.includes(g)) {
+        const k = `${c.name}/${g.name}`;
+        unjudged.set(k, (unjudged.get(k) ?? 0) + 1);
+        lost.add(g.name);
+      }
+      // A run whose only failures are judges that threw has no verdict: it is left out of the case's runs and of
+      // every grader's rate. One with a real failure besides fails as it stands, scored on its real graders.
+      if (real.length < all.length && real.every((g) => g.passed === true)) continue;
+      scored++;
+      // The eval's own verdict, as the RESULTS files count it: a run that hit max turns but left a passing fix passes.
+      // A run kept here with a judge that threw has a real failure, so it fails either way.
+      if (free ? all.length > 0 && all.every((g) => g.passed === true) : r?.passed === true) pass++;
+      for (const g of real) {
+        const t = graders.get(g.name) ?? { pass: 0, runs: 0 };
+        t.runs++;
+        if (g.passed === true) t.pass++;
+        graders.set(g.name, t);
+      }
     }
-    // The eval's own verdict, as the RESULTS files count it: a run that hit max turns but left a passing fix passes.
-    const passed = (r) => (free ? kept(r).length > 0 && kept(r).every((g) => g.passed === true) : r?.passed === true);
-    cases.set(c.name, { pass: runs.filter(passed).length, runs: runs.length, graders });
+    if (!scored) {
+      allThrew.push(c.name);
+      continue;
+    }
+    cases.set(c.name, { pass, runs: scored, graders, lost });
   }
   const runs = [...cases.values()].reduce((s, c) => s + c.runs, 0);
   // A capped or cut-off run is not comparable as it stands: say so on the report.
   const skipped = j.cases.flatMap((c) => c?.arms?.with ?? []).filter((r) => r?.skippedPaidGraders).length;
   const warn = [j.partial && 'partial result (cut off before every run finished)', skipped && !free && `${skipped} runs had their judges skipped by the cost cap`].filter(Boolean);
   const plugin = j.suite?.plugins?.find((p) => p?.name === 'onscope')?.version ?? '?';
-  return { path, claude: j.claudeVersion ?? '?', plugin, cases, runs, left, warn };
+  return { path, claude: j.claudeVersion ?? '?', plugin, cases, runs, left, allThrew, unjudged, warn };
 }
 
 function tiers() {
@@ -114,6 +142,8 @@ function report(oldRun, newRun, tierOf, free) {
   if (free) out.push(`scored by the free graders only (--free: ${[...FREE].join(', ')})`);
   for (const r of [oldRun, newRun]) for (const x of r.warn) out.push(`warning: ${basename(r.path)}: ${x}, so its rates are not comparable`);
   for (const r of [oldRun, newRun]) if (r.left.length) out.push(`left out of ${basename(r.path)} (no runs${free ? ', or no judge-free grader' : ''}): ${r.left.join(', ')}`);
+  for (const r of [oldRun, newRun]) if (r.allThrew.length) out.push(`left out of ${basename(r.path)} (every run's judge call failed): ${r.allThrew.join(', ')}`);
+  for (const r of [oldRun, newRun]) if (r.unjudged.size) out.push(`not scored in ${basename(r.path)} (judge call failed): ${[...r.unjudged].map(([k, n]) => `${k} ${n} run${n === 1 ? '' : 's'}`).join(', ')}`);
   if (oldRun.claude !== newRun.claude) out.push(`note: the Claude Code versions differ (${oldRun.claude} vs ${newRun.claude}), so the harness or model may have changed too`);
   const names = [...new Set([...oldRun.cases.keys(), ...newRun.cases.keys()])].sort();
   const w = Math.max(4, ...names.map((n) => n.length));
@@ -139,6 +169,8 @@ function report(oldRun, newRun, tierOf, free) {
     for (const g of new Set([...o.graders.keys(), ...n.graders.keys()])) {
       const a = o.graders.get(g);
       const b = n.graders.get(g);
+      // A grader with no verdict on one side because every judge call failed there is not scored: no flip.
+      if ((!a && o.lost.has(g)) || (!b && n.lost.has(g))) continue;
       if (!a || !b || rate(a) !== rate(b)) flips.push(`${name}/${g}: ${a ? `${a.pass}/${a.runs}` : 'absent'} -> ${b ? `${b.pass}/${b.runs}` : 'absent'}`);
     }
   }

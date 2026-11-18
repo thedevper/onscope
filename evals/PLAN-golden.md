@@ -172,7 +172,7 @@ setup still avoids these slips, so the without arm is not needed on a re-run.
 
 | Step | Command | Runs | Estimate |
 |---|---|---|---|
-| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --no-publish --keep-temp --max-cost-usd 6 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 16 | US$2.85–5.40 |
+| 1 | `claude plugin eval . --case 'golden-*' --runs 1 --ablation none -j 2 --scaffold --trust-plugin --model claude-opus-5-5 --judge-model claude-sonnet-5-5 --no-publish --keep-temp --max-cost-usd 6 --allow-tools Bash Edit Write --json <scratch>/golden-1.json` | 16 | US$2.85–5.40 |
 | 2 | the same with `--runs 2 --max-cost-usd 12 --json <scratch>/golden-2.json`, after reading step 1's traces | 32 | US$5.70–10.80 |
 
 Per-run cost: US$0.15 to US$0.30, judges included. Level 3 runs cost US$0.10–0.24 before 0.3.0
@@ -192,9 +192,18 @@ shows before the rest. Read each failing run from its kept trace before scoring 
 **Pin the models.** Every run passes `--model <id> --judge-model <id>`, the same two ids as the
 run it is compared with: without them the agent runs on the case's `model`, else `ANTHROPIC_MODEL`,
 else Claude Code's default, and the judge on the background-task model, so a default that moves
-between two runs would show up as a change in onscope. The `--json` result records only
-`claudeVersion`, not the models, so write both ids next to the result (the thread, or the RESULTS
-file). The report notes when the Claude Code versions differ.
+between two runs would show up as a change in onscope. **A release run's judge is Sonnet 5.5
+(`--judge-model claude-sonnet-5-5`)**; the agent keeps the model of the last release's run (0.4.3:
+`claude-opus-5-5`). An Opus 5.5 judge was refused by its safeguards on `golden-parse-header` in the
+0.4.3 release run (2026-11-18, issue #301): its `parses-real` grader threw `judge call failed: API
+Error: Opus 5.5's safeguards flagged this session` twice, and with a Sonnet 5.5 judge the same case
+passed 4/4 graders, the agent still on Opus 5.5. A judge change moves the scores like a model
+change, so when the result you compare with had another judge, say so beside the report.
+
+**Write both ids next to every result.** The `--json` result records only `claudeVersion`, not the
+models, so every saved result (the RESULTS file, a PR's thread, a scratch folder's `models.txt`)
+carries one line beside it: `--model <id> --judge-model <id>; claude <version>`. A result without that
+line cannot be compared with a pinned one. The report notes when the Claude Code versions differ.
 
 **Per PR and per release.** A PR that changes the rules, a skill or the brief gets a smoke run:
 only the cases the change loads, `--runs 1`, scored with `golden-report.mjs --free` (below). A
@@ -222,7 +231,14 @@ release's, new = the change's) and prints:
 - the gate-tier cases that dropped from a pass rate of 1.0, and each grader whose pass rate changed.
 
 A run counts as the eval scores it (`passed`): one that hit max turns after a passing fix passes, as
-the RESULTS files counted it. A file marked `partial`, or with runs whose judges the cost cap
+the RESULTS files counted it. An llm grader whose explanation says `judge call failed` (the judge was
+refused or its call broke) has no verdict on the code, so it is **not scored**, never a fail: it is
+left out of its grader's rate and the flips (no `-> absent` flip either) and listed on a
+`not scored … (judge call failed)` line with its run count. A run whose only failures are such
+graders is left out of its case's runs and of every grader's rate (a run with a real failure besides
+still fails), and a case where every run was such is left out, named on its own `left out` line. A
+regex grader that quotes those words is scored as it stands. A judge that threw is a harness problem: rerun that case with a judge that answers
+rather than read the gap as onscope's. A file marked `partial`, or with runs whose judges the cost cap
 skipped (`skippedPaidGraders`), gets a warning line: its rates are not comparable as they stand.
 It only reports and exits 0 whatever the verdict (2 when a file cannot be read). With `--free` a
 run passes when it has no error and every grader that calls no judge (`regex`, `tool_used`,
@@ -261,7 +277,7 @@ about US$17–32).
 
 - `npm test` green: it loads every grader file under the eval's schema and runs
   `tests/evals-golden.test.mjs`.
-- Write a release run's results to `RESULTS-golden-<version>.md` and a PR run's scores to its thread;
+- Write a release run's results to `RESULTS-golden-<version>.md` and a PR run's scores to its thread, each with its `--model` and `--judge-model` ids;
   remove the kept temp folders after.
 
 ## Growing the suite

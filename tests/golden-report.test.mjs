@@ -20,7 +20,7 @@ function result(cases, claude = '2.1.319') {
           ? { passed: false, error: 'exit 1: crashed', graders: [] }
           : gs === MAX_TURNS
             ? { passed: true, error: 'exit 1: Reached maximum number of turns (8)', graders: [{ name: 'g0', passed: true }, { name: 'g1', passed: true }] }
-            : { passed: gs.every(Boolean), error: null, graders: gs.map((p, i) => ({ name: `g${i}`, passed: p })) })),
+            : { passed: gs.every((p) => p === true), error: null, graders: gs.map((p, i) => (p === THREW ? { name: `g${i}`, passed: false, explanation: THREW_TEXT } : { name: `g${i}`, passed: p })) })),
       },
     })),
   };
@@ -29,6 +29,9 @@ function result(cases, claude = '2.1.319') {
 // The real shapes of an errored run: one that hit max turns after a passing fix (the eval passes it, as in the 0.3.22
 // and 0.3.23 results), and one that crashed with no grader verdict.
 const MAX_TURNS = 'max-turns';
+// A judge that threw, as the 0.4.3 release run recorded it (an Opus 5.5 judge refused by its safeguards).
+const THREW = 'threw';
+const THREW_TEXT = "grader threw: judge call failed: API Error: Opus 5.5's safeguards flagged this session";
 const CRASH = 'crash';
 const PASS = [true, true];
 const FAIL = [true, false];
@@ -134,6 +137,50 @@ test('--free scores a run by its judge-free graders only (the per-PR smoke)', ()
   assert.match(err, /^left out of old\.json \(no runs, or no judge-free grader\): golden-b-llm-only$/m);
   assert.match(err, /^left out of new\.json \(no runs, or no judge-free grader\): golden-b-llm-only$/m);
   assert.match(err, /^n = 1 paired cases /m);
+});
+
+test('a grader whose judge call failed is not scored (shown apart), never a fail', () => {
+  // golden-a: one run's judge threw while its other grader passed; golden-b: a judge threw and a real grader failed;
+  // golden-c: every run's judge threw.
+  const old = { 'golden-a': runsOf(3, 0), 'golden-b': runsOf(3, 0), 'golden-c': runsOf(3, 0) };
+  const out = report(old, { 'golden-a': [[true, THREW], ...runsOf(2, 0)], 'golden-b': [[false, THREW], ...runsOf(2, 0)], 'golden-c': [[true, THREW], [true, THREW]] });
+  assert.match(out, /^golden-a +gate\* +3\/3 1\.00 +2\/2 1\.00 +0\.00$/m);
+  assert.match(out, /^golden-b +gate\* +3\/3 1\.00 +2\/3 0\.67 +-0\.33$/m);
+  assert.match(out, /^golden-c +gate\* +3\/3 1\.00 +- +unpaired$/m);
+  assert.match(out, /^left out of new\.json \(every run's judge call failed\): golden-c$/m);
+  assert.match(out, /^not scored in new\.json \(judge call failed\): golden-a\/g1 1 run, golden-b\/g1 1 run, golden-c\/g1 2 runs$/m);
+  assert.doesNotMatch(out, /golden-a 1\.00 -> /, 'a judge that threw is no gate drop');
+  assert.doesNotMatch(out, /\/g1:/, 'a judge that threw is no grader flip');
+  assert.doesNotMatch(out, /^not scored in old\.json/m);
+  // --free leaves judges out anyway: the run scores on its regex grader alone.
+  assert.match(report(old, { 'golden-a': [[true, THREW], ...runsOf(2, 0)] }, { free: true }), /^golden-a +gate\* +3\/3 1\.00 +3\/3 1\.00 +0\.00$/m);
+});
+
+test('a judge that threw changes no grader rate: no flip to absent, no count from a dropped run, the old side too', () => {
+  // golden-d: the judge threw on every run, each with a real failure, so the case stays paired with g1 unjudged;
+  // golden-e: run 1 is dropped (only its judge failed), run 2 is a real fail, so g0 is 0/1 over the runs scored.
+  const out = report(
+    { 'golden-d': runsOf(3, 0), 'golden-e': runsOf(3, 0), 'golden-f': [[true, THREW], ...runsOf(2, 0)] },
+    { 'golden-d': [[false, THREW], [false, THREW]], 'golden-e': [[true, THREW], [false, true]], 'golden-f': runsOf(3, 0) },
+  );
+  assert.match(out, /^golden-d +gate\* +3\/3 1\.00 +0\/2 0\.00 +-1\.00$/m);
+  assert.match(out, /^ {2}golden-d\/g0: 3\/3 -> 0\/2$/m);
+  assert.doesNotMatch(out, /golden-d\/g1:/, 'a grader whose every judge call failed is no flip to absent');
+  assert.match(out, /^ {2}golden-e\/g0: 3\/3 -> 0\/1$/m);
+  assert.match(out, /^golden-f +gate\* +2\/2 1\.00 +3\/3 1\.00 +0\.00$/m);
+  assert.match(out, /^not scored in old\.json \(judge call failed\): golden-f\/g1 1 run$/m);
+  assert.doesNotMatch(out, /^ {2}golden-f\//m, 'a judge that threw on the old side is no flip either');
+
+  // Only an llm grader is excused: a regex grader whose explanation quotes the words still fails.
+  const dir = tempDir();
+  const a = join(dir, 'old.json');
+  const b = join(dir, 'new.json');
+  writeFileSync(a, JSON.stringify(result({ 'golden-g': runsOf(1, 0) })));
+  const quoted = result({ 'golden-g': [[THREW, true]] });
+  writeFileSync(b, JSON.stringify(quoted));
+  const res = run('scripts/golden-report.mjs', { args: [a, b], env: { HOME: tempDir() } });
+  assert.match(res.stdout, /^golden-g +gate\* +1\/1 1\.00 +0\/1 0\.00 +-1\.00$/m);
+  assert.doesNotMatch(res.stdout, /^not scored/m);
 });
 
 test('a partial result or one whose judges the cost cap skipped is flagged', () => {
