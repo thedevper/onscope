@@ -73,7 +73,12 @@ export function bare(words, whole = '') {
       const val = WRAPPERS[base(a)]
       wrapped = true
       w.shift()
-      while (w.length && (/^-/.test(w[0]?.t ?? '') || /^[A-Za-z_]\w*=/.test(w[0]?.t ?? '') || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
+      // env takes any word holding = as an assignment, a blank in its name too (env 'a b=1' rm -rf x runs the rm, #307).
+      // It sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the
+      // program. A word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment.
+      const setting = base(a) !== 'env' ? p => /^[A-Za-z_]\w*=/.test(p.t)
+        : p => /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
+      while (w.length && (/^-/.test(w[0]?.t ?? '') || setting(w[0]) || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
         const f = w.shift()
         if (f.t === '-S' && base(a) === 'env') return { w, wrapped, inner: w.map(x => x.t).join(' ') }
         if (val?.test(f.t)) w.shift()

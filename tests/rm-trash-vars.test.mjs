@@ -303,3 +303,23 @@ test('a delete in a string that exec, eval or compile runs is denied (#292), and
   ])
     assert.equal(verdict(line), 'deny', line)
 })
+
+// env takes any word holding = as an assignment and runs the next word (a real `env 'a b=1' echo ran` prints ran).
+test('a delete after env and an assignment whose name holds a blank is denied, as without the blank (#307)', () => {
+  for (const line of [
+    'env X=1 rm -rf /w/x',
+    "env 'a b=1' rm -rf /w/x",
+    'env "a b=1" rm -rf /w/x',
+    "env -i 'a b=1' X=2 rm -rf /w/x",
+    "env 'a-b=1' rm -rf /w/x",
+    "env 'a{b=1' rm -rf /w/x", // quoted: no expansion, so env keeps the =
+    "env 'a$b=1' rm -rf /w/x",
+    'env "a b=$HOME" rm -rf /w/x',
+    // An expansion before the = may leave a word with none, which env then runs (a name built at run time).
+    'env ${A:=rm} -rf /w/x',
+    'env $((i=0)) -rf /w/x',
+    'env {rm,=1} -rf /w/x',
+  ])
+    assert.equal(verdict(line), 'deny', line)
+  assert.equal(verdict("env 'a b=1' echo hi"), 'pass')
+})
