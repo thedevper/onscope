@@ -14,6 +14,9 @@ export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS = { sudo: /^-[ugChpU]$/, doas: /^-[uC]$/, xargs: /^-[IJnPLdEsa]$/, command: null, exec: /^-a$/, builtin: null, nohup: null, time: null, nice: /^-n$/, env: /^-[uCS]$/, timeout: /^-[sk]$/, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain)$/, ionice: /^-[cn]$/, chrt: null, taskset: null, busybox: null, watch: /^-[n]$/, parallel: /^-[jS]$/, script: /^-[Ft]$/, rtk: null }
+// The builtins that run a string as code: exec, eval, compile and Function, bare or through builtins, __builtins__,
+// globalThis or window. A method of anything else (re.compile(, /x/.exec() runs no code; a shell exec is SHELL_OUT's.
+const RUNS_CODE = /(?<![\w.$])(?:(?:builtins|__builtins__|globalThis|window)\.)?(exec|eval|compile|Function)\s*\(/
 const SHELL_OUT = /\b(system|exec\w*|spawn\w*|popen\w*|subprocess|child_process|Command|qx|shell_exec|passthru)\b/
 const FIND_RUN = /^-(exec|execdir|ok|okdir)$/
 const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/
@@ -48,13 +51,24 @@ export function commands(line) {
   })
 }
 
-// Assignments, keywords and wrappers (with their flags) removed from the front of a command.
-export function bare(words) {
+// Assignments, keywords and wrappers (with their flags) removed from the front of a command. An array element is an
+// assignment too, not a glob program (#302), when its subscript cannot run code: a number (N[0]=x), or a plain key of
+// an array the line declares associative (declare -A N; N[a]=x). An indexed array's subscript is arithmetic, which
+// bash evaluates through names: k='a[$(rm -rf x)]'; N[k]=1 and N[$k]=1 run the rm (security review), so they stay
+// denied. `whole` is the line; without it only a number subscript counts.
+const ASSIGN = /^[A-Za-z_]\w*\+?=/
+const ELEMENT = /^([A-Za-z_]\w*)\[([^\]]*)\]\+?=/
+const assigns = (a, whole) => {
+  const m = ELEMENT.exec(a)
+  if (!m) return ASSIGN.test(a)
+  return /^\d+$/.test(m[2]) || (/^[\w.-]+$/.test(m[2]) && new RegExp(`\\b(declare|typeset|local)\\s+(-\\w+\\s+)*-\\w*A\\w*\\s+([-\\w]+\\s+)*${m[1]}\\b`).test(whole))
+}
+export function bare(words, whole = '') {
   const w = words.filter(x => !KEYWORDS.test(x.t))
   let wrapped = false
   for (;;) {
     const a = w[0]?.t ?? ''
-    if (/^[A-Za-z_]\w*=/.test(a)) w.shift()
+    if (assigns(a, whole)) w.shift()
     else if (Object.hasOwn(WRAPPERS, base(a))) {
       const val = WRAPPERS[base(a)]
       wrapped = true
@@ -145,7 +159,7 @@ const hereBody = c => {
 
 // What makes one simple command a delete, if anything.
 function form(c, whole) {
-  const { w, wrapped, inner } = bare(c.w)
+  const { w, wrapped, inner } = bare(c.w, whole)
   if (inner !== undefined) return deleteForm(inner, whole)
   // A program word put together at run time is denied on any line; a bare $NAME only in a line that names a delete.
   // The xargs in front of this very command counts too when the command comes from a string (sh -c 'xargs -I% %').
@@ -205,10 +219,16 @@ function form(c, whole) {
       const [head, ...flags] = x.trim().split(/\s+/)
       return FIELD_NAME.test(base(head)) && flags.every(f => f.startsWith('-')) && (/^\s*[,\]+]/.test(after) || /(\+|[^=!<>]=)\s*$/.test(before))
     }
+    // Code that runs a string as code (RUNS_CODE) has its strings read as code too, at every level, so a shell line in
+    // a string inside it is seen: exec("import os; os.system('rm -rf x')") (#292). Each level's strings are shorter
+    // than the last, so the reading ends. Python's own exec( runs Python, not a shell, so it does not make every string
+    // a shell line (#290); os.exec*, execvp( (from os), system, popen and subprocess still do.
     const deletes = (s) => {
-      const strict = SHELL_OUT.test(s)
+      const strict = SHELL_OUT.test(/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s)
+      const nested = RUNS_CODE.test(s)
       return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
         const x = m[1] ?? m[2] ?? m[3] ?? ''
+        if (nested && /["'`]/.test(x) && deletes(x.replace(/\\(["'`\\])/g, '$1'))) return true
         if (strict) return deleteForm(x, whole)
         return alone(x) || piece(x, s.slice(0, m.index), s.slice(m.index + m[0].length))
       })
@@ -287,14 +307,44 @@ const wordDeletes = (x, raw) => (x.dyn ? dynDeletes(x.t, raw) : textDeletes(x.t)
 // review of #185). Defaults (${X:-y}) and lengths (${#X}) cut nothing, so they do not count.
 const OPERATOR = /\$\{(!\w|\w+(\[[^\]]*\])?([%#/^,@]|:\s*[\d(]|:\s+-))/
 const LINE_NAME = /\b(rm|unlink|shred)\b/i
+// Whether a glob (one word with no $ part) can match a delete's name. Every bracket is read as any one character, its
+// end found as the shell finds it ([]m], [!]x], [[:lower:]]); a \ or a ] left over counts as a match. Both fail closed:
+// a bracket's own set is never trusted (security review: r[]m] and /bin/r[!]x] expand to rm).
+const globMatch = t => {
+  let re = ''
+  for (let k = 0; k < t.length; k++) {
+    const ch = t[k]
+    if (ch === '\\' || ch === ']') return true
+    if (ch === '*') re += '.*'
+    else if (ch === '?') re += '.'
+    else if (ch === '[') {
+      let j = k + 1
+      if (t[j] === '!' || t[j] === '^') j++
+      if (t[j] === ']') j++
+      for (; j < t.length && t[j] !== ']'; j++) if (t[j] === '[' && t[j + 1] === ':') j = t.indexOf(':]', j + 2) + 1 || t.length
+      if (j >= t.length) return true
+      re += '.'
+      k = j
+    } else re += escape(ch)
+  }
+  const r = new RegExp(`^${re}$`)
+  return ['rm', 'unlink', 'shred', 'srm'].some(n => r.test(n))
+}
 // The answer is the same for every $ command in a line, so it is worked out once per line (stored after the work,
-// since the work reads inner strings through here too). A line met again while it is being read is a loop in the
-// reading: it counts as a delete, so the check fails closed instead of overflowing the stack.
+// since the work reads inner strings through here too). A text met again while it is being read is a loop in the
+// reading (a glob word read as a program reads itself again): it counts as a delete, failing closed, unless the text
+// is one plain glob that cannot expand to a delete's name. '*', 'r?' or '/bin/[rs]m' may meet a file named rm in the
+// folder; '?' or '[:0]' match one character only (#290: ''[:0] and #304: "?$/a" in read-only python3 here-documents).
+const globOnly = text => {
+  const ds = shellWords(text)
+  const x = ds.length === 1 && !ds[0].out.length && !ds[0].body && ds[0].w.length === 1 ? ds[0].w[0] : undefined
+  return x && x.glob && !x.dyn && !x.t.includes('{') && /[*?[]/.test(base(x.t)) && !globMatch(base(x.t))
+}
 let lastLine, lastAnswer
 const reading = new Set()
 const namesDelete = whole => {
   if (whole === lastLine) return lastAnswer
-  if (reading.has(whole)) return true
+  if (reading.has(whole)) return !globOnly(whole)
   reading.add(whole)
   try {
     // Every word counts here, case patterns too: case "$C" in ls|rm) $C -rf x;; esac names its delete in a pattern.

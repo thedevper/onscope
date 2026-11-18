@@ -245,3 +245,61 @@ for (const shell of ['sh', 'bash']) {
 test('the changed line still parses in sh', () => {
   for (const line of ['d=$(mktemp -d) && rm -rf "$d/x" "$d/y" 2>/dev/null; echo $d', 'S=/tmp/a; rm -rf $S && echo $S']) execFileSync('sh', ['-n', '-c', final(line, '/T')])
 })
+
+// Read-only lines that were denied (#290, #302, #304), and a shell delete in a string run by exec() (#292).
+const py = (body, q = "'EOF'") => `python3 - <<${q}\n${body}\nEOF`
+test('read-only python3 here-documents and array element assignments pass (#290, #302, #304)', () => {
+  for (const line of [
+    py("exec(''[:0]); print('$S')"), // #290: exec( with a [ subscript and a $NAME string
+    py("exec(''[:0]); print('$S')", 'EOF'),
+    py("exec(open('notes.txt').read().split('#')[0]); print('$S')"),
+    py(`exec("d = {'a': 1}; print(d['a'])")`),
+    py('"""?$/a"'), // #304: $/ then a letter, after a ?
+    py('s = """/^-[a-z]*[mF]?$/"""\nprint(s)'),
+    py("import re; print(re.compile('x').match('x'))"), // a method named compile runs no code
+    'declare -A N; N[a]=x; echo ok', // #302: N[a]=x is an assignment, not a program
+    'declare -A N; N[a]=x; echo "${N[a]}"',
+    'declare -A N; N[a]+=x; echo ok',
+    'typeset -gA N; N[k.1]=x; echo ok',
+    'N[0]=x; echo ok', // a number subscript runs nothing
+  ])
+    assert.equal(verdict(line), 'pass', line)
+})
+
+test('a delete in a string that exec, eval or compile runs is denied (#292), and the old denies hold', () => {
+  for (const line of [
+    py(`exec("import os; os.system('rm -rf /w/x')")`), // #292
+    py(`eval("__import__('os').system('rm -rf /w/x')")`),
+    `python3 -c "exec(\\"import os; os.system('rm -rf /w/x')\\")"`,
+    py(`exec("import os; os.remove('/w/x')")`),
+    py(`exec("exec(\\"import os; os.system('rm -rf /w/x')\\")")`), // two levels deep
+    py(`exec('''import os\nos.system("rm -rf /w/x")''')`),
+    py(`eval(compile("__import__('os').system('rm -rf /w/x')", 'f', 'exec'))`),
+    `node -e "eval(\\"require('child_process').execSync('rm -rf /w/x')\\")"`,
+    py("import os; os.system('rm -rf $S')"),
+    py("from os import execvp; execvp('rm', ['rm', '-rf', '/w/x'])"),
+    py("exec(''); import os; os.system('rm -rf /w/x')"),
+    py(`builtins.exec("import os; os.system('rm -rf /w/x')")`),
+    py(`__builtins__.exec("import os; os.system('rm -rf /w/x')")`),
+    `node -e "globalThis.eval(\\"require('child_process').execSync('rm -rf /w/x')\\")"`,
+    // Five levels deep, as repr() writes them: no depth limit lets the innermost string through.
+    py(Array.from({ length: 5 }).reduce(c => `exec(${JSON.stringify(c)})`, "import os; os.system('rm -rf /w/x')")),
+    // A glob program can still expand to rm, with or without an array assignment before it.
+    'r? -rf /w/x',
+    'N[a]=x r* -rf /w/x',
+    'N[a]=x rm -rf $(pwd)',
+    'a[$(rm -rf /w/x)]=1',
+    'for f in *; do $f -rf /w/x; done',
+    // A glob whose bracket the shell reads differently from a regular expression still counts as rm.
+    'for X in /bin/r[]m]; do $X -rf /w/x; done',
+    'for X in /bin/r[!]x]; do $X -rf /w/x; done',
+    'for X in /bin/[[:lower:]][[:lower:]]; do $X -rf /w/x; done',
+    ': /bin/r[]m]; $_ -rf /w/x',
+    // An indexed array's subscript is arithmetic: bash runs a $( ) that reaches it through a name.
+    "k='a[$(rm -rf /w/x)]'; N[k]=1",
+    "i='a[$(rm -rf /w/x)]'; N[$i]=1",
+    "i='a[$(rm -rf /w/x)]'; N[$i]+=1",
+    `bash -c "i='a[\\$(rm -rf /w/x)]'; N[\\$i]=1"`,
+  ])
+    assert.equal(verdict(line), 'deny', line)
+})
