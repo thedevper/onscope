@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
-import { collect, modCheck, readOnly, reasonKey, summarize, verdict } from '../evals/guard-replay/replay.mjs';
+import { collect, folderGone, modCheck, readOnly, reasonKey, summarize, verdict } from '../evals/guard-replay/replay.mjs';
 
 test('read-only: commands that only read', () => {
   for (const c of [
@@ -145,6 +145,55 @@ test('summarize: a read-only block is a stopper, unless its folder is gone; so i
   assert.deepEqual(s.blocked.map((b) => b.command), ['git status', 'git log', 'find . -delete', 'gh pr view 1', 'git show']);
   assert.match(s.blocked[4].guards[0], /passes in default mode; blocks in bypassPermissions mode/);
   assert.equal(s.counts['rm-trash\trewrite\tplain rm moved to the Trash'], 1);
+});
+
+test('folderGone: the recorded cwd, or a leading cd or git -C target, that no longer exists (#298)', () => {
+  const work = tempDir('onscope-replay-gone-');
+  mkdirSync(join(work, 'sub'));
+  const gone = (command, cwd = work) => folderGone({ command, cwd });
+  assert.equal(gone('git status', '/nonexistent/example-app'), true);
+  assert.equal(gone('cd /nonexistent/example-app; git merge-base --is-ancestor origin/main abc123'), true);
+  assert.equal(gone('cd "/nonexistent/example app" && git log'), true);
+  assert.equal(gone('git -C /nonexistent/example-app log --oneline'), true);
+  // A cd target that exists is judged as before.
+  assert.equal(gone(`cd ${work}; git merge-base --is-ancestor origin/main abc123`), false);
+  assert.equal(gone('cd sub && git status'), false);
+  assert.equal(gone(`git -C ${work} status`), false);
+  // Not a leading cd, or a target only known at run time: as before.
+  assert.equal(gone('git status; cd /nonexistent/example-app'), false);
+  assert.equal(gone('cd $DIR && git status'), false);
+  assert.equal(gone('cd - && ls'), false);
+  // Read as the shell reads it: an escape and glued quotes make one word.
+  mkdirSync(join(work, 'a b'));
+  assert.equal(gone('cd a\\ b && ls'), false);
+  assert.equal(gone(`cd 'a'" b" && ls`), false);
+  assert.equal(gone('cd /nonexistent/a\\ b && ls'), true);
+  // Not the line's first command at top level: as before.
+  assert.equal(gone('(cd /nonexistent/example-app && git log)'), false);
+  // git -C moves only its own command: another git of the line still runs in the recorded cwd.
+  assert.equal(gone('git -C /nonexistent/example-app log | head -3'), true);
+  assert.equal(gone('git -C /nonexistent/example-app status; git log -p'), false);
+  // Built at run time or another user's home: not judged.
+  assert.equal(gone('cd /nonexistent/{a,b} && ls'), false);
+  assert.equal(gone('cd ~nobody-example/app && ls'), false);
+});
+
+test('the CLI lists a read-only line whose cd target is gone as [folder gone], no stopper (#298)', () => {
+  const dir = tempDir('onscope-replay-cd-');
+  const config = join(dir, 'config');
+  const work = join(dir, 'work');
+  mkdirSync(join(config, 'projects', 'p'), { recursive: true });
+  mkdirSync(work);
+  writeFileSync(join(config, 'settings.json'), '{}');
+  const at = new Date().toISOString();
+  writeFileSync(join(config, 'projects', 'p', 's.jsonl'), [
+    bash('a', 'cd /nonexistent/example-app; git merge-base --is-ancestor origin/main abc123', at, work),
+    bash('b', 'git -C /nonexistent/example-app merge-base --is-ancestor origin/main abc123', at, work),
+  ].join('\n'));
+  const res = run('evals/guard-replay/replay.mjs', { args: ['--days', '1'], cwd: work, env: { HOME: dir, CLAUDE_CONFIG_DIR: config } });
+  assert.equal(res.code, 0, res.stderr + res.stdout);
+  assert.equal(res.stdout.match(/\[READ-ONLY\] \[folder gone\]/g)?.length, 2, res.stdout);
+  assert.match(res.stdout, /OK: no read-only command blocked/);
 });
 
 test("modCheck runs rm-trash in the mod's order: $ names read first, the probe for the deny", () => {

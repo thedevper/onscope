@@ -60,7 +60,9 @@ on, with no output redirect except to `/dev/null`. Shell syntax that runs nothin
 `done`, `fi`) does not count against it; the commands inside the loop still do. An unknown program is
 never read-only, so a stopper is a sure one. A blocked command whose
 folder is gone is listed but is no stopper: its git reads fail for reasons that say nothing about
-the guard.
+the guard. Its folder is the recorded one, or the one its first command, a top-level `cd <path>` or
+`git -C <path>`, names: the guards read that folder as it is now. A path built at run time (`$`, a
+glob) or `cd -` is not judged, so such a line counts as before.
 
 ## What it runs, and what it does not
 

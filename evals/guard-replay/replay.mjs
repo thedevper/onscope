@@ -20,7 +20,7 @@
 import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -36,6 +36,7 @@ const { gitActions } = await import(pathToFileURL(join(ROOT, 'scripts/secret-sca
 if (budget === undefined) delete process.env.ONSCOPE_SCAN_BUDGET_MS;
 else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { sends } = await import(pathToFileURL(join(ROOT, 'scripts/egress-scan.mjs')).href);
+const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
 const { bare, base, trashCommand } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
 const { readVars } = await import(pathToFileURL(join(ROOT, 'mods/lib/rm-vars.mjs')).href);
@@ -209,6 +210,28 @@ export function collect(projects, sinceMs) {
   return calls;
 }
 
+// Whether the folder a line works in is gone: its recorded cwd, or the one its first command, a top-level
+// `cd <path>` or `git -C <path>`, names. The guards read that folder as it is now, so their answer there says
+// nothing about the guard. The words are read as the guards read them (scripts/shell-words.mjs); a path built at
+// run time ($, a substitution, a glob, braces, ~user) or `cd -` is not judged, so the line counts as before. A
+// `git -C` moves only its own command, so it counts only when no other git of the line runs in the recorded cwd.
+export function folderGone({ command, cwd }) {
+  if (!existsSync(cwd)) return true;
+  let segs;
+  try {
+    segs = shellWords(command);
+  } catch {
+    return false; // unreadable: judged as before
+  }
+  const [first, ...rest] = segs;
+  if (!first || first.depth) return false;
+  const w = first.w;
+  const gitC = w[0]?.t === 'git' && w[1]?.t === '-C' && !rest.some((s) => s.w[0] && basename(s.w[0].t) === 'git');
+  const word = w[0]?.t === 'cd' ? w[1] : gitC ? w[2] : undefined;
+  if (!word?.t || word.dyn || word.glob || word.br || /^-|^~[^/]/.test(word.t)) return false;
+  return !existsSync(resolve(cwd, word.t.replace(/^~(?=\/|$)/, homedir())));
+}
+
 // ---------------------------------------------------------------------------------------------
 // One reason per finding, the specifics (paths, numbers, quoted text) taken out, so like denies group.
 export function reasonKey(text) {
@@ -244,10 +267,10 @@ export function verdict(code, stdout, stderr) {
   return { kind: 'none' };
 }
 
-function runHook(script, call, env, gone) {
+function runHook(script, call, env) {
   const input = JSON.stringify({ session_id: 'guard-replay', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: call.command }, cwd: call.cwd, permission_mode: call.mode });
   return new Promise((done) => {
-    const p = spawn(process.execPath, [join(ROOT, 'scripts', script)], { cwd: gone ? tmpdir() : call.cwd, env });
+    const p = spawn(process.execPath, [join(ROOT, 'scripts', script)], { cwd: existsSync(call.cwd) ? call.cwd : tmpdir(), env });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => p.kill('SIGKILL'), 35000); // the hook's own timeout is 30 s
@@ -325,7 +348,7 @@ async function replay(calls, { jobs = 8 } = {}) {
     while (next < calls.length) {
       const call = calls[next++];
       const found = modCheck(call);
-      const cwdGone = !existsSync(call.cwd);
+      const cwdGone = folderGone(call);
       // The hooks' own early gates, so a process starts only where the hook would look (unreadable: let it decide).
       const gate = (f) => {
         try {
@@ -344,12 +367,12 @@ async function replay(calls, { jobs = 8 } = {}) {
       }
       for (const [guard, script, on] of [['secret-scan', 'secret-scan.mjs', git], ['egress-scan', 'egress-scan.mjs', egress]]) {
         if (!on) continue;
-        const f = { guard, ...(await runHook(script, call, env, cwdGone)) };
+        const f = { guard, ...(await runHook(script, call, env)) };
         // The hooks answer by mode (bypassPermissions turns some denies into warnings, others only deny there),
         // and a subagent's transcript records no mode at all. So a read-only line the recorded mode lets through
         // is asked again in the other mode; a block there is a stopper too.
         const other = call.mode === 'bypassPermissions' ? 'default' : 'bypassPermissions';
-        const again = ro && f.kind !== 'block' && f.kind !== 'error' && (await runHook(script, { ...call, mode: other }, env, cwdGone));
+        const again = ro && f.kind !== 'block' && f.kind !== 'error' && (await runHook(script, { ...call, mode: other }, env));
         if (again?.kind === 'block') Object.assign(f, { strict: other, reason: f.kind === 'none' ? again.reason : f.reason });
         if (f.kind !== 'none' || f.strict) found.push(f);
       }
