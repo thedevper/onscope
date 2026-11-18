@@ -8,7 +8,7 @@ import { ROOT, run, tempDir } from './helpers.mjs';
 
 const catalog = JSON.parse(readFileSync(join(ROOT, 'skills/recommend/catalog.json'), 'utf8'));
 // The role plugins this repo ships, each with the catalog its role file's recommend point names.
-const ROLES = ['dev-backend', 'dev-ops', 'dev-web', 'po-pm', 'ux-ui'];
+const ROLES = ['dev-app', 'dev-backend', 'dev-ops', 'dev-web', 'po-pm', 'ux-ui'];
 const roleCatalog = (r) => JSON.parse(readFileSync(join(ROOT, 'plugins', r, JSON.parse(readFileSync(join(ROOT, 'plugins', r, 'onscope-role.json'), 'utf8')).recommend.catalog), 'utf8'));
 const allItems = [...catalog.items, ...ROLES.flatMap((r) => roleCatalog(r).items)];
 const record = (config, plugins) => {

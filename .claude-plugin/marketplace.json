@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, dev-web, dev-backend, dev-ops, po-pm, ux-ui), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -27,6 +27,11 @@
       "name": "dev-backend",
       "source": "./plugins/dev-backend",
       "description": "Builds the server side in any language from the acceptance criteria qa-web tests against: the API contract first, test first, one vertical slice at a time, safe reversible migrations, fixes QA's bug reports, finishes on the repo's own lint, typecheck, build and tests."
+    },
+    {
+      "name": "dev-app",
+      "source": "./plugins/dev-app",
+      "description": "Builds the client side of mobile and desktop apps (Flutter, React Native and Expo, SwiftUI, Jetpack Compose) from the acceptance criteria qa-web tests against: test first, one screen at a time, secure tokens, sign-in, permissions, accessibility and large text, store readiness; fixes QA's bug reports, finishes on the repo's own format, analyze and tests."
     },
     {
       "name": "po-pm",

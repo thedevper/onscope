@@ -1,0 +1,33 @@
+{
+  "$comment": "dev-app's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role dev-app; dev-app itself never reads it.",
+  "role": "dev-app",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "dev-app"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/app.mjs check",
+    "pass": "it exits 0 with failed 0: every format, analyze or lint, typecheck and test step the app has (pubspec.yaml for Flutter or Dart, package.json for React Native or Expo) passed on the PR head with at least one test run",
+    "blocks": true,
+    "onFail": "exit 1: fix the code the failing step names, keeping the formatter, analyzer and lint rules and the tests as strict as found. Exit 3: no test ran; write the tests first. Exit 2: a native stack it does not automate (Swift or Xcode, Gradle), alone or beside one it does: run its build and tests by hand as references/stacks.md lists and report each result in the PR"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Tokens and secrets: is every token, password and personal record kept in the Keychain or a Keystore-backed store (flutter_secure_storage, expo-secure-store), never in preferences, AsyncStorage, a plain file or a log, cleared on sign-out, and is no API secret or signing key in the app's code, config or repo?",
+      "Sign-in: does sign-in run through the system (Credential Manager, ASWebAuthenticationSession, Custom Tabs), never an embedded web view, send the ID token to the server to verify rather than trust it in the app, offer Sign in with Apple beside another social login on iOS, and let a user delete the account in the app?",
+      "Permissions: is each permission asked only when the user does something that needs it, with a purpose text that says why, and does the app keep working when the answer is no or 'not now'?",
+      "Screen states: does each new or changed screen handle loading, empty, error with a retry, and offline as the design contract names them, with a test for each, and never show a blank screen or a raw exception?",
+      "Accessibility: does every tappable element have a label and a target of at least 48x48 dp (Android) and 44x44 pt (iOS), meet text contrast, and is there a test at 200% text that shows no overflow or clipped text?",
+      "API use: does the app call only what the API contract describes, with timeouts, no cleartext HTTP in release, and no business rule (price, permission, limit) decided only on the client?",
+      "Offline and data: are local writes kept until the server has them (a queue or a synchronized flag), is a schema change to the local database migrated rather than dropped, and does a sync conflict follow a stated rule?",
+      "Release readiness: does a change that adds an SDK, a permission or a data type update the privacy manifest, the Data safety form and the permission texts, raise the build number, keep native libraries 16 KB aligned for Android, and leave signing keys and store credentials out of the repo?",
+      "Tests at the right seam: is each criterion proven by a widget or component test with a fake repository (not a real network call), is any golden test pinned to one platform, and does the report say which integration tests ran on which simulator or emulator and what was only checked by hand?"
+    ]
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
+}
