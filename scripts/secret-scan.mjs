@@ -80,6 +80,64 @@ const BUILTIN = new Set(
   'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' '),
 );
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
+// git steps that move neither HEAD nor a local branch or tag (a tag step is read on its own).
+const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe']);
+
+// A push moves this repo's own branches and tags when it pushes to itself (git push . x:refs/tags/v1,
+// or a remote whose URL is this repo or another worktree of it). True only when the push names a
+// configured remote and each of its push URLs (insteadOf applied) is a network URL or another repo.
+function pushesElsewhere(ctx, args) {
+  if (args.some((a) => a.dyn || /^(--repo|--receive-pack|--exec)(=|$)/.test(a.t))) return false;
+  const name = args.find((a) => !a.t.startsWith('-'))?.t;
+  if (!name) return false;
+  const urls = git(ctx, ['remote', 'get-url', '--push', '--all', name], [0, 2, 128]);
+  if (urls.status) return false;
+  const own = git(ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim();
+  return urls.text.split('\n').filter(Boolean).every((url) => {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^file:/i.test(url)) return true;
+    if (/^[^/]+:/.test(url) && !/^file:/i.test(url)) return true; // host:path, as ssh reads it
+    const dir = resolve(ctx.dir, url.replace(/^file:\/\//i, ''));
+    try {
+      const theirs = git({ ...ctx, dir, env: {} }, ['rev-parse', '--path-format=absolute', '--git-common-dir'], [0, 128]);
+      return theirs.status === 0 && real(theirs.text.trim()) !== real(own);
+    } catch (err) {
+      if (err instanceof OutOfTime) throw err;
+      return false; // a folder that is not there
+    }
+  });
+}
+
+// pushesElsewhere, false when git cannot run there (a -C folder that is not there yet).
+function elsewhere(ctx, args) {
+  try {
+    return pushesElsewhere(ctx, args);
+  } catch (err) {
+    if (err instanceof OutOfTime) throw err;
+    return false;
+  }
+}
+
+// The tag a git tag step makes and the commit it names (HEAD when none), or undefined when the step
+// could be anything else: a list, a delete, an expansion, an option it does not know.
+function tagMade(args) {
+  const pos = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a.dyn) return undefined;
+    if (a.t === '--') {
+      pos.push(...args.slice(k + 1).map((x) => (x.dyn ? '' : x.t)));
+      break;
+    }
+    if (/^--(message|file|local-user|cleanup)$/.test(a.t)) k++;
+    else if (/^--(annotate|sign|no-sign|force|edit|no-edit|(message|file|local-user|cleanup)=.*)$/.test(a.t)) continue;
+    else if (/^-[asfe]*[mFu]$/.test(a.t)) k++;
+    else if (/^-[asfe]+$|^-[asfe]*[mFu]./.test(a.t)) continue;
+    else if (a.t.startsWith('-')) return undefined;
+    else pos.push(a.t);
+  }
+  if (!pos.length || pos.length > 2 || pos.some((p) => !p)) return undefined;
+  return { name: pos[0], target: pos[1] ?? 'HEAD' }; // git tag takes the name as written: refs/tags/v1 makes refs/tags/refs/tags/v1
+}
 // Wrappers that run their argument as the command, with the flags that take a value.
 const WRAPPERS = { command: null, rtk: null, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, xcrun: /^--(sdk|toolchain|log)$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/ };
 // Programs whose git argument is a word to print, search, document or install, not a command they
@@ -168,6 +226,12 @@ export function gitActions(command, cwd) {
   // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
   const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
   let carry = '';
+  // Tags a git tag step on this line makes before a push sends them (#303): repo and name to the
+  // commit, read when the line is. Only while every step so far leaves HEAD, branches and tags as
+  // they were (STILL): after any other step tags is null, and a push of a tag not yet made scans every
+  // branch and tag, as before. A step's still is read at the next one's start, past the loop's continues.
+  let tags = new Map();
+  let still = true;
   // One shell line; a sh -c or bash -c body is read the same way, with the same state, as
   // egress-scan reads it (depth caps the nesting).
   const walk = (line, depth) => {
@@ -177,6 +241,8 @@ export function gitActions(command, cwd) {
     for (const seg of segs) {
       // A redirect on a git command writes after it, so it blinds only the steps after that one.
       blind ||= carry;
+      if (!still) tags = null;
+      still = false;
       carry = '';
       const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
       const env = {};
@@ -295,6 +361,30 @@ export function gitActions(command, cwd) {
         continue;
       }
       if (sub === 'stage') sub = 'add';
+      if (STILL.has(sub) && (sub !== 'push' || (tags && elsewhere(ctx, args)))) still = true;
+      if (sub === 'tag') {
+        // A tag step it cannot read (or whose commit it cannot find) may move any tag. Its commit
+        // counts only when named by HEAD, a local branch or tag, or its id: a push or fetch earlier
+        // on the line moves a remote-tracking ref or FETCH_HEAD before the tag step runs.
+        const made = tags && tagMade(args);
+        // A target that names a tag made or moved earlier on the line reads, when the line runs, the
+        // commit that step gave it, not the one there is now (git tag -f v1 x && git tag v9 v1).
+        const madeHere = (t) => [...tags.keys()].some((k) => k === `${repoKey(ctx)}\0${t.replace(/^(refs\/)?tags\//, '')}`);
+        const local = (t) => t === 'HEAD' || (!t.startsWith('-') && (/^[0-9a-f]{7,64}$/.test(t) || /^refs\/(heads|tags)\//.test(git(ctx, ['rev-parse', '--symbolic-full-name', t], [0, 128]).text.trim())));
+        let sha = '';
+        try {
+          if (made && !madeHere(made.target) && local(made.target)) sha = git(ctx, ['rev-parse', '--verify', '-q', `${made.target}^{commit}`], [0, 1]).text.trim();
+          if (sha) {
+            // Every commit the name was given on this line: a second git tag of it may fail and leave the first.
+            const key = `${repoKey(ctx)}\0${made.name}`;
+            tags.set(key, [...(tags.get(key) ?? []), sha]);
+          }
+        } catch (err) {
+          if (err instanceof OutOfTime) throw err;
+          sha = '';
+        }
+        if (!sha) still = false;
+      }
       if (sub === 'config') {
         if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
       } else if (sub === 'add') {
@@ -346,7 +436,7 @@ export function gitActions(command, cwd) {
         }
         if (dyn) uncertain('commit');
         else actions.push({ kind: 'commit', ctx, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.dir, f)), added, raw: seg.raw, blind });
-      } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind });
+      } else if (sub === 'push') actions.push({ kind: 'push', ctx, args, raw: seg.raw, blind, tags: new Map(tags ?? []) });
     }
   };
   walk(command, 0);
@@ -391,8 +481,11 @@ export function findInDiff(text) {
 
 // The commits a push sends: refspec sources, --all/--tags/--mirror, a mirror remote, else the
 // current branch. Anything it cannot resolve falls back to every branch and tag.
-function pushRevs(ctx, args) {
+function pushRevs(ctx, args, made = new Map()) {
   const revs = new Set();
+  // The tags made earlier on the line in this repo, by name.
+  const repo = made.size ? `${repoKey(ctx)}\0` : '';
+  const tags = new Map([...made].filter(([k]) => k.startsWith(repo)).map(([k, shas]) => [k.slice(repo.length), shas]));
   const positional = [];
   let wide = false;
   let del = false;
@@ -413,9 +506,12 @@ function pushRevs(ctx, args) {
   for (const spec of del ? [] : specs) {
     const src = spec.replace(/^\+/, '').split(':')[0];
     if (!src) continue;
+    // A tag made earlier on the line counts with its new commit, beside whatever the name reads as now.
+    const shas = tags.get(src.replace(/^refs\/tags\//, ''));
+    for (const sha of shas ?? []) revs.add(sha);
     const sha = src.includes('*') ? '' : git(ctx, ['rev-parse', '--verify', '-q', `${src}^{commit}`], [0, 1]).text.trim();
     if (sha) revs.add(sha);
-    else wide = true;
+    else if (!shas) wide = true;
   }
   if (!specs.length && !del && !revs.has('--branches') && !revs.has('--all')) {
     const configured = git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.push$`], [0, 1]).text.trim();
@@ -423,6 +519,8 @@ function pushRevs(ctx, args) {
     else if (git(ctx, ['rev-parse', '--verify', '-q', 'HEAD'], [0, 1]).status === 0) revs.add('HEAD');
   }
   if (wide) revs.add('--branches').add('--tags');
+  // --tags (and --all) reads the tags there are now; a tag made earlier on the line is sent too.
+  if (revs.has('--tags') || revs.has('--all')) for (const shas of tags.values()) for (const sha of shas) revs.add(sha);
   return [...revs];
 }
 
@@ -482,7 +580,7 @@ function scan(action) {
   const everything = action.kind === 'any';
   if (everything && git(ctx, ['rev-parse', '--git-dir'], [0, 128]).status) return { found, unscannable: ['(no repository in this folder to scan)'], tooLarge };
   if (action.kind === 'push' || everything) {
-    const revs = everything ? ['--all'] : pushRevs(ctx, action.args);
+    const revs = everything ? ['--all'] : pushRevs(ctx, action.args, action.tags);
     const has = action.kind === 'push' || action.sure === 'push' ? targetHas(ctx, action.args) : ['--remotes'];
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...has]));
   }

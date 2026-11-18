@@ -421,3 +421,56 @@ test('git push scans the commits the pushed remote lacks, even when a mirror alr
   git(repo, 'remote', 'add', 'fresh', 'https://example.invalid/x.git');
   assert.doesNotMatch(scan('git push fresh main').reason, /secret scan/, 'never fetched: as before');
 });
+
+// #303: a tag the line makes before pushing it does not exist yet when the line is read.
+test('a tag made earlier on the line is scanned for what origin lacks, not every branch and tag', () => {
+  const { repo, scan, stage } = pushed();
+  // A made-up fixture on an old local branch whose work reached main as another (squashed) commit.
+  git(repo, 'checkout', '-q', '-b', 'old-work');
+  stage('tests/fixture.test.mjs', `const key = '${AWS}';\n`);
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  stage('CHANGELOG.md', 'release\n');
+  git(repo, 'commit', '-q', '-m', 'release');
+  const line = 'git push origin HEAD:release && git push origin HEAD:main && git tag -s v0.0.0-example -m x HEAD && git push origin v0.0.0-example';
+  for (const cmd of [line, 'git tag v0.0.0-example && git push origin refs/tags/v0.0.0-example', 'git tag -a -m "r 1" v0.0.0-example main && git push origin v0.0.0-example']) {
+    assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
+  }
+  // A step that may move HEAD or the tag, or a tag step it cannot read, keeps the wide scan.
+  for (const cmd of ['git merge old-work && git tag v0.0.0-example && git push origin v0.0.0-example', 'git tag v0.0.0-example && ./retag.sh && git push origin v0.0.0-example', 'git tag $T && git push origin v0.0.0-example', 'git tag v0.0.0-example origin/main && git push origin v0.0.0-example', 'git fetch -q origin && git tag v0.0.0-example HEAD && git push origin v0.0.0-example', 'git tag v0.0.0-example && git tag -d v0.0.0-example && git push origin v0.0.0-example']) {
+    assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
+  }
+  // A tag on a commit origin lacks is still scanned.
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  const res = scan('git push origin HEAD:release && git tag v0.0.0-new && git push origin v0.0.0-new');
+  assert.match(res.reason, /deploy\.sh:1/);
+  assert.doesNotMatch(res.reason, /fixture\.test\.mjs/);
+  assert.match(scan('git tag v0.0.0-old old-work && git push origin v0.0.0-old').reason, /fixture\.test\.mjs:1/, 'a tag on the old branch sends it');
+  // The name made twice: the second may fail and leave the first. --tags and --follow-tags send it too.
+  git(repo, 'reset', '-q', '--hard', 'HEAD~1');
+  for (const cmd of ['git tag v1 old-work; git tag v1 HEAD; git push origin v1', 'git tag v1 old-work || git tag v1 HEAD; git push origin v1', 'git tag v1 old-work && git push origin --tags', 'git tag v1 old-work && git push --follow-tags origin main', 'git tag v1 old-work && git push --mirror origin']) {
+    assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
+  }
+  // A push to this repo itself moves its tags and branches: a secret only an internal mirror has
+  // is still scanned when the tag goes to origin.
+  git(repo, 'checkout', '-q', '-b', 'internal');
+  stage('internal.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'internal');
+  git(repo, 'remote', 'add', 'mirror', 'https://gitlab.example.invalid/me/r.git');
+  git(repo, 'update-ref', 'refs/remotes/mirror/internal', 'HEAD');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'branch', 'rel');
+  git(repo, 'remote', 'add', 'self', repo);
+  for (const cmd of ['git tag v9 && git push -f . +internal:refs/tags/v9 && git push origin v9', 'git push . +internal:refs/heads/rel && git tag v9 rel && git push origin v9', 'git tag v9 && git push -f self +internal:refs/tags/v9 && git push origin v9']) {
+    assert.match(scan(cmd).reason, /internal\.sh:1/, cmd);
+  }
+  assert.doesNotMatch(scan('git push mirror HEAD:main && git tag v9 && git push origin v9').reason, /credential/, 'a push to another repo moves nothing here');
+  // A target that names a tag the line made or moved reads that tag's new commit when it runs.
+  git(repo, 'tag', 'v1');
+  for (const cmd of ['git tag -f v1 internal && git tag v9 v1 && git push origin v9', 'git tag -f v1 internal && git tag v9 tags/v1 && git push origin v9', 'git tag -f rel internal && git tag v9 rel && git push origin v9']) {
+    assert.match(scan(cmd).reason, /internal\.sh:1/, cmd);
+  }
+  // git tag takes refs/tags/v1 as the name itself (refs/tags/refs/tags/v1): it is not tag v1.
+  assert.doesNotMatch(scan('git tag refs/tags/v1 internal && git push origin v1').reason, /credential/);
+});
