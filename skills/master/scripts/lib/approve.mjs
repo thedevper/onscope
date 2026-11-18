@@ -21,7 +21,9 @@ const APPROVAL = /^\s*\[อนุมัติ\]\s*/;
 // The question as the owner reads it, without its [อนุมัติ] tag.
 export const unTagged = (q) => q.replace(APPROVAL, '');
 // The choices a question offers in its last `[a | b]`, first the one a plain yes picks; [] when it offers none.
-export const choicesOf = (q) => (/\[([^\]]*\|[^\]]*)\][^[]*$/.exec(unTagged(q))?.[1] ?? '').split('|').map((c) => c.replace(/\(แนะนำ\)/g, '').trim()).filter(Boolean);
+// A choice's label without its (แนะนำ) mark, so the label as the question shows it is the same choice (#295).
+export const choiceLabel = (c) => String(c).replace(/\(แนะนำ\)/g, '').trim();
+export const choicesOf = (q) => (/\[([^\]]*\|[^\]]*)\][^[]*$/.exec(unTagged(q))?.[1] ?? '').split('|').map(choiceLabel).filter(Boolean);
 
 // An [อนุมัติ] question's id: its text's hash, so it stays the same while the worker keeps the question word for word.
 export const questionId = (q) => `a-${createHash('sha256').update(String(q).trim()).digest('hex').slice(0, 8)}`;
@@ -72,6 +74,12 @@ const approves = (text, drop) => {
   return isYes(t) || APPROVE_WORDS.has(plainAnswer(t));
 };
 
+// The master's last reply before entry `at` that holds text: what the owner saw when typing it.
+const lastReplyBefore = (all, at) => {
+  const shown = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim());
+  return shown ? textOf(shown.message.content) : '';
+};
+
 // The owner's allow for `id` (of worker `name`) in the master transcript `all`: { ok: true, entry, text } or { ok: false, why }.
 // A `choice` other than the one a plain yes picks must be in the owner's own words too. `others` are the other ids
 // waiting now: a prompt may name several, and one that names none approves only the one id the master's reply showed.
@@ -80,17 +88,117 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (at < 0) return { ok: false, why: 'the master transcript holds no prompt' };
   const e = all[at];
   const text = textOf(e.message?.content).trim();
-  if (!typedByOwner(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${e.promptSource ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves` };
+  if (!typedByOwner(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${e.promptSource ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves${e.promptSource === 'suggestion_accepted' ? '. It is an accepted suggestion, Claude\'s own text: say so in your reply and have the owner type the yes in full' : ''}` };
   if (!(now - Date.parse(e.timestamp) < WINDOW_MS)) return { ok: false, why: 'the owner\'s latest prompt is older than 15 minutes' };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
   if (!approves(text, [name, ...(choice === undefined ? [] : [choice])])) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes` };
   if (text.includes(id)) return { ok: true, entry: e, text };
-  const shown = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim());
-  const reply = shown ? textOf(shown.message.content) : '';
+  const reply = lastReplyBefore(all, at);
   const also = others.filter((x) => reply.includes(x));
   if (reply.includes(id) && !also.length) return { ok: true, entry: e, text };
   if (also.length) return { ok: false, why: `the master's reply showed ${id} with ${also.join(', ')}, and the owner's yes names none: ask again with the id, or have the owner name it` };
   return { ok: false, why: `neither the owner's latest prompt nor the master's reply just before it shows ${id}` };
+}
+
+// #295, #299: the owner's merge order typed in the master chat before the worker asks ("merge 1 2" on the master's
+// list) is the yes for that worker's merge question and for its merge's push request. Only the owner's own prompts
+// (typedByOwner) within the hour count, a peer's or Claude's text never; the newest order decides, and an owner prompt
+// after it that reads as a stop, or an order that does, refuses. It must name the worker: by name, by its PR number,
+// by a number on the list the master's reply showed, or "all" of a list that shows it; a bare "merge" only when that
+// reply showed it alone.
+const MERGE = /\bmerge\b|\bsquash\b|เมิร์จ|เมิร์ส/i;
+// An exception ("merge all except refund") reads as a stop too: the order names the worker only to leave it out; so do
+// a condition, a deferral, a question and a conflict: none is an order to merge now.
+const STOP = /\b(?:stop|cancel|hold|wait|no|not|never|don'?t|can'?t|cannot|except|but|without|skip|later|after|until|unless|when|if|conflicts?)\b|\?|หยุด|ยกเลิก|อย่า(?!ง)|ห้าม|รอ|ถ้า|หลัง|ไม่|ยกเว้น|เว้น/i;
+const ALL = /\ball\b|ทั้งหมด|ทุกตัว|ทุกอัน/i;
+// A numbered line of the master's reply ("1. refund PR #3"): the list an order's numbers pick from.
+const LIST = /^\s*(?:[-*]\s*)?(\d{1,3})[.)]\s+(.*)$/m;
+export const isMerge = (text) => MERGE.test(String(text));
+export const isStop = (text) => STOP.test(String(text));
+const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// What an order points at: PR numbers ("#3", "PR 3") and, apart from them, numbers on the master's list.
+const PR_REF = /(?:\bPR\s*#?|#)(\d{1,5})(?![\w-])/gi;
+const refsOf = (text) => ({ prs: [...text.matchAll(PR_REF)].map((m) => m[1]), nums: text.replace(PR_REF, ' ').match(/(?<![\w-])\d{1,5}(?![\w-])/g) ?? [] });
+const listOf = (reply) => new Map([...reply.matchAll(new RegExp(LIST, 'gm'))].map((m) => [m[1], m[2]]));
+const hasPr = (t, n) => new RegExp(`#${n}(?!\\d)`).test(t);
+function covers(text, reply, name, pr) {
+  const named = (t) => new RegExp(`(?<![\\w-])${escape(name)}(?![\\w-])`).test(t);
+  const shows = (t) => named(t) || (pr !== undefined && hasPr(t, pr));
+  const list = listOf(reply);
+  const { prs, nums } = refsOf(text);
+  // By name: only for the PR the master showed with it ("merge refund" while refund's #3 was shown never merges a #5
+  // it opens later); a reply that showed no PR beside the name leaves the question's PR unchecked.
+  if (named(text)) {
+    const lines = reply.split('\n').filter((l) => named(l) && /#\d/.test(l));
+    return pr === undefined || prs.includes(pr) || (!prs.length && (!lines.length || lines.some((l) => hasPr(l, pr))));
+  }
+  // By PR number: the question's own, or one the list shows beside the worker's name.
+  if (prs.some((n) => n === pr || [...list.values()].some((l) => named(l) && hasPr(l, n)))) return true;
+  if (nums.length) return list.size ? nums.some((n) => list.has(n) && shows(list.get(n))) : pr !== undefined && nums.includes(pr);
+  if (prs.length) return false;
+  if (ALL.test(text)) return shows(reply);
+  return shows(reply) && list.size < 2;
+}
+// An owner prompt as the transcript has it: its own entry, or the queued_command attachment it was absorbed as when it
+// arrived while a tool ran (as safety-confirm reads it), so a stop typed while the master was busy still counts.
+const promptOf = (x) => {
+  if (isPrompt(x)) return { e: x, text: textOf(x.message?.content).trim(), at: x.timestamp };
+  if (x?.type === 'attachment' && x.attachment?.type === 'queued_command') return { e: x.attachment, text: String(x.attachment.prompt ?? '').trim(), at: x.timestamp ?? x.attachment.timestamp };
+};
+export function orderProof(all, name, now = Date.now(), { pr } = {}) {
+  for (let at = all.length - 1; at >= 0; at--) {
+    const p = promptOf(all[at]);
+    if (!p || !typedByOwner(p.e)) continue;
+    if (!(now - Date.parse(p.at) < RELAY_MS)) break;
+    const { text } = p;
+    const e = { ...p.e, timestamp: p.at };
+    const reply = lastReplyBefore(all, at);
+    const mine = covers(text, reply, name, pr);
+    // Newest first: a stop (in an order or after it) refuses before any older order is read, unless its numbers pick
+    // only other workers on the list the reply just before it showed ("don't merge 2" leaves item 1 merged); a stop
+    // with no number, with a number not on that list ("wait 30 minutes") or with no list, stops every worker.
+    if (STOP.test(text)) {
+      const { prs, nums } = refsOf(text);
+      const list = listOf(reply);
+      const onList = nums.every((n) => list.has(n)) && prs.every((n) => [...list.values()].some((l) => hasPr(l, n)));
+      if (mine || !(prs.length || nums.length) || !list.size || !onList) return { ok: false, why: `the owner's prompt "${text.slice(0, 80)}" reads as a stop, and no merge order follows it` };
+      continue;
+    }
+    if (!isMerge(text)) continue;
+    if (!mine) return { ok: false, why: `the owner's latest merge order ("${text.slice(0, 80)}") does not name ${name}` };
+    return { ok: true, entry: e, text };
+  }
+  return { ok: false, why: `no merge order of the owner's own for ${name} in the master chat within the last hour` };
+}
+
+// #294: a request the broker let expire ran nothing; the worker asks again in its thread with the exact command in
+// backticks, and the owner's recorded yes to that question (within RELAY_MS, once) passes the rerun's request.
+// The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
+// most --force-with-lease and -u; no other flag (--force, --mirror, --delete), no `+` refspec, no shell operator.
+// A ref never starts with "-" (an option after the remote), a tag (refs/tags/, v1.2) is a release, and a forced push
+// is only of the PR branch to itself, never to main.
+export function mergePush(req) {
+  if (req?.tool !== 'Bash') return false;
+  const m = /^git push((?: (?:--force-with-lease(?:=[\w./-]+(?::[0-9a-f]{7,40})?)?|-u|--set-upstream))*) origin ((?!-)[\w./-]+)(?::((?!-)[\w./-]+))?$/.exec(oneLine(req.input?.command ?? ''));
+  if (!m) return false;
+  const [, flags, src, dst = src] = m;
+  if ([src, dst].some((r) => /^refs\/tags\/|^v?\d+(?:\.\d+)+$/.test(r))) return false;
+  return !flags.includes('--force-with-lease') || (dst === src && !/^(?:main|master|HEAD)$/.test(dst));
+}
+const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
+export function carriedProof(D, name, command, now = Date.now()) {
+  if (typeof command !== 'string' || command.trim().length < 8) return undefined;
+  const recs = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name);
+  const used = new Set(recs.map((r) => r.carried).filter(Boolean));
+  // Only the re-ask itself, answered with its plain yes (never another choice) on the owner's own words for that id
+  // (never an order: the owner did not read that question), and holding the one command and no other.
+  return recs.findLast((r) => {
+    if (r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || r.proof !== undefined || used.has(r.id) || !(now - Date.parse(r.at) < RELAY_MS)) return false;
+    const what = String(r.what);
+    const cmds = [...what.matchAll(/`([^`]+)`/g)];
+    return /\bagain\b/i.test(what) && /\bexpired\b/i.test(what) && cmds.length === 1 && oneLine(cmds[0][1]) === oneLine(command)
+      && /\bagain\b/i.test(r.choice ?? choicesOf(what)[0] ?? 'again') && !STOP.test(r.choice ?? choicesOf(what)[0] ?? '');
+  });
 }
 
 export function record(D, rec) {

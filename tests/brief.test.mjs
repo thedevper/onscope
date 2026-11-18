@@ -45,3 +45,17 @@ test('a worker and the master never stop for a question that is no gate', () => 
   assert.doesNotMatch(brief, /do only the parts no open question decides|If it is in your way, ask/);
   assert.match(rules, /Never end a turn waiting on the owner while there is work you can do/);
 });
+
+// #299: two workers with the same brief merged differently (one by gh pr merge, one by asking an [อนุมัติ]). One rule:
+// the master's go line is the merge yes; the worker merges locally and never asks again for it. #294: a request the
+// broker let expire is asked again with its exact command, and never reported as done.
+test('the brief gives every worker one merge rule and a re-ask for an expired request', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  assert.match(brief, /the master's go line, sent after the owner's or the master's merge decision, is the merge yes/);
+  assert.match(brief, /Merge locally as onscope's merge rule says .*never `gh pr merge`.*never raise an `\[อนุมัติ\]` for it/);
+  assert.match(brief, /denied with `No approval within … s` expired unanswered and nothing ran/);
+  assert.match(brief, /`\[อนุมัติ\] run \\`<the exact command>\\` again\? Its request expired at <HH:MM> unanswered; nothing ran \[run it again \| not now\]`/);
+  assert.match(skill, /The go line is the merge yes for every worker alike: it merges locally by onscope's merge rule, never `gh pr merge`/);
+  assert.match(skill, /the owner's own merge order typed here within the hour/);
+});

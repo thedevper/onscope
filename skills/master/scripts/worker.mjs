@@ -66,7 +66,7 @@ import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, us
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
@@ -565,10 +565,10 @@ const rawLine = (text, k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n(
 // Everything one worker waits on the owner's approval for: its broker requests and its thread's [อนุมัติ] questions.
 const requestsOf = (w, all) => all.filter((r) => r.worker === w.name || (w.session && r.session === w.session));
 const questionsOf = (w) => approvalsOf(rawLine(threadText(w.thread), 'waiting_on_owner'));
+const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 function pendingList() {
   const reg = readRegistry().workers ?? [];
   const all = queued(D);
-  const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
   const lines = reg.flatMap((w) => [
     ...requestsOf(w, all).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)})`),
     ...questionsOf(w).map((q) => `${w.name} ${questionId(q)} question ${q}`),
@@ -589,6 +589,16 @@ function transcriptOf(sid) {
   }
   return null;
 }
+// Why an id is not open: decided already (its record here), or a request whose wait ended (#294: the broker clears an
+// expired one, so nothing it asked ran and the worker was told), else unknown.
+function goneWhy(name, id) {
+  const done = lastDecision(D, name, id);
+  if (done) return `${name}'s ${id} was decided already (${done.decision} by ${done.by} at ${done.at}): nothing changed`;
+  const asked = /^\d{13}-\d+$/.test(id) ? Number(id.split('-')[0]) : 0;
+  const wait = Number(quiet(() => readJson(join(D, 'broker.json'))?.timeoutSeconds, null) ?? 600) * 1000;
+  if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} expired at ${hhmm(asked + wait)} with no answer recorded here: unless it was pressed in its pane before then, nothing it asked ran. Tell the owner which in one line; the broker told ${name}, which asks again in its thread with the exact command, and the owner's yes to that question here also passes the rerun's request. Run --pending for the ids now`;
+  return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
+}
 async function approve(name, [id, verdict, choice, ...more]) {
   if (!id || !/^(allow|deny)$/.test(verdict ?? '') || more.length) throw new Error('--approve takes the worker, an id --pending printed and allow or deny: --approve <worker> <id> allow|deny ["<choice>"]');
   const reg = readRegistry().workers ?? [];
@@ -597,21 +607,42 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const all = queued(D);
   const req = requestsOf(w, all).find((r) => r.id === id);
   const q = req ? undefined : questionsOf(w).find((x) => questionId(x) === id);
-  if (!req && !q) throw new Error(`${name} has no open request or [อนุมัติ] question ${id} (decided, expired, answered in the pane, or reworded): run --pending for the ids now`);
+  if (!req && !q) throw new Error(goneWhy(name, id));
   if (req && choice !== undefined) throw new Error('a choice goes only with an [อนุมัติ] question; a request is allow or deny');
   const choices = q ? choicesOf(q) : [];
+  // The label as the question shows it, its (แนะนำ) mark and all, is the same choice (#295).
+  if (choice !== undefined) choice = choiceLabel(choice);
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${choices.length ? choices.map((c) => `"${c}"`).join(' or ') : 'no choices'}; "${choice}" is none of them`);
   const allow = verdict === 'allow';
   const sid = allow ? recordedMaster() : quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null;
   const others = reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]).filter((x) => x !== id);
   const file = allow ? transcriptOf(sid) : null;
-  const proof = !allow ? { ok: false } : file ? ownerProof(transcriptEntries(file), id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  const rows = file ? transcriptEntries(file) : [];
+  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299), or
+  // the owner's recorded yes to the question that asked again for this exact command (#294).
+  const command = req?.input?.command;
+  let carried;
+  if (allow && !proof.ok && file) {
+    const chosen = choice ?? choices[0];
+    const mergeQ = q !== undefined && isMerge(unTagged(q));
+    if (mergeQ ? isMerge(chosen ?? 'merge') && !isStop(chosen ?? '') : mergePush(req)) {
+      const o = orderProof(rows, name, Date.now(), { pr: /#(\d+)/.exec(q ?? '')?.[1] });
+      proof = o.ok ? { ...o, via: 'order' } : { ok: false, why: `${proof.why}; nor is there an earlier order: ${o.why}` };
+    } else if (mergeQ) proof.why += `; an earlier merge order passes only a plain merge choice, and "${chosen}" is none`;
+  }
+  // The carried yes reads only approvals.jsonl, so it needs no transcript.
+  if (allow && !proof.ok && req) {
+    carried = carriedProof(D, name, command);
+    if (carried) proof = { ok: true, entry: { timestamp: carried.promptAt, promptSource: carried.promptSource }, text: carried.prompt ?? '', via: 'carried' };
+  }
   if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. Show the owner ${name}'s ${id} in your reply and ask; run this again after the owner's own yes`);
   const at = new Date().toISOString();
   const rec = {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
     by: proof.ok ? 'owner' : 'master', via: 'master', master: sid,
     ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource } : {}),
+    ...(proof.via ? { proof: proof.via } : {}), ...(carried ? { carried: carried.id } : {}),
   };
   if (req) {
     // As the pane writes it: a temp file linked into place, so the broker never reads a half-written decision and
