@@ -236,3 +236,34 @@ test('a shell-out string built from a name, with tree delete flags, is denied (#
     assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
   }
 });
+
+// #333: an argv or a joined list whose program is not a string (a name, os.environ["T"]) runs whatever that holds.
+test('a process call list whose first item is not a string, with tree delete flags, is denied (#333)', () => {
+  for (const cmd of [`python3 -c 'import os, subprocess as s; a=os.environ["T"]; s.run(" ".join([a, "-rf", "/w/x"]), shell=True)'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "-rf", "/w/x"])'`, `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "-r", "-f", "/w/x"])'`,
+    `ruby -e 'system([ENV["T"], "-rf", "x"].join(" "))'`, `python3 -c 'import subprocess as s; s.run([c, ".", "-delete"])'`,
+    `node -e 'require("child_process").spawnSync(process.env.T, ["-rf", "x"])'`, `perl -e 'system($ENV{T}, "-rf", "x")'`, `ruby -e 'system(ENV["T"], "-rf", "x")'`,
+    `python3 -c 'import os; os.execvp(os.environ["T"], ["t", "-rf", "x"])'`, `python3 -c 'import subprocess as s; s.run([f"{a}", "-rf", "x"])'`,
+    `python3 -c 'import subprocess as s; s.run((a, "-rf", x))'`, `python3 -c 'import subprocess as s; s.run([a, "-r", x, "-f"])'`, `node -e 'require("child_process").execFileSync(a, ["-rf", x])'`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+  // A literal program, other flags, or a list no shell-out holds stay as they were.
+  for (const cmd of [`python3 -c 'import subprocess as s; s.run(["ls", "-rf"])'`, `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "-l", "x"])'`,
+    `python3 -c 'print([a, "-rf", "x"])'`, `python3 -c 'import subprocess as s; s.run([a, "-r", "x"])'`,
+    `node -e 'require("child_process").spawnSync(p, ["-la", "x"])'`, `python3 -c 'import subprocess as s; s.run(["ls", "-rf"], cwd=d)'`, `perl -e 'system("ls", "-rf")'`,
+    `python3 -c 'import subprocess, sys; subprocess.run([sys.executable, "-m", "pytest", "-rf"])'`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+  // A run of backslashes in an unclosed item is read in linear time (an earlier item regex took seconds at 36).
+  const t = Date.now();
+  trashCommand(`python3 -c 'import subprocess as s; s.run([a, "${'\\'.repeat(60)}" + x, "q"])'`, '/T', 'S');
+  assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+});
+
+// #332: delete-match reads the shared interpreter and wrapper tables, so pypy, lua, Rscript and noglob reach it; an rm
+// behind noglob is a wrapped rm, denied with the way out as sudo rm is.
+test('pypy, lua and Rscript one-liners and noglob rm are read (#332)', () => {
+  for (const cmd of [`pypy3 -c 'import os; os.system("rm -rf x")'`, `lua -e 'os.execute("rm -rf x")'`, `Rscript -e 'system("rm -rf x")'`, 'noglob rm -rf x']) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+});

@@ -14,14 +14,15 @@
 // and eval the string is read as a command line; a node -e (or other interpreter) code string that
 // names gh, curl or wget cannot be read, so every file the line names is scanned and the send asks.
 // The scan and the switch readers are the secret scan's own (scripts/secret-scan.mjs, safety.mjs).
-// The prefix rules (SHELLS, INTERP, WRAPPERS, unwrap) mirror the secret scan's; change both.
+// SHELLS, INTERP and WRAPPERS are shell-words.mjs's, shared with the secret scan and delete-match (#332); unwrap
+// mirrors the secret scan's, so change both.
 // Any error on an egress command exits 2, which blocks that call.
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
-import { envSets, leadAssign, shellWords } from './shell-words.mjs';
+import { envSets, INTERP, leadAssign, SHELLS, shellWords, splitWords, WRAPPERS, wrapperFlag } from './shell-words.mjs';
 
 // Every Bash call starts this hook, so the scan's modules load only for a line naming gh, curl or wget.
 let findInDiff, spawnSync, GIT_SAFE, safety;
@@ -35,10 +36,7 @@ async function load() {
 const EGRESS_WORD = /(^|[^\w.-])(gh|curl|wget)([^\w.-]|$)/;
 const FILE_MAX = 1024 * 1024;
 const LOG_MAX = 32 * 1024 * 1024;
-const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/;
-const INTERP = /^(node|nodejs|python[\d.]*|pypy[\d.]*|perl|ruby|bun|deno|php|osascript|lua|Rscript)$/;
-const WRAPPERS = { command: null, builtin: null, exec: /^-a$/, nohup: null, time: null, nice: /^-n$/, noglob: null, caffeinate: /^-[tw]$/, stdbuf: /^-[ioe]$/, timeout: /^-[sk]$|^--(signal|kill-after)$/, sudo: /^-[ugCDhprtU]$/, doas: /^-[uC]$/, env: /^-u$|^--unset$/, rtk: null, xcrun: /^--(sdk|toolchain|log)$/ };
-// Programs that run another command named in their arguments.
+// Programs that run another command named in their arguments, read by their own rule below, not as wrappers.
 const RUNNERS = /^(xargs|find|parallel|watch)$/;
 // Shell words that may come before a command in a segment (`then curl …`, `! gh …`).
 const KEYWORDS = /^(if|then|elif|else|do|while|until|!|time)$/;
@@ -71,7 +69,7 @@ function unwrap(words, env) {
       if (!assign(a)) return null;
       w.shift();
     }
-    else if (Object.hasOwn(WRAPPERS, a) && !w[0].dyn) {
+    else if (Object.hasOwn(WRAPPERS, a) && !RUNNERS.test(a) && !w[0].dyn) {
       if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return [];
       wrapped = true;
       w.shift();
@@ -82,10 +80,11 @@ function unwrap(words, env) {
           if (!assign(f.t)) return null;
           continue;
         }
-        if (WRAPPERS[a]?.test(f.t)) w.shift();
-        else if (!/^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || (a === 'env' && f.t !== '-i' && f.t !== '--')) return null;
+        const r = wrapperFlag(a, f, w);
+        if (!r) return null;
+        if (r.split) return splitWords(r.split, w);
       }
-      if (a === 'timeout') w.shift();
+      if (a === 'timeout' || a === 'script') w.shift();
     } else return w;
   }
 }
@@ -213,6 +212,21 @@ function wget(args) {
 
 const hostOf = (u) => /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/]*@)?(\[[^\]]*\]|[^/:?#]+)/i.exec(u)?.[1] ?? '';
 
+// A word whose substitution may build gh, curl or wget from any text, which the line's words do not show ($(printf
+// g%sh), $(echo g''h), $(echo g)h), as the secret scan's subAny does for git (#335). Two shapes run a literal name: a
+// quoted word that is only a substitution and a /name ("$(npm bin)/eslint"; unquoted, its output may split), and a
+// plain lookup ("$(which node)", $(command -v python3)) of a name other than gh, curl or wget.
+const built = (x) => {
+  if (!x?.sub) return false;
+  const src = x.src ?? '';
+  const look = /^["']?\$\((?:which|command -v)\s+([\w.+-]+)\)["']?$/.exec(src);
+  return !/^"\$\([^()`"]*\)\/[\w.+-]+"$/.test(src) && !(look && !EGRESS_WORD.test(look[1]));
+};
+// A code string or a runner's word whose program is a substitution: "$(printf g%sh) gist create" (#335).
+const leadsBuilt = (x) => built(x) && /^["']?\s*(\$\(|`)/.test(x.src ?? '');
+// A line that may hold such a word, read by sends() even when it names no gh, curl or wget.
+const SUBST = /\$\(|`|[<>]\(/;
+
 // Every send in a command line, with wrapped lines (sh -c, eval) read recursively.
 export function sends(command, cwd, depth = 0, outer = false) {
   const out = [];
@@ -221,12 +235,17 @@ export function sends(command, cwd, depth = 0, outer = false) {
   let dir = cwd;
   let dirLost = false;
   let gitBefore = false;
+  // Names this line sets from a substitution, or from such a name (x=$(printf g%sh); $x gist), as the secret scan's
+  // built set does for git (#334, #335).
+  const names = new Set();
+  const runsName = (p) => [...(p.src ?? p.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => names.has(m[1] ?? m[2]));
   for (const seg of segs) {
+    for (const x of seg.w) if (x.assign && (x.sub || runsName(x))) names.add(/^[A-Za-z_]\w*/.exec(x.t)[0]);
     const env = {};
     const w = unwrap(seg.w, env);
     const uncertain = (why) => out.push({ what: `this command (${why})`, target: 'an unknown target', own: false, files: [], uncertain: true, cwd: dir });
     if (!w) {
-      if (EGRESS_WORD.test(seg.raw)) uncertain('a wrapper flag it cannot read');
+      if (EGRESS_WORD.test(seg.raw) || seg.w.some(built)) uncertain('a wrapper flag it cannot read');
       continue;
     }
     const prog = w[0];
@@ -243,13 +262,15 @@ export function sends(command, cwd, depth = 0, outer = false) {
     }
     const args = w.slice(1);
     if (prog.dyn) {
-      if (line) uncertain('its program comes from an expansion');
+      if (line || built(prog) || runsName(prog)) uncertain('its program comes from an expansion');
       continue;
     }
     if (SHELLS.test(name) || name === 'eval') {
       const code = name === 'eval' ? args.map((a) => a.t).join(' ') : args.find((a, i) => /^-\w*c\w*$/.test(args[i - 1]?.t ?? ''))?.t;
       const mark = { ...(dirLost && { dirLost }), ...(gitBefore && { gitBefore }) };
-      if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line).map((s) => ({ ...s, ...mark })));
+      const codeWord = name === 'eval' ? args[0] : args.find((a, i) => /^-\w*c\w*$/.test(args[i - 1]?.t ?? ''));
+      if (leadsBuilt(codeWord)) uncertain(`a ${name} whose program comes from a substitution`);
+      else if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line).map((s) => ({ ...s, ...mark })));
       else if ((seg.piped || seg.here) && line) uncertain(`a ${name} fed through a pipe or here-document`);
       continue;
     }
@@ -258,7 +279,7 @@ export function sends(command, cwd, depth = 0, outer = false) {
       continue;
     }
     if (RUNNERS.test(name)) {
-      if (args.some((a) => EGRESS_WORD.test(a.t))) uncertain(`${name} runs gh, curl or wget`);
+      if (args.some((a) => EGRESS_WORD.test(a.t) || leadsBuilt(a))) uncertain(`${name} runs gh, curl or wget`);
       continue;
     }
     if (name === 'git') gitBefore = true;
@@ -397,7 +418,7 @@ function lineFiles(command, cwd) {
 
 async function main(input) {
   const command = input.tool_input?.command;
-  if (typeof command !== 'string' || !EGRESS_WORD.test(command)) return;
+  if (typeof command !== 'string' || !(EGRESS_WORD.test(command) || SUBST.test(command))) return;
   const cwd = input.cwd || process.cwd();
   const list = sends(command, cwd);
   if (!list.length) return;

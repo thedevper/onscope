@@ -65,6 +65,72 @@ export const leadAssign = (x, wrapped = false) => !!x?.assign && !(wrapped && x.
 export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
+// One table of each for the three scans (secret-scan, egress-scan, delete-match), so an entry added for one reaches all
+// (#332); each scan keeps only its own extra rules where it reads them.
+// Shells that run a -c string, or text fed through a pipe, here-document or here-string.
+export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
+// Interpreters whose code string (-c, -e, eval) can run any program without naming it as a shell word.
+export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|ruby|php|osascript|lua|Rscript)$/
+// Wrappers that run their argument as the command, each with its own flags that take a value (short letters, long
+// names; opt: letters whose value can only be attached, GNU xargs -i -e -l and procps watch -d; split: the flags whose
+// value is a command line, read again through the wrapper itself when again is set) and the words it reads as
+// assignments (set; NAME=value when it has none). env and sudo take any word holding a = and run the next word:
+// env 'a b=1' rm -rf x (#307); sudo the same unless the word starts with / or = (its parse_args.c is_envar, #315). env
+// sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the program. A
+// word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment. A substitution before the = (pre:
+// $(echo rm)=x, its text not in t) makes the word the program too (#319), and so does an unquoted expansion after the
+// = (split): env A=$(echo ' rm -rf x') runs env A= rm -rf x (#323).
+export const nameAssign = p => !p.pre && !p.split && /^[A-Za-z_]\w*=/.test(p.t)
+export const anyAssign = p => !p.pre && !p.split && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
+export const WRAPPERS = {
+  sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
+  doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'] },
+  command: null, exec: { short: 'a' }, builtin: null, nohup: null, time: { short: 'of', long: ['output', 'format'] }, nice: { short: 'n', long: ['adjustment'] },
+  // GNU env: -a -C -S -u and their long names; macOS env: -C -P -S -u; FreeBSD env also -L and -U.
+  env: { short: 'aCSuPLU', long: ['argv0', 'chdir', 'split-string', 'unset'], split: ['S', 'split-string'], again: true, set: anyAssign },
+  timeout: { short: 'sk', long: ['signal', 'kill-after'] }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
+  xcrun: { long: ['sdk', 'toolchain'] }, ionice: { short: 'cn', long: ['class', 'classdata'] }, chrt: null, taskset: null, busybox: null,
+  watch: { short: 'n', opt: 'd', long: ['interval'] }, parallel: { short: 'jS' }, rtk: null, noglob: null,
+  // BSD script: -t time (-F takes none); util-linux script: -c command.
+  script: { short: 'tc', long: ['command'], split: ['c', 'command'] },
+}
+// A flag word that takes a value, read as getopt does: { name, value }, with value undefined when it is the next word.
+// A short letter takes the rest of its word (-S'rm -rf x', -iP/bin, -uroot) or else the next word, and an opt letter
+// only the rest of its word; a long name, or a start of one (--chd), takes the text after its = or else the next word.
+// A name typed in full wins over a longer one it starts, so plain lists the names without a value that start one with
+// a value (sudo --login, not --login-class).
+export const option = (t, spec) => {
+  if (!spec) return
+  const l = /^--([^=]+)(?:=([\s\S]*))?$/.exec(t)
+  if (l) {
+    const name = !spec.plain?.includes(l[1]) && spec.long?.find(n => n.startsWith(l[1]))
+    return name && { name, value: l[2] }
+  }
+  if (!/^-[^-]/.test(t)) return
+  for (let k = 1; k < t.length; k++) {
+    if (spec.opt?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) }
+    if (spec.short?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) || undefined }
+  }
+}
+// One flag word f of wrapper a, for the scans that read a command's exact words (secret-scan, egress-scan), with w the
+// words after it: false when the words after it cannot be read (an env flag other than -i, -- and -u, a long name not
+// typed in full, or a flag shape no wrapper takes without a value), else true once the flag's value word is off w.
+// A flag whose value is a command line (script -c) gives that value as split, a word.
+export function wrapperFlag(a, f, w) {
+  if (a === 'env' && !/^(-i|--|-u|--unset)$/.test(f.t)) return false;
+  const o = option(f.t, WRAPPERS[a]);
+  const full = o && (!f.t.startsWith('--') || f.t === `--${o.name}` || f.t.startsWith(`--${o.name}=`));
+  if (full && WRAPPERS[a].split?.includes(o.name)) return { split: o.value === undefined ? w.shift() ?? { t: '', dyn: false } : { ...f, t: o.value } };
+  if (full) {
+    if (o.value === undefined) w.shift();
+    return true;
+  }
+  return /^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t);
+}
+// The words a wrapper's command-line value (script -c 'x') stands for: the shell that runs it, or, when a substitution
+// builds it, that word as the program (its text is not in t).
+export const splitWords = (v, w) => (v.sub ? [v, ...w] : [{ t: 'sh', dyn: false, src: 'sh' }, { t: '-c', dyn: false, src: '-c' }, v]);
+
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
   let cur;

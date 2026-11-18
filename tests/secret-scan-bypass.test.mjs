@@ -167,6 +167,22 @@ test('a substitution that builds git, after env -S or script -c or as the progra
   for (const cmd of ["env -S'-i' $(echo gi''t) push origin", 'env -S"$(echo git) push" origin', `script -c "$(echo gi''t) push" /dev/null`, "script -q /dev/null $(echo gi''t) push", "$(echo gi''t) push origin", `env "$(echo gi''t)" push`, "env -S'-i' $(printf g%sit) push origin", '$(printf g%sit) push origin', '`printf g%sit` push origin']) asks(scan(cmd), cmd);
 });
 
+// #334: git built where the scan read no words: a shell -c body with a substitution, script -c's string, a name set
+// from a substitution earlier on the line, and an expansion after a wrapper flag the scan cannot read.
+test('git built in a shell -c body, script -c, a variable from a substitution or after env -S scans everything (#334)', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of [`sh -c "$(echo gi''t) push"`, `script -c "gi''t push" /dev/null`, "x=$(echo gi''t); $x push", "x=$(echo gi''t); y=$x; $y push", "env -S'-i' $X push origin",
+    "/usr/bin/script -q /dev/null $(printf gi''t) push", "./script -q /dev/null `printf gi''t` push", "/bin/busybox $(printf gi''t) push"]) asks(scan(cmd), cmd);
+});
+
+// #332: the three scans share shell-words.mjs's wrapper and interpreter tables, so tsx and script reach this scan too.
+test('tsx code naming git and git run by script scan everything (#332)', () => {
+  const { stage, scan } = sandbox();
+  stage('c.js', `${AWS}\n`);
+  for (const cmd of [`tsx -e 'require("child_process").execSync("git push")'`, 'script -q /dev/null git push', 'script -qc "git push" /dev/null', 'busybox git push']) asks(scan(cmd), cmd);
+});
+
 // A repo whose only secret is in an ignored .env, as in most real repos.
 function ignoredEnv() {
   const s = sandbox();

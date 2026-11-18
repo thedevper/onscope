@@ -4,7 +4,9 @@
 // remove (exempt). The mod's header says what is denied and why. Imports only shell-words.mjs and
 // lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
 import { quote } from './lib/quote.mjs'
-import { leadAssign, shellWords } from './shell-words.mjs'
+import { INTERP, leadAssign, nameAssign, option, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
+
+export { INTERP, SHELLS }
 
 const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
@@ -13,49 +15,6 @@ const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 const RECURSIVE = /^-(?=[rRfivdI]*[rR])(?=[rRfivdI]*f)[rRfivdI]+$|^-delete$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const QUIET = /\s+2>\s*\/dev\/null\s*$/
-export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
-export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|perl|ruby|php|osascript)$/
-// Wrappers that run their argument as the command, each with its own flags that take a value (short letters, long
-// names; opt: letters whose value can only be attached, GNU xargs -i -e -l and procps watch -d; split: the flags whose
-// value is a command line, read again through the wrapper itself when again is set) and the words it reads as
-// assignments (set; NAME=value when it has none). env and sudo take any word holding a = and run the next word:
-// env 'a b=1' rm -rf x (#307); sudo the same unless the word starts with / or = (its parse_args.c is_envar, #315). env
-// sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the program. A
-// word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment. A substitution before the = (pre:
-// $(echo rm)=x, its text not in t) makes the word the program too (#319), and so does an unquoted expansion after the
-// = (split): env A=$(echo ' rm -rf x') runs env A= rm -rf x (#323).
-const nameAssign = p => !p.pre && !p.split && /^[A-Za-z_]\w*=/.test(p.t)
-const anyAssign = p => !p.pre && !p.split && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
-const WRAPPERS = {
-  sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
-  doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'] },
-  command: null, exec: { short: 'a' }, builtin: null, nohup: null, time: { short: 'of', long: ['output', 'format'] }, nice: { short: 'n', long: ['adjustment'] },
-  // GNU env: -a -C -S -u and their long names; macOS env: -C -P -S -u; FreeBSD env also -L and -U.
-  env: { short: 'aCSuPLU', long: ['argv0', 'chdir', 'split-string', 'unset'], split: ['S', 'split-string'], again: true, set: anyAssign },
-  timeout: { short: 'sk', long: ['signal', 'kill-after'] }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
-  xcrun: { long: ['sdk', 'toolchain'] }, ionice: { short: 'cn', long: ['class', 'classdata'] }, chrt: null, taskset: null, busybox: null,
-  watch: { short: 'n', opt: 'd', long: ['interval'] }, parallel: { short: 'jS' }, rtk: null,
-  // BSD script: -t time (-F takes none); util-linux script: -c command.
-  script: { short: 'tc', long: ['command'], split: ['c', 'command'] },
-}
-// A flag word that takes a value, read as getopt does: { name, value }, with value undefined when it is the next word.
-// A short letter takes the rest of its word (-S'rm -rf x', -iP/bin, -uroot) or else the next word, and an opt letter
-// only the rest of its word; a long name, or a start of one (--chd), takes the text after its = or else the next word.
-// A name typed in full wins over a longer one it starts, so plain lists the names without a value that start one with
-// a value (sudo --login, not --login-class).
-const option = (t, spec) => {
-  if (!spec) return
-  const l = /^--([^=]+)(?:=([\s\S]*))?$/.exec(t)
-  if (l) {
-    const name = !spec.plain?.includes(l[1]) && spec.long?.find(n => n.startsWith(l[1]))
-    return name && { name, value: l[2] }
-  }
-  if (!/^-[^-]/.test(t)) return
-  for (let k = 1; k < t.length; k++) {
-    if (spec.opt?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) }
-    if (spec.short?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) || undefined }
-  }
-}
 // A word as the shell would read it again: its source text, so a substitution in it runs again where it was (env
 // -S'-i' $(echo rm -rf x), #323); quoted when it holds no expansion, for a word with no source.
 const again = x => x.src ?? (x.dyn || x.sub || x.glob || x.br ? x.t : quote(x.t))
@@ -302,10 +261,48 @@ function form(c, whole, after = false) {
       if (!RECURSIVE.test(words[0]) && !words.includes('-delete')) return false
       return !!m[1] || /[\w$\])]\s*[+.]\s*[rRbBfFuU]{0,2}$/.test(s.slice(0, at))
     }
+    // Every list, tuple and call in s, each as its top-level items' source text, in one pass: a stack
+    // of open brackets, quoted text skipped, a frame's items cut at its commas when its bracket closes.
+    const lists = (s) => {
+      const out = [], stack = []
+      for (let k = 0; k < s.length; k++) {
+        const ch = s[k]
+        if (/["'`]/.test(ch)) {
+          for (k++; k < s.length && s[k] !== ch; k++) if (s[k] === '\\') k++
+        } else if (/[[({]/.test(ch)) {
+          // A ( is a call's arguments or a tuple; a [ after a name, ] or ) is an index, not a list.
+          stack.push({ read: ch === '(' || (ch === '[' && !/[\w\])"']/.test(s[k - 1] ?? '')), items: [], start: k + 1 })
+        } else if (ch === ',' && stack.length) {
+          const f = stack.at(-1)
+          f.items.push(s.slice(f.start, k).trim())
+          f.start = k + 1
+        } else if (/[\])}]/.test(ch) && stack.length) {
+          const f = stack.pop()
+          f.items.push(s.slice(f.start, k).trim())
+          if (f.read) out.push(f)
+        }
+      }
+      return out
+    }
+    const literal = (x) => /^(["'`])((?:\\.|(?!\1|\\).)*)\1$/s.exec(x)?.[2]
+    // A list or a call in shell-out code whose first item is not a string (a name, os.environ["T"], $ENV{T}) and whose
+    // later strings are a delete's tree flags: an argv, a " ".join( list or a call's program read at run time,
+    // [a, "-rf", x], [a, "-r", "-f", x], spawnSync(process.env.T, ["-rf", x]), system($ENV{T}, "-rf", x) (#333). The
+    // flag strings count together; -delete counts anywhere, as in builtShellOut. A call whose first item is a list is
+    // that list's to read. Only code with a quoted -r… or -delete is read at all.
+    const builtList = (s) => /["'`]-(?:[A-Za-z]*[rR]|delete)/.test(s) && lists(s).some(({ items }) => {
+      if (!items[0] || /^["'`[(]/.test(items[0]) || /^[rRbBuU]{1,2}["']/.test(items[0])) return false
+      const all = items.slice(1).flatMap(x => (/^[[(]/.test(x) ? x.slice(1, -1).split(',') : [x]).map(y => literal(y.trim()))).filter(x => x !== undefined)
+      // Flags after another flag ([sys.executable, "-m", "pytest", "-rf"]) are that program's own.
+      const cut = all.findIndex(x => /^-/.test(x) && !/^-[rRfivdI]+$|^-delete$|^--$/.test(x))
+      const strs = cut < 0 ? all : all.slice(0, cut)
+      const letters = strs.filter(x => /^-[A-Za-z]+$/.test(x)).map(x => x.slice(1)).join('')
+      return strs.some(x => RECURSIVE.test(x)) || (letters !== '' && RECURSIVE.test(`-${letters}`))
+    })
     const deletes = (s) => {
       const strict = SHELL_OUT.test((/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s).replace(REGEX_EXEC, '('))
       const nested = RUNS_CODE.test(s)
-      return DELETES_IN_CODE.test(s) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
+      return DELETES_IN_CODE.test(s) || (strict && builtList(s)) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
         const x = m[1] ?? m[2] ?? m[3] ?? ''
         if (nested && /["'`]/.test(x) && deletes(x.replace(/\\(["'`\\])/g, '$1'))) return true
         if (strict) return deleteForm(x, whole) || builtShellOut(x, s, m.index)
