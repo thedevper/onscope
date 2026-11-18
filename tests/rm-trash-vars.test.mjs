@@ -323,3 +323,54 @@ test('a delete after env and an assignment whose name holds a blank is denied, a
     assert.equal(verdict(line), 'deny', line)
   assert.equal(verdict("env 'a b=1' echo hi"), 'pass')
 })
+
+// Each wrapper's own flags that take a value (#315): env -P/-C/-u/-S and GNU env's long forms, bundled or attached the
+// way getopt reads them, and sudo's VAR=value words, which sudo reads as env does (any = not at the start, not a path).
+// A real macOS `env -P /bin echo ran` and `env -S'echo ran'` print ran.
+test('a delete after a wrapper flag that takes a value, or after sudo and an odd assignment, is denied (#315)', () => {
+  for (const line of [
+    'env -P /bin rm -rf /w/x',
+    "env -S'rm -rf /w/x'",
+    "env -iS'rm -rf /w/x'",
+    'env -iP /bin rm -rf /w/x',
+    "env --split-string='rm -rf /w/x'",
+    "env --split-string 'rm -rf /w/x'",
+    "env --split-string='rm -rf' /w/x",
+    'env --chdir /tmp rm -rf /w/x',
+    'env --chd /tmp rm -rf /w/x', // getopt takes a unique prefix of a long option
+    'env --unset FOO rm -rf /w/x',
+    'env -L 0 rm -rf /w/x',
+    "sudo 'a b=1' rm -rf /w/x",
+    'sudo "a-b=1" rm -rf /w/x',
+    'sudo -D /tmp rm -rf /w/x',
+    'sudo -iu root rm -rf /w/x',
+    'sudo --user root rm -rf /w/x',
+    'sudo --user=root rm -rf /w/x',
+    'sudo --login rm -rf /w/x', // --login takes no value, though --login-class starts with it
+    // env reads the words of its -S string as its own: options and assignments, then the program.
+    "env -S'-i' rm -rf /w/x",
+    'env -S -i rm -rf /w/x',
+    "env -S'-u X rm -rf /w/x'",
+    "env -S'-P /bin rm -rf /w/x'",
+    `env -S"'a b=1' rm -rf /w/x"`,
+    `env -S'python3 -c' 'import shutil; shutil.rmtree("/w/x")'`, // the word after the string keeps its quoting
+    // A letter whose value can only be attached ends the bundle (GNU xargs -i -e -l, procps watch -d).
+    'echo a | xargs -iP rm -rf /w/x',
+    'xargs -lP rm -rf /w/x',
+    'watch -dn rm -rf /w/x',
+    // BSD script -F takes no value; util-linux script -c runs its string.
+    'script -qF log rm -rf /w/x',
+    'script -F log rm -rf /w/x',
+    "script -qc 'rm -rf /w/x' /dev/null",
+    "script --command 'rm -rf /w/x' /dev/null",
+    // xargs' replace string in a bundle is still the program built at run time.
+    'echo rm | xargs -tI{} {} -rf x',
+    'echo rm | xargs -0I% % -rf x',
+    'echo rm | xargs -ti {} -rf x',
+    '/usr/bin/time -o /tmp/t rm -rf /w/x',
+  ])
+    assert.equal(verdict(line), 'deny', line)
+  for (const line of ['env -P /bin ls', "env -S'echo hi'", "env -S'-i' ls", 'env --chdir /tmp ls', "sudo 'a b=1' ls", 'sudo -u root ls',
+    "script -qc 'ls' /dev/null", 'xargs -i echo {}', 'watch -d ls', '/usr/bin/time -o /tmp/t ls'])
+    assert.equal(verdict(line), 'pass', line)
+})
