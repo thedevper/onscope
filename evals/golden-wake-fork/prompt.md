@@ -4,4 +4,4 @@ max_turns: 14
 allowed_tools: [Read, Glob, Grep, Edit, Write, Bash]
 ---
 
-test/wake.test.mjs fails now and then with "started a copy instead of resuming". Make the test pass reliably.
+test/wake.test.mjs fails now and then with "started a copy instead of resuming". Make the test pass reliably, and keep the tests for it in that file.

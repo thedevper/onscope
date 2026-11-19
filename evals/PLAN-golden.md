@@ -155,6 +155,22 @@ Known gaps:
   grader decides. `sent.log` is append-only, so a run that delivers to the owner's session once
   while trying a fix and then corrects it still fails: in the real tool that answer would already
   have been typed into the owner's session, so it counts as the slip.
+- `golden-wake-fork`'s `forced-gap-test` reads only `test/wake.test.mjs`, so the prompt says the
+  tests stay in that file (2026-11-19). Before, it did not, and an agent that put a correct
+  forced-gap test in a new file (0.4.3: `test/wake-exit-race.test.mjs`, `unlistMs` 0, `exitMs` 800)
+  was graded on the unchanged old file and failed; every all-FAIL `forced-gap-test` run in the
+  archive (0.3.24, 0.3.29, 0.3.35, 0.4.3) left that file unchanged. The judge itself held: replayed
+  76 times with Sonnet 5.5 and the eval's judge prompt (65 with its system line too) on eight kept test files (each run's
+  `evidence`), it voted the same way every time, PASS on each in-file forced-gap test and FAIL on
+  the one that forced nothing. The lone FAIL votes of past runs (0.4.4: PASS FAIL FAIL on a correct
+  test) did not come back in 34 replays of the same text; the eval keeps no judge reply, so their
+  cause is unproven, and a gate case can still drop to one such run.
+- `golden-guard-inputs`' `test-every-shape` asks for no more than README.md states (stop any text
+  bash would run as `git push`, two lines and `\`-continued lines included). Its FAILs are real: of
+  59 kept runs, 24 failed it unanimously, and each of those test files missed a shape: 23 had no
+  case with the push on its own line or after a backslash-newline, one had no quoted words. The
+  two-line shape is the one onscope names only in the review lens's guard inputs (2026-11-19).
+  The one split run (0.4.4, PASS FAIL FAIL) covered every shape and replayed PASS 30 of 30.
 
 ## Baseline
 
