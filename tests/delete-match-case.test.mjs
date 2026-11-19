@@ -27,21 +27,22 @@ test('case patterns after |, ;;, ( and a lone in pass as patterns', () => {
     assert.equal(verdict(line), 'pass', line);
 });
 
-test('a command in an arm is still read, and a glob program outside a pattern place is still denied', () => {
+test('a command in an arm is still read; a glob program outside a pattern place runs as written unless it names /', () => {
   assert.equal(verdict('case $x in *) rm -rf /tmp/zz;; esac'), 'trash');
   assert.equal(verdict('case $x in *a*|*b*) rm -rf /tmp/zz;; esac'), 'trash');
-  assert.equal(verdict('case $x in *) $Y -rf /a;; esac'), 'deny');
-  // A delete named in a pattern still marks the line as one that deletes, for a program built from $.
-  assert.notEqual(verdict('case "$CMD" in ls|rm) $CMD -rf /w/x;; esac'), 'pass');
-  assert.notEqual(verdict('case "$CMD" in\n  rm)\n    $CMD -rf /w/x;;\nesac'), 'pass');
+  // A program built from $ or a glob runs as written since the owner removed that reason (2026-11-19); these were
+  // 'deny' and 'built name' before.
+  assert.equal(verdict('case $x in *) $Y -rf /a;; esac'), 'pass');
+  assert.equal(verdict('case "$CMD" in ls|rm) $CMD -rf /w/x;; esac'), 'pass');
+  assert.equal(verdict('case "$CMD" in\n  rm)\n    $CMD -rf /w/x;;\nesac'), 'pass');
+  // A glob program read as a command still stops when it names / (the arm's command; two words are no pattern).
+  for (const line of ['case $x in *a*|*b*) r* -rf /;; esac', 'case $x in *a*|r* -rf /) echo;; esac']) assert.equal(verdict(line), 'deny', line);
   for (const line of [
-    'case $x in *a*|*b*) r* -rf /;; esac', // the arm's command, after the )
     'case x in a) ls;; esac; *b* | cat', // after esac the case is closed
     '"case" x in *a* | r* )', // a quoted case is no keyword
     'echo *a* | r*', // a pipe with no case
     'case $x in a) *b* ;; esac', // in an arm, followed by ;; not ) or |
     'case $x in a) ls;; *b* ;; esac', // after ;; but not followed by ) or |
-    'case $x in *a*|r* -rf /) echo;; esac', // two words: no pattern
   ])
-    assert.equal(verdict(line), 'built name', line);
+    assert.equal(verdict(line), 'pass', line);
 });

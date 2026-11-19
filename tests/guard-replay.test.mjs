@@ -201,11 +201,13 @@ test("modCheck runs rm-trash in the mod's order: $ names read first, the probe f
   assert.deepEqual(kinds('S=/w/a; rm -rf $S/x'), ['rewrite: plain rm moved to the Trash']);
   assert.deepEqual(kinds('rm -rf "$TMPDIR/x"'), ['rewrite: rm of a temp path, checked when it runs']);
   assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; rm a'), ['rewrite: plain rm moved to the Trash', 'rewrite: rm of a temp path, checked when it runs']);
-  // Owner 2026-11-19: an rm whose paths are built from $ goes to the Trash with a run-time check; a program built
-  // from $ and a built path with a glob are still denied.
-  assert.match(kinds('rm -rf "$TMPDIR/x"; $X -rf /a')[0], /^block: .*command name built from \$/);
+  // Owner 2026-11-19: an rm whose paths are built from $ goes to the Trash with a run-time check. A program built
+  // from $ and a built path with a glob were denied until the owner removed those reasons the same day: they run as
+  // written, and only a delete that names /, ~, $HOME or the repo root is still denied.
+  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; $X -rf /a'), ['rewrite: rm of a temp path, checked when it runs']);
+  assert.match(kinds('rm -rf "$TMPDIR/x"; $X -rf /')[0], /^block: .*it names \/, ~, \$HOME or the repo root/);
   assert.deepEqual(kinds('rm -rf $HOME/x'), ['rewrite: plain rm moved to the Trash']);
-  assert.match(kinds('rm -rf $S/*')[0], /^block: .*paths built from \$ or `...` with a glob/);
+  assert.deepEqual(kinds('rm -rf $S/*'), []);
   assert.deepEqual(kinds('ls; echo hi'), []);
 });
 

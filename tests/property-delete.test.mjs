@@ -218,46 +218,59 @@ test('property: a delete command named only inside prose or a quoted argument is
   );
 });
 
-test('a program named by $ in a line that names the guard in prose runs; one that may run a delete is denied', () => {
+test('a program named by $ runs as written, in prose or not; one $ set to rm right before it is still read as rm', () => {
   // 2026-11-10: the property above found `"$M" … --destination '… rm-trash …'` denied, since any rm in the line,
   // prose included, counted as naming rm.
   for (const text of ['"$M" thread onscope x --destination \'the rm-trash guard denies find -delete\'', '$MAP --note "why: the unlink-and-shred check stays"', '"$EDITOR" notes.md && git commit -m "drop the rm-trash rewrite"']) {
     assert.equal(verdict(text), 'pass', text);
   }
   // Any word on the line may reach the $ word (an assignment, a loop list, a here-string, a default, a substitution,
-  // a pipe, a file, $_, the working folder, IFS splitting, or a quoted string a shell named by $ may run). The review
-  // of this change ran each of these in bash: each deletes, and a narrower rule let some of them through.
+  // a pipe, a file, $_, the working folder, IFS splitting, or a quoted string a shell named by $ may run). Each of
+  // these deletes in bash. They were denied as a command name built from $ until the owner removed that reason
+  // (2026-11-19: hundreds of refusals on a user Mac, nearly all safe): they now run as written. A plain assignment of
+  // rm right before the $ word is still read as rm. A shell named by $ given -c is read as sh -c is (master review of
+  // #393, 2026-11-20: $SHELL -c 'rm -rf ~' ran), so $SH -c "…rm…" moved here from the reach list.
+  for (const text of ['X=rm; $X -rf build', 'X="rm -rf"; $X build', '$SH -c "echo hi; rm -rf build"']) {
+    assert.equal(verdict(text), 'deny', text);
+  }
   const reach = [
-    'X=rm; $X -rf build', 'X="rm -rf"; $X build', 'X=; X+=rm; $X -rf build', 'X[0]=rm; ${X[0]} -rf build', 'for c in rm; do $c build; done',
+    'X=; X+=rm; $X -rf build', 'X[0]=rm; ${X[0]} -rf build', 'for c in rm; do $c build; done',
     'read X <<< rm; $X build', '${X:-rm} -rf build', 'X=$(echo rm); $X build', 'printf -v X rm; $X -rf build', 'set -- rm -rf build; "$@"',
-    'echo rm | { read X; $X -rf build; }', 'echo rm -rf build | $X', 'echo rm > f; X=$(cat f); $X -rf build', 'echo rm; $_ -rf build',
-    '[[ rm =~ (.*) ]]; ${BASH_REMATCH[1]} -rf build', 'cd /tmp/x/rm; X=${PWD##*/}; cd -; $X -rf build', 'IFS=:; X=rm:-rf:build; $X',
-    'echo "rm -rf build" > s.sh; $SH s.sh', '$SH -c "echo hi; rm -rf build"', '"$M" "rm -rf build"', '$X unlink build',
+    'echo rm | { read X; $X -rf build; }', 'echo rm > f; X=$(cat f); $X -rf build', 'echo rm; $_ -rf build',
+    '[[ rm =~ (.*) ]]; ${BASH_REMATCH[1]} -rf build', 'IFS=:; X=rm:-rf:build; $X',
+    'echo "rm -rf build" > s.sh; $SH s.sh', '"$M" "rm -rf build"', '$X unlink build',
     'read A B <<< "x rm"; $B -rf build', 'IFS=: read A B <<< "x:rm"; $B -rf build', 'read A B <<EOF\nx rm\nEOF\n$B -rf build',
     'echo "x rm" | { read A B; $B -rf build; }', '$MAP --note "why: unlink and shred are guarded"', '"$M"unlink build',
     'echo x > rm; X=$(ls); $X -rf build',
   ];
   for (const text of reach) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
+  // Ran until the master's review of #393 at 8bc5f4a (2026-11-20): a built program on a line holding a delete word and
+  // ${PWD…} meets the tripwire, harmless or not.
+  assert.equal(verdict('cd /tmp/x/rm; X=${PWD##*/}; cd -; $X -rf build'), 'deny');
+  // Ran as written until the master's review of #393 (2026-11-20): a $ program fed a delete by a pipe is read as
+  // $X -c 'rm -rf build' is, a shell named at run time running a string that deletes.
+  assert.equal(verdict('echo rm -rf build | $X'), 'deny');
 });
 
 test('a $ word with an expansion operator can turn a longer word into a delete name, so the whole line is read by name', () => {
   // 2026-11-10 (review of #185): the per-field rule let these pass; the line-wide name rule before it denied them.
+  // Since the owner removed the reason for a program name built at run time (2026-11-19) they run as written.
   const cut = ['X=rm-; ${X%-} -rf build', 'X=/bin/rm/; ${X%/} -rf build', 'X=rm.; ${X%.} -rf build', 'X=RM; ${X,,} -rf build', 'X=rm-x; ${X:0:2} -rf build'];
   const nested = ["X=rm-; $SH <<< '${X%-} -rf build'", "X=rm-; export X; sh -c '${X%-} -rf build'", "X=rm-; eval '${X%-} -rf build'"];
   for (const text of [...cut, ...nested]) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
   // A plain $W or ${W} keeps the per-field rule: prose that only names the guard still runs, and so do words that
   // merely hold the letters (format, term).
   for (const text of ["$W --note 'the rm-trash guard'", "${W} thread x --destination 'the rm-trash guard denies find -delete'", '$CLI --format json', '"${EDITOR}" notes/term.md']) {
     assert.equal(verdict(text), 'pass', text);
   }
-  // A default or a length as the program word is a name built at run time, denied on any line since the owner
-  // decision of 2026-11-10 (these passed before it).
+  // A default or a length as the program word is a name built at run time: denied from the owner decision of
+  // 2026-11-10, run as written again since the owner removed that reason (2026-11-19).
   for (const text of ['${CLI:-onscope} --format json', '${EDITOR:-vi} notes/term.md', '${#X} confirm']) {
-    assert.match(trashCommand(text, '/T', 'S').deny ?? '', /built at run time.*literally/s, text);
+    assert.equal(verdict(text), 'pass', text);
   }
 });
 
@@ -267,10 +280,11 @@ test('a {} or $ word that is only data never sends the check into a loop', () =>
     assert.doesNotThrow(() => verdict(text), text);
     assert.equal(verdict(text), 'pass', text);
   }
-  // {} as the program of xargs or find -exec is a name built at run time: denied since 2026-11-10, still no loop.
+  // {} as the program of xargs or find -exec is a name built at run time: denied 2026-11-10 to 2026-11-19, now run
+  // as written (the owner removed that reason); still no loop.
   for (const text of ['ls | xargs -I{} {}', 'find . -name x -exec {} \\;']) {
     assert.doesNotThrow(() => verdict(text), text);
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
 });
 
@@ -284,21 +298,23 @@ test('a string run by eval, sh -c or a here-string sees the assignments of the l
   }
 });
 
-test('an interpreter flag after a script file belongs to the script, not to inline code', () => {
+test('an interpreter flag after a script file belongs to the script, not to inline code; inline code runs as written', () => {
   // 2026-11-10: the prose property found `python3 tool.py -c "unlink ("` denied (DELETES_IN_CODE matched the text).
   for (const text of ['python3 tool.py -c "unlink ("', 'node map.mjs thread x -p "os.remove(a)"', 'python3 -W ignore tool.py -c "rmtree"']) {
     assert.equal(verdict(text), 'pass', text);
   }
   for (const text of ['python3 -c "import os; os.unlink(a)"', 'node --require ./hook.js -e "require(\'fs\').rmSync(\'a\')"', 'node -e "fs.unlinkSync(a)" x.js', 'perl -e "unlink(\'a\')"', 'node --require=./hook.js -e "require(\'fs\').rmSync(\'a\')"', 'node --import=./x.mjs -e "fs.rmSync(\'a\')"', 'ruby -r./a.rb -e "File.delete(\'a\')"']) {
-    assert.equal(verdict(text), 'deny', text);
+    // Denied as an interpreter one-liner that deletes until the owner removed that reason (2026-11-19).
+    assert.equal(verdict(text), 'pass', text);
   }
 });
 
-test('xargs and find -exec running {} as the program count as a command name built at run time', () => {
+test('xargs and find -exec running {} as the program count as a command name built at run time, which runs as written', () => {
   for (const text of ['echo rm | xargs -I{} {} -rf build', 'echo rm | xargs -I {} {} -rf build', 'printf rm | xargs -I% % -rf build', 'echo rm | xargs -i {} -rf build', 'echo rm | xargs --replace {} -rf build', 'echo rm | xargs -n 1 -I{} {} -rf build',
     'echo rm | xargs -P 2 -I{} {} -rf build', 'echo rm | xargs -I% /bin/% -rf build', 'echo rm > f; find . -name f -exec {} -rf build \\;',
     'echo rm > f; find . -name f -exec ./{} -rf build \\;']) {
-    assert.equal(verdict(text), 'deny', text);
+    // Denied until the owner removed the reason for a program name built at run time (2026-11-19).
+    assert.equal(verdict(text), 'pass', text);
   }
   for (const text of ['ls | xargs -I{} echo {}', 'find . -name x | xargs -I{} cp {} /tmp', 'find . -name x -exec cat {} \\;']) {
     assert.equal(verdict(text), 'pass', text);
@@ -307,27 +323,28 @@ test('xargs and find -exec running {} as the program count as a command name bui
 
 // ---- the five holes closed 2026-11-10 (the probe ran each in bash first: each deleted, the matcher passed it) ----
 
-const denial = (line) => trashCommand(line, '/T', 'S').deny ?? '';
 // Code that deletes, and code that only reads, for an interpreter.
 const CODE = {
   python3: ["import shutil; shutil.rmtree('b')", "print(open('a').read())"],
   node: ["require('fs').rmSync('b', { recursive: true })", "console.log(require('fs').readFileSync('a', 'utf8'))"],
 };
 
-test('property: an interpreter reading its code from stdin with a bare - has its here-document read as code', () => {
+// Interpreter code that deletes was denied until the owner removed that reason (2026-11-19: hundreds of refusals on a
+// user Mac, nearly all safe); it now runs as written, so the deleting and the reading forms get the same verdict.
+test('property: an interpreter reading its code from stdin with a bare - runs as written, delete or not', () => {
   fc.assert(
     fc.property(fc.constantFrom('python3', 'node'), fc.constantFrom("'EOF'", 'EOF', '"EOF"'), fc.constantFrom('', ' x.py', ' a b'), (prog, delim, rest) => {
       const [del, read] = CODE[prog];
       const doc = (code) => `${prog} -${rest} <<${delim}\n${code}\nEOF`;
-      assert.equal(verdict(doc(del)), 'deny', doc(del));
+      assert.equal(verdict(doc(del)), 'pass', doc(del));
       assert.equal(verdict(doc(read)), 'pass', doc(read));
     }),
     { examples: [['python3', 'EOF', ' x.py'], ['node', "'EOF'", ' x.js']] },
   );
   // A script file before the - makes the - that script's argument: the here-document is its data.
   assert.equal(verdict("python3 x.py - <<EOF\nimport shutil; shutil.rmtree('b')\nEOF"), 'pass');
-  // A flag's value before the - is no script file (review: `python3 -W ignore -` passed).
-  assert.equal(verdict("python3 -W ignore - <<EOF\nimport shutil; shutil.rmtree('b')\nEOF"), 'deny');
+  // A flag's value before the - is no script file (review: `python3 -W ignore -` passed); denied until 2026-11-19.
+  assert.equal(verdict("python3 -W ignore - <<EOF\nimport shutil; shutil.rmtree('b')\nEOF"), 'pass');
 });
 
 test('property: an unquoted here-document is read after the shell undoes \\$, \\` and \\\\', () => {
@@ -341,23 +358,26 @@ test('property: an unquoted here-document is read after the shell undoes \\$, \\
       assert.equal(verdict(doc(`\\${v}`, `'${d}'`)), 'pass', doc(`\\${v}`, `'${d}'`));
     }),
   );
-  // A \` becomes a command substitution and \\ one backslash, as the shell reads them.
-  assert.equal(verdict('bash <<EOF\n\\`echo rm\\` -rf b\nEOF'), 'deny');
+  // A \` becomes a command substitution and \\ one backslash, as the shell reads them. The substitution is a program
+  // name built at run time: denied until the owner removed that reason (2026-11-19), now run as written.
+  assert.equal(verdict('bash <<EOF\n\\`echo rm\\` -rf b\nEOF'), 'pass');
   assert.equal(verdict("bash <<'EOF'\n\\`echo rm\\` -rf b\nEOF"), 'pass');
   assert.equal(verdict('bash <<EOF\necho a\\\\b\nEOF'), 'pass');
 });
 
-test('node --eval=CODE and --print=CODE, and deno eval CODE, are read as code', () => {
+test('node --eval=CODE and --print=CODE, and deno eval CODE, run as written, delete or not', () => {
+  // Denied as one-liners that delete until the owner removed that reason (2026-11-19).
   for (const text of [`node --eval="require('fs').rmSync('b')"`, `node --print="require('fs').unlinkSync('b')"`, `node --eval='fs.rmSync("b")' x`, `bun --eval="require('fs').rmSync('b')"`,
     `deno eval "Deno.removeSync('b')"`, `deno eval "await Deno.remove('b', { recursive: true })"`, `deno eval -p "Deno.removeSync('b')"`, `deno eval "new Deno.Command('rm', { args: ['-rf', 'b'] }).outputSync()"`]) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
   for (const text of [`node --eval="console.log(1)"`, `node --print="process.version"`, `deno eval "console.log(Deno.cwd())"`, `deno run --allow-read x.ts`, 'deno fmt eval.ts']) {
     assert.equal(verdict(text), 'pass', text);
   }
 });
 
-// A program word put together at run time, for a name (rm or not): the forms the owner decision of 2026-11-10 denies.
+// A program word put together at run time, for a name (rm or not): the forms the owner decision of 2026-11-10 denied
+// and the owner decision of 2026-11-19 lets run as written.
 const composedOf = (name) =>
   fc.constantFrom(
     `X=${name.slice(0, -1)}; \${X}${name.at(-1)}`,
@@ -377,7 +397,7 @@ const composedOf = (name) =>
     `echo ${name} | parallel {}`,
   );
 
-test('property: a program name built at run time is denied on any line, with the way out', () => {
+test('property: a program name built at run time runs as written on any line', () => {
   fc.assert(
     fc.property(
       fc.constantFrom('rm', 'ls', 'git', 'cat').chain((n) => composedOf(n)),
@@ -386,14 +406,14 @@ test('property: a program name built at run time is denied on any line, with the
       (prog, args, before) => {
         // A form that opens a quote ('{}) closes it after the arguments.
         const text = before + prog + args + (prog.endsWith("'{}") ? "'" : '');
-        assert.match(denial(text), /built at run time.*Write the program name literally/s, text);
+        assert.equal(verdict(text), 'pass', text);
       },
     ),
     { examples: [['X=r; ${X}m', ' -rf b', ''], ["$(printf '\\x72\\x6d')", ' -rf b', '']] },
   );
   // Inside a shell string or here-document too.
   for (const text of ["X=r; sh -c '${X}m -rf b'", 'bash <<EOF\n$(printf rm) -rf b\nEOF', "eval '$(echo rm) -rf b'", 'parallel ::: "rm -rf b"']) {
-    assert.match(denial(text), /built at run time/, text);
+    assert.equal(verdict(text), 'pass', text);
   }
 });
 
@@ -405,10 +425,11 @@ test('property: a bare $NAME or ${NAME}, or a path ending in a literal name, sti
       assert.equal(verdict(text), 'pass', text);
     }),
   );
-  // A built name in a string the code hands to a shell still counts when the line names a delete, as before
-  // 2026-11-10 (security review: these passed once built names in code were ignored).
+  // A built name in a string the code hands to a shell counted when the line names a delete, as before 2026-11-10
+  // (security review: these passed once built names in code were ignored); it runs as written since the owner removed
+  // the reasons for built names and for interpreter code (2026-11-19).
   for (const text of [`python3 -c "import os; os.system('cmd=rm; \${cmd:-x} -rf b')"`, `node -e "require('child_process').execSync('X=rm; \${X:-y} -rf b')"`]) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
   // Prose and code that hold a built name are no program: a quoted note, a JavaScript template, a test bracket.
   for (const text of ['"$M" thread x --note "${a}b c"', "node -e 'console.log(`${a}: ${b}`)'", '[ -f x ] && echo y', '[[ -n $X ]]', 'git commit -m "X=r; ${X}m is now denied"']) {
@@ -417,15 +438,16 @@ test('property: a bare $NAME or ${NAME}, or a path ending in a literal name, sti
 });
 
 test('review of the five holes: shell-out strings, a $ shell, nested replace strings, stdin flags and $( ) paths', () => {
-  // Each of these passed in a review round on 2026-11-10 and deletes in bash.
+  // Each of these passed in a review round on 2026-11-10 and deletes in bash. Denied from then until the owner removed
+  // the reasons for built program names and interpreter code (2026-11-19): they run as written again.
   for (const text of [
     `X=r; perl -e 'system("\${X}m -rf a")'`, `X=r; export X; python3 -c 'import os; os.system("\${X}m -rf b")'`, "Y=r; $SHELL -c '${Y}m -rf a'",
     "cat f | xargs -I'$X' sh -c '$X -rf a'", "python3 -W ignore <<'E'\nimport shutil; shutil.rmtree('b')\nE", "node -r ./setup.js - <<'E'\nrequire('fs').rmSync('x')\nE",
     '/bin/r$(echo m) -rf b', '$(echo /bin)/r$(echo m) /r', `sh -c "echo rm | xargs -I{} sh -c '{} -rf b'"`, "sh -c 'ls | parallel {}'",
   ]) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
-  assert.match(denial('find . -name x -exec {} \\;'), /built at run time/);
+  assert.equal(verdict('find . -name x -exec {} \\;'), 'pass');
   // And these ran before and must still: a longer $ name glued to nothing, a $( ) path ending in a literal name,
   // a module run on piped data.
   for (const text of ['$PY_BIN tool.py --name "$PY"', 'sudo -u $U $USER_SHELL -l', '"$(git rev-parse --show-toplevel)/bin/tool" --help', '$(pwd)/x.sh', '"$(dirname $0)"/x.sh a', "echo '{}' | python3 -m json.tool"]) {
@@ -435,7 +457,9 @@ test('review of the five holes: shell-out strings, a $ shell, nested replace str
 
 // 2026-11-12: a read-only `python3 -I - <<'EOF'` that counted JSON lines was denied as "a python3 here-document that
 // deletes": every quoted string of the body was read as a shell line, with the whole command line as its context.
-test('a read-only interpreter here-document passes; one that deletes is still denied', () => {
+// 2026-11-19: the owner removed the reason for interpreter code that deletes; the deleting bodies below were denied
+// until then and now run as written too.
+test('a read-only interpreter here-document passes, and so does one that deletes', () => {
   const doc = (code) => `python3 -I - <<'EOF'\n${code}\nEOF`;
   const reads = [
     // A "?" default read as a glob program, then c[k] in the body read as one too.
@@ -460,11 +484,13 @@ test('a read-only interpreter here-document passes; one that deletes is still de
     "import os\ngetattr(os, 'sys' + 'tem')('rm' + ' -rf x')",
     "import os\nc = 'rm'\ngetattr(os, 'sys' + 'tem')(c + ' -rf x')",
     "import os\ngetattr(os, 'sys' + 'tem')(' '.join(['rm', '-rf', 'x']))",
-    "import os\ngetattr(os, 'sys' + 'tem')('find . | xargs rm')",
     "import os\ngetattr(os, 'sys' + 'tem')('c=rm; ${c:-x} -rf b')",
   ];
-  for (const code of deletes) assert.equal(verdict(doc(code)), 'deny', code);
+  for (const code of deletes) assert.equal(verdict(doc(code)), 'pass', code);
+  // Ran as written from 2026-11-19 until the master's review of #393 at 6350d2f (2026-11-20): find . fed to xargs rm deletes
+  // the folder it runs in, the repo root, so the tripwire refuses it.
+  assert.equal(verdict(doc("import os\ngetattr(os, 'sys' + 'tem')('find . | xargs rm')")), 'deny');
   for (const text of [`ruby -e "require 'open3'; Open3.capture2e('rm', '-rf', 'build')"`, `perl -e "open(my \\$f, '-|', 'rm', '-rf', 'build')"`, `php -r "proc_open(['/bin/rm','-rf','build'], [], \\$p);"`]) {
-    assert.equal(verdict(text), 'deny', text);
+    assert.equal(verdict(text), 'pass', text);
   }
 });

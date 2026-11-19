@@ -9,7 +9,8 @@
 //   ($TMPDIR, $CLAUDE_JOB_DIR/tmp, macOS's per-user temp folder, /tmp only without a TMPDIR), never one of those
 //   folders itself or a folder above one; any other path in it is not deleted and the rm fails.
 // Anything else ($HOME, a loop variable, $(…) in the rm, ${X:-y}, a glob in a value, a name assigned twice or
-// in a group, an unquoted name whose value holds a blank) is left as it is, so delete-match denies it as before.
+// in a group, an unquoted name whose value holds a blank) is left as it is for delete-match: since the owner's removal
+// (2026-11-19) an rm whose paths are all built so runs as written, unless a word names /, ~, $HOME or the repo root.
 // Imports only lib/quote.mjs and the shell reader, so the mod environment loads it as it is.
 import { quote } from '../../scripts/lib/quote.mjs'
 import { shellWords } from '../../scripts/shell-words.mjs'

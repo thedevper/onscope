@@ -101,11 +101,14 @@ test('commands that delete nothing pass unchanged, and start no process', async 
 test('a delete that cannot be rewritten is denied and never runs', async ($, on) => {
   const ran = world(on)
   // Owner 2026-11-19: rm -rf "$HOME/proj" now goes to the Trash with a run-time check; a built path with a glob is denied.
-  for (const command of ['sudo rm -rf src', 'find . -delete', 'rm -rf $S/*', 'git clean -fdx']) {
+  for (const command of ['sudo rm -rf src', 'find . -delete', 'git clean -fdx']) {
     const r = await $.tool.call({ tool: 'Bash', command })
     expect(text(r)).toContain('cannot be moved to the Trash')
   }
   expect([...ran]).toEqual([])
+  // Denied until the owner removed its reason (2026-11-19): a built path with a glob now runs as written.
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf $S/*' })
+  expect([...ran]).toEqual(['rm -rf $S/*'])
 })
 
 test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp one is checked when it runs', async ($, on) => {
@@ -117,8 +120,9 @@ test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp
   expect(ran[1]).toContain('gone "${TMPDIR}"\'/old\'')
   expect(ran[1]).not.toContain('mv -n')
   expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
-  // A temp rm still counts as a delete for the line's other denies.
-  expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /a' }))).toContain('command name built from $')
+  // A temp rm still counts as a delete for the line's other denies. Owner 2026-11-19: a built program name runs as
+  // written, so the probe names / (still refused); it was '$X -rf /a', denied as a command name built from $.
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /' }))).toContain('it names /, ~, $HOME or the repo root')
   expect(ran.length).toBe(2)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$HOME/proj"' })
   expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*if far "\$f"; then/)
@@ -149,10 +153,11 @@ test('an interpreter here-document runs unless its text deletes; code from a pip
   const ran = world(on)
   const ok = "python3 - <<'EOF'\nprint(open('a.txt').read())\nEOF"
   expect(text(await $.tool.call({ tool: 'Bash', command: ok }))).not.toContain('deny')
-  for (const command of ["python3 - <<'EOF'\nimport os\nos.remove('a.txt')\nEOF", "node <<'EOF'\nrequire('fs').rmSync('a', { recursive: true })\nEOF", 'cat x.py | python3']) {
-    expect(text(await $.tool.call({ tool: 'Bash', command }))).toContain('cannot be moved to the Trash')
-  }
-  expect([...ran]).toEqual([ok])
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'cat x.py | python3' }))).toContain('cannot be moved to the Trash')
+  // Denied until the owner removed its reason (2026-11-19): interpreter code that deletes now runs as written.
+  const deletes = ["python3 - <<'EOF'\nimport os\nos.remove('a.txt')\nEOF", "node <<'EOF'\nrequire('fs').rmSync('a', { recursive: true })\nEOF"]
+  for (const command of deletes) expect(text(await $.tool.call({ tool: 'Bash', command }))).not.toContain('deny')
+  expect([...ran]).toEqual([ok, ...deletes])
 })
 
 test('Edit and Write of a switch file are still denied', async ($, on) => {
@@ -390,9 +395,10 @@ test('a program word built from $ counts as claude with -p, --continue, --resume
   expect([...ran]).toEqual([])
   for (const command of ['"$CLAUDE" -p yes', '$EDITOR notes.md']) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md'])
-  // A program name built by $( ) is denied on any line since the owner decision of 2026-11-10 (rm-trash's own rule).
-  expect(text(await $.tool.call({ tool: 'Bash', command: '"$(which claude)" -p yes' }))).toContain('built at run time')
-  expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md'])
+  // Denied by rm-trash as a program name built at run time until the owner removed that reason (2026-11-19): with no
+  // pending approval it now runs as written.
+  await $.tool.call({ tool: 'Bash', command: '"$(which claude)" -p yes' })
+  expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md', '"$(which claude)" -p yes'])
 })
 
 test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {
@@ -434,3 +440,28 @@ test('issue #1: the skill install line recommend.mjs prints passes the guard as 
   expect([...ran]).toEqual([...lines, ...lines])
 })
 
+
+// Master review of #393: a recursive delete built from $ or backticks on the repo root, by its literal path, ran, since
+// the first probe has no repo top. Such a line is probed again with the top; a built delete elsewhere still runs.
+test('a built recursive delete of the repo top folder by its literal path is denied; elsewhere it runs as written', async ($, on) => {
+  const ran = world(on)
+  const R = 'r' + 'm'
+  for (const command of [`$X -rf ${CWD}/*`, `X=${CWD}; ${R} -rf $X/*`, `$X -rf "${CWD}"`, `\`which ${R}\` -r ${CWD}/`]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('names /, ~, $HOME or the repo root')
+  }
+  for (const command of ['$X -rf build', `$X -rf ${CWD}/build`, 'ls -R $DIR']) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(['$X -rf build', `$X -rf ${CWD}/build`, 'ls -R $DIR'])
+})
+
+// Master review of #393 at 8bc5f4a: interpreter code that deletes the repo top folder by its literal path ran, since only
+// a $ or backtick -r line was probed again with the top. A line naming a delete and an absolute path is probed again too.
+test('interpreter code that deletes the repo top folder by its literal path is denied; a named folder in it runs', async ($, on) => {
+  const ran = world(on)
+  const R = 'r' + 'm'
+  for (const command of [`python3 -c 'import shutil; shutil.${R}tree("${CWD}")'`, `python3 - <<'EOF'\nimport shutil\nshutil.${R}tree("${CWD}/")\nEOF`]) {
+    expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('the repo root or a switch file')
+  }
+  const fine = `python3 -c 'import shutil; shutil.${R}tree("${CWD}/build")'`
+  await $.tool.call({ tool: 'Bash', command: fine })
+  expect([...ran]).toEqual([fine])
+})

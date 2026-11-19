@@ -49,13 +49,17 @@ const TOKENS = {
 }
 // JavaScript the one pass does not read as node does, so it is never inert: a / where a regular expression may start
 // (its quotes are no string: const a=/'/), the script-only comments <!--, --> and #!, and a member looked up by any
-// index but a number (code review: const k="rmSync"; fs[k]("dir") reached a delete no word in the code names).
-const JS_UNREAD = /[\w$)\]]\s*\[(?!\s*\d+\s*\])|(?:^|[^\w$\]"\s])\s*\/|\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)\s*\/|<!--|-->|^\s*#!/
+// index but a number (code review: const k="rmSync"; fs[k]("dir") reached a delete no word in the code names), and a
+// function picked by its .name. Python's d["key"] and p.name are data, so they stay out of NOT_INERT (#365, #368:
+// here-documents that read json.load(f)["k"] or Path.name and replace text holding rmSync were denied).
+const JS_UNREAD = /[\w$)\]]\s*\[(?!\s*\d+\s*\])|(?:^|[^\w$\]"\s])\s*\/|\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)\s*\/|\.\s*name\b|<!--|-->|^\s*#!/
 // What, left in the code once its plain strings are cut, can run a string or reach a delete by a name built at run time:
-// eval and its kin (RUNS_CODE), a process or shell, a foreign call, a lookup by name (getattr, x["…"], a dynamic import
-// or require, a module's members listed or a function picked by its .name), and a backtick or f-string kept as code
-// (review: Object.values(require("fs")).find((f) => f.name === "<delete>") reached a delete only a string named).
-const NOT_INERT = /spawn|exec|system|popen|subprocess|child_process|shell|[Cc]ommand|Open3|proc_open|\bpty\b|ctypes|cffi|\bfork|dlopen|binding|Worker|getattr|__import__|importlib|__dict__|__getattribute__|\b(?:globals|locals|vars|dir)\s*\(|inspect|getmembers|Reflect|\bObject\s*\.\s*(?:values|entries|keys|getOwnProperty\w*|fromEntries|assign|groupBy)\b|\.\s*name\b|\bfor\s*\([^)]*\bin\b|\bimport\s*\(|\brequire\s*\(\s*[^"'\s]|[\w)\]]\s*\[\s*["']|`/
+// eval and its kin (RUNS_CODE, and a method .eval( or .compile(), a process or shell, a foreign call, a lookup by name
+// (getattr, the builtins mapping, sys.modules, a frame's f_globals, the class tree, attrgetter, methodcaller, resolve_name,
+// pydoc.locate, a dynamic import or require, a module's members listed; JS_UNREAD adds x["…"] and .name), and a backtick
+// or f-string kept as code (review: Object.values(require("fs")).find((f) => f.name === "<delete>") reached a delete only a
+// string named; review of #365: with Python's x["…"] cut, sys.modules["builtins"].eval("…rmtree…") did).
+const NOT_INERT = /spawn|exec|system|popen|subprocess|child_process|shell|[Cc]ommand|Open3|proc_open|\bpty\b|plumbum|ctypes|cffi|\bfork|dlopen|binding|Worker|getattr|__import__|importlib|__dict__|__getattribute__|\b(?:globals|locals|vars|dir)\s*\(|inspect|getmembers|Reflect|\bObject\s*\.\s*(?:values|entries|keys|getOwnProperty\w*|fromEntries|assign|groupBy)\b|builtins|\bmodules\s*[[.]|_getframe|\bf_(?:globals|locals)\b|__self__|__subclasses__|__mro__|__bases?__|__class__|attrgetter|methodcaller|resolve_name|pydoc|\blocate\s*\(|\.\s*(?:eval|compile)\s*\(|\bfor\s*\([^)]*\bin\b|\bimport\s*\(|\brequire\s*\(\s*[^"'\s]|`/
 // The code with each plain string cut to "", when what is left cannot run a string (NOT_INERT, RUNS_CODE); else
 // undefined. A string with a prefix that formats (f"…") or a tagged template (tag`…`) is code, so it is never inert.
 // expands: the text is an unquoted here-document's, whose $( ), ${ } and `…` the shell runs first; one is never inert.
@@ -81,7 +85,120 @@ const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved 
 const COMPOSED = 'a program name built at run time'
 // A bare $NAME program in a line that names a delete: in an interpreter's string it counts only as COMPOSED does (#350).
 const BUILT_DOLLAR = 'a command name built from $ in a line that deletes'
-const composedDenied = { deny: 'onscope rm-trash: the program name in this command is built at run time ($(…), `…`, ${X}m, a glob, or xargs/parallel {}), so the delete check cannot read it and the command did not run. Write the program name literally; a bare $NAME or ${NAME}, or a path ending in a literal name ($DIR/bin/tool), also runs. Or the owner can say "turn rm-trash off".' }
+// Reasons the owner removed (2026-11-19, dotclaude #40, #41: about 300-430 refusals on a user Mac, nearly all safe, none
+// a real catch): a program name built at run time, interpreter code (a here-document or one-liner) that deletes, and an
+// rm whose paths are built from $ or `…`. Such a command runs as written; nothing is moved to the Trash.
+const RUNS_AS_WRITTEN = (found) => found === COMPOSED || found === BUILT_DOLLAR || /^a (?!shell )\S+ (here-document|one-liner) that deletes$/.test(found)
+// What still stops a delete that would run as written: a word that is /, ~, $HOME or the repo root ($PWD, $(pwd),
+// git rev-parse --show-toplevel, the session's top folder) itself, or everything in it, a ${X:-…} whose default is one
+// of them, or a name the same line sets to one; a built program given -r on such a word (master review of #393); and
+// the tripwire below for any line it cannot read exactly (review of 8bc5f4a).
+const CATASTROPHIC_WHY = 'it names /, ~, $HOME or the repo root'
+// Quotes and backslashes are cut first (\/ is /); a tail of /, /. or /.. stays as far up (review: $HOME/.. and \/ ran).
+// A glob or brace word counts by its fixed part before the first *, ?, [ or { (security review: /?*, ~/?*, /[!.]* and
+// /{a,b} ran), and ~name is another user's home.
+const ROOTISH = /^(\/\.{0,2}|~[\w.-]*|\$HOME|\$\{HOME(?:[:%#+?=-][^}]*)?\}|\$\{\w+:?[-=](\/|~|\$HOME)\})(\/+\.{0,2})*$/
+// The repo root by the names a line gives it, the session's own top folder `top` among them (master review: rm -rf
+// "$PWD"/* and rm -rf "$(git rev-parse --show-toplevel)"/* deleted the repo's contents for good).
+const TOPISH = /^(\$PWD|\$\{PWD\}|\$\(\s*pwd(\s+-[LP])?\s*\)|`\s*pwd(\s+-[LP])?\s*`|\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`)(\/+\.{0,2})*$/
+const rootLike = (s, top) => ROOTISH.test(s) || TOPISH.test(s) || (!!top && s.replace(/(\/+\.?)+$/, '') === top)
+// Names the line sets to one of those (X=/; rm -rf $X*, master review; D=$(pwd); $X -rf $D, review of 8bc5f4a), read in
+// place of $X or ${X}.
+const rootVars = (text, top) => {
+  const vars = {}
+  for (const m of text.matchAll(/(?:^|[\s;&|({])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|(?:\$\([^)]*\)|`[^`]*`|[^\s;&|)])*)/g)) {
+    const v = m[2].replace(/["'\\]/g, '')
+    if (rootLike(v, top)) vars[m[1]] = v
+  }
+  return vars
+}
+// The folder a command runs in, everything in it, or its parent: counted only after a cd on the line to /, ~ or the root
+// (master review: cd ~ && $X -rf * ran; review of 8bc5f4a: alone it refused $GREP -r foo . and $X -R .).
+const CWDISH = /^(\.{1,2}(\/+\.{0,2})*(\/+\*)?|\*|\.\*)$/
+const rootish = (w, vars = {}, top) => {
+  const s = w.src.replace(/["'\\]/g, '').replace(/\$(?:\{(\w+)\}|(\w+))/g, (m, a, b) => vars[a ?? b] ?? m)
+  // A ${…} or $( ) is no glob or brace list, whatever it holds (${HOME:?}).
+  const g = s.replace(/\$\{[^}]*\}|\$\([^)]*\)/g, m => '_'.repeat(m.length)).search(/[*?[{]/)
+  return rootLike(s, top) || ((w.glob || w.br) && g > 0 && rootLike(s.slice(0, g), top))
+}
+// `whole` is the line, for the names it sets; `top` the session's repo top folder.
+const catastrophic = (seg, whole = seg, top) => {
+  const vars = rootVars(whole, top)
+  return (shellWords(seg).find(c => c.depth === 0)?.w ?? []).slice(1).some(w => rootish(w, vars, top))
+}
+// A cd before this command on the line to /, ~, $HOME, the root or back (cd alone, cd -, cd $OLDPWD): after it the
+// command's ., * and other globs are that folder (master review: cd ~ && $X -rf * and {.,}*, ?*, .??* ran).
+const CD_HARD = /(?:^|[;&|(\n]\s*|\s)cd(?:\s+--)?(?:\s+("[^"]*"|'[^']*'|[^\s;&|)]+))?\s*(?=$|[;&|)\n])/g
+const hardCd = (before, top) => [...before.matchAll(CD_HARD)].some(m => {
+  const t = (m[1] ?? '').replace(/["']/g, '')
+  return !t || t === '-' || /^\$\{?OLDPWD\}?$/.test(t) || rootLike(t, top)
+})
+// A glob of the folder a command runs in that names no file or folder in it: *, ?*, .[!.]*, .??*, {.,}*, ../* (not *.log).
+const cwdGlob = x => (x.glob || x.br) && /^[.*?]*$/.test(x.src.replace(/["']/g, '').replace(/^(?:\.{1,2}\/+)*/, '').replace(/\[[^\]]*\]|\{[^}]*\}/g, ''))
+// A program built at run time that runs anything recursive on such a target ($X -rf /, $R -rf "$HOME"); on ., * or
+// another glob after a cd to one (master review); or on the folder it runs in or its parent alone, which in a session
+// started there is the repo root ($X -rf *, $(which rm) -rf ., $X -rf ../*: review of 6350d2f). Beside a named operand
+// it runs ($GREP -r foo ., $RSYNC -r ./ host:/, review of 8bc5f4a), and so does a lone . with no -f or glob ($X -R .).
+const builtWipe = (seg, whole, top, before = '') => {
+  const w = shellWords(seg).find(c => c.depth === 0)?.w ?? []
+  if (!(w[0]?.dyn || w[0]?.sub) || !w.slice(1).some(x => /^-[a-zA-Z]*[rR]/.test(x.src) || x.src === '--recursive')) return false
+  if (catastrophic(seg, whole, top)) return true
+  const ops = w.slice(1).filter(x => !/^-/.test(x.src))
+  const cwd = x => cwdGlob(x) || CWDISH.test(x.src.replace(/["']/g, ''))
+  if (hardCd(before, top) && ops.some(x => x.glob || x.br || cwd(x))) return true
+  return ops.length > 0 && ops.every(cwd) &&
+    (w.slice(1).some(x => /^-[a-zA-Z]*f/.test(x.src) || x.src === '--force') || ops.some(x => x.glob || x.br || /^\.\./.test(x.src.replace(/["']/g, ''))))
+}
+// The tripwire for a line the guard cannot read exactly (a program built at run time, a shell fed by a pipe, a file,
+// <(…) or $(…), interpreter code that deletes, an rm of paths built from $): it is refused when its raw text holds both a
+// delete word and a hard-target word, and runs as written otherwise. Coarse on purpose (master review of 8bc5f4a: about
+// 25 more shapes ran, shell, $ and interpreter spellings alike): a harmless line holding both words is refused too.
+const DELETE_WORD = /(?<![\w-])(?:rm|rmdir|srm|shred|truncate|unlink\w*|rmtree|rmSync|rmdirSync|rm_rf|rm_r)(?![\w-])|\bremove\w*\s*\(|\bdelete\w*\s*\(|(?<![\w-])-delete\b|\bclean\s+-\w*f/
+const EDGE = String.raw`(?<=^|[\s'"\`(=,\[{])`
+const END = String.raw`(?=$|[\s'"\`);,\]}&|])`
+// Not followed by a named folder below it: "$PWD"/build/*, $(pwd)/dist and $HOME/proj name a folder under the root or
+// home, not it (a tail of .., a glob or nothing still counts).
+const UNDER = String.raw`(?!\s*[)\`]?\}?["']?\/+(?:\.?[\w-]|\.\.[\w-]))`
+const HARD_WORD = new RegExp([
+  // ~ after a space and = is bash's [[ a =~ b ]], not the home folder.
+  `${EDGE}\\/(?:\\*|\\.{1,2})?\\/?${END}`, `${EDGE}(?<!\\s=)~\\/?\\*?${END}`, String.raw`\$\{(?:HOME|OLDPWD|PWD)[^\w}][^}]*\}`,
+  String.raw`\$\{?(?:HOME|OLDPWD|PWD)\b\}?` + UNDER, String.raw`\b(?:pwd|rev-parse\s+--show-toplevel)\b` + UNDER,
+  String.raw`\b(?:dirname|realpath|homedir|expanduser)\b`, String.raw`\bPath\s*\.\s*home\b`,
+  String.raw`\b(?:environ|ENV|env)\s*(?:\.\s*get\s*\(|\[|\{|\.)\s*["']?HOME\b`, String.raw`\bgetenv\s*\(\s*["']HOME\b`,
+  // The cwd and home by other names, and . or .. as what a delete call or find works on (master review of 6350d2f).
+  String.raw`\b(?:getcwd|__dirname|abspath)\b`, String.raw`\b(?:process|Path)\s*\.\s*cwd\b`, String.raw`\bDir\s*\.\s*(?:home|pwd)\b`,
+  String.raw`\bgetent\s+passwd\b`, String.raw`\beval\s+echo\s+~`, String.raw`\bid\s+-un\b`, String.raw`\bfind\s+\.{1,2}\/?\s+(?:-delete\b|-exec(?:dir)?\s+\S*rm\b)|\bfind\s+\.{1,2}\/?\s*\|\s*xargs\b[^|;&]*\brm\b`,
+  String.raw`(?:rm\w*|unlink\w*|remove\w*|delete\w*)\s*\(\s*["']\.{1,2}\/?["']`,
+].join('|'))
+const SWITCH_STEM = /\b(?:safety|workers|setup-state|settings)\b/
+const tripwire = (text, top) => DELETE_WORD.test(text) && (HARD_WORD.test(text) || (SWITCH_STEM.test(text) && /\.json\b/.test(text)) ||
+  (!!top && new RegExp(`${EDGE}${top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\/?\\*?${END}`).test(text)))
+// Whether a line names a delete at all: the mod probes such a line again with the repo's top folder.
+export const holdsDeleteWord = text => DELETE_WORD.test(text)
+const TRIPWIRE_WHY = 'a line it cannot read exactly names a delete and /, ~, $HOME, the repo root or a switch file'
+// A command the guard cannot read exactly: a program built at run time (after any wrapper), or a shell given no plain
+// -c string, so it reads a pipe, a file, <(…) or a here-document.
+const unreadable = (c, whole) => {
+  const w = bare(c.w, whole).w
+  // A line of assignments alone (S=$TMPDIR/x) runs no program.
+  if (!w.length) return false
+  if ([c.w[0], w[0]].some(x => x?.dyn || x?.sub)) return true
+  if (!SHELLS.test(base(w[0]?.t ?? ''))) return false
+  const k = w.findIndex(x => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
+  return k < 0 || !w[k + 1] || w[k + 1].dyn || w[k + 1].sub
+}
+// An rm whose every path word is built from $ or `…`: not a quoted '$', a redirect target or a here-string (security
+// review: each ran a literal delete as written), and no plain path beside it, which would be deleted for good with it
+// (code review: rm -rf src $X | cat). The rm closest to the top is read, so (rm $X) counts as rm $X does.
+const builtRm = (seg) => {
+  const ps = shellWords(seg).filter(c => c.w[0]?.src === 'rm').sort((a, b) => a.depth - b.depth)[0]?.w.slice(1).filter(w => !/^-/.test(w.src)) ?? []
+  return ps.length > 0 && ps.every(w => w.dyn || w.sub)
+}
+// A word that names /, ~, $HOME or the repo root in any command of a shell string or body, nested ones too.
+const anyRootish = (text) => {
+  const vars = rootVars(text)
+  return shellWords(text).some(c => c.w.slice(1).some(w => rootish(w, vars)))
+}
 
 // The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan), less the patterns of
 // a case. shell-words reads each pattern after a |, a ;; or an opening ( as its own command, so a glob pattern read
@@ -250,6 +367,53 @@ const literalProgram = (c, x, whole) => {
 const JOIN = /[\])]\s*(?:\+|\.concat\()\s*[[(]/g
 const NAME_JOIN = /(?<![\w.$\])"'`])([A-Za-z_$][\w.$]*(?:\[[^\]]*\])?)\s*(?:\+|\.concat\()\s*[[(]/g
 
+// The text an echo or printf of plain words prints, else null (unreadable).
+const echoText = (d) => d && d.w.length && /^(echo|printf)$/.test(d.w[0].t) && !d.w.some(x => x.dyn)
+  ? d.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t)).map(x => x.t).join(' ')
+  : null
+// What a shell started without a -c string reads as its script (master review: $SHELL /dev/stdin <<<'rm -rf ~',
+// $SHELL <(echo …), $SHELL < <(echo …) and echo … | $SHELL ran): with no script word, or -, /dev/stdin or /dev/fd/0,
+// its here-document or here-string, a < <(…), or the command piped in; a <(…) given as the script. A <(…) or pipe is
+// read when it only echoes plain words, else null. A script file, or a shell fed nothing, is undefined.
+const fedScript = (c, w, whole) => {
+  const f = w.slice(1).find(x => x.dyn || !/^[-+]/.test(x.t))
+  if (f && !/^(-|\/dev\/stdin|\/dev\/fd\/0)$/.test(f.t)) return f.src.startsWith('<(') ? echoText(commands(f.src.slice(2, -1))[0]) : undefined
+  if (c.here) return hereBody(c)
+  const r = c.out.find(x => x.src.startsWith('<('))
+  if (r) return echoText(commands(r.src.slice(2, -1))[0])
+  if (/<\s*<\(/.test(c.raw ?? '')) {
+    const sub = commands(whole).find(d => d.depth === c.depth + 1 && d.start > c.start && d.end <= c.end &&
+      /<\s*<\(\s*$/.test(whole.slice(c.start, d.start)))
+    return sub ? echoText(sub) : null
+  }
+  if (!c.piped) return
+  const up = commands(whole).filter(d => d.depth === c.depth && d.end <= c.start).at(-1)
+  return up && /^\s*\|(?!\|)\s*$/.test(whole.slice(up.end, c.start)) ? echoText(up) : null
+}
+// What a shell reads, with or without -c: the -c string (after any option words, sh -c -- 'x'), else fedScript.
+// dashC is the -c word's index among the words after the program.
+const shellScript = (c, w, whole, dashC) => {
+  const sb = shellBody(w)
+  if (sb) return w.slice(w.indexOf(sb)).map(x => x.t).join(' ')
+  if (dashC >= 0) {
+    const rest = w.slice(dashC + 2)
+    const i = rest.findIndex(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t))
+    return i < 0 ? '' : rest.slice(i).map(x => x.t).join(' ')
+  }
+  return fedScript(c, w, whole)
+}
+// The delete program a bare $NAME holds when the line sets NAME to it anywhere (master review: X=rm; cd x; $X -rf src
+// ran, the commands between keeping literalProgram from reading it).
+const setToDelete = (x, whole) => {
+  const n = /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(x?.src ?? '')
+  if (!n) return
+  const name = n[1] ?? n[2]
+  for (const m of whole.matchAll(new RegExp(`(?:^|[\\s;&|({])${name}=("[^"]*"|'[^']*'|[^\\s;&|)]*)`, 'g'))) {
+    const words = m[1].replace(/["']/g, '').split(/\s+/).filter(Boolean)
+    if (/^(rm|unlink|shred|srm)$/.test(base(words[0] ?? ''))) return words
+  }
+}
+
 // What makes one simple command a delete, if anything.
 function form(c, whole, after = false) {
   const { w, wrapped, inner } = bare(c.w, whole, after)
@@ -257,18 +421,30 @@ function form(c, whole, after = false) {
   // A program word put together at run time is denied on any line; a bare $NAME only in a line that names a delete.
   // The xargs in front of this very command counts too when the command comes from a string (sh -c 'xargs -I% %').
   const repl = replaced(c.w)
-  if (composed(w[0], whole, c.raw) || (repl && w[0]?.t.includes(repl))) return COMPOSED
-  const lit = w[0]?.dyn && literalProgram(c, w[0], whole)
-  if (lit) return form({ ...c, w: [...lit, ...w.slice(1)] }, whole, wrapped)
-  const next = splitName(w[0]) && form({ ...c, w: w.slice(1) }, whole, true)
-  if (next) return next
   const name = base(w[0]?.t ?? '')
   const args = w.slice(1).map(x => x.t)
-  // A shell named by $ given a -c string ($SHELL -c '${Y}m -rf a') runs a built name in it like sh -c does.
   const dashC = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
-  if (w[0]?.dyn && dashC >= 0 && deleteForm(args.slice(dashC + 1).join(' '), whole) === COMPOSED) return COMPOSED
-  if (w[0]?.dyn && namesDelete(whole)) return BUILT_DOLLAR
   const body = hereBody(c)
+  const built = composed(w[0], whole, c.raw) || (repl && w[0]?.t.includes(repl))
+  // A program name built at run time given a -c string or a here-document ($SHELL -c '…', "$(which bash)" <<EOF) may be
+  // a shell, so the string or body is read as sh -c reads it (master review of the owner's 2026-11-19 change: $SHELL -c
+  // 'rm -rf ~' ran as written). A string that deletes nothing (psql's $P -c "DROP …") runs as any built name does.
+  // Fed by a pipe or <(…) it cannot read, it is refused only on a line that names a delete (cat q.sql | $P runs).
+  if (built || w[0]?.dyn) {
+    const text = shellScript(c, w, whole, dashC)
+    const r = typeof text === 'string' ? deleteForm(text, whole) : undefined
+    if (r && (r !== COMPOSED || anyRootish(text))) return 'a shell named at run time runs a string that deletes'
+    if (text === null && !w[0]?.glob && namesDelete(whole)) return 'a shell named at run time reads commands it cannot see'
+    if (r) return COMPOSED
+  }
+  if (built) return COMPOSED
+  const lit = w[0]?.dyn && literalProgram(c, w[0], whole)
+  if (lit) return form({ ...c, w: [...lit, ...w.slice(1)] }, whole, wrapped)
+  const held = w[0]?.dyn && setToDelete(w[0], whole)
+  if (held) return form({ ...c, w: [...held.map(t => ({ t, src: t, dyn: false })), ...w.slice(1)] }, whole, true)
+  const next = splitName(w[0]) && form({ ...c, w: w.slice(1) }, whole, true)
+  if (next) return next
+  if (w[0]?.dyn && namesDelete(whole)) return BUILT_DOLLAR
   // The inline code after -c, -e, -p …, unless a script file comes first (python3 tool.py -c "…", node map.mjs -p "…"):
   // its flags are the script's own, not code. A file right after a flag may be that flag's value (--require x.js), so
   // it does not count (2026-11-10: a property found `python3 tool.py -c "unlink ("` denied).
@@ -287,15 +463,20 @@ function form(c, whole, after = false) {
   if (SHELLS.test(name) || name === 'eval') {
     // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
     const file = args.some(a => !a.startsWith('-'))
-    // A built program name inside keeps its own reason and way out.
-    const relabel = (r, why) => (r === COMPOSED ? r : r ? why : undefined)
-    if (c.here && !file) return relabel(deleteForm(body, whole), 'a shell here-document that deletes')
+    // A built program name inside keeps its own reason and way out, unless the string names /, ~, $HOME or the repo root (code review:
+    // bash -c '$X -rf /' ran, the outer words being all the run-as-written check reads).
+    const relabel = (r, why, text) => (r === COMPOSED && !anyRootish(text) ? r : r ? why : undefined)
+    if (c.here && !file) return relabel(deleteForm(body, whole), 'a shell here-document that deletes', body)
     if (c.piped && !file) return 'a shell reading commands from a pipe'
     // More options after the -c move the string (bash -c -e 'x', sh -c -- 'x'): shellBody finds it, as the scans do (#345).
     // Where shellBody cannot place it (bash $OPTS -c 'x', bash --rcfile f -c 'x'), the words after the -c are read.
     const sb = shellBody(w)
+    // A script fed as /dev/stdin, by <(…) or < <(…) (master review: sh /dev/stdin <<<'rm -rf ~' ran).
+    const fed = name !== 'eval' && !sb && dashC < 0 ? fedScript(c, w, whole) : undefined
+    if (typeof fed === 'string') return relabel(deleteForm(fed, whole), 'a shell reading a script that deletes', fed)
     const from = name === 'eval' ? 0 : sb ? w.indexOf(sb) - 1 : dashC >= 0 ? dashC + 1 : -1
-    return from < 0 ? undefined : relabel(deleteForm(args.slice(from).join(' '), whole), `${name} runs a string that deletes`)
+    const text = from < 0 ? '' : args.slice(from).join(' ')
+    return from < 0 ? undefined : relabel(deleteForm(text, whole), `${name} runs a string that deletes`, text)
   }
   if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
   if (INTERP.test(name)) {
@@ -405,6 +586,28 @@ function form(c, whole, after = false) {
     // A here-document's text is read like inline code (owner decision 2026-11-02: one that only reads
     // runs); code from a pipe cannot be read, so it is denied.
     // A bare - reads the here-document even after a flag read as inline code (node -r ./setup.js -).
+    // An unquoted here-document's $( ) and `…` run in the shell before the interpreter reads the text: a delete there is
+    // the shell's, still read when the interpreter's own deletes run as written (owner 2026-11-19).
+    if (c.here && !hereQuoted(c.raw)) {
+      // From each $( or ` to the end of the text, read as shell: a regex cannot find where a substitution ends (security
+      // review: a case arm's ), an escaped \), nested backticks and a COMPOSED first command each hid an rm after it).
+      // A `…` ends at the next unescaped backtick (its \` are nested ones); an escaped \$( or \` is text (code review: a
+      // closing backtick read as an opening one, and \$(, each denied read-only code).
+      const b = c.body
+      const subs = []
+      for (let i = 0; i < b.length; i++) {
+        if (b[i] === '\\') i++
+        else if (b.startsWith('$(', i)) subs.push(b.slice(i + 2))
+        else if (b[i] === '`') {
+          let j = i + 1
+          while (j < b.length && b[j] !== '`') j += b[j] === '\\' ? 2 : 1
+          subs.push(b.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'))
+          i = j
+        }
+      }
+      if (subs.some(s => deleteForm(s, whole)))
+        return 'a substitution in a here-document that deletes'
+    }
     if (c.here && (fromStdin || (!src && script < 0)) && deletes(body)) return `a ${name} here-document that deletes`
     if (!src && c.here && (fromStdin || script < 0)) return undefined
     if (!src && c.piped && (fromStdin || args.every(a => a.startsWith('-')))) return `${name} reading code from a pipe`
@@ -450,7 +653,9 @@ const readsDelete = (seg, whole = seg) => commands(seg).map(c => form(c, whole))
 // counts, as before; only a name inside a longer field no longer does (2026-11-10: "--destination 'the rm-trash
 // guard …'" was denied, since any \brm\b in the line counted).
 const FIELD_NAME = /^(rm|unlink|shred|srm)$/
-const textDeletes = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || readsDelete(t)
+// A text with no letter, glob character, \ or $ ({1..3}, 0:5) can name no program; read as a command, its brace word
+// counted as a built name and failed closed (guard replay: printf '%s' {1..3} | $g, with g="bash ./guard.sh text").
+const textDeletes = t => /[A-Za-z*?[\\$]/.test(t) && (t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || readsDelete(t))
 // A word holding $: a name right after a $ part (${X}rm, $1rm, "$M"unlink, which runs unlink when M is empty) or
 // inside ${…} (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
 // The word's text has lost its quotes and its $( ), ` ` and $'…' parts, so a bare $NAME that ends in a delete's
@@ -540,7 +745,7 @@ function exempt(word) {
 // One simple `rm [flags] paths` as a shell script: a new folder in the Trash for this call, every
 // user path moved there (mv -n, never over another entry), disposable ones removed after their
 // real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
-function rewrite(seg, trash, stamp, top) {
+function rewrite(seg, trash, stamp, top, whole = seg) {
   // Words as the shell splits them, each kept as its source text: "my dir"/x is one word, not "my dir" and /x.
   // The top-level command only: a substitution in a path is listed first, at depth 1.
   const words = shellWords(seg).find(c => c.depth === 0)?.w ?? []
@@ -580,7 +785,14 @@ function rewrite(seg, trash, stamp, top) {
     // repo root, or the home folder or the session's repo or a folder holding either (far, below).
     if (p.dyn || p.sub) {
       // ${NAME} is no brace list (code review: rm ${BUILD_DIR} was refused as a glob).
-      if (p.glob || (p.br && /[{}]/.test(p.src.replace(/\$\{[A-Za-z_]\w*\}/g, '')))) return denied('paths built from $ or `...` with a glob')
+      // One with a glob is not moved: the rm runs as written (owner, 2026-11-19), unless it names a catastrophic target.
+      // A plain path next to it would be deleted for good with it, so that rm is still denied (code review).
+      if (p.glob || (p.br && /[{}]/.test(p.src.replace(/\$\{[A-Za-z_]\w*\}/g, '')))) {
+        if (catastrophic(seg, whole, top)) return denied(CATASTROPHIC_WHY)
+        // Its glob is read when it runs, so the tripwire answers for it ("$(realpath ~)"/*, $OLDPWD/*: master review of 8bc5f4a).
+        if (tripwire(whole, top)) return denied(TRIPWIRE_WHY)
+        return paths.every(q => q.dyn || q.sub) ? {} : denied('paths built from $ or `...` with a glob')
+      }
       built.push(p.src)
       continue
     }
@@ -612,8 +824,17 @@ export function trashCommand(command, trash, stamp, top) {
   let changed = false
   for (const c of commands(command)) {
     const found = form(c, command)
-    if (!found) continue
-    if (found === COMPOSED) return composedDenied
+    const before = command.slice(0, c.start)
+    if (!found) {
+      if (builtWipe(c.raw, command, top, before)) return denied(CATASTROPHIC_WHY)
+      if (unreadable(c, command) && tripwire(command, top)) return denied(TRIPWIRE_WHY)
+      continue
+    }
+    if (RUNS_AS_WRITTEN(found)) {
+      if (catastrophic(c.raw, command, top) || builtWipe(c.raw, command, top, before)) return denied(CATASTROPHIC_WHY)
+      if (tripwire(command, top)) return denied(TRIPWIRE_WHY)
+      continue
+    }
     // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
     // one redirect taken is a trailing 2>/dev/null, kept on the rewritten subshell (2026-11-03: a
     // worker's `rm -r dir 2>/dev/null` was denied as shell syntax).
@@ -621,8 +842,16 @@ export function trashCommand(command, trash, stamp, top) {
     const raw = quiet ? c.raw.replace(QUIET, '') : c.raw
     const plain = c.depth === 0 && !c.piped && !c.here && (quiet || !c.out.length) && !/^\s*\|(?!\|)/.test(command.slice(c.end))
     const rm = /^\s*rm\s/.test(raw)
-    if (!plain || !rm || SHELL_CHARS.test(raw.replace(EXPANSION, '_'))) return denied(rm && /\$|`/.test(raw) ? 'paths built from $ or `...`' : found)
-    const r = rewrite(raw, trash, stamp, top)
+    if (!plain || !rm || SHELL_CHARS.test(raw.replace(EXPANSION, '_'))) {
+      // An rm whose paths are built from $ or `…` runs as written, unless it names a catastrophic target.
+      if (rm && catastrophic(raw, command, top)) return denied(CATASTROPHIC_WHY)
+      if (rm && builtRm(raw)) {
+        if (tripwire(command, top)) return denied(TRIPWIRE_WHY)
+        continue
+      }
+      return denied(found)
+    }
+    const r = rewrite(raw, trash, stamp, top, command)
     if (r.deny) return r
     if (!r.command) continue
     out += command.slice(last, c.start) + r.command + (quiet ? ' 2>/dev/null' : '')

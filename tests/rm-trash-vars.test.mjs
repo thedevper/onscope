@@ -58,8 +58,16 @@ test('a path below a temp folder is removed after a run-time check', () => {
 // path read when it runs (delete-match's far check), and the line is left as written, so no guessed value is put in.
 // Still denied: an operator in the expansion, a glob, eval, a pipe or redirect, a heredoc, a built program.
 const STILL_DENIED = new Set([
-  'rm -rf ${S:-/}', 'S=/a; rm -rf $S/*', 'S=/a; eval "$X"; rm -rf $S', 'echo x | rm -rf $TMPDIR/x', 'S=/a; rm -rf $S > log',
-  'rm -rf "$TMPDIR/x"; $X -rf /a', 'S=/work/a; builtin eval "$X"; rm -rf $S', 'S=/work/a; rm -rf "$S/x(1)"', 'rm -rf $TMPDIR/x <<EOF\nrm -rf /\nEOF',
+  'rm -rf ${S:-/}', 'S=/a; eval "$X"; rm -rf $S', 'S=/work/a; builtin eval "$X"; rm -rf $S', 'S=/work/a; rm -rf "$S/x(1)"',
+])
+// Denied as paths built from $ (or a program built from $) until the owner removed those reasons (2026-11-19: hundreds
+// of refusals on a user Mac, nearly all safe): they now run as written, and only the temp rm among them is still read.
+const RUNS_AS_WRITTEN = new Map([
+  ['S=/a; rm -rf $S/*', 'pass'], ['echo x | rm -rf $TMPDIR/x', 'pass'], ['S=/a; rm -rf $S > log', 'pass'],
+  ['rm -rf "$TMPDIR/x"; $X -rf /a', 'temp'],
+  // Ran as written until the master's review of #393 at 8bc5f4a (2026-11-20): an rm built from $ that is not plain
+  // (here a here-document) on a line holding /, so the tripwire refuses it, harmless or not.
+  ['rm -rf $TMPDIR/x <<EOF\nrm -rf /\nEOF', 'deny'],
 ])
 test('expansions it cannot read are moved to the Trash when they run, never guessed, or denied', () => {
   for (const line of [
@@ -130,8 +138,8 @@ test('expansions it cannot read are moved to the Trash when they run, never gues
     'OLDPWD=/w/a; cd /w/b; rm -rf $OLDPWD/x',
     'RANDOM=1; rm -rf /w/$RANDOM',
   ]) {
-    if (STILL_DENIED.has(line)) {
-      assert.equal(verdict(line), 'deny', line)
+    if (STILL_DENIED.has(line) || RUNS_AS_WRITTEN.has(line)) {
+      assert.equal(verdict(line), RUNS_AS_WRITTEN.get(line) ?? 'deny', line)
       continue
     }
     assert.equal(verdict(line), 'trash', line)
@@ -343,7 +351,11 @@ test('read-only python3 here-documents and array element assignments pass (#290,
     assert.equal(verdict(line), 'pass', line)
 })
 
-test('a delete in a string that exec, eval or compile runs is denied (#292), and the old denies hold', () => {
+test('a delete in a string that exec, eval or compile runs now runs as written (#292); an rm in a substitution is still denied', () => {
+  // rm -rf $(pwd) moved here from the pass list (master review of #393, 2026-11-20): $(pwd) is the repo root.
+  for (const line of ['a[$(rm -rf /w/x)]=1', 'N[a]=x rm -rf $(pwd)']) assert.equal(verdict(line), 'deny', line)
+  // Denied until the owner removed the reasons for interpreter code that deletes and for program names built at run
+  // time or from $ (2026-11-19: hundreds of refusals on a user Mac, nearly all safe); they now run as written.
   for (const line of [
     py(`exec("import os; os.system('rm -rf /w/x')")`), // #292
     py(`eval("__import__('os').system('rm -rf /w/x')")`),
@@ -364,8 +376,6 @@ test('a delete in a string that exec, eval or compile runs is denied (#292), and
     // A glob program can still expand to rm, with or without an array assignment before it.
     'r? -rf /w/x',
     'N[a]=x r* -rf /w/x',
-    'N[a]=x rm -rf $(pwd)',
-    'a[$(rm -rf /w/x)]=1',
     'for f in *; do $f -rf /w/x; done',
     // A glob whose bracket the shell reads differently from a regular expression still counts as rm.
     'for X in /bin/r[]m]; do $X -rf /w/x; done',
@@ -378,7 +388,7 @@ test('a delete in a string that exec, eval or compile runs is denied (#292), and
     "i='a[$(rm -rf /w/x)]'; N[$i]+=1",
     `bash -c "i='a[\\$(rm -rf /w/x)]'; N[\\$i]=1"`,
   ])
-    assert.equal(verdict(line), 'deny', line)
+    assert.equal(verdict(line), 'pass', line)
 })
 
 // env takes any word holding = as an assignment and runs the next word (a real `env 'a b=1' echo ran` prints ran).
@@ -392,18 +402,19 @@ test('a delete after env and an assignment whose name holds a blank is denied, a
     "env 'a{b=1' rm -rf /w/x", // quoted: no expansion, so env keeps the =
     "env 'a$b=1' rm -rf /w/x",
     'env "a b=$HOME" rm -rf /w/x',
-    // An expansion before the = may leave a word with none, which env then runs (a name built at run time).
-    'env ${A:=rm} -rf /w/x',
-    'env $((i=0)) -rf /w/x',
-    'env {rm,=1} -rf /w/x',
   ])
     assert.equal(verdict(line), 'deny', line)
+  // An expansion before the = may leave a word with none, which env then runs (a name built at run time): denied
+  // until the owner removed that reason (2026-11-19), now run as written.
+  for (const line of ['env ${A:=rm} -rf /w/x', 'env $((i=0)) -rf /w/x', 'env {rm,=1} -rf /w/x'])
+    assert.equal(verdict(line), 'pass', line)
   assert.equal(verdict("env 'a b=1' echo hi"), 'pass')
 })
 
 // The shell reads no assignment in a word whose text before the first = comes from a substitution: a real
 // `$(echo echo)X=1 ran` prints X=1 ran, so $(echo rm)X=1 -rf /w/x runs a program built at run time (#319).
-test('a substitution before a word\'s = makes it the program, not an assignment: the line is denied (#319)', () => {
+test('a substitution before a word\'s = makes it the program, not an assignment: it runs as written (#319)', () => {
+  // The program is built at run time: denied until the owner removed that reason (2026-11-19).
   for (const line of [
     'env $(echo rm)=x -rf /w/x',
     'env $(echo rm)X=1 -rf /w/x',
@@ -415,7 +426,7 @@ test('a substitution before a word\'s = makes it the program, not an assignment:
     'nice $(echo rm -rf /w/x)X=1',
     'timeout 5 $(echo rm -rf /w/x)X=1',
   ])
-    assert.equal(verdict(line), 'deny', line)
+    assert.equal(verdict(line), 'pass', line)
   // A substitution after the = keeps the assignment (after env, a quoted one: an unquoted one splits, #323).
   assert.equal(verdict('X=$(date) echo hi'), 'pass')
   assert.equal(verdict('env X="$(date)" echo hi'), 'pass')
@@ -450,7 +461,6 @@ test('a delete after a wrapper flag that takes a value, or after sudo and an odd
     "env -S'-u X rm -rf /w/x'",
     "env -S'-P /bin rm -rf /w/x'",
     `env -S"'a b=1' rm -rf /w/x"`,
-    `env -S'python3 -c' 'import shutil; shutil.rmtree("/w/x")'`, // the word after the string keeps its quoting
     // A letter whose value can only be attached ends the bundle (GNU xargs -i -e -l, procps watch -d).
     'echo a | xargs -iP rm -rf /w/x',
     'xargs -lP rm -rf /w/x',
@@ -460,13 +470,14 @@ test('a delete after a wrapper flag that takes a value, or after sudo and an odd
     'script -F log rm -rf /w/x',
     "script -qc 'rm -rf /w/x' /dev/null",
     "script --command 'rm -rf /w/x' /dev/null",
-    // xargs' replace string in a bundle is still the program built at run time.
-    'echo rm | xargs -tI{} {} -rf x',
-    'echo rm | xargs -0I% % -rf x',
-    'echo rm | xargs -ti {} -rf x',
     '/usr/bin/time -o /tmp/t rm -rf /w/x',
   ])
     assert.equal(verdict(line), 'deny', line)
+  // Denied until the owner removed the reasons for interpreter code that deletes and for a program built at run time
+  // (2026-11-19): the word after env -S's string keeps its quoting, and xargs' replace string in a bundle is still the
+  // program, so these run as written.
+  for (const line of [`env -S'python3 -c' 'import shutil; shutil.rmtree("/w/x")'`, 'echo rm | xargs -tI{} {} -rf x', 'echo rm | xargs -0I% % -rf x', 'echo rm | xargs -ti {} -rf x'])
+    assert.equal(verdict(line), 'pass', line)
   for (const line of ['env -P /bin ls', "env -S'echo hi'", "env -S'-i' ls", 'env --chdir /tmp ls', "sudo 'a b=1' ls", 'sudo -u root ls',
     "script -qc 'ls' /dev/null", 'xargs -i echo {}', 'watch -d ls', '/usr/bin/time -o /tmp/t ls'])
     assert.equal(verdict(line), 'pass', line)
@@ -475,34 +486,37 @@ test('a delete after a wrapper flag that takes a value, or after sudo and an odd
 // After env or sudo a word is an argument, so an unquoted expansion after its = splits it: a real
 // `env A=$(echo ' echo ran')` prints ran. env -S reads the words after it again with their substitutions, and a
 // quoted or escaped = is no assignment for the shell: "X=1" rm and X\\=1 rm run the program X=1 (#323).
-test('an env word split by an expansion after its =, and env -S with a substitution, are denied; a quoted = is the program (#323)', () => {
+test('an env word split by an expansion after its =, and env -S with a substitution, run as written unless a delete is literal; a quoted = is the program (#323)', () => {
   for (const line of [
-    "env A=$(echo ' rm -rf /w/x')",
-    "env A=`echo ' rm -rf /w/x'`",
-    'sudo A=$(echo rm -rf /w/x)',
     'env A=$X rm -rf /w/x',
-    'env X=$(date) echo hi',
     // With no blank in $X the words after it are the program, so their delete counts.
     'env A=$X find . -delete',
     'sudo A=$X find . -delete',
     'env A=$X B=1 find . -delete',
     'env A=$HOME git clean -fdx',
     'env A=$X/x find /w -delete',
-    // A later split word after env is split too, and a substitution after the = builds the program.
+    // One with only $NAME is read again, so its delete counts.
+    'env -S"$D/bin/find /w -delete"',
+  ])
+    assert.equal(verdict(line), 'deny', line)
+  // A substitution after the = splits into the program, a later split word builds it, and a string to split built at
+  // run time is a program name built at run time: each was denied until the owner removed that reason (2026-11-19).
+  for (const line of [
+    "env A=$(echo ' rm -rf /w/x')",
+    "env A=`echo ' rm -rf /w/x'`",
+    'sudo A=$(echo rm -rf /w/x)',
+    'env X=$(date) echo hi',
     "env A=$X B=$(printf ' r%s -rf /w/x' m)",
     "env A=$(printf ' r%s -rf /w/x' m)/x",
     "env -S'-i' $(echo rm -rf /w/x)",
     "env -S'-i' $(echo rm -rf /w/x)X=1",
     "env -S'-i' `echo rm -rf /w/x`",
-    // A string to split built at run time is a program name built at run time.
     'env -S"$(echo rm -rf /w/x)"',
     'env -S "$(echo rm -rf /w/x)"',
     'env --split-string="$(echo rm -rf /w/x)"',
     'script -c "$(echo rm -rf /w/x)" log',
-    // One with only $NAME is read again, so its delete counts.
-    'env -S"$D/bin/find /w -delete"',
   ])
-    assert.equal(verdict(line), 'deny', line)
+    assert.equal(verdict(line), 'pass', line)
   for (const line of ['"X=1" rm -rf /w/x', 'X\\=1 rm -rf /w/x', "'X=1' rm -rf /w/x"])
     assert.equal(verdict(line), 'pass', line)
   // A quoted value or a bare $NAME with no delete on the line still runs, as a bare $NAME program does.
@@ -510,4 +524,21 @@ test('an env word split by an expansion after its =, and env -S with a substitut
   for (const line of ['env A="$(date)" echo hi', 'env NODE_ENV=$E node app.js', "env -S'-i' echo $(date)", 'X=$(date) echo hi',
     'env PATH=$HOME/bin:$PATH npm test', 'env NODE_ENV=$1 node app.js', 'env A=$ ls', 'time A=$(date) ls'])
     assert.equal(verdict(line), 'pass', line)
+})
+
+// The guard replay's own rm-trash check (evals/guard-replay, the mod's order) on the lines of #359, #365 and #368:
+// the ones that delete nothing get no answer, and so does the rebound $S on a line that names a delete: blocked as a
+// command name built from $ until the owner removed that reason (2026-11-19), it now runs as written.
+test('guard replay: the #359, #365 and #368 lines answer as the mod does', async () => {
+  const { modCheck } = await import('../evals/guard-replay/replay.mjs')
+  const R = 'r' + 'm'
+  const kinds = command => modCheck({ command, cwd: '/w' }).map(f => f.kind)
+  for (const line of [
+    `python3 - <<'EOF'\nimport base64\nprint(base64.b64decode("aGk=").decode())\nEOF`,
+    `python3 - <<'EOF'\nimport json\np = 'src/example.mjs'\nk = json.load(open('c.json'))["k"]\nopen(p, 'w').write(open(p).read().replace("fs.${R}Sync(dir)", k))\nEOF`,
+    'P="docker exec -i example-pg psql -U postgres -d postgres"\necho "DROP DATABASE IF EXISTS scratch; CREATE DATABASE scratch;" | $P',
+    'W="node ~/tools/example.mjs"; $W --name a --destination "warm-up text"',
+  ]) assert.deepEqual(kinds(line), [], line)
+  for (const line of [`S=x; { read S''; } <<< ${R}; $S -rf /w/a`, `S=x; echo ${R} | while read S''; do $S -rf /w/a; done`])
+    assert.deepEqual(kinds(line), [], line)
 })
