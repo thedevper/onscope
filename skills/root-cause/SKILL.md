@@ -34,6 +34,7 @@ A test that passes sometimes depends on something other than the code it guards.
 
 ## 5. Test first, then fix
 - Turn the confirming probe into a regression test that fails on the current code for the stated reason. Run it and keep the failing output. If it passes before the fix, it does not test the cause: back to step 2.
+- A guard, matcher or filter that let a bad input through: the test keeps one case per shape of that input, not only the reported line, and a look-alike that must pass. For a shell command: another option first, on its own line after another command and after a backslash-newline, wrapped (after `&&` or `;`, inside `sh -c`), with quoted words (more in the review lens's `guards`).
 - No seam a test can reach (only a special case for the test's input or a reach into internals would make it fail): that is the finding, never a reason to bend the test (rule 3). Report `Test: no seam: <why>` and card the seam.
 - Fix the cause with the smallest change that removes it (rule 6a). The test passes, the step 1 loop is green; run the related suite. `grep -rn 'DEBUG-<tag>'` over each place you added one (the repo, an installed library) finds nothing before you report.
 - Size needs no asking: inside your scope and destination the fix goes ahead however many files it touches. A cause outside your scope becomes a card with the evidence (rules 6, 11).
