@@ -2604,9 +2604,9 @@ export const register: Register = on => {
     const quotaBox = box('quota', [<Text key="quota-title" color={P.dim}>QUOTA</Text>, ...meters])
     const countersBox = box('counters', (
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
-        {counter('ว่าง', count('ว่าง'), P.dim)}
-        {counter('ทำงาน', count('ทำงาน'), P.ok)}
         {counter('รอคุณ', count('รอคุณ') + asked.filter(q => !q.review && !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+        {counter('ทำงาน', count('ทำงาน'), P.ok)}
+        {counter('ว่าง', count('ว่าง'), P.dim)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
         <Box key="count-parked" flexDirection="column">
           <Button key="parked" plain hotkey="p" onPress={() => { showParked = !showParked; $.ui.invalidate('ui.render') }}><Text color={P.dim}>{showParked ? 'พักไว้ ▴' : 'พักไว้ ▾'}</Text></Button>
@@ -2904,9 +2904,10 @@ export const register: Register = on => {
 
     let body
     if (view === 'b') {
-      // Columns: ว่าง first, then ทำงาน (owner 2026-11-03); questions are already in the รอคุณ box above.
+      // Columns: รอคุณ first, then ทำงาน, then ว่าง, เสร็จ last (owner 2026-11-19, replacing ว่าง, ทำงาน of 2026-11-03);
+      // the questions themselves are in the รอคุณ box above.
       // An empty column is not drawn.
-      const cols4: [string, (r: Row) => boolean][] = ['ว่าง', 'ทำงาน', 'รอคุณ', 'เสร็จ'].map(col => [col, (r: Row) => lane(r) === col])
+      const cols4: [string, (r: Row) => boolean][] = ['รอคุณ', 'ทำงาน', 'ว่าง', 'เสร็จ'].map(col => [col, (r: Row) => lane(r) === col])
       body = (
         <Box flexDirection="row" gap={1} flexWrap="wrap">
           {cols4.map(([col, test]) => {
