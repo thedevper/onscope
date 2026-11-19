@@ -411,7 +411,8 @@ test('thread keeps every repeated --decision/--blocker/--note/--park/--waiting i
   // The refusal covers every command, not only thread.
   assert.match(map(['propose', 'shop-demo', '--session', 'a', '--session', 'b'], '[]').stderr, /^map: --session was given more than once/);
   // A repeated switch is no lost value; an unknown flag or a flag with no value is refused in one line.
-  assert.equal(map(['domains', '--yes', '--yes']).code, 0);
+  // (answer takes --yes; domains takes no option since #360, so it refuses --yes.)
+  assert.equal(map(['answer', 'shop-demo', '--yes', '--yes']).code, 0);
   for (const args of [['domains', '--bogus'], ['thread', 'shop-demo', 'refund-flow', '--decision']]) {
     const res = map(args);
     assert.equal(res.code, 1);
@@ -744,6 +745,94 @@ test('every command that takes positionals refuses extra ones with its usage lin
   assert.equal(execFileSync('find', [data], { encoding: 'utf8' }), before, 'nothing written');
   // search, asked and answer take any number of words or ids: an extra one is no error.
   assert.equal(map(['search', 'shop-demo', 'two', 'words']).code, 0);
+});
+
+test('--help prints a command\'s arguments and options and writes nothing (#360)', () => {
+  const { data, map, ok } = setup();
+  ok(['init', 'shop-demo']);
+  const before = execFileSync('find', [data], { encoding: 'utf8' });
+  for (const args of [['thread', '--help'], ['thread', 'shop-demo', 'promo', '-h', '--next', 'x'], ['help', 'thread']]) {
+    const out = ok(args);
+    assert.match(out, /usage: map\.mjs thread <domain> <name>/, args.join(' '));
+    for (const flag of ['--session <id>', '--status in-progress\\|waiting\\|done\\|parked', '--waiting', '--take']) assert.match(out, new RegExp(`^  ${flag}`, 'm'), `${args.join(' ')}: ${flag}`);
+  }
+  assert.match(ok(['domains', '--help']), /takes no options/);
+  // No command: every command's usage line, and how to get one command's options.
+  const all = ok(['--help']);
+  for (const c of ['domains', 'init', 'thread', 'park', 'search', 'asked', 'answer']) assert.match(all, new RegExp(`^  map\\.mjs ${c}\\b`, 'm'), c);
+  assert.match(all, /map\.mjs <command> --help/);
+  assert.equal(execFileSync('find', [data], { encoding: 'utf8' }), before, 'nothing written');
+});
+
+test('an option the command does not take is refused by name, with the command\'s options, and nothing is written (#360)', () => {
+  const { data, map, ok } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'promo', '--session', 's1', '--next', 'a']);
+  const before = execFileSync('find', [data], { encoding: 'utf8' });
+  // --domain is a park option: thread took it and dropped it, saving the write as if it were not there.
+  let res = map(['thread', 'shop-demo', 'promo', '--domain', 'shop-demo', '--session', 's1', '--next', 'b']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /^map: thread takes no --domain \(the domain is its first argument: thread <domain> <name>\); its options: --session, /);
+  assert.equal(res.stderr.trim().split('\n').length, 1);
+  // An option no command takes: the same refusal, not node's "To specify a positional argument…" text.
+  res = map(['overview', 'shop-demo', '--verbose']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /^map: overview takes no --verbose; it takes no options/);
+  assert.doesNotMatch(res.stderr, /positional argument/);
+  res = map(['answer', 'shop-demo', 'x', '--session', 's1']);
+  assert.match(res.stderr, /answer takes no --session; its options: --yes, --no/);
+  // park takes the thread flags only with --thread (it drops them and says so); without it they would be lost unsaid.
+  res = map(['park', 'an idea', '--domain', 'shop-demo', '--next', 'x']);
+  assert.match(res.stderr, /^map: park takes no --next; its options: --domain, --thread, /);
+  // A short flag is named as given; a flag's value is never taken for the command; --help still helps.
+  assert.match(map(['overview', 'shop-demo', '-x']).stderr, /^map: overview takes no -x;/);
+  assert.match(map(['--session', 's1', 'thread', 'shop-demo', 'promo', '--bogus']).stderr, /^map: thread takes no --bogus; its options: --session, /);
+  assert.match(ok(['thread', '--help', '--bogus']), /usage: map\.mjs thread <domain> <name>/);
+  // A flag with no value says where the value goes, with the command's usage.
+  res = map(['thread', 'shop-demo', 'promo', '--session']);
+  assert.match(res.stderr, /^map: Option '--session <value>' argument missing: put the value right after the flag, quoted \(usage: map\.mjs thread /);
+  // A name from Object.prototype is no command.
+  assert.match(map(['toString']).stderr, /^map: usage:/);
+  assert.equal(execFileSync('find', [data], { encoding: 'utf8' }), before, 'nothing written');
+});
+
+test('thread with the thread name where the domain goes says the order, never to init it (#360)', () => {
+  const { data, map, ok } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'promo', '--session', 's1', '--next', 'a']);
+  const res = map(['thread', 'promo', 'shop-demo', '--session', 's1', '--status', 'done']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /no domain "promo", but promo is a thread in shop-demo: the order is thread <domain> <name>, as in map\.mjs thread shop-demo promo/);
+  assert.doesNotMatch(res.stderr, /init/);
+  assert.equal(existsSync(join(data, 'domains', 'promo')), false);
+  // A name that is no thread anywhere still points to init.
+  assert.match(map(['overview', 'nowhere']).stderr, /create it with: map\.mjs init nowhere/);
+  // park takes both names in flags: the hint says which flag takes which.
+  assert.match(map(['park', 'an idea', '--domain', 'promo', '--thread', 'shop-demo']).stderr, /--domain takes the domain and --thread the thread, as in --domain shop-demo --thread promo/);
+});
+
+test('bad --status names the allowed values (#364)', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'promo', '--session', 's1', '--next', 'a']);
+  const before = readFileSync(dom('threads', 'promo.md'), 'utf8');
+  const res = map(['thread', 'shop-demo', 'promo', '--session', 's1', '--status', 'review']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /bad --status "review": use in-progress, waiting, done or parked/);
+  assert.equal(readFileSync(dom('threads', 'promo.md'), 'utf8'), before, 'nothing written');
+});
+
+test('an owned thread edited with no --session says to pass --session (#367)', () => {
+  const { map, ok } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'promo', '--session', 's1', '--next', 'a']);
+  let res = map(['thread', 'shop-demo', 'promo', '--park', 'card']);
+  assert.notEqual(res.code, 0);
+  assert.match(res.stderr, /thread promo is owned by session s1, and this call has no --session: if that is your session, run it again with --session <your session id>/);
+  // With another session's id the hint stays the note-or-own-thread one.
+  res = map(['thread', 'shop-demo', 'promo', '--session', 's2', '--park', 'card']);
+  assert.match(res.stderr, /owned by session s1; add a --note/);
+  assert.doesNotMatch(res.stderr, /no --session/);
 });
 
 test('bind moves only this session\'s journal, not one whose slug ends the same (M3 sweep)', () => {

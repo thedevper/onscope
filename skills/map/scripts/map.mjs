@@ -27,12 +27,23 @@ const parsed = (() => {
         ...ONE.map((k) => [k, { type: 'string' }]),
         ...MANY.map((k) => [k, { type: 'string', multiple: true }]),
         ...['yes', 'no', 'take'].map((k) => [k, { type: 'boolean' }]),
+        ['help', { type: 'boolean', short: 'h' }],
       ]),
     });
   } catch (err) {
-    // An unknown flag or one with no value: one line, like every other refusal, not a stack trace.
-    console.error(`map: ${err.message}`);
-    process.exit(1);
+    // An unknown flag or one with no value: one line, like every other refusal, not a stack trace (said below, once
+    // the command's forms are defined). An unknown one is named with the command's own options: node's text points
+    // to a `--` positional, the wrong fix.
+    // The command is the first word that is not a flag's value; --help still prints help.
+    const argv = process.argv.slice(2);
+    const valued = (a) => a?.startsWith('--') && [...ONE, ...MANY].includes(a.slice(2));
+    const flag = err.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' && /'(-+[^']*)'/.exec(err.message)?.[1];
+    return {
+      values: { help: argv.some((a) => a === '--help' || a === '-h') },
+      positionals: [argv.find((a, i) => !a.startsWith('-') && !valued(argv[i - 1]))],
+      tokens: [],
+      bad: flag ? { flag } : { msg: err.message },
+    };
   }
 })();
 const { values: o, positionals: [cmd, ...pos] } = parsed;
@@ -56,7 +67,12 @@ const passed = (check) => !!check && !/^unchecked\b/i.test(check) && !/(?<!\bpas
 const val = (raw, what) => S.oneLine(raw, 500) || fail(`${what} is empty or holds credential/<private> text; not saved`);
 const domain = (d = pos[0]) => {
   S.checkName(d, 'domain');
-  if (!existsSync(join(S.domainDir(d), 'domain.md'))) fail(`no domain "${d}"; create it with: map.mjs init ${d}`);
+  if (!existsSync(join(S.domainDir(d), 'domain.md'))) {
+    // A thread's name where the domain goes (#360): init would make a domain of it, the wrong fix.
+    const of = S.listDomains().filter((x) => existsSync(join(S.domainDir(x), 'threads', `${d}.md`)));
+    if (of.length) fail(`no domain "${d}", but ${d} is a thread in ${of.join(', ')}: ${cmd === 'thread' ? `the order is thread <domain> <name>, as in map.mjs thread ${of[0]} ${d}` : cmd === 'park' ? `--domain takes the domain and --thread the thread, as in --domain ${of[0]} --thread ${d}` : `the order is domain first (usage: map.mjs ${FORMS[cmd][1]})`}`);
+    fail(`no domain "${d}"; create it with: map.mjs init ${d}`);
+  }
   return d;
 };
 
@@ -190,7 +206,8 @@ const cmds = {
       const edits = EDITS.filter((k) => o[k] !== undefined);
       const way = `add a --note, or start on your own thread (map.mjs thread ${d} <new-name>)`;
       if (owner && owner !== me && !o.take) {
-        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}; ${way}`);
+        // With no --session the caller may be the owner that left the flag out (#367): say that first.
+        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}${me ? `; ${way}` : `, and this call has no --session: if that is your session, run it again with --session <your session id>; else ${way}`}`);
       } else if (o.take || !owner) {
         if (o.take && !me) fail('--take needs --session');
         if (owner && owner !== me) {
@@ -226,7 +243,7 @@ const cmds = {
         });
       }
       if (o.park !== undefined) t = section(t, 'Parked', o.park.map((x) => `- ${val(x, 'parked idea')}`), true);
-      if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
+      if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail(`bad --status ${JSON.stringify(S.oneLine(o.status, 40))}: use in-progress, waiting, done or parked. Nothing was written.`));
       // A question with its choices (rules/rules.md rule 6, Thinking partner: the question at most 200 characters, each choice at most 60):
       // the owner answers from the pane alone, so it is kept whole up to 1200 characters (300 cut a live
       // question's choices off, 2026-11-02).
@@ -556,29 +573,89 @@ async function stdinText() {
   return s;
 }
 
-// Each command's positionals and the form it takes; one past the count is refused before anything runs, never
-// dropped ('park onscope "<text>"' saved 'onscope' as the idea and lost the text, 2026-11-17). search, asked and
-// answer take any number of words or ids and are not listed.
+// Each command's positionals, the form it takes and the options it takes. One positional past the count is refused
+// before anything runs, never dropped ('park onscope "<text>"' saved 'onscope' as the idea and lost the text,
+// 2026-11-17); search, asked and answer take any number of words or ids. An option another command takes is
+// refused too, never ignored ('thread <name> --domain <domain>' read the name as the domain, #360).
+const THREAD_OPTS = ['session', ...EDITS, 'note', 'take'];
 const FORMS = {
-  domains: [0, 'domains'],
-  init: [1, 'init <domain> [--kind tech|non-tech] [--folder <path>] [--alias <name>]'],
-  unbind: [1, 'unbind <domain> --folder <path>'],
-  bind: [1, 'bind <domain> --session <id>'],
-  overview: [1, 'overview <domain>'],
-  show: [2, 'show <domain> <node>'],
-  thread: [2, 'thread <domain> <name> --session <id> [--next "<text>"] [--decision "<text>"] … (each value goes after its flag, quoted)'],
-  propose: [1, 'propose <domain> (the items as JSON on stdin or --items)'],
-  inbox: [1, 'inbox <domain>'],
-  park: [1, 'park "<idea>" [--domain <domain>] [--thread <name>] [--from "<text>"] (the idea is one quoted argument; the domain goes in --domain)'],
+  domains: [0, 'domains', []],
+  init: [1, 'init <domain> [--kind tech|non-tech] [--folder <path>] [--alias <name>]', ['kind', 'folder', 'alias']],
+  unbind: [1, 'unbind <domain> --folder <path>', ['folder']],
+  bind: [1, 'bind <domain> --session <id>', ['session']],
+  overview: [1, 'overview <domain>', []],
+  show: [2, 'show <domain> <node>', []],
+  search: [Infinity, 'search <domain> <words>…', []],
+  thread: [2, 'thread <domain> <name> --session <id> [--next "<text>"] [--decision "<text>"] … (each value goes after its flag, quoted)', THREAD_OPTS],
+  propose: [1, 'propose <domain> (the items as JSON on stdin or --items)', ['items', 'session']],
+  asked: [Infinity, 'asked <domain> <id>… --session <id>', ['session']],
+  inbox: [1, 'inbox <domain>', []],
+  answer: [Infinity, 'answer <domain> <id>… --yes|--no', ['yes', 'no']],
+  park: [1, 'park "<idea>" [--domain <domain>] [--thread <name>] [--from "<text>"] (the idea is one quoted argument; the domain goes in --domain)', ['domain', 'thread', 'from', 'cwd', 'session']],
+};
+// park --thread also takes the thread flags, drops them and says so (cmds.park), so they are no error there; without
+// --thread they would be lost unsaid, so they are refused. Help leaves them out.
+const accepted = (c) => (c === 'park' && o.thread ? [...FORMS.park[2], ...THREAD_OPTS] : FORMS[c][2]);
+// What each option takes and does, for --help.
+const HELP = {
+  session: '<id>  this session\'s id: a thread is written by its owner session',
+  next: '"<text>"  the next step (replaces Next)',
+  destination: '"<text>"  what exists at the end, in the user\'s words (the old one moves to Decisions)',
+  check: '"<text>"  the Check line (⏳, ✅ or ⚠️ with the gap)',
+  status: 'in-progress|waiting|done|parked',
+  waiting: '"<question> [choice 1 | choice 2]"  one per open question; "" clears them',
+  decision: '"<text>"  appended to Decisions (may repeat)',
+  blocker: '"<text>"  replaces Blockers (may repeat)',
+  park: '"<idea>"  appended to the thread\'s Parked (may repeat)',
+  done: '"<item>[ | <check and its result>]"  a done-list item, ticked by a passing check (may repeat; "" clears)',
+  note: '"<text>"  appended to Notes; any session may add one (may repeat)',
+  nodes: 'a,b  the node ids the thread touches',
+  title: '"<text>"  the title of a new thread',
+  take: 'take the thread over from an owner that no longer holds it (needs --session)',
+  kind: 'tech|non-tech',
+  folder: '<path>  a project folder of the domain (may repeat)',
+  alias: '<name>  another name for the domain (may repeat)',
+  items: '\'<JSON array>\'  the items, instead of stdin',
+  yes: 'save the items to their nodes',
+  no: 'drop the items',
+  domain: '<domain>  the domain (with --thread, or outside a repo)',
+  thread: '<name>  also add the card to this thread\'s Parked',
+  from: '"<text>"  where the idea came from',
+  cwd: '<path>  the folder to park from (default: the current one)',
+};
+const usage = () => `usage:\n${Object.values(FORMS).map(([, form]) => `  map.mjs ${form}`).join('\n')}\nmap.mjs <command> --help lists a command's options; see skills/map/SKILL.md`;
+const help = (c) => {
+  if (!Object.hasOwn(FORMS, c)) return usage();
+  const opts = FORMS[c][2];
+  return `usage: map.mjs ${FORMS[c][1]}\n${opts.length ? `options:\n${opts.map((k) => `  --${k} ${HELP[k]}`).join('\n')}` : `${c} takes no options`}`;
+};
+// The refusal of an option this command does not take, naming the ones it does: one line, like every refusal.
+// The flag is shown as given (--domain, -x).
+const notTaken = (c, flag) => {
+  if (!Object.hasOwn(FORMS, c)) return `unknown option ${flag}; map.mjs --help lists the commands. Nothing was written.`;
+  const [, form, opts] = FORMS[c];
+  const first = flag === '--domain' && form.startsWith(`${c} <domain>`) ? ` (the domain is its first argument: ${form.split(/ [-[(]/)[0]})` : '';
+  return `${c} takes no ${flag}${first}; ${opts.length ? `its options: --${opts.join(', --')}` : 'it takes no options'}. Nothing was written.`;
 };
 
 try {
-  if (twice) fail(`--${twice} was given more than once; it takes one value (only --${MANY.join(', --')} may repeat). Nothing was written.`);
-  if (!cmds[cmd]) fail(`usage: map.mjs <${Object.keys(cmds).join('|')}> … (see skills/map/SKILL.md)`);
-  const [max, form] = Object.hasOwn(FORMS, cmd) ? FORMS[cmd] : [Infinity];
-  if (pos.length > max) fail(`${cmd} got ${pos.length - max} extra argument(s) (${pos.slice(max).map((p) => JSON.stringify(S.oneLine(p, 60))).join(' ')}). Nothing was written.\nusage: map.mjs ${form}`);
-  await cmds[cmd]();
+  const c = cmd === 'help' ? pos[0] : cmd;
+  if (o.help || cmd === 'help') console.log(help(c));
+  else await main();
 } catch (err) {
   console.error(`map: ${err.message}`);
   process.exitCode = 1;
+}
+
+async function main() {
+  // node's own text for a flag with no value ("Option '--next <value>' argument missing"), with the fix.
+  if (parsed.bad) fail(parsed.bad.flag ? notTaken(cmd, parsed.bad.flag) : `${parsed.bad.msg}: put the value right after the flag, quoted${Object.hasOwn(FORMS, cmd) ? ` (usage: map.mjs ${FORMS[cmd][1]})` : ''}. Nothing was written.`);
+  if (twice) fail(`--${twice} was given more than once; it takes one value (only --${MANY.join(', --')} may repeat). Nothing was written.`);
+  if (!Object.hasOwn(cmds, cmd)) fail(usage());
+  const [max] = FORMS[cmd];
+  const opts = accepted(cmd);
+  const stray = parsed.tokens.find((t) => t.kind === 'option' && !opts.includes(t.name));
+  if (stray) fail(notTaken(cmd, stray.rawName));
+  if (pos.length > max) fail(`${cmd} got ${pos.length - max} extra argument(s) (${pos.slice(max).map((p) => JSON.stringify(S.oneLine(p, 60))).join(' ')}). Nothing was written.\nusage: map.mjs ${FORMS[cmd][1]}`);
+  await cmds[cmd]();
 }
