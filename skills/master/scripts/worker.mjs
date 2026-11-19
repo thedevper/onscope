@@ -66,7 +66,7 @@ import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, us
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
@@ -619,6 +619,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const file = allow ? transcriptOf(sid) : null;
   const rows = file ? transcriptEntries(file) : [];
   let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
+  const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at }) : null;
+  if (pressed && !proof.ok) proof = pressed.ok ? pressed : { ok: false, why: `${proof.why}; nor did the owner press it: ${pressed.why}` };
   // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299), or
   // the owner's recorded yes to the question that asked again for this exact command (#294).
   const command = req?.input?.command;
@@ -636,6 +639,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
     carried = carriedProof(D, name, command);
     if (carried) proof = { ok: true, entry: { timestamp: carried.promptAt, promptSource: carried.promptSource }, text: carried.prompt ?? '', via: 'carried' };
   }
+  // The owner's own no about the id (another choice pressed, or a stop or no typed after the press) undoes every yes
+  // older than it: a typed yes, an earlier merge order, a carried yes.
+  if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. Show the owner ${name}'s ${id} in your reply and ask; run this again after the owner's own yes`);
   const at = new Date().toISOString();
   const rec = {

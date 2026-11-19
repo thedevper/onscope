@@ -3088,6 +3088,97 @@ test('--approve allow on an adopted or running worker\'s question prints the exa
   assert.equal(a.records()[0].choice, 'wait');
 });
 
+// #352: the owner's press in the master's own AskUserQuestion is the owner's yes, read the way scripts/safety-confirm.mjs
+// confirmPressed reads a pressed safety answer (the shape of a real master transcript, 2026-11-19): Claude's tool_use
+// with only the questions, then the result with permissionDecision source user_temporary and toolUseResult.answers.
+let presses = 0;
+function pressRows(question, answer, { decision = { decision: 'accept', source: 'user_temporary', grantScope: 'once', reasonCode: 'unknown' }, tool = 'AskUserQuestion', input, timestamp = new Date().toISOString() } = {}) {
+  const id = `toolu_press${++presses}`;
+  const questions = [{ question, header: 'Approve', multiSelect: false, options: [{ label: 'push (แนะนำ)', description: 'push it' }, { label: 'wait', description: 'not now' }] }];
+  return [
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: tool, input: input ?? { questions } }] } },
+    { type: 'user', timestamp, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `User has answered your questions: "${question}"="${answer}".` }] }, ...(decision ? { permissionDecision: decision } : {}), toolUseResult: { questions, answers: { [question]: answer }, annotations: {} } },
+  ];
+}
+const peerReady = () => ({ type: 'user', isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock' }, promptSource: 'system', message: { role: 'user', content: 'refund: ready, waits for [อนุมัติ] push. อนุมัติ' }, timestamp: new Date().toISOString() });
+
+test('--approve allow takes the owner\'s press in the master\'s AskUserQuestion that holds the id, a peer\'s message after it or not (#352)', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  listAgents(s, []);
+  // The issue's repro: the worker's "ready" message, the master's question, the owner's press, then another peer message.
+  a.say([peerReady(), a.reply('refund waits on a push'), ...pressRows(`refund (${id}): push feat/refund and open the PR?`, 'push (แนะนำ)'), peerReady()]);
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'push']);
+  assert.equal(res.code, 0, res.stderr);
+  const [r] = a.records();
+  assert.equal(r.by, 'owner');
+  assert.equal(r.promptSource, 'pressed');
+  assert.equal(r.prompt, 'push');
+  assert.equal(r.choice, 'push');
+  assert.match(resumes(s)[0][3], /→ push$/);
+  // A broker request has no choices: a pressed yes or allow word, its (Recommended) mark taken off, passes it.
+  a.say([...pressRows(`refund asks to run git push (${a.req.id}). Allow?`, 'Allow (Recommended)'), peerReady()]);
+  const req = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(req.code, 0, req.stderr);
+  assert.equal(a.decision(), `allow ${a.req.nonce}`);
+});
+
+test('--approve allow is refused on a press that is no owner\'s allow for that id (#352)', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  listAgents(s, []);
+  const q = `refund (${id}): push feat/refund and open the PR?`;
+  const old = new Date(Date.now() - 16 * 60_000).toISOString();
+  for (const [why, rows, said, choice] of [
+    ['a pressed deny', pressRows(q, 'wait'), /the owner pressed "wait", not "push"/],
+    ['a pressed deny, with no choice given', pressRows(q, 'wait'), /the owner pressed "wait", not "push"/, null],
+    ['a press on a question without the id', pressRows('refund: push feat/refund and open the PR?', 'push'), /no AskUserQuestion of the master's own holds/],
+    ['an answer that is a tool result of another tool', pressRows(q, 'push', { tool: 'Bash' }), /no AskUserQuestion of the master's own holds/],
+    ['answers Claude filled into the question itself', pressRows(q, 'push', { input: { questions: [{ question: q }], answers: { [q]: 'push' } } }), /no AskUserQuestion of the master's own holds/],
+    ['an answer the owner did not press (a hook filled it)', pressRows(q, 'push', { decision: { decision: 'accept', source: 'hook' } }), /was not pressed by the owner/],
+    ['a press older than 15 minutes', pressRows(q, 'push', { timestamp: old }), /older than 15 minutes/],
+    ['a later press of the deny choice', [...pressRows(q, 'push'), ...pressRows(q, 'wait')], /the owner pressed "wait"/],
+    ['the owner\'s own stop typed after the press', [...pressRows(q, 'push'), a.prompt('wait, not yet')], /reads as a stop/],
+    ['the owner\'s typed yes, then a pressed deny', [a.reply(`(${id})`), a.prompt('yes'), ...pressRows(q, 'wait')], /the owner's later no: the owner pressed "wait"/],
+    ['the owner\'s own no typed after the press', [...pressRows(q, 'push'), a.prompt('deny')], /reads as a stop or a no/],
+    ['a question that names another worker', pressRows(`docs (${id}): push the branch and open the PR?`, 'push'), /does not name refund/],
+    ['one question that holds two waiting ids', pressRows(`refund waits on ${id} (push) and ${a.req.id} (git push). Allow?`, 'push'), new RegExp(`also holds ${a.req.id}: ask each id in its own question`)],
+    ['a request id that only starts another id', pressRows(`refund asks to run git push (${a.req.id}7). Allow?`, 'Allow'), /no AskUserQuestion of the master's own holds/, a.req.id],
+  ]) {
+    a.say(rows);
+    const res = run(s, ['--approve', 'refund', ...(typeof choice === 'string' ? [choice, 'allow'] : [id, 'allow', ...(choice === null ? [] : ['push'])])]);
+    assert.equal(res.code, 1, why);
+    assert.match(res.stderr, said, why);
+    assert.deepEqual(a.records(), [], why);
+    assert.deepEqual(resumes(s), [], why);
+    assert.equal(a.decision(), null, why);
+  }
+  // A press older than the id's last decision decides nothing again (the same question asked again keeps its id).
+  a.say(pressRows(q, 'push'));
+  writeFileSync(join(s.data, 'approvals.jsonl'), JSON.stringify({ at: new Date(Date.now() + 1000).toISOString(), worker: 'refund', id, kind: 'question', decision: 'deny', by: 'master', via: 'master' }) + '\n');
+  const again = run(s, ['--approve', 'refund', id, 'allow', 'push']);
+  assert.equal(again.code, 1);
+  assert.match(again.stderr, /older than its last decision/);
+  // The label as Claude capitalised it is the same choice.
+  writeFileSync(join(s.data, 'approvals.jsonl'), '');
+  a.say(pressRows(q, 'Push (Recommended)'));
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow', 'push']).code, 0);
+});
+
+test('the owner\'s pressed no undoes an earlier merge order for that id (#352)', () => {
+  const s = setup();
+  const a = approvals(s, { question: MERGE_Q });
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  listAgents(s, []);
+  a.say([a.reply('refund is green.'), a.prompt('merge refund'), peerSays('x'), ...pressRows(`refund (${id}): squash-merge PR #3 into main?`, 'not now'), peerSays('x')]);
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'merge เลย']);
+  assert.equal(res.code, 1, res.stderr);
+  assert.match(res.stderr, /the owner's later no: the owner pressed "not now"/);
+  assert.deepEqual(a.records(), []);
+});
+
 // Code review 2026-11-16: the cases a first version got wrong.
 test('--pending reads waiting_on_owner as written: a lone [อนุมัติ] question with commas keeps its tag and its words', () => {
   const s = setup();

@@ -4,7 +4,8 @@
 // --approve <worker> <id> allow|deny decides one. An allow needs the master's own transcript to show the owner gave it:
 // the latest prompt is the owner's (as safety-confirm reads it: origin human, promptSource typed or queued, so a
 // remote-control prompt counts), is recent, says yes, and names the id or follows the master's reply that showed it.
-// A worker's or peer's message, a task notification or a tool result is never that prompt. A deny needs no proof.
+// A worker's or peer's message, a task notification or a tool result is never that prompt; the owner's press in the
+// master's own AskUserQuestion that holds the id is the other proof (pressedProof, #352). A deny needs no proof.
 // Every decision is one line of D/approvals.jsonl (docs/formats.md), and a worker acts on a relayed approval only
 // once that file holds it.
 import { createHash } from 'node:crypto';
@@ -22,7 +23,8 @@ const APPROVAL = /^\s*\[อนุมัติ\]\s*/;
 export const unTagged = (q) => q.replace(APPROVAL, '');
 // The choices a question offers in its last `[a | b]`, first the one a plain yes picks; [] when it offers none.
 // A choice's label without its (แนะนำ) mark, so the label as the question shows it is the same choice (#295).
-export const choiceLabel = (c) => String(c).replace(/\(แนะนำ\)/g, '').trim();
+// An AskUserQuestion label may carry "(Recommended)" instead, as Claude writes it in English (#352).
+export const choiceLabel = (c) => String(c).replace(/\((?:แนะนำ|recommended)\)/gi, '').trim();
 export const choicesOf = (q) => (/\[([^\]]*\|[^\]]*)\][^[]*$/.exec(unTagged(q))?.[1] ?? '').split('|').map(choiceLabel).filter(Boolean);
 
 // An [อนุมัติ] question's id: its text's hash, so it stays the same while the worker keeps the question word for word.
@@ -98,6 +100,43 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (reply.includes(id) && !also.length) return { ok: true, entry: e, text };
   if (also.length) return { ok: false, why: `the master's reply showed ${id} with ${also.join(', ')}, and the owner's yes names none: ask again with the id, or have the owner name it` };
   return { ok: false, why: `neither the owner's latest prompt nor the master's reply just before it shows ${id}` };
+}
+
+// #352: the owner's press in the master's own AskUserQuestion, read the way safety-confirm's confirmPressed reads a
+// pressed safety answer: a question Claude asked (no answers filled into its input) whose text holds the id and the
+// worker's name (a question's id is its text's hash, so two workers can share one) and no other id waiting now, its
+// result pressed by the owner (permissionDecision accept, source user_temporary; a hook's or the input's answer is not),
+// under 15 minutes old and newer than the id's last decision (`since`), answered with the allow choice (`choice`, else
+// the one a plain yes picks, case aside; a request, which offers none, a yes or approve word). Only the newest press
+// about the id counts, so a later deny undoes an earlier allow, and an owner's own prompt after it that reads as a stop
+// or a no refuses. A peer's message after the press does not hide it. On a refusal that is the owner's own no (another
+// choice pressed, or a stop or no typed after the press) `noAt` is its time, so the caller lets it refuse every other
+// proof older than it.
+const NO = /\b(?:no|deny|denied|reject|nope)\b|ปฏิเสธ|ไม่อนุมัติ/i;
+const holdsWord = (t, w) => new RegExp(`(?<![\\w-])${escape(w)}(?![\\w-])`).test(t);
+export function pressedProof(all, id, name, now = Date.now(), { choice, plain, others = [], since } = {}) {
+  const asked = new Set(all.flatMap((e) => (e?.type === 'assistant' && Array.isArray(e.message?.content) ? e.message.content : [])
+    .filter((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion' && b.input && !('answers' in b.input)).map((b) => b.id)));
+  const presses = all.flatMap((e) => (e?.type === 'user' && isResult(e, (x) => asked.has(x)) && Array.isArray(e.toolUseResult?.questions)
+    ? e.toolUseResult.questions.map((q) => String(q?.question ?? '')).filter((t) => holdsWord(t, id)).map((question) => ({ e, question })) : []));
+  const last = presses.at(-1);
+  if (!last) return { ok: false, why: `no AskUserQuestion of the master's own holds ${id} with the owner's press` };
+  const { e, question } = last;
+  const no = (why, noAt) => ({ ok: false, why, ...(noAt ? { noAt } : {}) });
+  const { decision, source } = e.permissionDecision ?? {};
+  if (decision !== 'accept' || source !== 'user_temporary') return no(`the answer to the master's question about ${id} was not pressed by the owner`);
+  const t = Date.parse(e.timestamp);
+  if (!(now - t < WINDOW_MS)) return no(`the owner's press about ${id} is older than 15 minutes`);
+  if (since !== undefined && !(t > Date.parse(since))) return no(`the owner's press about ${id} is older than its last decision (${since})`);
+  if (!holdsWord(question, name)) return no(`the master's question about ${id} does not name ${name}`);
+  const also = others.filter((x) => holdsWord(question, x));
+  if (also.length) return no(`the master's question about ${id} also holds ${also.join(', ')}: ask each id in its own question`);
+  const answer = choiceLabel(e.toolUseResult.answers?.[question] ?? '');
+  const want = choice ?? plain;
+  if (want !== undefined ? answer.toLowerCase() !== want.toLowerCase() : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
+  const after = all.slice(all.indexOf(e) + 1).map(promptOf).find((p) => p && typedByOwner(p.e) && (isStop(p.text) || NO.test(p.text)));
+  if (after) return no(`the owner's prompt "${after.text.slice(0, 80)}" after the press reads as a stop or a no`, after.e.timestamp);
+  return { ok: true, entry: { timestamp: e.timestamp, promptSource: 'pressed' }, text: answer };
 }
 
 // #295, #299: the owner's merge order typed in the master chat before the worker asks ("merge 1 2" on the master's
