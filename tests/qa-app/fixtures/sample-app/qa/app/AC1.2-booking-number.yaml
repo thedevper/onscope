@@ -1,0 +1,15 @@
+appId: com.example.booking
+name: AC1.2 booking shows a number
+tags:
+  - kept
+---
+- launchApp
+- tapOn: "Book"
+- inputText: "Test Patient"
+- assertVisible: "Booking number"
+- assertScreenshot:
+    path: screenshots/booked.png
+    cropOn:
+      id: booking-card
+    thresholdPercentage: 98
+    label: the booking card

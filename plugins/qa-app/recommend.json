@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "note": "qa-app's recommend catalog, read by onscope's recommend skill while qa-app is installed and enabled (onscope docs/formats.md, Role file, the recommend point). Same entry shape and rules as onscope's skills/recommend/catalog.json. Added 2026-11-19 from the qa-app prior-art survey; skill entries are pinned to the commit read that day. Left out on purpose: mobile-next/mobile-mcp (Apache-2.0, a driver like agent-device but with telemetry on by default and a paid cloud; if a user adds it anyway, set MOBILEMCP_DISABLE_TELEMETRY=1), Maestro's own `maestro mcp` (comes with the CLI qa-app already uses), Momentic and other AI-at-run-time runners (non-deterministic results that hide drift), fedecor9/qa-agent-kit (MIT, but its verdict compares the widget tree with the code, which breaks qa-app's never-the-code rule), and any kit that edits the app's code to make a test pass.",
+  "items": [
+    {
+      "name": "agent-device",
+      "for": "Callstack's agent-device skill: drive an iOS Simulator or Android emulator from the shell by accessibility-tree refs, with screenshots, video and a replay you can export as a Maestro flow",
+      "source": "https://github.com/callstack/agent-device",
+      "ref": "a815a42af1e4aab06093618a1b83a841c4dff0ad",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-19 gh api repos/callstack/agent-device: MIT",
+      "scope": "user",
+      "install": {
+        "skills": [
+          "skills/agent-device"
+        ]
+      },
+      "triggers": {
+        "files": [
+          "pubspec.yaml",
+          "app.json",
+          "ios/Podfile"
+        ],
+        "topics": [
+          "explore the app",
+          "test the app on a simulator",
+          "agent-device",
+          "ทดสอบแอป"
+        ]
+      },
+      "why": "qa-app's explorer and judge prefer agent-device as their driver (a CLI, cheaper in tokens than an MCP); this is the CLI's own skill. The CLI itself (npm agent-device, Node 22.12 or newer) is installed separately, after a yes."
+    },
+    {
+      "name": "maestro-testing",
+      "for": "A Maestro reference skill: writing flows for each framework, with a selector table (React Native testID, Flutter Semantics identifier, iOS accessibilityIdentifier, Compose testTag)",
+      "source": "https://github.com/eagleisbatman/maestro-skill",
+      "ref": "829d85eb67bfac2402b12360e4d9a2e5dac53d1c",
+      "licence": "MIT",
+      "licenceVerified": "2026-11-19 gh api repos/eagleisbatman/maestro-skill: MIT; LICENSE at the repo root",
+      "scope": "project",
+      "install": {
+        "skills": [
+          "skills/maestro-testing"
+        ]
+      },
+      "triggers": {
+        "files": [
+          ".maestro/config.yaml",
+          "qa/app/config.yaml"
+        ],
+        "topics": [
+          "Maestro flow",
+          "flaky flow",
+          "เขียน Maestro"
+        ]
+      },
+      "why": "Reference depth qa-app does not carry, read when a flow is hard to write or its selector does not hold. Advice only: qa-app's own rules (never weaken an assertion, a baseline only after the owner's yes, judged by the requirements and never the code) still win."
+    }
+  ]
+}

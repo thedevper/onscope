@@ -1,0 +1,10 @@
+appId: com.example.booking
+name: BUG-1 AC1.3 refuses a booking with no phone
+tags: [bug]
+---
+- launchApp
+- tapOn: "Book"
+- tapOn: "Confirm"
+- assertVisible:
+    text: "Enter a phone number"
+    label: "check: the booking is refused"

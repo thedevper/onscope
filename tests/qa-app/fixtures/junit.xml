@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Test Suite" device="iPhone 16 - iOS 26.0" tests="3" failures="1" time="21.4">
+    <testcase id="AC1.1 home lists the open slots" name="AC1.1 home lists the open slots" classname="AC1.1 home lists the open slots" time="5.1" status="SUCCESS"/>
+    <testcase id="AC1.2 booking shows a number" name="AC1.2 booking shows a number" classname="AC1.2 booking shows a number" time="9.0" status="ERROR">
+      <failure message="Assertion is false: &quot;Booking number&quot; is visible">Assertion is false: "Booking number" is visible</failure>
+    </testcase>
+    <testcase id="P1/staff can cancel &amp; refund" name="P1/staff can cancel &amp; refund" classname="P1/staff" time="1.0"><skipped/></testcase>
+  </testsuite>
+</testsuites>

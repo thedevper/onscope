@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, qa-backend, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -17,6 +17,11 @@
       "name": "qa-backend",
       "source": "./plugins/qa-backend",
       "description": "QA for servers and APIs against the requirements and the contract, not the code: a Hurl regression suite that grows with each bug, contract checks when installed, exploratory testing of authorization and state, one PR comment that never blocks."
+    },
+    {
+      "name": "qa-app",
+      "source": "./plugins/qa-app",
+      "description": "QA for mobile apps against the requirements, not the code (Flutter, React Native, native; iOS Simulator first): a Maestro regression suite that grows with each bug, screenshot baselines on one pinned simulator, accessibility from the accessibility tree, exploratory testing with a bug judge on a fresh simulator, one PR comment that never blocks."
     },
     {
       "name": "dev-web",

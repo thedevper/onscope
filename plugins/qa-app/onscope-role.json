@@ -1,0 +1,24 @@
+{
+  "$comment": "qa-app's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role qa-app; qa-app itself never reads it.",
+  "role": "qa-app",
+  "brief": { "v": 1, "skills": ["qa-app"], "rules": "onscope-role.md" },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/qa.mjs run --pr <PR>",
+    "pass": "its summary shows failed 0, run with the PR head checked out (gh pr checkout <PR>); a summary starting \"not run\" is no pass",
+    "blocks": false,
+    "appliesWhen": ["dep:flutter", "dep:react-native", "dep:expo", "*.xcodeproj", "ios/*.xcodeproj", "ios/Podfile"],
+    "onFail": "run node {{plugin}}/scripts/qa.mjs report --pr <PR> and post .qa-app/comment.md on the PR with gh pr comment <PR> --body-file .qa-app/comment.md, one --attach per image it lists"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Does every acceptance criterion in qa/requirements.md that this change touches have a Maestro flow in qa/app/ naming it, and does every bug found add a bug flow in qa/app/bugs/?",
+      "Does the diff change a screenshot baseline (qa/app/screenshots/ or qa/app/baseline.json)? Only after the owner confirmed the UI change was intended; a baseline re-recorded to make the run pass is a weakened check.",
+      "Was any flow's assertion, expected text or check: step changed, made optional, or the flow deleted, rather than only its selectors, waits and setup?",
+      "Does the change keep accessibility: every control named for a screen reader, tap targets at least 44x44 points, and text that still fits at the largest text size?",
+      "Does the PR claim something a simulator cannot show (a purchase, a push notification, the camera, Face ID)? Then the report must say it was not tested and needs a real device."
+    ]
+  },
+  "recommend": { "v": 1, "catalog": "recommend.json" }
+}

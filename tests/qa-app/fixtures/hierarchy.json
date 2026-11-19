@@ -1,0 +1,8 @@
+{ "attributes": {}, "children": [
+  { "attributes": { "class": "Button", "text": "", "accessibilityText": "", "bounds": "[10,10][40,40]", "clickable": "true", "enabled": "true", "resource-id": "close" }, "children": [] },
+  { "attributes": { "class": "Button", "text": "", "accessibilityText": "", "bounds": "[0,100][390,160]", "clickable": "true", "enabled": "true" }, "children": [
+    { "attributes": { "class": "StaticText", "text": "Book", "bounds": "[150,110][240,150]" }, "children": [] } ] },
+  { "attributes": { "class": "TextField", "hintText": "Phone", "bounds": "[0,200][390,250]", "enabled": "true" }, "children": [] },
+  { "attributes": { "class": "Button", "text": "", "bounds": "[0,0][0,0]", "clickable": "true" }, "children": [] },
+  { "attributes": { "class": "Switch", "accessibilityText": "Reminders", "bounds": "[300,300][340,330]", "enabled": "false" }, "children": [] }
+] }

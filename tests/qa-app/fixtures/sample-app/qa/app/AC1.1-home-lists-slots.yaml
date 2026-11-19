@@ -1,0 +1,8 @@
+appId: com.example.booking
+name: AC1.1 home lists the open slots
+tags: [kept]
+---
+- launchApp:
+    clearState: true
+- assertVisible: "Open slots"
+- assertScreenshot: screenshots/home.png

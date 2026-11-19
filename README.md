@@ -12,7 +12,7 @@ Everything stays small: budgets for rules, hooks, skills and code are checked by
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
 - **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits run freely, pushes ask until you switch them, money and production need your own words, and `rm` moves files to the Trash instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
-- **Role plugins, each usable alone.** qa-web, qa-backend, dev-web, dev-backend, dev-app, dev-ops, po-pm and ux-ui are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations.
+- **Role plugins, each usable alone.** qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm and ux-ui are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations.
 - **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
 
 ## Built from real incidents
@@ -138,6 +138,8 @@ onscope ships only its own skills. These skills and plugins by other authors are
 - [pm-product-on-purpose](https://github.com/product-on-purpose/pm-skills) (Apache-2.0, per project, with the po-pm role): PRDs, experiment design, OKRs and lean canvas.
 - [pm-wondelai](https://github.com/wondelai/skills) (MIT, per project, with the po-pm role): Customer discovery: Mom Test, jobs to be done, continuous discovery, pricing.
 - [map-user-flow](https://github.com/forsvn-labs/meta-skills) (MIT, per project, with the po-pm role): Mapping user flows screen by screen.
+- [agent-device](https://github.com/callstack/agent-device) (MIT, everywhere, with the qa-app role): Callstack's agent-device skill: drive an iOS Simulator or Android emulator from the shell by accessibility-tree refs, with screenshots, video and a replay you can export as a Maestro flow.
+- [maestro-testing](https://github.com/eagleisbatman/maestro-skill) (MIT, per project, with the qa-app role): A Maestro reference skill: writing flows for each framework, with a selector table (React Native testID, Flutter Semantics identifier, iOS accessibilityIdentifier, Compose testTag).
 - [playwright-cli](https://github.com/microsoft/playwright-cli) (Apache-2.0, everywhere, with the qa-web role): Microsoft's playwright-cli skill: drive a browser from the shell by accessibility-snapshot refs, with tracing and video.
 - [playwright-best-practices](https://github.com/currents-dev/playwright-best-practices-skill) (MIT, per project, with the qa-web role): A large Playwright reference: flaky-test triage, visual thresholds, Docker baselines, axe options, auth, mocking and CI.
 - [playwright-mcp](https://github.com/microsoft/playwright-mcp) (Apache-2.0, everywhere, with the ux-ui role): A real browser for the visual check: resize, screenshot, accessibility tree.
