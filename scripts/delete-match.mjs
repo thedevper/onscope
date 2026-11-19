@@ -4,7 +4,7 @@
 // remove (exempt). The mod's header says what is denied and why. Imports only shell-words.mjs and
 // lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
 import { quote } from './lib/quote.mjs'
-import { INTERP, leadAssign, nameAssign, option, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
+import { INTERP, leadAssign, nameAssign, option, posWords, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
 
 export { INTERP, SHELLS }
 
@@ -13,6 +13,11 @@ const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 // The flags that make a run of rm or find delete a tree, read where the program's name is not shown (#329).
 // -r alone is grep -r or ls -R, so a tree delete needs r and f together, or find's -delete.
 const RECURSIVE = /^-(?=[rRfivdI]*[rR])(?=[rRfivdI]*f)[rRfivdI]+$|^-delete$/
+// rm's long tree flags in a shell-out argv, read as the letters they stand for ([T, "--recursive", "--force", x], #339),
+// with getopt's unambiguous start of a name (--rec) read as the name.
+const LONG = new Map([['--recursive', '-r'], ['--force', '-f'], ['--dir', '-d'], ['--interactive', '-i'], ['--verbose', '-v']])
+const RM_LONG = [...LONG.keys(), '--one-file-system', '--no-preserve-root', '--preserve-root', '--help', '--version']
+const longFlag = (x) => { const m = /^--[a-z-]+$/.test(x) ? RM_LONG.filter(n => n.startsWith(x)) : []; const n = m.length === 1 ? m[0] : x; return LONG.get(n) ?? n }
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const QUIET = /\s+2>\s*\/dev\/null\s*$/
 // A word as the shell would read it again: its source text, so a substitution in it runs again where it was (env
@@ -83,7 +88,8 @@ export function bare(words, whole = '', wrapped = false) {
       wrapped ||= a !== 'time'
       w.shift()
       const setting = spec?.set ?? nameAssign
-      while (w.length && (/^-/.test(w[0]?.t ?? '') || setting(w[0]) || /^\d+[smhd]?$/.test(w[0]?.t ?? ''))) {
+      // A wrapper's pos words (timeout's duration, taskset's mask, chrt's priority) come after its flags (#337).
+      while (w.length && (/^-/.test(w[0]?.t ?? '') || setting(w[0]) || (!spec?.pos && /^\d+[smhd]?$/.test(w[0]?.t ?? '')))) {
         const f = w.shift()
         const o = option(f.t, spec)
         if (!o) continue
@@ -95,7 +101,7 @@ export function bare(words, whole = '', wrapped = false) {
         if (spec.split?.includes(o.name) && (vw ?? f).sub) return { w: [vw ?? { ...f, t: value }, ...w], wrapped }
         if (spec.split?.includes(o.name)) return { w, wrapped, inner: spec.again ? [name, value, ...w.map(again)].join(' ') : value }
       }
-      if (name === 'script') w.shift()
+      w.splice(0, posWords(spec, w))
       if (name === 'rtk' && w[0]?.t === 'proxy') w.shift()
     } else return wrapped && /\s/.test(w[0]?.t ?? '') ? { w, wrapped, inner: w.map(x => x.t).join(' ') } : { w, wrapped }
   }
@@ -284,21 +290,24 @@ function form(c, whole, after = false) {
       }
       return out
     }
-    const literal = (x) => /^(["'`])((?:\\.|(?!\1|\\).)*)\1$/s.exec(x)?.[2]
+    // A string's text, after a prefix such as Python's r"" or b"" (#339).
+    const literal = (x) => /^[rRbBuUfF]{0,2}(["'`])((?:\\.|(?!\1|\\).)*)\1$/s.exec(x)?.[2]
     // A list or a call in shell-out code whose first item is not a string (a name, os.environ["T"], $ENV{T}) and whose
     // later strings are a delete's tree flags: an argv, a " ".join( list or a call's program read at run time,
     // [a, "-rf", x], [a, "-r", "-f", x], spawnSync(process.env.T, ["-rf", x]), system($ENV{T}, "-rf", x) (#333). The
     // flag strings count together; -delete counts anywhere, as in builtShellOut. A call whose first item is a list is
-    // that list's to read. Only code with a quoted -r… or -delete is read at all.
-    const builtList = (s) => /["'`]-(?:[A-Za-z]*[rR]|delete)/.test(s) && lists(s).some(({ items }) => {
+    // that list's to read. Lists joined with + are one argv ([T] + ["-rf", x], #339). Only code with a quoted -r…,
+    // --recursive or -delete is read at all.
+    const builtList = (s) => /["'`](?:-[A-Za-z]*[rR]|-delete|--r)/.test(s) && [s, s.replace(/\]\s*\+\s*\[/g, ', ')].some(t => lists(t).some(({ items }) => {
       if (!items[0] || /^["'`[(]/.test(items[0]) || /^[rRbBuU]{1,2}["']/.test(items[0])) return false
-      const all = items.slice(1).flatMap(x => (/^[[(]/.test(x) ? x.slice(1, -1).split(',') : [x]).map(y => literal(y.trim()))).filter(x => x !== undefined)
-      // Flags after another flag ([sys.executable, "-m", "pytest", "-rf"]) are that program's own.
-      const cut = all.findIndex(x => /^-/.test(x) && !/^-[rRfivdI]+$|^-delete$|^--$/.test(x))
+      const all = items.slice(1).flatMap(x => (/^[[(]/.test(x) ? x.slice(1, -1).split(',') : [x]).map(y => literal(y.trim()))).filter(x => x !== undefined).map(longFlag)
+      // Flags after another flag ([sys.executable, "-m", "pytest", "-rf"]) are that program's own; rm's other flags
+      // (BSD -x -P -W, GNU --one-file-system, --no-preserve-root) do not cut, and add no tree letter.
+      const cut = all.findIndex(x => /^-/.test(x) && !/^-[rRfivdIxPW]+$|^-delete$|^--$|^--(one-file-system|(no-)?preserve-root)$/.test(x))
       const strs = cut < 0 ? all : all.slice(0, cut)
-      const letters = strs.filter(x => /^-[A-Za-z]+$/.test(x)).map(x => x.slice(1)).join('')
+      const letters = strs.filter(x => /^-[A-Za-z]+$/.test(x)).map(x => x.slice(1).replace(/[xPW]/g, '')).join('')
       return strs.some(x => RECURSIVE.test(x)) || (letters !== '' && RECURSIVE.test(`-${letters}`))
-    })
+    }))
     const deletes = (s) => {
       const strict = SHELL_OUT.test((/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s).replace(REGEX_EXEC, '('))
       const nested = RUNS_CODE.test(s)

@@ -17,7 +17,7 @@ import { readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
-import { envSets, INTERP, leadAssign, SHELLS, shellWords, splitWords, WRAPPERS, wrapperFlag } from './shell-words.mjs';
+import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
@@ -191,9 +191,6 @@ function tagMade(args) {
   if (!pos.length || pos.length > 2 || pos.some((p) => !p)) return undefined;
   return { name: pos[0], target: pos[1] ?? 'HEAD' }; // git tag takes the name as written: refs/tags/v1 makes refs/tags/refs/tags/v1
 }
-// The wrappers (shell-words.mjs's WRAPPERS, shared with egress-scan and delete-match) less the ones that add words from
-// their input or read their words again (xargs, parallel, watch): git's own words after them are not what runs.
-const RUNNERS = /^(xargs|parallel|watch)$/;
 // Programs whose git argument is a word to print, search, document or install, not a command they
 // run (npm, yarn and pnpm exec/x/dlx/run excepted below). Their output piped into a shell is caught
 // by the shell rule; a package's own install scripts are outside this scan.
@@ -203,51 +200,25 @@ const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'inst
 // inside one (a path, a shell string).
 const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
 
-// Strip ( { and the known wrappers with their flags, collecting GIT_* assignments. An unknown
-// flag on a wrapper, env -S and similar make the segment uncertain. wide: the words came through a wrapper this scan
-// did not read before the tables were shared (script, busybox; #332), whose git step still scans everything.
+// The command a segment runs (shell-words.mjs's skipWrapper, shared with egress-scan), collecting GIT_* assignments.
+// An unknown flag on a wrapper, env -S and similar make the segment uncertain. wide: the words came through a wrapper
+// this scan did not read before the tables were shared (script, busybox; #332), whose git step still scans everything.
 function unwrap(words, env) {
-  const w = words.map((x) => ({ ...x }));
-  while (w.length && /^[({]+$/.test(w[0].t)) w.shift();
-  if (w[0]) w[0].t = w[0].t.replace(/^[({]+/, '');
-  while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop();
-  if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '');
-  let assigned = false;
-  let wrapped = false;
-  let wide = false;
-  for (;;) {
-    const a = w[0]?.t ?? '';
-    if (leadAssign(w[0], wrapped)) {
-      // An append (GIT_DIR+=/o) or an element adds to a value the line does not show.
-      const assign = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(a);
-      if (assign && (/^GIT_/.test(assign[1]) || gitWord(assign[4]))) {
-        if (w[0].dyn || assign[2] || assign[3]) return { uncertain: true };
-        env[assign[1]] = assign[4];
-      }
-      assigned = true;
-      w.shift();
-    } else if (Object.hasOwn(WRAPPERS, a) && !RUNNERS.test(a) && !w[0].dyn) {
-      if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return { w: [] };
-      wide ||= a === 'script' || a === 'busybox';
-      // time is a reserved word: the words after it are read as at the start of a command.
-      wrapped ||= a !== 'time';
-      w.shift();
-      if (a === 'rtk' && w[0]?.t === 'proxy') w.shift();
-      while (w[0]?.t.startsWith('-') || (a === 'env' && envSets(w[0]))) {
-        const f = w.shift();
-        if (a === 'env' && envSets(f)) {
-          const g = /^(GIT_\w*)=(.*)$/s.exec(f.t);
-          if (g && f.dyn) return { uncertain: true };
-          if (g) env[g[1]] = g[2];
-          continue;
-        }
-        const r = wrapperFlag(a, f, w);
-        if (!r) return { uncertain: true };
-        if (r.split) return { w: splitWords(r.split, w), wide };
-      }
-      if (a === 'timeout' || a === 'script') w.shift();
-    } else return { w, assigned: assigned && !w.length, wide };
-  }
+  return skipWrapper(words, (x, viaEnv) => {
+    if (viaEnv) {
+      const g = /^(GIT_\w*)=(.*)$/s.exec(x.t);
+      if (g && x.dyn) return false;
+      if (g) env[g[1]] = g[2];
+      return true;
+    }
+    // An append (GIT_DIR+=/o) or an element adds to a value the line does not show.
+    const assign = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(x.t);
+    if (assign && (/^GIT_/.test(assign[1]) || gitWord(assign[4]))) {
+      if (x.dyn || assign[2] || assign[3]) return false;
+      env[assign[1]] = assign[4];
+    }
+    return true;
+  });
 }
 
 function cleanEnv(extra = {}) {
@@ -295,8 +266,8 @@ export function gitActions(command, cwd) {
   let still = true;
   // Variables the line sets once, at its top level, to a value it can read (W=$S/m300), by name (#314).
   const vars = new Map();
-  // Names the line sets from a substitution (x=$(echo gi''t)), at any level: run as the program ($x push) they may be
-  // git built from any text (#334).
+  // Names the line sets from a substitution (x=$(echo gi''t), for x in $(…), read x; shell-words.mjs's boundNames), at
+  // any level: run as the program ($x push) they may be git built from any text (#334, #338).
   const built = new Set();
   const runsBuilt = (p) => [...(p.src ?? p.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => built.has(m[1] ?? m[2]));
   // A ; & newline or || : the next step runs whether the one before it ran or not.
@@ -388,7 +359,7 @@ export function gitActions(command, cwd) {
         const known = sure && !dirLost;
         actions.push({ kind: 'any', ctx: known ? ctx : { dir, env: {} }, force, ...(known && { sure, added, args }) });
       };
-      for (const x of seg.w) if (x.assign && (x.sub || runsBuilt(x))) built.add(/^[A-Za-z_]\w*/.exec(x.t)[0]);
+      for (const n of boundNames(seg.w, runsBuilt)) built.add(n);
       // A wrapper flag the scan cannot read (env -S'-i' $X push) leaves an expansion after it free to be git (#334).
       if (u.uncertain) {
         if (anyGit || subAny || unsure || seg.w.some((x) => x.dyn && !x.assign)) uncertain();
@@ -448,17 +419,21 @@ export function gitActions(command, cwd) {
       // -c among the shell's own options counts (bash deploy.sh -c prod is the script's argument).
       // A shell fed from a pipe or here-text may run that too, and a GIT_DIR-like prefix moves the
       // body's repo: those stay with the reading below.
-      const own = (i) => w.slice(1, i).every((x) => !x.dyn && x.t.startsWith('-'));
+      // More options after the -c (sh -c -- 'x', bash -c -e 'x') move the body (shellBody finds it, #338): it is walked,
+      // and a git step found there scans everything; one built by a substitution asks.
       const read = !prog.dyn && SHELLS.test(name) && depth < 4 && !seg.piped && !seg.here && !Object.entries(env).some(([k, v]) => MOVES_REPO.test(`${k}=${v}`));
-      // More options after -c (sh -c -- 'x', bash -c -e 'x') move the body: read none then.
-      const body = read ? w.find((a, i) => i > 1 && /^-\w*c\w*$/.test(w[i - 1].t) && own(i) && !/^[-+]/.test(a.t)) : undefined;
+      const shBody = read ? shellBody(w) : undefined;
+      const body = shBody;
+      const moved = shBody && !/^-\w*c\w*$/.test(w[w.indexOf(shBody) - 1].t);
       // A $VAR stays in the body's text and is read as an expansion there; a $( ) is not in it.
       if (body && !body.sub) {
         const keep = { dir, stack: [...stack], dirLost, cds, away };
         const from = actions.length;
         walk(body.t, depth + 1);
         // A git step in script -c's string (script -c "gi''t push", #334) scans everything too, as one script names does.
-        if (u.wide && actions.length > from) uncertain();
+        // A moved body's git step only says one is there: the line scans everything in its place.
+        if (moved && actions.length > from) actions.splice(from, Infinity, { kind: 'any', ctx: { dir: keep.dir, env: {} }, force });
+        else if (u.wide && actions.length > from) uncertain();
         // Claude Code's own git push ask matches the outer line, never this body.
         for (const a of actions.slice(from)) if (a.raw) a.raw = seg.raw;
         ({ dir, dirLost, cds, away } = keep);
@@ -474,7 +449,7 @@ export function gitActions(command, cwd) {
         // Any other program may write into a worktree the line added, by any path (#318 review).
         else for (const t of trees) t.dirty ||= name;
         // A shell -c body with a substitution is not walked (its text is not in the word): sh -c "$(echo gi''t) push" (#334).
-        if ((prog.dyn && (unsure || prog.sub || runsBuilt(prog) || /\bgit\b/.test(seg.raw))) || body?.sub || (/^(script|busybox)$/.test(name) && subAny) || ((anyGit || code) && !safe)) uncertain();
+        if ((prog.dyn && (unsure || prog.sub || runsBuilt(prog) || /\bgit\b/.test(seg.raw))) || shBody?.sub || (/^(script|busybox)$/.test(name) && subAny) || ((anyGit || code) && !safe)) uncertain();
         else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
       }

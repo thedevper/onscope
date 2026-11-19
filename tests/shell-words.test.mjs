@@ -33,3 +33,23 @@ test('an unquoted expansion after the = splits the word, a quoted one does not (
 test('each word keeps its source text, quotes and substitutions included (#323)', () => {
   assert.deepEqual(shellWords("env -S'-i' $(echo rm -rf /w/x)X=1 \"a b\"").at(-1).w.map((x) => x.src), ['env', "-S'-i'", '$(echo rm -rf /w/x)X=1', '"a b"']);
 });
+
+// #340: one unwrap loop for the scans; WRAPPERS marks the runners and each wrapper's positional words.
+test('skipWrapper steps over wrappers, their flags and pos words, never a runner; shellBody and boundNames (#340)', async () => {
+  const { skipWrapper, shellBody, boundNames, WRAPPERS } = await import('../scripts/shell-words.mjs');
+  const words = (s) => shellWords(s).at(-1).w;
+  const prog = (s) => skipWrapper(words(s), () => true).w?.[0]?.t;
+  for (const [s, p] of [['taskset 0x1 git push', 'git'], ['taskset -c 1 git push', 'git'], ['chrt -f 10 git push', 'git'], ['time -p git push', 'git'],
+    ['timeout -s KILL 5 git push', 'git'], ['nice -n 5 env X=1 git push', 'git'], ['do $x push', '$x'], ['xargs git push', 'xargs'], ['watch git status', 'watch']]) {
+    assert.equal(prog(s), p, s);
+  }
+  for (const r of ['xargs', 'watch', 'parallel']) assert.ok(WRAPPERS[r].runner, r);
+  assert.equal(shellBody(words("bash -c -e 'git push'"))?.t, 'git push');
+  assert.equal(shellBody(words("bash -c -o pipefail 'git push'"))?.t, 'git push');
+  assert.equal(shellBody(words("sh -c -- 'git push'"))?.t, 'git push');
+  assert.equal(shellBody(words('bash deploy.sh')), undefined);
+  const sub = (x) => !!x.sub;
+  assert.deepEqual(boundNames(words('for x in $(echo git)'), sub), ['x']);
+  assert.deepEqual(boundNames(words('read a b'), sub), ['a', 'b']);
+  assert.deepEqual(boundNames(words('for x in a b'), sub), []);
+});

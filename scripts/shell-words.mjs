@@ -73,8 +73,10 @@ export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
 export const INTERP = /^(node|nodejs|bun|deno|tsx|python[\d.]*|pypy[\d.]*|perl|ruby|php|osascript|lua|Rscript)$/
 // Wrappers that run their argument as the command, each with its own flags that take a value (short letters, long
 // names; opt: letters whose value can only be attached, GNU xargs -i -e -l and procps watch -d; split: the flags whose
-// value is a command line, read again through the wrapper itself when again is set) and the words it reads as
-// assignments (set; NAME=value when it has none). env and sudo take any word holding a = and run the next word:
+// value is a command line, read again through the wrapper itself when again is set), the words it reads as
+// assignments (set; NAME=value when it has none), pos: how many words it reads after its flags before the program
+// (timeout's duration, taskset's mask, chrt's priority, script's file; #337), and runner: it adds words from its input
+// or reads its words again (xargs, parallel, watch), so the words after it are not the command as written. env and sudo take any word holding a = and run the next word:
 // env 'a b=1' rm -rf x (#307); sudo the same unless the word starts with / or = (its parse_args.c is_envar, #315). env
 // sees the expanded word, so an expansion before the = may leave none ({rm,=1}, ${A:=rm}): that stays the program. A
 // word with no expansion at all ('a{b=1', quoted) keeps its = and is an assignment. A substitution before the = (pre:
@@ -84,15 +86,17 @@ export const nameAssign = p => !p.pre && !p.split && /^[A-Za-z_]\w*=/.test(p.t)
 export const anyAssign = p => !p.pre && !p.split && /=/.test(p.t) && (!(p.dyn || p.sub || p.br) || /^[^=$`{]*=/.test(p.t))
 export const WRAPPERS = {
   sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
-  doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'] },
+  doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'], runner: true },
   command: null, exec: { short: 'a' }, builtin: null, nohup: null, time: { short: 'of', long: ['output', 'format'] }, nice: { short: 'n', long: ['adjustment'] },
   // GNU env: -a -C -S -u and their long names; macOS env: -C -P -S -u; FreeBSD env also -L and -U.
   env: { short: 'aCSuPLU', long: ['argv0', 'chdir', 'split-string', 'unset'], split: ['S', 'split-string'], again: true, set: anyAssign },
-  timeout: { short: 'sk', long: ['signal', 'kill-after'] }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
-  xcrun: { long: ['sdk', 'toolchain'] }, ionice: { short: 'cn', long: ['class', 'classdata'] }, chrt: null, taskset: null, busybox: null,
-  watch: { short: 'n', opt: 'd', long: ['interval'] }, parallel: { short: 'jS' }, rtk: null, noglob: null,
+  timeout: { short: 'sk', long: ['signal', 'kill-after'], pos: 1 }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
+  xcrun: { long: ['sdk', 'toolchain'] }, ionice: { short: 'cn', long: ['class', 'classdata'] }, busybox: null,
+  // util-linux chrt: -T -P -D take a value, then the priority; taskset: its -c list or mask (taskset -c 1 x, taskset 0x1 x).
+  chrt: { short: 'TPD', long: ['sched-runtime', 'sched-period', 'sched-deadline'], pos: 1, posIf: /^\d+$/ }, taskset: { pos: 1 },
+  watch: { short: 'n', opt: 'd', long: ['interval'], runner: true }, parallel: { short: 'jS', runner: true }, rtk: null, noglob: null,
   // BSD script: -t time (-F takes none); util-linux script: -c command.
-  script: { short: 'tc', long: ['command'], split: ['c', 'command'] },
+  script: { short: 'tc', long: ['command'], split: ['c', 'command'], pos: 1 },
 }
 // A flag word that takes a value, read as getopt does: { name, value }, with value undefined when it is the next word.
 // A short letter takes the rest of its word (-S'rm -rf x', -iP/bin, -uroot) or else the next word, and an opt letter
@@ -130,6 +134,80 @@ export function wrapperFlag(a, f, w) {
 // The words a wrapper's command-line value (script -c 'x') stands for: the shell that runs it, or, when a substitution
 // builds it, that word as the program (its text is not in t).
 export const splitWords = (v, w) => (v.sub ? [v, ...w] : [{ t: 'sh', dyn: false, src: 'sh' }, { t: '-c', dyn: false, src: '-c' }, v]);
+
+// Shell words that may come before a command (then git …, ! gh …); time is a wrapper, with its own flags (time -p, #337).
+export const KEYWORDS = /^(if|then|elif|else|do|while|until|!)$/
+// How many pos words a wrapper reads off w: none when posIf says the word is not one (chrt -o x runs x, no priority).
+export const posWords = (spec, w) => (spec?.pos && (!spec.posIf || (w[0] && (w[0].dyn || spec.posIf.test(w[0].t)))) ? spec.pos : 0)
+// The command a segment's words run, for the scans that read its exact words (secret-scan, egress-scan), one loop for
+// both so a wrapper fix lands once (#340): ( { ) }, keywords, leading assignments and the wrappers (with their flags
+// and pos words) taken off the front. set(x, env) takes each assignment, a leading NAME=value or (env true) a word env
+// reads as one, and answers false when the scan cannot follow it. Gives { uncertain: true } for a word it cannot read
+// (an unknown wrapper flag, set's false), else { w, assigned: only assignments ran, wide: through script or busybox,
+// which the secret scan still scans in full (#332) }. command -v names a program and runs none: { w: [] }.
+export function skipWrapper(words, set) {
+  const w = words.map((x) => ({ ...x }))
+  while (w.length && (/^[({]+$/.test(w[0].t) || (KEYWORDS.test(w[0].t) && !w[0].dyn))) w.shift()
+  if (w[0]) w[0].t = w[0].t.replace(/^[({]+/, '')
+  while (w.length && /^[)}]+$/.test(w.at(-1).t)) w.pop()
+  if (w.length) w.at(-1).t = w.at(-1).t.replace(/[)}]+$/, '')
+  let assigned = false
+  let wrapped = false
+  let wide = false
+  for (;;) {
+    const a = w[0]?.t ?? ''
+    if (leadAssign(w[0], wrapped)) {
+      if (!set(w[0], false)) return { uncertain: true }
+      assigned = true
+      w.shift()
+    } else if (Object.hasOwn(WRAPPERS, a) && !WRAPPERS[a]?.runner && !w[0].dyn) {
+      if (a === 'command' && /^-[vV]$/.test(w[1]?.t ?? '')) return { w: [] }
+      wide ||= a === 'script' || a === 'busybox'
+      // time is a reserved word: the words after it are read as at the start of a command.
+      wrapped ||= a !== 'time'
+      w.shift()
+      if (a === 'rtk' && w[0]?.t === 'proxy') w.shift()
+      while (w[0]?.t.startsWith('-') || (a === 'env' && envSets(w[0]))) {
+        const f = w.shift()
+        if (a === 'env' && envSets(f)) {
+          if (!set(f, true)) return { uncertain: true }
+          continue
+        }
+        const r = wrapperFlag(a, f, w)
+        if (!r) return { uncertain: true }
+        if (r.split) return { w: splitWords(r.split, w), wide }
+      }
+      w.splice(0, posWords(WRAPPERS[a], w))
+    } else return { w, assigned: assigned && !w.length, wide }
+  }
+}
+// The -c string of a shell's words (w[0] the shell): the first word after its options once a -c is among them, as the
+// shell reads it (bash -c -e 'x', bash -c -o pipefail 'x', sh -c -- 'x' run x; #338). Undefined when no -c comes
+// before it or an option word holds an expansion; in bash deploy.sh -c prod the -c is the script's argument.
+export function shellBody(w) {
+  let c = false
+  for (let i = 1; i < w.length; i++) {
+    const x = w[i]
+    if (!x.dyn && (x.t === '--' || x.t === '-')) return c ? w[i + 1] : undefined
+    // -o and -O take the next word, also at the end of a bundle (bash -c -eo pipefail 'x').
+    if (!x.dyn && /^[-+]\w*[oO]$/.test(x.t)) { c ||= /^-\w*c/.test(x.t); i++ }
+    else if (!x.dyn && /^-\w*c\w*$/.test(x.t)) c = true
+    else if (x.dyn || !/^[-+]/.test(x.t)) return c ? x : undefined
+  }
+}
+// The names a command sets from text the line does not show, which, run as its program ($x push), may be any program
+// (#334, #338): NAME=$(…) or a NAME= from a name already so set (isBuilt), the name of a for or select over such a
+// word, and every name read sets (its input is any text: read x < <(echo gi''t)).
+export function boundNames(w, isBuilt) {
+  // In order, so a later assignment of the same command sees an earlier one (x=$(…) y=$x).
+  const names = []
+  const from = (x) => x.sub || isBuilt(x) || [...(x.src ?? x.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => names.includes(m[1] ?? m[2]))
+  for (const x of w) if (x.assign && from(x)) names.push(/^[A-Za-z_]\w*/.exec(x.t)[0])
+  const h = w.filter((x) => x.dyn || !(KEYWORDS.test(x.t) || x.assign))
+  if (/^(for|select)$/.test(h[0]?.t) && !h[0].dyn && h[1] && !h[1].dyn && h[2]?.t === 'in' && h.slice(3).some(from)) names.push(h[1].t)
+  if (h[0]?.t === 'read' && !h[0].dyn) names.push(...h.slice(1).filter((x) => !x.dyn && /^[A-Za-z_]\w*$/.test(x.t)).map((x) => x.t))
+  return names
+}
 
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];

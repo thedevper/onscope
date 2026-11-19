@@ -267,3 +267,39 @@ test('pypy, lua and Rscript one-liners and noglob rm are read (#332)', () => {
     assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
   }
 });
+
+// #337: taskset's mask, chrt's priority and time's -p come before the program, so the rm after them is read.
+test('rm after taskset, chrt or time -p is read as the program (#337)', () => {
+  for (const cmd of ['taskset 0x1 rm -rf /w/x', 'taskset -c 1 rm -rf /w/x', 'chrt -f 10 rm -rf /w/x', 'chrt 10 rm -rf /w/x', 'time -p rm -rf /w/x']) {
+    const r = trashCommand(cmd, '/T', 'S');
+    assert.ok(r.command || r.deny, cmd);
+  }
+  for (const cmd of ['taskset 0x1 ls /w/x', 'chrt -f 10 ls /w/x', 'timeout 5 ls /w/x']) assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+});
+
+// #339: rm's long tree flags, a prefixed string and a list sum build the same argv as "-rf".
+test('a shell-out argv with --recursive --force, r"-rf" or a list sum is denied (#339)', () => {
+  for (const cmd of [`python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "--recursive", "--force", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], r"-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"]] + ["-rf", "/w/x"])'`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+  for (const cmd of [`python3 -c 'import subprocess as s; s.run([sys.executable] + ["-m", "pytest", "-rf"])'`, `python3 -c 'import subprocess as s; s.run([a, "--recursive", x])'`,
+    `python3 -c 'import subprocess as s; s.run(["ls"] + ["-rf"])'`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+});
+
+// #337, #339 review: chrt with no priority (chrt -o x), rm's own flags and name starts, f"" and a list sum after a string head.
+test('chrt with no priority, rm flags that do not cut, --rec, f"-rf" and ["sudo"] + [T, "-rf"] are read (#337, #339 review)', () => {
+  for (const cmd of ['chrt -o rm -rf /w/x', 'chrt --other rm -rf /w/x',
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], r"-x", "-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "--no-preserve-root", "-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], "--rec", "--force", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run([os.environ["T"], f"-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run(["sudo"] + [os.environ["T"], "-rf", "/w/x"])'`]) {
+    const r = trashCommand(cmd, '/T', 'S');
+    assert.ok(r.command || r.deny, cmd);
+  }
+  assert.deepEqual(trashCommand(`python3 -c 'import subprocess as s; s.run([sys.executable, "-m", "pytest", "--rec"])'`, '/T', 'S'), {});
+});

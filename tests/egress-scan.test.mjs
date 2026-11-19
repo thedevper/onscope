@@ -465,3 +465,23 @@ test('an env word split by an expansion after its = is no assignment: it asks (#
   // A quoted value keeps the assignment, so the gh after it is read and its file scanned.
   assert.match(w.hook('env A="$(date)" gh gist create .env').reason, /credential at \.env:1/);
 });
+
+// #337 and #338: a send after taskset, chrt or time -p is read; gh named by for, read or a bash -c with more options
+// after the -c asks.
+test('a send after taskset, chrt or time -p is read; gh built for a for, read or bash -c -e asks (#337, #338)', () => {
+  const w = world();
+  for (const cmd of ['taskset 0x1 gh gist create .env', 'chrt -f 10 gh gist create .env', 'time -p gh gist create .env', "bash -c -o pipefail 'gh gist create .env'"]) {
+    assert.match(w.hook(cmd).reason, /credential at \.env:1/, cmd);
+  }
+  for (const cmd of ['for x in $(printf g%sh); do $x gist create .env; done', 'read x < <(printf g%sh); $x gist create .env', `bash -c -e "$(printf g%sh) gist create .env"`]) {
+    assert.equal(w.hook(cmd).decision, 'ask', cmd);
+  }
+  for (const cmd of ['for f in $(ls); do echo $f; done', 'time -p ls', 'taskset 0x1 ls']) silent(w.hook(cmd), cmd);
+});
+
+// #337, #338 review: chrt with no priority, -eo pipefail before the body, and y=$x after x=$(…) in one command.
+test('a send after chrt -o or bash -c -eo pipefail is read; gh named through y=$x asks (#337, #338 review)', () => {
+  const w = world();
+  for (const cmd of ['chrt -o gh gist create .env', "bash -c -eo pipefail 'gh gist create .env'"]) assert.match(w.hook(cmd).reason, /credential at \.env:1/, cmd);
+  assert.equal(w.hook('x=$(printf g%sh) y=$x; $y gist create .env').decision, 'ask');
+});

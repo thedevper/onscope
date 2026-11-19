@@ -313,3 +313,30 @@ test('every git call of the scan and of safety.mjs scopes starts with the shared
   assert.ok(calls.length > 1, calls.join('\n'));
   for (const call of calls) assert.ok(call.startsWith('-c core.fsmonitor=false -c core.hooksPath=/dev/null --no-optional-locks '), call);
 });
+
+// #337 and #338: git after taskset, chrt or time -p is read; git named by for, read or a bash -c with more options
+// after the -c scans everything.
+test('git after taskset, chrt or time -p is read; git built for a for, read or bash -c -e scans everything (#337, #338)', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const cwd = process.cwd();
+  for (const cmd of ['taskset 0x1 git push', 'taskset -c 1 git push', 'chrt -f 10 git push', 'time -p git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
+  }
+  for (const cmd of ["for x in $(echo gi''t); do $x push; done", "read x < <(echo gi''t); $x push", `bash -c -e "$(echo gi''t) push"`,
+    'for x in $(printf g%sit); do $x push; done', `bash -c -o pipefail "$(echo gi''t) push"`]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
+  for (const cmd of ['for f in $(ls); do echo $f; done', 'read -r ans; echo $ans', "bash -c -e 'echo hi'"]) assert.deepEqual(gitActions(cmd, cwd), [], cmd);
+});
+
+// #337, #338 review: an assignment built from one before it in the same command, a moved -c body with git hidden by
+// quotes, an option bundle ending in o, and chrt with no priority.
+test('x=$(…) y=$x, bash -c -e with a quoted git, -eo pipefail and chrt -o are read (#337, #338 review)', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const cwd = process.cwd();
+  for (const cmd of ["x=$(echo gi''t) y=$x; $y push", `bash -c -e 'g""it push'`, `sh -c -- 'g""it push'`, `bash -c -eo pipefail "$(echo gi''t) push"`]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
+  for (const cmd of ['chrt -o git push', 'chrt -f $P git push']) assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
+  assert.deepEqual(gitActions('x=1 y=$x; echo $y', cwd), []);
+});
