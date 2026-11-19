@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "private": true,
   "description": "Claude Code plugin: working rules, safe settings setup and session memory.",
   "license": "MIT",
