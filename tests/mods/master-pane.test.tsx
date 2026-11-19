@@ -132,7 +132,7 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0 }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string> }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -295,6 +295,15 @@ function world(on: On, files: Files, o: { env?: Record<string, string>; agents?:
     if (e.argv[0] === 'node' && e.argv[1]?.startsWith(`${DATA}/bin/`) && live.notInstalled) return { value: { exitCode: 1, stdout: '', stderr: `onscope: onscope is not installed in ${CONFIG} (no onscope@… entry in ${CONFIG}/plugins/installed_plugins.json whose folder holds it). Install or enable the onscope plugin, then open the master again.\n` } } as never
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: o.termOpen ?? 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/usr/sbin/lsof') return { value: { exitCode: 0, stdout: Object.entries(live.cwds).map(([pid, d]) => `p${pid}\nfcwd\nn${d}\n`).join(''), stderr: '' } } as never
+    // `git -C <dir> remote get-url origin`: live.remotes[dir]; `gh pr view <n> -R <slug> --json state -q .state`: live.prs[`slug#n`].
+    if (e.argv[0] === 'git' && e.argv[3] === 'remote') {
+      const url = live.remotes[e.argv[2] ?? '']
+      return { value: url ? { exitCode: 0, stdout: `${url}\n`, stderr: '' } : { exitCode: 2, stdout: '', stderr: 'error: No such remote' } } as never
+    }
+    if (e.argv[0] === 'gh' && e.argv[1] === 'pr' && e.argv[2] === 'view') {
+      const state = live.prs[`${e.argv[e.argv.indexOf('-R') + 1]}#${e.argv[3]}`]
+      return { value: state ? { exitCode: 0, stdout: `${state}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: 'no pull requests found' } } as never
+    }
     if (e.argv[0] === 'git') live.onGit?.()
     if (e.argv[0] === 'git') return { value: !live.git ? { exitCode: 128, stdout: '', stderr: 'not a repository' } : { exitCode: 0, stdout: e.argv[3] === 'status' ? live.git.status : live.git.unpushed, stderr: '' } } as never
     // `ps -axo pid=,ppid=,pgid=,command=`: the next of live.trees (none: ps fails); `kill`: recorded.
@@ -1425,6 +1434,111 @@ function closedSession(cwd: string) {
 const missPolls = async (w: { clock: { advance: (ms: number) => Promise<unknown> } }, n = 7) => {
   for (let i = 0; i < n; i++) await w.clock.advance(5_000)
 }
+
+// Issue #351: a closed session's question asked `days` ago (its waiting_at), its thread's Decisions lines given.
+const DAY = 86_400_000
+const dayOf = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+function closedAsking(line: string, days: number, decisions: string[] = []) {
+  const files = closedSession('/work/old')
+  const path = `${DATA}/domains/shop-demo/threads/old.md`
+  const text = thread('thread:old', 'old work', line).replace('session: sess-x', 'session: sess-gone').replace('waiting_on_owner:', `waiting_at: ${new Date(NOW - days * DAY).toISOString()}\nwaiting_on_owner:`)
+  files[path] = { text: decisions.length ? `${text}\n## Decisions\n${decisions.map(d => `- ${d}`).join('\n')}\n` : text, mtimeMs: NOW - days * DAY }
+  return files
+}
+const flat = async (ui: Ui) => (await texts(ui)).replace(/\s+/g, ' ')
+
+test('a closed session\'s question asked days ago is folded into an old group with its age, out of the รอคุณ count', async ($, on) => {
+  const w = world(on, closedAsking('keep the old bucket? [keep it | delete it]', 5), { idle: true, cmux: true })
+  await $.session.start(START)
+  // Until its session counts as gone (as เปิดกลับมา reads it), it may still be running and waiting: kept in รอคุณ.
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).toContain('รอคุณ 1')
+  expect(await flat(ui)).not.toContain('คำถามเก่า')
+  await ui.unmount()
+  await missPolls(w)
+  ui = await $.ui.mount(pane('terminal'))
+  let all = await flat(ui)
+  expect(all).toContain('ไม่มีอะไรรอคุณ')
+  expect(all).toContain('คำถามเก่า 1 ข้อ')
+  expect(all).not.toContain('keep the old bucket?')
+  await ui.press({ key: 'old-questions' })
+  all = await flat(ui)
+  expect(all).toContain('thread:old ? keep the old bucket?')
+  expect(all).toContain('ถามไว้ 5 วันก่อน')
+  await ui.unmount()
+})
+
+test('a closed session\'s question asked a day ago stays in รอคุณ, with its age', async ($, on) => {
+  const w = world(on, closedAsking('keep the old bucket? [keep it | delete it]', 1), { idle: true, cmux: true })
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = await flat(ui)
+  expect(all).toContain('รอคุณ 1')
+  expect(all).toContain('thread:old ? keep the old bucket?')
+  expect(all).toContain('ถามไว้ 1 วันก่อน')
+  expect(all).not.toContain('คำถามเก่า')
+  await ui.unmount()
+})
+
+// Waits out the pane's PR_TTL_MS (10 minutes) twice.
+test('a closed session\'s question naming a merged PR is marked stale and folded, an open PR\'s stays', { mockedBudgetMs: 23 * 60_000 }, async ($, on) => {
+  const w = world(on, closedAsking('merge PR #12? [merge | not yet]', 0.01), { idle: true, cmux: true })
+  w.live.remotes['/work/old'] = 'git@github.com:acme/shop.git'
+  w.live.prs['acme/shop#12'] = 'OPEN'
+  await $.session.start(START)
+  await missPolls(w)
+  await w.clock.advance(2_000)
+  let ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).toContain('thread:old ? merge PR #12?')
+  expect(await flat(ui)).not.toContain('คำถามเก่า')
+  await ui.unmount()
+  expect(w.runs.filter(r => r[0] === 'gh')).toEqual([['gh', 'pr', 'view', '12', '-R', 'acme/shop', '--json', 'state', '-q', '.state']])
+  w.live.prs['acme/shop#12'] = 'MERGED'
+  await w.clock.advance(11 * 60_000) // an open PR is looked up again after PR_TTL_MS
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).toContain('คำถามเก่า 1 ข้อ')
+  await ui.press({ key: 'old-questions' })
+  expect(await flat(ui)).toContain('อาจไม่ต้องตอบแล้ว: PR #12 merge แล้ว')
+  await ui.unmount()
+  // A merged PR is final: never looked up again.
+  const asked = w.runs.filter(r => r[0] === 'gh').length
+  await w.clock.advance(11 * 60_000)
+  expect(w.runs.filter(r => r[0] === 'gh').length).toBe(asked)
+})
+
+test('a closed session\'s question naming two PRs looks neither up', async ($, on) => {
+  const w = world(on, closedAsking('merge PR #12 or PR #13 first? [12 | 13]', 0.01), { idle: true, cmux: true })
+  w.live.remotes['/work/old'] = 'git@github.com:acme/shop.git'
+  w.live.prs['acme/shop#12'] = 'MERGED'
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).toContain('รอคุณ 1')
+  await ui.unmount()
+  expect(w.runs.filter(r => r[0] === 'gh')).toEqual([])
+})
+
+test('a closed session\'s question with a decision line dated after it is marked stale; one the same day, or one map.mjs writes itself, is not', async ($, on) => {
+  const later = closedAsking('keep the old bucket? [keep it | delete it]', 2, [`${dayOf(NOW - 2 * DAY)}: ตัดสินเอง: asked then`, `${dayOf(NOW - DAY)}: ตัดสินเอง: kept the bucket`])
+  const w = world(on, later, { idle: true, cmux: true })
+  await $.session.start(START)
+  await missPolls(w)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'old-questions' })
+  expect(await flat(ui)).toContain(`อาจไม่ต้องตอบแล้ว: thread บันทึกการตัดสินใจไว้หลังถาม (${dayOf(NOW - DAY)})`)
+  await ui.unmount()
+  const path = `${DATA}/domains/shop-demo/threads/old.md`
+  w.files[path] = closedAsking('keep the old bucket? [keep it | delete it]', 2, [`${dayOf(NOW - 2 * DAY)}: ตัดสินเอง: asked then`,
+    `${dayOf(NOW - DAY)} 09:00: s2 took the thread over from s1`, `${dayOf(NOW - DAY)} 09:05: destination changed. Was: the old goal`])[path]!
+  w.files[path]!.mtimeMs = NOW + 1_000
+  await w.clock.advance(2_000)
+  ui = await $.ui.mount(pane('terminal'))
+  const all = await flat(ui)
+  expect(all).toContain('รอคุณ 1')
+  expect(all).not.toContain('อาจไม่ต้องตอบแล้ว')
+  await ui.unmount()
+})
 
 test('reopen resumes the session in cmux with the owner\'s prompt suggestions, the claude found on PATH past cmux\'s shim', async ($, on) => {
   // A claude path left in the env by settings from before 0.3.1 is not read; cmux's per-window shim is skipped.

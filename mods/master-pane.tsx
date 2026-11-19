@@ -77,7 +77,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string; thread?: string; stale?: string }
 // kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
 type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; shares?: string; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
@@ -376,6 +376,80 @@ async function sessionCwd($: EngineInterface, session: string): Promise<string |
 async function sessionGone($: EngineInterface, session: string, fresh = false): Promise<boolean> {
   return missedPolls(session) >= GONE_POLLS && !(await processLive($, session, fresh))
 }
+// Issue #351: a closed session's questions pile up for weeks after their step happened another way. Such a question asked
+// OLD_MS ago or more, or one whose answer is already visible (q.stale), is folded into its own old group, with its age.
+// Only a closed session's, gone as เปิดกลับมา reads it (markGone): a live session records decisions while it waits (brief:
+// take the recommended choice and carry on) and its answer goes to it, so neither rule is read for it. Marked, never dropped: the owner's ทิ้ง still decides.
+const OLD_MS = 3 * 86_400_000
+const PR_TTL_MS = 10 * 60_000 // an open PR (or a failed look) is looked up again this often; a merged or closed one never
+const prLooks = new Map<string, { state?: string; at: number; busy?: boolean }>() // `${session}\n${slug}\n${n}` -> its look
+const decisionDays = new Map<string, { mtimeMs: number; days: string[] }>() // thread path -> its Decisions lines' dates
+const dayOf = (ms: number) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+// The newest Decisions line dated after the day the question was asked (map.mjs dates a decision by day only, so a
+// decision the same day is not taken as later), or undefined. The lines map.mjs writes itself (a take-over, a destination
+// change) answer nothing.
+async function decisionAfter($: EngineInterface, q: Question): Promise<string | undefined> {
+  if (!q.thread || !qStamp(q)) return undefined
+  let got = decisionDays.get(q.thread)
+  if (got?.mtimeMs !== q.writtenAt) {
+    const text = await $.fs.read(q.thread).catch(() => undefined)
+    if (typeof text !== 'string') return undefined
+    const section = /^## Decisions[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text.replace(/\r\n?/g, '\n'))?.[1] ?? ''
+    const own = /: (?:\S+ took the thread over from \S+|destination changed\. Was: .*)$/
+    got = { mtimeMs: q.writtenAt ?? 0, days: [...section.matchAll(/^- (\d{4}-\d{2}-\d{2})\b.*$/gm)].filter(m => !own.test(m[0])).map(m => m[1]!) }
+    decisionDays.set(q.thread, got)
+  }
+  const asked = dayOf(qStamp(q))
+  const last = got.days.filter(d => d > asked).sort().at(-1)
+  return last && `thread บันทึกการตัดสินใจไว้หลังถาม (${last})`
+}
+// The one PR a question names (`PR #12`, or a github.com pull link with its repo); none when it names two or more.
+function prOfQuestion(text: string): { n: string; slug?: string } | undefined {
+  const links = [...text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/g)].map(m => ({ n: m[2]!, slug: m[1]! }))
+  const bare = [...text.matchAll(/\bPR\s*#(\d+)\b/gi)].map(m => ({ n: m[1]! }))
+  return new Set([...links, ...bare].map(x => x.n)).size === 1 ? (links[0] ?? bare[0]) : undefined
+}
+// The PR's state as last looked up; a missing or due look starts in the background (gh pr view, the repo from the
+// link or from the session's folder's origin remote) and redraws when it lands.
+function prStale($: EngineInterface, q: Question, now: number): string | undefined {
+  const pr = q.session ? prOfQuestion(q.text) : undefined
+  if (!pr) return undefined
+  const key = `${q.session}\n${pr.slug ?? ''}\n${pr.n}`
+  const look = prLooks.get(key)
+  const final = look?.state === 'MERGED' || look?.state === 'CLOSED'
+  if (!look?.busy && !final && (!look || now - look.at >= PR_TTL_MS)) {
+    prLooks.set(key, { ...look, at: now, busy: true })
+    void (async () => {
+      let slug = pr.slug
+      if (!slug) {
+        const dir = await sessionCwd($, q.session!)
+        const r = dir ? await $.process.run(['git', '-C', dir, 'remote', 'get-url', 'origin'], { timeoutMs: 3_000 }).catch(() => undefined) : undefined
+        slug = r?.exitCode === 0 ? /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(r.stdout.trim())?.[1] : undefined
+      }
+      const r = slug ? await $.process.run(['gh', 'pr', 'view', pr.n, '-R', slug, '--json', 'state', '-q', '.state'], { timeoutMs: 15_000 }).catch(() => undefined) : undefined
+      const state = r?.exitCode === 0 ? r.stdout.trim() : undefined
+      prLooks.set(key, { state, at: now })
+      if (state !== look?.state) $.ui.invalidate('ui.render')
+    })().catch(() => prLooks.set(key, { at: now }))
+  }
+  return look?.state === 'MERGED' ? `PR #${pr.n} merge แล้ว` : look?.state === 'CLOSED' ? `PR #${pr.n} ปิดไปแล้ว (ไม่ได้ merge)` : undefined
+}
+// Marks each closed question whose answer looks already given (q.stale, with why); the marks, for the redraw signature.
+async function markStale($: EngineInterface, qs: Question[]): Promise<string> {
+  const now = await $.clock.now()
+  for (const q of qs) if (closedAsk(q)) q.stale = (await decisionAfter($, q)) ?? prStale($, q, now)
+  const threads = new Set(qs.map(q => q.thread)), sessions = new Set(qs.map(q => q.session))
+  for (const k of decisionDays.keys()) if (!threads.has(k)) decisionDays.delete(k)
+  for (const k of prLooks.keys()) if (!sessions.has(k.split('\n')[0]!)) prLooks.delete(k)
+  return qs.map(q => (isOld(q, now) ? 'o' : '') + (q.stale ?? '')).join('|')
+}
+const closedAsk = (q: Question) => q.loose === 'closed' && !q.review && (q.gone === true || !q.session)
+const isOld = (q: Question, now: number) => closedAsk(q) && (q.stale !== undefined || (qStamp(q) > 0 && now - qStamp(q) >= OLD_MS))
+let showOld = false // the old group, folded until opened
+
 // Marks each closed question whose session is gone (q.gone); the sessions marked.
 async function markGone($: EngineInterface, qs: Question[]): Promise<string[]> {
   for (const q of qs) if (q.loose === 'closed' && q.session) q.gone = await sessionGone($, q.session)
@@ -401,7 +475,7 @@ export function parseQuestion(line: string): { text: string; options: string[]; 
 // the thread's waitingStamps, one per line (the reader settles the waiting_at fallback); a 0 leaves base.askedAt.
 // Thread text is written by a worker: no control, bidi or zero-width character reaches the pane
 // or, through an option, the prompt box.
-function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set'>, stamps: number[] = []): Question[] {
+function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set' | 'thread'>, stamps: number[] = []): Question[] {
   const lines = waitingLines(line)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
   const qs = lines.map((l, i) => ({ ...parseQuestion(l), at: stamps[i] })).filter(q => clean(q.text).trim())
@@ -470,7 +544,7 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
     if (!t.waitingOnOwner || held.has(t.id)) continue
     const agent = agentsList.find(a => t.session && a.sessionId === t.session)
     const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
-    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs }), undefined)
+    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs, thread: t.path }), undefined)
     if (name) found.set(name, t.session)
     questions.push(...qs)
   }
@@ -493,6 +567,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
   await markGone($, questions)
+  await markStale($, questions)
   const found = liveAgents(list, live.list)
   const agents = list.map(w => found.get(w.name))
   // The live session, and the registry's too when it changed: the worker's journal and edits span both. Stopped since
@@ -2340,7 +2415,8 @@ async function tickNow($: EngineInterface) {
   // A closed question's session turning gone (GONE_POLLS missed, its process ended) redraws too: that is when its
   // เปิดกลับมา shows. The ps behind it runs once per good listing, and only for such a session.
   const gone = await markGone($, qs)
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}`
+  const stale = await markStale($, qs)
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -2523,14 +2599,18 @@ export const register: Register = on => {
     for (const r of snap.rows) if (done.has(r.name)) r.asking = false
     const exact = (a: Question, b: Question) => a.worker !== b.worker && a.text === b.text && a.options.join('|') === b.options.join('|')
     const joined = (a: Question, b: Question) => merges.get(`${keyOf(a)}\n\n${keyOf(b)}`) === true
-    const same = (a: Question, b: Question) => exact(a, b) || joined(a, b)
+    // Never across the old group (#351): a live question is never folded in, or dropped, as an old one's twin.
+    const same = (a: Question, b: Question) => isOld(a, now) === isOld(b, now) && (exact(a, b) || joined(a, b))
     const shown = asked.filter((q, i) => !asked.slice(0, i).some(p => same(p, q)))
     suggestMerges($, shown)
     const suggested = (q: Question) => (hints?.sig === shown.map(keyOf).join('\n\n') ? hints.pairs : []).filter(p => p.startsWith(`${keyOf(q)}\n\n`) && !merges.has(p))
       .map(p => ({ pair: p, other: shown.find(x => p === `${keyOf(q)}\n\n${keyOf(x)}`) })).filter(s => s.other)
     // Review items ([รีวิว]) hold no step: they go in their own box below, never counted as waiting on the owner.
     const reviews = shown.filter(q => q.review)
-    const gates = shown.filter(q => !q.review)
+    // A closed session's old or already-answered question waits apart, folded (issue #351), never counted as waiting.
+    const olds = shown.filter(q => isOld(q, now))
+    const gates = shown.filter(q => !q.review && !isOld(q, now))
+    const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
     const waiting = cards.length + gates.length
     const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
@@ -2724,7 +2804,7 @@ export const register: Register = on => {
       const twins = asked.filter(x => same(q, x))
       // One press per question at a time: a handover waits up to HANDOVER_ACK_MS for its ack, and a second press
       // meanwhile would hand over a second owner's prompt.
-      const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, shown)), `answer:${key}`)
+      const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, focusable)), `answer:${key}`)
       const like = suggested(q)
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
@@ -2734,7 +2814,7 @@ export const register: Register = on => {
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
       item(`q-${id}`, `question:${state}`, `${q.worker}: ${q.text}`, reopenable ? `reopen offered: session ${q.session} not in ${missedPolls(q.session!)} good claude agents --json listings in a row (${GONE_POLLS} needed), no process runs it, and no worker holds the thread` : undefined)
-      const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface).then(focusNext($, q, shown))), 'quiet')
+      const drop = chip(`close-q-${id}`, 'ทิ้ง', onPress($, () => dropQuestion($, q, twins, `question:${state}`, live, asked, e.surface).then(focusNext($, q, focusable))), 'quiet')
       return shut(
       <Box key={`item-q-${id}`} flexDirection="column">
         {(unsent.length > 1 || held > 0) && mine.find(x => shown.includes(x)) === q && (
@@ -2744,11 +2824,13 @@ export const register: Register = on => {
                 picks left held when the worker took the set's other questions out: then it sends them as the whole set. */}
             {held > 0 && WORKER_NAME.test(q.worker) && chip(`send-part-${id}`, held < unsent.length ? `ส่งเท่าที่ตอบ (${held})` : `ส่งคำตอบ (${held})`, onPress($, () => {
               const first = unsent.find(x => drafts.has(keyOf(x)))!
-              return answerOne($, first, '', e.surface, asked, true).then(focusNext($, first, shown))
+              return answerOne($, first, '', e.surface, asked, true).then(focusNext($, first, focusable))
             }), 'quiet')}
           </Box>
         )}
         {q.loose && <Text color={P.dim}>{q.loose === 'live' ? 'ไม่ได้เป็น worker แล้ว ตอบใน session นี้ได้' : q.gone ? 'session ของคำถามนี้ปิดอยู่ เปิดกลับมาก่อนจึงจะตอบได้' : q.session && missedPolls(q.session) === 0 ? 'session ของคำถามนี้ยังเปิดอยู่ (ไม่ได้เป็น worker) ตอบใน session นั้นได้เลย' : 'session ของคำถามนี้ไม่ได้อยู่ในรายการ กำลังตรวจว่าปิดไปจริงไหม'}</Text>}
+        {q.loose === 'closed' && qStamp(q) > 0 && <Text color={P.dim}>ถามไว้ {ago(now - qStamp(q))}</Text>}
+        {q.stale && <Text color={P.warn} wrap="wrap">อาจไม่ต้องตอบแล้ว: {q.stale} ตรวจแล้วกด ทิ้ง ได้</Text>}
         {reopenable && <Box paddingLeft={2}>{chip(`reopen-${id}`, 'เปิดกลับมา', onPress($, () => reopen($, D, q.session!, e.surface)), 'normal', nextKey())}</Box>}
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
@@ -2778,7 +2860,7 @@ export const register: Register = on => {
         {sent === undefined && picked !== undefined && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
             <Text color={P.ok} wrap="wrap">✓ {picked === NOPE ? 'ไม่ทำ' : picked === LATER ? 'เก็บไว้ทีหลัง' : picked === CHOICES ? 'ขอตัวเลือก' : picked}</Text>
-            {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key).then(focusNext($, q, shown, true))), 'quiet')}
+            {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key).then(focusNext($, q, focusable, true))), 'quiet')}
           </Box>
         )}
         {sent === undefined && picked === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
@@ -2837,6 +2919,17 @@ export const register: Register = on => {
       <Box key="reviews" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
         <Text bold color={P.text}>รีวิวทีหลัง {reviews.length} <Text color={P.dim}>ทำไปแล้ว ไม่ได้รอคุณ</Text></Text>
         {ruled(reviews.map(q => question(q)))}
+      </Box>
+    )
+
+    // Drawn after the review box, so opening it never moves the review items' number keys.
+    const oldBox = olds.length > 0 && (
+      <Box key="old-questions-box" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text bold color={P.text}>คำถามเก่า {olds.length} ข้อ <Text color={P.dim}>session ปิดไปแล้ว ถามไว้เกิน {OLD_MS / 86_400_000} วัน หรือดูเหมือนตอบไปแล้ว</Text></Text>
+          {chip('old-questions', showOld ? 'ซ่อน' : 'ดู', () => { showOld = !showOld; $.ui.invalidate('ui.render') }, 'quiet')}
+        </Box>
+        {showOld && ruled(olds.map(q => question(q)))}
       </Box>
     )
 
@@ -3025,6 +3118,7 @@ export const register: Register = on => {
         {cockpit}
         {parkedBox}
         {waitBox}
+        {oldBox}
         {reviewBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
