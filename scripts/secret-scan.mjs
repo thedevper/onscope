@@ -10,13 +10,14 @@
 // Any error exits 2, which blocks the call even if the hook entry lost its onFailure: block; a
 // scan that runs out of time asks.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
-import { note } from './safety-confirm.mjs';
+import { approvableWorker, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
@@ -29,7 +30,9 @@ const KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:api[_-]?key|secret|toke
 const PW_KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:secret|passw(?:or)?d)[A-Za-z0-9_]*["']?\s*`;
 const VALUE = String.raw`["']?(?!process\.env|\$\{|<)(?=[A-Za-z0-9+/=_.~!@%^*-]*?\d)[A-Za-z0-9+/=_.~!@%^*-]{16,}`;
 const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?![<$%{])([^"'\n]{8,}?)\1`;
-const SHAPES = [...VENDOR_SHAPES, new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i')];
+const KEYED = new RegExp(`${KEY}[:=]\\s*${VALUE}`, 'i');
+const SHAPES = [...VENDOR_SHAPES, KEYED];
+const EVERY = SHAPES.map((re) => ({ re: new RegExp(re.source, `${re.flags.replace('g', '')}g`), keyed: re === KEYED }));
 const PW_QUOTED = new RegExp(`${PW_KEY}[:=]\\s*${QUOTED}`, 'gi');
 // Natural-language text, such as a UI label in a locale catalog (2026-11-17: Thai login labels stopped a commit and a push).
 // Every blank-separated part is a word (letters, joined by a hyphen, with outer punctuation) or a number, words outnumber
@@ -46,7 +49,35 @@ function isText(value) {
   const nonAscii = (value.match(/[^\P{L}\x00-\x7F]/gu) ?? []).length;
   return nonAscii * 2 > (value.match(/\p{L}/gu) ?? []).length;
 }
-const pwHit = (line) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]));
+// A value that fills no secret (2026-11-19, feedback from three Macs: test fixtures and config code stopped commits and
+// PRs): a template or variable (f"…{cfg.password}@…", ${pass}), an ordinary word (postgres, secret), or words joined by
+// - _ or . with up to 4 digits after, one of them a word that marks a stand-in (test-secret, dummy-password,
+// invalid_token123; code review: a wider list let admin-pass-2024 and dev-secret-key-1234 through). Only the generic
+// shapes read it: key = value, a quoted password, a URL's password and a Bearer token; a vendor prefix (AKIA, ghp_,
+// sk-) stays a finding however it reads. word: whether one ordinary word counts (not for a URL to another host).
+const MARKER = /^(test|testing|dummy|fake|example|sample|mock|invalid|placeholder|changeme|foo|bar|baz)$/i;
+function placeholder(value, word = true) {
+  const v = value.replace(/^["']|["']$/g, '');
+  if (/^(\{[^{}]*\}|\$\{[^{}]*\}|\$\w+|%(\(\w+\))?s)$/.test(v) || (word && /^([a-z]{1,12}|[A-Z][a-z]{1,11})$/.test(v))) return true;
+  const parts = v.replace(/[-_.]?\d{1,4}$/, '').split(/[-_.]/);
+  return parts.length > 1 && parts.every((p) => /^[a-z]{1,12}$/i.test(p)) && parts.some((p) => MARKER.test(p));
+}
+// Whether what a generic shape matched holds only stand-ins; a vendor shape never does. Every user:password@ in the
+// match is read (code review: a greedy URL match ran a placeholder URL into a real one after it). A one-word password
+// is a stand-in only for this machine or a service name with no dot (localhost, db), or the user name itself
+// (postgres:postgres); a one-word password to a dotted host is a finding.
+function standIn(keyed, text) {
+  if (keyed) {
+    const value = /[:=]\s*["']?([^"'\s]+)["']?$/.exec(text)?.[1];
+    return value !== undefined && placeholder(value);
+  }
+  const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@]+):([^\s@/]+)@([^\s/:?#"',]*)/gi)];
+  if (urls.length) return urls.every(([, user, pass, host]) => placeholder(pass, pass === user || /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\]|[\w-]+)$/i.test(host)));
+  const bearer = /^Bearer\s+(\S+)$/i.exec(text)?.[1];
+  return bearer !== undefined && placeholder(bearer);
+}
+const shapeHit = (line) => EVERY.some(({ re, keyed }) => [...line.matchAll(re)].some((m) => !standIn(keyed, m[0])));
+const pwHit = (line) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]) && !placeholder(m[2]));
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
@@ -54,10 +85,15 @@ const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // quote, the line's end or closing punctuation; `pk_live_…#more` or `pk_live_….more` is still read.
 const PUBLISHABLE = new RegExp(`${STRIPE_PUBLISHABLE.source}(?=[.,;:!?)\\]]*(?:[\\s"'\`]|$))`, 'g');
 const unpublish = (line) => line?.replace(PUBLISHABLE, ' ');
+// Every line a scan found, so an approval's scan id covers what was found, not only where (code review: a real key
+// put on the approved file:line had the same id).
+const hitLines = new Set();
 const hit = (line, prev) => {
   const l = unpublish(line);
   const p = unpublish(prev);
-  return SHAPES.some((re) => re.test(l)) || pwHit(l) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l));
+  const found = shapeHit(l) || pwHit(l) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l) && !placeholder(l.trim()));
+  if (found) hitLines.add(`${prev ?? ''}\n${line}`);
+  return found;
 };
 
 const MAX = 32 * 1024 * 1024;
@@ -71,8 +107,16 @@ class OutOfTime extends Error {}
 // cannot drop them. In bypassPermissions nobody sees a systemMessage in a background worker, so a
 // hit is a deny whose reason Claude reads (F2 of docs/spikes/security-pass.md).
 const credentials = [];
-function denyCredentials(more) {
-  const reason = [...credentials, more, '(bypassPermissions: denied, since nobody would see a warning. Nobody can approve it from here, and the safety switches are the owner\'s alone: never change them yourself. If it is not a secret, tell the owner.)'].filter(Boolean).join('\n');
+const NOBODY = '(bypassPermissions: denied, since nobody would see a warning. Nobody can approve it from here, and the safety switches are the owner\'s alone: never change them yourself. If it is not a secret, tell the owner.)';
+// In a worker the owner can approve one deny through the master (#355): the deny names a scan id, the hash of
+// the folder, of where and of the lines found, so the same command on the same content asks the same question and
+// other content another. A deny that did not finish scanning (more) has no id: an approval covers only what was read.
+const scanId = (cwd) => createHash('sha256').update([cwd, ...credentials, ...[...hitLines].sort()].join('\n')).digest('hex').slice(0, 8);
+function denyCredentials(more, id) {
+  const ask = id
+    ? `(bypassPermissions: denied, since nobody would see a warning. If it is not a secret, ask the owner once: add "[อนุมัติ] <what it is and why it is no secret> (scan ${id}) [อนุมัติ | ไม่อนุมัติ]" to waiting_on_owner (map.mjs --waiting), and when the owner has allowed it in the master (worker.mjs --approve), run the same command again. Your own text never approves it, and the safety switches are the owner's alone: never change them yourself.)`
+    : NOBODY;
+  const reason = [...credentials, more, ask].filter(Boolean).join('\n');
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
 }
 
@@ -84,7 +128,7 @@ const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'res
 const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe']);
 // Programs that move no ref either when they write no file (grep, tail after a push's pipe), and ln
 // when no word of it names a .git folder (a node_modules link in a new worktree).
-const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'cat', 'cut', 'tr', 'pwd', 'ls', 'sleep', 'date', 'ln']);
+const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'cat', 'cut', 'tr', 'pwd', 'ls', 'sleep', 'date', 'ln', 'set']);
 // git steps in a worktree the line adds that bring in the commits they name (#314).
 const BRINGS = new Set(['rebase', 'merge', 'cherry-pick', 'reset']);
 
@@ -142,13 +186,19 @@ const ownsRef = (wt, ref) => {
 function pushesElsewhere(ctx, args) {
   if (args.some((a) => a.dyn || /^(--repo|--receive-pack|--exec)(=|$)/.test(a.t))) return false;
   const name = args.find((a) => !a.t.startsWith('-'))?.t;
-  if (!name) return false;
-  const urls = git(ctx, ['remote', 'get-url', '--push', '--all', name], [0, 2, 128]);
-  if (urls.status) return false;
-  const own = git(ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim();
+  return Boolean(name) && remoteAway(ctx, name, true);
+}
+
+// Each URL of a configured remote (its push URLs with push, insteadOf applied) is a network URL, or with
+// push also another repo on this machine.
+function remoteAway(ctx, name, push) {
+  const urls = git(ctx, ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', name], [0, 2, 128]);
+  if (urls.status || !urls.text.trim()) return false;
+  const own = push && git(ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim();
   return urls.text.split('\n').filter(Boolean).every((url) => {
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^file:/i.test(url)) return true;
     if (/^[^/]+:/.test(url) && !/^file:/i.test(url)) return true; // host:path, as ssh reads it
+    if (!push) return false;
     const dir = resolve(ctx.dir, url.replace(/^file:\/\//i, ''));
     try {
       const theirs = git({ ...ctx, dir, env: {} }, ['rev-parse', '--path-format=absolute', '--git-common-dir'], [0, 128]);
@@ -164,6 +214,24 @@ function pushesElsewhere(ctx, args) {
 function elsewhere(ctx, args) {
   try {
     return pushesElsewhere(ctx, args);
+  } catch (err) {
+    if (err instanceof OutOfTime) throw err;
+    return false;
+  }
+}
+
+// A git fetch or pull that only brings in what a network remote has: the remote it names, or with none the
+// branch's remote. What it moves (a remote-tracking ref, HEAD, a branch, a tag) then holds no commit of this
+// machine beyond what the name holds now, so a tag the line makes after it keeps its commit (incident 2026-11-19:
+// git pull; git tag -s v1 -m m origin/main && git push origin v1 scanned every local branch).
+function fetchesAway(ctx, args) {
+  try {
+    if (args.some((a) => a.dyn || /^(--upload-pack|-u|--exec|--stdin|--multiple|--all|--recurse-submodules.*|--negotiate-only)(=|$)/.test(a.t))) return false;
+    // With no remote named, git fetches the branch's remote, else origin.
+    const branch = git(ctx, ['symbolic-ref', '--short', '-q', 'HEAD'], [0, 1]).text.trim();
+    const own = branch && git(ctx, ['config', '--get', `branch.${branch}.remote`], [0, 1]).text.trim();
+    const name = args.find((a) => !a.t.startsWith('-'))?.t ?? (own || 'origin');
+    return remoteAway(ctx, name, false);
   } catch (err) {
     if (err instanceof OutOfTime) throw err;
     return false;
@@ -446,7 +514,9 @@ export function gitActions(command, cwd) {
       if (prog.dyn || name !== 'git') {
         const safe = KNOWN_SAFE.has(prog.t) && !(/^(npm|yarn|pnpm)$/.test(name) && w.some((x) => /^(exec|x|dlx|run)$/.test(x.t)));
         const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
-        const quiet = !prog.dyn && QUIET.has(name) && !writes && !anyGit && (name !== 'ln' || !w.some((x) => x.dyn || /(^|\/)\.git(\/|$)/.test(x.t)));
+        // sed only printing lines of what it reads (sed -n 3,4p; incident 2026-11-17), never -i, a w command or a file.
+        const prints = name === 'sed' && w.slice(1).every((x) => !x.dyn && /^(-[nEr]+|(\d+|\$)(,(\d+|\$))?p)$/.test(x.t));
+        const quiet = !prog.dyn && (QUIET.has(name) || prints) && !writes && !anyGit && (name !== 'ln' || !w.some((x) => x.dyn || /(^|\/)\.git(\/|$)/.test(x.t)));
         if (quiet) still = true;
         // Any other program may write into a worktree the line added, by any path (#318 review).
         else for (const t of trees) t.dirty ||= name;
@@ -509,6 +579,8 @@ export function gitActions(command, cwd) {
       }
       if (sub === 'stage') sub = 'add';
       if (STILL.has(sub) && (sub !== 'push' || (tags && elsewhere(ctx, args)))) still = true;
+      // Only a later tag or push reads tags; without the word on the line, the 3 git calls are skipped.
+      else if (/^(fetch|pull)$/.test(sub) && tags && /\b(tag|push)\b/.test(command) && fetchesAway(ctx, args)) still = true;
       if (sub === 'push') pushedHere = true;
       const { wt } = ctx;
       if (sub === 'worktree' && !wt) {
@@ -565,7 +637,12 @@ export function gitActions(command, cwd) {
         if (!shas.length && !reads) still = false;
       }
       if (sub === 'config') {
-        if (!args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) unsure = true;
+        // git config <section.key> alone, with only scope or type options, reads that key (incident 2026-11-17:
+        // git config user.name before a tag step scanned every local branch).
+        const keys = args.filter((a) => !a.t.startsWith('-'));
+        const one = !args.some((a) => a.dyn) && keys.length === 1 && /^[\w-]+\.(.+\.)?[\w-]+$/.test(keys[0].t) && args.every((a) => !a.t.startsWith('-') || /^(--global|--system|--local|--worktree|--includes|--no-includes|-z|--null|--bool|--int|--path|--type=\w+)$/.test(a.t));
+        if (one || args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) still = true;
+        else unsure = true;
       } else if (sub === 'add' && !wt) {
         let force = false;
         const specs = [];
@@ -851,8 +928,14 @@ function main(input) {
   // Owner decision (2026-11-02): bypassPermissions means no prompt from onscope either. What would be
   // asked is shown as a warning instead; other modes ask as before. Except a credential hit, which
   // is denied (see credentials above).
-  if (credentials.length && input.permission_mode === 'bypassPermissions') denyCredentials();
-  else if (asks.length && input.permission_mode === 'bypassPermissions') {
+  if (credentials.length && input.permission_mode === 'bypassPermissions') {
+    // The owner's approve-once (#355) is for a worker the master records approvals for.
+    const name = approvableWorker(input.session_id);
+    const id = name && scanId(cwd);
+    const approved = id && scanApproved(id, name, input.session_id);
+    if (approved) console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through once, approved by the owner in the master at ${approved.at}, id ${approved.id})` }));
+    else denyCredentials(undefined, id);
+  } else if (asks.length && input.permission_mode === 'bypassPermissions') {
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
   } else if (asks.length) {
     const out = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: asks.join('\n') } };

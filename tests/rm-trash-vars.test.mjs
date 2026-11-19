@@ -54,7 +54,14 @@ test('a path below a temp folder is removed after a run-time check', () => {
     assert.equal(verdict(line), 'temp', line)
 })
 
-test('expansions it cannot read keep the deny', () => {
+// Owner 2026-11-19: these were denied; an rm whose paths the mod cannot read is now moved to the Trash with each
+// path read when it runs (delete-match's far check), and the line is left as written, so no guessed value is put in.
+// Still denied: an operator in the expansion, a glob, eval, a pipe or redirect, a heredoc, a built program.
+const STILL_DENIED = new Set([
+  'rm -rf ${S:-/}', 'S=/a; rm -rf $S/*', 'S=/a; eval "$X"; rm -rf $S', 'echo x | rm -rf $TMPDIR/x', 'S=/a; rm -rf $S > log',
+  'rm -rf "$TMPDIR/x"; $X -rf /a', 'S=/work/a; builtin eval "$X"; rm -rf $S', 'S=/work/a; rm -rf "$S/x(1)"', 'rm -rf $TMPDIR/x <<EOF\nrm -rf /\nEOF',
+])
+test('expansions it cannot read are moved to the Trash when they run, never guessed, or denied', () => {
   for (const line of [
     'rm -rf $HOME/x',
     'rm -rf "$UNSET_NAME/x"',
@@ -122,8 +129,15 @@ test('expansions it cannot read keep the deny', () => {
     'PWD=/w/a; cd /w/b; rm -rf $PWD/x',
     'OLDPWD=/w/a; cd /w/b; rm -rf $OLDPWD/x',
     'RANDOM=1; rm -rf /w/$RANDOM',
-  ])
-    assert.equal(verdict(line), 'deny', line)
+  ]) {
+    if (STILL_DENIED.has(line)) {
+      assert.equal(verdict(line), 'deny', line)
+      continue
+    }
+    assert.equal(verdict(line), 'trash', line)
+    assert.equal(readVars(line, 'S').command, line, line)
+    assert.match(final(line, '/T'), /if far "\$f"; then/, line)
+  }
 })
 
 test('a shell comment after the rm is no path', () => {
@@ -239,6 +253,69 @@ for (const shell of ['sh', 'bash']) {
     } finally {
       fs.rmSync(home, { recursive: true, force: true })
     }
+  })
+}
+
+// The path read when it runs (owner 2026-11-19): moved to the Trash, except /, a repo root, and the home folder, the
+// session repo or a folder holding either, which are left where they are with an error.
+for (const shell of ['sh', 'bash', 'zsh']) {
+  const has = spawnSync(shell, ['-c', 'true']).status === 0
+  test(`${shell}: a path built from $ goes to the Trash; /, home, a repo root and the folders above them stay`, { skip: has ? false : `no ${shell}` }, () => {
+    const base = fs.realpathSync(tempDir('rmbuilt-'))
+    const home = `${base}/home/u`
+    const repo = `${home}/work/app`
+    fs.mkdirSync(`${repo}/.git`, { recursive: true })
+    fs.mkdirSync(`${repo}/src/old`, { recursive: true })
+    fs.writeFileSync(`${home}/notes.txt`, 'x')
+    fs.mkdirSync(`${base}/other`)
+    const trash = `${base}/Trash`
+    const go = (line, env = {}) => {
+      const r = trashCommand(line, trash, 'S', repo)
+      assert.ok(r.command, line)
+      return run(shell, r.command, { HOME: home, ...env })
+    }
+    // Plain cases: the item is moved, and a line after && still runs.
+    let r = go('D=x; rm -rf "$R/src/old" && echo ran', { R: repo })
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stdout, /ran/)
+    assert.equal(fs.existsSync(`${repo}/src/old`), false)
+    r = go('rm "$HOME/notes.txt"')
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(fs.existsSync(`${home}/notes.txt`), false)
+    // A user name the rewrite also uses is read with the user's value (code review: i=1; rm "keep$i.txt" moved keep0.txt).
+    for (const n of ['k0.txt', 'k1.txt']) fs.writeFileSync(`${home}/${n}`, 'x')
+    fs.mkdirSync(`${base}/dd`)
+    fs.writeFileSync(`${base}/dd/f`, 'x')
+    r = go('rm "$HOME/k$i.txt" "$D/f"', { i: '1', D: `${base}/dd` })
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual([fs.existsSync(`${home}/k0.txt`), fs.existsSync(`${home}/k1.txt`), fs.existsSync(`${base}/dd/f`)], [true, false, false])
+    r = go("rm -rf `printenv OTHER`", { OTHER: `${base}/other` })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(fs.existsSync(`${base}/other`), false)
+    // A glob in the value is not expanded: no item named * exists, so -f has nothing to move.
+    fs.mkdirSync(`${home}/keep`)
+    r = go('rm -rf $G', { G: `${home}/*` })
+    assert.equal(fs.existsSync(`${home}/keep`), true)
+    // The far ones: nothing moved, an error, and a non-zero exit, so a later && step does not run.
+    for (const [line, env] of [
+      ['rm -rf "$X" && echo ran', { X: '/' }],
+      ['rm -rf "$HOME" && echo ran', {}],
+      ['rm -rf $HOME/.. && echo ran', {}],
+      ['rm -rf "$R" && echo ran', { R: repo }],
+      ['rm -rf "$R/src/../.." && echo ran', { R: repo }],
+      ['rm -rf "$UNSET/" && echo ran', {}],
+      ['rm -rf $(printenv HOME) && echo ran', {}],
+      // sh and bash split an unquoted name; zsh keeps it one word, no such item.
+      ...(shell === 'zsh' ? [] : [['rm -rf $L && echo ran', { L: `/ ${home}` }]]),
+    ]) {
+      r = go(line, env)
+      assert.notEqual(r.status, 0, line)
+      assert.doesNotMatch(r.stdout, /ran/, line)
+      assert.match(r.stderr, /does not move \/, a repo root/, line)
+      assert.equal(fs.existsSync(`${repo}/.git`), true, line)
+      assert.equal(fs.existsSync(`${home}/keep`), true, line)
+    }
+    fs.rmSync(base, { recursive: true, force: true })
   })
 }
 

@@ -16,7 +16,7 @@
 // a human (owner, 2026-11-15), or delivered by the master pane with its delivery record (paneDelivered). Keys sent into the pane (tmux send-keys, cmux) look typed there and
 // are not told apart, nor are other drivers (another orchestrator, the SDK). Same-user code can
 // still write these files.
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
@@ -381,6 +381,46 @@ export function takeMark(request, args) {
     if (Date.now() > until || !waiting) return undefined;
     pause(100);
   }
+}
+
+// The owner's approve-once of one secret-scan deny in a bypassPermissions worker (#355): nothing there can ask,
+// and a yes the owner gives in the worker's pane or chat arrives as text the worker's own could forge. The proof is
+// the master's record instead (docs/formats.md, "Approvals from the master chat"): the last approvals.jsonl line
+// for this worker (its workers.json entry's name) whose question names `(scan <id>)` is an allow by the owner under
+// an hour old, of the question the deny words, with อนุมัติ chosen. Each record lets one command through: it is written to
+// D/secret-scan.approved.jsonl when used, so the same record never lets a second one pass. A worker's own text,
+// a master's deny, an older record or one for another worker never counts. Not a boundary: same-user code can
+// write these files, as it can the marks.
+const APPROVED_MS = 60 * 60 * 1000;
+export const scanApprovalsPath = () => join(dataDir(), 'secret-scan.approved.jsonl');
+// The worker name of this session (its one workers.json entry), the one the master records approvals for.
+export const approvableWorker = (sid) => {
+  if (!sid) return undefined;
+  try {
+    const workers = readJson(join(dataDir(), 'workers.json'))?.workers;
+    const w = Array.isArray(workers) ? workers.filter((x) => x && typeof x === 'object' && x.session === sid && typeof x.name === 'string') : [];
+    return w.length === 1 ? w[0].name : undefined;
+  } catch {
+    return undefined;
+  }
+};
+// The first choice of the question's last `[a | b]`, without its (แนะนำ) mark, as worker.mjs --approve saves a
+// choice (choicesOf and choiceLabel in skills/master/scripts/lib/approve.mjs, which the core does not import).
+const firstChoice = (q) => /\[([^\]]*\|[^\]]*)\][^[]*$/.exec(String(q ?? ''))?.[1].split('|')[0].replace(/\((?:แนะนำ|recommended)\)/gi, '').trim();
+export function scanApproved(id, name, sid, now = Date.now()) {
+  if (!name || !/^[0-9a-f]{8}$/.test(id)) return undefined;
+  // Only the question the deny tells the worker to ask, ending in the scan id and its own choices, with อนุมัติ chosen
+  // (review: a scan id inside another question, or [ไม่อนุมัติ | อนุมัติ] answered with a plain yes, approved it).
+  const asked = new RegExp(`^\\[อนุมัติ\\][^[\\]]*\\(scan ${id}\\) \\[อนุมัติ(?: \\(แนะนำ\\))? \\| ไม่อนุมัติ\\]$`);
+  const r = entries(join(dataDir(), 'approvals.jsonl')).filter((x) => x?.worker === name && x.kind === 'question' && String(x.what ?? '').includes(`(scan ${id})`)).at(-1);
+  const choice = r?.choice ?? firstChoice(r?.what);
+  if (r?.decision !== 'allow' || r.by !== 'owner' || !(now - Date.parse(r.at) < APPROVED_MS) || !asked.test(String(r.what).trim()) || choice !== firstChoice(r.what)) return undefined;
+  return withLock(scanApprovalsPath(), () => {
+    if (entries(scanApprovalsPath()).some((u) => u?.worker === name && u.id === r.id && u.record === r.at)) return undefined;
+    mkdirSync(dirname(scanApprovalsPath()), { recursive: true });
+    appendFileSync(scanApprovalsPath(), `${JSON.stringify({ at: new Date(now).toISOString(), worker: name, session: sid, scan: id, id: r.id, record: r.at })}\n`, { mode: 0o600 });
+    return r;
+  });
 }
 
 // Whether a log entry's request carries the owner's yes. Only a mark that was taken counts, and only for

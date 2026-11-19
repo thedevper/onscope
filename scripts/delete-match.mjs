@@ -20,6 +20,9 @@ const RM_LONG = [...LONG.keys(), '--one-file-system', '--no-preserve-root', '--p
 const longFlag = (x) => { const m = /^--[a-z-]+$/.test(x) ? RM_LONG.filter(n => n.startsWith(x)) : []; const n = m.length === 1 ? m[0] : x; return LONG.get(n) ?? n }
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const QUIET = /\s+2>\s*\/dev\/null\s*$/
+// The expansions a plain rm's path may hold and still be moved to the Trash, read when it runs (rewrite): $NAME, ${NAME},
+// $1, and a $( ) or ` ` holding no quote, substitution, redirect, list or escape (rm "$(mktemp -d)", rm "$dir/file").
+const EXPANSION = /\$\{[A-Za-z_]\w*\}|\$(?:[A-Za-z_]\w*|\d)|\$\([^()`$\\;&|<>\n"']*\)|`[^`()$\\;&|<>\n"']*`/g
 // A word as the shell would read it again: its source text, so a substitution in it runs again where it was (env
 // -S'-i' $(echo rm -rf x), #323); quoted when it holds no expansion, for a word with no source.
 const again = x => x.src ?? (x.dyn || x.sub || x.glob || x.br ? x.t : quote(x.t))
@@ -33,7 +36,40 @@ const SHELL_OUT = /\b(system|exec\w*|spawn\w*|popen\w*|subprocess|child_process|
 const REGEX_EXEC = /(?:\/[dgimsuyv]*|(?<![\w$.])(?:[A-Z][A-Z\d_]*_)?(?:RE|re|regexp?|REGEXP?|pattern|PATTERN|rx|RX)|(?<![\w$.])[a-z]\w*(?:Re|Regexp?|Pattern))\.exec\s*\(/g
 const FIND_RUN = /^-(exec|execdir|ok|okdir)$/
 const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/
-const DELETES_IN_CODE = /os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
+// A call by a bare imported name or .rm( too (code review: fs.rm(…) and from os import remove; remove(…) passed).
+const DELETES_IN_CODE = /\.rm\s*\(|(?<![.\w$])(?:rm|remove|unlink|rmdir)\s*\(|os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
+// Python and JavaScript comments and string literals, read in one pass from the left as the language reads them, so a
+// quote inside a comment opens no string (security review 2026-11-19: `# '''` before a line of code and `# '''` after it
+// cut the code out as a string). A comment ends at any line end the language knows (Python: \r too; JS: \u2028 and
+// \u2029 too). Strings: triple-quoted, one-line quoted (a backslash may join lines), and backtick templates holding no ${…}.
+const STRINGS = String.raw`"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'|` + '`(?:[^`\\\\$]|\\\\[\\s\\S]|\\$(?!\\{))*`'
+const TOKENS = {
+  py: new RegExp(`(#[^\\r\\n]*)|${STRINGS}`, 'g'),
+  js: new RegExp(`(//[^\\r\\n\\u2028\\u2029]*|/\\*[\\s\\S]*?\\*/)|${STRINGS}`, 'g'),
+}
+// JavaScript the one pass does not read as node does, so it is never inert: a / where a regular expression may start
+// (its quotes are no string: const a=/'/), the script-only comments <!--, --> and #!, and a member looked up by any
+// index but a number (code review: const k="rmSync"; fs[k]("dir") reached a delete no word in the code names).
+const JS_UNREAD = /[\w$)\]]\s*\[(?!\s*\d+\s*\])|(?:^|[^\w$\]"\s])\s*\/|\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)\s*\/|<!--|-->|^\s*#!/
+// What, left in the code once its plain strings are cut, can run a string or reach a delete by a name built at run time:
+// eval and its kin (RUNS_CODE), a process or shell, a foreign call, a lookup by name (getattr, x["…"], a dynamic import
+// or require, a module's members listed or a function picked by its .name), and a backtick or f-string kept as code
+// (review: Object.values(require("fs")).find((f) => f.name === "<delete>") reached a delete only a string named).
+const NOT_INERT = /spawn|exec|system|popen|subprocess|child_process|shell|[Cc]ommand|Open3|proc_open|\bpty\b|ctypes|cffi|\bfork|dlopen|binding|Worker|getattr|__import__|importlib|__dict__|__getattribute__|\b(?:globals|locals|vars|dir)\s*\(|inspect|getmembers|Reflect|\bObject\s*\.\s*(?:values|entries|keys|getOwnProperty\w*|fromEntries|assign|groupBy)\b|\.\s*name\b|\bfor\s*\([^)]*\bin\b|\bimport\s*\(|\brequire\s*\(\s*[^"'\s]|[\w)\]]\s*\[\s*["']|`/
+// The code with each plain string cut to "", when what is left cannot run a string (NOT_INERT, RUNS_CODE); else
+// undefined. A string with a prefix that formats (f"…") or a tagged template (tag`…`) is code, so it is never inert.
+// expands: the text is an unquoted here-document's, whose $( ), ${ } and `…` the shell runs first; one is never inert.
+// lang: py or js. A comment is cut to a blank.
+const inertCode = (s, expands, lang) => {
+  if (expands && /\$[({]|`/.test(s)) return undefined
+  let kept = false
+  const bare = s.replace(TOKENS[lang], (m, comment, at) => {
+    if (comment !== undefined) return ' '
+    if (/[fF][rRbB]?$|[rRbB][fF]$/.test(s.slice(Math.max(0, at - 2), at)) || (m[0] === '`' && /[\w$)\]]\s*$/.test(s.slice(0, at)))) kept = true
+    return '""'
+  })
+  return kept || RUNS_CODE.test(bare) || NOT_INERT.test(bare) || (lang === 'js' && JS_UNREAD.test(bare)) ? undefined : bare
+}
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
 const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2')
@@ -341,7 +377,15 @@ function form(c, whole, after = false) {
       const letters = strs.filter(x => /^-[A-Za-z]+$/.test(x)).map(x => x.slice(1).replace(/[xPW]/g, '')).join('')
       return strs.some(x => RECURSIVE.test(x)) || (letters !== '' && RECURSIVE.test(`-${letters}`))
     }))
+    // Python or node code whose plain strings are cut out (inertCode) and which then cannot run a string, reach a process
+    // or look a name up at run time: its strings are only data it reads or writes, so only a delete in the code counts
+    // (2026-11-19: here-documents that edit source files, with rmSync or 'rm -rf' in the text they replace, were denied;
+    // 89 python3 here-documents in 14 days).
     const deletes = (s) => {
+      if (/^(python|node)/.test(name)) {
+        const bare = inertCode(s, c.here && !hereQuoted(c.raw), /^node/.test(name) ? 'js' : 'py')
+        if (bare !== undefined) return DELETES_IN_CODE.test(bare)
+      }
       const strict = SHELL_OUT.test((/^python/.test(name) ? s.replace(/(?<![\w.])exec\s*\(/g, '(') : s).replace(REGEX_EXEC, '('))
       const nested = RUNS_CODE.test(s)
       return DELETES_IN_CODE.test(s) || (strict && builtList(s)) || [...s.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`/g)].some(m => {
@@ -497,16 +541,19 @@ function exempt(word) {
 // user path moved there (mv -n, never over another entry), disposable ones removed after their
 // real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
 function rewrite(seg, trash, stamp, top) {
-  const words = seg.trim().match(/"[^"]*"|'[^']*'|\S+/g) ?? []
+  // Words as the shell splits them, each kept as its source text: "my dir"/x is one word, not "my dir" and /x.
+  // The top-level command only: a substitution in a path is listed first, at depth 1.
+  const words = shellWords(seg).find(c => c.depth === 0)?.w ?? []
+  if (words[0]?.t !== 'rm' || words[0].dyn) return denied('an rm it cannot read')
   const flags = []
   let k = 1
-  for (let w = words[k]; w?.startsWith('-'); w = words[++k]) {
-    if (w === '--') {
+  for (let w = words[k]; w && !w.dyn && w.t.startsWith('-'); w = words[++k]) {
+    if (w.t === '--') {
       k++
       break
     }
-    if (!FLAGS.test(w)) return denied(`rm flag ${w}`)
-    flags.push(w)
+    if (!FLAGS.test(w.t)) return denied(`rm flag ${w.t}`)
+    flags.push(w.t)
   }
   const paths = words.slice(k)
   if (!paths.length) return {}
@@ -527,12 +574,31 @@ function rewrite(seg, trash, stamp, top) {
   ]
   if (top) parts.push(`TOP=${quote(top)}`)
   const userPaths = []
+  const built = []
   for (const p of paths) {
-    const ex = top ? exempt(p) : undefined
-    if (!ex) userPaths.push(p)
-    else parts.push(`if inside ${quote(unquote(p))} ${quote(ex.dir)} ${quote(ex.name)}; then rm ${flags.join(' ')} -- ${quote(unquote(p))} || rc=1; else trash ${quote(unquote(p))}; fi`)
+    // A path built from $ or `...` is read when it runs, never really removed, and never moved when it is /, a
+    // repo root, or the home folder or the session's repo or a folder holding either (far, below).
+    if (p.dyn || p.sub) {
+      // ${NAME} is no brace list (code review: rm ${BUILD_DIR} was refused as a glob).
+      if (p.glob || (p.br && /[{}]/.test(p.src.replace(/\$\{[A-Za-z_]\w*\}/g, '')))) return denied('paths built from $ or `...` with a glob')
+      built.push(p.src)
+      continue
+    }
+    const ex = top ? exempt(p.t) : undefined
+    if (!ex) userPaths.push(p.src)
+    else parts.push(`if inside ${quote(p.t)} ${quote(ex.dir)} ${quote(ex.name)}; then rm ${flags.join(' ')} -- ${quote(p.t)} || rc=1; else trash ${quote(p.t)}; fi`)
   }
   if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do trash "$f"; done`)
+  if (built.length) {
+    parts.push(
+      'H=$(cd -P -- "$HOME" 2>/dev/null && pwd -P)',
+      'far() { [ -L "$1" ] && return 1; [ -e "$1" ] || return 1; rp=$(real "$1") || return 0; [ "$rp" = / ] || [ -e "$rp/.git" ] && return 0; for k in "$H" "$TOP"; do [ -n "$k" ] && case "$k/" in "$rp"/*) return 0;; esac; done; return 1; }',
+      `for f in "$@"; do if far "$f"; then echo "rm: $f: onscope rm-trash does not move /, a repo root or a folder holding the home folder or this repo; nothing was moved" >&2; rc=1; else trash "$f"; fi; done`,
+    )
+  }
+  // The built paths are read first, before any name above is set (code review: i=1; rm "keep$i.txt" read i as the
+  // helper's count), with globbing off, into "$@".
+  if (built.length) parts.unshift(`set -o noglob; set -- ${built.join(' ')}; set +o noglob`)
   parts.push('[ "$i" -gt 0 ] && echo "onscope: moved $i item(s) to $D instead of deleting them" >&2', 'rmdir "$D" 2>/dev/null', 'exit $rc')
   return { command: `( ${parts.join('; ')} )` }
 }
@@ -554,7 +620,8 @@ export function trashCommand(command, trash, stamp, top) {
     const quiet = c.out.length === 1 && c.out[0]?.t === '/dev/null' && QUIET.test(c.raw)
     const raw = quiet ? c.raw.replace(QUIET, '') : c.raw
     const plain = c.depth === 0 && !c.piped && !c.here && (quiet || !c.out.length) && !/^\s*\|(?!\|)/.test(command.slice(c.end))
-    if (!plain || !/^\s*rm\s/.test(raw) || SHELL_CHARS.test(raw)) return denied(/\$|`/.test(raw) ? 'paths built from $ or `...`' : found)
+    const rm = /^\s*rm\s/.test(raw)
+    if (!plain || !rm || SHELL_CHARS.test(raw.replace(EXPANSION, '_'))) return denied(rm && /\$|`/.test(raw) ? 'paths built from $ or `...`' : found)
     const r = rewrite(raw, trash, stamp, top)
     if (r.deny) return r
     if (!r.command) continue

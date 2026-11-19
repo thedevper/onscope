@@ -138,7 +138,7 @@ test('&&, || and ; chains: each plain rm is rewritten, the rest runs as written'
 test('a delete that cannot be rewritten is denied with the way out', () => {
   const forms = [
     'sudo rm -rf src', '/bin/rm a.txt', '\\rm a.txt', 'command rm a.txt', 'ls | xargs rm', 'find . -name "*.o" -delete', 'find . -exec rm {} +',
-    'unlink a.txt', 'git clean -fdx', 'rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'rm --one-file-system -r src', 'rm -x a',
+    'unlink a.txt', 'git clean -fdx', 'rm --one-file-system -r src', 'rm -x a',
     "$'\\x72m' -rf src", "$'\\x72\\x6d' -rf src", "$'\\162m' a", 'rm -P secret.txt', 'for f in a b; do rm $f; done', 'rm a | tee log', 'echo "$(rm -rf x)"', "sh -c 'rm -rf x'", 'bash -c "rm a"', 'eval rm a',
     'cd src && sudo rm -rf lib', 'rm a > log', 'shred -u a', 'if true; then rm a; fi', '(rm a)',
     // Review probes, round 2.
@@ -164,6 +164,29 @@ test('a delete that cannot be rewritten is denied with the way out', () => {
     assert.equal(out.command, undefined, cmd);
     assert.match(out.deny ?? '', /built at run time.*Write the program name literally.*turn rm-trash off/s, cmd);
   }
+});
+
+// Owner 2026-11-19: an rm whose paths are built from $ or `...` was denied ~200 times per Mac. It now goes to the
+// Trash with each path read when it runs; one with an operator, a glob, a nested substitution or quote, or around a
+// pipe or redirect is still denied, and so is a delete inside the substitution.
+test('an rm with paths built from $ or `...` is moved to the Trash with a run-time check', () => {
+  // The paths are read into "$@" before the rewrite sets any name of its own (T, D, i, rc, H, TOP).
+  for (const cmd of ['rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'a && rm "$dir/file"', 'rm -rf "$(mktemp -d)"', 'echo hi; rm "${D}/x" "$1"', 'rm -rf "$R"/build 2>/dev/null', 'rm -rf ${BUILD_DIR}', 'rm "keep$i.txt"']) {
+    const out = trashCommand(cmd, '/T', 'S', '/repo');
+    assert.match(out.command ?? '', /\( set -o noglob; set --[^;]*; set \+o noglob; T=.*; for f in "\$@"; do if far "\$f"; then/, cmd);
+  }
+  for (const cmd of ['rm -rf ${S:-/}', 'rm -rf $S/*', 'rm "$X"{a,b}', 'rm "$(rm -rf x)"', 'rm "$(find . -delete)"', 'rm "$(echo "$X")"', 'rm `echo $X`', 'rm "$X" | tee log', 'rm $X > log', 'rm "$X" <<EOF\nx\nEOF']) {
+    const out = trashCommand(cmd, '/T', 'S', '/repo');
+    assert.equal(out.command, undefined, cmd);
+    assert.ok(out.deny, cmd);
+  }
+});
+
+// Words split as the shell splits them: a quoted part joined to more text is one path (on main, `rm "my dir"/x` moved
+// "my dir" and /x).
+test('a quoted part joined to more text is one rm path', () => {
+  assert.match(trashCommand('rm "my dir"/x', '/T', 'S').command, /for f in "my dir"\/x; do trash/);
+  assert.match(trashCommand("rm 'q'/x a", '/T', 'S').command, /for f in 'q'\/x a; do trash/);
 });
 
 test('commands that only mention rm are left alone', () => {
@@ -216,7 +239,7 @@ test('a here-document whose string holds a method named exec reads as data; os.e
     // An .exec on anything that does not read as a regular expression may be a process module under another name.
     py(`import os as o\no.execvp('sh', ['sh', '-c', '$(echo r)m -rf x'])`), `node -e 'cp.exec("$(echo r)m -rf x")'`, `node -e 'x.execSync("$(echo r)m -rf x")'`,
     `node - <<'EOF'\nprocess.execve('/bin/sh', ['sh', '-c', '$(echo r)m -rf x'], process.env)\nEOF`]) {
-    assert.match(trashCommand(cmd, '/T', 'S').deny ?? '', /here-document that deletes|built at run time|built from \$/, cmd);
+    assert.match(trashCommand(cmd, '/T', 'S').deny ?? '', /here-document that deletes|one-liner that deletes|built at run time|built from \$/, cmd);
   }
 });
 
@@ -313,6 +336,48 @@ test('a python3 here-document string with $t and ?? is not a delete (#350)', () 
   for (const cmd of [`python3 -c 'import os; os.system("c=rm; \${c:-x} -rf b")'`, `python3 - <<'EOF'\nimport os; os.system("$t ?? rm -rf b")\nEOF`]) {
     assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
   }
+});
+
+// 2026-11-19: python3 and node code that edits a source file was denied when the text it replaces named a delete (rmSync,
+// 'rm -rf …'). Its plain strings are cut out first; code that then cannot run a string, reach a process or look a name
+// up holds only data, so only a delete in the code counts.
+test('an interpreter edit whose delete words are only in its strings runs; code that can run a string is still read', () => {
+  const R = 'r' + 'm';
+  const here = (body, q = "'EOF'") => `python3 - <<${q}\n${body}\nEOF`;
+  for (const cmd of [
+    here(`p = 'a.mjs'\ns = open(p).read()\ns = s.replace("import { ${R}Sync } from 'node:fs'", "import { ${R}Sync, statSync } from 'node:fs'")\nopen(p, 'w').write(s)`),
+    here(`p = 't.mjs'\ns = open(p).read()\ns = s.replace("'${R} -rf /a/b && ls'", "'${R} -rf /a/c && ls'")\nopen(p, 'w').write(s)`),
+    here(`s = '''\nconst r = spawnSync("${R}", ["-rf", d])\n'''\nopen('a.mjs', 'a').write(s)`),
+    `node -e "const fs=require('fs'); const p='a.mjs'; fs.writeFileSync(p, fs.readFileSync(p,'utf8').replace('${R}Sync(x)', '${R}Sync(y)'))"`,
+    `node - <<'EOF'\nconst fs = require('fs')\nfs.writeFileSync('a.test.mjs', \`  run('${R} -rf "$d"')\n\`)\nEOF`,
+    `python3 -c "print('${R} -rf /tmp/x')"`, `python3 -c 'print("$(${R} -rf /w/x)")'`,
+  ]) assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  for (const cmd of [
+    here(`import os\n# don't\nos.unlink('a')  # it's`), here(`import shutil\nshutil.${R}tree('/w/x')`), here(`__import__('shutil').${R}tree('/w/x')`),
+    here(`import subprocess\nsubprocess.run('${R} -rf /w/x', shell=True)`), here(`import os\nos.posix_spawn('/bin/${R}', ['${R}', '-rf', '/w/x'], {})`),
+    here(`import os\nf = f"{os.remove('a')}"`), here(`exec("import os; os.remove('a')")`),
+    // An unquoted here-document's $( ) and `…` run in the shell first.
+    here(`print("$(${R} -rf /w/x)")`, 'EOF'), here(`print("\`${R} -rf /w/x\`")`, 'EOF'),
+    `node -e "require('fs')['${R}Sync']('/w/x')"`, `node -e "require('child_process').execSync('${R} -rf /w/x')"`,
+    `node -e "const m='fs'; require(m).unlinkSync('a')"`, `node - <<'EOF'\nconst { $ } = require('zx'); $\`${R} -rf /w/x\`\nEOF`,
+    // Security review: a quote in a comment, or in a JS regular expression or script-only comment, opens no string, so
+    // the code after it is still read (each of these was cut out as a string and passed).
+    `python3 -c 'import shutil # """\nshutil.${R}tree("/w/x")  # """'`, here(`import shutil\n# '''\nshutil.${R}tree('/w/x')\n# '''`),
+    here(`import shutil\nx = 1 # '\\\nshutil.${R}tree('/w/x') #'`), here(`import shutil\nx = 1 # '\rshutil.${R}tree('/w/x') #'`),
+    `node -e '/* " */ require("fs").${R}Sync("/w/x") /* " */'`, `node - <<'EOF'\nconst fs = require('fs'); const a = /'/; fs.${R}Sync('/w/x'); const b = /'/\nEOF`,
+    `node - <<'EOF'\n<!-- \`\nrequire('fs').${R}Sync('/w/x')\n<!-- \`\nEOF`, `node - <<'EOF'\n// '${String.fromCharCode(0x2028)}require('fs').${R}Sync('/w/x') // '\nEOF`,
+    `node - <<'EOF'\nif (1) /'/; require('fs').${R}Sync('/w/x'); /'/\nEOF`,
+    // Code review: a member looked up by a name built in a string, and deletes by .rm( or a bare imported name.
+    `node -e 'const fs = require("fs"); const k = "${R}Sync"; fs[k]("/w/x", { recursive: true })'`, `node -e 'const fs = require("fs"); fs[["${R}", "Sync"].join("")]("/w/x")'`,
+    `node -e "require('fs').${R}('/w/x', { recursive: true }, () => {})"`, `node -e "const { ${R} } = require('fs/promises'); ${R}('/w/x')"`, `python3 -c "from os import remove; remove('/w/x')"`,
+    // Review: a delete picked from the module's members by a name only a string holds.
+    `node -e 'Object.values(require("fs")).find((f) => f.name === "${R}Sync")("/w/x", { recursive: true })'`, `node -e 'const fs = require("fs"); Object.entries(fs).find(([n]) => n === "${R}Sync")[1]("/w/x")'`,
+    `node -e 'const fs = require("fs"); Object.getOwnPropertyDescriptor(fs, "${R}Sync").value("/w/x")'`, `node -e 'const m = new Map(Object.entries(require("fs"))); m.get("${R}Sync")("/w/x")'`,
+  ]) assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  // A comment in an edit holding a quote is still only a comment.
+  for (const cmd of [here(`p = 'a.mjs'\ns = open(p).read()  # it's the file\ns = s.replace("${R}Sync(x)", "${R}Sync(y)")\nopen(p, 'w').write(s)`),
+    `node -e "const fs = require('fs'); // it's the file\nconst p = 'a.mjs'; fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace('${R}Sync(x)', '${R}Sync(y)'))"`,
+  ]) assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
 });
 
 // #345: options after the -c move the string the shell runs (bash -c -e 'x', sh -c -- 'x', bash -c -o pipefail 'x').

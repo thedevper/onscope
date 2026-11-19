@@ -71,6 +71,22 @@ test('a quoted password-like key whose value is natural-language text passes; a 
   }
 });
 
+// 2026-11-19, feedback from three Macs: test placeholders and config code stopped commits and PRs as credentials.
+test('a placeholder in a generic shape passes: a template, an ordinary word, filler words; a vendor shape or a random value is caught', () => {
+  const pw = 'pass' + 'word';
+  const at = (u, p) => `postgres:\x2f/${u}:${p}@localhost:5432/app`;
+  const R = 'Xq7mP2' + 'vL9rT4';
+  const placeholders = [`url = f"${at('{cfg.user}', '{cfg.' + pw + '}')}"`, 'const url = `' + at('${user}', '${pass}') + '`', `DATABASE_URL \x3d "${at('u', 'secret')}"`, `DATABASE_URL \x3d "${at('postgres', 'postgres')}"`, `SECRET_KEY \x3d "test-secret"`, `${pw} \x3d "dummy-${pw}"`, `headers = {"authorization"\x3a "Bear${'er'} invalid_token123"}`, `API_KEY\x3dtest_api_key_value_1234`, `TOKEN\x3a "%(token)s"`];
+  for (const line of placeholders) assert.deepEqual(findInDiff(diffOf([line])), [], `caught ${line}`);
+  const secrets = [`key \x3d "${AWS}"`, `url \x3d "https:\x2f/x:${GH}@github.com/me/r.git"`, `DATABASE_URL \x3d "${at('app', R)}"`, `Authorization\x3a Bear${'er'} 8fJ2kLq9ZxV3mN7pR1tY`, `Authorization\x3a Bear${'er'} abcdefghqrstuvwxyzmn`, `${pw} \x3d "correct-horse-battery-staple"`, `${pw} \x3d "Xq7#mP2vL9"`, `API_KEY\x3d${LONG}`, `API_KEY\x3dtest_${LONG}`, `token \x3d "sk-test-${'a1'.repeat(12)}"`];
+  // Review: words with no stand-in marker, a one-word password to another host, and a real URL run on after a placeholder one.
+  secrets.push(`${pw} \x3d "admin-${'pass'}-2024"`, `SECRET_KEY \x3d "dev-${'secret'}-key-1234"`, `${pw} \x3d "my-correct-${'horse'}-battery"`, `API_KEY\x3dmy_secret_${'token'}_9999`, `db \x3d "mysql:\x2f/root:${'let'}me${'in'}@db.prod.example.com/app"`,
+    `urls = ["${at('u', 'test')}","postgres:\x2f/app:${R}@h2/db"]`, `DB\x3d${at('u', 'secret')},postgres:\x2f/app:${R}@h2/db`, `next \x3d "https:\x2f/u:{p}@x.com/?next=https:\x2f/app:${R}@h2/db"`);
+  for (const line of secrets) assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
+  // A placeholder beside a real value on one line does not hide it.
+  assert.deepEqual(findInDiff(diffOf([`a = "${at('u', '{p}')}" b = "${at('app', R)}"`])), ['f.txt:1']);
+});
+
 test('a YAML key with its value on the next, indented line is caught', () => {
   const { stage, scan } = sandbox();
   stage('config.yml', `db:\n  password:\n    ${LONG}\n`);
@@ -520,6 +536,26 @@ test('a tag made earlier on the line is scanned for what origin lacks, not every
   }
   // git tag takes refs/tags/v1 as the name itself (refs/tags/refs/tags/v1): it is not tag v1.
   assert.doesNotMatch(scan('git tag refs/tags/v1 internal && git push origin v1').reason, /credential/);
+});
+
+// A release line reads a config key, pulls or fetches from the network remote and prints with sed before its
+// tag step (incidents 2026-11-17 and 2026-11-19): none moves a ref to a commit only this machine has.
+test('a config read, a pull or fetch from a network remote, set and sed -n keep the tag made on the line', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'old-work');
+  stage('tests/fixture.test.mjs', `const key = '${AWS}';\n`);
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  const local = git(repo, 'remote', 'get-url', 'origin').trim();
+  git(repo, 'remote', 'set-url', 'origin', 'https://git.example.invalid/me/r.git');
+  git(repo, 'remote', 'add', 'near', local);
+  for (const cmd of ['set -e; git config user.name; git tag -s v1 -m "r 1" HEAD; git cat-file -p v1 | sed -n 3,4p; git push origin v1', 'git config --global --get user.email && git config --bool commit.gpgsign && git tag v1 && git push origin v1', 'git pull -q --ff-only; git tag -s v1 -m x origin/main && git push origin v1', 'git fetch -q; git tag v1 HEAD && git push origin v1', 'git fetch -q origin main && git tag v1 && git push origin v1']) {
+    assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
+  }
+  // A config write, a fetch from a repo on this machine, sed that may write, or a tag on the old branch keep it wide.
+  for (const cmd of ['git config user.name x; git tag v1 && git push origin v1', 'git fetch -q near; git tag v1 && git push origin v1', 'git fetch -q --all; git tag v1 && git push origin v1', 'git tag v1 && sed -i s/a/b/ x && git push origin v1', 'git pull -q; git tag v1 old-work && git push origin v1']) {
+    assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
+  }
 });
 
 // #354: a tag made on a remote-tracking ref (git tag -s v1 -m m origin/main) sends what that ref names, which the

@@ -97,6 +97,53 @@ test('bypassPermissions: a sure commit or push does not deny on a credential it 
   assert.equal(run(s, `git --frob commit -m AKIA${'X'.repeat(16)}`, s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
+// #355: a worker's deny said "the owner can approve this once", and the owner's yes in the worker's pane was read
+// by nothing, so the retry was denied again. The owner's allow recorded by the master (approvals.jsonl, by owner)
+// for a question naming the deny's scan id lets one retry through; a worker's own text never does.
+test('bypassPermissions: the owner\'s allow from the master lets one denied commit through in a worker', () => {
+  const s = sandbox();
+  const data = join(s.env.CLAUDE_CONFIG_DIR, 'onscope');
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers: [{ name: 'w1', session: 's-1', kind: 'bg' }, { name: 'w2', session: 's-2', kind: 'bg' }] }));
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const commit = (sid = 's-1') => {
+    const res = runEntry({ env: s.env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd: s.repo, session_id: sid, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command: 'git commit -m x' } }) });
+    return res.stdout.trim() ? JSON.parse(res.stdout) : {};
+  };
+  const denied = commit();
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(denied));
+  const id = denied.hookSpecificOutput.permissionDecisionReason.match(/\(scan ([0-9a-f]{8})\)/)?.[1];
+  assert.ok(id, denied.hookSpecificOutput.permissionDecisionReason);
+  assert.equal(commit().hookSpecificOutput.permissionDecisionReason.match(/\(scan ([0-9a-f]{8})\)/)?.[1], id, 'the same content asks the same question');
+  const at = new Date().toISOString();
+  const q = (scan) => `[อนุมัติ] a test fixture key (scan ${scan}) [อนุมัติ | ไม่อนุมัติ]`;
+  const rec = (over) => JSON.stringify({ at, worker: 'w1', id: 'a-1234abcd', kind: 'question', what: q(id), decision: 'allow', by: 'owner', via: 'master', ...over });
+  const approvals = join(data, 'approvals.jsonl');
+  // None of these approve: the master's deny, a no, an old record, another worker's, another scan's, a non-owner, the
+  // scan id inside another question, and the choices turned round so a plain yes picks ไม่อนุมัติ (review).
+  for (const over of [{ decision: 'deny', by: 'master' }, { choice: 'ไม่อนุมัติ' }, { at: new Date(Date.now() - 2 * 3600e3).toISOString() }, { worker: 'w2' }, { what: q('0badc0de') }, { by: 'master' },
+    { what: `[merge] PR 12 is ready (scan ${id}) [merge | wait]` }, { what: `[merge] PR 12 is ready (scan ${id}) [อนุมัติ | wait]`, choice: 'อนุมัติ' }, { what: `[อนุมัติ] a test fixture key (scan ${id}) [ไม่อนุมัติ | อนุมัติ]` }]) {
+    writeFileSync(approvals, `${rec(over)}\n`);
+    assert.equal(commit().hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(over));
+  }
+  writeFileSync(approvals, `${rec({})}\n`);
+  assert.equal(commit('s-2').hookSpecificOutput?.permissionDecision, 'deny', 'another worker cannot use it');
+  // Another key on the same line is other content: a new scan id, so the approval of the first one does not cover it (review).
+  s.stage('config.js', `const key = "AKIA${'Y'.repeat(16)}";\n`);
+  const other = commit();
+  assert.equal(other.hookSpecificOutput?.permissionDecision, 'deny', 'other content at the same place');
+  assert.notEqual(other.hookSpecificOutput.permissionDecisionReason.match(/\(scan ([0-9a-f]{8})\)/)?.[1], id);
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const once = commit();
+  assert.equal(once.hookSpecificOutput, undefined, JSON.stringify(once));
+  assert.match(once.systemMessage ?? '', /let through once, approved by the owner/);
+  assert.equal(commit().hookSpecificOutput?.permissionDecision, 'deny', 'one record lets one command through');
+  // The owner's explicit choice is saved without the (แนะนำ) mark the question shows; it is still the first choice.
+  writeFileSync(approvals, `${rec({ at: new Date().toISOString(), what: `[อนุมัติ] a test fixture key (scan ${id}) [อนุมัติ (แนะนำ) | ไม่อนุมัติ]`, choice: 'อนุมัติ' })}\n`);
+  assert.equal(commit().hookSpecificOutput, undefined, 'an explicit first choice approves');
+  // A session that is no worker keeps the old reason: nobody can approve it from there.
+  assert.match(commit('s-9').hookSpecificOutput?.permissionDecisionReason ?? '', /Nobody can approve it from here/);
+});
+
 // A push inside bash -c is read as a push: the push switch applies to it, and the native ask on
 // git push * does not stand in for it, since Claude Code's rule does not match the wrapped form.
 test('a push inside bash -c asks under push = ask even when git push * is a native ask', () => {

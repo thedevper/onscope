@@ -100,7 +100,8 @@ test('commands that delete nothing pass unchanged, and start no process', async 
 
 test('a delete that cannot be rewritten is denied and never runs', async ($, on) => {
   const ran = world(on)
-  for (const command of ['sudo rm -rf src', 'find . -delete', 'rm -rf "$HOME/proj"', 'git clean -fdx']) {
+  // Owner 2026-11-19: rm -rf "$HOME/proj" now goes to the Trash with a run-time check; a built path with a glob is denied.
+  for (const command of ['sudo rm -rf src', 'find . -delete', 'rm -rf $S/*', 'git clean -fdx']) {
     const r = await $.tool.call({ tool: 'Bash', command })
     expect(text(r)).toContain('cannot be moved to the Trash')
   }
@@ -117,8 +118,10 @@ test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp
   expect(ran[1]).not.toContain('mv -n')
   expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
   // A temp rm still counts as a delete for the line's other denies.
-  expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /a' }))).toContain('paths built from $')
+  expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /a' }))).toContain('command name built from $')
   expect(ran.length).toBe(2)
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$HOME/proj"' })
+  expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*if far "\$f"; then/)
 })
 
 test('owner 2026-11-15: with rm-trash off, a temp rm through $ runs as written', async ($, on) => {
