@@ -2,10 +2,10 @@
 // (migrations), against throwaway repos. Go, Python, PHP and Rust tools are fakes on PATH that log their arguments.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { findEcosystems, isMigration, migrationProblem, nodeManager } from '../../plugins/dev-backend/scripts/backend.mjs';
+import { findEcosystems, goFailures, isMigration, migrationProblem, nodeManager } from '../../plugins/dev-backend/scripts/backend.mjs';
 import { run, tempDir } from '../helpers.mjs';
 
 const write = (dir, files) => {
@@ -24,7 +24,8 @@ const gitIn = (cwd) => (...a) => spawnSync('git', ['-c', 'user.email=test@exampl
 const fakes = (...names) => {
   const bin = tempDir('onscope-dev-backend-bin-');
   for (const n of names) {
-    writeFileSync(join(bin, n), `#!/bin/sh\necho "${n} $*" >> "${bin}/log.txt"\n[ -n "$OUT_${n}" ] && printf '%b\\n' "$OUT_${n}"\ncase "$*" in *"$FAIL_${n}"*) [ -n "$FAIL_${n}" ] && { echo "${n} broke" >&2; exit 1; };; esac\nexit \${EXIT_${n}:-0}\n`);
+    const v = n.replace(/\W/g, '_'); // OUT_golangci_lint: a shell variable name has no dash
+    writeFileSync(join(bin, n), `#!/bin/sh\necho "${n} $*" >> "${bin}/log.txt"\n[ -n "$OUT_${v}" ] && printf '%b\\n' "$OUT_${v}"\ncase "$*" in *"$FAIL_${v}"*) [ -n "$FAIL_${v}" ] && { echo "${n} broke" >&2; exit 1; };; esac\nexit \${EXIT_${v}:-0}\n`);
     chmodSync(join(bin, n), 0o755);
   }
   return { bin, log: () => readFileSync(join(bin, 'log.txt'), 'utf8').trim().split('\n') };
@@ -364,4 +365,84 @@ test('every migration (no git, or --all): installed packages, build output and .
   git('init', '-q', '-b', 'main');
   const r = backend(tracked, ['migrations', '--all']);
   assert.deepEqual(r.json.files, ours, 'git: .gitignore honoured, a non-ASCII name kept unquoted');
+});
+
+test('a Go monorepo root with no go.mod: check runs each module in its own folder, migrations stay at the root (#376)', () => {
+  const bin = tempDir('onscope-dev-backend-bin-');
+  // A fake go that logs the folder it ran in.
+  writeFileSync(join(bin, 'go'), `#!/bin/sh\necho "go $* in \${PWD#"$ROOT"/}" >> "${bin}/log.txt"\necho "ok  \texample.test/x\t0.1s"\n`);
+  chmodSync(join(bin, 'go'), 0o755);
+  const dir = repo({
+    'services/api/go.mod': 'module example.test/api\n', 'libs/auth/go.mod': 'module example.test/auth\n',
+    'tools/node_modules/x/go.mod': 'module x\n', 'services/api/testdata/go.mod': 'module fixture\n',
+    'db/pending/add_widget_table.up.sql': 'CREATE TABLE widget (id int);\n', 'db/pending/add_widget_table.down.sql': 'DROP TABLE widget;\n',
+  });
+  const r = backend(dir, ['check'], { ROOT: realpathSync(dir) }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.deepEqual(r.json.ecosystems, ['go (libs/auth)', 'go (services/api)']);
+  assert.deepEqual(readFileSync(join(bin, 'log.txt'), 'utf8').trim().split('\n'), ['libs/auth', 'services/api'].flatMap((d) => ['vet ./...', 'build ./...', 'test ./...'].map((c) => `go ${c} in ${d}`)));
+  assert.deepEqual(r.json.steps.filter((s) => s.dir).map((s) => `${s.dir}:${s.step}`), ['libs/auth:lint', 'libs/auth:build', 'libs/auth:test', 'services/api:lint', 'services/api:build', 'services/api:test']);
+  assert.deepEqual(r.json.steps.at(-1), { ecosystem: 'migrations', step: 'reversible', status: 'passed', files: 2 });
+  // A root module with a nested one, and a root package.json kept for tooling beside a Go service: the nested ones run too.
+  const nested = backend(repo({ 'go.mod': 'module example.test/root\n', 'tools/go.mod': 'module example.test/tools\n' }), ['check'], { ROOT: '/none' }, bin);
+  assert.deepEqual(nested.json.ecosystems, ['go', 'go (tools)'], JSON.stringify(nested.json));
+  const mixed = backend(repo({ 'package.json': JSON.stringify({ scripts: { lint: 'true' } }), 'services/api/go.mod': 'module example.test/api\n' }), ['check'], { ROOT: '/none' }, bin);
+  assert.equal(mixed.code, 0, JSON.stringify(mixed.json));
+  assert.deepEqual(mixed.json.ecosystems, ['node', 'go (services/api)']);
+  assert.deepEqual(mixed.json.missing, ['node:typecheck', 'node:build', 'node:test']);
+});
+
+test('migrations: a golang-migrate up/down pair counts in any folder, such as a monorepo root\'s db/pending (#376)', () => {
+  for (const p of ['db/pending/add_widget_table.up.sql', 'db/pending/add_widget_table.down.sql', 'sql/schema/0002_b.up.sql']) assert.ok(isMigration(p), p);
+  for (const p of ['db/seeds.sql', 'db/structure.sql', 'node_modules/x/db/1.up.sql']) assert.ok(!isMigration(p), p);
+  const top = repo({ 'README.md': 'mono\n', 'db/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'db/migrations/0001_a.down.sql': 'DROP TABLE a;\n' });
+  const git = gitIn(top);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  write(top, { 'db/pending/add_widget_table.up.sql': 'CREATE TABLE widget (id int);\n', 'db/pending/add_widget_table.down.sql': 'DROP TABLE widget;\n', 'db/pending/add_gadget.up.sql': 'CREATE TABLE gadget (id int);\n' });
+  const r = backend(top, ['migrations']);
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.json.files, ['db/pending/add_gadget.up.sql', 'db/pending/add_widget_table.down.sql', 'db/pending/add_widget_table.up.sql']);
+  assert.deepEqual(r.json.problems.map((p) => p.file), ['db/pending/add_gadget.up.sql']);
+});
+
+test('a failed go test keeps its failure lines from anywhere in the output and saves the whole output (#377)', () => {
+  const { bin } = fakes('go');
+  const out = ['=== RUN   TestBroken', '--- FAIL: TestBroken (0.00s)', '    handlers_test.go:12: want 2, got 3', 'FAIL', 'FAIL\texample.test/api/aaa\t0.1s',
+    'panic: runtime error: index out of range [3] with length 3', '', 'goroutine 7 [running]:',
+    ...Array.from({ length: 40 }, (_, i) => `ok  \texample.test/api/p${i}\t0.1s`), 'FAIL'].join('\n');
+  const dir = repo({ 'go.mod': 'module example.test/api\n' });
+  const r = backend(dir, ['check'], { OUT_go: out.replaceAll('\\', '\\\\').replaceAll('\t', '\\t'), FAIL_go: 'test' }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  const t = r.json.steps.find((s) => s.step === 'test');
+  assert.doesNotMatch(t.tail, /aaa|TestBroken/, 'the tail alone has lost the failure: the reason for failures');
+  assert.match(t.failures, /^--- FAIL: TestBroken \(0\.00s\)\n {4}handlers_test\.go:12: want 2, got 3\nFAIL\texample\.test\/api\/aaa\t0\.1s\npanic: runtime error/);
+  assert.match(t.failures, /goroutine 7 \[running\]/);
+  assert.doesNotMatch(t.failures, /^ok/m);
+  assert.match(readFileSync(t.log, 'utf8'), /TestBroken[\s\S]*p39/);
+  assert.equal(r.json.steps.find((s) => s.step === 'lint').log, undefined, 'a passing step saves nothing');
+  assert.equal(goFailures('ok  \tx\t0.1s\nFAIL'), '');
+  const many = goFailures([...Array.from({ length: 70 }, (_, i) => `--- FAIL: T${i} (0.00s)`), 'FAIL\texample.test/last\t0.1s'].join('\n'));
+  assert.equal(many.split('\n').length, 61, '60 lines, then every failed package past the cap');
+  assert.match(many, /\nFAIL\texample\.test\/last\t0\.1s$/);
+});
+
+test('Go modules below the root: the root\'s golangci config counts, _folders and a go.mod deleted from the tree do not', () => {
+  const { bin, log } = fakes('go', 'golangci-lint');
+  const dir = repo({ '.golangci.yml': 'version: "2"\n', 'services/api/go.mod': 'module example.test/api\n', 'services/old/go.mod': 'module example.test/old\n', '_examples/demo/go.mod': 'module demo\n' });
+  const git = gitIn(dir);
+  git('init', '-q', '-b', 'main');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  rmSync(join(dir, 'services', 'old'), { recursive: true }); // deleted, not staged: ls-files --cached still lists it
+  const r = backend(dir, ['check'], { OUT_go: 'ok  \\texample.test/api\\t0.1s' }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json) + r.stderr);
+  assert.deepEqual(r.json.ecosystems, ['go (services/api)']);
+  assert.deepEqual(log(), ['golangci-lint run', 'go build ./...', 'go test ./...']);
+});
+
+test('migrations: an up/down file in Go testdata is a fixture, not a migration; a panic trace stops at go\'s own result lines', () => {
+  assert.ok(!isMigration('internal/db/testdata/001_bad.up.sql'));
+  assert.equal(goFailures('panic: boom\n\ngoroutine 1 [running]:\nmain.f()\nexit status 2\nFAIL\nFAIL\texample.test/x\t0.1s'), 'panic: boom\n\ngoroutine 1 [running]:\nmain.f()\nFAIL\texample.test/x\t0.1s');
 });

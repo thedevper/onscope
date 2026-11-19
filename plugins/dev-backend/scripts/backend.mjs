@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // dev-backend's mechanical steps. Run from the server's repo root (or pass --root):
-//   backend.mjs check [--timeout <minutes>] [--base <ref>]  the repo's own lint, typecheck, build and tests in every
-//       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below
+//   backend.mjs check [--timeout <minutes per step>] [--base <ref>]  the repo's own lint, typecheck, build and tests in every
+//       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below.
+//       Each Go module below the root (a Go monorepo) runs in its own folder too. A failed
+//       step prints its tail, its failure lines (go test's --- FAIL, FAIL<tab>package and panic) and, when the output is
+//       longer than the tail, the path of a file with all of it
 //   backend.mjs migrations [--base <ref> | --all]            each migration changed since the default branch (or every
 //       one with --all) has a down step (a heuristic: it does not prove the step reverses the change), or a comment
 //       `forward-only: <why>`
@@ -11,7 +14,8 @@
 // tests (nothing proves the change). migrations exits 0 or 1.
 // A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -45,8 +49,9 @@ function pyRun(root, tool) {
 
 // Each ecosystem at the root, and the command for each of its steps (null: the repo has none for that step).
 // A step is found from the repo's own config, never invented: a tool the repo does not configure is not run. The one
-// exception is a toolchain's own checker that needs no config (go vet, cargo clippy).
-export function findEcosystems(root) {
+// exception is a toolchain's own checker that needs no config (go vet, cargo clippy). configDirs: the folders a tool
+// that walks up to its config would also search (a Go module's parents up to the repo root).
+export function findEcosystems(root, configDirs = [root]) {
   const out = [];
   if (has(root, 'package.json')) {
     let pkg = null;
@@ -59,13 +64,14 @@ export function findEcosystems(root) {
     }
   }
   if (has(root, 'go.mod')) {
-    const golangci = has(root, '.golangci.yml', '.golangci.yaml', '.golangci.toml', '.golangci.json');
+    // golangci-lint finds its config in the folder it runs in or a parent: a monorepo keeps one at its top.
+    const golangci = configDirs.some((d) => has(d, '.golangci.yml', '.golangci.yaml', '.golangci.toml', '.golangci.json'));
     out.push({ ecosystem: 'go', steps: [
       { step: 'lint', command: golangci ? ['golangci-lint', 'run'] : ['go', 'vet', './...'] },
       { step: 'build', command: ['go', 'build', './...'] },
       // `go test ./...` passes with only "[no test files]" or "[no tests to run]": that proves nothing. Output it does not
       // recognise counts as tests run.
-      { step: 'test', command: ['go', 'test', './...'], ranNone: (out) => /\[no (?:test files|tests to run)\]/.test(out) && !out.split('\n').some((l) => /^ok\s/.test(l) && !/\[no tests to run\]/.test(l)) },
+      { step: 'test', command: ['go', 'test', './...'], failures: goFailures, ranNone: (out) => /\[no (?:test files|tests to run)\]/.test(out) && !out.split('\n').some((l) => /^ok\s/.test(l) && !/\[no tests to run\]/.test(l)) },
     ] });
   }
   // A Django app often has only requirements.txt beside manage.py.
@@ -104,19 +110,53 @@ export function findEcosystems(root) {
   return out;
 }
 
-function runStep(root, ecosystem, { step, command, ranNone, noneCode }, minutes) {
+// The lines of a failed `go test` that name the failure, wherever they are in the output: each `--- FAIL:` with the
+// indented test output under it, each `FAIL<tab><package>`, and each `panic:` with its trace (up to the next package
+// result, at most 20 lines).
+const FAIL_LINES = 60;
+let logDir; // one folder per run for the full output of failed steps
+export function goFailures(out) {
+  const keep = [];
+  let follow = 0; // trace lines still to keep after a panic
+  let indented = false; // inside the indented output of a --- FAIL
+  for (const l of out.split('\n')) {
+    if (/^\s*--- FAIL:/.test(l)) { keep.push(l); indented = true; follow = 0; continue; }
+    if (/^FAIL\t/.test(l)) { keep.push(l); indented = false; follow = 0; continue; }
+    if (/^panic:/.test(l)) { keep.push(l); indented = false; follow = 20; continue; }
+    if (follow > 0 && !/^(?:ok|FAIL|\?)\s|^(?:---|===) |^FAIL$|^exit status /.test(l)) { keep.push(l); follow--; continue; }
+    follow = 0;
+    if (indented && /^\s{4,}\S/.test(l)) { keep.push(l); continue; }
+    indented = false;
+  }
+  return keep.filter((l, i) => i < FAIL_LINES || /^FAIL\t/.test(l)).join('\n'); // every failed package, past the cap too
+}
+
+function runStep(root, ecosystem, { step, command, ranNone, noneCode, failures }, minutes, dir) {
   const t = Date.now();
   // CI=1 makes watch-by-default runners (vitest, jest under some configs) run once.
-  const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+  const r = spawnSync(command[0], command.slice(1), { cwd: join(root, dir ?? ''), env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
   // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
   const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
   const why = r.error?.code === 'ENOENT' ? `${command[0]} not found: install the repo's tools (its own setup step) and run again`
     : r.error?.code === 'ETIMEDOUT' ? `timed out after ${minutes} min` : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : undefined;
   const none = noneCode !== undefined && r.status === noneCode;
-  const entry = { ecosystem, step, command: command.join(' '), status: r.status === 0 || none ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
+  const entry = { ecosystem, dir, step, command: command.join(' '), status: r.status === 0 || none ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
-  if (entry.status === 'failed') entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
+  if (entry.status === 'failed') {
+    const all = `${r.stdout ?? ''}\n${r.stderr ?? ''}`;
+    const f = failures?.(all);
+    if (f) entry.failures = f;
+    entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
+    // The whole output, for a failure the tail and the failure lines do not show (a rerun may pass).
+    if ([r.stdout, r.stderr].some((s) => (s ?? '').trimEnd().split('\n').length > TAIL)) {
+      try {
+        const log = join(logDir ??= mkdtempSync(join(tmpdir(), 'dev-backend-')), `${[ecosystem, dir, step].filter(Boolean).join('-').replace(/[^\w.-]+/g, '_')}.log`);
+        writeFileSync(log, all);
+        entry.log = log;
+      } catch { /* no temp folder: the tail and failure lines still stand */ }
+    }
+  }
   return entry;
 }
 
@@ -140,9 +180,22 @@ export function manualStacks(root) {
 }
 const BY_HAND = 'run the checks for this stack by hand, as stacks.md lists, and report each one with its result';
 
+// Each Go module below the root (services/api/go.mod, libs/auth/go.mod), as folders from the root. A nested module is
+// its own: `go test ./...` in its parent does not reach it. Skipped as the go tool skips them: _folders, testdata (and
+// NOT_OURS); a go.mod deleted but still in the index is gone.
+function goModules(root) {
+  return repoFiles(root).filter((f) => basename(f) === 'go.mod' && f !== 'go.mod' && !f.split('/').slice(0, -1).some((d) => NOT_OURS.test(d) || d.startsWith('_')) && existsSync(join(root, f))).map(dirname).sort();
+}
+
+// An ecosystem or step by name, with its module folder in a monorepo: `go (services/api)`.
+const label = (e) => (e.dir ? `${e.ecosystem} (${e.dir})` : e.ecosystem);
+
 function check(root, minutes, base) {
-  const found = findEcosystems(root);
+  let found = findEcosystems(root);
   const manual = manualStacks(root);
+  // Go modules below the root (its own go.mod, if any, is the root ecosystem): a Go monorepo with no go.mod at its top,
+  // a root package.json kept for tooling beside Go services, or a root module with nested ones.
+  found = found.concat(goModules(root).map((dir) => ({ ...findEcosystems(join(root, dir), dir.split('/').map((_, i, p) => join(root, ...p.slice(0, i + 1))).concat(root)).find((e) => e.ecosystem === 'go'), dir })));
   if (!found.length) {
     // Its migrations (Rails) are still checked; one that fails is a failure to fix, as anywhere.
     const step = migrationStep(root, base);
@@ -151,17 +204,17 @@ function check(root, minutes, base) {
     return done(2, { ok: false, automated: false, steps: [step], message });
   }
   const broken = found.filter((e) => e.error);
-  if (broken.length) return done(1, { ok: false, ecosystems: found.map((e) => e.ecosystem), failed: broken.length, steps: broken.map((e) => ({ ecosystem: e.ecosystem, step: 'read', status: 'failed', why: e.error })), message: `${broken.map((e) => e.error).join('; ')}: fix the file and run check again` });
-  const missing = found.flatMap((e) => e.steps.filter((s) => !s.command).map((s) => `${e.ecosystem}:${s.step}`));
+  if (broken.length) return done(1, { ok: false, ecosystems: found.map(label), failed: broken.length, steps: broken.map((e) => ({ ecosystem: e.ecosystem, step: 'read', status: 'failed', why: e.error })), message: `${broken.map((e) => e.error).join('; ')}: fix the file and run check again` });
+  const missing = found.flatMap((e) => e.steps.filter((s) => !s.command).map((s) => `${label(e)}:${s.step}`));
   if (!found.some((e) => e.steps.some((s) => s.step === 'test' && s.command))) {
-    return done(3, { ok: false, ecosystems: found.map((e) => e.ecosystem), failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });
+    return done(3, { ok: false, ecosystems: found.map(label), failed: 0, missing, message: `no test step in any ecosystem: ${NO_TESTS}` });
   }
   const steps = [];
-  for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.ecosystem, s, minutes) : { ecosystem: e.ecosystem, step: s.step, status: 'missing' });
+  for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.ecosystem, s, minutes, e.dir) : { ecosystem: e.ecosystem, dir: e.dir, step: s.step, status: 'missing' });
   steps.push(migrationStep(root, base));
-  for (const s of steps) if (s.tests === 0) missing.push(`${s.ecosystem}:test (ran no tests)`);
+  for (const s of steps) if (s.tests === 0) missing.push(`${label(s)}:test (ran no tests)`);
   const failed = steps.filter((s) => s.status === 'failed').length;
-  const value = { ok: !failed, ecosystems: found.map((e) => e.ecosystem), failed, missing, steps };
+  const value = { ok: !failed, ecosystems: found.map(label), failed, missing, steps };
   // A test step that passed with no tests in it (go's "[no test files]", cargo's "running 0 tests") counts as none.
   if (!failed && !steps.some((s) => s.step === 'test' && s.status === 'passed' && s.tests !== 0)) {
     return done(3, { ...value, ok: false, message: `the test steps ran no tests: ${NO_TESTS}` });
@@ -176,9 +229,12 @@ function check(root, minutes, base) {
 // Folders migration tools write to: Rails db/migrate, Laravel database/migrations, Django <app>/migrations,
 // Alembic alembic/versions or migrations/versions, Prisma prisma/migrations, Drizzle drizzle/, golang-migrate, goose,
 // dbmate, Knex, TypeORM, Sequelize and Flyway (db/migration, sql/migrations and the like).
-const MIGRATION_PATH = /(?:^|\/)(?:migrations?|migrate|alembic\/versions|drizzle)\/(?:.*\/)?[^/]+\.(?:sql|py|php|js|cjs|mjs|ts|rb|go)$/;
-// Folders that are not the repo's own code: dot-folders (.venv, .git), installed packages and build output.
-const NOT_OURS = /^(?:\..+|node_modules|vendor|site-packages|target|dist|build|__pycache__)$/;
+// golang-migrate's <name>.up.sql / <name>.down.sql pair counts in any folder (db/pending/ for files a release numbers
+// later, db/schema/): the suffix is the tool's own.
+const MIGRATION_PATH = /(?:(?:^|\/)(?:migrations?|migrate|alembic\/versions|drizzle)\/(?:.*\/)?[^/]+\.(?:sql|py|php|js|cjs|mjs|ts|rb|go)|\.(?:up|down)\.sql)$/;
+// Folders that are not the repo's own code: dot-folders (.venv, .git), installed packages, build output and Go's
+// testdata fixtures.
+const NOT_OURS = /^(?:\..+|node_modules|vendor|site-packages|target|dist|build|__pycache__|testdata)$/;
 const NOT_MIGRATION = /(?:^|\/)(?:__init__\.py|.*\.(?:test|spec|d)\.[jt]s)$/;
 export const isMigration = (path) => MIGRATION_PATH.test(path) && !NOT_MIGRATION.test(path) && !path.split('/').slice(0, -1).some((d) => NOT_OURS.test(d));
 // The escape is the comment form the message asks for, `forward-only: <why>`, on a line of its own: after a comment
@@ -338,15 +394,19 @@ const gitPaths = (root, ...args) => {
 
 // The migration files to check: those changed against the merge base with the default branch (committed, staged,
 // unstaged and untracked), or all of them when there is no git or no default branch, or when asked.
-function migrationFiles(root, base, all) {
-  // Every file: git's own list when there is git (it honours .gitignore), else a walk that prunes the folders that are
-  // not the repo's own; isMigration drops those from git's list too. Dirents never follow a symlink.
+// Every file below root: git's own list when there is git (it honours .gitignore), else a walk that prunes the folders
+// that are not the repo's own; callers drop those from git's list too. Dirents never follow a symlink.
+const inGit = (root) => git(root, 'rev-parse', '--git-dir').status === 0;
+function repoFiles(root, git_ = inGit(root)) {
   const walk = (d, rel = '') => readdirSafe(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory()
     ? (NOT_OURS.test(e.name) ? [] : walk(join(d, e.name), `${rel}${e.name}/`)) : [`${rel}${e.name}`]));
-  const inGit = git(root, 'rev-parse', '--git-dir').status === 0;
-  const every = () => (inGit ? gitPaths(root, 'ls-files', '--cached', '--others', '--exclude-standard') : walk(root));
+  return git_ ? gitPaths(root, 'ls-files', '--cached', '--others', '--exclude-standard') : walk(root);
+}
+
+function migrationFiles(root, base, all) {
+  const g = inGit(root);
   const list = (files) => [...new Set(files)].filter(isMigration).sort(); // ls-files lists a conflicted path once per stage
-  if (!all && inGit) {
+  if (!all && g) {
     const ref = (base ? [base] : ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']).find((r) => git(root, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
     const mb = ref && git(root, 'merge-base', 'HEAD', ref);
     if (mb?.status === 0) {
@@ -356,9 +416,9 @@ function migrationFiles(root, base, all) {
     }
     if (base) return { files: [], note: `base ${base} not found` };
     // A shallow CI clone, or a default branch named otherwise (trunk, develop): say why old migrations are checked too.
-    return { files: list(every()), against: 'all', note: 'no default branch found (origin/HEAD, origin/main, origin/master, main, master): every migration was checked; pass --base <ref> to check only the changed ones' };
+    return { files: list(repoFiles(root, g)), against: 'all', note: 'no default branch found (origin/HEAD, origin/main, origin/master, main, master): every migration was checked; pass --base <ref> to check only the changed ones' };
   }
-  return { files: list(every()), against: 'all' };
+  return { files: list(repoFiles(root, g)), against: 'all' };
 }
 
 export function migrations(root, base, all) {
