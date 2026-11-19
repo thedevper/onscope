@@ -303,3 +303,54 @@ test('chrt with no priority, rm flags that do not cut, --rec, f"-rf" and ["sudo"
   }
   assert.deepEqual(trashCommand(`python3 -c 'import subprocess as s; s.run([sys.executable, "-m", "pytest", "--rec"])'`, '/T', 'S'), {});
 });
+
+// #350: a program name built from $ inside an interpreter's string ("$t ??") is no delete when the string names none;
+// one that names a delete still counts.
+test('a python3 here-document string with $t and ?? is not a delete (#350)', () => {
+  for (const cmd of [`python3 - <<'EOF'\nprint("$t ??")\nEOF`, `python3 - <<'EOF'\nprint("$test ?? x")\nEOF`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+  for (const cmd of [`python3 -c 'import os; os.system("c=rm; \${c:-x} -rf b")'`, `python3 - <<'EOF'\nimport os; os.system("$t ?? rm -rf b")\nEOF`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+});
+
+// #345: options after the -c move the string the shell runs (bash -c -e 'x', sh -c -- 'x', bash -c -o pipefail 'x').
+test('a shell -c string after more options is read (#345)', () => {
+  for (const cmd of ['bash -c -e "rm -rf /w/x"', "sh -c -- 'rm -rf /w/x'", "bash -c -o pipefail 'rm -rf /w/x'", "bash -ec -u 'rm -rf /w/x'", "bash $OPTS -c 'rm -rf /w/x'", "bash --rcfile f -c 'rm -rf /w/x'"]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+  for (const cmd of ['bash -c -e "ls /w/x"', "sh -c -- 'echo rm'"]) assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+});
+
+// #346: a named list, a slice, a tuple sum or .concat( joined to tree flags build the same argv as [T] + ["-rf", x].
+test('a named list, slice, tuple sum or .concat joined to "-rf" is denied (#346)', () => {
+  for (const cmd of [`python3 -c 'import os, subprocess as s; a=[os.environ["T"]]; s.run(a + ["-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; a=[os.environ["T"], "y"]; s.run(a[:1] + ["-rf", "/w/x"])'`,
+    `python3 -c 'import os, subprocess as s; s.run((os.environ["T"],) + ("-rf", "/w/x"))'`,
+    `node -e 'const a = [process.env.T].concat(["-rf", "/w/x"]); require("child_process").execFileSync(a[0], a.slice(1))'`,
+    `python3 -c 'import os, subprocess as s; a=[os.environ["T"]]; s.run([*a, "-rf", "/w/x"])'`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+  for (const cmd of [`python3 -c 'import subprocess as s; s.run(a + ["-m", "pytest"])'`, `python3 -c 'import subprocess as s; s.run(("ls",) + ("-rf",))'`,
+    `python3 -c 'print(a + ["-rf", "x"])'`, `node -e 'const a = ["ls"].concat(["-rf"]); require("child_process").execFileSync(a[0], a.slice(1))'`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+});
+
+// #341: a bare $NAME set once at the start of the line to a literal runs that value; read so, a note that names rm is
+// no delete. Any other way the name may change, or a value that deletes, still counts.
+test('a $NAME program set once to a literal at the start is read from its value (#341)', () => {
+  for (const cmd of [`S="node ~/work/example-app/tool.mjs"; $S --note "rm -rf is denied"`, `S="node x.mjs"\n$S --name a --note "the rm step"; $S --name b`,
+    `S=/x/tool; \${S} --note "rm -rf x" && "$S" --brief`]) {
+    assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  }
+  for (const cmd of ['S=rm; $S -rf /w/x', 'S="node x"; S=rm; $S -rf /w/x', "S=x; sh -c '$S rm -rf /w/a'", 'S=x | $S rm -rf /w/a', 'S=x & $S rm -rf /w/a',
+    'false && S=x; $S rm -rf /w/a', 'echo; S=x; $S rm -rf /w/a', 'S=x; read S; $S rm -rf /w/a', 'S=x; . ./f; $S rm -rf /w/a', 'S=x; eval "$Y"; $S rm -rf /w/a',
+    'IFS=:; S="rm:-rf"; $S /w/a', 'S="env"; $S rm -rf /w/a', 'S="xargs"; echo /w/a | $S rm -rf', 'S="r*"; $S -rf /w/a rm', 'S="node x"; $Sx --note rm -rf /w/a',
+    // #341 review: the name bound under a spelling the text check cannot see.
+    "TOOL=x; printf -v TO''OL %s rm; $TOOL -rf /w/a", 'TOOL=x; declare TO""OL=rm; $TOOL -rf /w/a', "S=x; read $'\\x53' <<< rm; $S -rf /w/a",
+    `S=x; printf -v "$(printf '\\x53')" %s rm; $S -rf /w/a`, `S=x; \\eval "$(printf '\\x53=rm')"; $S -rf /w/a`, `S=x; trap "$(printf '\\x53=rm')" DEBUG; $S -rf /w/a`]) {
+    assert.ok(trashCommand(cmd, '/T', 'S').deny, cmd);
+  }
+});

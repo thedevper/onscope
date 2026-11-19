@@ -17,7 +17,7 @@ import { readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { note } from './safety-confirm.mjs';
-import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper } from './shell-words.mjs';
+import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
@@ -264,12 +264,14 @@ export function gitActions(command, cwd) {
   // branch and tag, as before. A step's still is read at the next one's start, past the loop's continues.
   let tags = new Map();
   let still = true;
+  // A push so far on the line: it moves the remote-tracking refs a later tag step may name (#354).
+  let pushedHere = false;
   // Variables the line sets once, at its top level, to a value it can read (W=$S/m300), by name (#314).
   const vars = new Map();
   // Names the line sets from a substitution (x=$(echo gi''t), for x in $(…), read x; shell-words.mjs's boundNames), at
   // any level: run as the program ($x push) they may be git built from any text (#334, #338).
   const built = new Set();
-  const runsBuilt = (p) => [...(p.src ?? p.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => built.has(m[1] ?? m[2]));
+  const runsBuilt = (p) => usedNames(p).some((n) => built.has(n));
   // A ; & newline or || : the next step runs whether the one before it ran or not.
   // Quoted text and redirects (2>&1, &>) are left out; && is marked \0.
   const plain = (s) => s.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '').replace(/\d*[<>]&\d*-?|&>>?/g, '').replaceAll('&&', '\0');
@@ -507,6 +509,7 @@ export function gitActions(command, cwd) {
       }
       if (sub === 'stage') sub = 'add';
       if (STILL.has(sub) && (sub !== 'push' || (tags && elsewhere(ctx, args)))) still = true;
+      if (sub === 'push') pushedHere = true;
       const { wt } = ctx;
       if (sub === 'worktree' && !wt) {
         const made = args[0]?.t === 'add' && worktreeAdd(args.slice(1));
@@ -536,13 +539,14 @@ export function gitActions(command, cwd) {
       else if (wt && !STILL.has(sub) && !BLIND.has(sub) && !/^(add|config)$/.test(sub)) wt.wide = true;
       if (sub === 'tag') {
         // A tag step it cannot read (or whose commit it cannot find) may move any tag. Its commit
-        // counts only when named by HEAD, a local branch or tag, or its id: a push or fetch earlier
-        // on the line moves a remote-tracking ref or FETCH_HEAD before the tag step runs.
+        // counts only when named by HEAD, a local branch or tag, its id, or a remote-tracking ref no
+        // push earlier on the line moved (a fetch ends tags already; #354). FETCH_HEAD never counts.
         const made = tags && tagMade(args);
         // A target that names a tag made or moved earlier on the line reads, when the line runs, the
         // commit that step gave it, not the one there is now (git tag -f v1 x && git tag v9 v1).
         const madeHere = (t) => [...tags.keys()].some((k) => k === `${repoKey(ctx)}\0${t.replace(/^(refs\/)?tags\//, '')}`);
-        const local = (t) => t === 'HEAD' || (!t.startsWith('-') && (/^[0-9a-f]{7,64}$/.test(t) || /^refs\/(heads|tags)\//.test(git(ctx, ['rev-parse', '--symbolic-full-name', t], [0, 128]).text.trim())));
+        const refs = pushedHere ? /^refs\/(heads|tags)\// : /^refs\/(heads|tags|remotes)\//;
+        const local = (t) => t === 'HEAD' || (!t.startsWith('-') && (/^[0-9a-f]{7,64}$/.test(t) || refs.test(git(ctx, ['rev-parse', '--symbolic-full-name', t], [0, 128]).text.trim())));
         let shas = [];
         try {
           if (made && ownsRef(wt, made.target)) shas = wt.wide ? [] : [...wt.srcs];

@@ -484,7 +484,7 @@ test('a tag made earlier on the line is scanned for what origin lacks, not every
     assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
   }
   // A step that may move HEAD or the tag, or a tag step it cannot read, keeps the wide scan.
-  for (const cmd of ['git merge old-work && git tag v0.0.0-example && git push origin v0.0.0-example', 'git tag v0.0.0-example && ./retag.sh && git push origin v0.0.0-example', 'git tag $T && git push origin v0.0.0-example', 'git tag v0.0.0-example origin/main && git push origin v0.0.0-example', 'git fetch -q origin && git tag v0.0.0-example HEAD && git push origin v0.0.0-example', 'git tag v0.0.0-example && git tag -d v0.0.0-example && git push origin v0.0.0-example']) {
+  for (const cmd of ['git merge old-work && git tag v0.0.0-example && git push origin v0.0.0-example', 'git tag v0.0.0-example && ./retag.sh && git push origin v0.0.0-example', 'git tag $T && git push origin v0.0.0-example', 'git fetch -q origin && git tag v0.0.0-example HEAD && git push origin v0.0.0-example', 'git tag v0.0.0-example && git tag -d v0.0.0-example && git push origin v0.0.0-example']) {
     assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
   }
   // A tag on a commit origin lacks is still scanned.
@@ -521,6 +521,24 @@ test('a tag made earlier on the line is scanned for what origin lacks, not every
   // git tag takes refs/tags/v1 as the name itself (refs/tags/refs/tags/v1): it is not tag v1.
   assert.doesNotMatch(scan('git tag refs/tags/v1 internal && git push origin v1').reason, /credential/);
 });
+
+// #354: a tag made on a remote-tracking ref (git tag -s v1 -m m origin/main) sends what that ref names, which the
+// remote has; only a push earlier on the line can move the ref before the tag step reads it.
+test('a tag made on a remote-tracking ref is scanned for what origin lacks, not every branch and tag', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'old-pr');
+  stage('tests/fixture.test.mjs', `const key = '${AWS}';\n`);
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  for (const cmd of ['git -c user.name=X -c user.email=x@example.invalid tag -s v9.9.9 -m m origin/main && git push origin v9.9.9', 'git tag v9 refs/remotes/origin/main && git push origin v9']) {
+    assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
+  }
+  // A push to a mirror that has old-pr moves mirror/main there before the tag step reads it.
+  git(repo, 'remote', 'add', 'mirror', 'https://gitlab.example.invalid/me/r.git');
+  git(repo, 'update-ref', 'refs/remotes/mirror/main', 'main');
+  git(repo, 'update-ref', 'refs/remotes/mirror/old-pr', 'old-pr');
+  assert.match(scan('git push mirror old-pr:main && git tag v9 mirror/main && git push origin v9').reason, /fixture\.test\.mjs:1/);
+  assert.doesNotMatch(scan('git push mirror old-pr:main').reason, /credential/, 'the mirror has old-pr');});
 
 // #314: a push from a worktree the same line adds, often through a variable (W=…; cd $W), was read
 // in the old checkout: a push word or a tag it could not resolve there scanned every branch and tag.

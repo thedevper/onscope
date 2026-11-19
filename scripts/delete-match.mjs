@@ -4,7 +4,7 @@
 // remove (exempt). The mod's header says what is denied and why. Imports only shell-words.mjs and
 // lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
 import { quote } from './lib/quote.mjs'
-import { INTERP, leadAssign, nameAssign, option, posWords, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
+import { hereQuoted, INTERP, leadAssign, nameAssign, option, posWords, SHELLS, shellBody, shellWords, WRAPPERS } from './shell-words.mjs'
 
 export { INTERP, SHELLS }
 
@@ -43,6 +43,8 @@ const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved 
 // A program name put together at run time cannot be read, delete or not (owner decision 2026-11-10), so it has its
 // own reason and way out.
 const COMPOSED = 'a program name built at run time'
+// A bare $NAME program in a line that names a delete: in an interpreter's string it counts only as COMPOSED does (#350).
+const BUILT_DOLLAR = 'a command name built from $ in a line that deletes'
 const composedDenied = { deny: 'onscope rm-trash: the program name in this command is built at run time ($(…), `…`, ${X}m, a glob, or xargs/parallel {}), so the delete check cannot read it and the command did not run. Write the program name literally; a bare $NAME or ${NAME}, or a path ending in a literal name ($DIR/bin/tool), also runs. Or the owner can say "turn rm-trash off".' }
 
 // The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan), less the patterns of
@@ -183,9 +185,34 @@ function composed(p, whole, raw) {
 // read like any word.
 const hereBody = c => {
   if (!c.here) return c.body
-  const delims = [...c.raw.matchAll(/<<(?!<)-?[ \t]*(\S+)/g)].map(m => m[1])
-  return delims.length && delims.every(d => /['"\\]/.test(d)) ? c.body : c.body.replace(/\\([$`\\])/g, '$1')
+  return hereQuoted(c.raw) ? c.body : c.body.replace(/\\([$`\\])/g, '$1')
 }
+
+// The words a bare $NAME program runs, when the line sets NAME once, first thing, to a plain literal that always takes
+// effect (S="node x.mjs"; $S --note "rm -rf"), and nothing else on it could change NAME or how it splits: no other
+// mention of the name, no IFS, source, . or eval. Only a top-level command of the line itself is read (#341).
+const literalProgram = (c, x, whole) => {
+  const m = /^"?\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))"?$/.exec(x?.src ?? '')
+  const n = m?.[1] ?? m?.[2]
+  if (!n || c.depth || !new RegExp(`^\\s*${n}=`).test(whole) || /\bIFS\b|(^|[\s;&|(])(\.|source|eval)\s/.test(whole)) return
+  const ds = commands(whole)
+  const a = ds[0]
+  if (!ds.some(d => d.start === c.start && d.raw === c.raw) || a.start >= c.start) return
+  if (a.w.length !== 1 || !a.w[0].assign || a.w[0].dyn || !a.w[0].t.startsWith(`${n}=`) || a.piped || a.out.length || a.here) return
+  const value = a.w[0].t.slice(n.length + 1)
+  if (!/^[\w ./~:@%+,=-]+$/.test(value) || !/^\s*(;|&&(?!\s*$)|\n)/.test(whole.slice(a.end))) return
+  const uses = [...whole.matchAll(new RegExp(`\\b${n}\\b`, 'g'))].filter(u => !/\$\{?$/.test(whole.slice(0, u.index)))
+  if (uses.length !== 1 || uses[0].index !== a.start) return
+  // Every other command, at any depth, is itself an unpiped $NAME call: a read, printf -v or declare anywhere on the
+  // line ({ … }, while, a pipe) could bind the name under a spelling no regex sees (NA''ME, $'\x4e…') (#341 review).
+  const call = new RegExp(`^"?\\$(?:\\{${n}\\}|${n}(?!\\w))"?$`)
+  if (!ds.slice(1).every(d => !d.piped && call.test(d.w[0]?.src ?? ''))) return
+  return (m[0].startsWith('"') ? [value] : value.split(' ').filter(Boolean)).map(t => ({ t, src: t, dyn: false }))
+}
+
+// A list or tuple joined to the next with + or .concat( ([T] + […], (T,) + (…)), and a name or slice joined so (#346).
+const JOIN = /[\])]\s*(?:\+|\.concat\()\s*[[(]/g
+const NAME_JOIN = /(?<![\w.$\])"'`])([A-Za-z_$][\w.$]*(?:\[[^\]]*\])?)\s*(?:\+|\.concat\()\s*[[(]/g
 
 // What makes one simple command a delete, if anything.
 function form(c, whole, after = false) {
@@ -195,6 +222,8 @@ function form(c, whole, after = false) {
   // The xargs in front of this very command counts too when the command comes from a string (sh -c 'xargs -I% %').
   const repl = replaced(c.w)
   if (composed(w[0], whole, c.raw) || (repl && w[0]?.t.includes(repl))) return COMPOSED
+  const lit = w[0]?.dyn && literalProgram(c, w[0], whole)
+  if (lit) return form({ ...c, w: [...lit, ...w.slice(1)] }, whole, wrapped)
   const next = splitName(w[0]) && form({ ...c, w: w.slice(1) }, whole, true)
   if (next) return next
   const name = base(w[0]?.t ?? '')
@@ -202,7 +231,7 @@ function form(c, whole, after = false) {
   // A shell named by $ given a -c string ($SHELL -c '${Y}m -rf a') runs a built name in it like sh -c does.
   const dashC = args.findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))
   if (w[0]?.dyn && dashC >= 0 && deleteForm(args.slice(dashC + 1).join(' '), whole) === COMPOSED) return COMPOSED
-  if (w[0]?.dyn && namesDelete(whole)) return 'a command name built from $ in a line that deletes'
+  if (w[0]?.dyn && namesDelete(whole)) return BUILT_DOLLAR
   const body = hereBody(c)
   // The inline code after -c, -e, -p …, unless a script file comes first (python3 tool.py -c "…", node map.mjs -p "…"):
   // its flags are the script's own, not code. A file right after a flag may be that flag's value (--require x.js), so
@@ -226,8 +255,11 @@ function form(c, whole, after = false) {
     const relabel = (r, why) => (r === COMPOSED ? r : r ? why : undefined)
     if (c.here && !file) return relabel(deleteForm(body, whole), 'a shell here-document that deletes')
     if (c.piped && !file) return 'a shell reading commands from a pipe'
-    const k = name === 'eval' ? 0 : dashC
-    return k < 0 ? undefined : relabel(deleteForm(args.slice(name === 'eval' ? 0 : k + 1).join(' '), whole), `${name} runs a string that deletes`)
+    // More options after the -c move the string (bash -c -e 'x', sh -c -- 'x'): shellBody finds it, as the scans do (#345).
+    // Where shellBody cannot place it (bash $OPTS -c 'x', bash --rcfile f -c 'x'), the words after the -c are read.
+    const sb = shellBody(w)
+    const from = name === 'eval' ? 0 : sb ? w.indexOf(sb) - 1 : dashC >= 0 ? dashC + 1 : -1
+    return from < 0 ? undefined : relabel(deleteForm(args.slice(from).join(' '), whole), `${name} runs a string that deletes`)
   }
   if (name === 'osascript') return /do shell script/i.test(code()) && /\b(rm|unlink|shred)\b/.test(code()) ? 'osascript runs a shell delete' : undefined
   if (INTERP.test(name)) {
@@ -240,7 +272,7 @@ function form(c, whole, after = false) {
     const names = (s) => s.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f)))
     const alone = (s) => commands(s).some(d => {
       const r = form(d, s)
-      if (!r || r === COMPOSED) return r === COMPOSED && names(s)
+      if (!r || r === COMPOSED || r === BUILT_DOLLAR) return !!r && names(s)
       const { w, wrapped } = bare(d.w)
       return wrapped || !FIELD_NAME.test(base(w[0]?.t ?? '')) || w.slice(1).some(x => !x.t.startsWith('-'))
     })
@@ -296,9 +328,10 @@ function form(c, whole, after = false) {
     // later strings are a delete's tree flags: an argv, a " ".join( list or a call's program read at run time,
     // [a, "-rf", x], [a, "-r", "-f", x], spawnSync(process.env.T, ["-rf", x]), system($ENV{T}, "-rf", x) (#333). The
     // flag strings count together; -delete counts anywhere, as in builtShellOut. A call whose first item is a list is
-    // that list's to read. Lists joined with + are one argv ([T] + ["-rf", x], #339). Only code with a quoted -r…,
-    // --recursive or -delete is read at all.
-    const builtList = (s) => /["'`](?:-[A-Za-z]*[rR]|-delete|--r)/.test(s) && [s, s.replace(/\]\s*\+\s*\[/g, ', ')].some(t => lists(t).some(({ items }) => {
+    // that list's to read. Lists or tuples joined with + or .concat( are one argv ([T] + ["-rf", x], #339; (T,) + (…),
+    // [T].concat([…])), and so is a name or slice joined to one (a + ["-rf", x], a[:1] + […], #346). Only code with a
+    // quoted -r…, --recursive or -delete is read at all.
+    const builtList = (s) => /["'`](?:-[A-Za-z]*[rR]|-delete|--r)/.test(s) && [s, s.replace(JOIN, ', '), s.replace(NAME_JOIN, '[$1, ')].some(t => lists(t).some(({ items }) => {
       if (!items[0] || /^["'`[(]/.test(items[0]) || /^[rRbBuU]{1,2}["']/.test(items[0])) return false
       const all = items.slice(1).flatMap(x => (/^[[(]/.test(x) ? x.slice(1, -1).split(',') : [x]).map(y => literal(y.trim()))).filter(x => x !== undefined).map(longFlag)
       // Flags after another flag ([sys.executable, "-m", "pytest", "-rf"]) are that program's own; rm's other flags

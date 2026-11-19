@@ -43,6 +43,11 @@ test('skipWrapper steps over wrappers, their flags and pos words, never a runner
     ['timeout -s KILL 5 git push', 'git'], ['nice -n 5 env X=1 git push', 'git'], ['do $x push', '$x'], ['xargs git push', 'xargs'], ['watch git status', 'watch']]) {
     assert.equal(prog(s), p, s);
   }
+  // Long names that take no value, typed in full (#348): chrt --fifo, taskset --cpu-list, timeout --foreground, time --verbose.
+  for (const s of ['chrt --fifo 10 git push', 'taskset --cpu-list 1 git push', 'timeout --foreground 5 git push', 'timeout --preserve-status 5 git push',
+    'time --verbose git push']) {
+    assert.equal(prog(s), 'git', s);
+  }
   for (const r of ['xargs', 'watch', 'parallel']) assert.ok(WRAPPERS[r].runner, r);
   assert.equal(shellBody(words("bash -c -e 'git push'"))?.t, 'git push');
   assert.equal(shellBody(words("bash -c -o pipefail 'git push'"))?.t, 'git push');
@@ -52,4 +57,8 @@ test('skipWrapper steps over wrappers, their flags and pos words, never a runner
   assert.deepEqual(boundNames(words('for x in $(echo git)'), sub), ['x']);
   assert.deepEqual(boundNames(words('read a b'), sub), ['a', 'b']);
   assert.deepEqual(boundNames(words('for x in a b'), sub), []);
+  // #347: mapfile and readarray (past their value options), printf -v.
+  for (const [s, n] of [['mapfile -t a', ['a']], ['readarray -d , -n 2 a', ['a']], ['mapfile', ['MAPFILE']], ['printf -v x %s y', ['x']], ['printf -vx y', ['x']], ['printf %s x', []]]) {
+    assert.deepEqual(boundNames(words(s), sub), n, s);
+  }
 });

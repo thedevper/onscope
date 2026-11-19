@@ -340,3 +340,18 @@ test('x=$(…) y=$x, bash -c -e with a quoted git, -eo pipefail and chrt -o are 
   for (const cmd of ['chrt -o git push', 'chrt -f $P git push']) assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
   assert.deepEqual(gitActions('x=1 y=$x; echo $y', cwd), []);
 });
+
+// #347: names bound by mapfile, readarray, read -a or printf -v (used with a subscript too) scan everything, as read's do;
+// #348: chrt and taskset long flags read like their short forms.
+test('git named by mapfile, readarray, read -a or printf -v scans everything; chrt and taskset long flags are read (#347, #348)', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const cwd = process.cwd();
+  for (const cmd of ["mapfile -t a < <(echo gi''t); ${a[0]} push", "readarray -d , a < <(echo gi''t); ${a[0]} push", `read -a a <<< "gi''t"; \${a[0]} push`,
+    "printf -v x %s gi''t; $x push", "printf -vx %s gi''t; $x push", "mapfile < <(echo gi''t); ${MAPFILE[0]} push", "printf -v 'a[0]' %s gi''t; ${a[0]} push", "builtin printf -v x %s gi''t; $x push", "command read x < <(echo gi''t); $x push"]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
+  for (const cmd of ['chrt --fifo 10 git push', 'chrt --rr --reset-on-fork 5 git push', 'taskset --cpu-list 1 git push', 'taskset --all-tasks 0x1 git push']) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['push'], cmd);
+  }
+  for (const cmd of ['mapfile -t a < list.txt; echo "${a[0]}"', 'printf -v x %s hi; echo $x']) assert.deepEqual(gitActions(cmd, cwd), [], cmd);
+});

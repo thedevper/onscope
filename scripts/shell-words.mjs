@@ -87,13 +87,15 @@ export const anyAssign = p => !p.pre && !p.split && /=/.test(p.t) && (!(p.dyn ||
 export const WRAPPERS = {
   sudo: { short: 'aCcDgpRrTtUuh', plain: ['login'], long: ['other-user', 'auth-type', 'close-from', 'login-class', 'chdir', 'group', 'host', 'prompt', 'chroot', 'role', 'command-timeout', 'type', 'user'], set: p => !/^[/=]/.test(p.t) && anyAssign(p) },
   doas: { short: 'aCu' }, xargs: { short: 'IJnPLdEsaRS', opt: 'eil', long: ['arg-file', 'delimiter', 'max-args', 'max-procs', 'max-chars', 'process-slot-var'], runner: true },
-  command: null, exec: { short: 'a' }, builtin: null, nohup: null, time: { short: 'of', long: ['output', 'format'] }, nice: { short: 'n', long: ['adjustment'] },
+  command: null, exec: { short: 'a' }, builtin: null, nohup: null, time: { short: 'of', long: ['output', 'format'], plain: ['portability', 'verbose', 'append', 'quiet'] }, nice: { short: 'n', long: ['adjustment'] },
   // GNU env: -a -C -S -u and their long names; macOS env: -C -P -S -u; FreeBSD env also -L and -U.
   env: { short: 'aCSuPLU', long: ['argv0', 'chdir', 'split-string', 'unset'], split: ['S', 'split-string'], again: true, set: anyAssign },
-  timeout: { short: 'sk', long: ['signal', 'kill-after'], pos: 1 }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
+  timeout: { short: 'sk', long: ['signal', 'kill-after'], plain: ['foreground', 'preserve-status', 'verbose'], pos: 1 }, caffeinate: { short: 'tw' }, stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
   xcrun: { long: ['sdk', 'toolchain'] }, ionice: { short: 'cn', long: ['class', 'classdata'] }, busybox: null,
   // util-linux chrt: -T -P -D take a value, then the priority; taskset: its -c list or mask (taskset -c 1 x, taskset 0x1 x).
-  chrt: { short: 'TPD', long: ['sched-runtime', 'sched-period', 'sched-deadline'], pos: 1, posIf: /^\d+$/ }, taskset: { pos: 1 },
+  // Their long names without a value read like the short letters (#348).
+  chrt: { short: 'TPD', long: ['sched-runtime', 'sched-period', 'sched-deadline'], plain: ['fifo', 'rr', 'other', 'batch', 'idle', 'deadline', 'all-tasks', 'max', 'pid', 'reset-on-fork', 'verbose'], pos: 1, posIf: /^\d+$/ },
+  taskset: { plain: ['cpu-list', 'pid', 'all-tasks'], pos: 1 },
   watch: { short: 'n', opt: 'd', long: ['interval'], runner: true }, parallel: { short: 'jS', runner: true }, rtk: null, noglob: null,
   // BSD script: -t time (-F takes none); util-linux script: -c command.
   script: { short: 'tc', long: ['command'], split: ['c', 'command'], pos: 1 },
@@ -129,7 +131,8 @@ export function wrapperFlag(a, f, w) {
     if (o.value === undefined) w.shift();
     return true;
   }
-  return /^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t);
+  // A plain long name, typed in full, takes no value (chrt --fifo 10 x reads as chrt -f 10 x; #348).
+  return /^-[A-Za-z]+$|^-\d+$|^-[oie]\w+$|^--$/.test(f.t) || !!WRAPPERS[a]?.plain?.includes(f.t.slice(2));
 }
 // The words a wrapper's command-line value (script -c 'x') stands for: the shell that runs it, or, when a substitution
 // builds it, that word as the program (its text is not in t).
@@ -181,6 +184,14 @@ export function skipWrapper(words, set) {
     } else return { w, assigned: assigned && !w.length, wide }
   }
 }
+// Whether every here-document delimiter in a command's text is quoted (<<'EOF', <<"EOF", <<\EOF): its text then
+// expands nothing. A here-string (<<<) expands whatever its quotes, so a text with one is never quoted. Shared by
+// delete-match and egress-scan, so both read cat <<'A' <<B alike.
+export const hereQuoted = (raw) => {
+  if (raw.includes('<<<')) return false
+  const delims = [...raw.matchAll(/<<-?[ \t]*(\S+)/g)].map((m) => m[1])
+  return delims.length > 0 && delims.every((d) => /['"\\]/.test(d))
+}
 // The -c string of a shell's words (w[0] the shell): the first word after its options once a -c is among them, as the
 // shell reads it (bash -c -e 'x', bash -c -o pipefail 'x', sh -c -- 'x' run x; #338). Undefined when no -c comes
 // before it or an option word holds an expansion; in bash deploy.sh -c prod the -c is the script's argument.
@@ -197,17 +208,38 @@ export function shellBody(w) {
 }
 // The names a command sets from text the line does not show, which, run as its program ($x push), may be any program
 // (#334, #338): NAME=$(…) or a NAME= from a name already so set (isBuilt), the name of a for or select over such a
-// word, and every name read sets (its input is any text: read x < <(echo gi''t)).
+// word, and every name read, mapfile (readarray) or printf -v sets (its input is any text: read x < <(echo gi''t),
+// printf -v x %s gi''t; #347).
+// The commands boundNames reads as setting names from text it cannot see; a scan's quick gate is built from this list.
+export const BINDERS = ['read', 'mapfile', 'readarray', 'printf']
 export function boundNames(w, isBuilt) {
   // In order, so a later assignment of the same command sees an earlier one (x=$(…) y=$x).
   const names = []
-  const from = (x) => x.sub || isBuilt(x) || [...(x.src ?? x.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => names.includes(m[1] ?? m[2]))
+  const from = (x) => x.sub || isBuilt(x) || usedNames(x).some((n) => names.includes(n))
   for (const x of w) if (x.assign && from(x)) names.push(/^[A-Za-z_]\w*/.exec(x.t)[0])
   const h = w.filter((x) => x.dyn || !(KEYWORDS.test(x.t) || x.assign))
-  if (/^(for|select)$/.test(h[0]?.t) && !h[0].dyn && h[1] && !h[1].dyn && h[2]?.t === 'in' && h.slice(3).some(from)) names.push(h[1].t)
-  if (h[0]?.t === 'read' && !h[0].dyn) names.push(...h.slice(1).filter((x) => !x.dyn && /^[A-Za-z_]\w*$/.test(x.t)).map((x) => x.t))
+  // builtin printf -v x, command read x bind as the bare builtin does.
+  while (h.length > 1 && !h[0].dyn && /^(builtin|command)$/.test(h[0].t)) h.shift()
+  const cmd = h[0]?.dyn ? '' : h[0]?.t
+  // A name, or an array element (a[0]) binding its array.
+  const name = (x) => x && !x.dyn && /^[A-Za-z_]\w*(\[[^\]]*\])?$/.test(x.t) && /^\w+/.exec(x.t)[0]
+  if (/^(for|select)$/.test(cmd) && name(h[1]) && h[2]?.t === 'in' && h.slice(3).some(from)) names.push(name(h[1]))
+  if (cmd === 'read') names.push(...h.slice(1).map(name).filter(Boolean))
+  if (/^(mapfile|readarray)$/.test(cmd)) {
+    // -d -n -O -s -u -C -c take a value, attached or the next word; the array is the first other word, else MAPFILE.
+    let k = 1
+    while (h[k] && /^-/.test(h[k].t) && !h[k].dyn) k += /^-[tdnOsuCc]*[dnOsuCc]$/.test(h[k].t) ? 2 : 1
+    names.push(name(h[k]) || 'MAPFILE')
+  }
+  if (cmd === 'printf') {
+    const v = h.findIndex((x, i) => i && !x.dyn && /^-v/.test(x.t))
+    const n = name(v > 0 && (h[v].t === '-v' ? h[v + 1] : { t: h[v].t.slice(2), dyn: false }))
+    if (n) names.push(n)
+  }
   return names
 }
+// The names a word expands ($x, ${x}, ${a[0]}, ${x:-y}), for the scans that follow a name run as a program.
+export const usedNames = (x) => [...(x.src ?? x.t).matchAll(/\$(?:\{([A-Za-z_]\w*)[^}]*\}|([A-Za-z_]\w*))/g)].map((m) => m[1] ?? m[2])
 
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];

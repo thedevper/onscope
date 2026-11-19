@@ -22,7 +22,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
-import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, WRAPPERS } from './shell-words.mjs';
+import { BINDERS, boundNames, hereQuoted, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames, WRAPPERS } from './shell-words.mjs';
 
 // Every Bash call starts this hook, so the scan's modules load only for a line naming gh, curl or wget.
 let findInDiff, spawnSync, GIT_SAFE, safety;
@@ -96,6 +96,18 @@ function parse(args, valued) {
   return { flags, pos, get, has: (re) => get(re).length > 0 };
 }
 
+// A value made only by substitutions that print text the line shows (#342): cat of a here-document whose text expands
+// nothing (quoted, or no $ or ` in it) or of a here-string, or echo or printf of plain words, none piped or redirected.
+// Its text is in the command, which inLine scans; a file it names is not sent.
+// Any < left once the here-operators are gone (< f, 0< f, $(< f), <(…)) reads a file in place of the shown text.
+const shown = (v) => v.sub && !/</.test((v.src ?? '').replace(/<<<|<<-?/g, '')) && shellWords(v.src ?? '').every((s) => {
+  if (!s.depth) return s.w.length === 1 && !/[$`]/.test(s.w[0].t);
+  if (s.piped || s.out.length || s.w.some((x) => x.dyn)) return false;
+  if (s.here) return s.w.length === 1 && s.w[0].t === 'cat' && (!/[$`]/.test(s.body) || hereQuoted(s.raw));
+  return /^(echo|printf)$/.test(s.w[0]?.t ?? '');
+});
+const dynValue = (vs) => vs.some((v) => v.dyn && !shown(v));
+
 // One send: { what, target, files: [word], stdin, dynData, uncertain, cwd } and how its target is
 // judged: own (false: never the owner's), repo (owner/repo or the gh default; null: not a repo),
 // urls (curl/wget), push (the folder gh repo create --push pushes; set for gh pr create once it would
@@ -133,7 +145,7 @@ function gh(args, cwd) {
     const p = parse(rest, GH_VALUE.release);
     const assets = p.pos.slice(1).map((v) => ({ ...v, t: v.t.replace(/#.*$/s, '') }));
     const repo = p.get(/^(-R|--repo)$/).at(-1);
-    return { what: `gh release ${verb}`, target: repo?.t ?? 'this repo', repo: repo ? repoName(repo.t) : undefined, files: [...assets, ...p.get(/^(-F|--notes-file)$/)].filter((v) => v.t !== '-'), dynData: p.get(/^(-n|--notes)$/).some((v) => v.dyn) };
+    return { what: `gh release ${verb}`, target: repo?.t ?? 'this repo', repo: repo ? repoName(repo.t) : undefined, files: [...assets, ...p.get(/^(-F|--notes-file)$/)].filter((v) => v.t !== '-'), dynData: dynValue(p.get(/^(-n|--notes)$/)) };
   }
   if ((sub === 'issue' || sub === 'pr') && /^(comment|create|new|edit|review)$/.test(verb ?? '')) {
     const p = parse(rest, GH_VALUE.item);
@@ -141,7 +153,7 @@ function gh(args, cwd) {
     const flag = p.get(/^(-R|--repo)$/).at(-1)?.t;
     const url = p.pos.map((v) => /^(?:https?:\/\/)?github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\//i.exec(v.t)?.[1]).find(Boolean);
     const repo = url ?? flag;
-    const dynData = p.get(/^(-b|--body|-t|--title)$/).some((v) => v.dyn);
+    const dynData = dynValue(p.get(/^(-b|--body|-t|--title)$/));
     // With no --head, gh pr create pushes the current branch when the remote lacks it at HEAD (gh's help).
     const prPush = sub === 'pr' && (verb === 'create' || verb === 'new') && !p.has(/^(-H|--head|-h|--help)$/);
     return { what: `gh ${sub} ${verb}`, target: repo ?? 'this repo', repo: repo ? repoName(repo) : undefined, files: bodyFiles.filter((v) => v.t !== '-'), stdin: bodyFiles.some((v) => v.t === '-'), dynData, prPush };
@@ -194,8 +206,9 @@ const built = (x) => {
 };
 // A code string or a runner's word whose program is a substitution: "$(printf g%sh) gist create" (#335).
 const leadsBuilt = (x) => built(x) && /^["']?\s*(\$\(|`)/.test(x.src ?? '');
-// A line that may hold such a word, read by sends() even when it names no gh, curl or wget.
-const SUBST = /\$\(|`|[<>]\(/;
+// A line that may hold such a word, or a name read, mapfile or printf -v sets from any text (#347), read by sends()
+// even when it names no gh, curl or wget.
+const SUBST = new RegExp(String.raw`\$\(|` + '`' + String.raw`|[<>]\(|(^|[^\w.-])(${BINDERS.join('|')})(?=[\s<>;&|]|$)`);
 
 // Every send in a command line, with wrapped lines (sh -c, eval) read recursively.
 export function sends(command, cwd, depth = 0, outer = false) {
@@ -208,7 +221,7 @@ export function sends(command, cwd, depth = 0, outer = false) {
   // Names this line sets from a substitution, or from such a name (x=$(printf g%sh); $x gist), or by for or read, as
   // the secret scan's built set does for git (#334, #335, #338).
   const names = new Set();
-  const runsName = (p) => [...(p.src ?? p.t).matchAll(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g)].some((m) => names.has(m[1] ?? m[2]));
+  const runsName = (p) => usedNames(p).some((n) => names.has(n));
   for (const seg of segs) {
     for (const n of boundNames(seg.w, runsName)) names.add(n);
     const env = {};
