@@ -32,6 +32,12 @@ Run every step with `node "<onscope data>/bin/map.mjs" <command>`, where `<onsco
 - `--check ⏳|✅|"⚠️ <gap>"` at the end, after checking the result against the destination.
 - One session owns a thread (the first to write it). Another session only adds `--note "<text>"`, or starts on its own thread. `--take` makes it the owner when the user hands the work over and the owner no longer holds it: map.mjs refuses while the owner session still runs (the master included) or a worker is registered on that thread (a background one until it is closed), and allows it once the owner has ended, or to the master once it has moved that worker to another thread.
 
+## A worker's questions
+For an onscope worker, whose questions go into its thread's `waiting_on_owner` and are answered from the master pane.
+- **One decision, one question:** if another open thread of this domain already asks what you need decided (`map.mjs overview <domain>`), ask it in exactly the same words and choices; the pane shows it once and sends the owner's pick to both.
+- **An answer ending in `ไม่ทำ: ปิดเรื่องนี้ …`** closes that question for good: take it out, record "owner: not doing <it>" under Decisions, and never propose it or remind the owner of it again.
+- **An answer ending in `เก็บไว้ทำทีหลัง: …`** parks it: add it to your thread's Parked (`--park`), take it out, and do not ask it again until the owner brings it back.
+
 ## Remember facts (only these ask)
 1. At the end of a task, pick **at most 5** durable facts, links or retirements. Never credentials or `<private>` text.
 2. Save them as asked: `propose <domain> --session ${CLAUDE_SESSION_ID}` with a JSON array on stdin:
