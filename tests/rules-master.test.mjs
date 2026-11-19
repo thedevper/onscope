@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, ROOT, run, tempDir } from './helpers.mjs';
@@ -21,4 +21,15 @@ test('a master session is told to carry out a guarded order of the owner by the 
   assert.match(rule, /never send the owner to another session/);
   const skill = rule.match(/`onscope:([a-z-]+)` skill/)?.[1];
   assert.ok(skill && existsSync(join(ROOT, 'skills', skill, 'SKILL.md')), `the named skill exists: ${skill}`);
+});
+
+// 2026-11-19: the master's report after each worker message repeated the whole pending list. One line: what changed
+// and how many still wait; the full list on a status request only.
+test('the master reports a worker message in one line with how many still wait, the full list only on a status request', () => {
+  const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
+  assert.match(rules, /After each worker message, report in one line what changed and `N still waiting`; the full pending list only when the owner asks for status\./);
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, one line:**'));
+  assert.ok(line);
+  assert.match(line, /Never repeat the whole pending list/);
 });

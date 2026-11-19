@@ -169,11 +169,23 @@ function reviewPoint(p, where) {
   return { questions: p.questions.map((q, i) => line(q, `${where}.questions[${i}]`)) };
 }
 
+const tick = (s) => s.map((x) => `\`${x}\``).join(', ');
+const invokeLine = (skills) => `**Before your first edit,** invoke ${skills.length > 1 ? 'each of these skills' : 'the skill'} ${tick(skills)} with the Skill tool, and work by it.`;
+// The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
+// (worker.mjs fitRoles), named as skills to invoke first. Empty when none fits or none is installed.
+export function fittedRoleBrief(roles) {
+  const skills = roles.flatMap((r) => r.brief?.skills ?? []);
+  if (!skills.length) return '';
+  const what = roles.filter((r) => r.brief?.skills.length).map((r) => `${r.why} (${r.role}, from the ${r.plugin} plugin)`).join(', ');
+  return `**Role that fits this repo:** it holds ${what}. ${invokeLine(skills)}`;
+}
 // The brief's role part ({{role}} in brief.md): empty when the worker has no role.
 export function roleBrief(r) {
   if (!r) return '';
   const from = `the ${r.plugin} plugin${r.version ? ` ${r.version}` : ''}`;
   const out = [`**Role: ${r.role}** (from ${from}).${r.brief?.skills.length ? ` Use its skills: ${r.brief.skills.join(', ')}.` : ''}`];
+  // A role only named was not followed (2026-11-19): the Skill tool call comes before the first edit.
+  if (r.brief?.skills.length) out.push(invokeLine(r.brief.skills));
   if (r.brief?.rules) out.push(r.brief.rules);
   const d = r.doneCheck;
   if (d) {

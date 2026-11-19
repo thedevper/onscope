@@ -21,11 +21,12 @@
 //                                       or claude agents --end could not read counts as nothing left
 //   node worker.mjs --wake <name> "<message>"   the master's message to a background worker whose process has ended
 //                                       (stop-then-wake, as the pane does); one that runs is left for SendMessage
-//   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id
+//   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id;
+//                                       read only, so from any folder or session
 //   node worker.mjs --approve <worker> <id> allow|deny ["<choice>"]   decide one, on the owner's own word in the master chat
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
-//                                       owner's allow for it
+//                                       owner's allow for it; the owner's press in the master pane is recorded there first
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>]   set the files an existing worker owns or shares
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -66,10 +67,10 @@ import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, us
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { catalogItems, findRole, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -95,6 +96,7 @@ const WORKER_CMD = join(SHIMS, 'worker.mjs');
 const MAP_CMD = join(SHIMS, 'map.mjs');
 // The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
 const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
+const PENDING_LINE = `node ${WORKER_CMD} --pending`;
 const startLine = () => masterStartLine(settingsFile);
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
@@ -316,10 +318,10 @@ const roleLine = (r) => {
 // A role worker's line names only its own role's skills: `roleId` (the role plugin's id, '' when its role could not be
 // read) limits the catalogs read to onscope's and that plugin's, so a web worker is not handed a server plugin's skills
 // (2026-11-17). Without a role, every role plugin loading here is read.
-function fitSkills(repoDir, roleId) {
-  if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
-  // A monorepo keeps its stacks one level down (apps/web/package.json, services/api/go.mod): the root, each
-  // folder in apps/, packages/ and services/, and any first-level folder holding a manifest are read, merged.
+// What a repo holds, read once for its skills and its role: its stacks (a monorepo keeps them one level down, as
+// apps/web/package.json, services/api/go.mod: the root, each folder in apps/, packages/ and services/, and any
+// first-level folder holding a manifest are read, merged), their file names and package.json dependencies.
+function repoFacts(repoDir) {
   const list = (d) => quiet(() => readdirSync(d, { withFileTypes: true }), []);
   const sub = (d) => list(d).filter((e) => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules').map((e) => join(d, e.name));
   const stacks = [repoDir, ...sub(repoDir).flatMap((d) => (MONO.includes(basename(d)) ? sub(d) : MANIFESTS.some((m) => existsSync(join(d, m))) ? [d] : []))];
@@ -328,7 +330,30 @@ function fitSkills(repoDir, roleId) {
     const pkg = quiet(() => readJson(join(d, 'package.json')), {});
     return Object.keys({ ...pkg.dependencies, ...pkg.devDependencies });
   });
-  const deps = new Set([...pkgNames, ...pkgNames.map((d) => ALIAS[d]).filter(Boolean)]);
+  return { stacks, files, pkgNames, deps: new Set([...pkgNames, ...pkgNames.map((d) => ALIAS[d]).filter(Boolean)]) };
+}
+// The roles that fit a repo by what it holds, in this order (onscope 2026-11-19): briefs that only named a role were
+// never followed (its skill invoked 0 times in 16 briefs), so a start without --role names the installed role that
+// fits as a skill to invoke first. An app, a web frontend and a server can share one monorepo, so each that fits is
+// named; CI or infra files make dev-ops the role only where none of the three fits, since most repos have CI.
+const ROLE_FIT = [
+  ['dev-app', 'a Flutter, React Native or Swift app', ({ files, pkgNames }) => files.has('pubspec.yaml') || [...files].some((f) => f.endsWith('.xcodeproj') || f.endsWith('.xcworkspace')) || pkgNames.some((d) => d === 'react-native' || d === 'expo')],
+  ['dev-web', 'a web frontend', ({ pkgNames }) => pkgNames.some((d) => ['next', 'nuxt', 'vue', 'svelte', '@sveltejs/kit', 'astro', 'vite', '@angular/core', 'solid-js', 'react-dom', '@remix-run/react'].includes(d))],
+  ['dev-backend', 'a server', ({ files, pkgNames }) => ['go.mod', 'manage.py', 'composer.json', 'gemfile'].some((f) => files.has(f)) || pkgNames.some((d) => ['express', 'fastify', 'koa', 'hono', '@nestjs/core', '@hapi/hapi'].includes(d))],
+];
+// A CI workflow alone is no fit: libraries, CLIs and plugins have one too, and their work is not deploys.
+const OPS_FIT = ['dev-ops', 'infra files', ({ files }) => ['dockerfile', 'docker-compose.yml', 'compose.yaml'].some((f) => files.has(f)) || [...files].some((f) => f.endsWith('.tf'))];
+function fitRoles(repoDir) {
+  if (typeof repoDir !== 'string') return [];
+  const facts = { ...repoFacts(repoDir), repoDir };
+  const fit = ROLE_FIT.filter(([, , has]) => has(facts));
+  const want = fit.length ? fit : [OPS_FIT].filter(([, , has]) => has(facts));
+  // Only a role whose plugin is installed and on here; one that cannot be read is left out.
+  return want.flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], []));
+}
+function fitSkills(repoDir, roleId) {
+  if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
+  const { stacks, files, deps } = repoFacts(repoDir);
   const own = new Set([...skillDirs(join(CFG, 'skills')), ...skillDirs(join(repoDir, '.claude', 'skills'))]);
   const { plugins: all } = pluginsFor(repoDir);
   const plugins = roleId === undefined ? all : Object.hasOwn(all, roleId) ? { [roleId]: all[roleId] } : {};
@@ -373,9 +398,11 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.approve !== undefined || o.pending || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.approve !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
-    // as the master's: only the master runs it, as only the master wakes.
+    // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
+    // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
+    // worktree, a worker looking up its question's id for --approved.
     const { file, stale } = withoutStale(readJson(settingsFile));
     const recorded = file?.env?.ONSCOPE_CWD;
     if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
@@ -677,16 +704,56 @@ async function approve(name, [id, verdict, choice, ...more]) {
   await wakeWorker(name, [`${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`], { relay: true });
 }
 // Run by a worker, before it acts on a relayed approval: the record, not the message, is the proof.
+// #356: the owner's press in the master pane is recorded here too, on the worker's first --approved after it: the
+// question still open in its thread, the press in its own session after the question was asked (lib/approve.mjs
+// paneProof). The record is the proof either way, so the worker acts on a recorded decision only.
+function askedAt(text, q) {
+  const all = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim());
+  const stamps = rawLine(text, 'waiting_stamps').split(' ;; ').map((x) => x.trim());
+  const [wasAt, tag] = [rawLine(text, 'waiting_at'), rawLine(text, 'waiting_stamps_at')];
+  const iso = (x) => (Number.isFinite(Date.parse(x)) ? x : undefined);
+  return (stamps.length === all.length && (!tag || tag === wasAt) && iso(stamps[all.indexOf(q)])) || iso(wasAt);
+}
+function panePressed(name, id, last) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  const text = w ? threadText(w.thread) : '';
+  const open = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter(Boolean);
+  const q = approvalsOf(rawLine(text, 'waiting_on_owner')).find((x) => questionId(x) === id);
+  if (!q) return { why: `${id} is no open [อนุมัติ] question in ${name}'s thread (keep it there until --approved prints APPROVED or DENIED)` };
+  const asked = askedAt(text, q);
+  if (!asked) return { why: `${name}'s thread does not say when ${id} was asked` };
+  // A decision recorded since it was asked stands: only the question asked again (a newer stamp) is open to a press.
+  if (last && Date.parse(last.at) >= Date.parse(asked)) return {};
+  // The registry's id and the pane's last live one (a resumed worker runs on under a new id; the pane reaches it there).
+  const sessions = [...new Set([w.session, lastLive(lastLiveIds(), w)].filter(Boolean))];
+  const files = sessions.map(transcriptOf).filter(Boolean);
+  if (!files.length) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
+  const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
+  const others = open.filter((x) => x !== q);
+  const p = paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others });
+  if (!p.decision) return p;
+  const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource };
+  try {
+    recordApproval(D, rec);
+  } catch (e) {
+    // A sandboxed worker may not write the data folder: the press stays unrecorded, so nothing is approved; the master,
+    // which may, records it with the same command.
+    return { why: `the owner's press (${p.choice}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
+  }
+  return { rec };
+}
 function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
-  const r = lastDecision(D, name, id);
-  const recent = r && Date.now() - Date.parse(r.at) < RELAY_MS;
+  const last = lastDecision(D, name, id);
+  const pressed = panePressed(name, id, last);
+  const r = pressed.rec ?? last;
+  const recent = r && Date.now() - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS;
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
   if (recent && r.decision === 'deny') {
     process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);
     process.exit(2);
   }
-  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}\n`);
+  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}\n`);
   process.exit(ok ? 0 : 1);
 }
 
@@ -840,11 +907,11 @@ try {
         } catch (err) {
           roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
         }
-      }
+      } else roleText = fittedRoleBrief(fitRoles(w.repoPath));
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -1198,7 +1265,7 @@ function heldFor(kind) {
 function briefFor(where, kind) {
   const held = heldFor(kind);
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
-  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: roleBrief(role), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: role ? roleBrief(role) : fittedRoleBrief(fitRoles(repo)), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   return { fill, peers, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
 }
 

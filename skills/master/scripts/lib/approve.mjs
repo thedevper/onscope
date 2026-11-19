@@ -240,6 +240,58 @@ export function carriedProof(D, name, command, now = Date.now()) {
   });
 }
 
+// #356: the owner's press in the master pane, as the worker's own transcript has it. The pane wakes a background worker
+// with the chosen choice as a prompt (`claude --resume <id> --bg "<text>"`: the owner's own, origin human, typed) or
+// hands it to a running one (an onscope plugin prompt, counted only with the pane's delivery record in `deliveries`,
+// D/pane-deliveries.jsonl, for this worker, the same text, at most 2 minutes before it). The answer is the prompt
+// alone (a choice of `q`), or one `<question> → <choice>` item of it (`1. … ;; 2. …`, the question as the pane shows it,
+// cut to 80 characters). Only a prompt newer than `since` (when the question was asked) and within the hour counts, and
+// the newest one that answers `q` decides. Only the question's first choice is an allow, as `--approve` takes it (its
+// plain yes is choices[0]); any other choice, ไม่ทำ and เก็บไว้ทำทีหลัง too, is a deny. A bare choice (the pane names no
+// question when it sends one alone) counts only when no other open question in `others` offers that label, since it
+// does not say which it answers. `sessions`: the worker's ids (the registry's and the pane's last live one).
+// { decision: 'allow' | 'deny', choice, entry, text } or { why }.
+// As the pane's parseQuestion and aboutOf make it (mods/master-pane.tsx): every leading mark off, the last [choices]
+// off, cut to 79 characters and … past 80, line breaks as spaces.
+// MARKS as mods/lib/marks.mjs has it: this file runs from a plugin folder without mods/ (tests/master-open.test.mjs).
+const MARKS = /^(?:\s*\[(?:อนุมัติ|รีวิว)\])+\s*/;
+const about = (q) => {
+  const t = q.replace(MARKS, '').replace(/\s*\[[^\]]*\]\s*$/, '');
+  return ([...t].length > 80 ? `${[...t].slice(0, 79).join('')}…` : t).replace(/[\r\n]+/g, ' ').trim();
+};
+const PANE_MS = 2 * 60 * 1000;
+export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [] } = {}) {
+  const choices = choicesOf(q);
+  const shared = new Set(others.flatMap(choicesOf));
+  const mine = about(q);
+  const delivered = (p) => deliveries.some((d) => d?.by === 'pane' && d.worker === name && (sessions === undefined || sessions.includes(d.session))
+    && String(d.text ?? '').trim() === p.text && Date.parse(d.at) <= Date.parse(p.at) + 1000 && Date.parse(p.at) - Date.parse(d.at) < PANE_MS);
+  const byPane = (e) => e?.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true;
+  for (let at = all.length - 1; at >= 0; at--) {
+    const p = promptOf(all[at]);
+    if (!p) continue;
+    const t = Date.parse(p.at);
+    if (!Number.isFinite(t)) continue;
+    if (!(now - t < RELAY_MS) || (since !== undefined && !(t > Date.parse(since)))) break;
+    if (!typedByOwner(p.e) && !(byPane(p.e) && delivered(p))) continue;
+    // The pane's own shapes only: one answer, or its header (`คำตอบทุกข้อ (2): `) and numbered items; a message that
+    // merely holds such an item (the master's --wake text) is none.
+    const head = /^[^:\n]{0,80}\(\d+(?:\/\d+)?\)[^:\n]*:\s*(?=1\.\s)/.exec(p.text);
+    const items = (head ? p.text.slice(head[0].length) : p.text).split(' ;; ').map((x) => (head ? x.replace(/^\d+\.\s+/, '') : x).trim());
+    if (items.length > 1 && !head) continue;
+    const answer = items.map((x) => {
+      const i = x.lastIndexOf(' → ');
+      if (i < 0) return items.length === 1 && !shared.has(choiceLabel(x)) ? x : undefined;
+      return x.slice(0, i).trim() === mine ? x.slice(i + 3).trim() : undefined;
+    }).find((x) => x !== undefined);
+    if (answer === undefined) continue;
+    const choice = choiceLabel(answer);
+    if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) continue; // a free-text reply is no press
+    return { decision: choices.length && choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };
+  }
+  return { why: `no press of the owner's on it in ${name}'s own session${since ? ` since it was asked (${since})` : ''} within the hour` };
+}
+
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
