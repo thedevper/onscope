@@ -1,0 +1,49 @@
+openapi: 3.1.0
+info:
+  title: Tiny orders API
+  version: 1.0.0
+paths:
+  /login:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user, password]
+              properties:
+                user: { type: string }
+                password: { type: string }
+      responses:
+        '200': { description: A token }
+        '401': { description: Wrong user or password }
+  /orders:
+    post:
+      security: [{ bearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item, qty]
+              properties:
+                item: { type: string }
+                qty: { type: integer, minimum: 1, maximum: 10 }
+      responses:
+        '201': { description: The order }
+        '400': { description: Bad item or qty }
+        '401': { description: Not signed in }
+  /orders/{id}:
+    get:
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: The caller's own order }
+        '401': { description: Not signed in }
+        '404': { description: No such order, or another user's }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }

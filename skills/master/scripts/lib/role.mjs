@@ -5,8 +5,9 @@
 // Each point carries its own version (v). This onscope reads each point up to the version in POINTS; a newer one, or a
 // point it does not know, is skipped with a note, so a newer role works with an older onscope and the other way round.
 // Nothing in a role plugin reads this file: without onscope the role file is inert and the plugin works alone.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { ownsMatcher } from './globs.mjs';
 import { readJson } from '../../../../scripts/lib/io.mjs';
 import { real, under } from '../../../../scripts/lib/paths.mjs';
 import { quiet } from '../../../../scripts/lib/sessions.mjs';
@@ -139,17 +140,93 @@ function donePoint(p, dir, where) {
   };
 }
 
-// appliesWhen: what a repo holds when it is the kind the role's check tests (#311): a path inside the repo, or
-// npm:<script> for a script in its package.json. The check goes into the brief when any one is there.
+// appliesWhen: what a repo holds when it is the kind the role's check tests (#311): a path inside the repo; a glob
+// from the repo root in lib/globs.mjs's rule (`*.xcodeproj` at the root, `**/openapi.yaml` at any depth); npm:<script>
+// for a script in its package.json; or dep:<package> for a dependency a manifest names (manifestDeps). The check goes
+// into the brief when any one is there.
 const SCRIPT = /^npm:([\w:.-]{1,60})$/;
+const DEP = /^dep:(@?[\w~-][\w.~-]{0,99}(?:\/[\w~-][\w.~-]{0,99}){0,4})$/;
 const APPLIES_MAX = 10;
 function appliesWhen(list, where) {
-  if (!Array.isArray(list) || !list.length || list.length > APPLIES_MAX) throw new Error(`${where} must list 1 to ${APPLIES_MAX} paths or npm:<script> names`);
+  if (!Array.isArray(list) || !list.length || list.length > APPLIES_MAX) throw new Error(`${where} must list 1 to ${APPLIES_MAX} paths, globs, npm:<script> or dep:<package> names`);
   return list.map((v, i) => {
     const s = noTick(line(v, `${where}[${i}]`), `${where}[${i}]`);
-    if (!SCRIPT.test(s) && (s.startsWith('npm:') || isAbsolute(s) || s.split(/[\\/]/).includes('..'))) throw new Error(`${where}[${i}] must be a path inside the repo or npm:<script>`);
+    if (!SCRIPT.test(s) && !DEP.test(s) && (/^(npm|dep):/.test(s) || isAbsolute(s) || s.split(/[\\/]/).includes('..'))) throw new Error(`${where}[${i}] must be a path inside the repo or npm:<script> (or a glob, or dep:<package>)`);
     return s;
   });
+}
+
+// The repo's paths from its root, for globs and manifests. Dot folders and dependency or build folders are not
+// entered, and the walk sees files up to 6 folders down and stops at a count, so a huge repo cannot hold up a worker's
+// start. A walk cut off at the count is null: what it did not see may hold a marker, so the check is kept.
+const SKIP = new Set(['node_modules', 'vendor', 'dist', 'build', 'target', 'Pods', 'venv', '__pycache__']);
+function repoPaths(repo, depth = 6, max = 20000) {
+  const out = [];
+  let cut = false;
+  const walk = (dir, rel, d) => {
+    for (const e of quiet(() => readdirSync(dir, { withFileTypes: true }), [])) {
+      if (out.length >= max) return void (cut = true);
+      const p = rel ? `${rel}/${e.name}` : e.name;
+      out.push(p);
+      if (e.isDirectory() && d < depth && !e.name.startsWith('.') && !SKIP.has(e.name)) walk(join(dir, e.name), p, d + 1);
+    }
+  };
+  walk(repo, '', 0);
+  return cut ? null : out;
+}
+
+// The dependency names one manifest declares, read by line, not by a full parser: package.json's dependencies,
+// devDependencies, peerDependencies and optionalDependencies; pubspec.yaml's keys under dependencies and
+// dev_dependencies; go.mod's required module paths; pyproject.toml's PEP 621 dependencies and optional-dependencies,
+// PEP 735 dependency-groups and Poetry's dependency tables, and a requirements*.txt line's name (many Django and
+// FastAPI repos have only that), named as PEP 503 normalises them.
+const MANIFEST = /(^|\/)(package\.json|pubspec\.yaml|go\.mod|pyproject\.toml|requirements[\w.-]*\.txt)$/;
+const pep503 = (n) => n.toLowerCase().replace(/[-_.]+/g, '-');
+function manifestDeps(file, text) {
+  if (file.endsWith('.txt')) return [...text.matchAll(/^[ \t]*([A-Za-z0-9][\w.-]*)/gm)].map((m) => pep503(m[1]));
+  if (file.endsWith('package.json')) {
+    const pkg = JSON.parse(text) ?? {};
+    return ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].flatMap((k) => (pkg[k] && typeof pkg[k] === 'object' ? Object.keys(pkg[k]) : []));
+  }
+  if (file.endsWith('go.mod')) return [...text.matchAll(/^\s*(?:require\s+)?([\w.~-]+\.[\w.~-]+\/\S+)\s+v\S+/gm)].map((m) => m[1]);
+  const names = [];
+  let section = '';
+  let inList = false;
+  let indent = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    if (file.endsWith('pubspec.yaml')) {
+      // A key at the first key's indent under dependencies: or dev_dependencies: (2 or 4 spaces); a comment or a blank
+      // line never ends the section.
+      if (!raw.trim() || /^\s*#/.test(raw)) continue;
+      if (/^\S/.test(raw)) {
+        section = /^(dev_)?dependencies:\s*(#.*)?$/.test(raw) ? 'deps' : '';
+        indent = 0;
+        continue;
+      }
+      const m = section && /^( +)([a-z_][a-z0-9_]*):/.exec(raw);
+      if (m && (indent ||= m[1].length) === m[1].length) names.push(m[2]);
+      continue;
+    }
+    // pyproject.toml: a requirement string ("fastapi>=0.110") in a dependency list, or a key in a Poetry table.
+    const l = raw.replace(/\s+#.*$/, '').trim();
+    const table = /^\[+([^\]]+)\]+$/.exec(l);
+    if (table) {
+      section = table[1].trim();
+      inList = false;
+      continue;
+    }
+    const list = /^([\w-]+)\s*=\s*\[/.exec(l);
+    if (list && ((section === 'project' && list[1] === 'dependencies') || ['project.optional-dependencies', 'dependency-groups'].includes(section))) inList = true;
+    if (inList) {
+      for (const [, n] of l.matchAll(/["']([A-Za-z0-9][\w.-]*)/g)) names.push(pep503(n));
+      // The list ends at a ] outside quotes: "uvicorn[standard]" is one entry, not the end.
+      if (l.replace(/"[^"]*"|'[^']*'/g, '').includes(']')) inList = false;
+    } else if (/^tool\.poetry(\.group\.[\w-]+)?\.(dev-)?dependencies$/.test(section)) {
+      const k = /^["']?([A-Za-z0-9][\w.-]*)["']?\s*=/.exec(l);
+      if (k && k[1] !== 'python') names.push(pep503(k[1]));
+    }
+  }
+  return names;
 }
 
 // '' when the repo holds one of `list` (or the list is empty, or the repo folder is not there to read: the check is
@@ -157,11 +234,24 @@ function appliesWhen(list, where) {
 function notApplicable(list, repo) {
   if (!list.length || !existsSync(repo)) return '';
   // No package.json, or one that cannot be read: no scripts.
-  const scripts = quiet(() => readJson(join(repo, 'package.json'))?.scripts, {});
+  const scripts = quiet(() => readJson(join(repo, 'package.json'))?.scripts, {}) ?? {};
   const script = (v) => SCRIPT.exec(v)?.[1];
-  const has = (v) => (script(v) ? typeof scripts[script(v)] === 'string' : existsSync(join(repo, v)));
+  const dep = (v) => DEP.exec(v)?.[1];
+  const globby = (v) => /[*?]/.test(v);
+  // The walk and the manifests are read once, and only when a glob or a dep: marker needs them; a manifest that
+  // cannot be read names no dependency.
+  let paths;
+  let deps;
+  const all = () => (paths ??= repoPaths(repo));
+  const allDeps = () => (deps ??= all() && new Set(all().filter((p) => MANIFEST.test(p)).flatMap((p) => quiet(() => manifestDeps(p, readFileSync(join(repo, p), 'utf8')), []))));
+  const has = (v) => {
+    if (script(v)) return typeof scripts[script(v)] === 'string';
+    if (dep(v)) return !allDeps() || allDeps().has(dep(v)) || allDeps().has(pep503(dep(v)));
+    if (globby(v)) return !all() || all().some(ownsMatcher(v));
+    return existsSync(join(repo, v));
+  };
   if (list.some(has)) return '';
-  return list.map((v) => (script(v) ? `a \`${script(v)}\` script in package.json` : `\`${v}\``)).join(', ');
+  return list.map((v) => (script(v) ? `a \`${script(v)}\` script in package.json` : dep(v) ? `a \`${dep(v)}\` dependency` : globby(v) ? `a file matching \`${v}\`` : `\`${v}\``)).join(', ');
 }
 
 function reviewPoint(p, where) {

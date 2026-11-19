@@ -1,6 +1,6 @@
 // qa-web's role file against this onscope (skills/master/scripts/lib/role.mjs), and qa-web without onscope.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -86,4 +86,49 @@ test("qa-web's done-check: not applicable in a repo with none of its markers, ke
   assert.equal(read(join(lib, 'moved-away')).notApplicable, undefined);
   // Without a repo (the plugin's own tests), the check is kept.
   assert.equal(read().notApplicable, undefined);
+});
+
+test('appliesWhen globs and dep:<package> markers: a glob matches from the repo root, a dep: names a dependency in package.json, pubspec.yaml, go.mod or pyproject.toml', () => {
+  const read = (appliesWhen, repo) => readRole({ id: 'probe@onscope', dir: QA_WEB, version: '', file: { role: 'probe', doneCheck: { v: 1, run: 'x', blocks: false, appliesWhen } } }, repo).doneCheck.notApplicable;
+  const repo = (files) => {
+    const d = tempDir();
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(d, f)), { recursive: true });
+      writeFileSync(join(d, f), text);
+    }
+    return d;
+  };
+  // Globs: `*` stays in one folder, `**/` is any depth or none; a folder counts (an .xcodeproj is one).
+  const api = repo({ 'services/api/openapi.yaml': 'openapi: 3.1.0', 'App.xcodeproj/project.pbxproj': '' });
+  assert.equal(read(['**/openapi.yaml'], api), undefined);
+  assert.equal(read(['*.xcodeproj'], api), undefined);
+  assert.equal(read(['*.yaml'], api), 'a file matching `*.yaml`');
+  assert.equal(read(['**/openapi.yaml'], repo({ 'node_modules/x/openapi.yaml': '' })), 'a file matching `**/openapi.yaml`', 'dependency folders are not entered');
+  // dep: in each manifest, at the root or one level down.
+  const many = repo({
+    'package.json': JSON.stringify({ dependencies: { express: '^5' }, devDependencies: { '@nestjs/core': '11' } }),
+    'app/pubspec.yaml': 'name: shop\ndependencies:\n  flutter:\n    sdk: flutter\n  http: ^1.2.0\ndev_dependencies:\n  flutter_test:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n',
+    'go.mod': 'module example.com/shop\n\ngo 1.23\n\nrequire (\n\texample.org/chi/v5 v5.1.0\n)\nrequire example.org/pq v1.10.9 // indirect\n',
+    'py/pyproject.toml': '[project]\nname = "shop"\ndependencies = [\n  "FastAPI>=0.110",  # web\n  "uvicorn[standard]",\n  "starlette",\n]\n[project.optional-dependencies]\ntest = ["pytest"]\n[tool.poetry.dependencies]\npython = "^3.12"\nDjango_Rest = "*"\n',
+    'site/requirements-dev.txt': '# pinned\nDjango==5.1\n  gunicorn>=22  # serve\n-r base.txt\n--hash=sha256:abc\n',
+  });
+  for (const d of ['express', '@nestjs/core', 'flutter', 'http', 'flutter_test', 'example.org/chi/v5', 'example.org/pq', 'fastapi', 'FastAPI', 'uvicorn', 'pytest', 'django-rest', 'Django_Rest', 'django', 'gunicorn', 'starlette']) assert.equal(read([`dep:${d}`], many), undefined, d);
+  for (const d of ['react-native', 'uses-material-design', 'sdk', 'python', 'shop', 'chi', 'pinned', 'base', 'hash', 'r']) assert.equal(read([`dep:${d}`], many), `a \`${d}\` dependency`, d);
+  // pubspec indented with 4 spaces, with a comment at column 0 inside the section; a file 6 folders down is seen.
+  const deep = repo({ 'pubspec.yaml': 'name: app\ndependencies:\n    http: ^1.0\n# pinned for now\n    dio: ^5.0\n      nested: x\n', 'a/b/c/d/e/f/openapi.yaml': '' });
+  for (const d of ['http', 'dio']) assert.equal(read([`dep:${d}`], deep), undefined, d);
+  assert.equal(read(['dep:nested'], deep), 'a `nested` dependency');
+  assert.equal(read(['**/openapi.yaml'], deep), undefined);
+  // A walk cut off at its count (20000 entries) keeps the check: what it did not see may hold the marker.
+  const huge = repo({ 'z/openapi.yaml': '' });
+  mkdirSync(join(huge, 'a'));
+  for (let i = 0; i < 20000; i++) writeFileSync(join(huge, 'a', `f${i}`), '');
+  assert.equal(read(['**/nothing.yaml'], huge), undefined);
+  assert.equal(read(['dep:nothing'], huge), undefined);
+  // A manifest that cannot be read names nothing; the other markers still count.
+  assert.equal(read(['dep:express', 'npm:dev'], repo({ 'package.json': '{ not json' })), 'a `express` dependency, a `dev` script in package.json');
+  // The shapes refused: a dep: that is no name, and a glob outside the repo.
+  for (const bad of ['dep:', 'dep:a b', 'dep:../x', '../**/x.yaml', '/abs/*.yaml']) {
+    assert.throws(() => read([bad]), /appliesWhen\[0\] must be a path inside the repo or npm:<script> \(or a glob, or dep:<package>\)/, bad);
+  }
 });

@@ -1,0 +1,17 @@
+{
+  "name": "qa-backend",
+  "version": "0.1.0",
+  "description": "QA for a server or API's pull request: a Hurl regression suite that grows with each bug, contract checks (oasdiff, Schemathesis) when installed, and exploratory API QA for authorization, mass assignment and state bugs, judged against the requirements, never the code. Findings go to the PR as a comment.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "qa",
+    "api",
+    "hurl",
+    "openapi",
+    "regression"
+  ]
+}
