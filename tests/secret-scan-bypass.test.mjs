@@ -39,7 +39,14 @@ test('git config, export GIT_* or -c alias/remote/push/branch earlier in the lin
   const { home, repo, stage, scan } = sandbox();
   stage('c.js', `${AWS}\n`);
   for (const cmd of ['git config alias.ci commit && git ci -m x', 'git -c alias.ci=commit ci -m x', 'git --config-env=alias.ci=CI ci -m x', 'git -c branch.main.remote=x commit -m x']) asks(scan(cmd), cmd);
-  for (const cmd of [`export GIT_DIR=${repo}/.git; git commit -m x`, `declare -x GIT_DIR=${repo}/.git; git commit -m x`, `pushd ${repo} && git commit -m x`]) asks(scan(cmd, home), cmd);
+  asks(scan(`pushd ${repo} && git commit -m x`, home), 'pushd');
+  // Owner, 2026-11-19: a git step the line hides runs, and the scan reads the repo it runs in. In the repo it still
+  // scans the staged change; from a folder with no repo (GIT_DIR set by an export) there is nothing to read, so it no
+  // longer asks. Before: asked from home too.
+  for (const cmd of [`export GIT_DIR=${repo}/.git; git commit -m x`, `declare -x GIT_DIR=${repo}/.git; git commit -m x`]) {
+    asks(scan(cmd), cmd);
+    assert.equal(scan(cmd, home).stdout, '', `${cmd} from a folder with no repo`);
+  }
 });
 
 function remoteRepo() {
@@ -238,13 +245,15 @@ test('interpreter code that names git (python -c, node -e, perl, ruby, bun, deno
   assert.equal(scan('python3 -c "print(1)"').stdout, '');
 });
 
-test('every output redirect earlier in the line is a write the scan cannot see (> >> >| &> &>>)', () => {
+// Owner, 2026-11-19: an earlier step that writes files no longer asks (before: "writes files the scan cannot see",
+// ~30 asks on a user Mac, all safe). The commit after it still scans what is staged.
+test('an output redirect earlier in the line does not ask; the commit after it still scans the staged change', () => {
   for (const op of ['>', '>>', '>|', '&>', '&>>']) {
     const { stage, scan } = sandbox();
     stage('ok.txt', 'fine\n');
-    const res = scan(`echo key ${op} new.txt; git commit -m x`);
-    assert.equal(res.decision, 'ask', op);
-    assert.match(res.reason, /writes files the scan cannot see/, op);
+    assert.equal(scan(`echo key ${op} new.txt; git commit -m x`).stdout, '', op);
+    stage('c.js', `${AWS}\n`);
+    asks(scan(`echo key ${op} new.txt; git commit -m x`), op);
   }
   const { stage, scan } = sandbox();
   stage('ok.txt', 'fine\n');
@@ -257,12 +266,10 @@ test('a here-document fed to a shell or interpreter that names git scans everyth
   for (const cmd of ["bash <<'EOF'\ngit commit -m x\nEOF", 'python3 - <<EOF\nimport os; os.system("git push")\nEOF']) asks(scan(cmd), cmd);
 });
 
-test('a redirect on a git step is a write the scan cannot see for the commit after it', () => {
+test('a redirect on a git step does not ask for the commit after it (owner, 2026-11-19)', () => {
   const { stage, scan } = sandbox();
   stage('ok.txt', 'fine\n');
-  const res = scan('git show HEAD:ok.txt > copy.txt; git commit -m x');
-  assert.equal(res.decision, 'ask');
-  assert.match(res.reason, /writes files the scan cannot see/);
+  assert.equal(scan('git show HEAD:ok.txt > copy.txt; git commit -m x').stdout, '');
   assert.equal(scan('git commit -m x > log.txt').stdout, '', 'the redirect of the commit itself writes after it');
 });
 

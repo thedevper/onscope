@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 import { runEntry } from './secret-scan-helpers.mjs';
@@ -895,6 +895,79 @@ test('a copy of safety.mjs refuses to run: under another name, or outside the pl
   const moved = spawnSync(process.execPath, [join(copy, 'scripts', 'safety.mjs'), 'set', 'production', 'auto', '--yes'], { env: { PATH: process.env.PATH, ...env, CLAUDE_PLUGIN_ROOT: ROOT }, encoding: 'utf8' });
   assert.equal(moved.status, 2, moved.stderr);
   assert.equal(existsSync(safetyFile), false);
+});
+
+// #375: the Bash tool's CLAUDE_PLUGIN_ROOT named an older cached copy (inherited), so the loaded version's own
+// safety.mjs was refused, even for show, and the message named the older copy.
+test('show runs read-only from any copy; the own copy is the installed one, named in a refusal', () => {
+  const { env, settingsFile, safetyFile, marksFile, home } = sandbox();
+  const cache = join(home, 'config', 'plugins', 'cache', 'onscope', 'onscope');
+  const copy = (dir) => {
+    cpSync(join(ROOT, 'scripts'), join(dir, 'scripts'), { recursive: true });
+    return join(dir, 'scripts', 'safety.mjs');
+  };
+  const older = copy(join(cache, '0.4.4'));
+  const loaded = copy(join(cache, '0.4.5'));
+  const elsewhere = copy(join(tempDir(), 'plugin'));
+  // A project-scope entry listed first: the refusal still names the user scope's copy. It is own only in its
+  // project; an onscope from another marketplace is never this session's copy.
+  const project = copy(join(cache, '0.4.3'));
+  const notOwn = ['0.4.2', '0.4.1', '0.4.0', '0.3.9', '0.3.8'].map((v) => copy(join(cache, v)));
+  const otherMarket = copy(join(home, 'config', 'plugins', 'cache', 'fork', 'onscope', '9.9.9'));
+  // The project is a git repo; a work root above it (holding it and a sibling) is not its project.
+  const work = join(home, 'work');
+  const projectDir = join(work, 'proj');
+  const sibling = join(work, 'other');
+  const git = (cwd, ...a) => assert.equal(spawnSync('git', a, { cwd, encoding: 'utf8' }).status, 0, a.join(' '));
+  for (const dir of [projectDir, sibling]) {
+    mkdirSync(join(dir, 'sub'), { recursive: true });
+    git(dir, 'init', '-q');
+    git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'x');
+  }
+  const worktree = join(home, 'proj-wt');
+  git(projectDir, 'worktree', 'add', '-q', worktree);
+  writeFileSync(join(home, 'config', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: {
+    'onscope@onscope': [{ scope: 'project', projectPath: projectDir, installPath: join(cache, '0.4.3'), version: '0.4.3' }, { scope: 'user', installPath: join(cache, '0.4.5'), version: '0.4.5' },
+      // Never own: a scope that is not project or local, and a project at the filesystem root, the home folder or above it.
+      { scope: 'managed', projectPath: projectDir, installPath: join(cache, '0.4.2'), version: '0.4.2' },
+      { scope: 'project', projectPath: '/', installPath: join(cache, '0.4.1'), version: '0.4.1' },
+      { scope: 'local', projectPath: env.HOME, installPath: join(cache, '0.4.0'), version: '0.4.0' },
+      { scope: 'project', projectPath: dirname(env.HOME), installPath: join(cache, '0.3.9'), version: '0.3.9' },
+      { scope: 'project', projectPath: work, installPath: join(cache, '0.3.8'), version: '0.3.8' }],
+    'onscope@fork': [{ scope: 'user', installPath: join(home, 'config', 'plugins', 'cache', 'fork', 'onscope', '9.9.9'), version: '9.9.9' }],
+  } }));
+  // Stale prose that only the own copy's show tidies away.
+  const stale = { autoMode: { allow: ['onscope switch: push in global: stale'] } };
+  writeFileSync(settingsFile, JSON.stringify(stale));
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: {}, log: [] }));
+  writeFileSync(marksFile, JSON.stringify({ marks: [] }));
+  const cliIn = (cwd, file, ...args) => spawnSync(process.execPath, [file, ...args], { cwd, env: { PATH: process.env.PATH, ...env, CLAUDE_PLUGIN_ROOT: join(cache, '0.4.4') }, encoding: 'utf8' });
+  const cli = (file, ...args) => cliIn(home, file, ...args);
+  const away = cli(elsewhere, 'show');
+  assert.equal(away.status, 0, away.stderr);
+  assert.match(away.stdout, /onscope safety switches here/);
+  assert.deepEqual(load(settingsFile), stale, 'show from a copy that is not the plugin\'s own wrote settings');
+  // The command is read as the dispatch reads it, flags first or not.
+  assert.equal(cli(elsewhere, '--cwd', home, 'show').status, 0);
+  assert.equal(cli(elsewhere, '--cwd', home, 'set', 'production', 'auto', '--yes').status, 2);
+  // A bad call to show from any copy gets its own error, not the refusal.
+  const typo = cli(elsewhere, 'show', '--bogus');
+  assert.equal(typo.status, 1, typo.stderr);
+  assert.doesNotMatch(typo.stderr, /only the plugin's own/);
+  const refused = cli(elsewhere, 'set', 'production', 'auto', '--yes');
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, new RegExp(`only the plugin's own safety\\.mjs \\(${realpathSync(loaded).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
+  // The installed copy is its own, and the inherited one still counts too.
+  for (const file of [loaded, older]) assert.doesNotMatch(cli(file, 'preview', 'production', 'auto').stderr, /only the plugin's own/);
+  for (const cwd of [projectDir, join(projectDir, 'sub'), worktree]) assert.doesNotMatch(cliIn(cwd, project, 'preview', 'production', 'auto').stderr, /only the plugin's own/, `the project install was refused in ${cwd}`);
+  assert.match(cliIn(join(sibling, 'sub'), project, 'preview', 'production', 'auto').stderr, /only the plugin's own/, 'a project install counted in a sibling repo');
+  assert.match(cli(project, 'preview', 'production', 'auto').stderr, /only the plugin's own/, 'a project install counted outside its project');
+  assert.match(cli(otherMarket, 'preview', 'production', 'auto').stderr, /only the plugin's own/, 'another marketplace\'s onscope counted as own');
+  for (const cwd of [join(projectDir, 'sub'), join(sibling, 'sub')]) for (const file of notOwn) assert.match(cliIn(cwd, file, 'preview', 'production', 'auto').stderr, /only the plugin's own/, `${file} counted as own in ${cwd}`);
+  const own = cli(loaded, 'show');
+  assert.equal(own.status, 0, own.stderr);
+  assert.deepEqual(load(settingsFile).autoMode.allow, []);
+  assert.equal(load(safetyFile).log.length, 0);
 });
 
 test('preview still shows the change and the undo line when settings.json cannot be read', () => {

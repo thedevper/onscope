@@ -18,7 +18,7 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
-import { dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
+import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
 import { argsKey, bindMark, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
 import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
@@ -303,7 +303,8 @@ function parseArgs(argv) {
   return args;
 }
 
-function show(args) {
+// tidy: prune stale prose from settings (a write), only from the plugin's own copy.
+function show(args, tidy) {
   const state = readSafety();
   const cwd = args.cwd || process.cwd();
   let defs = defaults();
@@ -324,7 +325,7 @@ function show(args) {
     return;
   }
   try {
-    if (settings) pruneSettings(readSafetyStrict(), settings, read);
+    if (settings && tidy) pruneSettings(readSafetyStrict(), settings, read);
   } catch (err) {
     console.log(`Stale "onscope switch:" prose could not be removed from settings: ${err.message}.`);
   }
@@ -529,23 +530,76 @@ function setUnlocked(args, write, key) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  let own;
+// The plugin's own safety.mjs: the copy Claude Code's install record names for the loaded plugin (the version a
+// session loads), then CLAUDE_PLUGIN_ROOT's. The Bash tool's CLAUDE_PLUGIN_ROOT can be inherited from the process
+// that started the session and name an older copy (#375), so it alone is not the loaded version; it still names the
+// marketplace (cache/<marketplace>/onscope/<version>), and only that id's entries count: the user scope's, and a
+// project or local scope's whose project is the working folder's. An onscope from another marketplace, or one
+// installed for another project, is not this session's copy. Both sources are as forgeable as each other by a
+// writer of the config folder: the check keeps a copy at another path (an old clone, an older cached version) from
+// changing a switch, not a writer of the config folder. The user scope's entry comes first, so a refusal names the
+// copy a session in any folder loads.
+// A project or local install counts only in its own project: Claude Code keys that scope by the project folder, so
+// the entry's path must be the working folder's project, not merely hold it (a work root holding several repos is
+// not the project of each). The project is CLAUDE_PROJECT_DIR when set, else the git top folder of the working
+// folder or of its main worktree (a worktree of the project is the project), else the working folder itself. The
+// filesystem root, the home folder or any folder above home is never one.
+const projectDirs = () => {
+  if (process.env.CLAUDE_PROJECT_DIR && isAbsolute(process.env.CLAUDE_PROJECT_DIR)) return [process.env.CLAUDE_PROJECT_DIR];
+  const cwd = process.cwd();
+  const top = rev(cwd, ['--show-toplevel']);
+  const common = rev(cwd, ['--git-common-dir']);
+  if (top === undefined) return [cwd];
+  return common !== undefined && /[\\/]\.git$/.test(common) ? [top, dirname(common)] : [top];
+};
+const isProject = (dir) => {
   try {
-    own = realpathSync.native(join(pluginRoot(), 'scripts', 'safety.mjs'));
-  } catch {}
-  if (realpathSync.native(process.argv[1]) !== own) {
-    console.error(`onscope safety: refused: only the plugin's own safety.mjs (${own ?? join(pluginRoot(), 'scripts', 'safety.mjs')}) changes a switch, not ${process.argv[1]}. Nothing was written.`);
-    process.exit(2);
+    const d = realpathSync.native(dir);
+    const home = realpathSync.native(homeDir());
+    if (d === dirname(d) || home === d || home.startsWith(d + sep)) return false;
+    return projectDirs().some((p) => { try { return realpathSync.native(p) === d; } catch { return false; } });
+  } catch {
+    return false;
   }
+};
+function ownCopies() {
+  const paths = [];
+  const root = pluginRoot();
+  const market = /[\\/]plugins[\\/]cache[\\/]([^\\/]+)[\\/]onscope[\\/][^\\/]+[\\/]?$/.exec(root)?.[1];
+  try {
+    const { plugins } = JSON.parse(readFileSync(join(configDir(), 'plugins', 'installed_plugins.json'), 'utf8'));
+    const entries = market === undefined ? [] : plugins?.[`onscope@${market}`];
+    const applies = (Array.isArray(entries) ? entries : []).filter((e) => e?.scope === 'user' || ((e?.scope === 'project' || e?.scope === 'local') && typeof e.projectPath === 'string' && isAbsolute(e.projectPath) && isProject(e.projectPath)));
+    const userFirst = applies.sort((a, b) => (b.scope === 'user') - (a.scope === 'user'));
+    for (const e of userFirst) if (typeof e.installPath === 'string' && isAbsolute(e.installPath)) paths.push(join(e.installPath, 'scripts', 'safety.mjs'));
+  } catch {}
+  paths.push(join(root, 'scripts', 'safety.mjs'));
+  const own = paths.flatMap((p) => { try { return [realpathSync.native(p)]; } catch { return []; } });
+  return { own, named: own[0] ?? paths[0] };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  const { own, named } = ownCopies();
+  // show reads the switches from any copy; only a change, and show's settings tidy-up, needs the plugin's own copy.
+  const foreign = !own.includes(realpathSync.native(process.argv[1]));
   // A preview (or set without --yes) that ran and cannot lead to a confirmed change ends in the fixed last
   // line. A bad call (exit 1: unknown line, value or option) is an error, and set keeps its own messages.
   let preview = false;
   try {
-    const args = parseArgs(process.argv.slice(2));
-    const cmd = args._.shift();
+    let args, cmd;
+    try {
+      args = parseArgs(process.argv.slice(2));
+      cmd = args._.shift();
+    } catch (err) {
+      // A bad call to show, the one command a foreign copy runs, gets its own error, not the refusal.
+      if (!foreign || process.argv.slice(2).includes('show')) throw err;
+    }
+    if (foreign && cmd !== 'show') {
+      console.error(`onscope safety: refused: only the plugin's own safety.mjs (${named}) changes a switch, not ${process.argv[1]}. Nothing was written.`);
+      process.exit(2);
+    }
     preview = cmd === 'preview' || (cmd === 'set' && !args.yes);
-    if (cmd === 'show') show(args);
+    if (cmd === 'show') show(args, !foreign);
     else if (cmd === 'preview' || cmd === 'set') {
       const stopped = set(args, !preview, argsKey(process.argv.slice(3)));
       if (stopped) console.log(lastLine(stopped));

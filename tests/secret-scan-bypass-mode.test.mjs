@@ -12,16 +12,17 @@ const run = (s, command, cwd, mode) => {
   return { ...res, out: res.code === 0 && res.stdout.trim() ? JSON.parse(res.stdout) : {} };
 };
 
-test('bypassPermissions: a read-only git loop outside a repo warns instead of asking; default mode still asks', () => {
+// Owner, 2026-11-19: a git step the line hides runs, and with no repository there is nothing to read, so neither mode
+// asks or warns (before: default mode asked, bypassPermissions warned).
+test('a read-only git loop outside a repo neither asks nor warns', () => {
   const s = sandbox();
   const outside = tempDir();
   const loop = `for d in ${join(s.home, '*')}/; do git -C "$d" branch --show-current; done`;
-  const asked = run(s, loop, outside, 'default');
-  assert.equal(asked.out.hookSpecificOutput?.permissionDecision, 'ask', asked.stdout);
-  const bypass = run(s, loop, outside, 'bypassPermissions');
-  assert.equal(bypass.code, 0, bypass.stderr);
-  assert.equal(bypass.out.hookSpecificOutput, undefined, 'no ask in bypassPermissions');
-  assert.match(bypass.out.systemMessage ?? '', /bypassPermissions: not asked/);
+  for (const mode of ['default', 'bypassPermissions']) {
+    const r = run(s, loop, outside, mode);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '', mode);
+  }
 });
 
 // Except a credential hit (F2 of docs/spikes/security-pass.md): nobody sees a warning in a
@@ -44,7 +45,7 @@ test('bypassPermissions: a line that only mentions git warns even when the repo 
   const bypass = run(s, note, s.repo, 'bypassPermissions');
   assert.equal(bypass.code, 0, bypass.stderr);
   assert.equal(bypass.out.hookSpecificOutput, undefined, bypass.stdout);
-  assert.match(bypass.out.systemMessage ?? '', /could not be read with certainty.*credential[\s\S]*bypassPermissions: not asked/);
+  assert.match(bypass.out.systemMessage ?? '', /this git command would include what looks like a credential[\s\S]*bypassPermissions: not asked/);
   assert.equal(run(s, note, s.repo, 'default').out.hookSpecificOutput?.permissionDecision, 'ask');
   // The same credential under a commit read with certainty is still denied.
   assert.equal(run(s, 'git commit -m x', s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');
@@ -78,8 +79,7 @@ test('bypassPermissions: a sure commit or push with arguments it cannot read in 
 });
 
 // Master review of 95fba88: a sure upload denies only on what it could send. A credential on another
-// local-only branch, or in an untracked file no add on the line takes, is found by the scan of
-// everything and warns, as kind any did before.
+// local-only branch is found by the wide push read and warns.
 test('bypassPermissions: a sure commit or push does not deny on a credential it would not send', () => {
   const s = sandbox();
   git(s.repo, 'switch', '-q', '-c', 'old');
@@ -87,10 +87,16 @@ test('bypassPermissions: a sure commit or push does not deny on a credential it 
   git(s.repo, 'commit', '-q', '-m', 'fixture');
   git(s.repo, 'switch', '-q', 'main');
   writeFileSync(join(s.repo, 'notes.txt'), `AKIA${'Y'.repeat(16)}\n`);
-  for (const cmd of ['git --frob commit -m x', 'git --frob push origin main', 'GIT_X=1; git push', "sh -c 'git commit -m x \"$F\"'"]) {
+  // A push whose refspec it cannot read also reads the other local branches: their credential warns.
+  for (const cmd of ['git --frob push origin main', 'GIT_X=1; git push']) {
     const r = run(s, cmd, s.repo, 'bypassPermissions');
     assert.equal(r.out.hookSpecificOutput, undefined, `${cmd}: ${r.stdout}`);
     assert.match(r.out.systemMessage ?? '', /credential/, cmd);
+  }
+  // Owner, 2026-11-19: a commit no longer scans other branches or untracked files no add takes (before: it warned).
+  for (const cmd of ['git --frob commit -m x', "sh -c 'git commit -m x \"$F\"'"]) {
+    const r = run(s, cmd, s.repo, 'bypassPermissions');
+    assert.equal(r.stdout.trim(), '', cmd);
   }
   // The untracked file counts once an add on the line takes it, and so does a key in the line itself.
   assert.equal(run(s, 'git add notes.txt && git --frob commit -m x', s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');

@@ -6,7 +6,8 @@
 // known wrappers are removed) with built-in subcommands or plain aliases, `git add`/`stage`
 // earlier in the line, pathspec commits and pushed refspecs. Anything else that may run git (an
 // unknown program in front of it, a shell string, an unknown subcommand, a git config or GIT_*
-// export earlier in the line, -c alias./remote./push./branch.) scans everything in that repo.
+// export earlier in the line, -c alias./remote./push./branch.) is a hidden step: it runs, and the scan reads what a
+// plain commit -a and push from that repo would send (scanAny).
 // Any error exits 2, which blocks the call even if the hook entry lost its onFailure: block; a
 // scan that runs out of time asks.
 import { spawnSync } from 'node:child_process';
@@ -56,28 +57,85 @@ function isText(value) {
 // shapes read it: key = value, a quoted password, a URL's password and a Bearer token; a vendor prefix (AKIA, ghp_,
 // sk-) stays a finding however it reads. word: whether one ordinary word counts (not for a URL to another host).
 const MARKER = /^(test|testing|dummy|fake|example|sample|mock|invalid|placeholder|changeme|foo|bar|baz)$/i;
-function placeholder(value, word = true) {
+// In a test file (#369) the words may end in a hex or digit tail of up to 16 (example-admin-test-token-<16 hex>,
+// set only with t.Setenv): a fixture made to look unique, still marked as a stand-in by its words. A longer tail is
+// a real key's length (32, 40 hex) and stays a finding.
+function placeholder(value, word = true, test = false) {
   const v = value.replace(/^["']|["']$/g, '');
   if (/^(\{[^{}]*\}|\$\{[^{}]*\}|\$\w+|%(\(\w+\))?s)$/.test(v) || (word && /^([a-z]{1,12}|[A-Z][a-z]{1,11})$/.test(v))) return true;
-  const parts = v.replace(/[-_.]?\d{1,4}$/, '').split(/[-_.]/);
+  const parts = (test ? v.replace(/[-_.](?=[0-9a-f]{1,16}$)[0-9a-f]*\d[0-9a-f]*$/i, '') : v).replace(/[-_.]?\d{1,4}$/, '').split(/[-_.]/);
   return parts.length > 1 && parts.every((p) => /^[a-z]{1,12}$/i.test(p)) && parts.some((p) => MARKER.test(p));
 }
 // Whether what a generic shape matched holds only stand-ins; a vendor shape never does. Every user:password@ in the
 // match is read (code review: a greedy URL match ran a placeholder URL into a real one after it). A one-word password
 // is a stand-in only for this machine or a service name with no dot (localhost, db), or the user name itself
 // (postgres:postgres); a one-word password to a dotted host is a finding.
-function standIn(keyed, text) {
+function standIn(keyed, text, test) {
   if (keyed) {
     const value = /[:=]\s*["']?([^"'\s]+)["']?$/.exec(text)?.[1];
-    return value !== undefined && placeholder(value);
+    return value !== undefined && placeholder(value, true, test);
   }
   const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@]+):([^\s@/]+)@([^\s/:?#"',]*)/gi)];
   if (urls.length) return urls.every(([, user, pass, host]) => placeholder(pass, pass === user || /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\]|[\w-]+)$/i.test(host)));
   const bearer = /^Bearer\s+(\S+)$/i.exec(text)?.[1];
   return bearer !== undefined && placeholder(bearer);
 }
-const shapeHit = (line) => EVERY.some(({ re, keyed }) => [...line.matchAll(re)].some((m) => !standIn(keyed, m[0])));
-const pwHit = (line) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]) && !placeholder(m[2]));
+// A test source file, by its file name alone, as each language's runner names one: x.test.ts, x.spec.js, x_test.go,
+// x_test.py, x_spec.rb, test_x.py, tests.py, FooTest.java, AuthTests.swift, x.bats; and a script under a __tests__/
+// folder, which Jest runs as a test whatever its name. Only code: a dotenv, key, data or config file (yaml, json,
+// tfvars, toml, a workflow, deploy_test.sh) runs or is read for real and can hold a real one. A folder never makes a
+// file a test (tests/settings.py, tests/db.py, spec/spec_helper.rb, tests/jest.setup.js are setup and config), and a
+// word inside a test's name never unmakes one (keyboard.test.js, environment_test.go).
+const CODE = String.raw`(?:[cm]?[jt]sx?|py|rb|go|java|kts?|scala|swift|cs|php|rs|exs?|dart)`;
+const TEST_FILE = new RegExp(String.raw`(?:^|/)(?:[^/]+[._](?:test|spec)\.${CODE}|test_[^/]+\.py|tests\.py|[A-Z]\w*Tests?\.(?:java|kts?|scala|swift|cs|php)|[^/]+\.bats|__tests__/(?:[^/]+/)*[^/]+\.[cm]?[jt]sx?)$`);
+const isTestFile = (file) => TEST_FILE.test(file);
+// How a file's lines are read: a test file's fixtures get leniency only when the caller opts in (the commit and push
+// scan; egress reads every file the same), and an .sql file's lines may start an SQL statement.
+const fileKind = (file, tests) => ({ test: tests && isTestFile(file), sql: /\.sql$/i.test(file) });
+const shapeHit = (line, test) => EVERY.some(({ re, keyed }) => [...line.matchAll(re)].some((m) => !standIn(keyed, m[0], test)));
+// A quoted password that only starts an expression, a short prefix joined by SQL's || to something that is not a
+// literal (SET password = 'tmp_' || md5(random()::text), || $1, || col; #369), fills no secret: the value is made
+// when the query runs. Only as an assignment in an uppercase UPDATE … SET (or DO UPDATE SET, ON DUPLICATE KEY UPDATE;
+// in an .sql file also a line that starts with SET): the column is the first one after it or follows other
+// assignments, so SET in a comment or a log string before code (/* UPDATE t SET */ const password = …) is not SQL.
+// JavaScript's, Python's, Ruby's or the shell's || is a fallback, and the literal is the password, even after
+// cfg.values() or cache.set(). The prefix is lowercase words each ending in - _ . (up to 16: 'reset-user-') or up to
+// three letters ('x'): a literal with digits, a long word or one that does not end as a prefix
+// ('correcthorsebatterystaple' || x) is read as a password. What follows the || holds no literal of any kind ('…',
+// E'…', U&'…', $$…$$, CONCAT('…')): a literal there, or in a later assignment on the line, can be the secret, so the
+// line is read as a password. In a test file a short fixture (up to 11 lowercase letters, digits and - _ .:
+// 'user-b2-pw') passes too; a mixed-case or symbol value (Summer2024!) is still read as a password there.
+const SQL_JOIN = /^\s*\|\|\s*[^\s'"|]/;
+// MySQL reads "…" as a string too, and a hex literal or chr() chain spells one; a lone " or ` after the || only
+// closes the host language's string (db.query("UPDATE … || $1")), so a pair of them is a literal.
+const SQL_LITERAL = /'|\$[A-Za-z_]*\$|"[^"]*"|`[^`]*`|\b0x[0-9a-f]|\b(?:chr|char)\s*\(/i;
+const ASSIGN = String.raw`\s*[\w."]+\s*=\s*(?:[^,;"\x60'/*-]|'[^'\n]*'|-(?!-))*,`;
+const SQL_OPEN = String.raw`(?:^|[\s'"\x60(])UPDATE\s+[\w."\x60[\]]+(?:\s+(?:AS\s+)?\w+)?\s+SET|\bDO\s+UPDATE\s+SET|\bON\s+DUPLICATE\s+KEY\s+UPDATE`;
+const SQL_SET = new RegExp(`(?:${SQL_OPEN})(?:${ASSIGN})*\\s*$`); // the key's match starts at the blank before it
+const SQL_LINE_SET = new RegExp(`^\\s*SET(?:${ASSIGN})*\\s*$`);
+const PREFIX = (v) => v.length <= 16 && /^(?:(?:[a-z]+[_.-])+|[a-z]{1,3})$/.test(v);
+const LOWER = /^[a-z0-9_.-]+$/;
+// The expression must end on its line, read up to a lone " or ` that closes the host language's string: one left open
+// (a ( not closed, or ending in ( || + or ,) goes on to a next line the scan reads on its own, which can hold the
+// literal. So does a query string the host joins to the next one (" +, " . or " \ at the end; Python's adjacent
+// strings, a closer that ends a line inside an open bracket). A run of 8 or more digits, or a token of 8 or more
+// letters and digits mixed (|| 9182736455463728, || [Xk9mQ2vL7pR4zT8w]), reads as a value, not a column or a function.
+const SQL_VALUE = /\d{8,}|(?<![A-Za-z0-9])(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}(?![A-Za-z0-9])/;
+const unclosed = (text) => (text.match(/[([]/g) ?? []).length > (text.match(/[)\]]/g) ?? []).length;
+const sqlClosed = (line, after) => {
+  const [part, ...rest] = after.split(/["`]/);
+  const sqlPart = part.trimEnd();
+  if (unclosed(sqlPart) || /(?:\(|\|\||\+|,)$/.test(sqlPart) || SQL_VALUE.test(sqlPart)) return false;
+  if (!rest.length) return true;
+  const host = rest.join('"').trimEnd();
+  return !/[+.\\]$/.test(host) && !(host === '' && unclosed(line));
+};
+const sqlExpr = (line, m, sql) => {
+  const before = line.slice(0, m.index);
+  const after = line.slice(m.index + m[0].length);
+  return PREFIX(m[2]) && (SQL_SET.test(before) || (sql && SQL_LINE_SET.test(before))) && SQL_JOIN.test(after) && !SQL_LITERAL.test(after) && sqlClosed(line, after);
+};
+const pwHit = (line, { test, sql }) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]) && !placeholder(m[2], true, test) && !sqlExpr(line, m, sql) && !(test && LOWER.test(m[2]) && m[2].length <= 11));
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
@@ -88,10 +146,10 @@ const unpublish = (line) => line?.replace(PUBLISHABLE, ' ');
 // Every line a scan found, so an approval's scan id covers what was found, not only where (code review: a real key
 // put on the approved file:line had the same id).
 const hitLines = new Set();
-const hit = (line, prev) => {
+const hit = (line, prev, { test = false, sql = false } = {}) => {
   const l = unpublish(line);
   const p = unpublish(prev);
-  const found = shapeHit(l) || pwHit(l) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l) && !placeholder(l.trim()));
+  const found = shapeHit(l, test) || pwHit(l, { test, sql }) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l) && !placeholder(l.trim(), true, test));
   if (found) hitLines.add(`${prev ?? ''}\n${line}`);
   return found;
 };
@@ -263,14 +321,13 @@ function tagMade(args) {
 // run (npm, yarn and pnpm exec/x/dlx/run excepted below). Their output piped into a shell is caught
 // by the shell rule; a package's own install scripts are outside this scan.
 const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'man', 'info', 'whatis', 'which', 'type', 'whereis', 'help', 'brew', 'port', 'apt', 'apt-get', 'dnf', 'yum', 'apk', 'npm', 'yarn', 'pnpm', 'pip', 'pip3']);
-const WRITERS = new Set(['cp', 'mv', 'ln', 'curl', 'wget', 'tee', 'rsync', 'install', 'dd', 'unzip', 'tar', 'scp']);
 // git itself, or a git-core binary (git-commit, git-push) that runs the same step, as a word or
 // inside one (a path, a shell string).
 const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
 
 // The command a segment runs (shell-words.mjs's skipWrapper, shared with egress-scan), collecting GIT_* assignments.
 // An unknown flag on a wrapper, env -S and similar make the segment uncertain. wide: the words came through a wrapper
-// this scan did not read before the tables were shared (script, busybox; #332), whose git step still scans everything.
+// this scan did not read before the tables were shared (script, busybox; #332), whose git step is still a hidden one (scanAny).
 function unwrap(words, env) {
   return skipWrapper(words, (x, viaEnv) => {
     if (viaEnv) {
@@ -310,7 +367,7 @@ function git(ctx, args, ok = [0]) {
 const repoKey = (ctx) => realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
 const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
 
-// The git steps in a shell line: commit, push, or "any" (scan everything), with the repo
+// The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
 // context each runs in.
 export function gitActions(command, cwd) {
   const actions = [];
@@ -319,13 +376,12 @@ export function gitActions(command, cwd) {
   const stack = [];
   let blind = '';
   // The folder or repo came from an expansion or a GIT_DIR-like variable set earlier, so a "scan
-  // everything" runs in a guessed repo.
+  // what it can" runs in a guessed repo.
   let dirLost = false;
   const MOVES_REPO = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE)=/;
   let unsure = false;
-  // A line that cannot be read with certainty scans ignored files too only when it forces (git add -f).
+  // A hidden step scans ignored files too when the line forces anywhere (eval "git add -f .env").
   const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
-  let carry = '';
   // Tags a git tag step on this line makes before a push sends them (#303): repo and name to the
   // commit, read when the line is. Only while every step so far leaves HEAD, branches and tags as
   // they were (STILL): after any other step tags is null, and a push of a tag not yet made scans every
@@ -407,11 +463,8 @@ export function gitActions(command, cwd) {
     // Git named anywhere in the line: a word or a here-document or here-string text.
     const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
     for (const seg of segs) {
-      // A redirect on a git command writes after it, so it blinds only the steps after that one.
-      blind ||= carry;
       if (!still) tags = null;
       still = false;
-      carry = '';
       const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
       const env = {};
       const words = depth ? seg.w : seg.w.map((x) => expand(x, seg.start));
@@ -435,7 +488,7 @@ export function gitActions(command, cwd) {
         if (anyGit || subAny || unsure || seg.w.some((x) => x.dyn && !x.assign)) uncertain();
         continue;
       }
-      // What script or busybox runs is read like any command, and still scans everything when it names git, as before
+      // What script or busybox runs is read like any command, and its git step is still a hidden one when it names git, as before
       // they were wrappers.
       if (u.wide && (anyGit || subAny)) uncertain();
       // A plain NAME=value step at the top level is followed while its name is set nowhere else on
@@ -490,7 +543,7 @@ export function gitActions(command, cwd) {
       // A shell fed from a pipe or here-text may run that too, and a GIT_DIR-like prefix moves the
       // body's repo: those stay with the reading below.
       // More options after the -c (sh -c -- 'x', bash -c -e 'x') move the body (shellBody finds it, #338): it is walked,
-      // and a git step found there scans everything; one built by a substitution asks.
+      // and a git step found there is a hidden one; one built by a substitution too.
       const read = !prog.dyn && SHELLS.test(name) && depth < 4 && !seg.piped && !seg.here && !Object.entries(env).some(([k, v]) => MOVES_REPO.test(`${k}=${v}`));
       const shBody = read ? shellBody(w) : undefined;
       const body = shBody;
@@ -500,15 +553,14 @@ export function gitActions(command, cwd) {
         const keep = { dir, stack: [...stack], dirLost, cds, away };
         const from = actions.length;
         walk(body.t, depth + 1);
-        // A git step in script -c's string (script -c "gi''t push", #334) scans everything too, as one script names does.
-        // A moved body's git step only says one is there: the line scans everything in its place.
+        // A git step in script -c's string (script -c "gi''t push", #334) is a hidden step too, as one script names is.
+        // A moved body's git step only says one is there: a hidden step stands in its place.
         if (moved && actions.length > from) actions.splice(from, Infinity, { kind: 'any', ctx: { dir: keep.dir, env: {} }, force });
         else if (u.wide && actions.length > from) uncertain();
         // Claude Code's own git push ask matches the outer line, never this body.
         for (const a of actions.slice(from)) if (a.raw) a.raw = seg.raw;
         ({ dir, dirLost, cds, away } = keep);
         stack.splice(0, Infinity, ...keep.stack);
-        if (writes) carry = `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
       }
       if (prog.dyn || name !== 'git') {
@@ -521,14 +573,12 @@ export function gitActions(command, cwd) {
         // Any other program may write into a worktree the line added, by any path (#318 review).
         else for (const t of trees) t.dirty ||= name;
         // A shell -c body with a substitution is not walked (its text is not in the word): sh -c "$(echo gi''t) push" (#334).
+        // A step that writes files (cp, curl, a redirect) runs before the commit or push after it: the scan reads the
+        // repo as it is now, and asks nothing for it (owner, 2026-11-19: ~30 asks on a user Mac, all safe).
         if ((prog.dyn && (unsure || prog.sub || runsBuilt(prog) || /\bgit\b/.test(seg.raw))) || shBody?.sub || (/^(script|busybox)$/.test(name) && subAny) || ((anyGit || code) && !safe)) uncertain();
-        else if (writes || WRITERS.has(name)) blind ||= `an earlier step in this line (${name}) writes files the scan cannot see yet`;
         continue;
       }
-      if (writes) {
-        carry = 'an earlier step in this line (git) writes files the scan cannot see yet';
-        for (const t of trees) t.dirty ||= 'git';
-      }
+      if (writes) for (const t of trees) t.dirty ||= 'git';
       let args = w.slice(1);
       let sub;
       let bad = false;
@@ -704,9 +754,12 @@ const DIFF = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0'];
 // Added lines of a unified diff (or git log -p) holding a credential shape: file, line, commit.
 // `+++` names a file only in a diff header, so an added line starting "++" is still content.
 // In a log, the message lines between "commit <sha>" and its first diff are scanned too.
-export function findInDiff(text) {
+// tests: a file of tests (TEST_FILE) gets the stand-in reading of #369. Only the commit and push scan sets it;
+// what leaves the machine another way (egress-scan) is read the same under any name.
+export function findInDiff(text, { tests = false } = {}) {
   const found = [];
   let file = '';
+  let as = {};
   let n = 0;
   let commit = '';
   let header = false;
@@ -721,13 +774,15 @@ export function findInDiff(text) {
       message = false;
     } else if (message) {
       if (hit(line)) found.push(`the message of commit ${commit}`);
-    } else if (header && line.startsWith('+++ ')) file = line.slice(4).replace(/^"?b\//, '').replace(/"$/, '');
-    else if (line.startsWith('@@')) {
+    } else if (header && line.startsWith('+++ ')) {
+      file = line.slice(4).replace(/^"?b\//, '').replace(/"$/, '');
+      as = fileKind(file, tests);
+    } else if (line.startsWith('@@')) {
       header = false;
       n = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
       prev = undefined;
     } else if (!header && line.startsWith('+')) {
-      if (hit(line.slice(1), prev)) found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
+      if (hit(line.slice(1), prev, as)) found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
       prev = line.slice(1);
       n++;
     }
@@ -833,7 +888,8 @@ function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
       continue;
     }
     const lines = text.split('\n');
-    lines.forEach((l, i) => hit(l, lines[i - 1]) && found.push(`${name}:${i + 1}`));
+    const as = fileKind(name, true);
+    lines.forEach((l, i) => hit(l, lines[i - 1], as) && found.push(`${name}:${i + 1}`));
   }
   return false;
 }
@@ -844,19 +900,16 @@ function scan(action) {
   const found = [];
   const unscannable = [];
   let tooLarge = false;
-  const everything = action.kind === 'any';
-  if (everything && git(ctx, ['rev-parse', '--git-dir'], [0, 128]).status) return { found, unscannable: ['(no repository in this folder to scan)'], tooLarge };
-  if (action.kind === 'push' || everything) {
-    const revs = everything ? ['--all'] : pushRevs(ctx, action.args, action.tags);
-    const has = action.kind === 'push' || action.sure === 'push' ? targetHas(ctx, action.args) : ['--remotes'];
-    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...has]));
+  if (action.kind === 'push') {
+    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags);
+    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...targetHas(ctx, action.args)]));
   }
   // A commit in a worktree the line adds commits what its start and the steps there brought in (a
   // push from it scans those); files the line writes there blind it.
-  if ((action.kind === 'commit' && !ctx.wt) || everything) {
-    const add = everything ? { force: action.force, specs: null } : action.added.get(repoKey(ctx));
+  if (action.kind === 'commit' && !ctx.wt) {
+    const add = action.added.get(repoKey(ctx));
     diffs.push(git(ctx, ['diff', '--cached', ...DIFF]));
-    if (everything || action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
+    if (action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
     else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
     if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs }, found, unscannable);
   }
@@ -866,15 +919,31 @@ function scan(action) {
       if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
     } catch {}
   }
-  for (const d of diffs) found.push(...findInDiff(d.text));
+  for (const d of diffs) found.push(...findInDiff(d.text, { tests: true }));
   return { found, unscannable, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
 }
 
 // What a sure upload could send, read as the plain step: a commit's staged and unstaged changes,
 // plus untracked files an add earlier on the line takes; a push's commits as pushRevs reads its own
-// words (none read: what a plain git push sends). Only a credential there is denied; the rest of
-// the scan of everything (other local branches, untracked files no add takes) warns.
+// words (none read: what a plain git push sends).
 const sureScope = (a) => (a.sure === 'commit' ? { kind: 'commit', ctx: a.ctx, all: true, paths: [], files: [], added: a.added } : { kind: 'push', ctx: a.ctx, args: a.args });
+// A git step the line hides from the reading (kind any) runs; the scan reads what it can (owner, 2026-11-19: "could
+// not be read with certainty" asked ~490 times on a user Mac, all safe). A literal git commit or push scans what it
+// could send; any other hidden step scans what a git add -A and a commit would send (it may hide the add too). Its
+// push, whose refspec was not read (-c remote.*.push, an earlier git config, eval), scans every ref the remote lacks:
+// local branches and tags, the stash and other remotes' refs (refs/stash:refs/heads/x sends one). Ignored files are
+// scanned only when the line forces (git add -f .env); without that no add takes them. No repository
+// there (or no folder yet): nothing to read, and git itself fails.
+function scanAny(a) {
+  if (!existsSync(a.ctx.dir) || git(a.ctx, ['rev-parse', '--git-dir'], [0, 128]).status) return { found: [], unscannable: [] };
+  // sent: what a sure step sends as read (the only findings a bypassPermissions deny rests on); the wide push read
+  // adds what an unread refspec might send, which asks (warns in bypassPermissions).
+  const sent = a.sure ? scan(sureScope(a)) : { found: [], unscannable: [] };
+  const wide = a.sure === 'commit' ? [] : [scan({ ...sureScope({ ...a, sure: 'push', args: a.sure ? a.args : [] }), wide: true })];
+  if (!a.sure) wide.push(scan(sureScope({ ...a, sure: 'commit', added: new Map([[repoKey(a.ctx), { force: !!a.force, specs: null }]]) })));
+  const parts = [sent, ...wide];
+  return { found: [...new Set(parts.flatMap((p) => p.found))], sent: sent.found, unscannable: [...new Set(parts.flatMap((p) => p.unscannable))], tooLarge: parts.some((p) => p.tooLarge) };
+}
 
 function main(input) {
   const command = input.tool_input?.command;
@@ -892,12 +961,12 @@ function main(input) {
   const warnings = [];
   const inLine = command.split('\n').flatMap((l, i, all) => (hit(l, all[i - 1]) ? ['the command itself'] : []));
   for (const action of actions) {
-    const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'} (${action.sure ? 'its arguments or an earlier step in this line' : 'it'} could not be read with certainty, so everything in the repo was scanned)` : `git ${action.kind}`;
+    const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'}` : `git ${action.kind}`;
     const scopes = scopesFor(action.ctx.dir, action.ctx.env);
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
-      const { found, unscannable, tooLarge } = action.gone ? { found: [], unscannable: [] } : scan(action);
+      const { found, sent, unscannable, tooLarge } = action.gone ? { found: [], unscannable: [] } : action.kind === 'any' ? scanAny(action) : scan(action);
       found.unshift(...inLine);
       const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
@@ -906,14 +975,9 @@ function main(input) {
         else {
           asks.push(text);
           // Only a sure commit or push is denied in bypassPermissions: one read with certainty, or
-          // literally git commit or git push whose arguments it cannot read (sure), and then only on
-          // what it could send. A line that only mentions git (kind any) warns there, as before #223
-          // (incident 2026-11-13).
-          if (action.kind !== 'any') credentials.push(text);
-          else if (action.sure) {
-            const sent = [...inLine, ...scan(sureScope(action)).found];
-            if (sent.length) credentials.push(say(`this git ${action.sure} (its arguments or an earlier step in this line could not be read with certainty)`, sent));
-          }
+          // literally git commit or git push whose arguments it cannot read (sure), on what it could
+          // send (sent). A line that only mentions git (kind any) warns there, as before #223 (incident 2026-11-13).
+          if (action.kind !== 'any' || (action.sure && (sent.length || inLine.length))) credentials.push(text);
         }
       }
       if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);

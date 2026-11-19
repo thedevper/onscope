@@ -87,6 +87,115 @@ test('a placeholder in a generic shape passes: a template, an ordinary word, fil
   assert.deepEqual(findInDiff(diffOf([`a = "${at('u', '{p}')}" b = "${at('app', R)}"`])), ['f.txt:1']);
 });
 
+// #369: a made-up fixture in a Go test stopped a commit, and so did SQL setting a password column to an expression
+// or a short literal. Values are built at run time, as above, so this file passes an older scanner too.
+test('a marked fixture in a test file, a SQL expression and a short test literal pass; real-looking values still stop', () => {
+  const pw = 'pass' + 'word';
+  const ex = 'exam' + 'ple';
+  const hex = '0123456789' + 'abcdef';
+  const fixture = `const adminTestToken = "${ex}-admin-test-token-${hex}"`;
+  const at = (file, line) => findInDiff(diffOf([line], file), { tests: true });
+  // A test by its file name alone; a word inside the name (key, env, conf, cred, seed) never unmakes one.
+  const tests = ['internal/auth/example_test.go', 'src/auth.test.ts', 'e2e/login.spec.ts', 'spec/auth_spec.rb', 'tests/test_auth.py', 'src/AuthTest.java', 'App/Tests/AuthTests.swift', 'src/__tests__/auth.js',
+    'app/test_auth.py', 'src/test_settings.py', 'x/keyboard.test.js', 'x/monkey_test.py', 'x/environment_test.go', 'x/turnkey.spec.ts', 'x/hotkeys.test.ts', 'x/confirm.test.js',
+    'x/conference.test.js', 'x/credit_card.test.js', 'x/keycloak_auth_test.go', 'x/venv_test.py', 'x/seeder_test.go'];
+  for (const file of tests) {
+    assert.deepEqual(at(file, fixture), [], `caught in ${file}`);
+    assert.deepEqual(at(file, `DB_${pw.toUpperCase()}='prodpass991'`), [], `caught a short test literal in ${file}`);
+  }
+  // Outside a test file, the same fixture is still a finding, and so it is in a dotenv, key, secrets, data or config
+  // file named or placed like a test (deployed or read as config), and in what leaves another way (findInDiff
+  // without tests: egress-scan).
+  const configs = ['tests/.env', '.env.test.local', 'e2e/.env', 'fixtures/prod.env', 'tests/secrets.test.yml', 'testdata/env.txt',
+    '.github/workflows/deploy-test.yml', 'deploy/prod_test.tfvars', 'prod/manifest-test.yaml', 'config/app-spec.yml', 'k8s/e2e/deploy.yaml',
+    'fixtures/prod.env.json', 'prod/x.test.json', 'tests/app.toml', '.github/tests/check.sh',
+    // A deploy script, or a config, seed or settings module named or placed near tests, is no test file.
+    'scripts/deploy-test.sh', 'scripts/deploy_test.sh', 'tests/deploy.sh', 'e2e/config.ts', 'fixtures/seed.py', 'testdata/env.go', 'src/abTest.js',
+    'src/tests/settings.py', 'tests/auth.mjs',
+    // A folder never makes a test: setup, config and helpers under tests/ or spec/ are read as any file.
+    'tests/prod.py', 'tests/production.js', 'tests/db.py', 'tests/database.js', 'tests/deploy.py', 'tests/vault.py', 'tests/local.py', 'tests/defaults.js',
+    'tests/__init__.py', 'spec/spec_helper.rb', 'spec/support/database.rb', 'tests/jest.setup.js',
+    // A config, settings, env, credential, key, seed or fixture module is no test by its name either, in any case.
+    'Tests/Config.cs', 'tests/Settings.py', 'tests/CONFIG.js', 'tests/settings_prod.py', 'tests/envs.py', 'tests/environment.js', 'tests/dotenv.js',
+    'tests/app.config.js', 'tests/config/prod.js', 'tests/settings/index.js', 'tests/creds.py', 'tests/keys.py', 'tests/fixtures/users.py'];
+  for (const file of ['internal/auth/example.go', ...configs]) {
+    assert.deepEqual(at(file, fixture), [`${file}:1`], `missed in ${file}`);
+    assert.deepEqual(at(file, `${pw} = "k8x2q9z7m1w"`), [`${file}:1`], `missed a short password in ${file}`);
+    assert.deepEqual(at(file, `DB_${pw.toUpperCase()}='prodpass991'`), [`${file}:1`], `missed a short literal in ${file}`);
+  }
+  assert.deepEqual(findInDiff(diffOf([fixture], 'x/a_test.go')), ['x/a_test.go:1']);
+  // A tail longer than 16 hex is a real key's length, whatever words come before it.
+  assert.deepEqual(at('x/a_test.go', `API_KEY = "test-live-${hex}${hex}"`), ['x/a_test.go:1']);
+  // In a test file, a value with no stand-in word, a random value and a vendor shape still are findings.
+  for (const line of [`const adminToken = "prod-admin-token-${hex}"`, `API_KEY\x3d${LONG}`, `API_KEY\x3dtest_${LONG}`, `key \x3d "${AWS}"`, `t.Setenv("GH", "${GH}")`, `${pw} \x3d "Summer2024!"`, `${pw} \x3d "Xq7#mP2vL9"`, `${pw} \x3d "hunter2hunter2"`]) {
+    assert.deepEqual(at('x/a_test.go', line), ['x/a_test.go:1'], `missed ${line}`);
+  }
+  // SQL: a password column set to an expression passes anywhere; a short lowercase literal passes in a test file.
+  const sql = (v) => `db.Exec(\`UPDATE app_user SET ${pw} = ${v} WHERE id = $1\`, id)`;
+  for (const v of [`'x' || md5(random()::text)`, `'tmp_${'pass'}_' || md5(random()::text)`, `'reset-user-' || gen_random_uuid()`, `'tmp_${'pass'}_' || $2`, `'tmp_${'pass'}_' || salt`, '$1', `'b2'`]) {
+    assert.deepEqual(at('x/repo.go', sql(v)), [], `caught ${v}`);
+  }
+  assert.deepEqual(at('x/repo.go', sql(`'Xq7mP2vL9abc' || lower('a')`)), ['x/repo.go:1']);
+  // A statement split over lines (SET at the line's start), an upsert, and an aliased table pass too.
+  for (const line of [`  SET ${pw} = 'reset-pw-' || md5(random()::text)`, `ON CONFLICT (id) DO UPDATE SET ${pw} = 'reset-pw-' || $2`, `UPDATE app_user AS u SET ${pw} = 'reset-pw-' || $2`,
+    `UPDATE app_user SET name = 'Bob', ${pw} = 'reset-pw-' || $2`]) {
+    assert.deepEqual(at('x/m.sql', line), [], `caught ${line}`);
+  }
+  // A line that starts with SET is SQL only in an .sql file.
+  assert.deepEqual(at('x/app.js', `  SET ${pw} = 'admin-pass-' || x`), ['x/app.js:1']);
+  // A literal after the || (any SQL string form), or in a later assignment, can be the secret: the line is read.
+  const sec = 'sec' + 'ret';
+  for (const tail of [`E'Xk9mQ2vL7pR4zT8w'`, `('Xk9mQ2vL7pR4zT8w')`, `$$Xk9mQ2vL7pR4zT8w$$`, `$k$Xk9mQ2vL7pR4zT8w$k$`, `U&'Xk9mQ2vL7pR4zT8w'`, `CONCAT('Xk9mQ2vL7pR4zT8w')`,
+    `md5(x), ${sec} = 'pfx-' || E'Zq8wN3vB6yH1kL4m'`,
+    // MySQL reads "…" as a string; a hex literal or a chr() chain spells one.
+    `CONCAT("Xk9mQ2vL7pR4zT8w");`, `("Xk9mQ2vL7pR4zT8w")`, `/* c */ "Xk9mQ2vL7pR4zT8w"`, '`Xk9mQ2vL7pR4zT8w`', `0x586b396d5132764c`, `CHR(88) || CHR(107)`]) {
+    const line = `UPDATE users SET ${pw} = 'reset-user-' || ${tail}`;
+    assert.deepEqual(at('x/m.sql', line), ['x/m.sql:1'], `missed ${line}`);
+    assert.deepEqual(findInDiff(diffOf([line], 'x/m.sql')), ['x/m.sql:1'], `egress missed ${line}`);
+  }
+  // An expression left open at the line's end goes on to a line the scan reads on its own, which can hold the
+  // literal; a long digit run or a mixed letter-and-digit token after the || is a value.
+  const open = [`UPDATE users SET ${pw} = 'reset-user-' || CONCAT(`, `UPDATE users SET ${pw} = 'reset-user-' || (`, `  SET ${pw} = 'reset-pw-' || md5(random()::text),`,
+    `UPDATE users SET ${pw} = 'reset-user-' || md5(x) ||`, `UPDATE users SET ${pw} = 'reset-user-' || 9182736455463728`, `UPDATE users SET ${pw} = 'reset-user-' || [Xk9mQ2vL7pR4zT8w]`,
+    `UPDATE users SET ${pw} = 'reset-user-' || Xk9mQ2vL7pR4zT8w`];
+  for (const line of open) assert.deepEqual(at('x/m.sql', line), ['x/m.sql:1'], `missed ${line}`);
+  assert.deepEqual(at('x/m.sql', `UPDATE users SET ${pw} = 'reset-user-' || CONCAT(`).concat(at('x/m.sql', `  'Xk9mQ2vL7pR4zT8w');`)), ['x/m.sql:1']);
+  for (const line of ['db.query(`UPDATE users SET ' + pw + " = 'reset-user-' || CONCAT(", `db.query("UPDATE users SET ${pw} = 'reset-user-' || CONCAT(" +`,
+    `const q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x) " +`, `q = ("UPDATE users SET ${pw} = 'reset-user-' || md5(x) "`,
+    `$q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x) " .`]) {
+    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
+  }
+  // A host call that goes on after the query string closed is no open SQL.
+  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || $1 WHERE id = $2",`), []);
+  assert.deepEqual(at('x/app.py', `q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x)"`), []);
+  assert.deepEqual(at('x/app.js', `db.query(\`UPDATE users SET ${pw} = 'reset-user-' || md5(random()::text) WHERE id = $1\`, [id])`), []);
+  const upsert = `INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE ${pw} = 'reset-user-' || CONCAT("Xk9mQ2vL7pR4zT8w")`;
+  assert.deepEqual(at('x/m.sql', upsert), ['x/m.sql:1'], 'missed the MySQL upsert');
+  // In host code, a lone " after the || only closes the query string; an escaped pair is a literal.
+  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || $1", [id])`), []);
+  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || \\"Xk9mQ2vL7pR4zT8w\\"")`), ['x/app.js:1']);
+  // SET in a comment or a log string before code is not SQL.
+  for (const line of [`/* UPDATE t SET */ const ${pw} = 'reset-user-' || process.env.PW`, `log("UPDATE t SET x"), ${pw} = 'reset-user-' || fallback`]) {
+    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
+  }
+  // Outside an SQL assignment, || is a fallback and the literal is the password: a SET, VALUES, UPDATE or INSERT
+  // word in code before it, a lowercase or ended statement, or SET used as a name changes nothing. In SQL, a
+  // literal that is not a short prefix is the password itself.
+  for (const line of [`const ${pw} = 'zebrakitchen77' || process.env.PW`, `${pw}='zebrakitchen77' || true`,
+    `const v = Object.values(cfg); const ${pw} = 'hunter2hunt' || process.env.X`, `cache.set(k, 1); const ${pw} = 'zq8x7m2kw9p' || fallback`,
+    `rows.insert(0, x); db_${pw} = 'zq8x7m2kw9p' || default`, `SET = 1; ${pw} = 'zq8x7m2kw9p' || ENV['X']`, `SET = 1; ${pw} = 'reset-pw-' || ENV['X']`,
+    `q("UPDATE t SET a = 1"); const ${pw} = 'reset-pw-' || x`, `update users set ${pw} = 'reset-pw-' || md5(x)`,
+    `UPDATE users SET ${pw} = 'zq8x7m2kw9pa7k3' || x`, `UPDATE users SET ${pw} = 'correcthorsebatterystaple' || x`, `UPDATE users SET ${pw} = 'correct-horse-battery-' || x`]) {
+    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
+    assert.deepEqual(findInDiff(diffOf([line], 'x/app.js')), ['x/app.js:1'], `egress missed ${line}`);
+  }
+  assert.deepEqual(at('x/repo_test.go', sql(`'user-b2-pw'`)), []);
+  assert.deepEqual(at('x/repo.go', sql(`'user-b2-pw'`)), ['x/repo.go:1']);
+  for (const v of [`'Summer2024!'`, `'Xq7#mP2vL9'`, `'hunter2hunter2'`, `'Xq7#mP2vL9' || 'x'`]) {
+    assert.deepEqual(at('x/repo_test.go', sql(v)), ['x/repo_test.go:1'], `missed ${v}`);
+  }
+});
+
 test('a YAML key with its value on the next, indented line is caught', () => {
   const { stage, scan } = sandbox();
   stage('config.yml', `db:\n  password:\n    ${LONG}\n`);
@@ -171,6 +280,43 @@ test('a line that cannot be parsed with certainty scans everything; ignored file
   for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) assert.equal(b.scan(cmd).stdout, '', `${cmd}: an ignored file alone is not scanned`);
   writeFileSync(join(b.repo, 'new.txt'), `${AWS}\n`);
   for (const cmd of ['eval "git commit -m x"', 'git $(echo commit) -m x', 'echo x | xargs git commit -m']) asks(b.scan(cmd), cmd);
+});
+
+// A hidden step's push may send any ref the remote lacks: the stash, another remote's branch. A forced add in a
+// hidden step takes an ignored file. Each is a real secret that would leave unseen.
+test('a hidden push scans the stash and other remotes\' refs; a forced hidden add scans ignored files', () => {
+  const { home, repo, scan } = sandbox();
+  const origin = join(home, 'origin.git');
+  const fork = join(home, 'fork.git');
+  git(home, 'init', '-q', '--bare', origin);
+  git(home, 'init', '-q', '--bare', fork);
+  git(repo, 'remote', 'add', 'origin', origin);
+  git(repo, 'push', '-q', 'origin', 'main');
+  // Clean so far: a hidden push of the stash gives no output when the stash holds no secret.
+  writeFileSync(join(repo, 'README.md'), '# demo, edited\n');
+  git(repo, 'stash', '-q');
+  assert.equal(scan('eval "git push origin refs/stash:refs/heads/leak"').stdout, '', 'a clean stash');
+  git(repo, 'stash', 'drop', '-q');
+  writeFileSync(join(repo, 'README.md'), `${AWS}\n`);
+  git(repo, 'stash', '-q');
+  for (const cmd of ['git -c remote.origin.push=refs/stash:refs/heads/leak push origin', 'eval "git push origin refs/stash:refs/heads/leak"']) asks(scan(cmd), cmd);
+  git(repo, 'stash', 'drop', '-q');
+  // Another remote's branch holds the key; origin lacks it.
+  const other = join(home, 'other');
+  git(home, 'clone', '-q', repo, other);
+  writeFileSync(join(other, 'keys.txt'), `${AWS}\n`);
+  git(other, 'add', 'keys.txt');
+  git(other, 'commit', '-q', '-m', 'k');
+  git(other, 'push', '-q', fork, 'HEAD:refs/heads/main');
+  git(repo, 'remote', 'add', 'fork', fork);
+  git(repo, 'fetch', '-q', 'fork');
+  asks(scan('git -c remote.origin.push=refs/remotes/fork/main:refs/heads/leak push origin'), 'a fork ref pushed through config');
+  // An ignored .env a hidden step adds with -f.
+  const b = sandbox();
+  writeFileSync(join(b.repo, '.gitignore'), '.env\n');
+  writeFileSync(join(b.repo, '.env'), `AWS_ACCESS_KEY_ID=${AWS}\n`);
+  asks(b.scan('eval "git add -f .env" && git commit -m x && git push origin main'), 'a forced add hidden in eval');
+  assert.equal(b.scan('eval "git add .env" && git commit -m x').stdout, '', 'an ignored file no add forces is not scanned');
 });
 
 // A sh -c body is read like the line around it: a git add before it counts for a commit inside
