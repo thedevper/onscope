@@ -647,7 +647,18 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const rows = file ? transcriptEntries(file) : [];
   let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
-  const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at }) : null;
+  // #371: a question the worker reworded (a new id) takes the owner's press on its old wording when its text differs
+  // only in spacing, --pending listed the old id for this worker alone, no worker asked anything between that run and
+  // the press (`asks`: when each open request and question was asked, in ms), and nothing was recorded for this worker
+  // since.
+  const asks = reg.flatMap((x) => [
+    ...requestsOf(x, all).map((r) => ({ worker: x.name, id: r.id, at: Number(r.id.split('-')[0]) })),
+    ...questionsOf(x).map((y) => ({ worker: x.name, id: questionId(y), at: Date.parse(askedAt(threadText(x.thread), y)) })),
+  ]);
+  // The --pending run it reads names this master's own worker command (PENDING_LINE), as given or with `~` for home.
+  const worker = [WORKER_CMD, ...(WORKER_CMD.startsWith(`${home()}/`) ? [`~${WORKER_CMD.slice(home().length)}`] : [])];
+  const reworded = q ? { text: q, choices, since: lastDecision(D, name)?.at, asks, worker } : undefined;
+  const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at, reworded }) : null;
   if (pressed && !proof.ok) proof = pressed.ok ? pressed : { ok: false, why: `${proof.why}; nor did the owner press it: ${pressed.why}` };
   // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299), or
   // the owner's recorded yes to the question that asked again for this exact command (#294).
@@ -675,7 +686,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
     by: proof.ok ? 'owner' : 'master', via: 'master', master: sid,
     ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource } : {}),
-    ...(proof.via ? { proof: proof.via } : {}), ...(carried ? { carried: carried.id } : {}),
+    ...(proof.via ? { proof: proof.via } : {}), ...(proof.from ? { from: proof.from } : {}), ...(carried ? { carried: carried.id } : {}),
   };
   if (req) {
     // As the pane writes it: a temp file linked into place, so the broker never reads a half-written decision and

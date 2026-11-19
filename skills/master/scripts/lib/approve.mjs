@@ -103,8 +103,9 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
 }
 
 // #352: the owner's press in the master's own AskUserQuestion, read the way safety-confirm's confirmPressed reads a
-// pressed safety answer: a question Claude asked (no answers filled into its input) whose text holds the id and the
-// worker's name (a question's id is its text's hash, so two workers can share one) and no other id waiting now, its
+// pressed safety answer: a question Claude asked (no answers filled into its input) whose text starts with the worker's
+// name and the id as `<name> (<id>)` (a question's id is its text's hash, so two workers can share one, and a name
+// anywhere else in the text, "rebuild the web bundle", is no name: #371) and holds no other id waiting now, its
 // result pressed by the owner (permissionDecision accept, source user_temporary; a hook's or the input's answer is not),
 // under 15 minutes old and newer than the id's last decision (`since`), answered with the allow choice (`choice`, else
 // the one a plain yes picks, case aside; a request, which offers none, a yes or approve word). Only the newest press
@@ -113,30 +114,105 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
 // choice pressed, or a stop or no typed after the press) `noAt` is its time, so the caller lets it refuse every other
 // proof older than it.
 const NO = /\b(?:no|deny|denied|reject|nope)\b|ปฏิเสธ|ไม่อนุมัติ/i;
+// #371: a pressed label is the choice `want` when it is that choice, case aside, or holds it as whole words with only a
+// plain yes beside it ("Yes, run it", "อนุมัติ: run it"): the master may label an option in its own words. Anything else
+// beside it ("No, don't run it", "run it later", "run it or skip", "run it all") is not that choice.
+const LABEL_YES = new Set(['อนุมัติ', 'อนุมัติเลย', 'อนุญาต', 'approve', 'approved', 'allow', 'recommended', 'แนะนำ']);
+const labelIs = (label, want) => {
+  const l = label.toLowerCase().trim();
+  const w = want.toLowerCase().trim();
+  if (l === w) return true;
+  if (!w || !holdsWord(l, w)) return false;
+  const rest = l.split(w).join(' ').replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+  return !rest || isYes(rest) || LABEL_YES.has(plainAnswer(rest));
+};
+const AID = /(?<![\w-])a-[0-9a-f]{8}(?![\w-])/g;
+// Whose question a press answered: the `<name> (<id>)` the master starts the question with, nowhere else (#371).
+const headOf = (q) => /^\s*(\S+) \((a-[0-9a-f]{8}|[0-9]{1,16}-[0-9]{1,10})\)/.exec(q)?.slice(1, 3) ?? [];
+const isHead = (q, name, id) => { const [w, x] = headOf(q); return w === name && x === id; };
+// A `--pending` run as the skill writes it, alone: `node <worker command> --pending`, `2>&1` at most, where the worker
+// command is one of `paths` (the master's own worker.mjs, as worker.mjs builds its PENDING_LINE), plain or quoted (a
+// `~` path plain only: quoted, the shell does not expand it). A
+// pipe, a redirect, another command or another worker.mjs (a copy in a worktree, any script so named) can cut or
+// change the rows it printed (`| tail -1` drops a worker's row).
+const pendingRun = (paths = []) => {
+  const runs = new Set(paths.flatMap((p) => (p.startsWith('~') ? [p] : [p, `"${p}"`, `'${p}'`])).flatMap((p) => [`node ${p} --pending`, `node ${p} --pending 2>&1`]));
+  return (command) => runs.has(command.replace(/^[ \t]+|[ \t]+$/g, ''));
+};
+// The master's own last `--pending` run (`isRun`) before entry `at`: when it started (the entry that ran it) and its
+// rows `<worker> <id> question <text>`, each kept only when its text hashes to its id, so it was that worker's question
+// with that wording.
+const pendingBefore = (all, at, isRun) => {
+  const runs = new Map(all.slice(0, at).flatMap((e) => (e?.type === 'assistant' && Array.isArray(e.message?.content) ? e.message.content : [])
+    .filter((b) => b?.type === 'tool_use' && b.name === 'Bash' && isRun(String(b.input?.command ?? ''))).map((b) => [b.id, e])));
+  const out = all.slice(0, at).findLast((e) => e?.type === 'user' && isResult(e, (x) => runs.has(x)));
+  const ran = out && runs.get(out.message.content.find((b) => b?.type === 'tool_result' && runs.has(b.tool_use_id))?.tool_use_id);
+  const rows = String(out?.toolUseResult?.stdout ?? '').split('\n').map((l) => /^(\S+) (a-[0-9a-f]{8}) question (.+)$/.exec(l))
+    .filter((m) => m && questionId(m[3]) === m[2]).map(([, worker, qid, text]) => ({ worker, id: qid, text }));
+  return { rows, at: ran?.timestamp };
+};
+// A question's whole text after its [อนุมัติ] tag, choices and what follows them included, with runs of spaces, tabs
+// and line breaks made one space outside `code` spans (an unclosed one runs to the end); a span stays as written, and
+// every other character counts, an invisible one too (U+FEFF, a no-break space: `/\uFEFFtmp` is no `/ tmp`). A rewording may change only
+// spacing: any other character, its case too, can change what it asks ("./cache" to "/cache", "-1" to "1", "/srv/Data"
+// to "/srv/data", "staging only" to "production"), and in a command spacing too (`echo 'a  b'`).
+const wordingOf = (q) => unTagged(q).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '').split(/(`[^`]*`?)/).map((t, i) => (i % 2 ? t : t.replace(/[ \t\r\n]+/g, ' '))).join('');
 const holdsWord = (t, w) => new RegExp(`(?<![\\w-])${escape(w)}(?![\\w-])`).test(t);
-export function pressedProof(all, id, name, now = Date.now(), { choice, plain, others = [], since } = {}) {
+export function pressedProof(all, id, name, now = Date.now(), { choice, plain, others = [], since, reworded } = {}) {
   const asked = new Set(all.flatMap((e) => (e?.type === 'assistant' && Array.isArray(e.message?.content) ? e.message.content : [])
     .filter((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion' && b.input && !('answers' in b.input)).map((b) => b.id)));
-  const presses = all.flatMap((e) => (e?.type === 'user' && isResult(e, (x) => asked.has(x)) && Array.isArray(e.toolUseResult?.questions)
-    ? e.toolUseResult.questions.map((q) => String(q?.question ?? '')).filter((t) => holdsWord(t, id)).map((question) => ({ e, question })) : []));
-  const last = presses.at(-1);
-  if (!last) return { ok: false, why: `no AskUserQuestion of the master's own holds ${id} with the owner's press` };
+  const pressed = all.flatMap((e) => (e?.type === 'user' && isResult(e, (x) => asked.has(x)) && Array.isArray(e.toolUseResult?.questions)
+    ? e.toolUseResult.questions.map((q) => ({ e, question: String(q?.question ?? '') })) : []));
+  let last = pressed.filter((p) => holdsWord(p.question, id)).at(-1);
+  // #371: the worker reworded its question (a new id) while the owner answered the old one. The newest press about
+  // `name`'s old id (its `<name> (<id>)` head) that the master's last `--pending` run before it listed as `name`'s question
+  // carries to `id` when the press holds that one id only, gone now (not waiting), that run listed the id for no other
+  // worker (two workers share an id on the same text) and had not shown `id` (a sibling waiting then is no rewording),
+  // no worker asked anything between that run and the press (`reworded.asks`, `[{ worker, id, at }]` of every open one,
+  // `at` in ms: a row the run could not show), the choice words are the same as the new one's (`reworded.choices`, in
+  // order), the new text (`reworded.text`) differs only in spacing, the press is newer than every decision recorded
+  // for the worker (`reworded.since`), so one press carries once, and it is the newest press about that old id (a later
+  // one, a skip or one --pending could not tie to the worker, decides). `reworded.worker` lists the worker command's
+  // paths a --pending run may name.
+  let from;
+  if (!last && reworded?.choices?.length) {
+    const isRun = pendingRun(reworded.worker);
+    const listed = (p) => pendingBefore(all, all.indexOf(p.e), isRun);
+    const near = pressed.findLast((p) => listed(p).rows.some((r) => r.worker === name && isHead(p.question, name, r.id)));
+    const { rows, at: ran } = near ? listed(near) : { rows: [] };
+    const ids = near ? [...new Set(near.question.match(AID))] : [];
+    const was = ids.length === 1 && !others.includes(ids[0]) ? rows.find((r) => r.worker === name && r.id === ids[0])?.text : undefined;
+    if (was !== undefined && choicesOf(was).join('\n') === reworded.choices.join('\n')) {
+      const whose = [...new Set(rows.filter((r) => r.id === ids[0]).map((r) => r.worker))];
+      if (pressed.findLast((p) => isHead(p.question, name, ids[0])) !== near) return { ok: false, why: `the owner pressed about ${name}'s ${ids[0]} again after the press that --pending ties to it: the newest press decides, so ask the owner` };
+      if (whose.length > 1) return { ok: false, why: `--pending listed ${ids[0]} for ${whose.join(', ')} when the owner pressed about it: a press about a shared id carries to no rewording, so ask the owner` };
+      // A question --pending already showed before the press is a sibling the owner was not asked, not a rewording.
+      if (rows.some((r) => r.worker === name && r.id === id)) return { ok: false, why: `${id} was waiting already when the owner pressed about ${ids[0]}: that press answers ${ids[0]} only` };
+      const [t0, t1] = [Date.parse(ran), Date.parse(near.e.timestamp)];
+      const late = (reworded.asks ?? []).filter((x) => !(x.worker === name && x.id === id) && !(x.at <= t0) && !(x.at > t1));
+      if (late.length) return { ok: false, why: `${late.map((x) => `${x.worker}'s ${x.id}`).join(', ')} came after the --pending run the owner's press about ${ids[0]} rests on: that run may not show whose question it was, so ask the owner` };
+      if (wordingOf(was) !== wordingOf(reworded.text ?? '')) return { ok: false, why: `${name}'s ${id} changes the question the owner pressed about (${ids[0]}): only spacing may change, so ask the owner` };
+      if (reworded.since !== undefined && !(Date.parse(near.e.timestamp) > Date.parse(reworded.since))) return { ok: false, why: `the owner's press about ${ids[0]} is older than ${name}'s last recorded decision (${reworded.since}): it carries to no reworded question` };
+      [last, from] = [near, ids[0]];
+    }
+  }
+  if (!last) return { ok: false, why: `no AskUserQuestion of the master's own holds ${id} with the owner's press${reworded ? `, nor one about ${name}'s earlier wording of it that --pending showed with the same choices` : ''}` };
   const { e, question } = last;
-  const no = (why, noAt) => ({ ok: false, why, ...(noAt ? { noAt } : {}) });
+  const no = (why, noAt) => ({ ok: false, why: from ? `${why} (the press about ${from}, which ${name} reworded as ${id})` : why, ...(noAt ? { noAt } : {}) });
   const { decision, source } = e.permissionDecision ?? {};
   if (decision !== 'accept' || source !== 'user_temporary') return no(`the answer to the master's question about ${id} was not pressed by the owner`);
   const t = Date.parse(e.timestamp);
   if (!(now - t < WINDOW_MS)) return no(`the owner's press about ${id} is older than 15 minutes`);
   if (since !== undefined && !(t > Date.parse(since))) return no(`the owner's press about ${id} is older than its last decision (${since})`);
-  if (!holdsWord(question, name)) return no(`the master's question about ${id} does not name ${name}`);
+  if (!isHead(question, name, from ?? id)) return no(`the master's question about ${from ?? id} does not start with "${name} (${from ?? id})", the worker it asks for`);
   const also = others.filter((x) => holdsWord(question, x));
   if (also.length) return no(`the master's question about ${id} also holds ${also.join(', ')}: ask each id in its own question`);
   const answer = choiceLabel(e.toolUseResult.answers?.[question] ?? '');
   const want = choice ?? plain;
-  if (want !== undefined ? answer.toLowerCase() !== want.toLowerCase() : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
+  if (want !== undefined ? !labelIs(answer, want) : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
   const after = all.slice(all.indexOf(e) + 1).map(promptOf).find((p) => p && typedByOwner(p.e) && (isStop(p.text) || NO.test(p.text)));
   if (after) return no(`the owner's prompt "${after.text.slice(0, 80)}" after the press reads as a stop or a no`, after.e.timestamp);
-  return { ok: true, entry: { timestamp: e.timestamp, promptSource: 'pressed' }, text: answer };
+  return { ok: true, entry: { timestamp: e.timestamp, promptSource: 'pressed' }, text: answer, ...(from ? { via: 'reworded', from } : {}) };
 }
 
 // #295, #299: the owner's merge order typed in the master chat before the worker asks ("merge 1 2" on the master's
@@ -295,8 +371,8 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
-// The last decision recorded for worker `name` and `id`, or undefined (from the file's last 4 MiB: some 10,000 decisions).
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.id === id).at(-1);
+// The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && (id === undefined || r.id === id)).at(-1);
 // How long a relayed approval stays good for --approved: a question's id is its text's hash, so the same question
 // asked again later is a new ask, never approved by an old record.
 export const RELAY_MS = 60 * 60 * 1000;
