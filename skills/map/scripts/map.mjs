@@ -227,7 +227,7 @@ const cmds = {
       }
       if (o.park !== undefined) t = section(t, 'Parked', o.park.map((x) => `- ${val(x, 'parked idea')}`), true);
       if (o.status) t = S.setFrontmatter(t, 'status', /^(in-progress|waiting|done|parked)$/.test(o.status) ? o.status : fail('bad --status'));
-      // A question with its choices (brief.md: the question at most 200 characters, each choice at most 60):
+      // A question with its choices (rules/rules.md rule 6, Thinking partner: the question at most 200 characters, each choice at most 60):
       // the owner answers from the pane alone, so it is kept whole up to 1200 characters (300 cut a live
       // question's choices off, 2026-11-02).
       // Every open question at once (owner 2026-11-02: all choices in the pane), one --waiting each,

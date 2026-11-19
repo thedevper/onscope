@@ -36,7 +36,7 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Skill | `safety` (+ `scripts/safety.mjs`, `safety-confirm.mjs`, `safety-lines.mjs`) | ✓ | | Knows about workers: see 1.3. |
 | Skill | `setup` (+ `scripts/setup.mjs`) | ✓ | | Prints the master start line: see 1.3. |
 | Agent | `review-lens` | ✓ | | Text names "the master's checklist". |
-| Rules | `rules/rules.md` | ✓ | | Rules 11 and 15 name the master and workers. |
+| Rules | `rules/rules.md` | ✓ | | Rule 11 names workers; the master's split rule (once rule 15) is `rules/master.md` rule 1. |
 | Rules | `rules/master.md` | | ✓ | Injected only in a master session. |
 | Output styles | `helper`, `owner`, `silent`, `teacher` | ✓ | | |
 | Hook | `SessionStart` → `session-start.mjs` | ✓ | part | Rules + resume are core; the worker claim, master page and master-settings notes are master (1.3). |
@@ -84,7 +84,7 @@ deleted on uninstall [D5]), a split or rename moves no data.
 5. `mods/rm-trash.tsx` treats `workers.json` as a protected switch file, for the same reason.
 6. `mods/index.tsx` registers `master-pane`.
 7. `hooks/hooks.json` wires `PermissionRequest` to `broker.mjs` for every session.
-8. Text only: `rules.md` (rules 11, 15), `skills/review/SKILL.md`, `agents/review-lens.md`, `skills/safety/SKILL.md`, `skills/setup/SKILL.md`, and the README, which leads with the master.
+8. Text only: `rules.md` (rule 11; old rule 15 moved to `rules/master.md` rule 1), `skills/review/SKILL.md`, `agents/review-lens.md`, `skills/safety/SKILL.md`, `skills/setup/SKILL.md`, and the README, which leads with the master.
 
 **Master → core** (expected direction, but each is a relative path out of the master's folder):
 
