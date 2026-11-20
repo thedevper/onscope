@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -27,7 +27,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 11 planned entries', () => {
+test('hooks.json holds the 12 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -42,12 +42,34 @@ test('hooks.json holds the 11 planned entries', () => {
       'Stop:scripts/journal.mjs',
       'SubagentStart:scripts/session-start.mjs',
       'UserPromptSubmit:scripts/journal.mjs',
+      'UserPromptSubmit:skills/master/scripts/pane-watch.mjs',
     ],
   );
   for (const h of handlers) {
-    assert.equal(h.command, script(h) === 'scripts/secret-scan.mjs' ? 'sh' : 'node');
+    assert.equal(h.command, SH_GATED.includes(script(h)) ? 'sh' : 'node');
     assert.ok(existsSync(join(ROOT, script(h))), script(h));
   }
+});
+
+// Run through sh: the secret scan (no node: ask before a commit), the pane watch (no node start outside a master).
+const SH_GATED = ['scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
+
+// Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
+// (ONSCOPE_MASTER set), so every other session's prompt pays no node start.
+test('the pane watch runs node only when ONSCOPE_MASTER is set', () => {
+  const h = handlers.find((x) => script(x) === 'skills/master/scripts/pane-watch.mjs');
+  assert.equal(h.async, undefined);
+  assert.equal(h.timeout, 5);
+  const args = h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
+  const bin = tempDir('onscope-fakenode-');
+  writeFileSync(join(bin, 'node'), '#!/bin/sh\necho ran "$@"\n', { mode: 0o755 });
+  const PATH = `${bin}:/usr/bin:/bin`;
+  const off = spawnSync('sh', args, { env: { PATH, HOME: tempDir() }, input: '{}', encoding: 'utf8' });
+  assert.equal(off.status, 0);
+  assert.equal(off.stdout, '');
+  const on = spawnSync('sh', args, { env: { PATH, HOME: tempDir(), ONSCOPE_MASTER: '/x' }, input: '{}', encoding: 'utf8' });
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(on.stdout.trim(), `ran ${join(ROOT, 'skills/master/scripts/pane-watch.mjs')}`);
 });
 
 test('the mods load from one hooks module that exists', () => {
