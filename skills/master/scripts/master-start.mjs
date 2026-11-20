@@ -119,6 +119,7 @@ try {
 const MASTER_ID = /^[A-Za-z0-9-]{8,64}$/;
 const HANDOFF_RECORD_MS = 10 * 60 * 1000; // how long a fresh restart's handoff record counts (handoffLine)
 let handoff = '';
+let nameNote = '';
 try {
   const D = dataDir();
   const argv = process.env.ONSCOPE_MASTER ? claudeArgv() : [];
@@ -133,6 +134,7 @@ try {
     writeJsonAtomic(file, { sessionId: input.session_id, at: new Date().toISOString() });
     if (typeof before === 'string' && before && before !== input.session_id) await handOver(before, input.session_id);
     handoff = await handoffLine(D, input.session_id);
+    nameNote = await nameLines(D, input.session_id);
   }
 } catch (err) {
   process.stderr.write(`onscope master-session: ${err.message}\n`);
@@ -147,6 +149,57 @@ async function handOver(from, to) {
   } catch (err) {
     process.stderr.write(`onscope master hand-over: ${err.message}\n`);
   }
+}
+// One live session holds the master's name (#445): workers report with SendMessage to "onscope-master", which is
+// refused while several live sessions carry it (seen with three: masters opened again in cmux workspaces, left idle
+// beside the new one). Claude Code has no way to rename another session, so the new master ends each older one,
+// with SIGTERM, and says so. Only an older master of this onscope: a live interactive session file named
+// onscope-master, not this session id nor a process this hook runs under (/clear keeps the process under a new id),
+// whose process still has the start time the file records (procStart; ps lstart read in UTC, as Claude Code writes
+// it), so a reused pid is never signalled, and whose command line's --settings file sets ONSCOPE_MASTER to this data
+// folder (the master settings, or cmux's copy of them). Older: started before this master's own claude (read as
+// restart.mjs masterProcess reads it), so two masters starting together never end each other, and nothing is ended
+// when this one's own process cannot be read. Not busy: a turn the owner may be in is never cut off. Any other
+// session with the name is left running and named.
+// The settings a command line names (`--settings <file>` or `--settings=<file>`), read as JSON. ps loses the quoting,
+// so a path with a space reads as several words: the shortest run of words from the flag on that is a settings file.
+function settingsOf(command) {
+  const m = /(?:^|\s)--settings(?:=|\s+)(\S.*)$/.exec(command);
+  const words = m ? m[1].split(' ') : [];
+  for (let n = 1; n <= words.length; n++) {
+    const s = readSettings(words.slice(0, n).join(' '));
+    if (s) return s;
+  }
+  return undefined;
+}
+async function nameLines(D, id) {
+  const { liveSessions } = await import('../../../scripts/lib/sessions.mjs');
+  const others = liveSessions(configDir()).filter((s) => s.kind === 'interactive' && s.name === 'onscope-master' && s.sessionId !== id);
+  if (!others.length) return '';
+  const { masterProcess } = await import('./restart.mjs');
+  const ps = (args) => spawnSync('ps', args, { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' }, timeout: 5000 }).stdout ?? '';
+  const words = (t) => String(t ?? '').trim().split(/\s+/).join(' ');
+  const me = masterProcess(ps);
+  const since = (t) => Date.parse(`${words(t)} GMT`);
+  const isMaster = (s) => {
+    const start = words(ps(['-o', 'lstart=', '-p', String(s.pid)]));
+    if (!start || start !== words(s.procStart) || !(since(start) < since(me?.start))) return false;
+    const env = settingsOf(ps(['-ww', '-o', 'command=', '-p', String(s.pid)]).trim())?.env;
+    return typeof env?.ONSCOPE_MASTER === 'string' && real(env.ONSCOPE_MASTER) === real(D);
+  };
+  const ended = [];
+  const left = [];
+  for (const s of others.filter((x) => x.pid !== me?.pid)) {
+    let gone = false;
+    try {
+      gone = s.status !== 'busy' && isMaster(s) && process.kill(s.pid, 'SIGTERM');
+    } catch {}
+    (gone ? ended : left).push(`${s.sessionId} (pid ${s.pid}, ${s.status ?? 'status unknown'})`);
+  }
+  return [
+    ended.length ? `Older master sessions that still carried the name onscope-master were ended (SIGTERM), so a worker's message to onscope-master now reaches only this one: ${ended.join(', ')}. Tell the owner in one line.` : '',
+    left.length ? `Also carrying the name onscope-master but not confirmed as an older master of this onscope, so left running: ${left.join(', ')}; until each is renamed (/rename in it) or quit, a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
+  ].filter(Boolean).join('\n');
 }
 // The handoff of a fresh restart (restart.mjs --self writes D/master-handoff.json just before it respawns the pane):
 // one line telling the new master where its note is, read once and removed. Only a record from another session,
@@ -190,6 +243,7 @@ try {
   if (process.env.ONSCOPE_MASTER) parts.push(masterPage(process.env.ONSCOPE_MASTER));
 } catch {}
 if (handoff) parts.push(handoff);
+if (nameNote) parts.push(nameNote);
 try {
   const note = masterNotes(input.cwd);
   if (note) parts.push(note);

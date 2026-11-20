@@ -230,3 +230,15 @@ test('without --self it restarts nothing and says what to do instead', () => {
   assert.match(named.stdout, /restarts only the master/);
   assert.equal(named.stderr, '');
 });
+
+// cmux's local-tmux server keeps the environment of the session that started it (show-environment -g, 2026-11-21):
+// another session's CLAUDECODE, CLAUDE_PID, ids and messaging socket, and a background session's job folder. The
+// respawned master clears them, never CLAUDE_CONFIG_DIR or a setting the owner may export.
+test('a respawn clears another session\'s Claude Code variables from tmux\'s environment, never the config folder', () => {
+  const cleared = ['CLAUDECODE', 'CLAUDE_PID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_JOB_DIR', 'ONSCOPE_CLAIM'];
+  const kept = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_EFFORT', 'CMUX_SOCKET_PATH'];
+  const { args } = selfRespawn(masterEnv(), ['claude'], [...cleared, ...kept], { old: OLD });
+  const unset = [...args.at(-1).matchAll(/-u ([A-Z0-9_]+)/g)].map((m) => m[1]);
+  for (const n of cleared) assert.ok(unset.includes(n), `${n} cleared`);
+  for (const n of kept) assert.ok(!unset.includes(n), `${n} kept`);
+});

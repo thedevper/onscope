@@ -26,6 +26,16 @@ if (mode.includes('denied')) {
   process.stderr.write('Error: ERROR: Access denied - only processes started inside cmux can connect\\n');
   process.exit(1);
 }
+// \`local-tmux list --json\`: bin/tmux.json as it is (no sessions when there is none); other local-tmux calls exit 0.
+// \`tmuxfail\`: every local-tmux call exits 1.
+if (argv[0] === 'local-tmux') {
+  if (mode.includes('tmuxfail')) {
+    process.stderr.write('Error: local-tmux is broken\\n');
+    process.exit(1);
+  }
+  if (argv[1] === 'list') process.stdout.write(fs.existsSync(__dirname + '/tmux.json') ? fs.readFileSync(__dirname + '/tmux.json', 'utf8') : '{"count":0,"sessions":[]}');
+  if (argv[1] !== 'start') process.exit(0);
+}
 const command = argv[argv.indexOf('--command') + 1];
 const name = command && / --name ([a-z0-9-]+)/.exec(command)?.[1];
 if (name && !mode.includes('silent')) {
@@ -4460,4 +4470,84 @@ test('tests of owned files outside --owns are named at the start and on --scope,
   assert.match(narrowed.stdout, /Tests of owned files not owned: tests\/app\/returns-tab\.spec\.tsx; widen/);
   const widened = run(s, ['--scope', 'ord-b', '--owns', 'src/app/orders/** tests/app/**']);
   assert.doesNotMatch(widened.stdout, /Tests of owned files not owned/);
+});
+
+// #444: the master opened in cmux's local-tmux, where restart.mjs --self can respawn it.
+const tmuxEntry = (s, e) => writeFileSync(join(s.bin, 'tmux.json'), JSON.stringify({ count: 1, sessions: [{ session_name: 'onscope-master', ...e }], socket_path: '/nowhere/server.sock' }));
+const openMaster = (s, extra = [], env = {}) => run(s, ['--master-settings', '--open', ...extra], { ONSCOPE_MASTER: '', ...env });
+
+test('--open --tmux starts the master detached in cmux local-tmux, in its folder, with the start line, then attaches it', () => {
+  const s = setup();
+  const res = openMaster(s, ['--tmux'], { CLAUDECODE: '1', CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/other.sock' });
+  assert.equal(res.code, 0, res.stderr);
+  const calls = s.calls();
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'start'], ['local-tmux', 'attach']]);
+  const st = calls[1];
+  assert.deepEqual([st[2], st[3], st[4], st[5], st.at(-1)], ['onscope-master', '--cwd', realpathSync(s.cwd), '--command', '--detached']);
+  const line = st[6];
+  assert.match(line, /^env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID /);
+  for (const n of ['CLAUDECODE', 'CLAUDE_CODE_MESSAGING_SOCKET']) assert.ok(line.includes(`-u ${n} `), `${n} cleared: ${line}`);
+  assert.ok(!line.includes('-u CMUX_SOCKET_PATH') && !line.includes('-u CLAUDE_CONFIG_DIR'), line);
+  assert.match(line, / PATH='[^']+' '\/[^']+\/claude' .*--settings '[^']+master-settings\.json' --name onscope-master$/);
+  assert.deepEqual(calls[2], ['local-tmux', 'attach', 'onscope-master', '--focus', 'true']);
+  assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
+  assert.match(res.stdout, /opened the master in the cmux local-tmux session "onscope-master" \(/);
+});
+
+test('--open without --tmux reuses a local-tmux master: a stale entry is closed and started again, a live one only attached', () => {
+  const stale = setup();
+  tmuxEntry(stale, { live: false, stale: true });
+  const r = openMaster(stale);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(stale.calls().map((c) => c.slice(0, 3)), [['local-tmux', 'list', '--json'], ['local-tmux', 'close', 'onscope-master'], ['local-tmux', 'start', 'onscope-master'], ['local-tmux', 'attach', 'onscope-master']]);
+  assert.match(r.stdout, /, after closing its stale entry/);
+  // Live, with the master in it (its session file names the tmux pane): only attached, never a second master.
+  const live = setup();
+  tmuxEntry(live, { live: true, cwd: live.cwd });
+  live.session(process.pid, { sessionId: 'live-master', name: 'onscope-master', tmux: 'onscope-master:@0.%0' });
+  const l = openMaster(live);
+  assert.equal(l.code, 0, l.stderr);
+  assert.deepEqual(live.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'attach']], 'never a second master');
+  assert.match(l.stdout, /attached \(the master runs in it; nothing new was started\)/);
+  // Live with only a shell left (the master quit after a restart.mjs --self respawn): closed and started again.
+  const shell = setup();
+  tmuxEntry(shell, { live: true });
+  shell.session(process.pid, { sessionId: 'elsewhere', name: 'onscope-master' });
+  const sh = openMaster(shell);
+  assert.equal(sh.code, 0, sh.stderr);
+  assert.deepEqual(shell.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'close'], ['local-tmux', 'start'], ['local-tmux', 'attach']]);
+  assert.match(sh.stdout, /after closing its session, which held no master/);
+  // Another folder's local-tmux master: never attached or closed; a workspace opens as before.
+  const other = setup();
+  tmuxEntry(other, { live: true, cwd: '/nowhere/other-master' });
+  const o = openMaster(other);
+  assert.equal(o.code, 0, o.stderr);
+  assert.deepEqual(other.calls().map((c) => c[0] === 'local-tmux' ? c.slice(0, 2).join(' ') : c[0]), ['local-tmux list', 'new-workspace']);
+  const ot = openMaster(other, ['--tmux']);
+  assert.match(ot.stdout, /note: cmux's local-tmux session onscope-master runs in \/nowhere\/other-master, not in this master folder/);
+  assert.ok(!other.calls().some((c) => ['close', 'start', 'attach'].includes(c[1])), 'nothing of it closed or attached');
+  // No local-tmux master: a new cmux workspace, as before.
+  const none = setup();
+  assert.equal(openMaster(none).code, 0);
+  assert.deepEqual(none.calls().map((c) => c[0]), ['local-tmux', 'new-workspace']);
+});
+
+test('--tmux that cmux cannot carry out opens nothing else and says why; --tmux goes only with --master-settings --open', () => {
+  const s = setup();
+  writeFileSync(join(s.bin, 'mode'), 'tmuxfail');
+  const res = openMaster(s, ['--tmux']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(!s.calls().some((c) => c[0] === 'new-workspace'));
+  assert.deepEqual(s.osaCalls(), []);
+  assert.match(res.stdout, /start the master in .* with: claude /);
+  assert.match(res.stdout, /note: cmux local-tmux list failed \(Error: local-tmux is broken\)/);
+  // A failing list without --tmux: the workspace, as before.
+  const plain = openMaster(s);
+  assert.equal(plain.code, 0);
+  assert.ok(s.calls().some((c) => c[0] === 'new-workspace'));
+  for (const args of [['--master-settings', '--tmux'], ['--tmux']]) {
+    const bad = run(s, args, { ONSCOPE_MASTER: '' });
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /--tmux goes with --master-settings --open/);
+  }
 });

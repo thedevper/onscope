@@ -55,7 +55,6 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } =
   } catch (err) {
     return { error: err.message };
   }
-  const clear = [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...[...Object.keys(env), ...tmuxNames].filter((n) => /^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH').sort()])];
   // `manual`, the line the owner types when tmux cannot respawn the pane, always resumes: no handoff record goes
   // with a line typed by hand, so a fresh session there would start with nothing of the old one.
   let line, manual;
@@ -63,7 +62,7 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } =
     noBackslash([cwd, shell, env.PATH ?? '']);
     // The master's own PATH, not the tmux server's (fixed when the server started, maybe without node): the
     // respawned master runs `node worker.mjs` and `node map.mjs` by bare name.
-    const start = (r) => `env ${clear.map((n) => `-u ${n}`).join(' ')} PATH=${quote(env.PATH ?? '')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: r })}`;
+    const start = (r) => `${envPrefix([...Object.keys(env), ...tmuxNames], env.PATH ?? '')} ${masterStartLine(file, [...modeFlags(argv), ...modelOf(argv)], { claude, resume: r })}`;
     [line, manual] = [start(resume ? sid : undefined), start(sid)];
   } catch (err) {
     return { error: err.message };
@@ -73,6 +72,21 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } =
   if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
   return { line, manual, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${end}; ${line}; exec ${quote(shell)} -l`] };
 }
+
+// The variables a line started in a tmux pane clears (`env -u`): the session ids, every CMUX_* but CMUX_SOCKET_PATH,
+// and what a Claude Code session sets for the processes it runs. The tmux server cmux's local-tmux runs keeps the
+// environment of the process that started it: read with show-environment -g on 2026-11-21, it carried another
+// session's CLAUDECODE, CLAUDE_PID, CLAUDE_CODE_SESSION_ID and CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN, so a master
+// started there took that session's messaging socket. A background session's CLAUDE_JOB_DIR (master-start.mjs drops
+// ONSCOPE_MASTER under it, so the master would not record itself) and a worker's claim token too. Never
+// CLAUDE_CONFIG_DIR or a setting the owner exports (CLAUDE_EFFORT stays: it may be the owner's).
+const SESSION_VARS = /^(?:CLAUDECODE|CLAUDE_PID|CLAUDE_JOB_DIR|ONSCOPE_CLAIM|CLAUDE_CODE_(?:SESSION_ATTENDED|ENTRYPOINT|EXECPATH|MESSAGING_[A-Z0-9_]+|CHILD_[A-Z0-9_]+))$/;
+export const clearNames = (names) => [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...names.filter((n) => (/^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH') || SESSION_VARS.test(n)).sort()])];
+// What a start line in tmux runs under: those variables cleared, and the given PATH (the starting session's, not the
+// tmux server's, fixed when the server started, maybe without node). `names` are the variables in play: this
+// process's and tmux's, read from show-environment's lines (NAME=value, or -NAME for one removed) by envNames.
+export const envPrefix = (names, path) => `env ${clearNames(names).map((n) => `-u ${n}`).join(' ')} PATH=${quote(path)}`;
+export const envNames = (text) => String(text ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean);
 
 // The step that ends the old master in the respawned pane, or '' when `old` is not a pid with a start time. Only
 // that process: the pid must still have the start time read before the respawn (ps lstart, words joined by one
@@ -188,7 +202,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   // ONSCOPE_TMUX is a test-only seam (a fake tmux); nothing else sets it.
   const tmux = (args) => spawnSync(process.env.ONSCOPE_TMUX || 'tmux', args, { encoding: 'utf8', timeout: 10000 });
   // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
-  const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => (tmux(['show-environment', ...a]).stdout ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean));
+  const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => envNames(tmux(['show-environment', ...a]).stdout));
   const fresh = !o['resume-same'];
   const master = masterProcess();
   const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master });

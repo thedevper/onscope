@@ -34,8 +34,10 @@
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
 //   node worker.mjs --trust <folder>    open a session in a registered repo not trusted yet, for its trust dialog
-//   node worker.mjs --master-settings [--open]   write D/master-settings.json and print how to start a master;
-//                                                --open also starts it (a new cmux workspace or Terminal window)
+//   node worker.mjs --master-settings [--open [--tmux]]   write D/master-settings.json and print how to start a
+//                                                master; --open also starts it (a new cmux workspace or Terminal
+//                                                window); --tmux, and --open alone when cmux has a local-tmux session
+//                                                onscope-master, in cmux's local-tmux, where restart.mjs --self works
 // Owner's model (2026-11-02): a worker is an ordinary Claude Code session in the repo's own folder, the
 // folder the map binds or broker.json registers. A start writes the brief to D/briefs/<name>.md, then
 // starts a new session there as a Claude Code background session (claude --bg, card D1-A, measured in
@@ -60,6 +62,7 @@ import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText,
 import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
+import { envNames, envPrefix } from './restart.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { branchOk } from '../../git/branch.mjs';
@@ -187,7 +190,7 @@ function openTerminal(name, cwd, line) {
     const r = go(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', 'true']);
     if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: '' };
     refusedByTimeout = r.error?.code === 'ETIMEDOUT';
-    refused = (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
+    refused = firstLine(r);
   }
   // Not after a cmux run cut off by its timeout: it may still open the workspace, and a window would run the line twice.
   if (refusedByTimeout) return { where: '', note: `cmux did not answer within ${Math.round(wait / 1000)} s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
@@ -199,13 +202,78 @@ function openTerminal(name, cwd, line) {
   return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
 }
 
+// The master in cmux's local-tmux (#444), where restart.mjs --self can respawn it: with --tmux, and by default when
+// cmux has a local-tmux session of the master's name in this master folder (cmux lists its cwd; the name is cmux's
+// alone, and another folder's master is never attached or closed). One that holds the master (a live session file
+// named onscope-master whose tmux pane is in it) is attached, never started again (a second master would carry the
+// name too, #445). One stale (left by a reboot), or live with no master in it (a shell left after the master quit:
+// restart.mjs --self respawns the pane as `…; <start line>; exec <shell> -l`), is closed first. Then the start line
+// runs there detached, in the master folder, and is attached in front. tmux runs it with its server's environment,
+// which keeps the session that started the server (restart.mjs clearNames): those variables are cleared and this
+// PATH is given, as restart.mjs --self does. The line is built before anything is closed, so a line that cannot be
+// built closes nothing. Returns { where, note }, where '' when it did not open; undefined when no such session exists
+// and --tmux was not given (the caller opens a workspace or a window as before).
+function openTmux(want) {
+  const miss = (note) => (want ? { where: '', note } : undefined);
+  let cmux = '';
+  try {
+    cmux = which('cmux');
+  } catch {
+    return miss('--tmux needs cmux on PATH (cmux local-tmux)');
+  }
+  // Without --tmux the list is only a look: a cmux that does not answer soon is passed by.
+  const go = (args, timeout = 15000) => spawnSync(cmux, ['local-tmux', ...args], { encoding: 'utf8', timeout });
+  const said = (r) => (firstLine(r) ? ` (${firstLine(r)})` : '');
+  const l = go(['list', '--json'], want ? 15000 : 5000);
+  let list;
+  try {
+    list = l.status === 0 ? JSON.parse(l.stdout) : undefined;
+  } catch {}
+  if (!list) return miss(`cmux local-tmux list failed${said(l)}`);
+  const entry = (Array.isArray(list.sessions) ? list.sessions : []).find((x) => x?.session_name === MASTER_NAME);
+  if (!entry && !want) return undefined;
+  if (entry && typeof entry.cwd === 'string' && !sameDir(entry.cwd, CWD)) return miss(`cmux's local-tmux session ${MASTER_NAME} runs in ${entry.cwd}, not in this master folder, so it was left as it is`);
+  const holds = entry?.live && liveSessions(CFG).some((x) => x.kind === 'interactive' && x.name === MASTER_NAME && String(x.tmux ?? '').startsWith(`${MASTER_NAME}:`));
+  const attach = () => {
+    const a = go(['attach', MASTER_NAME, '--focus', 'true']);
+    return a.status === 0 ? '' : `cmux could not attach it${said(a)}; open it in cmux with: cmux local-tmux attach ${MASTER_NAME}`;
+  };
+  if (holds) {
+    const note = attach();
+    return { where: note ? '' : `the cmux local-tmux session "${MASTER_NAME}", attached (the master runs in it; nothing new was started)`, note };
+  }
+  let line;
+  try {
+    const socket = typeof list.socket_path === 'string' && isAbsolute(list.socket_path) ? list.socket_path : '';
+    const server = socket ? spawnSync('tmux', ['-S', socket, 'show-environment', '-g'], { encoding: 'utf8', timeout: 10000 }).stdout : '';
+    const path = process.env.PATH ?? '';
+    noBackslash([path]);
+    line = `${envPrefix([...Object.keys(process.env), ...envNames(server)], path)} ${masterStartLine(settingsFile, callerMode(), { claude: which('claude') })}`;
+  } catch (err) {
+    return miss(`the start line for local-tmux could not be built: ${err.message}`);
+  }
+  if (entry) {
+    const c = go(['close', MASTER_NAME]);
+    if (c.status !== 0) return { where: '', note: `cmux could not close the local-tmux session ${MASTER_NAME}${said(c)}` };
+  }
+  const st = go(['start', MASTER_NAME, '--cwd', CWD, '--command', line, '--detached']);
+  if (st.status !== 0) return { where: '', note: `cmux local-tmux start failed${said(st)}` };
+  const note = attach();
+  const closed = !entry ? '' : entry.live ? ', after closing its session, which held no master' : ', after closing its stale entry';
+  return { where: `the cmux local-tmux session "${MASTER_NAME}" (${CWD})${closed}${note ? ', started detached' : ''}`, note };
+}
+// The first line of what a command said (stderr, else stdout, else its spawn error), cut to 200 characters.
+function firstLine(r) {
+  return (r.stderr || r.stdout || r.error?.message || '').trim().split('\n')[0].slice(0, 200);
+}
+
 let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -215,6 +283,7 @@ try {
 const { values: o, positionals } = parsed;
 const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
+if (o.tmux && !(o['master-settings'] && o.open)) fail('--tmux goes with --master-settings --open');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
 // Only --wake, --ask, --approve and --approved take words that are no option's value.
 if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
@@ -866,8 +935,10 @@ try {
   if (o['master-settings']) {
     writeShims(ROOT, SHIMS);
     writeJsonAtomic(settingsFile, masterSettings(CWD));
-    const opened = o.open ? openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())).where : '';
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+    const tm = o.open ? openTmux(o.tmux) : undefined;
+    const opened = (tm ?? (o.open && openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()))))?.where ?? '';
+    const note = tm?.note ? `note: ${tm.note}\n` : '';
+    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
