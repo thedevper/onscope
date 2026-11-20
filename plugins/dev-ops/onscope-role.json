@@ -13,7 +13,7 @@
     "v": 1,
     "questions": [
       "Rollback: is there a written, tested way back for this change (the previous artifact or plan, and the command), and are database changes backward compatible with the version still running?",
-      "Is there a health check and an alert on the user-facing symptom for what this change runs or ships, with a runbook link on every page?",
+      "Is there a health check and an alert on the user-facing symptom for what this change runs or ships, with a runbook link on every page? For a deploy, host move or cutover: was each server-side secret probed once on a route that uses it, and each route's status mix (4xx included) compared with before?",
       "For a user-facing change: is the SLO it affects named, and do its alerts burn on that SLO rather than on causes such as CPU?",
       "Are secrets kept out of the code, images, CI logs and app logs, read from a secret manager or OIDC at run time?",
       "Least privilege: does every job, role and token get only the permissions and resources it needs, with no wildcard left unexplained?",

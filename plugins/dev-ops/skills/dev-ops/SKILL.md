@@ -1,6 +1,6 @@
 ---
 name: dev-ops
-description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, canary and feature flags, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when reviewing a Terraform plan before apply, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, ดู terraform plan, เว็บล่ม, ตั้ง SLO, เขียน postmortem. Not for writing app features, UI or API endpoints.
+description: Build, ship, run and keep a service reliable - CI/CD pipelines, Dockerfiles and containers, Terraform/IaC, environments, config and secrets, deploys, rollback, host moves and cutovers, canary and feature flags, error sweeps by route and status, logs/metrics/traces and health checks, SLIs, SLOs, SLAs, error budgets and burn-rate alerts, on-call runbooks, incidents and postmortems, backup and restore, DR, capacity and cloud cost, least-privilege access. Use when writing or fixing a Dockerfile, a CI workflow or IaC, when reviewing a Terraform plan before apply, when CI or a deploy fails or needs setting up, or for uptime, alerts, an outage or a postmortem; ตั้ง CI, deploy ไม่ขึ้น, ดู terraform plan, เว็บล่ม, ตั้ง SLO, เขียน postmortem. Not for writing app features, UI or API endpoints.
 ---
 
 # dev-ops
@@ -19,8 +19,8 @@ Work freely on the repo, on CI, on local and preview environments, and on read-o
    | Task | Read |
    |---|---|
    | CI/CD, containers, IaC, environments and config, secrets, access and permissions | [references/delivery.md](references/delivery.md) |
-   | Deploy, rollback, blue-green, canary, feature flags, a deploy that fails | [references/release.md](references/release.md) |
-   | Logs, metrics, traces, health checks, dashboards | [references/observability.md](references/observability.md) |
+   | Deploy, rollback, a host move or cutover, blue-green, canary, feature flags, a deploy that fails | [references/release.md](references/release.md) |
+   | Logs, metrics, traces, health checks, dashboards, an error sweep ("any errors since the deploy?") | [references/observability.md](references/observability.md) |
    | SLIs, SLOs, SLAs, error budgets, alerts | [references/sre.md](references/sre.md) |
    | An outage now, on-call, runbooks, a postmortem | [references/incidents.md](references/incidents.md) |
    | Backup and restore, DR, capacity, cost | [references/resilience.md](references/resilience.md) |

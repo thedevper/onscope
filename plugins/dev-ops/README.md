@@ -12,8 +12,8 @@ It never deploys to production, changes live infrastructure or spends money with
 | Containers | Multi-stage, pinned, non-root images; image scanning |
 | IaC | Terraform or OpenTofu with remote locked state, `fmt`/`validate`/`plan` on every PR, `apply` only after your yes |
 | Environments, config, secrets | Config from the environment, secrets in a manager or OIDC, never in code or logs |
-| Release | Rolling, blue-green, canary and feature flags; a written rollback path; "the deploy fails" triage |
-| Observability | Structured logs, golden-signal metrics, OpenTelemetry traces, liveness/readiness/startup checks |
+| Release | Rolling, blue-green, canary and feature flags; a written rollback path; "the deploy fails" triage; a host move or cutover that probes each server-side secret once |
+| Observability | Structured logs, golden-signal metrics, OpenTelemetry traces, liveness/readiness/startup checks; an error sweep by route and status that counts 4xx on machine-to-machine routes and compares before and after a deploy |
 | SRE | SLIs, SLOs, SLAs, error budget policy, multi-window burn-rate alerts on symptoms |
 | Incidents | Incident lead, mitigate first, on-call, runbooks, blameless postmortems |
 | Resilience | 3-2-1-1-0 backups with tested restores, DR by RPO/RTO, capacity, cost |

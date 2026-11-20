@@ -74,7 +74,7 @@ Read this only to check why a practice in the other reference files says what it
 - **[R-access-6]** People and workloads use temporary credentials through roles; grant least privilege, narrow it with conditions, and regularly review and remove unused users, roles, permissions and credentials. — https://docs.aws.amazon.com/IAM/latest/UserGuide/best-practices.html (no date shown)
 - **[R-access-7]** Have an emergency (break-glass) access process, log its use and alert on it. — https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/sec_permissions_emergency_process.html (no date shown)
 
-## Observability (read 2026-11-17)
+## Observability (read 2026-11-17; R-obs-16 and R-obs-17 read 2026-11-21)
 - **[R-obs-1]** Idea from Google's *Site Reliability Engineering*, "Monitoring Distributed Systems": watch the four golden signals (latency, traffic, errors, saturation); page on symptoms, use causes for debugging; outside (black-box) checks catch what users see now. — https://sre.google/sre-book/monitoring-distributed-systems/ (no date shown)
 - **[R-obs-2]** Same chapter: a mean hides a slow tail, so count requests in latency buckets (a histogram). — same page
 - **[R-obs-3]** Never put unbounded values (user ids, emails) in metric labels; use base units such as seconds. — https://prometheus.io/docs/practices/naming/ (no date shown)
@@ -90,6 +90,8 @@ Read this only to check why a practice in the other reference files says what it
 - **[R-obs-13]** In the OpenTelemetry Collector, configuring a receiver, processor or exporter does not enable it: only components named in `service.pipelines` run. Processors run in the order listed; `otelcol validate --config=<file>` checks a config. — https://opentelemetry.io/docs/collector/configuration/ (2026-07-17)
 - **[R-obs-14]** Put `memory_limiter` first among a pipeline's processors so back-pressure reaches the receivers, and set `GOMEMLIMIT` to 80% of its hard limit. — https://github.com/open-telemetry/opentelemetry-collector/blob/main/processor/memorylimiterprocessor/README.md (no date shown)
 - **[R-obs-15]** Idea from kryptophonik/SRE-Skills `sre-expiry-audit` (MIT): list TLS certificates, domain registrations and secret rotation dates in 30, 14 and 7 day tiers, reading metadata only, never a secret value. — https://github.com/kryptophonik/SRE-Skills (no date shown)
+- **[R-obs-16]** HTTP span status: a server span with a 4xx status code MUST leave its status unset (a client span SHOULD set `Error`); only 5xx sets `Error` by default. Whether a status is an error depends on the context, and instrumentation with more context MAY set it more precisely. — https://opentelemetry.io/docs/specs/semconv/http/http-spans/ (no date shown)
+- **[R-obs-17]** RFC 9110 (June 2022): 401 Unauthorized means the request lacks valid authentication credentials for the target; 403 Forbidden means the server understood the request but refuses to fulfil it. — https://www.rfc-editor.org/rfc/rfc9110.html#name-401-unauthorized (no date shown)
 
 ## Release (read 2026-11-17)
 - **[R-release-1]** Idea from *The Site Reliability Workbook*, "Canarying Releases": a canary is a partial, time-limited deploy to a small part of production, judged against the rest (the control) before the rollout goes on. Small, self-contained releases are cheaper to roll back. — https://sre.google/workbook/canarying-releases/ (no date shown)

@@ -5,7 +5,7 @@ A deploy or rollback to production waits for the owner's yes (SKILL.md, the gate
 ## Before any deploy
 - **The rollback path is written down and tested**: the previous artifact (image digest, release tag) and the one command or button that brings it back. Rolling back is the default answer to a bad deploy; fix forward only when rollback is impossible or slower. [R-release-1] [R-incident-2]
 - **Database changes are backward compatible** with the version still running: expand (add) in one deploy, move the code, contract (remove) in a later one. A migration that cannot be undone is named as such to the owner. [R-release-3] [R-release-4]
-- **Health checks and alerts exist** for what the change touches, and someone watches them during the rollout. [R-release-1] [R-obs-10]
+- **Health checks and alerts exist** for what the change touches, and someone watches them during the rollout; the error sweep's before window (observability.md) is ready, to compare each route's status mix once the deploy is out. [R-release-1] [R-obs-10] [R-obs-16]
 - Deploy small changes often, at a time someone can watch, never into a freeze or just before the team is away. [R-release-2] [R-release-1]
 
 ## Strategies
@@ -20,6 +20,14 @@ Rows: rolling [R-release-12], blue-green [R-release-5], canary [R-release-6] [R-
 
 - **Canary gates are numbers**, not a feeling: error rate and latency of the canary against the baseline over the same window, with a stop rule set before the rollout (Argo Rollouts, Flagger, a cloud's traffic split). [R-release-1] [R-release-10] [R-release-11]
 - **Feature flags** have an owner and an expiry; remove a flag once it is fully on. The OpenFeature API (a CNCF incubating project since November 2023) keeps the code independent of the flag vendor. [R-release-7] [R-release-8] [R-release-9]
+
+## A host move or cutover
+Moving a service to a new host, platform, region or account sets every config value and secret again, and page loads exercise none of the server-to-server calls. List and probe before traffic moves and again right after; compare, keep and report after it: [R-config-1]
+- **List each server-side secret** the service reads (names only, from its env config or secret manager), the route or job that uses it, and the service that checks it. [R-config-1]
+- **Probe each secret once** on the new host: one harmless call on a route that uses it (a read, a dry run, a test-mode request, the receiving service's own auth check), and read the receiving service's status, not only ours. A 401 there says the secret is not valid; a 403 says the call was refused (a wrong key, or a policy such as an IP allowlist). A probe that would write live data, send a message or charge money is not harmless: it waits for the owner's yes. A probe with a test-mode key checks the code path only, never the live secret: that secret stays "not exercised" until a live probe or real traffic shows it working. [R-obs-17]
+- **Run the error sweep's before-and-after comparison** (observability.md) over the old and new hosts for at least a day after the move. [R-release-1] [R-obs-16]
+- **Keep the old host** and its rollback path until that comparison is clean. [R-release-1] [R-release-5]
+- **Report** each secret probed with its result, and name every secret not exercised, with why. [R-incident-8]
 
 ## A deploy that fails ("deploy ไม่ขึ้น")
 1. Read the failing step's log in full, from the first error, not the last line. [R-ci-3]
