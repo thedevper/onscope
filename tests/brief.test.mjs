@@ -46,16 +46,53 @@ test('a worker and the master never stop for a question that is no gate', () => 
   assert.match(rules, /Never end a turn waiting on the owner while there is work you can do/);
 });
 
-// #299: two workers with the same brief merged differently (one by gh pr merge, one by asking an [อนุมัติ]). One rule:
-// the master's go line is the merge yes; the worker merges locally and never asks again for it. #294: a request the
+// #299: two workers with the same brief merged differently (one by gh pr merge, one by asking an [อนุมัติ]). One yes:
+// the master's go line is the merge yes, and the worker never asks again for it (how it merges: #434 below). #294: a request the
 // broker let expire is asked again with its exact command, and never reported as done.
-test('the brief gives every worker one merge rule and a re-ask for an expired request', () => {
+test('the brief makes the go line every worker\'s merge yes and gives a re-ask for an expired request', () => {
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
-  assert.match(brief, /the master's go line, sent after the owner's or the master's merge decision, is the merge yes/);
-  assert.match(brief, /Merge locally as onscope's merge rule says .*never `gh pr merge`.*never raise an `\[อนุมัติ\]` for it/);
+  assert.match(brief, /on the master's go line, sent after the owner's or the master's merge decision: that go line is the merge yes/);
+  assert.match(brief, /never raise an `\[อนุมัติ\]` for it/);
   assert.match(brief, /denied with `No approval within … s` expired unanswered and nothing ran/);
   assert.match(brief, /`\[อนุมัติ\] run \\`<the exact command>\\` again\? Its request expired at <HH:MM> unanswered; nothing ran \[run it again \| not now\]`/);
-  assert.match(skill, /The go line is the merge yes for every worker alike: it merges locally by onscope's merge rule, never `gh pr merge`/);
+  assert.match(skill, /The go line is the merge yes for every worker alike/);
   assert.match(skill, /the owner's own merge order typed here within the hour/);
+});
+
+// #434: a product repo's owner rule said "merge commit through GitHub", and the go line sent onscope's rebase, squash
+// and force-push steps there; the worker rightly refused. The brief and the go line use the target repo's own merge
+// rule, onscope's squash-and-fast-forward only for onscope or a repo with no rule, and the brief says who merges.
+test('the brief and the go line merge by the target repo\'s own rule, and the brief names who merges', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  assert.match(brief, /Merge by the target repo's own merge rule \(the owner's CLAUDE\.md, a map fact on the repo, or the repo's own docs/);
+  for (const text of [brief, skill]) assert.match(text, /onscope's squash-and-fast-forward.* only for onscope itself or a repo with no merge rule of its own/);
+  assert.match(brief, /\*\*Who merges and how:\*\*/);
+  assert.match(brief, /never `gh pr merge`, `gh api …\/merge` or GitHub's merge button\) only for onscope itself/);
+  assert.match(brief, /A destination that says "PR, not merged" stops at the PR, and nobody merges it until the owner says merge/);
+  assert.match(brief, /Where it deploys, the merge is production: merge only on a go line that cites the owner's recorded yes or `FULL CONTROL <project>`/);
+  assert.match(skill, /The go line names the rule it merges by: the target repo's own merge rule/);
+  assert.match(skill, /it stays unmerged until the owner says merge/);
+  assert.doesNotMatch(skill, /you merge it, by that repo's rule/);
+  assert.doesNotMatch(brief, /\*\*One merge rule for every worker:\*\*/);
+  assert.doesNotMatch(skill, /it merges locally by onscope's merge rule, never `gh pr merge`/);
+});
+
+// #432: over five days about 260 workers loaded dev-backend 4 times, dev-ops 0 times, and no frontend PR got a qa-web
+// run, because the brief only listed skills. The brief names which role skill to load first by the repo and the files
+// the task owns, and the master picks --role the same way.
+test('the brief names the role skill to load first from the repo and the files the task owns', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  const line = brief.split('\n').find((l) => l.startsWith('**Skills to load first:**'));
+  assert.ok(line, 'the brief has a Skills to load first line');
+  for (const s of ['`dev-backend:dev-backend`', '`dev-web:dev-web` and `ux-ui:ux-ui`', '`dev-app:dev-app`', '`dev-ops:dev-ops`']) assert.ok(line.includes(s), s);
+  // A role worker keeps its own role's skills only (SKILL.md "never another role's"), and QA stays a separate worker.
+  assert.match(line, /a `Role:` or `Role that fits` line above names your skills: invoke only those/);
+  assert.match(line, /before your first edit/);
+  assert.match(line, /separate `qa-web:qa-web` worker the master starts before its review; never run it on your own change/);
+  assert.match(line, /Name each skill you invoked, or why none applied, in your report/);
+  assert.match(skill, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
+  assert.match(skill, /for a web frontend PR start a `--role qa-web` worker/);
 });

@@ -33,3 +33,15 @@ test('the master reports a worker message in one line with how many still wait, 
   assert.ok(line);
   assert.match(line, /Never repeat the whole pending list/);
 });
+
+// #433: "merging this PR does not deploy" was said of a repo whose push to main fires the live build. The master reads
+// the deploy triggers or quotes the map fact before saying either, and says it plainly in the merge question.
+test('the master reads a repo\'s deploy triggers or its map fact before saying a merge does or does not deploy', () => {
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  const line = skill.split('\n').find((l) => l.startsWith('- **Does a merge deploy:**'));
+  assert.ok(line, 'the master skill has a Does a merge deploy line');
+  assert.match(line, /`merge to main = live deploy`/);
+  assert.match(line, /no read, no claim/);
+  assert.match(line, /says plainly that merging deploys to live/);
+  assert.match(line, /or that a merge does not deploy/);
+});

@@ -82,3 +82,22 @@ test('the real rules.md marks exactly the lines the lens carries', () => {
   assert.equal(marked.length, FALLBACK.length, 'one marker per carried rule');
   for (const re of FALLBACK) assert.ok(marked.some((l) => re.test(l)), `marked: ${re}`);
 });
+
+const lens = (name) => read('agents/review-lens.md').split('\n').find((l) => new RegExp(`^\\d+\\. \\*\\*${name}\\*\\*`).test(l)) ?? '';
+
+// #433: the master told the owner a merge does not deploy where a push to main fires the live build. The lens reads
+// the repo's deploy triggers (or the map fact) before any claim about what a merge deploys.
+test('the ci-and-deploy lens reads the deploy triggers before a claim that a merge does or does not deploy', () => {
+  const l = lens('ci-and-deploy');
+  assert.match(l, /a claim that a merge does or does not deploy/);
+  assert.match(l, /merge to main = live deploy/);
+  assert.match(l, /a merge question for a repo that deploys on merge and does not say so is a finding/);
+});
+
+// #432: a finished task that never loaded the role skill its brief named is a finding of the role lens.
+test('the role lens counts a finished task that never loaded its required role skill', () => {
+  const l = lens('role');
+  assert.match(l, /never loaded the role skill its brief names first/);
+  assert.match(l, /docs or tests alone owe none/);
+  assert.match(l, /a tool_use entry with `"name":"Skill"` and that exact `input\.skill`; a text match elsewhere in the file \(a brief, a file it read\) is no load/);
+});
