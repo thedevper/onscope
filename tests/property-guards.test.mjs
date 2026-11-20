@@ -168,7 +168,8 @@ const TOKENS = [
   fc.tuple(an(8, 10, 'A-Z0-9'), an(8, 10, 'A-Z0-9'), an(24, 24)).map(([t, b, x]) => `https://hooks.slack.com/services/T${t}/B${b}/${x}`),
   fc.constantFrom('RSA ', 'EC ', 'OPENSSH ', '').map((k) => `-----BEGIN ${k}PRIVATE ${'KEY'}-----`),
   fc.tuple(an(8, 16), an(8, 16), an(8, 16)).map(([x, y, z]) => `ey${'J'}${x}.ey${'J'}${y}.${z}`),
-  fc.tuple(an(1, 8, 'a-z'), an(4, 12)).map(([u, w]) => `https://${u}:${w}@example.com/x`),
+  // A password equal to its user is a stand-in the scan passes on purpose (postgres:postgres), so no sample makes one (#398).
+  fc.tuple(an(1, 8, 'a-z'), an(4, 12)).filter(([u, w]) => u !== w).map(([u, w]) => `https://${u}:${w}@example.com/x`),
 ];
 const token = fc.oneof(...TOKENS);
 // Plain prose with no credential word, digit or symbol in it.

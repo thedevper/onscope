@@ -135,7 +135,34 @@ const sqlExpr = (line, m, sql) => {
   const after = line.slice(m.index + m[0].length);
   return PREFIX(m[2]) && (SQL_SET.test(before) || (sql && SQL_LINE_SET.test(before))) && SQL_JOIN.test(after) && !SQL_LITERAL.test(after) && sqlClosed(line, after);
 };
-const pwHit = (line, { test, sql }) => [...line.matchAll(PW_QUOTED)].some((m) => !isText(m[2]) && !placeholder(m[2], true, test) && !sqlExpr(line, m, sql) && !(test && LOWER.test(m[2]) && m[2].length <= 11));
+const pwValue = (v, test) => !isText(v) && !placeholder(v, true, test) && !(test && LOWER.test(v) && v.length <= 11);
+// A password set to a quoted literal of any length joined by || to more (SET password = 'x' || 'Xk9mQ2vL7pR4zT8w'):
+// a later literal that reads as a password, or a long digit run or mixed token before the host's string closes, is
+// the secret, though the first literal is too short to be one (#396). Functions, columns and binds ('x' || md5(…),
+// || $1) pass.
+const CAST = String.raw`(?:\s*::\s*[A-Za-z_]\w*(?:\([\d,\s]*\))?)*`;
+const PW_JOINED = new RegExp(`${PW_KEY}[:=]\\s*(["'])[^"'\\n]*\\1${CAST}\\s*\\|\\|(.*)$`, 'i');
+// Only the chain's own operands are read, each right after a ||: a WHERE, another column or a call's argument after it
+// is not the value (#396 review). A literal is '…' (E'…', N'…' too), "…" or $tag$…$tag$; a call or a bracket
+// (upper('…'), ('…')) is read as a chain of its own, up to its first comma (to_char(now(), 'YYYY-MM-DD') passes);
+// a column is passed over to the next operand; ::casts are skipped.
+// Sticky, read in place: a line of thousands of operands stays linear.
+const OPERAND = new RegExp(String.raw`\s*(?:(?:[EeNnBbXx]|[Uu]&)?'((?:[^'\n]|'')*)'|"([^"\n]*)"|\$(\w*)\$(.*?)\$\3\$|(\d+)(?![\w.(])|(?:[A-Za-z_][\w.]*)?\(((?:[^()\n]|\([^()\n]*\))*)\)|[A-Za-z_][\w.]*(?![\w.([]))${CAST}\s*`, 'y');
+const JOIN = /\|\|/y;
+const chainHit = (text, test) => {
+  for (let at = 0, m; text !== undefined; at = JOIN.lastIndex) {
+    OPERAND.lastIndex = at;
+    if (!(m = OPERAND.exec(text))) return false;
+    const end = OPERAND.lastIndex;
+    const v = m[1] ?? m[2] ?? m[4];
+    if (m[5] !== undefined ? SQL_VALUE.test(m[5]) : m[6] !== undefined ? chainHit(m[6], test) : v !== undefined && v.length >= 8 && pwValue(v, test)) return true;
+    JOIN.lastIndex = end;
+    if (!JOIN.test(text)) return false;
+  }
+  return false;
+};
+const joinHit = (line, test) => chainHit(PW_JOINED.exec(line)?.[2], test);
+const pwHit = (line, { test, sql }) => joinHit(line, test) || [...line.matchAll(PW_QUOTED)].some((m) => pwValue(m[2], test) && !sqlExpr(line, m, sql));
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
@@ -182,6 +209,23 @@ const BUILTIN = new Set(
   'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' '),
 );
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
+// --force as git reads it: any unambiguous prefix of the long option (git add --forc; #395).
+const FORCE = /^--f(?:o(?:r(?:ce?)?)?)?$/;
+// git update-index --add <path>…: stages the files named, ignored or not, so it reads as git add -f of them (#395).
+// Any other form (--cacheinfo, --index-info, --stdin, an expansion) stays blind.
+function indexAdds(args) {
+  const paths = [];
+  let add = false;
+  let ddash = false;
+  for (const a of args) {
+    if (a.dyn) return undefined;
+    if (ddash || !a.t.startsWith('-')) paths.push(a.t);
+    else if (a.t === '--') ddash = true;
+    else if (a.t === '--add') add = true;
+    else if (!/^(--replace|--remove|-q|--ignore-missing|--verbose)$/.test(a.t)) return undefined;
+  }
+  return add && paths.length ? paths : undefined;
+}
 // git steps that move neither HEAD nor a local branch or tag (a tag step is read on its own).
 const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe']);
 // Programs that move no ref either when they write no file (grep, tail after a push's pipe), and ln
@@ -380,8 +424,13 @@ export function gitActions(command, cwd) {
   let dirLost = false;
   const MOVES_REPO = /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|NAMESPACE)=/;
   let unsure = false;
-  // A hidden step scans ignored files too when the line forces anywhere (eval "git add -f .env").
-  const force = /(^|\s)(-[a-zA-Z]*f[a-zA-Z]*|--force)(\s|$)/.test(command);
+  // A hidden step scans ignored files too when the line forces anywhere (eval "git add -f .env"), a quoted
+  // alias body too (git config alias.ad "add -f"), and git takes any unambiguous prefix of --force (--forc, #395).
+  const flag = String.raw`(?:-[a-zA-Z]*f[a-zA-Z]*|${FORCE.source.slice(1, -1)})(?=[\s'";&|)]|$)`;
+  const force = new RegExp(String.raw`(?:^|[\s'"])${flag}`).test(command);
+  // Only a force that goes with an add (add -f, a quoted alias body "add -f", update-index --add) makes a sure commit
+  // read ignored files: rm -rf or push -f on the line adds nothing.
+  const addForce = new RegExp(String.raw`\badd\b[^;&|\n]*?[\s'"]${flag}|\bupdate-index\b[^;&|\n]*\s--add\b`).test(command);
   // Tags a git tag step on this line makes before a push sends them (#303): repo and name to the
   // commit, read when the line is. Only while every step so far leaves HEAD, branches and tags as
   // they were (STILL): after any other step tags is null, and a push of a tag not yet made scans every
@@ -480,7 +529,7 @@ export function gitActions(command, cwd) {
       // it cannot follow it stays a warning. args: the push's own words when they were read.
       const uncertain = (sure, args = []) => {
         const known = sure && !dirLost;
-        actions.push({ kind: 'any', ctx: known ? ctx : { dir, env: {} }, force, ...(known && { sure, added, args }) });
+        actions.push({ kind: 'any', ctx: known ? ctx : { dir, env: {} }, force, ...(known && { sure, added, args, addForce }) });
       };
       for (const n of boundNames(seg.w, runsBuilt)) built.add(n);
       // A wrapper flag the scan cannot read (env -S'-i' $X push) leaves an expansion after it free to be git (#334).
@@ -693,13 +742,14 @@ export function gitActions(command, cwd) {
         const one = !args.some((a) => a.dyn) && keys.length === 1 && /^[\w-]+\.(.+\.)?[\w-]+$/.test(keys[0].t) && args.every((a) => !a.t.startsWith('-') || /^(--global|--system|--local|--worktree|--includes|--no-includes|-z|--null|--bool|--int|--path|--type=\w+)$/.test(a.t));
         if (one || args.some((a) => /^(--get.*|--list|-l|get|list|--show-origin|--show-scope)$/.test(a.t))) still = true;
         else unsure = true;
-      } else if (sub === 'add' && !wt) {
-        let force = false;
-        const specs = [];
+      } else if ((sub === 'add' || (sub === 'update-index' && indexAdds(args))) && !wt) {
+        const index = sub === 'update-index';
+        let force = index;
+        const specs = index ? indexAdds(args) : [];
         let all = false;
-        for (const a of args) {
+        for (const a of index ? [] : args) {
           if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = true;
-          else if (/^(-f|--force)$/.test(a.t) || /^-[a-zA-Z]*f/.test(a.t)) force = true;
+          else if (FORCE.test(a.t) || /^-[a-zA-Z]*f/.test(a.t)) force = true;
           else if (/^(-A|--all|-u|--update)$/.test(a.t)) all = true;
           else if (!a.t.startsWith('-')) specs.push(a.t);
         }
@@ -791,8 +841,9 @@ export function findInDiff(text, { tests = false } = {}) {
 }
 
 // The commits a push sends: refspec sources, --all/--tags/--mirror, a mirror remote, else the
-// current branch. Anything it cannot resolve falls back to every branch and tag.
-function pushRevs(ctx, args, made = new Map()) {
+// current branch. Anything it cannot resolve falls back to every branch and tag. pushedTags gets the tag refs a
+// refspec names, whose own message (an annotated tag's) goes too (#395).
+function pushRevs(ctx, args, made = new Map(), pushedTags = []) {
   const revs = new Set();
   // The tags made earlier on the line in this repo, by name.
   const repo = made.size ? `${repoKey(ctx)}\0` : '';
@@ -828,8 +879,11 @@ function pushRevs(ctx, args, made = new Map()) {
       continue;
     }
     const sha = src.includes('*') ? '' : git(ctx, ['rev-parse', '--verify', '-q', `${src}^{commit}`], [0, 1]).text.trim();
-    if (sha) revs.add(sha);
-    else if (!shas) wide = true;
+    if (sha) {
+      revs.add(sha);
+      const full = git(ctx, ['rev-parse', '--symbolic-full-name', src], [0, 128]).text.trim();
+      if (full.startsWith('refs/tags/')) pushedTags.push(full);
+    } else if (!shas) wide = true;
   }
   if (!specs.length && !del && !revs.has('--branches') && !revs.has('--all')) {
     const configured = git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.push$`], [0, 1]).text.trim();
@@ -846,16 +900,27 @@ function pushRevs(ctx, args, made = new Map()) {
   return [...revs];
 }
 
-// What the pushed remote already has: its remote-tracking refs. A remote it cannot name, or one this
-// clone never fetched (or a URL), falls back to every remote's refs. A mirror's refs alone never
-// count: a commit pushed to an internal mirror first is still scanned when it goes to GitHub.
+// What the pushed remote already has: its remote-tracking refs. A push whose target it cannot read (--repo, a push
+// option, an expansion) excludes every remote's refs. A remote this clone never fetched, or a URL no configured
+// remote has, holds nothing it can see, so nothing is excluded: a commit already on origin is still read when it
+// goes to a second remote (#395). The first push there reads the history it sends; git push then records it in
+// that remote's refs. A mirror's refs alone never count: a commit pushed to an internal mirror first is still
+// scanned when it goes to GitHub.
 function targetHas(ctx, args) {
   const every = ['--remotes'];
   if (args.some((a) => a.dyn || /^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t))) return every;
   // No remote named: git's own pick (pushRemote, pushDefault, the branch's remote, origin).
   const head = () => git(ctx, ['symbolic-ref', '-q', 'HEAD'], [0, 1]).text.trim();
-  const name = args.find((a) => !a.t.startsWith('-'))?.t || git(ctx, ['for-each-ref', '--format=%(push:remotename)', head() || 'refs/heads/-']).text.trim() || 'origin';
-  if (git(ctx, ['config', '--get', `remote.${name}.url`], [0, 1, 2]).status !== 0) return every;
+  const named = args.find((a) => !a.t.startsWith('-'))?.t;
+  let name = named || git(ctx, ['for-each-ref', '--format=%(push:remotename)', head() || 'refs/heads/-']).text.trim() || 'origin';
+  if (git(ctx, ['config', '--get', `remote.${name}.url`], [0, 1, 2]).status !== 0) {
+    // git's own pick that names no configured remote (no origin, a hidden step's push): it cannot tell, so every remote's.
+    if (!named) return every;
+    // A URL: the one configured remote with that URL, if there is exactly one.
+    const same = git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.url$`], [0, 1]).text.split('\n').map((l) => /^remote\.(.+)\.url (.*)$/.exec(l)).filter((m) => m?.[2] === name);
+    if (same.length !== 1) return [];
+    name = same[0][1];
+  }
   // --glob=refs/remotes/<name>/*, the * crossing slashes; a name with glob characters (only a hand-written
   // config has one) could match other remotes. A remote named <name>/x (a mirror) keeps its refs under
   // refs/remotes/<name>/x/: those are excluded (git 2.56 applies --exclude to --glob, not to --remotes=<pattern>).
@@ -863,7 +928,21 @@ function targetHas(ctx, args) {
   const nested = git(ctx, ['remote']).text.split('\n').filter((r) => r.startsWith(`${name}/`));
   const refs = git(ctx, ['for-each-ref', '--format=%(refname)', `refs/remotes/${name}/`]).text.split('\n');
   const own = refs.some((r) => r && !nested.some((o) => r.startsWith(`refs/remotes/${o}/`)));
-  return own ? [...nested.map((o) => `--exclude=refs/remotes/${o}/*`), `--glob=refs/remotes/${name}/*`] : every;
+  return own ? [...nested.map((o) => `--exclude=refs/remotes/${o}/*`), `--glob=refs/remotes/${name}/*`] : [];
+}
+
+// An annotated tag's message leaves with the tag, and git log reads only commits (#395). Every pushed tag is read,
+// with no way to tell which ones the remote has already: a tag holds no remote-tracking ref.
+function tagMessages(ctx, refs, found) {
+  if (!refs.length) return false;
+  const out = git(ctx, ['for-each-ref', '--format=%(objecttype)%00%(refname:short)%00%(contents)%01', ...refs]);
+  for (const rec of out.text.split('\x01\n')) {
+    const [type, name, text] = rec.split('\0');
+    if (type !== 'tag' || !text) continue;
+    const lines = text.split('\n');
+    if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message of tag ${name}`);
+  }
+  return out.tooLarge;
 }
 
 function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
@@ -901,7 +980,9 @@ function scan(action) {
   const unscannable = [];
   let tooLarge = false;
   if (action.kind === 'push') {
-    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags);
+    const pushedTags = [];
+    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags);
+    tooLarge ||= tagMessages(ctx, revs.some((r) => r === '--tags' || r === '--all') ? ['refs/tags/'] : pushedTags, found);
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...targetHas(ctx, action.args)]));
   }
   // A commit in a worktree the line adds commits what its start and the steps there brought in (a
@@ -926,7 +1007,9 @@ function scan(action) {
 // What a sure upload could send, read as the plain step: a commit's staged and unstaged changes,
 // plus untracked files an add earlier on the line takes; a push's commits as pushRevs reads its own
 // words (none read: what a plain git push sends).
-const sureScope = (a) => (a.sure === 'commit' ? { kind: 'commit', ctx: a.ctx, all: true, paths: [], files: [], added: a.added } : { kind: 'push', ctx: a.ctx, args: a.args });
+// On a line that forces an add, a step it could not read may have added an ignored file with force (git config
+// alias.ad "add -f" && git ad .env && git commit; #395): the commit reads ignored files too.
+const sureScope = (a) => (a.sure === 'commit' ? { kind: 'commit', ctx: a.ctx, all: true, paths: [], files: [], added: a.addForce ? new Map([...a.added, [repoKey(a.ctx), { force: true, specs: null }]]) : a.added } : { kind: 'push', ctx: a.ctx, args: a.args });
 // A git step the line hides from the reading (kind any) runs; the scan reads what it can (owner, 2026-11-19: "could
 // not be read with certainty" asked ~490 times on a user Mac, all safe). A literal git commit or push scans what it
 // could send; any other hidden step scans what a git add -A and a commit would send (it may hide the add too). Its

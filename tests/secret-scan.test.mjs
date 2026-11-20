@@ -626,9 +626,9 @@ test('git push scans the commits the pushed remote lacks, even when a mirror alr
   // Once the pushed remote has the commit, it is not scanned again.
   git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   assert.doesNotMatch(scan('git push origin main').reason, /secret scan/, 'origin has it');
-  // A remote this clone never fetched (or a URL) stays as conservative as before: --not every remote.
+  // A remote this clone never fetched holds none of it as far as this clone can see: what origin has is read again (#395).
   git(repo, 'remote', 'add', 'fresh', 'https://example.invalid/x.git');
-  assert.doesNotMatch(scan('git push fresh main').reason, /secret scan/, 'never fetched: as before');
+  assert.match(scan('git push fresh main').reason, /deploy\.sh:1/, 'never fetched: origin\'s commits go there too');
 });
 
 // #303: a tag the line makes before pushing it does not exist yet when the line is read.
@@ -831,5 +831,118 @@ test('an env word split by an expansion after its =, and a quoted =, are no assi
   // A value read earlier on the line has no blank, so it does not split.
   for (const cmd of [`X=1; env A=$X git push`, `env A="$X" git push`, `X=1 git push`]) {
     assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind).filter((k) => k !== 'other'), ['push'], cmd);
+  }
+});
+
+// #395: git routes that stage an ignored file or send a secret by a way the commit and push scan did not read.
+test('update-index --add, an abbreviated --force and a forcing alias take an ignored file; a look-alike that adds none passes', () => {
+  const ignored = () => {
+    const s = sandbox();
+    writeFileSync(join(s.repo, '.gitignore'), '.env\n');
+    git(s.repo, 'add', '.gitignore');
+    git(s.repo, 'commit', '-q', '-m', 'ignore');
+    writeFileSync(join(s.repo, '.env'), `AWS_ACCESS_KEY_ID=${AWS}\n`);
+    return s;
+  };
+  for (const cmd of ['git update-index --add .env && git commit -m x', 'git update-index --add -- .env && git commit -m x', 'git add --forc .env && git commit -m x', 'git add --fo .env && git commit -m x',
+    'git config alias.ad "add -f" && git ad .env && git commit -m x', "git config alias.ad 'add --forc' && git ad .env && git commit -m x"]) {
+    const res = ignored().scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /\.env:1/, cmd);
+  }
+  for (const body of ['add -f', 'add --forc']) {
+    const s = ignored();
+    git(s.repo, 'config', 'alias.ad', body);
+    asks(s.scan('git ad .env && git commit -m x'), body);
+  }
+  // Look-alikes: update-index of another file, an add that does not force, an alias without force.
+  const s = ignored();
+  writeFileSync(join(s.repo, 'notes.txt'), 'hello\n');
+  git(s.repo, 'config', 'alias.ad', 'add');
+  for (const cmd of ['git update-index --add notes.txt && git commit -m x', 'git add --dry-run . && git commit -m x', 'git add . && git commit -m x', 'git ad . && git commit -m x']) {
+    assert.equal(s.scan(cmd).stdout, '', cmd);
+  }
+  // A force that goes with no add (rm -rf, push -f) beside a step it cannot read does not take the ignored file.
+  for (const cmd of ['rm -rf dist && git config user.name bot && git commit -m x', 'git config user.name bot && git commit -m x && git push -f']) {
+    assert.doesNotMatch(s.scan(cmd).reason, /\.env/, cmd);
+  }
+});
+
+test('a pushed annotated tag\'s message is scanned; a clean or lightweight tag is not a finding', () => {
+  const { repo, scan } = pushed();
+  git(repo, 'tag', '-a', 'v1', '-m', `release ${AWS}`);
+  for (const cmd of ['git push origin v1', 'git push origin refs/tags/v1', 'git push --tags origin', 'git push --follow-tags origin main', 'git push --mirror origin']) {
+    const res = scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /the message of tag v1/, cmd);
+  }
+  git(repo, 'tag', '-d', 'v1');
+  git(repo, 'tag', '-a', 'v2', '-m', 'release two');
+  git(repo, 'tag', 'v3');
+  for (const cmd of ['git push origin v2', 'git push origin v3', 'git push --tags origin']) assert.doesNotMatch(scan(cmd).reason, /secret scan/, cmd);
+});
+
+test('a pushed notes ref is scanned; a clean note passes', () => {
+  const { repo, scan } = pushed();
+  git(repo, 'notes', 'add', '-m', 'reviewed');
+  assert.doesNotMatch(scan('git push origin refs/notes/commits').reason, /secret scan/, 'a clean note');
+  git(repo, 'notes', 'add', '-f', '-m', `key ${AWS}`);
+  asks(scan('git push origin refs/notes/commits'), 'a note with a key');
+});
+
+test('commits origin has are scanned again when they go to a second remote; once it has them they pass', () => {
+  const { home, repo, scan, stage } = pushed();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'deploy');
+  git(repo, 'push', '-q', 'origin', 'main');
+  assert.doesNotMatch(scan('git push origin main').reason, /secret scan/, 'origin has it');
+  const fork = join(home, 'fork.git');
+  git(home, 'init', '-q', '--bare', fork);
+  git(repo, 'remote', 'add', 'fork', fork);
+  for (const cmd of ['git push fork main', 'git push --mirror fork', `git push ${fork} main`]) {
+    const res = scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /deploy\.sh:1/, cmd);
+  }
+  // The origin URL itself reads as origin.
+  assert.doesNotMatch(scan(`git push ${join(home, 'remote.git')} main`).reason, /secret scan/, 'origin by its URL');
+  // A URL no configured remote has knows nothing of what it holds: the commits are read again.
+  const bare = join(home, 'bare.git');
+  git(home, 'init', '-q', '--bare', bare);
+  assert.match(scan(`git push ${bare} main`).reason, /deploy\.sh:1/, 'a URL no remote has');
+  git(repo, 'push', '-q', 'fork', 'main');
+  assert.doesNotMatch(scan('git push fork main').reason, /secret scan/, 'the fork has it now');
+  // A push that names no target, where git's pick is no configured remote, still leaves out what every remote has.
+  git(repo, 'remote', 'rename', 'origin', 'upstream');
+  git(repo, 'remote', 'remove', 'fork');
+  git(repo, 'checkout', '-q', '-b', 'topic');
+  assert.doesNotMatch(scan('git push').reason, /deploy\.sh/, 'no target named, no origin');
+});
+
+// #396: a password joined by || to a later literal secret or a long number.
+test('a password joined by || to a later literal secret or a long number is caught; functions, binds and short literals pass', () => {
+  const pw = 'pass' + 'word';
+  const at = (file, line) => findInDiff(diffOf([line], file), { tests: true });
+  for (const [file, line] of [['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 9182736455463728;`],
+    ['x/repo.go', 'db.Exec(`UPDATE u SET ' + pw + " = 'x' || 'Xk9mQ2vL7pR4zT8w'`)"], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(a) || 'Xk9mQ2vL7pR4zT8w';`],
+    ['x/app.js', `const ${pw} = '' || 'Xk9mQ2vL7pR4zT8w'`],
+    // Calls with quoted arguments, casts, brackets, E'…' and $$…$$ in the chain (#396 review).
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5('a') || 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'a'::text || 9182736455463728;`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || upper('Xk9mQ2vL7pR4zT8w');`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || ('Xk9mQ2vL7pR4zT8w');`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || E'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || $$Xk9mQ2vL7pR4zT8w$$;`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || $t$Xk9mQ2vL7pR4zT8w$t$::text;`]]) {
+    assert.deepEqual(at(file, line), [`${file}:1`], `missed ${line}`);
+    assert.deepEqual(findInDiff(diffOf([line], file)), [`${file}:1`], `egress missed ${line}`);
+  }
+  for (const [file, line] of [['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text);`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'ab';`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || gen_random_uuid(), name = 'Bo';`], ['x/repo.go', 'db.Exec(`UPDATE u SET ' + pw + " = 'x' || $1`, pw)"],
+    ['x/app.js', `db.query("UPDATE u SET ${pw} = 'x' || $1 WHERE a = 'b'", [id])`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5('a'), name = 'Bob Smith';`],
+    // What follows the chain is not its value: a WHERE, another column, a lookup by a quoted name.
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text) WHERE email = 'alice@corp.io';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text), updated_at = '2024-01-01 00:00:00';`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text) WHERE id = 12345678;`], ['x/app.js', `const ${pw} = '' || process.env['DATABASE_PASSWORD'];`],
+    ['x/app.js', `const ${pw} = '' || cfg.dbPassword2;`], ['x/app.rb', `${pw} = '' || ENV['DB_PASSWORD_PROD']`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x'::text || md5(now()::text) WHERE note = 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || :new_pass;`],
+    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || to_char(now(), 'YYYY-MM-DD');`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'Ab12';`]]) {
+    assert.deepEqual(at(file, line), [], `caught ${line}`);
   }
 });

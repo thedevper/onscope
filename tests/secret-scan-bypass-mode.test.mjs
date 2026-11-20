@@ -103,6 +103,19 @@ test('bypassPermissions: a sure commit or push does not deny on a credential it 
   assert.equal(run(s, `git --frob commit -m AKIA${'X'.repeat(16)}`, s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
+// #395: an ignored file forced in by an alias made on the same line, an abbreviated --force or update-index --add
+// is committed by the sure commit after it, so its credential is a deny, not a warning.
+test('bypassPermissions: an ignored file forced in by an alias, --forc or update-index --add is denied', () => {
+  const s = sandbox();
+  writeFileSync(join(s.repo, '.gitignore'), '.env\n');
+  git(s.repo, 'add', '.gitignore');
+  git(s.repo, 'commit', '-q', '-m', 'ignore');
+  writeFileSync(join(s.repo, '.env'), `KEY=AKIA${'Z'.repeat(16)}\n`);
+  for (const cmd of ['git config alias.ad "add -f" && git ad .env && git commit -m x', 'git add --forc .env && git commit -m x', 'git update-index --add .env && git commit -m x']) {
+    assert.equal(run(s, cmd, s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny', cmd);
+  }
+});
+
 // #355: a worker's deny said "the owner can approve this once", and the owner's yes in the worker's pane was read
 // by nothing, so the retry was denied again. The owner's allow recorded by the master (approvals.jsonl, by owner)
 // for a question naming the deny's scan id lets one retry through; a worker's own text never does.
