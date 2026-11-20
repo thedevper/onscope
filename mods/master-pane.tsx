@@ -227,11 +227,31 @@ const drawnSig = new Map<string, string>() // item id -> its last logged look, s
 
 // The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
 // no worker claim is set. Any other session draws no card and reads no queue.
-async function masterData($: EngineInterface): Promise<string | undefined> {
+// It rests only on the env, fixed for the session, so it is worked out once per module copy and again after a
+// session.start: each env read is an engine call, and a poll tick used to make 7 of them (#411).
+let masterAt: Promise<string | undefined> | undefined
+function masterData($: EngineInterface): Promise<string | undefined> {
+  return (masterAt ??= masterDataNow($).catch(err => ((masterAt = undefined), Promise.reject(err))))
+}
+async function masterDataNow($: EngineInterface): Promise<string | undefined> {
   const D = await dataDir($)
   const master = absDir(await $.env.get('ONSCOPE_MASTER'))
   const claim = await $.env.get('ONSCOPE_CLAIM')
   return D && master === D && !claim ? D : undefined
+}
+
+// A file the poll reads every second is read and parsed again only when the folder's listing shows its mtime or
+// size changed (#411); the threads have their own such cache (lib/threads.ts), with the same trade: a rewrite of the
+// same size within the file system's mtime step is seen at the next change. Without a listing entry (the listing
+// failed, or it does not name the file) the file is read as before, and the cache is left for the next listed poll.
+type Listed = Awaited<ReturnType<EngineInterface['fs']['list']>>[number]
+const parsedAt = new Map<string, { mtimeMs: number; size: number; value: unknown }>()
+const unchanged = (path: string, e: Listed | undefined) => {
+  const had = e && parsedAt.get(path)
+  return had && had.mtimeMs === e.mtimeMs && had.size === e.size ? had : undefined
+}
+const keepParsed = (path: string, e: Listed | undefined, value: unknown) => {
+  if (e) parsedAt.set(path, { mtimeMs: e.mtimeMs, size: e.size, value })
 }
 
 async function readCards($: EngineInterface, D: string, clones: Map<string, string | undefined>, now: number): Promise<Card[]> {
@@ -243,25 +263,38 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
       cards.push({ stem, error: 'คำขอไม่ใช่ไฟล์ธรรมดา' })
       continue
     }
-    const text = await $.fs.read(`${D}/queue/${e.name}`).catch(() => undefined)
-    if (typeof text !== 'string') {
-      cards.push({ stem, error: 'อ่านไฟล์คำขอไม่ได้' })
-      continue
+    // A request whose mtime and size the listing shows unchanged is not read or parsed again (#411).
+    const path = `${D}/queue/${e.name}`
+    let req = unchanged(path, e)?.value as ReturnType<typeof parseRequest> | undefined
+    if (!req) {
+      const text = await $.fs.read(path).catch(() => undefined)
+      if (typeof text !== 'string') {
+        cards.push({ stem, error: 'อ่านไฟล์คำขอไม่ได้' })
+        continue
+      }
+      keepParsed(path, e, (req = parseRequest(stem, text)))
     }
-    const req = parseRequest(stem, text)
     if (typeof req === 'string') cards.push({ stem, error: `แสดงคำขอไม่ได้: ${req}` })
     else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`)), expired: req.expiresMs <= now })
   }
   return cards
 }
 
-async function readWorkers($: EngineInterface, D: string): Promise<Worker[] | string> {
+// listed: workers.json's entry in this poll's listing of D, so an unchanged registry is not read again (#411).
+async function readWorkers($: EngineInterface, D: string, listed?: Listed): Promise<Worker[] | string> {
   const path = `${D}/workers.json`
+  const had = unchanged(path, listed)
+  if (had) return had.value as Worker[] | string
   // Only a file that is not there is an empty registry: one that cannot be read is a problem, so
   // nothing is pruned on its account.
   const text = await $.fs.read(path).catch(async () => ((await $.fs.exists(path).catch(() => true)) ? null : undefined))
   if (text === undefined) return []
   if (text === null) return 'อ่าน workers.json ไม่ได้'
+  const reg = parseWorkers(text)
+  keepParsed(path, listed, reg)
+  return reg
+}
+function parseWorkers(text: string): Worker[] | string {
   try {
     const reg = JSON.parse(text) as { workers?: unknown }
     if (!Array.isArray(reg.workers)) return 'workers.json เสียรูป'
@@ -446,8 +479,7 @@ function prStale($: EngineInterface, q: Question, now: number): string | undefin
   return look?.state === 'MERGED' ? `PR #${pr.n} merge แล้ว` : look?.state === 'CLOSED' ? `PR #${pr.n} ปิดไปแล้ว (ไม่ได้ merge)` : undefined
 }
 // Marks each closed question whose answer looks already given (q.stale, with why); the marks, for the redraw signature.
-async function markStale($: EngineInterface, qs: Question[]): Promise<string> {
-  const now = await $.clock.now()
+async function markStale($: EngineInterface, qs: Question[], now: number): Promise<string> {
   for (const q of qs) if (closedAsk(q)) q.stale = (await decisionAfter($, q)) ?? prStale($, q, now)
   const threads = new Set(qs.map(q => q.thread)), sessions = new Set(qs.map(q => q.session))
   for (const k of decisionDays.keys()) if (!threads.has(k)) decisionDays.delete(k)
@@ -575,7 +607,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
   await markGone($, questions)
-  await markStale($, questions)
+  await markStale($, questions, now)
   const found = liveAgents(list, live.list)
   const agents = list.map(w => found.get(w.name))
   // The live session, and the registry's too when it changed: the worker's journal and edits span both. Stopped since
@@ -583,7 +615,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const sessions = list.map((w, i) => [...new Set([agents[i]?.sessionId, w.session, agents[i] ? undefined : lastLive(lastLiveIds, w)].filter((s): s is string => Boolean(s)))])
   const latest = await Promise.all(sessions.map(async ss => (await Promise.all(ss.map(s => latestOf($, D, s)))).reduce((a, b) => (b.at > a.at ? b : a), { at: 0, say: '' })))
   await loadLimitWoken($)
-  const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i])))
+  const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i], now)))
   const rows = list.map((w, i): Row => {
     const agent = agents[i]
     const thread = threadOf(w)
@@ -634,11 +666,11 @@ const lastLiveIds: Moved = new Map()
 const LAST_LIVE_KEY = 'masterPaneLastLive'
 // Each worker's live session in this listing, its last live id remembered (and kept, when it changed). Only from a
 // good listing: a failed one would forget every remembered live id.
-async function liveFound<T extends Agent>($: EngineInterface, reg: Worker[], listing: { list: T[]; error?: unknown }) {
+async function liveFound<T extends Agent>($: EngineInterface, reg: Worker[], listing: { list: T[]; error?: unknown }, now: number, listed?: Listed | null) {
   const found = liveAgents(reg, listing.list)
   if (listing.error) return found
   if (remember(lastLiveIds, reg, found)) await keepAnswers($)
-  await writeLastLive($)
+  await writeLastLive($, now, listed)
   return found
 }
 // The same pairs in D/last-live.json, for worker.mjs --wake (docs/formats.md): the store is the pane's alone. Written
@@ -647,15 +679,20 @@ async function liveFound<T extends Agent>($: EngineInterface, reg: Worker[], lis
 // each taking the pairs when its turn comes: two overlapping ones could otherwise land older pairs last.
 let lastLiveWrite = Promise.resolve()
 let lastLiveFailedAt = -Infinity
-function writeLastLive($: EngineInterface) {
+// listed: the file's entry in this poll's listing of D; an unchanged file is not read again (#411). null: the listing
+// shows no such file, which only this pane writes, so it is not read either.
+function writeLastLive($: EngineInterface, now: number, listed?: Listed | null) {
   return (lastLiveWrite = lastLiveWrite.then(async () => {
     const D = await masterData($)
-    const now = await $.clock.now()
     if (!D || now - lastLiveFailedAt < 60_000) return
     const path = `${D}/last-live.json`
     const text = JSON.stringify([...lastLiveIds])
-    const had = await $.fs.read(path).catch(() => undefined)
+    const known = listed ? unchanged(path, listed) : undefined
+    const had = listed === null ? undefined : known ? (known.value as string) : await $.fs.read(path).catch(() => undefined)
+    if (listed !== null && !known && had !== undefined) keepParsed(path, listed, had)
     if (had === text || (had === undefined && !lastLiveIds.size)) return // no file is no pair: none written for nothing
+    // What this write puts there is newer than any listing taken before it: the next poll reads it again.
+    parsedAt.delete(path)
     await replacePrivate($, path, text).catch(err => ((lastLiveFailedAt = now), note($, 'lastlive.write', { error: String(err).slice(0, 200) })))
   }).catch(() => undefined))
 }
@@ -799,10 +836,11 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
   await try_({ by: 'registry', found: listed ?? (typeof reg === 'string' ? reg : null) })
   if (!listed) await try_({ by: 'loose', found: loose.get(worker) ?? null })
   const looked = listed ?? loose.get(worker)
-  const listing = await readAgents($, await $.clock.now())
+  const at = await $.clock.now()
+  const listing = await readAgents($, at)
   const list = listing.list
   await loadAnswers($)
-  const agent = listed && typeof reg !== 'string' ? (await liveFound($, reg, listing)).get(worker) : looked ? list.find(a => a.sessionId === looked) : undefined
+  const agent = listed && typeof reg !== 'string' ? (await liveFound($, reg, listing, at)).get(worker) : looked ? list.find(a => a.sessionId === looked) : undefined
   // Not listed: a bound worker resumed under a new id and stopped since is woken at the last live id seen.
   // Only from a good listing: one that failed says nothing of where it runs (the owner may have resumed the registry id).
   const remembered = !agent && entry && !listing.error ? lastLive(lastLiveIds, entry) : undefined
@@ -1344,6 +1382,7 @@ const lookGap = (misses: number) => Math.min(LOOK_MAX_MS, STUCK_MS * 2 ** misses
 let looking: Promise<boolean> | undefined
 const lookForAnswers = ($: EngineInterface): Promise<boolean> => (looking ??= lookNow($).finally(() => (looking = undefined)))
 async function lookNow($: EngineInterface): Promise<boolean> {
+  if (!ANSWERS.sent.size) return false // nothing sent to look for: no clock read on a quiet poll (#411)
   const now = await $.clock.now()
   let changed = false
   // What is due. Each worker's tail is read once, all at the same time.
@@ -2194,8 +2233,7 @@ const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, no
 const limitLabel = (s: LimitStop, k: LimitWake) =>
   `⏸ หยุดที่ usage limit · ${!s.resetAt ? 'อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง' : `รีเซ็ต ${clock(s.resetAt)}`}${k === 'auto' ? ' จะปลุกเองหลังรีเซ็ต' : k === 'woken' ? ' · ปลุกแล้วหลังรีเซ็ต' : k === 'manual' ? `${s.resetAt ? ' ·' : ''} กด ตอบ เพื่อสั่งให้ทำต่อ` : ''}`
 // fresh: read now, whenever it was last read (right before a wake: the owner may have resumed it since).
-async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, fresh = false): Promise<LimitStop | undefined> {
-  const now = await $.clock.now()
+async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, now: number, fresh = false): Promise<LimitStop | undefined> {
   // Keyed by the session read: a worker that moved to a new session is never answered from the old one's stop.
   const session = agent?.sessionId ?? w.session ?? undefined
   const id = session ?? w.name
@@ -2216,18 +2254,17 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
 }
 async function limitStalls($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, status: string | undefined, now: number) {
   await loadLimitWoken($)
-  const stop = await limitOf($, D, w, agent)
+  const stop = await limitOf($, D, w, agent, now)
   return Boolean(stop && limitHoldsStall(w, stop, status, now))
 }
 // A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
-async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[]) {
+async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[], now: number) {
   await loadLimitWoken($)
-  const now = await $.clock.now()
   for (const w of list) {
     const status = threads.find(t => w.thread && t.id === w.thread)?.status
     if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
     const agent = found.get(w.name)
-    const stop = await limitOf($, D, w, agent)
+    const stop = await limitOf($, D, w, agent, now)
     if (!stop) limitTried.delete(w.name)
     if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS) continue
     const key = `${w.session}\n${stop.resetAt}`
@@ -2244,7 +2281,7 @@ async function limitPass($: EngineInterface, D: string, list: Worker[], found: M
 async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitStop & { resetAt: number }, key: string, tried: { misses: number } | undefined, now: number) {
   const { where: at, agent } = await findWorker($, w.name)
   // The same stop still ends its transcript, read now: one resumed since gets no wake.
-  const still = await limitOf($, D, w, agent, true)
+  const still = await limitOf($, D, w, agent, await $.clock.now(), true)
   const later = () => {
     // Tried again later, each time twice as long after (RECHECK_MS first, LIMIT_RETRY_MAX_MS at most).
     const misses = (tried?.misses ?? 0) + 1
@@ -2293,7 +2330,7 @@ async function tick($: EngineInterface) {
       aliveAt = now
       await note($, 'poll.alive', { ms: POLL_MS })
     }
-    await tickNow($, () => { if (gen !== tickGen) throw SUPERSEDED })
+    await tickNow($, () => { if (gen !== tickGen) throw SUPERSEDED }, now)
     pollTroubled = false
     if (lastError.skipped) void noteNow($, 'poll.error', { message: lastError.message, skipped: lastError.skipped })
     lastError = NO_ERROR
@@ -2332,12 +2369,21 @@ const errText = (err: unknown) => (err instanceof Error ? `${err.name}: ${err.me
 
 // `current` throws SUPERSEDED once a newer tick took over (the stuck one resumed): called after each long read, so a
 // tick never writes answers, toasts or the status from reads made minutes before.
-async function tickNow($: EngineInterface, current: () => void = () => undefined) {
+// `now` is the tick's one clock read, used for every age and TTL the tick compares: each read is an engine call, and
+// a quiet tick used to make 12 of them (#411). A tick that was stuck and resumes compares against its start, so an
+// age reads short and a stall shows a poll later, never early; `current()` still stops its writes.
+async function tickNow($: EngineInterface, current: () => void, now: number) {
   const D = await masterData($)
   if (!D) return
   await loadAnswers($) // before any prune or write: a write before the load would drop what the store holds
   let listed = true
-  const entries = await $.fs.list(`${D}/queue`).catch(() => ((listed = false), []))
+  // D's own listing gives workers.json's and last-live.json's mtime and size, so neither is read when unchanged (#411).
+  const [entries, top] = await Promise.all([
+    $.fs.list(`${D}/queue`).catch(() => ((listed = false), [])),
+    $.fs.list(D).catch(() => undefined),
+  ])
+  // Only a plain file's entry is trusted; any other kind (a link) is read as before.
+  const inD = (name: string) => { const e = top?.find(x => x.name === name); return e?.kind === 'file' && !e.isLink ? e : undefined }
   const files = entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.'))
   const stems = new Set(files.map(e => e.name.slice(0, -5)))
   // A stem whose files are gone is forgotten: decided, armed and toasted hold only the live queue.
@@ -2347,10 +2393,12 @@ async function tickNow($: EngineInterface, current: () => void = () => undefined
     for (const k of [...decided.keys()]) if (!stems.has(k)) decided.delete(k)
     for (const k of [...armed.keys()]) if (!stems.has(k.slice(0, k.indexOf(' ')))) armed.delete(k)
     for (const k of [...toastedRequests]) if (!stems.has(k)) toastedRequests.delete(k)
+    const queue = `${D}/queue/`
+    for (const k of [...parsedAt.keys()]) if (k.startsWith(queue) && !stems.has(k.slice(queue.length, -5))) parsedAt.delete(k)
   }
-  const live = await readAgents($, await $.clock.now())
+  const live = await readAgents($, now)
   // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
-  const reg = await readWorkers($, D)
+  const reg = await readWorkers($, D, inD('workers.json'))
   // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean. The STATUS and
   // report taker reads this registry (registry).
   // A registry that cannot be read says nothing about who left, so it prunes nothing.
@@ -2381,14 +2429,13 @@ async function tickNow($: EngineInterface, current: () => void = () => undefined
   const { questions: qs, hidden } = openQuestions(list, threads, live.list)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
-  const found = typeof reg !== 'string' ? await liveFound($, reg, live) : liveAgents(list, live.list)
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.filter(q => !q.review).map(q => q.worker)))
+  const found = typeof reg !== 'string' ? await liveFound($, reg, live, now, top && (top.some(e => e.name === 'last-live.json') ? inD('last-live.json') : null)) : liveAgents(list, live.list)
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), now, new Set(qs.filter(q => !q.review).map(q => q.worker)))
   current()
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
     let gone = pruneAnswers(qs)
-    const now = await $.clock.now()
     const warned = new Map(reg.flatMap(w => {
       const t = threads.find(t => w.thread && t.id === w.thread)
       return [
@@ -2443,7 +2490,7 @@ async function tickNow($: EngineInterface, current: () => void = () => undefined
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
-  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads)
+  if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads, now)
   current()
   // A worker counts while one of its gates is open: not answered, or answered and not yet seen. Per question, not per
   // worker (master review of #260, ตัดสินเอง): one answered gate no longer hides its worker's other open gate. A
@@ -2451,9 +2498,8 @@ async function tickNow($: EngineInterface, current: () => void = () => undefined
   const seen = (q: Question) => { const s = answered.get(keyOf(q)); return s !== undefined && s.seen !== false }
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
   const asking = list.filter(w => shownQs.some(q => q.worker === w.name && !q.review && !seen(q))).length
-  const clock = await $.clock.now()
   current()
-  const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
+  const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), now) !== undefined).length
   const open = [...stems].filter(k => !decided.has(k) && !dropped(`req\n${k}`, 0)).length
   // A worker whose thread turns done or ✅ is toasted once; the workers already done at load are not.
   if (typeof reg !== 'string' && threadsComplete) {
@@ -2481,7 +2527,7 @@ async function tickNow($: EngineInterface, current: () => void = () => undefined
   // A closed question's session turning gone (GONE_POLLS missed, its process ended) redraws too: that is when its
   // เปิดกลับมา shows. The ps behind it runs once per good listing, and only for such a session.
   const gone = await markGone($, qs)
-  const stale = await markStale($, qs)
+  const stale = await markStale($, qs, now)
   current()
   const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
@@ -2591,6 +2637,9 @@ async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: st
 export const register: Register = on => {
   // Matched on isInteractive: the band holds the module's one unmatched session.start hook.
   on('session.start', { isInteractive: true }, async ($, e, next) => {
+    // Before the hooks next() runs, so none of them gets the last session's data dir or files.
+    masterAt = undefined
+    parsedAt.clear()
     const started = await next(e)
     await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
     const D = await masterData($)

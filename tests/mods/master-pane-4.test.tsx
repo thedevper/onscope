@@ -1482,3 +1482,32 @@ test('a thread a worker opens under a moved session id asks as that worker, list
   expect(w.store.get('masterPaneLastLive')).toEqual([['worker-3', ['sess-w3', MOVED]]])
   expect(await asks()).toBe(true)
 })
+
+// #411: a quiet poll tick made about 25 engine calls (12 clock reads, 7 env reads, workers.json and last-live.json
+// read again), each costly under load, so the tests that advance the clock over many ticks ran out of time. A quiet
+// tick now reads the clock and env once each, and a file the data folder's listing shows unchanged is not read.
+test('a quiet poll tick stays cheap in engine calls', async ($, on) => {
+  const counts: Record<string, number> = {}
+  const read: string[] = []
+  let counting = false
+  const counted = ((ch: string, h: (...a: unknown[]) => unknown) =>
+    on(ch as never, ((...a: unknown[]) => {
+      if (counting) {
+        counts[ch] = (counts[ch] ?? 0) + 1
+        if (ch === 'fs.read') read.push(String((a[1] as { path?: string } | undefined)?.path).replace(/^.*\//, ''))
+      }
+      return h(...a)
+    }) as never)) as unknown as typeof on
+  const w = world(counted, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...asking(ASK_PUSH), ...request() })
+  await $.session.start(START)
+  for (let i = 0; i < 5; i++) await w.clock.advance(1_000)
+  counting = true
+  const N = 20
+  for (let i = 0; i < N; i++) await w.clock.advance(1_000)
+  counting = false
+  const total = Object.values(counts).reduce((a, b) => a + b, 0)
+  expect(total).toBeLessThanOrEqual(12 * N)
+  expect(counts['clock.now'] ?? 0).toBeLessThanOrEqual(2 * N)
+  expect(counts['env.get'] ?? 0).toBeLessThanOrEqual(N)
+  expect(read.filter(f => f === 'workers.json' || f === 'last-live.json')).toEqual([])
+})
