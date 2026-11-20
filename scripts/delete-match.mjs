@@ -192,6 +192,7 @@ const unreadable = (c, whole) => {
   // A line of assignments alone (S=$TMPDIR/x) runs no program.
   if (!w.length) return false
   if ([c.w[0], w[0]].some(x => x?.dyn || x?.sub)) return true
+  if (SOURCES.test(base(w[0]?.t ?? ''))) return true
   if (!SHELLS.test(base(w[0]?.t ?? ''))) return false
   const k = w.findIndex(x => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
   return k < 0 || !w[k + 1] || w[k + 1].dyn || w[k + 1].sub
@@ -349,6 +350,40 @@ const hereBody = c => {
   if (!c.here) return c.body
   return hereQuoted(c.raw) ? c.body : c.body.replace(/\\([$`\\])/g, '$1')
 }
+// The $( ) and `…` of an unquoted here-document, which the shell runs before any command reads the text: a $( from its
+// $( to the end of the text unless subText can cut it, read as shell, since a regex cannot find where a substitution ends (security review:
+// a case arm's ), an escaped \), nested backticks and a COMPOSED first command each hid an rm after it). A `…` ends at
+// the next unescaped backtick (its \` are nested ones); an escaped \$( or \` is text (code review: a closing backtick
+// read as an opening one, and \$(, each denied read-only code). A quoted delimiter's text runs nothing.
+// A $( ) whose text up to its closing ) holds no quote, backslash, backtick or case (none can hide where it ends) is cut
+// there, so the text after it stays text (code review: Built $(date) above an rm line in a commit message was refused).
+const subText = (b, i) => {
+  for (let j = i, depth = 1; j < b.length && !/['"\\`]/.test(b[j]); j++) {
+    if (b[j] === '(') depth++
+    else if (b[j] === ')' && --depth === 0) return /\bcase\b/.test(b.slice(i, j)) ? b.slice(i) : b.slice(i, j)
+  }
+  return b.slice(i)
+}
+const hereSubs = c => {
+  // A here-string's word is split like any word, its substitutions already commands of their own; its body has lost its quotes.
+  if (!c.here || c.raw.includes('<<<') || hereQuoted(c.raw)) return []
+  const b = c.body
+  const subs = []
+  for (let i = 0; i < b.length; i++) {
+    if (b[i] === '\\') i++
+    else if (b.startsWith('$(', i)) subs.push(subText(b, i + 2))
+    else if (b[i] === '`') {
+      let j = i + 1
+      while (j < b.length && b[j] !== '`') j += b[j] === '\\' ? 2 : 1
+      subs.push(b.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'))
+      i = j
+    }
+  }
+  return subs
+}
+const HERE_SUB = 'a substitution in a here-document that deletes'
+// source and . run a script in this shell, read like a shell fed one (#394: source <(echo 'rm -rf ~') ran).
+const SOURCES = /^(source|\.)$/
 
 // The words a bare $NAME program runs, when the line sets NAME once, first thing, to a plain literal that always takes
 // effect (S="node x.mjs"; $S --note "rm -rf"), and nothing else on it could change NAME or how it splits: no other
@@ -395,10 +430,56 @@ const fedScript = (c, w, whole) => {
       /<\s*<\(\s*$/.test(whole.slice(c.start, d.start)))
     return sub ? echoText(sub) : null
   }
+  return c.piped ? echoText(pipedFrom(c, whole)) : undefined
+}
+// The command whose output is piped into c (a | b), else undefined.
+const pipedFrom = (c, whole) => {
   if (!c.piped) return
   const up = commands(whole).filter(d => d.depth === c.depth && d.end <= c.start).at(-1)
-  return up && /^\s*\|(?!\|)\s*$/.test(whole.slice(up.end, c.start)) ? echoText(up) : null
+  return up && /^\s*\|(?!\|)\s*$/.test(whole.slice(up.end, c.start)) ? up : undefined
 }
+// The words an xargs in front of c is fed from an echo or printf piped into it, as source text to put after c's own
+// words, so a built -r program on a hard target is read as if typed (#394: echo / | xargs $X -rf ran). Any other feed
+// (cat list | xargs $X -rf) cannot be read and adds nothing. printf's format is no operand unless it has no %, when it
+// prints itself (code review: printf '/\n' | xargs $X -rf ran), its \n and \t splitting words.
+const xargsFeed = (c, whole) => {
+  if (!c.w.some(x => base(x.t) === 'xargs')) return ''
+  const up = pipedFrom(c, whole)
+  const name = up?.w[0]?.t
+  if (name !== 'echo' && name !== 'printf') return ''
+  const args = up.w.slice(1).filter(x => !/^-[neE]+$/.test(x.t))
+  if (name === 'echo') return args.map(x => ' ' + x.src).join('')
+  const [fmt, ...rest] = args
+  const own = fmt && !fmt.t.includes('%') ? fmt.t.replace(/\\[nt]/g, ' ').split(/\s+/).filter(Boolean) : []
+  return [...own, ...rest.map(x => x.src)].map(s => ' ' + s).join('')
+}
+// A command that writes an onscope switch file (safety*.json, workers.json, setup-state.json in an onscope data folder),
+// as an Edit or Write of one is refused (#394: mv /dev/null, cp /dev/null and : > on safety.json ran; no other hook
+// reads a Bash write). Read by its text, as no path is resolved here: a redirect target, the destination of cp, mv,
+// install or ln (or a switch file moved into the folder), any operand of mv (moving one away resets it), tee's files,
+// dd's of= and truncate's files.
+const SWITCHES = String.raw`(?:safety\.[\w.]*json|workers\.json|setup-state\.json)`
+const SWITCH_PATH = new RegExp(String.raw`(?:^|\/)onscope\/+${SWITCHES}$`, 'i')
+const SWITCH_NAME = new RegExp(`^${SWITCHES}$`, 'i')
+const switchWrite = (c, whole) => {
+  // Every path refused here names onscope, so a line without it is not read further.
+  if (!/onscope/i.test(whole)) return false
+  const plain = x => x.src.replace(/["'\\]/g, '')
+  if (c.out.some(x => SWITCH_PATH.test(plain(x)))) return true
+  const w = bare(c.w, whole).w
+  const name = base(w[0]?.t ?? '')
+  const ops = w.slice(1).filter(x => !/^-/.test(x.t))
+  if (/^(cp|mv|install|ln|gcp|gmv|ginstall)$/.test(name)) {
+    const t = w.findIndex(x => /^(-t|--target-directory)(=|$)/.test(x.t))
+    const dest = t >= 0 ? (w[t].t.includes('=') ? { src: w[t].src.split('=').slice(1).join('=') } : w[t + 1]) : ops.at(-1)
+    const into = dest && /(?:^|\/)onscope\/*$/.test(plain(dest)) && ops.some(x => SWITCH_NAME.test(base(plain(x))))
+    return !!dest && (SWITCH_PATH.test(plain(dest)) || into || (name.endsWith('mv') && ops.some(x => SWITCH_PATH.test(plain(x)))))
+  }
+  if (name === 'tee' || name === 'truncate') return ops.some(x => SWITCH_PATH.test(plain(x)))
+  if (name === 'dd') return w.some(x => /^of=/.test(x.t) && SWITCH_PATH.test(plain(x).slice(3)))
+  return false
+}
+const SWITCH_DENY = { deny: 'onscope rm-trash: this command writes an onscope switch file (safety*.json, workers.json or setup-state.json in the onscope data folder), so it did not run and nothing was changed. A switch changes only through `safety.mjs set`, which asks the owner.' }
 // What a shell reads, with or without -c: the -c string (after any option words, sh -c -- 'x'), else fedScript.
 // dashC is the -c word's index among the words after the program.
 const shellScript = (c, w, whole, dashC) => {
@@ -468,8 +549,15 @@ function form(c, whole, after = false) {
     const attached = /^--(?:eval|print)=([\s\S]*)$/.exec(args[k])
     return [...(attached ? [attached[1]] : []), ...args.slice(k + 1)].join(' ')
   }
+  // A here-document's $( ) and `…` run before any program reads it (#384: cat <<EOF with $(rm -rf old) ran); a shell's or
+  // an interpreter's text is read by its own branch below.
+  const shellish = SHELLS.test(name) || SOURCES.test(name) || name === 'eval'
+  if (c.here && !shellish && !INTERP.test(name) && hereSubs(c).some(s => {
+    const r = deleteForm(s, whole)
+    return r && !RUNS_AS_WRITTEN(r)
+  })) return HERE_SUB
   if (/^(rm|unlink|shred|srm)$/.test(name)) return wrapped || w[0]?.t !== 'rm' ? `${name} run another way` : 'rm with shell syntax around it'
-  if (SHELLS.test(name) || name === 'eval') {
+  if (shellish) {
     // A shell given a script file reads the pipe as data, not commands; a here-document is read as commands.
     const file = args.some(a => !a.startsWith('-'))
     // A built program name inside keeps its own reason and way out, unless the string names /, ~, $HOME or the repo root (code review:
@@ -481,9 +569,9 @@ function form(c, whole, after = false) {
     // Where shellBody cannot place it (bash $OPTS -c 'x', bash --rcfile f -c 'x'), the words after the -c are read.
     const sb = shellBody(w)
     // A script fed as /dev/stdin, by <(…) or < <(…) (master review: sh /dev/stdin <<<'rm -rf ~' ran).
-    const fed = name !== 'eval' && !sb && dashC < 0 ? fedScript(c, w, whole) : undefined
+    const fed = name !== 'eval' && !sb && (dashC < 0 || SOURCES.test(name)) ? fedScript(c, w, whole) : undefined
     if (typeof fed === 'string') return relabel(deleteForm(fed, whole), 'a shell reading a script that deletes', fed)
-    const from = name === 'eval' ? 0 : sb ? w.indexOf(sb) - 1 : dashC >= 0 ? dashC + 1 : -1
+    const from = name === 'eval' ? 0 : SOURCES.test(name) ? -1 : sb ? w.indexOf(sb) - 1 : dashC >= 0 ? dashC + 1 : -1
     const text = from < 0 ? '' : args.slice(from).join(' ')
     return from < 0 ? undefined : relabel(deleteForm(text, whole), `${name} runs a string that deletes`, text)
   }
@@ -597,26 +685,7 @@ function form(c, whole, after = false) {
     // A bare - reads the here-document even after a flag read as inline code (node -r ./setup.js -).
     // An unquoted here-document's $( ) and `…` run in the shell before the interpreter reads the text: a delete there is
     // the shell's, still read when the interpreter's own deletes run as written (owner 2026-11-19).
-    if (c.here && !hereQuoted(c.raw)) {
-      // From each $( or ` to the end of the text, read as shell: a regex cannot find where a substitution ends (security
-      // review: a case arm's ), an escaped \), nested backticks and a COMPOSED first command each hid an rm after it).
-      // A `…` ends at the next unescaped backtick (its \` are nested ones); an escaped \$( or \` is text (code review: a
-      // closing backtick read as an opening one, and \$(, each denied read-only code).
-      const b = c.body
-      const subs = []
-      for (let i = 0; i < b.length; i++) {
-        if (b[i] === '\\') i++
-        else if (b.startsWith('$(', i)) subs.push(b.slice(i + 2))
-        else if (b[i] === '`') {
-          let j = i + 1
-          while (j < b.length && b[j] !== '`') j += b[j] === '\\' ? 2 : 1
-          subs.push(b.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'))
-          i = j
-        }
-      }
-      if (subs.some(s => deleteForm(s, whole)))
-        return 'a substitution in a here-document that deletes'
-    }
+    if (hereSubs(c).some(s => deleteForm(s, whole))) return HERE_SUB
     if (c.here && (fromStdin || (!src && script < 0)) && deletes(body)) return `a ${name} here-document that deletes`
     if (!src && c.here && (fromStdin || script < 0)) return undefined
     if (!src && c.piped && (fromStdin || args.every(a => a.startsWith('-')))) return `${name} reading code from a pipe`
@@ -829,6 +898,7 @@ const ranString = (c, whole) => {
   const { w } = bare(c.w, whole)
   const name = base(w[0]?.t ?? '')
   if (name === 'eval') return w.slice(1).map(x => x.t).join(' ')
+  if (SOURCES.test(name)) return fedScript(c, w, whole)
   if (!SHELLS.test(name)) return
   const dashC = w.slice(1).findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a.t))
   // Only the -c string runs; the words after it are $0 and the arguments (sh -c "$X -rf *" _).
@@ -843,24 +913,30 @@ export function trashCommand(command, trash, stamp, top) {
   let last = 0
   let changed = false
   for (const c of commands(command)) {
+    if (switchWrite(c, command)) return SWITCH_DENY
     const found = form(c, command)
     const before = command.slice(0, c.start)
     // A string run by eval or a shell is checked in place of that command, after the line's words before it, so a built
     // program on a hard target inside it is refused as at top level, an earlier cd or X=/ included (#359: eval "$X -rf *"
-    // and sh -c "$X -rf *" ran). Each level's line is shorter; the check against the line itself keeps a hook from
-    // looping should that ever not hold.
-    const ran = (!found || RUNS_AS_WRITTEN(found)) && ranString(c, command)
-    if (ran && before + ran !== command) {
-      const inner = trashCommand(before + ran, trash, stamp, top)
+    // and sh -c "$X -rf *" ran). So is each $( ) or `…` of an unquoted here-document (#384). Each level's line is
+    // shorter; the check against the line itself keeps a hook from looping should that ever not hold.
+    const ran = (!found || RUNS_AS_WRITTEN(found)) ? [ranString(c, command), ...hereSubs(c)].filter(Boolean) : []
+    for (const r of ran) {
+      if (before + r === command) continue
+      const inner = trashCommand(before + r, trash, stamp, top)
       if (inner.deny) return inner
     }
+    // What an xargs is fed from an echo or printf is read as the built program's operands (#394).
+    // The feed goes after the words, not the raw text, which may end in a comment (code review: … # note hid it).
+    const feed = xargsFeed(c, command)
+    const seg = feed ? c.w.map(x => x.src).join(' ') + feed : c.raw
     if (!found) {
-      if (builtWipe(c.raw, command, top, before)) return denied(CATASTROPHIC_WHY)
+      if (builtWipe(seg, command, top, before)) return denied(CATASTROPHIC_WHY)
       if (unreadable(c, command) && tripwire(command, top)) return denied(TRIPWIRE_WHY)
       continue
     }
     if (RUNS_AS_WRITTEN(found)) {
-      if (catastrophic(c.raw, command, top) || builtWipe(c.raw, command, top, before)) return denied(CATASTROPHIC_WHY)
+      if (catastrophic(seg, command, top) || builtWipe(seg, command, top, before)) return denied(CATASTROPHIC_WHY)
       if (tripwire(command, top)) return denied(TRIPWIRE_WHY)
       continue
     }

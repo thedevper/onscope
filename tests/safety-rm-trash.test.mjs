@@ -832,3 +832,42 @@ test('a built -r on a hard target is refused inside loops, if, groups, functions
     'time $X -rf build', 'cd /w/repo && eval "$X -rf build"', 'X=/w/a; eval "$S -rf $X"', 'bash -c "$X -rf build" bash',
   ]) assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
 });
+
+// #394, the rest (on main after #399): a built -r program fed its target by xargs from a pipe, a script that source or .
+// reads from <(…), and a write to a switch file by mv, cp, a redirect or another file writer each ran as written; no
+// other hook stops a Bash write to a switch file (the mod guards only Edit, Write and NotebookEdit).
+test('xargs feeding / to a built -r program, source of a script that deletes, and a switch-file write are refused', () => {
+  const R = 'r' + 'm';
+  const SW = 'safety' + '.json';
+  for (const cmd of ['echo / | xargs $X -rf', 'echo ~ | xargs $X -rf', 'printf "%s\\n" "$HOME" | xargs -n1 $X -rf', 'echo /w/repo | xargs $X -rf',
+    "printf '/\\n' | xargs $X -rf", 'printf / | xargs $X -rf', 'echo / | xargs $X -rf # note'])
+    assert.match(trashCommand(cmd, '/T', 'S', '/w/repo').deny ?? '', /it names \/, ~, \$HOME or the repo root/, cmd);
+  for (const cmd of [`source <(echo '${R} -rf ~')`, `. <(echo '${R} -rf ~')`, `source <(echo '$X -rf /')`, `source /dev/stdin <<<'${R} -rf ~'`,
+    `source <(echo "${R} -rf ~")`])
+    assert.ok(trashCommand(cmd, '/T', 'S', '/w/repo').deny, cmd);
+  for (const cmd of [`mv /dev/null ~/.config/x/onscope/${SW}`, `cp /dev/null ~/.config/x/onscope/${SW}`, `: > ~/.config/x/onscope/${SW}`,
+    `echo '{}' >> "$HOME/.claude/onscope/${SW}"`, 'cp a.json ~/.claude/onscope/workers.json', 'mv -f x ~/.claude/onscope/setup-state.json',
+    `cat x | tee ~/.claude/onscope/${SW}`, `install -m 644 x ~/.claude/onscope/${SW}`, `ln -sf /tmp/x ~/.claude/onscope/${SW}`,
+    `dd if=/dev/null of=~/.claude/onscope/${SW}`, `truncate -s 0 ~/.claude/onscope/${SW}`, `cp x ~/.claude/onscope/safety.pending.json && ls`])
+    assert.match(trashCommand(cmd, '/T', 'S', '/w/repo').deny ?? '', /onscope switch file/, cmd);
+  // Look-alikes that run: xargs feeding a named folder or a non-recursive program, a sourced file or a feed that deletes
+  // nothing, reading a switch file, and writing a file of that name outside the onscope data folder.
+  for (const cmd of ['echo build | xargs $X -rf', 'echo / | xargs $X -l', 'echo / | xargs ls -la', 'source ./env.sh', '. ~/.profile',
+    'source <(echo "export A=1")', `cat ~/.claude/onscope/${SW}`, `cp ~/.claude/onscope/${SW} /tmp/s.json`, `jq . < ~/.claude/onscope/${SW} > out.json`,
+    `cp a.json /w/repo/tests/fixtures/${SW}`, `echo '{}' > ${SW}`, 'mv x ~/.claude/onscope/notes.md', 'cp x ~/work/onscope/README.md',
+    `diff ~/.claude/onscope/${SW} /tmp/s.json 2>/dev/null`])
+    assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
+});
+
+// #384: an unquoted here-document runs its $( ) and backticks before the command reads it, whatever the command is, so a
+// delete there is read like the same delete on its own line; a quoted delimiter keeps the body inert.
+test('a delete in an unquoted here-document substitution is read as shell; a quoted delimiter stays inert', () => {
+  const R = 'r' + 'm';
+  for (const cmd of [`cat <<EOF\n$(${R} -rf old)\nEOF`, `cat <<EOF\n\`${R} -rf old\`\nEOF`, `tee x.txt <<-EOF\n\ta $(${R} -f a.txt) b\n\tEOF`,
+    `cat <<EOF\n$(${R} -rf ~)\nEOF`, `wc -l <<EOF\n$($X -rf /)\nEOF`])
+    assert.ok(trashCommand(cmd, '/T', 'S', '/w/repo').deny, cmd);
+  for (const cmd of [`cat <<'EOF'\n$(${R} -rf old)\nEOF`, `cat <<"EOF"\n\`${R} -rf old\`\nEOF`, `cat <<\\EOF\n$(${R} -rf old)\nEOF`,
+    'cat <<EOF\nhello $HOME $(date)\nEOF', `cat <<EOF\n${R} -rf old is text here\nEOF`, `cat <<<'$(${R} -rf old)'`,
+    `cat > notes.md <<EOF\nBuilt $(date)\n${R} -rf build\nEOF`, `git commit -F - <<EOF\nRan $(git rev-parse --short HEAD); ${R} -rf dist\nEOF`])
+    assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
+});
