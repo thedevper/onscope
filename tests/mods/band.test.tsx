@@ -1,4 +1,5 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test as kitTest } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { dataDir } from '../../mods/lib/paths'
@@ -6,6 +7,10 @@ import { parseThread } from '../../mods/lib/threads'
 import realThread from '../fixtures/real/thread-waiting'
 import { CONFIG, DATA, LONG_DEST, NOW, SAVED, SESSION, YESTERDAY_SAVED, base, thread, threadsIn } from './band-fixtures'
 import type { Files } from './band-fixtures'
+import { WALL_BASE_MS } from './helpers/wall'
+
+// Each test's time includes the kit loading the whole plugin, which follows the machine's load (#383): helpers/wall.ts.
+const test = (name: string, body: TestBody) => kitTest(name, { timeoutMs: WALL_BASE_MS }, body)
 
 const band = (bodyColumns: number) =>
   ({

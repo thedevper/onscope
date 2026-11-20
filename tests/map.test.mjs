@@ -7,8 +7,9 @@ import { run, tempDir } from './helpers.mjs';
 
 const MAP = 'skills/map/scripts/map.mjs';
 const pad = (n) => String(n).padStart(2, '0');
-const d = new Date();
-const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+// The local date at the time of the call, as map.mjs dates what it writes: a run that crosses midnight between loading
+// this file and running a test must not compare against the day the file loaded (#385).
+const today = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
 // A restricted PATH still needs git, but not the machine's other tools (a rodu next to it would count): a folder holding only a link to git.
 const GIT_DIR = tempDir();
@@ -43,12 +44,12 @@ test('init writes domain.md and bind moves the session journal out of _unsorted'
   assert.match(readFileSync(dom('domain.md'), 'utf8'), new RegExp(`^---\\nname: shop-demo\\nkind: tech\\n[\\s\\S]*folders:\\n  - ${realpathSync.native(join(home, 'api'))}\\n`));
   const unsorted = join(data, 'domains', '_unsorted', 'journal');
   mkdirSync(unsorted, { recursive: true });
-  writeFileSync(join(unsorted, `${today}-s1.md`), '10:00 prompt  hello\n');
-  writeFileSync(join(unsorted, `${today}-s2.md`), '10:00 prompt  other\n');
+  writeFileSync(join(unsorted, `${today()}-s1.md`), '10:00 prompt  hello\n');
+  writeFileSync(join(unsorted, `${today()}-s2.md`), '10:00 prompt  other\n');
   ok(['bind', 'shop-demo', '--session', 's1']);
-  assert.equal(readFileSync(dom('journal', `${today}-s1.md`), 'utf8'), '10:00 prompt  hello\n');
-  assert.equal(existsSync(join(unsorted, `${today}-s1.md`)), false);
-  assert.equal(existsSync(join(unsorted, `${today}-s2.md`)), true, 'another session stays');
+  assert.equal(readFileSync(dom('journal', `${today()}-s1.md`), 'utf8'), '10:00 prompt  hello\n');
+  assert.equal(existsSync(join(unsorted, `${today()}-s1.md`)), false);
+  assert.equal(existsSync(join(unsorted, `${today()}-s2.md`)), true, 'another session stays');
   assert.match(ok(['domains']), /shop-demo/);
 });
 
@@ -83,15 +84,15 @@ test('propose takes at most 5 items, drops credential and <private> items, and a
   assert.match(out, /3 item/);
   const inbox = readFileSync(dom('inbox.md'), 'utf8');
   assert.doesNotMatch(inbox, /sk-a|salary/);
-  assert.match(inbox, new RegExp(`- id: ${today}-1\\n  asked: 1\\n  kind: fact\\n  node: table:orders\\n  text: refunds only within 7 days\\n  source: thread refund-flow\\n  session: sess-p\\n`));
+  assert.match(inbox, new RegExp(`- id: ${today()}-1\\n  asked: 1\\n  kind: fact\\n  node: table:orders\\n  text: refunds only within 7 days\\n  source: thread refund-flow\\n  session: sess-p\\n`));
 
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
-  ok(['answer', 'shop-demo', '--no', `${today}-3`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-1`, `${today()}-2`]);
+  ok(['answer', 'shop-demo', '--no', `${today()}-3`]);
   assert.equal(readFileSync(dom('inbox.md'), 'utf8').trim(), '');
   const node = readFileSync(dom('nodes', 'table-orders.md'), 'utf8');
   assert.match(node, /^---\nid: table:orders\ntype: table\ndomain: shop-demo\n/);
   assert.match(node, /links:\n {2}- \{to: service:payment, type: written-by, source: session\}\n/);
-  assert.match(node, new RegExp(`## Facts\\n- \\[${today} → \\] refunds only within 7 days\\n  source: thread refund-flow\\n`));
+  assert.match(node, new RegExp(`## Facts\\n- \\[${today()} → \\] refunds only within 7 days\\n  source: thread refund-flow\\n`));
   assert.equal(existsSync(dom('nodes', 'shop-x.md')), false, 'a "no" writes nothing');
 });
 
@@ -99,11 +100,11 @@ test('a fact is invalidated, never deleted', () => {
   const { ok, dom } = setup();
   ok(['init', 'shop-demo']);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'Refunds are done by hand.', source: 'owner' }]));
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-1`]);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'done by hand', by: 'refunds go through POST /refunds' }]));
-  ok(['answer', 'shop-demo', '--yes', `${today}-2`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-2`]);
   const node = readFileSync(dom('nodes', 'table-orders.md'), 'utf8');
-  assert.match(node, new RegExp(`- \\[${today} → ${today}\\] ~~Refunds are done by hand\\.~~\\n  source: owner\\n  superseded-by: refunds go through POST /refunds\\n`));
+  assert.match(node, new RegExp(`- \\[${today()} → ${today()}\\] ~~Refunds are done by hand\\.~~\\n  source: owner\\n  superseded-by: refunds go through POST /refunds\\n`));
 });
 
 test('a node file held by another session is not written; a stale lock is taken over', () => {
@@ -112,14 +113,14 @@ test('a node file held by another session is not written; a stale lock is taken 
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'one' }]));
   mkdirSync(dom('nodes'), { recursive: true });
   writeFileSync(dom('nodes', 'table-orders.md.lock'), '');
-  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`], '', { ONSCOPE_LOCK_WAIT_MS: '200' });
+  const res = map(['answer', 'shop-demo', '--yes', `${today()}-1`], '', { ONSCOPE_LOCK_WAIT_MS: '200' });
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /locked/);
   assert.equal(existsSync(dom('nodes', 'table-orders.md')), false);
   assert.match(readFileSync(dom('inbox.md'), 'utf8'), /text: one/, 'the item stays in the inbox');
   const old = new Date(Date.now() - 60_000);
   utimesSync(dom('nodes', 'table-orders.md.lock'), old, old);
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-1`]);
   assert.match(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /\] one\n/);
   assert.equal(existsSync(dom('nodes', 'table-orders.md.lock')), false, 'the lock is released');
 });
@@ -424,7 +425,7 @@ test('overview, show and search read the domain', () => {
   const { ok } = setup();
   ok(['init', 'shop-demo']);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'status never goes back to pending' }, { kind: 'link', node: 'service:payment', to: 'table:orders', type: 'writes', text: 'x' }]));
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-1`, `${today()}-2`]);
   ok(['thread', 'shop-demo', 'refund-flow', '--destination', 'one-click refunds', '--next', 'button']);
   const ov = ok(['overview', 'shop-demo']);
   assert.match(ov, /table:orders/);
@@ -436,12 +437,12 @@ test('overview, show and search read the domain', () => {
 
 test('overview lists the expiring facts of its own domain only', () => {
   const { ok } = setup();
-  const s = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 3);
-  const soon = `${s.getFullYear()}-${pad(s.getMonth() + 1)}-${pad(s.getDate())}`;
+  const now = new Date();
+  const soon = today(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 3));
   for (const d of ['shop-demo', 'other']) {
     ok(['init', d]);
     ok(['propose', d], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: `${d} promo ends`, until: soon, source: 'chat' }]));
-    ok(['answer', d, '--yes', `${today}-1`]);
+    ok(['answer', d, '--yes', `${today()}-1`]);
   }
   const ov = ok(['overview', 'shop-demo']);
   assert.match(ov, new RegExp(`## Expiring within 7 days\\n- table:orders: shop-demo promo ends \\(ends ${soon}\\)\\n## Inbox`));
@@ -455,7 +456,7 @@ test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   mkdirSync(join(repo, 'src'));
   ok(['park', 'add a dark mode toggle', '--from', 'checkout shows the total', '--cwd', join(repo, 'src')]);
   ok(['park', 'second idea', '--cwd', repo]);
-  assert.equal(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), `- [ ] ${today} add a dark mode toggle (from: checkout shows the total)\n- [ ] ${today} second idea\n`);
+  assert.equal(readFileSync(join(repo, '.onscope', 'parked.md'), 'utf8'), `- [ ] ${today()} add a dark mode toggle (from: checkout shows the total)\n- [ ] ${today()} second idea\n`);
 
   const nogit = join(home, 'notes');
   mkdirSync(nogit);
@@ -463,7 +464,7 @@ test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   ok(['init', 'shop-demo']);
   ok(['park', 'reels series', '--cwd', nogit, '--domain', 'shop-demo', '--thread', 'promo']);
   const data = join(home, 'config', 'onscope');
-  assert.equal(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), `- [ ] ${today} reels series\n`);
+  assert.equal(readFileSync(join(data, 'domains', 'shop-demo', 'parked.md'), 'utf8'), `- [ ] ${today()} reels series\n`);
   assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'promo.md'), 'utf8'), /## Parked\n- reels series \(card: parked\.md\)\n/);
 });
 
@@ -679,7 +680,7 @@ test('answer --yes checks every item before writing any, so a failure leaves no 
   const { ok, map, dom } = setup();
   ok(['init', 'shop-demo']);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'good fact' }, { kind: 'invalidate', node: 'table:orders', text: 'no such fact' }]));
-  const res = map(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  const res = map(['answer', 'shop-demo', '--yes', `${today()}-1`, `${today()}-2`]);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /no current fact/);
   assert.equal(existsSync(dom('nodes', 'table-orders.md')), false, 'nothing written');
@@ -690,9 +691,9 @@ test('invalidate needs a unique match (review LOW)', () => {
   const { ok, map, dom } = setup();
   ok(['init', 'shop-demo']);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'fact', node: 'table:orders', text: 'refunds only within 7 days' }, { kind: 'fact', node: 'table:orders', text: 'refunds done by hand' }]));
-  ok(['answer', 'shop-demo', '--yes', `${today}-1`, `${today}-2`]);
+  ok(['answer', 'shop-demo', '--yes', `${today()}-1`, `${today()}-2`]);
   ok(['propose', 'shop-demo'], JSON.stringify([{ kind: 'invalidate', node: 'table:orders', text: 'refund' }]));
-  const res = map(['answer', 'shop-demo', '--yes', `${today}-3`]);
+  const res = map(['answer', 'shop-demo', '--yes', `${today()}-3`]);
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /2 current facts/);
   assert.doesNotMatch(readFileSync(dom('nodes', 'table-orders.md'), 'utf8'), /~~/);
@@ -840,12 +841,12 @@ test('bind moves only this session\'s journal, not one whose slug ends the same 
   ok(['init', 'shop-demo']);
   const unsorted = join(data, 'domains', '_unsorted', 'journal');
   mkdirSync(unsorted, { recursive: true });
-  writeFileSync(join(unsorted, `${today}-a.md`), '10:00 prompt  a\n');
-  writeFileSync(join(unsorted, `${today}-b-a.md`), '10:00 prompt  b-a\n');
+  writeFileSync(join(unsorted, `${today()}-a.md`), '10:00 prompt  a\n');
+  writeFileSync(join(unsorted, `${today()}-b-a.md`), '10:00 prompt  b-a\n');
   ok(['bind', 'shop-demo', '--session', 'a']);
-  assert.equal(readFileSync(dom('journal', `${today}-a.md`), 'utf8'), '10:00 prompt  a\n');
-  assert.equal(existsSync(join(unsorted, `${today}-b-a.md`)), true);
-  assert.equal(existsSync(dom('journal', `${today}-b-a.md`)), false);
+  assert.equal(readFileSync(dom('journal', `${today()}-a.md`), 'utf8'), '10:00 prompt  a\n');
+  assert.equal(existsSync(join(unsorted, `${today()}-b-a.md`)), true);
+  assert.equal(existsSync(dom('journal', `${today()}-b-a.md`)), false);
 });
 
 test('park never uses a repo or rodu workspace at HOME or above it (M6 sweep)', () => {
@@ -926,8 +927,8 @@ test('the longest bound folder wins: a project inside a broader domain resolves 
   const hook = (cwd, session_id) => run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id, cwd, prompt: 'hi' }) });
   hook(join(home, 'work', 'shop', 'src'), 's1');
   hook(join(home, 'work', 'other'), 's2');
-  assert.ok(existsSync(join(data, 'domains', 'shop-demo', 'journal', `${today}-s1.md`)));
-  assert.ok(existsSync(join(data, 'domains', 'house', 'journal', `${today}-s2.md`)));
+  assert.ok(existsSync(join(data, 'domains', 'shop-demo', 'journal', `${today()}-s1.md`)));
+  assert.ok(existsSync(join(data, 'domains', 'house', 'journal', `${today()}-s2.md`)));
   assert.equal(existsSync(join(data, 'domains', '_unsorted')), false);
 });
 
@@ -940,7 +941,7 @@ test('a stored folder at or above HOME (hand edit, older domain) is ignored, and
   writeFileSync(join(data, 'domains', 'household', 'inbox.md'), '- id: 2026-10-31-1\n  kind: fact\n  node: a:b\n  text: household question\n  asked_by: [x]\n');
   const hook = run('scripts/journal.mjs', { env, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 's1', cwd: join(home, 'work', 'other'), prompt: 'hello' }) });
   assert.equal(hook.code, 0);
-  assert.ok(existsSync(join(data, 'domains', '_unsorted', 'journal', `${today}-s1.md`)), 'the journal goes to _unsorted');
+  assert.ok(existsSync(join(data, 'domains', '_unsorted', 'journal', `${today()}-s1.md`)), 'the journal goes to _unsorted');
   const ss = run('scripts/session-start.mjs', { env: { ...env, CLAUDE_PLUGIN_ROOT: join(import.meta.dirname, '..') }, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's9', cwd: join(home, 'work', 'x') }) });
   assert.doesNotMatch(JSON.parse(ss.stdout).hookSpecificOutput.additionalContext, /household|onscope-memory/);
   assert.match(map(['domains']).stdout, /^household \(non-tech\)$/m, 'no folder listed');

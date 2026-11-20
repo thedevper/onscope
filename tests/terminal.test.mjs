@@ -32,12 +32,15 @@ test('open runs the line in a new Terminal window in its folder, in front; a rel
 // ps finds nothing on the tty. /dev/ttys999 does not exist, so the real ps finds nothing there at once.
 test('open --close leaves a watch that closes the window once its tty is empty; without it, no watch', async () => {
   const dir = tempDir();
-  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\nn=$(ls "$(dirname "$0")" | grep -c '^call')\nprintf '%s\\n' "$@" > "$(dirname "$0")/call$n"\necho /dev/ttys999\n`);
+  // The fake writes its call file under a temp name, pausing midway as a loaded machine might, and renames it when
+  // complete: the poll below reads call2 as soon as it is listed, so a file written in place was read half done (#392).
+  // A call is numbered and counted from its temp file on, so a call still in its pause is neither missed nor reused.
+  writeFileSync(join(dir, 'osascript'), `#!/bin/sh\nd=$(dirname "$0")\nn=$(ls "$d" | grep -cE '^(call|tmp)')\n{ printf '%s\\n' "$@" | sed '$d'; sleep 0.5; printf '%s\\n' "$@" | tail -n 1; } > "$d/tmp$n" && mv "$d/tmp$n" "$d/call$n"\necho /dev/ttys999\n`);
   chmodSync(join(dir, 'osascript'), 0o755);
   const open = (...args) => run('skills/master/scripts/terminal.mjs', { args: ['open', '/work', "'claude' attach 'a2'", ...args], env: { HOME: dir, ONSCOPE_OSASCRIPT: join(dir, 'osascript') } }).code;
   assert.equal(open(), 0);
   await sleep(2500);
-  assert.equal(readdirSync(dir).filter((f) => f.startsWith('call')).length, 1, 'no --close: only the open ran');
+  assert.deepEqual(readdirSync(dir).filter((f) => /^(call|tmp)/.test(f)), ['call0'], 'no --close: only the open ran');
   assert.equal(readFileSync(join(dir, 'call0'), 'utf8').split('\n').at(-2), "'claude' attach 'a2'", 'the line as given');
   assert.equal(open('--close'), 0);
   assert.equal(readFileSync(join(dir, 'call1'), 'utf8').split('\n').at(-2), "'claude' attach 'a2'; exit", 'the shell exits with the line');
