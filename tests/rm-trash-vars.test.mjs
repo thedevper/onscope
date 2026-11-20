@@ -542,3 +542,72 @@ test('guard replay: the #359, #365 and #368 lines answer as the mod does', async
   for (const line of [`S=x; { read S''; } <<< ${R}; $S -rf /w/a`, `S=x; echo ${R} | while read S''; do $S -rf /w/a; done`])
     assert.deepEqual(kinds(line), [], line)
 })
+
+// #427: the sets of a tr -d are data, never a command: tr -d drops characters and prints only what it reads, so its
+// '*' reaches no program built from $. Read as a command, '*' could run a file named rm from the folder, so the line
+// "named a delete" and a $ program on it was refused: in a pipe, after && and ;, beside / or ~, and inside sh -c.
+test('a glob in the sets of a tr -d names no delete on a line with a $ program (#427)', async () => {
+  const { modCheck } = await import('../evals/guard-replay/replay.mjs')
+  const R = 'r' + 'm'
+  const kinds = command => modCheck({ command, cwd: '/w' }).map(f => f.kind)
+  for (const line of [
+    "X=/bin/echo; $X hi | tr -d '*'",
+    "$DIR/judge.sh grader.md file | tail -1 | tr -d '*'",
+    "$X hi && tr -d '*' < f",
+    "$X hi; echo a | tr -d '*'",
+    "$X hi | tr -d '*' | $Y",
+    "echo a | tr -d '*' | $X",
+    "$X hi ~ | tr -d '*'",
+    "$X / | tr -d '*'",
+    "$X hi | tr -ds '*' ' ' | $Y",
+    "$X hi | tr --delete '*' | $Y",
+    "$X hi | tr -d -- '*' | $Y",
+    "echo a | /usr/bin/tr -d '*' | $X",
+    'sh -c "\\$X hi | tr -d \'*\'"',
+    "sh -c '$X hi | tr -d *'",
+  ]) assert.deepEqual(kinds(line), [], line)
+  // Still refused: a tr that prints the glob (a translation, or a here-string it reads), a delete's name among its
+  // words, a glob given to a shell itself, and a built delete of a hard target.
+  for (const line of [
+    "echo a | tr a '*' | $X",
+    "tr -d x <<< '*' | $X",
+    `tr -d '*' ${R} | $X`,
+    // After -- a -d is a set, so this tr translates; a $ word in a set is read as any word.
+    "$X hi | tr -- -d '*' | $Y",
+    'tr -d $Z* | $Y',
+    // A set reaches the next command as $_, and a tr function or a ./tr may run its sets (review of #427).
+    "tr -d 'find /w/src -delete' </dev/null; sh -c \"$_\"",
+    "tr -d '/bin/r?' </dev/null; sh -c \"$_ -rf /w/src\"",
+    "tr -d '/bin/r?' </dev/null; eval '$'_' -rf /w/src'",
+    "tr -d '*' </dev/null; echo \"${_}\" | $SHELL",
+    "tr(){ echo \"$2\" | $SHELL; }; tr -d '/bin/r?'",
+    "function tr { echo \"$2\" | $SHELL; }; tr -d '/bin/r?'",
+    "echo a | ./tr -d '*' | $X",
+    // The master's review of #427: _ read through ${!v} or a -n name, a tr made by eval, source or a declare -f copy,
+    // a tr found through PATH= or hash -p, a wrapper's string, and a set printed by xtrace or tr's error to a program.
+    "tr -d '/bin/r?' </dev/null; v=_; echo \"${!v} -rf /w/src\" | $SHELL",
+    "declare -n r=_; tr -d '/bin/r?' </dev/null; sh -c \"$r -rf /w/src\"",
+    "local -n r=_; tr -d '/bin/r?' </dev/null; sh -c \"$r -rf /w/src\"",
+    "typeset -n r=_; tr -d '/bin/r?' </dev/null; sh -c \"$r -rf /w/src\"",
+    "eval 't''r(){ echo \"$2\" | $SHELL; }'; tr -d '/bin/r?'",
+    "f(){ echo \"$2\" | $SHELL; }; source <(declare -f f | sed 1s/f/t''r/); tr -d '/bin/r?'",
+    "f(){ echo \"$2\" | $SHELL; }; . <(declare -f f | sed 1s/f/t''r/); tr -d '/bin/r?'",
+    "source <(echo 't''r(){ echo \"$2\" | $SHELL; }'); tr -d '/bin/r?'",
+    ". <(echo 't''r(){ echo \"$2\" | $SHELL; }'); tr -d '/bin/r?'",
+    "f(){ echo \"$2\" | $SHELL; }; bash -c \"$(declare -f f | sed 1s/f/t''r/); tr -d '/bin/r?'\"",
+    "PATH=.:$PATH tr -d '*' < f | $X",
+    "env PATH=. tr -d '*' < f | $X",
+    "hash -p ./x tr; tr -d '*' < f | $X",
+    "echo a | env -S'sh -c $1' tr -d '/bin/r?' | $X",
+    "set -x; tr -d '/bin/r?' < f 2>/dev/stdout | $SHELL",
+    "set -o xtrace; tr -d '*' < f | $X",
+    "tr -d '/bin/r?' x < f 2>&1 | $SHELL",
+    "tr -d '/bin/r?' x < f |& $SHELL",
+    // A set with a space is read as any word, so a leak the guard does not know still meets the full read.
+    "tr -d 'find /w/src -delete' < f | $X",
+    "sh -c '$X *'",
+    "echo a | tr -d '*' | sh",
+    `X=${R}; $X -rf / | tr -d '*'`,
+    "$X -rf ~ | tr -d '*'",
+  ]) assert.deepEqual(kinds(line), ['block'], line)
+})

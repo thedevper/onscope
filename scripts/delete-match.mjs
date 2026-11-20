@@ -766,7 +766,8 @@ const readsDelete = (seg, whole = seg) => commands(seg).map(c => form(c, whole))
 const FIELD_NAME = /^(rm|unlink|shred|srm)$/
 // A text with no letter, glob character, \ or $ ({1..3}, 0:5) can name no program; read as a command, its brace word
 // counted as a built name and failed closed (guard replay: printf '%s' {1..3} | $g, with g="bash ./guard.sh text").
-const textDeletes = t => /[A-Za-z*?[\\$]/.test(t) && (t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f))) || readsDelete(t))
+const namesField = t => t.split(/[^\w./-]+/).some(f => FIELD_NAME.test(base(f)))
+const textDeletes = t => /[A-Za-z*?[\\$]/.test(t) && (namesField(t) || readsDelete(t))
 // A word holding $: a name right after a $ part (${X}rm, $1rm, "$M"unlink, which runs unlink when M is empty) or
 // inside ${…} (${X:-rm}) counts, and the rest is read like any word ($X/rm; "$CLI note 'the rm-trash guard'" is prose).
 // The word's text has lost its quotes and its $( ), ` ` and $'…' parts, so a bare $NAME that ends in a delete's
@@ -818,6 +819,31 @@ const globOnly = text => {
   const x = ds.length === 1 && !ds[0].out.length && !ds[0].body && ds[0].w.length === 1 ? ds[0].w[0] : undefined
   return x && x.glob && !x.dyn && !x.t.includes('{') && /[*?[]/.test(base(x.t)) && !globMatch(base(x.t))
 }
+// The literal one-token set words of a tr whose leading flags hold -d (#427: X=/bin/echo; $X hi | tr -d '*' was
+// refused, its '*' read as a command that may run a file named rm). tr -d prints only characters it reads, so a set
+// reaches no program through tr and is read only for a delete's name; a translation (tr a '*') prints its set and is
+// read as any word. A set still leaves tr in other ways, so the line gets no exemption when it may:
+// - read it back as _ ($_, ${_}, '$'_), through ${!v}, or through a declare/local/typeset -n name;
+// - run another tr: a tr function (tr(), function tr, or one made by eval, source or a declare -f copy), a tr found
+//   through a PATH= setting or hash -p, a tr from another folder (./tr), or a wrapper's string (env -S'sh -c …' tr);
+// - print it where a program reads it: xtrace (set -x) or tr's own error message sent on with 2>&1 or |&.
+// A set with a space (find x -delete) is read as any word.
+const TR_LEAK = new RegExp([
+  /\$['"\\{]*_|\$\{!|\b(declare|typeset|local)\s+(-\w+\s+)*-\w*[nf]/,
+  /\beval\b|\bsource\b|(^|[;&|(]\s*)\.\s|\btr\s*\(\s*\)|\bfunction\s+tr\b|\bPATH\+?=|\bhash\b/,
+  /\bset\s+(-\w+\s+)*-\w*x|xtrace|2>&\s*1|\|&/,
+].map(r => r.source).join('|'))
+const trDropSets = d => {
+  const { w, inner } = bare(d.w)
+  if (inner !== undefined || !/^((\/usr)?\/bin\/)?tr$/.test(w[0]?.t ?? '') || w[0].dyn || w[0].sub || [...reading, ...ranFrom].some(l => TR_LEAK.test(l))) return []
+  // The flags end at the first operand or at --, after which -d is a set (tr -- -d '*' translates).
+  const k = w.findIndex((x, j) => j > 0 && (x.t === '--' || !/^-/.test(x.t)))
+  const flags = w.slice(1, k < 0 ? undefined : k)
+  return flags.some(x => /^-[a-zA-Z]*d|^--delete$/.test(x.t)) ? w.slice(1).filter(x => !x.dyn && !x.sub && !/\s/.test(x.t)) : []
+}
+// The lines a string run by eval or a shell came from: its $( ) parts are gone from it, so a leak they hold
+// (bash -c "$(declare -f f | sed 1s/f/tr/); tr -d …") is read from them.
+const ranFrom = []
 let lastLine, lastAnswer
 const reading = new Set()
 const namesDelete = whole => {
@@ -829,7 +855,9 @@ const namesDelete = whole => {
     const r = (OPERATOR.test(whole) && LINE_NAME.test(whole)) || shellWords(whole).some(d => {
       // A here-string's text has lost its quotes as a word's has (read X <<< $te$'r'm), so it is read as a $ word too.
       const body = hereBody(d)
-      return textDeletes(body) || (body.includes('$') && dynDeletes(body, `${d.raw}\n${body}`)) || [...d.w, ...d.out].some(x => wordDeletes(x, d.raw))
+      const sets = trDropSets(d)
+      return textDeletes(body) || (body.includes('$') && dynDeletes(body, `${d.raw}\n${body}`)) ||
+        [...d.w, ...d.out].some(x => (sets.includes(x) ? namesField(x.t) : wordDeletes(x, d.raw)))
     })
     lastLine = whole
     lastAnswer = r
@@ -956,7 +984,9 @@ export function trashCommand(command, trash, stamp, top) {
     const ran = (!found || RUNS_AS_WRITTEN(found)) ? [ranString(c, command), ...hereSubs(c)].filter(Boolean) : []
     for (const r of ran) {
       if (before + r === command) continue
-      const inner = trashCommand(before + r, trash, stamp, top)
+      ranFrom.push(command)
+      let inner
+      try { inner = trashCommand(before + r, trash, stamp, top) } finally { ranFrom.pop() }
       if (inner.deny) return inner
     }
     // What an xargs is fed from an echo or printf is read as the built program's operands (#394).
