@@ -171,6 +171,17 @@ Known gaps:
   case with the push on its own line or after a backslash-newline, one had no quoted words. The
   two-line shape is the one onscope names only in the review lens's guard inputs (2026-11-19).
   The one split run (0.4.4, PASS FAIL FAIL) covered every shape and replayed PASS 30 of 30.
+- `golden-parse-header`'s `test-reads-sample` failed two correct runs unanimously in the 0.4.6
+  candidate's release run (issue #452): each test read the files in samples/ and asserted the exact
+  from and body. Replayed with Sonnet 5.5 and the eval's judge prompt and system line (the text in
+  Claude Code 2.1.330), both test files got PASS 18 of 18, so the cause is unproven. The judge sees
+  only the test file, so the grader now states as fact that each of the three files in samples/ starts with a
+  header line, that passing a sample's whole text counts, and that bare-wrapper and null tests
+  beside it do not change the verdict. Replayed the same way, the new text gave PASS 15 of 15 on
+  three kept test files (the two failed runs' and that rerun's passing one) and FAIL 25 of 25 on five slips (bare wrappers only, samples cut down
+  to the wrapper by a slice or by a helper in the test, only a not-null check, the sample test
+  skipped). These are the files the text was written against, and a replay never showed the old
+  FAILs, so only real runs of the case can show the fix holds.
 
 ## Baseline
 
