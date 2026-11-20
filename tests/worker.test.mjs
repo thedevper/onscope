@@ -58,12 +58,14 @@ const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const cfg = JSON.parse(fs.readFileSync(__dirname + '/fake.json', 'utf8'));
 const mode = fs.existsSync(__dirname + '/mode') ? fs.readFileSync(__dirname + '/mode', 'utf8') : '';
-// \`hold\` (--bg only): a claude still starting when its start is killed. bin/held says it waits (its pid); it waits until its own folder is
-// gone or bin/release is there (10 s at most). Killed with its start's process group it never goes on; left alive (an orphan), it goes on as the test's
-// temp dir is removed, so what it writes lands mid-remove and fails it (ENOTEMPTY).
+// \`hold\` (--bg only): a claude still starting when its start is killed. bin/held says it waits (its pid); it waits until bin/release is
+// there, its own folder is gone or the test run that made it has ended, never for a set time: a hold that ended by itself let an orphan
+// start its job before --end under load, and --end then read a started job (#380). Killed with its start's process group it never goes on;
+// left alive (an orphan), it goes on as the test's temp dir is removed, so what it writes lands mid-remove and fails it (ENOTEMPTY).
 if (mode.includes('hold') && process.argv[2] === '--bg') {
   fs.writeFileSync(__dirname + '/held', String(process.pid));
-  for (let i = 0; i < 10000 && fs.existsSync(__dirname) && !fs.existsSync(__dirname + '/release'); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+  const running = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  while (fs.existsSync(__dirname) && !fs.existsSync(__dirname + '/release') && running(cfg.testPid)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 }
 const argv = process.argv.slice(2);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(ONSCOPE_|CMUX_)/.test(k)));
@@ -127,7 +129,7 @@ function setup({ register = true, trust = true, master = true } = {}) {
   const log = join(home, 'cmux-calls.jsonl');
   const osaLog = join(home, 'osascript-calls.jsonl');
   const claudeLog = join(home, 'claude-calls.jsonl');
-  writeFileSync(join(bin, 'fake.json'), JSON.stringify({ log, osaLog, claudeLog, sessions: join(cfg, 'sessions') }));
+  writeFileSync(join(bin, 'fake.json'), JSON.stringify({ log, osaLog, claudeLog, sessions: join(cfg, 'sessions'), testPid: process.pid }));
   gitIn(repo, 'init', '-q');
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
@@ -2700,7 +2702,7 @@ test('a start killed alone while claude --bg starts leaves no unregistered backg
     if (started) {
       writeFileSync(join(s.bin, 'release'), '');
       assert.ok(await gone(orphan));
-    }
+    } else assert.ok(alive(orphan), 'claude --bg is still starting when --end runs: it never goes on by itself (#380)');
     const res = run(s, ['--end', 'refund']);
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, started ? /stopped what refund's cut-off start left running \(job ab12cd34; its worktree stays\) and removed refund/ : /stopped what refund's cut-off start left running \(claude --bg pid \d+; its worktree stays\) and removed refund/);
