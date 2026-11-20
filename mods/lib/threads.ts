@@ -21,6 +21,8 @@ export type Thread = {
   // words (map.mjs waiting_stamps). A question with no usable stamp (an older thread, a stamps line whose count does
   // not match the questions or whose waiting_stamps_at is not waiting_at, an unreadable stamp) takes waitingAt. Empty with no question.
   waitingStamps: number[]
+  // True when waitingStamps come from the thread's own waiting_stamps, false when every one is waiting_at.
+  waitingStamped: boolean
   destination: string
   check: string
   next: string
@@ -73,6 +75,7 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
     waitingAt,
     waitingSet: field('waiting_set').replace(/^null$/, ''),
     waitingStamps,
+    waitingStamped: stamps.length === asked.length && asked.length > 0,
     destination: line('Destination'),
     check: line('Check'),
     next: bullets('Next')[0] ?? '',

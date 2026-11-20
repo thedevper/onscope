@@ -17,7 +17,7 @@ import {
   CONFIG, DATA, NOW, CLONE, test, request, workers, thread, threads, AGENTS, world, woke, pane, START, texts, label,
   asking, sends, closedSession, missPolls, DAY, WAKE_FAILS, journal, OLD, rowOf, stallToasts, withStatus, peer, stored,
   DONE, none, eventsOf, asks, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN, IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3,
-  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine,
+  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine, CHECKOUT, inSet, SET,
 } from './helpers/master-pane-world'
 
 
@@ -674,7 +674,7 @@ test('a background worker open in the owner\'s terminal is never stopped: the an
   w.live.agents = [AGENTS[0]]
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.live.stops).toEqual([])
-  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่ (กดใน master pane เมื่อ 10:15)']])
   await ui.unmount()
 })
 
@@ -1065,7 +1065,7 @@ test('a kept answer still to go is the wake: no limit wake beside it while it wa
   await ui.press({ key: 'ans-worker-3-0' })
   // The answer's wake failed: kept, tried again after 1, 2 … listings. The limit wake never goes beside it.
   for (let i = 0; i < 20 && woke(w).length < 2; i++) await w.clock.advance(1_000)
-  expect(woke(w)).toEqual(['คลิปเดิม', 'คลิปเดิม'])
+  expect(woke(w)).toEqual(['คลิปเดิม', 'คลิปเดิม (กดใน master pane เมื่อ 10:15)'])
   expect(eventsOfKind(w, 'limit.seen').filter(e => e.worker === 'worker-3')).toHaveLength(1) // a draw and the poll read it once
   await ui.unmount()
 })
@@ -1510,4 +1510,170 @@ test('a quiet poll tick stays cheap in engine calls', async ($, on) => {
   expect(counts['clock.now'] ?? 0).toBeLessThanOrEqual(2 * N)
   expect(counts['env.get'] ?? 0).toBeLessThanOrEqual(N)
   expect(read.filter(f => f === 'workers.json' || f === 'last-live.json')).toEqual([])
+})
+
+// #420: the owner pressed one choice in the pane, then gave a newer answer for the same question through the master's
+// chat; the kept press must not reach the worker after it.
+test('a kept answer is never sent after a newer answer for the same question reached the worker through the master', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  // The master forwarded the owner's newer pick, naming the old one.
+  w.live.transcript = `${peerEntry('ตอบ: push (final, supersedes ไม่ push)', NOW + 1_000)}\n`
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'superseded')).toMatchObject([{ worker: 'worker-3', text: 'ไม่ push' }])
+  expect(w.toasts.some(t => /ไม่ส่งคำตอบ "ไม่ push" ที่ค้างไว้ให้ worker-3 เพราะมีคำตอบใหม่กว่าถึงแล้ว/.test(t))).toBe(true)
+  // Its question is open again, to answer anew if the owner wants.
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+test('a kept answer is still sent when a later message names no other choice of its question', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' })
+  // "ไม่ push" holds the pressed "push" only; "pushed" is not the choice "push".
+  w.live.transcript = `${peerEntry('the branch was pushed yesterday', NOW + 1_000)}\n`
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'push']])
+  await ui.unmount()
+})
+
+test('a kept answer is never sent once its worker asked the question anew', async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asks({ checkout: [ASK_PUSH, 1, [1]] }) }
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(5_000)
+  // The worker took the question out and asked it again: a new stamp, newer than the press.
+  Object.assign(files, asks({ checkout: [ASK_PUSH, -1, [-1]] }))
+  await w.clock.advance(60_000)
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'asked again')).toMatchObject([{ worker: 'worker-3', text: 'ไม่ push' }])
+  expect(w.toasts.some(t => /ไม่ส่งคำตอบ "ไม่ push" ที่ค้างไว้ให้ worker-3 เพราะคำถามถูกถามใหม่หลังกด/.test(t))).toBe(true)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('ยังไม่ถึง')
+  await ui.unmount()
+})
+
+test('a kept answer is still sent when only waiting_at moved: a thread without stamps rewrote its line', async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asks({ checkout: [ASK_PUSH, 1] }) }
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(5_000)
+  // The worker wrote its waiting line again (a note, another field): waiting_at is newer than the press, no stamp is.
+  Object.assign(files, asks({ checkout: [ASK_PUSH, -1] }))
+  await w.clock.advance(60_000)
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes.map(a => a.at(-1))).toEqual(['ไม่ push'])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'asked again')).toEqual([])
+  await ui.unmount()
+})
+
+test('a kept answer sent later carries the time the owner pressed it, so the worker can order it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0]] })
+  w.live.wakeOuts = [WAKE_FAILS]
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await w.clock.advance(2_000)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes.map(a => a.at(-1))).toEqual(['ถ่ายใหม่', 'ถ่ายใหม่ (กดใน master pane เมื่อ 10:15)'])
+  await ui.unmount()
+})
+
+// Master review of #443: a retry after midnight sends, and looks for, the words of the first try.
+test('a kept answer tried before midnight is found by the words that went, not sent again after it', async ($, on) => {
+  const before = new Date(2026, 9, 31, 23, 58).getTime()
+  const said = 'ถ่ายใหม่ (กดใน master pane เมื่อ 23:58)'
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
+  w.store.set('masterPaneAnswered', [['worker-3\nใช้คลิปรีวิวเดิมหรือถ่ายใหม่?', { text: 'ถ่ายใหม่', at: before, seen: false, queued: true, approval: false, others: ['คลิปเดิม'], choice: 'ถ่ายใหม่', said }]])
+  // The first try's wake reached the worker before midnight; its result was lost.
+  w.live.transcript = `${answerLine(said, before + 30_000)}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'already there')).toMatchObject([{ worker: 'worker-3', text: 'ถ่ายใหม่' }])
+  await ui.unmount()
+})
+
+// Master review of #443: the pane's own answer to a question since closed is no newer answer for another one.
+test('the pane\'s own earlier answer to a closed question never drops a kept answer to another', async ($, on) => {
+  const OLD_BRANCH = 'ลบ branch เก่า? [ไม่ | ลบ]'
+  const PUSH = '[อนุมัติ] push branch ขึ้น origin? [อนุมัติ | ไม่]'
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), [CHECKOUT]: { text: inSet(OLD_BRANCH, SET, NOW - 60_000), mtimeMs: NOW - 60_000 } }
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-0' }) // "ไม่" to the old branch, asked alone: a message at once
+  const [mine] = sends(w)
+  expect(mine).toBe('ไม่')
+  await ui.unmount()
+  // Before the worker reads it, it asks for the push too; the owner อนุมัติ it, held for the busy worker.
+  files[CHECKOUT] = { text: inSet(`${OLD_BRANCH} ;; ${PUSH}`, SET, NOW - 60_000), mtimeMs: NOW + 1_000 }
+  await w.clock.advance(5_000)
+  ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1-0' })
+  // The worker reads the pane's "ไม่" after the push was pressed, and closes that question.
+  w.live.transcript = `${peerEntry(mine!, NOW + 6_000)}\n`
+  files[CHECKOUT] = { text: inSet(PUSH, SET, NOW - 60_000), mtimeMs: NOW + 7_000 }
+  await w.clock.advance(5_000)
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'superseded')).toEqual([])
+  expect(w.live.wakes.map(a => a.at(-1))).toEqual(['push branch ขึ้น origin? → อนุมัติ'])
+  await ui.unmount()
+})
+
+const ASK_MERGE = '[อนุมัติ] merge PR #9? [merge | รอก่อน]'
+// Master review of #443: one question of a kept set asked anew drops the whole set, told once.
+test('a kept set is never sent once one of its questions is asked anew, and the owner is told once', async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asks({ checkout: [`${ASK_PUSH} ;; ${ASK_MERGE}`, 1, [1, 1]] }) }
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'ans-worker-3-1-1' })
+  await w.clock.advance(5_000)
+  Object.assign(files, asks({ checkout: [`${ASK_PUSH} ;; ${ASK_MERGE}`, -1, [-1, 1]] }))
+  await w.clock.advance(60_000)
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'asked again')).toHaveLength(1)
+  expect(w.toasts.filter(t => /เพราะคำถามถูกถามใหม่หลังกด/.test(t))).toHaveLength(1)
+  await ui.unmount()
+})
+
+// Master review of #443: a set with a newer answer for only one of its questions still goes, whole.
+test('a kept set is still sent when a newer answer reached only one of its questions', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(`${ASK_PUSH} ;; ${ASK_MERGE}`) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'ans-worker-3-1-1' })
+  await w.clock.advance(15_000)
+  // After both presses (kept at NOW + 10 s): "push" answers the first question anew; the second has no newer answer.
+  w.live.transcript = `${peerEntry('ตอบ: push', NOW + 20_000)}\n`
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'superseded')).toEqual([])
+  expect(w.live.wakes).toHaveLength(1)
+  await ui.unmount()
 })

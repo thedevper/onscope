@@ -45,3 +45,75 @@ export const peerBody: (origin: { body?: unknown } | undefined, text: string) =>
 export const delivered: (tail: string | null | undefined, s: { text: string; at: number }, peers?: boolean) => number | undefined = W.delivered
 export const TAIL_BYTES: number = W.TAIL_BYTES
 export const userMessageIn: (run: Run, cfg: string | null | undefined, text: string) => (id: string | undefined, dir: string | undefined, since: number) => Promise<boolean> = W.userMessageIn
+
+// A newer answer for a kept one (#420): the owner pressed a choice in the pane, the answer was kept (its worker busy
+// or not found), and meanwhile another answer to the same question reached the worker, most often the master passing
+// on the owner's pick from its own chat ("ตอบ: B (final, supersedes A)"). The kept press must then never follow it.
+
+// A choice as the owner and the master write it: without the worker's own recommendation mark.
+export const bareChoice = (o: string) => o.replace(/\s*\((?:แนะนำ|recommended)\)\s*$/i, '').trim()
+
+// A letter, mark or digit of any script: a choice followed by one is part of a longer word ("push" in "pushed",
+// "ไม่" in "ไม่ได้"), never the choice itself.
+const WORD = /[\p{L}\p{M}\p{N}]/u
+// The labels a message names its answer with: "ตอบ:" / "answer:", "@worker-3", "Q2:", alone or together. Any other
+// "<words>:" ("From the master: rebase first.") is prose, never a label.
+const LABEL = /^(?:@[^\s:]+[\s:]+)?(?:(?:ตอบ|answer|Q\d+)\s*:\s*)?/i
+// The pane's own late send ends with the press time (master-pane.tsx deliverQueued).
+const PRESSED = /\s*\(กดใน master pane เมื่อ [^)]*\)$/
+// The master's --approve relay (scripts/lib/approve.mjs): its last line is "<the [อนุมัติ] question> → <the pick>".
+const RELAYED = /^\[อนุมัติ\].*\s→\s(.+)$/
+
+// The choice a message answers with, the longest when one choice starts another ("คลิปเดิม แต่ตัดต้น" over
+// "คลิปเดิม"): the whole message when it is only a choice, a line that starts with one after a label ("ตอบ: B (final,
+// supersedes A)"), or the pick of the master's approval relay. A choice in prose, at a line's start or mid-sentence
+// ("ไม่ต้อง push ตอนนี้", "push the docs fix after CI"), answers nothing: that sends the kept answer, with its press
+// time, where reading prose as an answer would drop the owner's press.
+function answerIn(text: string, choices: string[]): string | undefined {
+  const byLength = choices.filter(Boolean).sort((a, b) => b.length - a.length)
+  const whole = text.replace(PRESSED, '').trim()
+  const only = byLength.find(o => whole === o)
+  if (only !== undefined) return only
+  for (const line of text.split('\n')) {
+    const t = line.trim()
+    const label = LABEL.exec(t)![0]
+    const head = RELAYED.exec(t)?.[1].trim() ?? (label ? t.slice(label.length).trim() : undefined)
+    const c = head === undefined ? undefined : byLength.find(o => head.startsWith(o) && !WORD.test(head[o.length] ?? ' '))
+    if (c !== undefined) return c
+  }
+  return undefined
+}
+
+// Only a prompt, a cross-session message (both "user") or one queued while busy can carry an answer; the assistant's
+// and tools' lines, most of a transcript's bytes, are skipped before they are parsed.
+const MESSAGE = /"type":"(?:user|queue-operation)"/
+
+// The first message the session got since `s.at` (a prompt, one queued while it was busy, or a cross-session message)
+// that answers the question with another of its choices than the kept `s.choice`: its time and words, or undefined.
+// `mine`: the texts the pane itself sent this worker, which answer their own questions, not this one. A tool result
+// (the worker reading its thread, which lists every choice), a hook's meta prompt and a background task's notification
+// (its output, prose) do not count.
+export function newerAnswer(tail: string | null | undefined, s: { choice: string; at: number }, others: string[], mine: string[] = []): { at: number; text: string } | undefined {
+  const kept = bareChoice(s.choice)
+  const choices = [...new Set(others.map(bareChoice))].filter(o => o && o !== kept)
+  if (!tail || !choices.length) return undefined
+  const own = new Set(mine.map(t => t.trim()))
+  for (const line of tail.split('\n')) {
+    if (!MESSAGE.test(line) || !choices.some(o => line.includes(JSON.stringify(o).slice(1, -1)))) continue
+    let e: { type?: string; operation?: string; content?: unknown; timestamp?: string; isMeta?: boolean; origin?: { body?: unknown; kind?: unknown }; message?: { content?: unknown } }
+    try {
+      e = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const stamped = Date.parse(e?.timestamp ?? '')
+    if (!(stamped >= s.at) || e.isMeta || e.origin?.kind === 'task-notification') continue
+    const c = e.type === 'queue-operation' && e.operation === 'enqueue' ? e.content : e.type === 'user' ? e.message?.content : undefined
+    const whole = typeof c === 'string' ? c : Array.isArray(c) ? c.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text as string).join('\n') : ''
+    const text = (peerBody(e.origin, whole) ?? whole).trim()
+    if (own.has(text) || own.has(text.replace(PRESSED, ''))) continue
+    const a = answerIn(text, [kept, ...choices])
+    if (a !== undefined && a !== kept) return { at: stamped, text }
+  }
+  return undefined
+}

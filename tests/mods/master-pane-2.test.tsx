@@ -106,7 +106,7 @@ test('a queued set of answers goes out as its one message, once, when the wake w
   await w.clock.advance(2_000) // a failed wake reads the listing again, a second apart
   expect(await texts(ui)).toContain('ยังไม่ถึง worker-3')
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
-  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิมไหม? → คลิปเดิม ;; 2. ลงวันไหน? → ศุกร์'])
+  expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิมไหม? → คลิปเดิม ;; 2. ลงวันไหน? → ศุกร์ (กดใน master pane เมื่อ 10:15)'])
   await ui.unmount()
 })
 
@@ -208,7 +208,7 @@ test('an answer kept for an adopted worker whose session is open is handed over 
   await $.session.start(START)
   for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
   expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
-  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'รอก่อน' }])
+  expect(w.handed).toEqual([{ to: 'sess-w3', text: 'รอก่อน (กดใน master pane เมื่อ 10:14)' }])
   expect(w.copies).toEqual([])
   expect(w.live.wakes).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบที่ค้างไว้ให้ worker-3 แล้ว/)

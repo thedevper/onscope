@@ -1436,7 +1436,7 @@ test('a refused cross-session message keeps the answer held, to be tried again',
   // Idle later: stop-then-wake sends it, once.
   w.live.agents = [AGENTS[0], IDLE_W3]
   for (let i = 0; i < 6; i++) await w.clock.advance(5_000)
-  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่']])
+  expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ถ่ายใหม่ (กดใน master pane เมื่อ 10:15)']])
   await ui.unmount()
 })
 

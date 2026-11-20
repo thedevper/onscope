@@ -35,7 +35,7 @@ import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { delivered, ENVELOPE, ended, holds, mayBeShell, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn } from './lib/wake'
+import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
 import type { LimitStop } from './lib/limit'
@@ -77,7 +77,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; writtenAt?: number; gone?: boolean; set: string; thread?: string; stale?: string }
+type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; stamped?: boolean; writtenAt?: number; gone?: boolean; set: string; thread?: string; stale?: string }
 // kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
 type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; shares?: string; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
@@ -120,7 +120,11 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // answer).
 // approval: a kept answer carries an [อนุมัติ] one (only a user-role message carries an approval, so it waits for
 // stop-then-wake); false when it carries none. One kept by an older pane has no flag and counts as an approval.
-type Sent = { text: string; at: number; bg?: string; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean }
+// others: a kept answer's question's other choices; a message naming one that reaches the worker meanwhile is a newer
+// answer, and the kept one is then never sent (#420, lib/wake.ts newerAnswer). choice: the option pressed for that question (the
+// sent text can hold a whole set's answers); only a press of one of the question's own options keeps either.
+// said: a kept answer's words with its press time, as first tried (deliverQueued).
+type Sent = { text: string; at: number; bg?: string; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string }
 const keptApproval = (s: Sent | undefined) => s?.approval !== false
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
@@ -131,6 +135,12 @@ const answered = new Map<string, Sent>()
 type Track = { sent: Map<string, Sent>; looks: Looks }
 const ANSWERS: Track = { sent: answered, looks: lookedAt }
 const forget = (t: Track, k: string) => (t.looks.delete(k), t.sent.delete(k))
+// worker -> the answer texts this pane sent it (or tried to), newest last: the dedupe of a kept answer skips them, as
+// they answer the worker's other questions (lib/wake.ts newerAnswer). Kept apart from answered, which forgets an
+// answer once its question is gone, and in the store, so a reload keeps them; OWN_SENT_MAX per worker.
+const ownSent = new Map<string, string[]>()
+const OWN_SENT_MAX = 40
+const sentOwn = (worker: string, text: string) => ownSent.set(worker, [...(ownSent.get(worker) ?? []).filter(t => t !== text), text].slice(-OWN_SENT_MAX))
 // `${worker}\n${question}` -> the choice picked while other questions of that worker are still open:
 // all go in one message once every one has its choice (owner 2026-11-03: a worker started on the first
 // answer and never waited for the rest). Both maps are kept in the store, so a reload of the master
@@ -138,6 +148,7 @@ const forget = (t: Track, k: string) => (t.looks.delete(k), t.sent.delete(k))
 const drafts = new Map<string, string>()
 const ANSWERED_KEY = 'masterPaneAnswered'
 const DRAFTS_KEY = 'masterPaneDrafts'
+const OWN_SENT_KEY = 'masterPaneOwnSent'
 let answersLoaded = false
 // Questions of different workers that ask one decision in different words: haiku suggests the pairs
 // once per set of open questions; the owner joins them (the first card's pick then goes to both) or
@@ -519,7 +530,7 @@ function questionsOf(line: string | null | undefined, base: Pick<Question, 'work
   const lines = waitingLines(line)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
   const qs = lines.map((l, i) => ({ ...parseQuestion(l), at: stamps[i] })).filter(q => clean(q.text).trim())
-  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, review: q.review, index, count: qs.length, bare: q.bare }))
+  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, ...(q.at ? { stamped: true } : {}), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, review: q.review, index, count: qs.length, bare: q.bare }))
 }
 
 // The threads each worker holds: its registered one, and any other open thread its session writes that is
@@ -559,7 +570,7 @@ const sameSet = (a: Question, b: Question) => a.set === b.set
 // A thread's questions, each in its set. An approval or a review item of a thread with sets is a set of its own (master
 // review 2026-11-05, as map.mjs keeps both out of waiting_set): answered alone, neither holds another question back.
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
-  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamps).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
+  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamped ? t.waitingStamps : []).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
 const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped by its own
@@ -989,12 +1000,21 @@ const textOf = (key: string) => key.slice(key.indexOf('\n') + 1).replace(REVIEW_
 // before. This narrows the owner's 2026-11-04 rule (the same words written anew are a new ask) to a new stamp, by the
 // board card that asked for waiting_stamps. An answer stored by an older pane (no landed time) is never asked again.
 // True when one went.
+const reaskedKept: { worker: string; text: string }[] = [] // kept answers pruneAnswers dropped, for the poll to tell
 function pruneAnswers(questions: Question[]): boolean {
   const live = new Map(questions.map(q => [keyOf(q), q]))
   let gone = false
   for (const [k, s] of answered) {
     const q = live.get(k)
-    if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed)) continue
+    // A kept answer (not sent yet) to a question asked anew since the press answered the old ask: never sent, and the
+    // owner is told (#420). Only by the question's own stamp: waiting_at moves whenever the worker rewrites its line.
+    // The set's other questions go with it: the set's one text holds this question's old answer.
+    const reasked = q && s.queued && q.stamped && (q.askedAt ?? 0) > s.at
+    if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed) && !reasked) continue
+    if (reasked) {
+      reaskedKept.push({ worker: q.worker, text: s.text })
+      for (const [o, t] of answered) if (o !== k && t.queued && t.text === s.text && workerOf(o) === q.worker) forget(ANSWERS, o)
+    }
     forget(ANSWERS, k)
     gone = true
   }
@@ -1006,7 +1026,7 @@ function pruneAnswers(questions: Question[]): boolean {
 }
 
 async function keepAnswers($: EngineInterface) {
-  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [DISMISSED_KEY, dismissed], [DONE_SINCE_KEY, doneSince], [LAST_LIVE_KEY, lastLiveIds]] as const)
+  await Promise.all(([[ANSWERED_KEY, answered], [DRAFTS_KEY, drafts], [MERGES_KEY, merges], [DISMISSED_KEY, dismissed], [DONE_SINCE_KEY, doneSince], [LAST_LIVE_KEY, lastLiveIds], [OWN_SENT_KEY, ownSent]] as const)
     .map(([key, m]) => $.store.set(key, [...m]).catch(() => undefined)))
 }
 
@@ -1069,6 +1089,7 @@ async function loadAnswers($: EngineInterface) {
   const pairs = async (key: string) => { const raw = await $.store.get(key).catch(() => undefined); return Array.isArray(raw) ? raw.filter((p): p is [string, unknown] => Array.isArray(p) && typeof p[0] === 'string') : [] }
   for (const [k, v] of await pairs(ANSWERED_KEY)) if (!answered.has(k) && v && typeof (v as Sent).text === 'string') answered.set(k, v as Sent)
   for (const [k, v] of await pairs(DRAFTS_KEY)) if (!drafts.has(k) && typeof v === 'string') drafts.set(k, v)
+  for (const [k, v] of await pairs(OWN_SENT_KEY)) if (!ownSent.has(k) && Array.isArray(v)) ownSent.set(k, v.filter((t): t is string => typeof t === 'string').slice(-OWN_SENT_MAX))
   for (const [k, v] of await pairs(MERGES_KEY)) if (!merges.has(k) && typeof v === 'boolean') merges.set(k, v)
   for (const [k, v] of await pairs(DISMISSED_KEY)) if (!dismissed.has(k) && typeof v === 'number') dismissed.set(k, v)
   for (const [k, v] of await pairs(DONE_SINCE_KEY)) if (!doneSince.has(k) && typeof v === 'number') doneSince.set(k, v)
@@ -1202,6 +1223,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     // Terminal fallback), and an answer is looked for from `at` on.
     const now = await $.clock.now()
     if (!(await reopen($, D, shut, surface, { text, approval }))) return
+    sentOwn(q.worker, text)
     for (const k of keys) (answered.set(k, { text, at: now, bg: shut, peer: true, approval }), drafts.delete(k))
     await keepAnswers($)
     $.ui.invalidate('ui.render')
@@ -1213,8 +1235,11 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     const now = await $.clock.now()
     // from: where the transcript ended when it was kept, so the dedupe reads on from there however long it waits.
     const from = await transcriptSize($, q.worker, agent)
-    for (const k of keys) {
-      answered.set(k, { text: said, at: now, seen: false, queued: true, approval, ...(from !== undefined ? { from } : {}), ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at ? { bg: at.bg } : {}) })
+    for (const x of batch) {
+      const k = keyOf(x)
+      const choice = answerOf(x)
+      const others = x.options.includes(choice) ? x.options.filter(o => o !== choice) : []
+      answered.set(k, { text: said, at: now, seen: false, queued: true, approval, ...(others.length ? { others, choice } : {}), ...(from !== undefined ? { from } : {}), ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at ? { bg: at.bg } : {}) })
       drafts.delete(k)
     }
     if (peerFailed) wakeBackoff.set(q.worker, { at: goodPolls + 1, misses: 1 })
@@ -1253,6 +1278,7 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: methodOf(at), outcome: 'dropped', text })
     return { outcome: 'dropped' as const, text }
   }
+  sentOwn(worker, text)
   let outcome: WakeOutcome = target ? await target.send(text, stopShell) : 'unreached'
   // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
   const to = outcome === 'busy' && at && !waking.has(at.bg) ? at.bg : outcome === 'unreached' && !at ? loose : undefined
@@ -1455,14 +1481,33 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       if (!keys.length) continue
       const since = Math.min(...keys.map(k => answered.get(k)!.at))
       const approval = keys.some(k => keptApproval(answered.get(k)))
-      const landed = delivered(tail, { text, at: since }, !approval)
+      // A kept answer goes with the time it was pressed, so a worker that got another answer meanwhile can order them
+      // (#420); an approval goes word for word, as safety-confirm and the worker's approval check match its text.
+      // The words are fixed at the first try and kept: a retry after midnight sends, and looks for, the same words.
+      const said = approval ? text : (keys.map(k => answered.get(k)!.said).find(Boolean) ?? `${text} (กดใน master pane เมื่อ ${clockOn(since, await $.clock.now())})`)
+      if (!approval) for (const k of keys) answered.set(k, { ...answered.get(k)!, said })
+      const landed = delivered(tail, { text, at: since }, !approval) ?? (approval ? undefined : delivered(tail, { text: said, at: since }, true))
       if (landed !== undefined) {
         for (const k of keys) answered.set(k, { ...answered.get(k)!, queued: undefined, held: undefined, open: undefined, seen: true, landed })
         await note($, 'delivery', { what: 'answer', queued: true, trigger, worker, method: methodOf(at), outcome: 'already there', text })
         landedHere = true
         continue
       }
-      const { outcome, peerFailed, older } = await sendAnswer($, worker, keys, text, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell', adopted ? agent?.sessionId : undefined)
+      // A newer answer for each question of it reached the worker meanwhile: this one is dropped, never sent after
+      // them, and its questions are open again in the pane. Each question is read on its own, with its own choice; a
+      // set with one question still unanswered goes, with its press time.
+      const mine = [...(ownSent.get(worker) ?? []), ...[...answered].filter(([k]) => workerOf(k) === worker).map(([, s]) => s.text)]
+      const newers = keys.map(k => answered.get(k)!).map(s => (s.others?.length && s.choice ? newerAnswer(tail, { choice: s.choice, at: s.at }, s.others, mine) : undefined))
+      const newer = newers.every(n => n) ? newers.at(-1) : undefined
+      if (newer) {
+        for (const k of keys) forget(ANSWERS, k)
+        await note($, 'delivery', { what: 'answer', queued: true, trigger, worker, method: methodOf(at), outcome: 'superseded', text, newer: newer.text })
+        await keepAnswers($)
+        $.ui.invalidate('ui.render')
+        toast($, `onscope: ไม่ส่งคำตอบ "${text}" ที่ค้างไว้ให้ ${worker} เพราะมีคำตอบใหม่กว่าถึงแล้ว (${clock(newer.at)}: ${aboutOf(newer)}) ถ้ายังต้องการคำตอบเดิม กดตอบใหม่ได้`)
+        continue
+      }
+      const { outcome, peerFailed, older } = await sendAnswer($, worker, keys, said, at, target, agent, { queued: true, trigger }, k => answered.get(k)?.queued === true && answered.get(k)!.text === text, approval, trigger === 'stop-shell', adopted ? agent?.sessionId : undefined)
       if (outcome === 'dropped') continue
       if ((outcome === 'busy' || outcome === 'open') && !waits) waits = { why: keptWhy(worker, { held: true, open: outcome === 'open' }, outcome === 'busy' && shellHeld.has(worker) && trigger !== 'stop-shell'), since }
       if (at && outcome === 'sent') (sent++, wakeBackoff.delete(worker), shellHeld.delete(worker))
@@ -1526,7 +1571,7 @@ async function dropQueued($: EngineInterface, key: string) {
 }
 
 // The question an answer names: its first 80 characters.
-const aboutOf = (q: Question) => ([...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text).replace(/[\r\n]+/g, ' ')
+const aboutOf = (q: Pick<Question, 'text'>) => ([...q.text].length > 80 ? `${[...q.text].slice(0, 79).join('')}…` : q.text).replace(/[\r\n]+/g, ' ')
 
 // อื่นๆ: a background worker has no prompt box the pane types into, so `@<worker> question → ` goes into the master's
 // own box, and what the owner types after it is sent as a reply (forwardReply: stop-then-wake), tied to its question
@@ -2084,6 +2129,8 @@ async function currentTheme($: EngineInterface): Promise<Theme> {
 const pad = (n: number) => String(n).padStart(2, '0')
 const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
 const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
+// The clock, with the day and month when `ms` is not on the same day as `now`.
+const clockOn = (ms: number, now: number) => (new Date(ms).toDateString() === new Date(now).toDateString() ? clock(ms) : `${new Date(ms).getDate()}/${new Date(ms).getMonth() + 1} ${clock(ms)}`)
 const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
 // How long ago, in Thai words, for the ล่าสุด view.
 const ago = (ms: number) => (ms < 60_000 ? 'เมื่อกี้' : ms < 3_600_000 ? `${Math.floor(ms / 60_000)} นาทีก่อน` : ms < 86_400_000 ? `${Math.floor(ms / 3_600_000)} ชม.ก่อน` : `${Math.floor(ms / 86_400_000)} วันก่อน`)
@@ -2445,6 +2492,10 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     }))
     if (pruneDismissed(qs, reg, listed ? stems : undefined, warned)) gone = true
     if (gone) await keepAnswers($)
+    for (const d of reaskedKept.splice(0)) {
+      await note($, 'delivery', { what: 'answer', queued: true, worker: d.worker, outcome: 'asked again', text: d.text })
+      toast($, `onscope: ไม่ส่งคำตอบ "${d.text}" ที่ค้างไว้ให้ ${d.worker} เพราะคำถามถูกถามใหม่หลังกด กดตอบใหม่ได้`)
+    }
     for (const q of qs) if (!seenQuestions.has(keyOf(q))) {
       seenQuestions.add(keyOf(q))
       await note($, 'question.seen', { worker: q.worker, session: q.session, question: q.text, options: q.options.length, approval: q.approval, bare: Boolean(q.bare), loose: q.loose ?? null, askedAt: q.askedAt ? new Date(q.askedAt).toISOString() : null })
