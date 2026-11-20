@@ -157,6 +157,14 @@ let seenLoaded = false
 const quotaThisLoad = new Set<string>() // windows with no reset time: toasted once per load, never stored
 let quotaChain: Promise<unknown> = Promise.resolve()
 let ticking = false
+const TICK_STUCK_MS = 2 * 60_000 // one tick running this long is stuck: the next runs anyway
+const ALIVE_MS = 10 * 60_000 // poll.alive this often, so a reader of the log sees how long the poll ran
+let tickAt = 0 // when the last tick started
+let tickGen = 0
+let aliveAt = -Infinity
+const NO_ERROR = { message: '', at: -Infinity, skipped: 0 }
+let lastError = NO_ERROR
+let pollTroubled = false
 // The last reading of each quota window, kept across turns, reloads and sessions ($.store): a measure
 // without rate limits, or a fresh load, no longer blanks the meters (owner 2026-11-03: "show it all
 // the time, even if not the latest"). seenAt: when it was read; an old one is labelled with its age.
@@ -2261,17 +2269,70 @@ async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitSt
 
 // Background work: a queue listing each second and the agents listing on its own TTL; a change
 // redraws the pane, a new request raises one toast, and the status line part counts what waits.
+// Issue #402: the pane's own life is logged (pane.open, pane.closed, poll.start, poll.error, poll.stuck, and poll.alive
+// every ALIVE_MS), so a pane that stops leaves a trace; the life events are written at once, not at the next tick's
+// flush. A tick that throws is logged with its message; the same message again within ALIVE_MS is counted, and the
+// count written (as `skipped`) when another message, a good tick or ALIVE_MS ends the run. One tick that never settles
+// no longer wedges every later one: past TICK_STUCK_MS the next runs, and the stuck one, should it resume, stops at its
+// next `current()` and leaves `ticking` alone.
 async function tick($: EngineInterface) {
-  if (ticking) return // one at a time: a slow listing never stacks up ticks
-  ticking = true
+  if (ticking) {
+    const now = await $.clock.now()
+    if (!ticking || now - tickAt < TICK_STUCK_MS) return // one at a time: a slow listing never stacks up ticks
+    const since = tickAt
+    tickAt = now // taken over: ticks fired while this one logs see a fresh start and wait
+    void noteNow($, 'poll.stuck', { since: new Date(since).toISOString() })
+    pollTrouble($, `ค้างอยู่ที่รอบเดียวมา ${Math.round((now - since) / 60_000)} นาที เริ่มรอบใหม่แล้ว`)
+  }
+  const gen = ++tickGen
+  ticking = true // set before the first await, so a tick fired meanwhile sees it
+  let now = tickAt
   try {
-    await tickNow($)
+    now = tickAt = await $.clock.now()
+    if (now - aliveAt >= ALIVE_MS) {
+      aliveAt = now
+      await note($, 'poll.alive', { ms: POLL_MS })
+    }
+    await tickNow($, () => { if (gen !== tickGen) throw SUPERSEDED })
+    pollTroubled = false
+    if (lastError.skipped) void noteNow($, 'poll.error', { message: lastError.message, skipped: lastError.skipped })
+    lastError = NO_ERROR
+  } catch (err) {
+    if (err === SUPERSEDED) return
+    const message = errText(err)
+    if (message === lastError.message && now - lastError.at < ALIVE_MS) lastError = { ...lastError, skipped: lastError.skipped + 1 }
+    else {
+      if (lastError.skipped) await note($, 'poll.error', { message: lastError.message, skipped: lastError.skipped })
+      await note($, 'poll.error', { message })
+      lastError = { message, at: now, skipped: 0 }
+    }
+    const D = await masterData($)
+    if (D) await flush($, D) // the tick's own flush never ran: what it noted before the throw is written now
   } finally {
-    ticking = false
+    if (gen === tickGen) ticking = false
   }
 }
+const SUPERSEDED = new Error('superseded by a newer tick')
 
-async function tickNow($: EngineInterface) {
+// Noted and written at once: never awaited by a tick, so a write that hangs holds nothing.
+async function noteNow($: EngineInterface, kind: string, data: Record<string, unknown>) {
+  await note($, kind, data)
+  const D = await masterData($)
+  if (D) await flush($, D)
+}
+
+// Told once per trouble (cleared by the next good tick): the owner's way back is /master-pane, else /restart.
+function pollTrouble($: EngineInterface, why: string) {
+  if (pollTroubled) return
+  pollTroubled = true
+  toast($, `onscope: master pane ${why} ถ้า pane ยังไม่อัปเดต พิมพ์ /master-pane ถ้า Claude Code ไม่รู้จัก /master-pane พิมพ์ /restart`)
+}
+
+const errText = (err: unknown) => (err instanceof Error ? `${err.name}: ${err.message}` : String(err))
+
+// `current` throws SUPERSEDED once a newer tick took over (the stuck one resumed): called after each long read, so a
+// tick never writes answers, toasts or the status from reads made minutes before.
+async function tickNow($: EngineInterface, current: () => void = () => undefined) {
   const D = await masterData($)
   if (!D) return
   await loadAnswers($) // before any prune or write: a write before the load would drop what the store holds
@@ -2304,6 +2365,7 @@ async function tickNow($: EngineInterface) {
     for (const k of [...openReports]) if (!names.has(k)) openReports.delete(k)
   }
   const { threads, complete: threadsComplete } = await listThreadsChecked($).catch(() => ({ threads: [] as Thread[], complete: false }))
+  current()
   if (typeof reg !== 'string' && threadsComplete) {
     let turned = false
     for (const w of reg) {
@@ -2321,6 +2383,7 @@ async function tickNow($: EngineInterface) {
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live) : liveAgents(list, live.list)
   if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), await $.clock.now(), new Set(qs.filter(q => !q.review).map(q => q.worker)))
+  current()
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
   if (typeof reg !== 'string' && threadsComplete && !live.error) {
@@ -2357,6 +2420,7 @@ async function tickNow($: EngineInterface) {
     for (const k of [...seenHidden]) if (!hid.has(k)) seenHidden.delete(k)
   }
   await lookForAnswers($)
+  current()
   // Queued answers: tried once per good listing, only when the worker's session shows in it; a background worker's
   // when it shows idle, or not at all (stopped: the answer wakes it), or busy with an answer that is no approval (a
   // cross-session message reaches it now).
@@ -2380,6 +2444,7 @@ async function tickNow($: EngineInterface) {
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
   }
   if (typeof reg !== 'string' && !live.error) await limitPass($, D, reg, found, threads)
+  current()
   // A worker counts while one of its gates is open: not answered, or answered and not yet seen. Per question, not per
   // worker (master review of #260, ตัดสินเอง): one answered gate no longer hides its worker's other open gate. A
   // review item never counts.
@@ -2387,6 +2452,7 @@ async function tickNow($: EngineInterface) {
   const shownQs = qs.filter(q => !dropped(qId(q), qStamp(q)))
   const asking = list.filter(w => shownQs.some(q => q.worker === w.name && !q.review && !seen(q))).length
   const clock = await $.clock.now()
+  current()
   const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), clock) !== undefined).length
   const open = [...stems].filter(k => !decided.has(k) && !dropped(`req\n${k}`, 0)).length
   // A worker whose thread turns done or ✅ is toasted once; the workers already done at load are not.
@@ -2416,6 +2482,7 @@ async function tickNow($: EngineInterface) {
   // เปิดกลับมา shows. The ps behind it runs once per good listing, and only for such a session.
   const gone = await markGone($, qs)
   const stale = await markStale($, qs)
+  current()
   const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
@@ -2426,12 +2493,20 @@ async function tickNow($: EngineInterface) {
   await flush($, D)
 }
 
-function startPolling($: EngineInterface) {
-  poll ??= $.clock.every(POLL_MS, () => void tick($).catch(() => undefined))
+// Started once per copy of the module: by session.start, else by the master's next draw, turn or /master-pane (a hot
+// reload, or a lost hooks worker, gives a fresh copy whose timers are gone; within one copy `every` runs until
+// cancelled). tick catches its own errors; anything that still escapes is logged too.
+function startPolling($: EngineInterface, by: string) {
+  if (poll) return
+  poll = $.clock.every(POLL_MS, () => void tick($).catch(err => note($, 'poll.error', { message: errText(err) }).catch(() => undefined)))
+  void noteNow($, 'poll.start', { by, ms: POLL_MS }).catch(() => undefined)
 }
 
-const openPane = ($: EngineInterface, t: Theme, focus: boolean) =>
-  $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), backgroundColor: PALETTES[t].backdrop })
+async function openPane($: EngineInterface, t: Theme, focus: boolean, by: string) {
+  const r = await $.ui.open({ id: PANE, title: TITLE, ...(focus ? { focus: true as const } : {}), backgroundColor: PALETTES[t].backdrop })
+  void noteNow($, 'pane.open', { by, placed: r.isPlaced, ...(r.isPlaced ? {} : { reason: r.reason }) }).catch(() => undefined)
+  return r
+}
 
 // The peer-message taker behind the session.receive hook (see there): a worker's STATUS line and its latest report.
 // The sender and body come from the engine's peer origin (Claude Code 2.1.318: `name`, and `body` with the envelope
@@ -2522,8 +2597,8 @@ export const register: Register = on => {
     if (D) {
       // masterPaneReplies: typed @worker replies (the owner's words) a pane before 0.3.11 kept; nothing reads it now.
       void Promise.resolve().then(() => $.store.delete('masterPaneReplies')).catch(() => undefined)
-      startPolling($)
-      void currentTheme($).then(t => openPane($, t, true)).catch(() => undefined)
+      startPolling($, 'session.start')
+      void currentTheme($).then(t => openPane($, t, true, 'session.start')).catch(() => undefined)
     }
     return started
   })
@@ -2531,17 +2606,17 @@ export const register: Register = on => {
   // Opens the pane, or sets the theme. Nothing else: no argument decides a request.
   on('command.run', { command: 'master-pane' }, async ($, e) => {
     if (!(await masterData($))) return { text: 'onscope: session นี้ไม่ใช่ master (เริ่มด้วยบรรทัดที่ /setup พิมพ์ให้)' }
-    startPolling($)
+    startPolling($, 'command')
     const words = e.args.trim().split(/\s+/)
     if (words[0] === 'theme') {
       if (words[1] !== 'amber' && words[1] !== 'default') return { text: 'onscope: ใช้ /master-pane theme amber หรือ /master-pane theme default' }
       theme = words[1]
       await $.store.set(THEME_KEY, theme)
-      await openPane($, theme, true)
+      await openPane($, theme, true, 'command')
       $.ui.invalidate('ui.render')
       return { text: `onscope: master pane ใช้ธีม ${theme}` }
     }
-    await openPane($, await currentTheme($), true)
+    await openPane($, await currentTheme($), true, 'command')
     return { text: 'onscope: เปิด master pane แล้ว' }
   })
 
@@ -2549,6 +2624,13 @@ export const register: Register = on => {
     if (e.rateLimits?.length) void keepQuota($, e.rateLimits).catch(() => undefined)
     void quotaToasts($, e.rateLimits).catch(() => undefined) // never awaited: a toast never holds the turn
     $.ui.invalidate('ui.render')
+    if (!poll) void masterData($).then(D => D && startPolling($, 'turn')).catch(() => undefined)
+    return next(e)
+  })
+
+  // A close the pane's hooks hear (the owner's or a plugin's; an unload is gone before any hook runs).
+  on('ui.close', { id: PANE }, async ($, e, next) => {
+    void noteNow($, 'pane.closed', { origin: e.origin?.kind }).catch(() => undefined)
     return next(e)
   })
 
@@ -2571,7 +2653,7 @@ export const register: Register = on => {
     const Svg = 'Svg' in elements ? elements.Svg : undefined // desktop, vscode and mobile draw Svg; the terminal keeps text
     const D = await masterData($).catch(() => undefined)
     if (!D) return <Text dimColor>onscope: session นี้ไม่ใช่ master จึงไม่แสดงการอนุมัติ</Text>
-    startPolling($)
+    startPolling($, 'draw')
     const now = await $.clock.now()
     await loadQuota($)
     await loadAnswers($)
