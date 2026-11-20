@@ -804,3 +804,31 @@ test('a built -r on the cwd or its parent alone is refused; the tripwire knows c
     `python3 -c 'import shutil; shutil.${R}tree("./build")'`, `node -e 'require("fs").${R}Sync("dist", {recursive: true})'`,
   ]) assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
 });
+
+// #359: a built program on a hard target ran inside a compound command: the keyword in front (do, then, {) was read as
+// the program, a wrapper (time, nice, env, sudo) likewise, and an eval or sh -c string was not read at all. Each deny line
+// ran on d4f3ee6; the first was denied before #393. Non-hard targets and a built name alone still run (owner: no refusal
+// for run-time names alone).
+test('a built -r on a hard target is refused inside loops, if, groups, functions, eval and sh -c as at top level (#359)', () => {
+  for (const cmd of [
+    'while read S; do $S -rf *; done', 'while read S; do $S -rf /; done', 'while true; do $S -rf /; done',
+    'for i in 1; do $S -rf /; done', 'if true; then $S -rf /; fi', '{ $S -rf /; }', 'while read x; do $S -rf ~; done',
+    'eval "$X -rf *"', 'sh -c "$X -rf *"', 'bash -c "$X -rf /"', 'f() { $S -rf /; }', 'until false; do ${S} -rf $HOME; done',
+    'while read S; do $S -rf ./*; done', 'while read S; do $S -rf ..; done', 'while read S; do $S -rf "$PWD"; done',
+    'while read S; do $S -rf /w/repo; done', 'if true; then eval "$X -rf /"; fi', 'sh -c \'for i in 1; do $X -rf ~; done\'',
+    'function f { $S -rf /; }', 'time $X -rf /', 'nice $S -rf /', 'env $S -rf /', 'sudo $X -rf *', 'command $X -rf /',
+    'while read S; do nice $S -rf /; done',
+    // A hard target in a wrapper's own value stays refused (denied on d4f3ee6 too; a first draft of this fix let it run).
+    'env -C ~/. $(which find) . -delete', 'sudo -D ~/. $(which find) . -delete',
+    'env -C ~/.. python3 -c \'import shutil,sys; shutil.rmtree(sys.argv[1])\' .',
+    // The string reads the line before it (a cd, X=/) and is only the -c word, not the $0 and arguments after it.
+    'cd / && eval "$X -rf u*"', 'cd ~ && sh -c "$X -rf .config/*"', 'X=/; eval "$S -rf $X"', 'X=~; bash -c "$S -rf $X"',
+    'sh -c "$X -rf *" _', 'bash -c "$X -rf ./*" bash',
+  ]) assert.ok(trashCommand(cmd, '/T', 'S', '/w/repo').deny, cmd);
+  for (const cmd of [
+    'while read S; do $S -rf /w/a; done', 'W="node x.mjs"; $W --name a', 'while read S; do $S -r foo .; done',
+    'for f in a b; do $GREP -r x .; done', 'while read S; do $S -R .; done', 'eval "$X -rf build"', 'sh -c "$X --name a"',
+    'if true; then $NPM test; fi', '{ $X -rf /w/a/tmp; }', 'function f { $GREP -r x .; }', 'nice $GREP -r foo .',
+    'time $X -rf build', 'cd /w/repo && eval "$X -rf build"', 'X=/w/a; eval "$S -rf $X"', 'bash -c "$X -rf build" bash',
+  ]) assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
+});

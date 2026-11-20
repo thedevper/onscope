@@ -121,9 +121,18 @@ const rootish = (w, vars = {}, top) => {
   const g = s.replace(/\$\{[^}]*\}|\$\([^)]*\)/g, m => '_'.repeat(m.length)).search(/[*?[{]/)
   return rootLike(s, top) || ((w.glob || w.br) && g > 0 && rootLike(s.slice(0, g), top))
 }
+// The words of a segment's top command as bare() reads them, less keywords, assignments and wrappers: inside a loop, if
+// or group, or after time, nice or env, the program is the word after them (#359: while read S; do $S -rf /; done and
+// nice $S -rf / ran).
+// `function f { … }` keeps the name and the brace on the body's first command, so both go too.
+const topWords = (seg, whole) => {
+  const w = shellWords(seg).find(c => c.depth === 0)?.w ?? []
+  return bare(w[0]?.t === 'function' ? w.slice(2) : w, whole).w
+}
 // `whole` is the line, for the names it sets; `top` the session's repo top folder.
 const catastrophic = (seg, whole = seg, top) => {
   const vars = rootVars(whole, top)
+  // Every word after the first, a wrapper's own values among them (env -C ~ python3 -c '…rmtree…' .).
   return (shellWords(seg).find(c => c.depth === 0)?.w ?? []).slice(1).some(w => rootish(w, vars, top))
 }
 // A cd before this command on the line to /, ~, $HOME, the root or back (cd alone, cd -, cd $OLDPWD): after it the
@@ -140,7 +149,7 @@ const cwdGlob = x => (x.glob || x.br) && /^[.*?]*$/.test(x.src.replace(/["']/g, 
 // started there is the repo root ($X -rf *, $(which rm) -rf ., $X -rf ../*: review of 6350d2f). Beside a named operand
 // it runs ($GREP -r foo ., $RSYNC -r ./ host:/, review of 8bc5f4a), and so does a lone . with no -f or glob ($X -R .).
 const builtWipe = (seg, whole, top, before = '') => {
-  const w = shellWords(seg).find(c => c.depth === 0)?.w ?? []
+  const w = topWords(seg, whole)
   if (!(w[0]?.dyn || w[0]?.sub) || !w.slice(1).some(x => /^-[a-zA-Z]*[rR]/.test(x.src) || x.src === '--recursive')) return false
   if (catastrophic(seg, whole, top)) return true
   const ops = w.slice(1).filter(x => !/^-/.test(x.src))
@@ -815,6 +824,17 @@ function rewrite(seg, trash, stamp, top, whole = seg) {
   return { command: `( ${parts.join('; ')} )` }
 }
 
+// The string an eval or a shell runs (sh -c "…", bash <<EOF, a script fed by <(…)), else undefined.
+const ranString = (c, whole) => {
+  const { w } = bare(c.w, whole)
+  const name = base(w[0]?.t ?? '')
+  if (name === 'eval') return w.slice(1).map(x => x.t).join(' ')
+  if (!SHELLS.test(name)) return
+  const dashC = w.slice(1).findIndex(a => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a.t))
+  // Only the -c string runs; the words after it are $0 and the arguments (sh -c "$X -rf *" _).
+  const body = shellBody(w) ?? (dashC >= 0 ? w.slice(dashC + 2).find(x => x.dyn || !/^(--?|[-+][a-zA-Z]+)$/.test(x.t)) : undefined)
+  return body ? body.t : (dashC >= 0 ? undefined : shellScript(c, w, whole, dashC) ?? undefined)
+}
 // The command with every plain rm rewritten, a deny for a delete that cannot be, or {} when
 // nothing in it deletes. `top` is the session repo's real top folder: disposable folders are
 // exempt only inside it, and with none nothing is exempt.
@@ -825,6 +845,15 @@ export function trashCommand(command, trash, stamp, top) {
   for (const c of commands(command)) {
     const found = form(c, command)
     const before = command.slice(0, c.start)
+    // A string run by eval or a shell is checked in place of that command, after the line's words before it, so a built
+    // program on a hard target inside it is refused as at top level, an earlier cd or X=/ included (#359: eval "$X -rf *"
+    // and sh -c "$X -rf *" ran). Each level's line is shorter; the check against the line itself keeps a hook from
+    // looping should that ever not hold.
+    const ran = (!found || RUNS_AS_WRITTEN(found)) && ranString(c, command)
+    if (ran && before + ran !== command) {
+      const inner = trashCommand(before + ran, trash, stamp, top)
+      if (inner.deny) return inner
+    }
     if (!found) {
       if (builtWipe(c.raw, command, top, before)) return denied(CATASTROPHIC_WHY)
       if (unreadable(c, command) && tripwire(command, top)) return denied(TRIPWIRE_WHY)
