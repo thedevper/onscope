@@ -1191,6 +1191,25 @@ test('a newer question comes in below: the one being read keeps its place, its k
   await ui.unmount()
 })
 
+// #439: a request its session asked again replaces the older one in the list.
+test('a request its worker session asked again (same tool and input) leaves the list: only the newest open one is drawn', async ($, on) => {
+  const older = request({ created: new Date(NOW - 300_000).toISOString() }, '1793471160963-11111')
+  const newer = request({ created: new Date(NOW - 60_000).toISOString() }, '1793471160963-22222')
+  const other = request({ created: new Date(NOW - 30_000).toISOString(), session: 'sess-w3', worker: 'worker-3' }, '1793471160963-33333')
+  world(on, { ...workers(), ...older, ...newer, ...other }, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'allow-1793471160963-11111')).toBeUndefined()
+  expect(await label(ui, 'allow-1793471160963-22222')).toBe('อนุมัติ')
+  expect(await label(ui, 'allow-1793471160963-33333')).toBe('อนุมัติ')
+  expect(await texts(ui)).toMatch(/รอคุณ 2/)
+  // The older one the broker may still wait on: decided only by its own press, once the newer is decided.
+  await ui.press({ key: 'deny-1793471160963-22222' })
+  expect(await label(ui, 'allow-1793471160963-11111')).toBe('อนุมัติ')
+  expect(await label(ui, 'allow-1793471160963-22222')).toBeUndefined()
+  await ui.unmount()
+})
+
 test('after an answer the focus goes to the next open question: the same worker\'s set first, then the oldest of the rest', async ($, on) => {
   const w = world(on, { ...workers(), ...asks({ refund: ['refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]', 2], checkout: ['ใช้คลิปเดิม? [คลิปเดิม | ถ่ายใหม่] ;; ปุ่มสีไหน? [เขียว | ฟ้า]', 10] }) }, { idle: true, cmux: true })
   await $.session.start(START)

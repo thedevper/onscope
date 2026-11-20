@@ -27,6 +27,9 @@ export type WakeOptions = {
   // that is shellOnly at both listings is stopped as an idle one is and its background shells ended; one that reads
   // anything else is held as busy, as without it.
   status?: (pid: number) => Promise<string | undefined>
+  // The pid of a live process that holds `session` (its <config>/sessions/<pid>.json), read when the listing says it
+  // has ended or does not list it: waited for before the wake, and held as busy while it runs (#423).
+  pidOf?: (session: string) => Promise<number | undefined>
 }
 type Shell = { pid: number; command: string }
 

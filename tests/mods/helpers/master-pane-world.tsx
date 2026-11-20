@@ -299,8 +299,10 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
-    // viewLag: the mocked ms a cmux workspace takes to open (the clock moves on meanwhile).
-    if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmux && live.viewLag) return kitClock.advance(live.viewLag).then(() => ({ value: { exitCode: 0, stdout: 'OK workspace:7\n', stderr: '' } })) as never
+    // viewLag: the mocked ms a cmux workspace takes to open. The hook waits on the clock the test moves; it never moves
+    // the clock itself: a second advance nested in the test's own raced it, and the pane's step after the open could
+    // land after the test's last tick (#449).
+    if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmux && live.viewLag) return kitClock.sleep(live.viewLag).then(() => ({ value: { exitCode: 0, stdout: 'OK workspace:7\n', stderr: '' } })) as never
     if (e.argv[0] === 'cmux' && o.cmux) return { value: { exitCode: 0, stdout: e.argv[1] === 'new-workspace' ? 'OK workspace:7\n' : 'OK', stderr: '' } } as never
     if (e.argv[0] === 'grep') {
       const f = files[e.argv.at(-1) ?? '']

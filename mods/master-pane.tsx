@@ -29,6 +29,7 @@ import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, ta
 import type { Report } from './lib/reports'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
+import { movedIn, ringOf } from './lib/focus'
 import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/live'
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
@@ -77,7 +78,7 @@ const RECHECK_MS = 30_000 // the slow change signals (branch head, journal, tran
 type Card =
   | { stem: string; req: Request; danger?: string; expired: boolean }
   | { stem: string; error: string }
-type Question = { worker: string; session: string | null; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; stamped?: boolean; writtenAt?: number; gone?: boolean; set: string; thread?: string; stale?: string }
+type Question = { worker: string; session: string | null; raw?: string; text: string; options: string[]; approval: boolean; review?: boolean; index: number; count: number; bare?: boolean; loose?: 'live' | 'closed'; askedAt?: number; stamped?: boolean; writtenAt?: number; gone?: boolean; set: string; thread?: string; stale?: string }
 // kind "bg": started as a background session (worker.mjs, claude --bg); none: in a cmux workspace or Terminal tab.
 type Worker = { name: string; kind?: string; session: string | null; repo?: string; worktree?: string; owns?: string | null; shares?: string; thread?: string; started?: string; reported?: string }
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
@@ -291,6 +292,44 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
   return cards
 }
 
+// #425: what the master recorded for an [อนุมัติ] question (worker.mjs --approve: the owner's answer in the master chat),
+// keyed `<worker>\n<its waiting_on_owner line>` as --approve writes it. Its pane row closes at once, read-only, so the
+// owner never answers one decision twice. Only the master's records: a press here already shows as this pane's own.
+type ChatDecision = { decision: string; choice?: string; at: number }
+const NO_DECISIONS = new Map<string, ChatDecision>()
+let chatDecided = NO_DECISIONS
+let chatReadAt = 0 // the poll's clock when chatDecided was read, for the checks made outside a drawing
+async function readChatDecided($: EngineInterface, D: string, listed?: Listed): Promise<Map<string, ChatDecision>> {
+  const path = `${D}/approvals.jsonl`
+  if (!listed) return NO_DECISIONS
+  const had = unchanged(path, listed)
+  if (had) return had.value as Map<string, ChatDecision>
+  const text = await $.fs.read(path).catch(() => undefined)
+  if (text === undefined) return chatDecided // unreadable says nothing: keep what was read last
+  const map = new Map<string, ChatDecision>()
+  for (const line of text.split('\n')) {
+    try {
+      const r = JSON.parse(line) as { worker?: unknown; what?: unknown; kind?: unknown; via?: unknown; decision?: unknown; choice?: unknown; at?: unknown }
+      const at = Date.parse(String(r.at))
+      if (r.kind === 'question' && r.via === 'master' && typeof r.worker === 'string' && typeof r.what === 'string' && typeof r.decision === 'string' && Number.isFinite(at))
+        map.set(`${r.worker}\n${r.what.trim()}`, { decision: r.decision, ...(typeof r.choice === 'string' ? { choice: r.choice } : {}), at })
+    } catch {
+      // a torn or foreign line decides nothing
+    }
+  }
+  keepParsed(path, listed, map)
+  return map
+}
+// A record counts for this ask only: written after a stamped question was asked, else within the hour (RELAY_MS of
+// approve.mjs, which an id that is its text's hash needs: the same words asked again later are a new ask).
+const RELAY_MS = 60 * 60 * 1000
+const chatDecisionOf = (q: Question, now: number) => {
+  const r = q.approval && q.raw ? chatDecided.get(`${q.worker}\n${q.raw}`) : undefined
+  return r && (q.stamped && q.askedAt ? r.at >= q.askedAt : now - r.at < RELAY_MS) ? r : undefined
+}
+// Decided in the master's chat: answered, for the set's send and the focus as for the drawing, so a pick held in the
+// pane never sends that decision a second time and a set never waits on a row with no buttons.
+const chatClosed = (q: Question) => chatDecisionOf(q, chatReadAt) !== undefined
 // listed: workers.json's entry in this poll's listing of D, so an unchanged registry is not read again (#411).
 async function readWorkers($: EngineInterface, D: string, listed?: Listed): Promise<Worker[] | string> {
   const path = `${D}/workers.json`
@@ -529,8 +568,8 @@ export function parseQuestion(line: string): { text: string; options: string[]; 
 function questionsOf(line: string | null | undefined, base: Pick<Question, 'worker' | 'session' | 'loose' | 'askedAt' | 'writtenAt' | 'set' | 'thread'>, stamps: number[] = []): Question[] {
   const lines = waitingLines(line)
   // A line with no question text (`[]`, written to mean "nothing left") asks nothing.
-  const qs = lines.map((l, i) => ({ ...parseQuestion(l), at: stamps[i] })).filter(q => clean(q.text).trim())
-  return qs.map((q, index) => ({ ...base, askedAt: q.at || base.askedAt, ...(q.at ? { stamped: true } : {}), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, review: q.review, index, count: qs.length, bare: q.bare }))
+  const qs = lines.map((l, i) => ({ ...parseQuestion(l), raw: l.trim(), at: stamps[i] })).filter(q => clean(q.text).trim())
+  return qs.map((q, index) => ({ ...base, raw: q.raw, askedAt: q.at || base.askedAt, ...(q.at ? { stamped: true } : {}), text: clean(q.text), options: q.options.map(clean).filter(Boolean), approval: q.approval, review: q.review, index, count: qs.length, bare: q.bare }))
 }
 
 // The threads each worker holds: its registered one, and any other open thread its session writes that is
@@ -571,7 +610,7 @@ const sameSet = (a: Question, b: Question) => a.set === b.set
 // review 2026-11-05, as map.mjs keeps both out of waiting_set): answered alone, neither holds another question back.
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
   questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamped ? t.waitingStamps : []).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
-const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)))
+const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)) && !chatClosed(x))
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped by its own
 // thread's waiting_stamps (else its waiting_at); then those in threads no worker holds (owner 2026-11-03: workers ended under the
@@ -928,6 +967,25 @@ async function sessionStatus($: EngineInterface, pid: unknown, session: string |
     return undefined
   }
 }
+// The pid in a <config>/sessions/<pid>.json that names `session` (an interactive or background one), for stopAndWake's
+// pidOf: the listing drops a pid before its process ends, and a wake then starts a copy (#423). Whether it still runs
+// is stopAndWake's to read.
+async function sessionPid($: EngineInterface, session: string): Promise<number | undefined> {
+  const D = await masterData($)
+  if (!D) return undefined
+  const dir = `${configDir(D)}/sessions`
+  for (const f of await $.fs.list(dir).catch(() => [])) {
+    if (!f.name.endsWith('.json')) continue
+    const text = await $.fs.read(`${dir}/${f.name}`).catch(() => undefined)
+    try {
+      const s = typeof text === 'string' ? (JSON.parse(text) as { sessionId?: unknown; kind?: unknown; pid?: unknown }) : undefined
+      if (s?.sessionId === session && (s.kind === 'interactive' || s.kind === 'bg') && typeof s.pid === 'number' && Number.isInteger(s.pid) && s.pid > 1) return s.pid
+    } catch {
+      // a torn or foreign file names no session
+    }
+  }
+  return undefined
+}
 // A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
 // 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
 const wakeBackoff = new Map<string, { at: number; misses: number }>()
@@ -956,6 +1014,7 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
           others: new Set([...waking, ...(typeof reg === 'string' ? [] : othersOf(reg, liveAgents(reg, (await readAgents($, await $.clock.now())).list), lastLiveIds, session))]),
           // The owner's press only: its session file read fresh at each listing, so a turn begun since is never stopped.
           ...(stopShell ? { status: (pid: number) => sessionStatus($, pid, session) } : {}),
+          pidOf: sid => sessionPid($, sid),
         })
         await note($, 'wake', { session, outcome: r.outcome, detail: r.detail, ...(stopShell ? { stopShell } : {}) })
         // A shell the stop left running (kill failed, or ps could not list them) is the owner's to know: it may loop for good.
@@ -1137,6 +1196,22 @@ const itemId = (q: Question) => {
 }
 // The pane's focus ring, as ui.focus last moved it (the owner's Tab, arrows or click, or focusNext).
 let focusAt: string | undefined
+// #439 (lib/focus): each drawing's focus ring is kept, and when the held key's place in it moved, the focus is put
+// back on that key once the drawing is in (a timer: a drawing's own hook cannot wait on it).
+let ringKeys: string[] = []
+function keepFocus($: EngineInterface, tree: unknown) {
+  const was = ringKeys
+  ringKeys = ringOf(tree)
+  const key = movedIn(was, ringKeys, focusAt)
+  if (key === undefined) return
+  $.clock.after(0, () => {
+    if (focusAt !== key) return // the owner moved it meanwhile
+    void $.ui.focus({ requestId: PANE, key })
+      .catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
+      .then((r: { deny?: unknown } | undefined) => note($, 'focus.kept', { key, from: was.indexOf(key), to: ringKeys.indexOf(key), ...(r?.deny ? { deny: r.deny } : {}) }))
+      .catch(() => undefined)
+  })
+}
 
 // After an answer lands (sent or held for its set), the focus goes to the next question still open: the same
 // worker's set first (the ones after it, then before it), then the oldest of the rest
@@ -1153,7 +1228,7 @@ const focusNext = ($: EngineInterface, q: Question, shown: Question[], again = f
   return () => moveFocus($, q, shown, ring, again)
 }
 async function moveFocus($: EngineInterface, q: Question, shown: Question[], ring: string | undefined, again: boolean) {
-  const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x)) && !dropped(qId(x), qStamp(x))
+  const pending = (x: Question) => !answered.has(keyOf(x)) && !drafts.has(keyOf(x)) && !dropped(qId(x), qStamp(x)) && !chatClosed(x)
   const mine = shown.filter(x => sameSet(x, q))
   // Landed: sent, dropped, or held while others of its set are open. A set whose send failed keeps its picks held: stay.
   if (!again && !answered.has(keyOf(q)) && !dropped(qId(q), qStamp(q)) && !(drafts.has(keyOf(q)) && mine.some(pending))) return
@@ -2446,6 +2521,12 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const live = await readAgents($, now)
   // Threads are parsed again only when a file's mtime or size changed (lib/threads.ts cache).
   const reg = await readWorkers($, D, inD('workers.json'))
+  if (top) {
+    const was = chatDecided
+    chatDecided = await readChatDecided($, D, inD('approvals.jsonl'))
+    chatReadAt = now
+    if (chatDecided !== was) $.ui.invalidate('ui.render')
+  }
   // A worker gone from workers.json loses its STATUS, so the same name registered again starts clean. The STATUS and
   // report taker reads this registry (registry).
   // A registry that cannot be read says nothing about who left, so it prunes nothing.
@@ -2769,7 +2850,18 @@ export const register: Register = on => {
     // Pruned in the poll alone, from a full read: a draw's snapshot hides questions it could not read.
     await lookForAnswers($)
     const asked = snap.questions.filter(q => (answered.get(keyOf(q))?.seen === false || !answered.has(keyOf(q))) && !dropped(qId(q), qStamp(q)))
-    const cards = snap.cards.filter(c => !dropped(`req\n${c.stem}`, 0))
+    // #439: a request a newer one of the same worker session asks again (the same tool and input) is superseded and
+    // leaves the list, so it stays short; only the newest of them still open is drawn. One the broker still waits on
+    // comes back once the newer is decided or dropped: a press decides the one request it shows, never a hidden one.
+    const newest = new Map<string, Card & { req: Request }>()
+    for (const c of snap.cards) {
+      if (!('req' in c) || decided.has(c.stem) || dropped(`req\n${c.stem}`, 0)) continue
+      const k = `${c.req.session}\n${c.req.worker}\n${c.req.tool}\n${JSON.stringify(c.req.input)}`
+      const o = newest.get(k)
+      if (!o || c.req.createdMs > o.req.createdMs || (c.req.createdMs === o.req.createdMs && c.stem > o.stem)) newest.set(k, c)
+    }
+    const kept = new Set<Card>(newest.values())
+    const cards = snap.cards.filter(c => !dropped(`req\n${c.stem}`, 0) && (!('req' in c) || decided.has(c.stem) || kept.has(c)))
     // Every item drawn, with its actions: for the incident file, and logged when its look changes.
     // item() opens an entry and every chip drawn until shut() records its label there, so the actions logged
     // are the buttons drawn. An item function calls item() before its first chip and returns shut(<its Box>).
@@ -2988,6 +3080,9 @@ export const register: Register = on => {
       // meanwhile would hand over a second owner's prompt.
       const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, focusable)), `answer:${key}`)
       const like = suggested(q)
+      // A pick held here and then decided in the chat: the chat's decision stands, and the held pick is not sent.
+      const chat = sent === undefined ? chatDecisionOf(q, now) : undefined
+      const answerable = sent === undefined && picked === undefined && !chat
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
       const peered = answered.get(key)?.peer === true
@@ -3045,12 +3140,13 @@ export const register: Register = on => {
             {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key).then(focusNext($, q, focusable, true))), 'quiet')}
           </Box>
         )}
-        {sent === undefined && picked === undefined && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
+        {chat && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {chat.decision === 'allow' ? 'อนุมัติ' : 'ไม่อนุมัติ'}{chat.choice ? ` "${chat.choice}"` : ''} ({clock(chat.at)}) รอ {q.worker} รับ</Text>}
+        {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}
           </Box>
         )}
-        {sent === undefined && picked === undefined && WORKER_NAME.test(q.worker) && (
+        {answerable && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={3}>
             {chip(`ans-${id}-no`, 'ไม่ทำ', pick(NOPE), 'quiet')}
             {chip(`ans-${id}-later`, 'เก็บไว้ทีหลัง', pick(LATER), 'quiet')}
@@ -3291,7 +3387,7 @@ export const register: Register = on => {
       await note($, 'item.undrawn', { id })
     }
     const rows = e.props.scroll?.bodyRows
-    return (
+    const tree = (
       <Box flexDirection="column" gap={1} minHeight={rows && rows > 20 ? rows - 1 : undefined}>
         <Box flexDirection="row" justifyContent="space-between">
           <Text bold color={P.accent}>onscope <Text color={P.dim}>// master</Text></Text>
@@ -3332,5 +3428,7 @@ export const register: Register = on => {
         )}
       </Box>
     )
+    keepFocus($, tree)
+    return tree
   })
 }

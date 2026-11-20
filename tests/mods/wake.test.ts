@@ -179,3 +179,26 @@ test('the press ends only the shells it listed before the stop, and says when on
   expect((await stopAndWake(idle.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('')
   expect(idle.calls).not.toContain('ps tree')
 })
+
+// #423: the listing says the session has ended (no pid) while its process still runs: a wake then starts a copy. The
+// process is found by its session file (pidOf) and waited for; one that runs on is the session running: busy, no wake.
+test('an ended listing whose session process still runs is waited for, and held as busy while it runs, never woken', async () => {
+  const calls: string[] = []
+  let alive = 1_000
+  const run = async (argv: string[]) => {
+    calls.push(argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1, 3).join(' '))
+    if (argv[0] === '/bin/ps') return alive-- > 0 ? ok('777\n') : { exitCode: 1, stdout: '', stderr: '' }
+    if (argv[1] === 'agents') return ok(JSON.stringify([ENDED]))
+    return ok(`note: session ${ENDED.id} is already running in the background, so this started a copy as 7af02a54.\n`)
+  }
+  const pidOf = async (s: string) => (s === ENDED.sessionId ? 777 : undefined)
+  expect(await stopAndWake(run, 'c', ENDED.sessionId, 'x', { tries: 5, pidOf })).toEqual({ outcome: 'busy', detail: 'its process 777 still runs' })
+  expect(calls.some(c => c.startsWith('--resume'))).toBe(false)
+  // The process ends while it is waited for (it was settling): then woken, once.
+  calls.length = 0
+  alive = 2
+  const woke = async (argv: string[]) => (argv[1] === '--resume' ? (calls.push('--resume'), ok(WOKE)) : run(argv))
+  expect(await stopAndWake(woke, 'c', ENDED.sessionId, 'x', { tries: 5, pidOf })).toEqual({ outcome: 'sent', detail: '' })
+  expect(calls.filter(c => c === 'ps 777').length).toBe(3)
+  expect(calls.filter(c => c === '--resume').length).toBe(1)
+})

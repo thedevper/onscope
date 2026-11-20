@@ -1783,6 +1783,25 @@ for (const [how, listed] of [
   });
 }
 
+// #423: the listing says the worker has ended (state done, no pid) while its process is still settling, which its
+// session file shows: a wake then started a copy. The wake waits for that process to end, and wakes the same session.
+test('--wake waits for a process that still holds a worker the listing calls ended, then wakes that session, no copy', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  listAgents(s, [{ id: 'ab12cd34', sessionId: w.session, kind: 'background', name: 'refund', cwd: w.worktree, state: 'done', startedAt: Date.now() - 60_000 }]);
+  // A grandchild, so init reaps it when it ends (a child this test cannot reap during spawnSync stays a zombie in ps).
+  const settling = { pid: Number(spawnSync('/bin/sh', ['-c', '/bin/sleep 2 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim()) };
+  s.session(settling.pid, { sessionId: w.session, kind: 'bg', name: 'refund' });
+  const t0 = Date.now();
+  const res = run(s, ['--wake', 'refund', 'hello']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^woke refund \\(session ${w.session}\\)`));
+  assert.ok(Date.now() - t0 >= 1_500, 'woken only after the process ended');
+  assert.equal(alive(settling.pid), false);
+  assert.deepEqual(resumes(s).map((a) => a[1]), [w.session]);
+});
+
 // Issue #401: Claude Code's background service keeps the environment of the `claude --bg` that started it, and every
 // background session takes it. A wake that starts the service with the master's variables made every worker after it
 // a master at start, so the wake's claude runs without them, as a start's does.
@@ -3347,17 +3366,19 @@ test('--approve allow is refused on a press that is no owner\'s allow for that i
 // peer's message lands after the press. A label that holds the choice and only yes words beside it is that choice.
 const RUN_Q = '[อนุมัติ] run the migration on the test database? [run it | skip]';
 test('--approve allow takes a pressed label that is the worker\'s choice with yes words around it, a peer\'s message after it (#371)', () => {
-  for (const label of ['Yes, run it', 'Yes — run it (Recommended)', 'อนุมัติ: run it', 'run it']) {
+  // #424: a label built from a plain yes and the id or the worker's name the question holds is the plain yes, the first choice.
+  for (const label of ['Yes, run it', 'Yes — run it (Recommended)', 'อนุมัติ: run it', 'run it', 'run it (แนะนำ)', 'Yes', 'yes <id>', 'อนุมัติ refund (<id>)']) {
     const s = setup();
     const a = approvals(s, { question: RUN_Q });
     const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
     listAgents(s, []);
-    a.say([...pressRows(`refund (${id}): run the migration on the test database?`, label), peerReady()]);
-    const res = run(s, ['--approve', 'refund', id, 'allow', 'run it']);
+    a.say([...pressRows(`refund (${id}): run the migration on the test database?`, label.replace('<id>', id)), peerReady()]);
+    // The issue's repro (#424) names no choice: a plain allow picks the first.
+    const res = run(s, ['--approve', 'refund', id, 'allow', ...(label.includes('<id>') ? [] : ['run it'])]);
     assert.equal(res.code, 0, `${label}: ${res.stderr}`);
     const [r] = a.records();
     assert.equal(r.by, 'owner', label);
-    assert.equal(r.choice, 'run it', label);
+    assert.equal(r.choice, label.includes('<id>') ? undefined : 'run it', label);
     assert.equal(r.promptSource, 'pressed', label);
   }
 });
@@ -3368,7 +3389,8 @@ test('--approve allow is refused on a pressed label that is not clearly the allo
     ['run it later', /not "run it"/],
     ['Yes, skip', /not "run it"/],
     ['run it or skip', /not "run it"/],
-    ['Yes', /not "run it"/],
+    ['Recommended', /not "run it"/],
+    ['Yes a-00000000', /not "run it"/],
     ['run it all', /not "run it"/],
     ['Approve all, run it', /not "run it"/],
   ]) {

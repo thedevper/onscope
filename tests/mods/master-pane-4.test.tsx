@@ -552,12 +552,14 @@ test('after a fork no retry when the copy could not be stopped, when the answer 
   expect(await stopAndWake(fake(() => (k++ ? [named] : [])), 'c', 'ab12cd34-1', 'x', { copied: async c => (read.push(c.sessionId!), true) })).toEqual({ outcome: 'forked', detail: '7af02a54 (the answer in its transcript)' })
   expect(read).toEqual(['copy-1'])
   expect(resumes()).toBe(1)
-  // Listed again after the copy (something resumed it): not retried.
+  // Listed again after the copy: the session runs (Claude Code said so), and the stopped copy holds no answer, so the
+  // answer reached no one: busy, sent by SendMessage or once idle, never "it may have reached it" (#423). Not retried.
   calls = []
   let n = 0
   const back = fake(() => (n++ ? [{ sessionId: 'ab12cd34-1', id: 'ab12cd34', kind: 'background', status: 'busy' }] : []))
-  expect(await stopAndWake(back, 'c', 'ab12cd34-1', 'x', { tries: 3 })).toEqual({ outcome: 'forked', detail: 'copy 7af02a54; not retried: still listed or running' })
+  expect(await stopAndWake(back, 'c', 'ab12cd34-1', 'x', { tries: 3 })).toEqual({ outcome: 'busy', detail: 'running: Claude Code started copy 7af02a54 instead, stopped with no answer in it' })
   expect(resumes()).toBe(1)
+  expect(calls.filter(c => c.startsWith('stop'))).toEqual(['stop 7af02a54'])
 })
 
 test('a session gone between the two listings before the stop is woken only once its process has ended', async () => {
@@ -589,6 +591,23 @@ test('a press on a background worker whose process outlives the listing: woken o
   const order = w.runs.map(r => (r[0] === '/bin/ps' && r[1] === '-p' ? 'ps' : r[1] === '--resume' ? 'wake' : '')).filter(Boolean)
   expect(order).toEqual(['ps', 'ps', 'ps', 'ps', 'wake'])
   expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
+  await ui.unmount()
+})
+
+// #423 in the pane: the listing no longer names the worker, yet its session file names a process that still runs.
+// The press is held as busy for that process to end; a wake meanwhile would start a copy.
+test('a press on a background worker the listing dropped while its process runs: held as busy, no wake and no copy', async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP), [`${CONFIG}/sessions/4242.json`]: { text: JSON.stringify({ pid: 4242, sessionId: 'sess-w3', kind: 'bg', status: 'idle' }), mtimeMs: NOW } }
+  const w = world(on, files, { agents: [AGENTS[0]] })
+  w.live.dying.set('sess-w3', { pid: 4242, left: 1_000 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const pressed = ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 60; i++) await w.clock.advance(250) // the wait for its process to end, which it never does
+  await pressed
+  expect(w.live.wakes).toEqual([])
+  expect(w.copies).toEqual([])
+  expect(eventsOf(w).filter(e => e.kind === 'wake').map(e => [e.outcome, e.detail])).toEqual([['busy', 'its process 4242 still runs']])
   await ui.unmount()
 })
 
@@ -1675,5 +1694,47 @@ test('a kept set is still sent when a newer answer reached only one of its quest
   for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
   expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'superseded')).toEqual([])
   expect(w.live.wakes).toHaveLength(1)
+  await ui.unmount()
+})
+
+// #425: an [อนุมัติ] question the owner answered in the master chat (worker.mjs --approve recorded it) closes in the pane
+// at once, read-only, so one decision is never answered twice. A record of the same words before this ask, or from
+// another worker, closes nothing.
+test('an approval answered in the master chat closes its pane row at once, read-only; an older or other record does not', async ($, on) => {
+  const files: Record<string, { text: string; mtimeMs: number }> = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }
+  const rec = (worker: string, at: number) => JSON.stringify({ at: iso(at), worker, id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await label(ui, 'ans-worker-3-0')).toBe('push')
+  files[`${DATA}/approvals.jsonl`] = { text: `${rec('worker-2', NOW + 1_000)}\n${rec('worker-3', NOW - 2 * 60 * 60 * 1000)}\n`, mtimeMs: NOW + 1_000 }
+  await w.clock.advance(5_000)
+  expect(await label(ui, 'ans-worker-3-0')).toBe('push')
+  expect(await texts(ui)).not.toMatch(/ตอบแล้วใน chat ของ master/)
+  files[`${DATA}/approvals.jsonl`] = { text: `${files[`${DATA}/approvals.jsonl`]!.text}${rec('worker-3', NOW + 6_000)}\n`, mtimeMs: NOW + 6_000 }
+  await w.clock.advance(5_000)
+  expect(await label(ui, 'ans-worker-3-0')).toBeUndefined()
+  expect(await label(ui, 'ans-worker-3-no')).toBeUndefined()
+  expect(await texts(ui)).toMatch(/✓ ตอบแล้วใน chat ของ master: อนุมัติ "push" \(\d\d:\d\d\) รอ worker-3 รับ/)
+  expect(w.live.wakes).toEqual([])
+  await ui.unmount()
+})
+
+// #425 in a set: the approval decided in the chat counts as answered there, so the set's other question is sent at its
+// own press, alone, never held for a row with no buttons and never carrying the approval a second time.
+test('a set whose approval was answered in the master chat sends its other question at once, without the approval', async ($, on) => {
+  const files: Record<string, { text: string; mtimeMs: number }> = { ...workers(), ...asking(`${ASK_PUSH} ;; ${ASK_CLIP}`) }
+  files[`${DATA}/approvals.jsonl`] = { text: `${JSON.stringify({ at: iso(NOW + 1_000), worker: 'worker-3', id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })}\n`, mtimeMs: NOW + 1_000 }
+  const w = world(on, files, { agents: [AGENTS[0]] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(5_000)
+  expect(await texts(ui)).toMatch(/ตอบแล้วใน chat ของ master/)
+  await ui.press({ key: 'ans-worker-3-1-1' })
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'answer.held')).toEqual([])
+  expect(sends(w)).toHaveLength(1)
+  expect(sends(w)[0]).toContain('ถ่ายใหม่')
+  expect(sends(w)[0]).not.toContain('push')
   await ui.unmount()
 })

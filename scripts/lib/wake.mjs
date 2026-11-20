@@ -263,6 +263,17 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
       else if (pressed) (shellsEnded.note = 'background shells not listed before the stop (ps failed)', (shellsEnded.left = true))
     }
   }
+  // Listed as ended (or not listed) at both reads, yet a process may still hold the session: the listing drops its pid
+  // before the process ends (tests/fixtures/real/wake-fork.ts), and a wake then starts a copy (#423). `pidOf` (its
+  // <config>/sessions/<pid>.json, alive) gives that process: waited for as after a stop, and one that runs on is the
+  // session running, held as busy for the caller to send by SendMessage, never woken.
+  if (pid === undefined && o.pidOf) {
+    const p = await o.pidOf(session).catch(() => undefined)
+    if (Number.isInteger(p) && p > 1) {
+      pid = p
+      if (!(await gone())) return { outcome: 'busy', detail: `its process ${p} still runs` }
+    }
+  }
   const first = await wake()
   if (first.outcome !== 'forked' || !first.clean) return { outcome: first.outcome, detail: first.detail }
   // Claude Code named the copy, it was stopped at once and its transcript holds no answer (the 2026-11-06 copy left
@@ -271,8 +282,12 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
   // the listing dropped it; with no pid to watch it is the only wait), then the same wait as after the stop. A retry
   // that fails is not tried again later (the pane retries unreached): it reads as forked.
   await pause?.(5_000)
-  if (!(await gone())) return { outcome: 'forked', detail: `copy ${first.detail}; not retried: still listed or running` }
+  const off = await gone()
   if (await o.landed?.(since).catch(() => false)) return { outcome: 'sent', detail: `copy ${first.detail}; the answer in its transcript, not retried` }
+  // Still listed or running: Claude Code said it runs ("already running in the background"), and the copy, stopped with
+  // no answer in it, reached no one. So the session runs and has not got the answer: busy, for the caller to send by
+  // SendMessage (worker.mjs) or once it is idle (the pane), never "it may have reached it" (#423: that lost an approval).
+  if (!off) return { outcome: 'busy', detail: `running: Claude Code started copy ${first.detail} instead, stopped with no answer in it` }
   const second = await wake()
   if (second.outcome === 'sent') return { outcome: 'sent', detail: `retried once after copy ${first.detail}${second.detail && `; ${second.detail}`}` }
   return { outcome: second.outcome === 'unreached' ? 'forked' : second.outcome, detail: `copy ${first.detail}; retried once: ${second.outcome}${second.detail && ` ${second.detail}`}` }

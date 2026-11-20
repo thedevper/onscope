@@ -654,6 +654,9 @@ async function wakeWorker(name, words, { relay = false } = {}) {
     landed: (since) => has(session, live?.cwd ?? w.worktree, since),
     copied: (a, since) => has(a.sessionId, a.cwd, since),
     others: othersOf(reg, found, moved, session),
+    // #423: a process still holding the session the listing calls ended (its session file, alive) is waited for, and
+    // one that runs on is left for SendMessage, so --approve never starts a copy of it.
+    pidOf: async (sid) => liveSessions(CFG).find((s) => s.sessionId === sid)?.pid,
   });
   const detail = r.detail ? ` (${r.detail})` : '';
   if (r.outcome === 'sent') {

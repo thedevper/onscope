@@ -127,6 +127,13 @@ const labelIs = (label, want) => {
   return !rest || isYes(rest) || LABEL_YES.has(plainAnswer(rest));
 };
 const AID = /(?<![\w-])a-[0-9a-f]{8}(?![\w-])/g;
+// #424: a label the master built from a plain yes and what the question already holds, its id or the worker's name
+// ("yes a-1234", "Yes", "อนุมัติ refund"), is the plain yes: it picks the choice a plain yes picks, and no other.
+const yesBuilt = (label, name, id) => {
+  const word = (w) => new RegExp(`(?<![\\w-])${escape(w.toLowerCase())}(?![\\w-])`, 'g');
+  const rest = label.toLowerCase().replace(word(id), ' ').replace(word(name), ' ').replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+  return Boolean(rest) && (isYes(rest) || (LABEL_YES.has(plainAnswer(rest)) && !/recommended|แนะนำ/.test(rest)));
+};
 // Whose question a press answered: the `<name> (<id>)` the master starts the question with, nowhere else (#371).
 const headOf = (q) => /^\s*(\S+) \((a-[0-9a-f]{8}|[0-9]{1,16}-[0-9]{1,10})\)/.exec(q)?.slice(1, 3) ?? [];
 const isHead = (q, name, id) => { const [w, x] = headOf(q); return w === name && x === id; };
@@ -209,7 +216,7 @@ export function pressedProof(all, id, name, now = Date.now(), { choice, plain, o
   if (also.length) return no(`the master's question about ${id} also holds ${also.join(', ')}: ask each id in its own question`);
   const answer = choiceLabel(e.toolUseResult.answers?.[question] ?? '');
   const want = choice ?? plain;
-  if (want !== undefined ? !labelIs(answer, want) : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
+  if (want !== undefined ? !(labelIs(answer, want) || (want === plain && yesBuilt(answer, name, from ?? id))) : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
   const after = all.slice(all.indexOf(e) + 1).map(promptOf).find((p) => p && typedByOwner(p.e) && (isStop(p.text) || NO.test(p.text)));
   if (after) return no(`the owner's prompt "${after.text.slice(0, 80)}" after the press reads as a stop or a no`, after.e.timestamp);
   return { ok: true, entry: { timestamp: e.timestamp, promptSource: 'pressed' }, text: answer, ...(from ? { via: 'reworded', from } : {}) };
