@@ -25,6 +25,15 @@ test('a master session gets the master page and its registered repos', () => {
   assert.match(ctx, /- \/work\/shop-api\n- \/work\/shop-web/);
 });
 
+// Issue #401: Claude Code's background service (`claude daemon run`) keeps the environment of the `claude --bg` that
+// started it, and every background session takes the service's, not its caller's (ps -E, 2026-11-20). Once a master
+// (or a wake run from it) started the service, every worker it starts or wakes had ONSCOPE_MASTER and got this page.
+// A background session's hooks get CLAUDE_JOB_DIR (read from a SessionStart hook of a `claude --bg`, 2.1.329).
+test('a background session gets no master page, even with the master environment', () => {
+  const ctx = start((data) => ({ ONSCOPE_MASTER: data, CLAUDE_JOB_DIR: join(data, 'jobs', 'efcfd842') }));
+  assert.doesNotMatch(ctx, /onscope master/);
+});
+
 test('a normal session gets no master page', () => {
   const ctx = start(() => ({}));
   assert.doesNotMatch(ctx, /onscope master/);

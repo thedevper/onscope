@@ -1773,6 +1773,21 @@ for (const [how, listed] of [
   });
 }
 
+// Issue #401: Claude Code's background service keeps the environment of the `claude --bg` that started it, and every
+// background session takes it. A wake that starts the service with the master's variables made every worker after it
+// a master at start, so the wake's claude runs without them, as a start's does.
+test('--wake runs claude without the master\'s variables', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
+  const res = run(s, ['--wake', 'refund', 'rebase on main and report']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(s.env.ONSCOPE_MASTER ?? '', /./, 'the master runs with ONSCOPE_MASTER');
+  const calls = s.claudeCalls().filter((c) => c.argv[0] === '--resume' || c.argv[0] === 'agents');
+  assert.ok(calls.some((c) => c.argv[0] === '--resume'));
+  for (const c of calls) assert.deepEqual(c.env, {}, c.argv.join(' '));
+});
+
 test('--wake whose wake prints no words is sent only when the worker\'s transcript shows the message', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);

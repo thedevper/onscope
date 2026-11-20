@@ -508,10 +508,16 @@ const moveWay = (thread, name) => (thread === threadId(name) ? `Give ${name} ano
 // The brief's Thread line: the id, then its parent when it has one (--rethread keeps what follows the id).
 const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, read that too)` : thread);
 
+// The environment a worker's claude runs with: the master's own variables left out, so a worker never reads as a
+// master (ONSCOPE_MASTER) or as inside the master's cmux surface. A declaration: --wake runs before the start code.
+function workerEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
+}
 // The engine's process.run, as the pane gives it (scripts/lib/wake.mjs): undefined when the program cannot start or
-// runs past its time.
+// runs past its time. Run without the master's variables (workerEnv): a `claude --resume --bg` that starts Claude
+// Code's background service gives it this environment, and every background session after takes it (issue #401).
 const runFor = async (argv, timeoutMs) => {
-  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * TAIL_BYTES });
+  const r = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', env: workerEnv(), timeout: timeoutMs, maxBuffer: 2 * TAIL_BYTES });
   return r.error ? undefined : { exitCode: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 };
 // The pane's last live id of each worker (D/last-live.json, docs/formats.md): `[[name, [registry id, last live id]]]`,
@@ -1186,8 +1192,7 @@ function startBackground() {
   installGuards();
   install(join(ROOT, 'skills', 'master', 'scripts', 'lib', LOG_SCRIPT), join(D, LOG_SCRIPT));
   writeJsonAtomic(workerSettings, WORKER_SETTINGS);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
-  const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env, encoding: 'utf8', timeout: 60000 });
+  const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env: workerEnv(), encoding: 'utf8', timeout: 60000 });
   const job = /backgrounded\s+\S+\s+([0-9a-f]{8,})\b/.exec(r.stdout ?? '')?.[1];
   if (r.status === 0 && job) return { where: `a background session (job ${job})`, job };
   // Started, but its job line not read (other words) or the run cut off by the timeout: it may run, so it is looked up

@@ -96,6 +96,14 @@ function masterNotes(cwd) {
 }
 
 const input = await readStdin();
+// A background session is never the master (issue #401). Claude Code's background service (`claude daemon run`) keeps
+// the environment of the `claude --bg` that started it, and every background session takes the service's, not its
+// caller's (ps -E, 2026-11-20): once a master, or a wake run from it, started the service, every worker started or
+// woken after had ONSCOPE_MASTER and got the master page. Its master variables are dropped here, before any part reads
+// them. A background session's hooks get CLAUDE_JOB_DIR (its job folder); the master, a foreground session, has none
+// (both read on Claude Code 2.1.329). The session's own variable, not its command line: a hook run by a test under a
+// background worker would read the worker's.
+if (process.env.CLAUDE_JOB_DIR) delete process.env.ONSCOPE_MASTER;
 // A worker started by the master claims its registry entry before its first turn. Only a session with a claim
 // token loads the registry (and the map store under it): 40 ms to 30 ms for every other session start.
 try {
