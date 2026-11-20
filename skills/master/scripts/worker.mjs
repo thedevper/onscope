@@ -205,7 +205,7 @@ function openTerminal(name, cwd, line) {
 // The master in cmux's local-tmux (#444), where restart.mjs --self can respawn it: with --tmux, and by default when
 // cmux has a local-tmux session of the master's name in this master folder (cmux lists its cwd; the name is cmux's
 // alone, and another folder's master is never attached or closed). One that holds the master (a live session file
-// named onscope-master whose tmux pane is in it) is attached, never started again (a second master would carry the
+// named onscope-master whose tmux pane is in it, or one with no tmux field that runs under one of its panes) is attached, never started again (a second master would carry the
 // name too, #445). One stale (left by a reboot), or live with no master in it (a shell left after the master quit:
 // restart.mjs --self respawns the pane as `…; <start line>; exec <shell> -l`), is closed first. Then the start line
 // runs there detached, in the master folder, and is attached in front. tmux runs it with its server's environment,
@@ -233,7 +233,25 @@ function openTmux(want) {
   const entry = (Array.isArray(list.sessions) ? list.sessions : []).find((x) => x?.session_name === MASTER_NAME);
   if (!entry && !want) return undefined;
   if (entry && typeof entry.cwd === 'string' && !sameDir(entry.cwd, CWD)) return miss(`cmux's local-tmux session ${MASTER_NAME} runs in ${entry.cwd}, not in this master folder, so it was left as it is`);
-  const holds = entry?.live && liveSessions(CFG).some((x) => x.kind === 'interactive' && x.name === MASTER_NAME && String(x.tmux ?? '').startsWith(`${MASTER_NAME}:`));
+  const socket = typeof list.socket_path === 'string' && isAbsolute(list.socket_path) ? list.socket_path : '';
+  const masters = liveSessions(CFG).filter((x) => x.kind === 'interactive' && x.name === MASTER_NAME);
+  let holds = entry?.live && masters.some((x) => String(x.tmux ?? '').startsWith(`${MASTER_NAME}:`));
+  // A live master whose session file names no tmux pane (Claude Code writes it only when tmux answers within a second
+  // at its start) is in this session when its process runs under one of the session's panes. Panes that cannot be
+  // read close nothing: a master may run in it.
+  const untagged = masters.filter((x) => !x.tmux);
+  if (entry?.live && !holds && untagged.length) {
+    const panes = socket ? spawnSync('tmux', ['-S', socket, 'list-panes', '-s', '-t', `=${MASTER_NAME}`, '-F', '#{pane_pid}'], { encoding: 'utf8', timeout: 10000 }) : undefined;
+    const ps = panes?.status === 0 ? spawnSync('/bin/ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000 }) : undefined;
+    if (panes?.status !== 0 || ps?.status !== 0) return { where: '', held: true, note: `cmux's local-tmux session ${MASTER_NAME} runs, and tmux could not read its panes, so it was not closed: a master whose session file names no tmux pane (${untagged.map((x) => x.sessionId).join(', ')}) may run in it` };
+    const pids = new Set(panes.stdout.split('\n').map(Number).filter((n) => Number.isInteger(n) && n > 1));
+    const parent = new Map(ps.stdout.split('\n').map((l) => l.trim().split(/\s+/).map(Number)).filter((r) => r.length === 2));
+    const inPane = (pid) => {
+      for (let p = pid, n = 0; Number.isInteger(p) && p > 1 && n < 64; p = parent.get(p), n++) if (pids.has(p)) return true;
+      return false;
+    };
+    holds = untagged.some((x) => inPane(x.pid));
+  }
   const attach = () => {
     const a = go(['attach', MASTER_NAME, '--focus', 'true']);
     return a.status === 0 ? '' : `cmux could not attach it${said(a)}; open it in cmux with: cmux local-tmux attach ${MASTER_NAME}`;
@@ -244,7 +262,6 @@ function openTmux(want) {
   }
   let line;
   try {
-    const socket = typeof list.socket_path === 'string' && isAbsolute(list.socket_path) ? list.socket_path : '';
     const server = socket ? spawnSync('tmux', ['-S', socket, 'show-environment', '-g'], { encoding: 'utf8', timeout: 10000 }).stdout : '';
     const path = process.env.PATH ?? '';
     noBackslash([path]);
@@ -656,7 +673,7 @@ async function wakeWorker(name, words, { relay = false } = {}) {
     others: othersOf(reg, found, moved, session),
     // #423: a process still holding the session the listing calls ended (its session file, alive) is waited for, and
     // one that runs on is left for SendMessage, so --approve never starts a copy of it.
-    pidOf: async (sid) => liveSessions(CFG).find((s) => s.sessionId === sid)?.pid,
+    pidOf: async (sid) => liveSessions(CFG).find((s) => s.sessionId === sid),
   });
   const detail = r.detail ? ` (${r.detail})` : '';
   if (r.outcome === 'sent') {
@@ -941,7 +958,7 @@ try {
     const tm = o.open ? openTmux(o.tmux) : undefined;
     const opened = (tm ?? (o.open && openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()))))?.where ?? '';
     const note = tm?.note ? `note: ${tm.note}\n` : '';
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one` : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');

@@ -267,9 +267,19 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
   // before the process ends (tests/fixtures/real/wake-fork.ts), and a wake then starts a copy (#423). `pidOf` (its
   // <config>/sessions/<pid>.json, alive) gives that process: waited for as after a stop, and one that runs on is the
   // session running, held as busy for the caller to send by SendMessage, never woken.
+  // A file left by a process that ended without removing it may name a pid given out again since: one whose start time
+  // (ps lstart, read in UTC as Claude Code writes procStart) differs from the file's is another process, never waited for.
   if (pid === undefined && o.pidOf) {
-    const p = await o.pidOf(session).catch(() => undefined)
-    if (Number.isInteger(p) && p > 1) {
+    const f = await o.pidOf(session).catch(() => undefined)
+    const p = typeof f === 'number' ? f : f?.pid
+    const reused = async () => {
+      if (typeof f?.procStart !== 'string') return false
+      const ps = await run(['/usr/bin/env', 'TZ=UTC0', 'LC_ALL=C', '/bin/ps', '-o', 'lstart=', '-p', String(p)], 3_000)
+      const words = (t) => t.trim().split(/\s+/).join(' ')
+      const now = ps?.exitCode === 0 ? words(ps.stdout) : ''
+      return now !== '' && now !== words(f.procStart)
+    }
+    if (Number.isInteger(p) && p > 1 && !(await reused())) {
       pid = p
       if (!(await gone())) return { outcome: 'busy', detail: `its process ${p} still runs` }
     }

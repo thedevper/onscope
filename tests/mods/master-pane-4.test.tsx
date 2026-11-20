@@ -611,6 +611,24 @@ test('a press on a background worker the listing dropped while its process runs:
   await ui.unmount()
 })
 
+// Two session files name the worker: one left by a process that ended (its pid since given out again) and the
+// resumed one, which still runs. The newest start is waited for, whichever file the folder lists first.
+test('a press whose worker has a stale session file beside its running one: the running one is waited for', async ($, on) => {
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP),
+    [`${CONFIG}/sessions/1111.json`]: { text: JSON.stringify({ pid: 1111, sessionId: 'sess-w3', kind: 'bg', status: 'idle', startedAt: NOW - 7_200_000 }), mtimeMs: NOW - 7_200_000 },
+    [`${CONFIG}/sessions/4242.json`]: { text: JSON.stringify({ pid: 4242, sessionId: 'sess-w3', kind: 'bg', status: 'idle', startedAt: NOW - 60_000 }), mtimeMs: NOW } }
+  const w = world(on, files, { agents: [AGENTS[0]] })
+  w.live.dying.set('sess-w3', { pid: 4242, left: 1_000 })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const pressed = ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 60; i++) await w.clock.advance(250)
+  await pressed
+  expect(w.live.wakes).toEqual([])
+  expect(eventsOf(w).filter(e => e.kind === 'wake').map(e => [e.outcome, e.detail])).toEqual([['busy', 'its process 4242 still runs']])
+  await ui.unmount()
+})
+
 test('a press whose first wake forks: the copy is stopped and the one retry wakes the worker, so nothing is pressed again', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], IDLE_W3] })
   w.live.wakeOuts = ['note: session sess-w3 is already running in the background, so this started a copy as 02a01685.\n']
@@ -1677,6 +1695,33 @@ test('a kept set is never sent once one of its questions is asked anew, and the 
   expect(w.live.wakes).toEqual([])
   expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'asked again')).toHaveLength(1)
   expect(w.toasts.filter(t => /เพราะคำถามถูกถามใหม่หลังกด/.test(t))).toHaveLength(1)
+  await ui.unmount()
+})
+
+// Review of #443: a stamp map.mjs could not have written (unreadable) leaves its question unstamped, so a rewrite of the
+// line (waiting_at moves) never reads as that question asked anew: the kept set still goes.
+test('a question whose own stamp is unreadable is never asked anew by a rewrite: the kept set still goes', async ($, on) => {
+  const junk = (f: Record<string, { text: string; mtimeMs: number }>) => {
+    const t = f[CHECKOUT]!
+    return { [CHECKOUT]: { ...t, text: t.text.replace(/^(waiting_stamps: \S+ ;; )\S+$/m, '$1junk') } }
+  }
+  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asks({ checkout: [`${ASK_PUSH} ;; ${ASK_MERGE}`, 1, [1, 1]] }) }
+  Object.assign(files, junk(files))
+  expect(files[CHECKOUT]!.text).toMatch(/^waiting_stamps: \S+ ;; junk$/m)
+  const w = world(on, files, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  await ui.press({ key: 'ans-worker-3-1-1' })
+  await w.clock.advance(5_000)
+  // The worker writes its line again (a note, a status): waiting_at moves past the presses, its stamps stay.
+  const again = { ...asks({ checkout: [`${ASK_PUSH} ;; ${ASK_MERGE}`, -1, [1, 1]] }) }
+  Object.assign(files, junk(again))
+  await w.clock.advance(60_000)
+  w.live.agents = [AGENTS[0], IDLE_W3]
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(eventsOfKind(w, 'delivery').filter(e => e.outcome === 'asked again')).toEqual([])
+  expect(w.live.wakes).toHaveLength(1)
   await ui.unmount()
 })
 

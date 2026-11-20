@@ -609,7 +609,7 @@ const sameSet = (a: Question, b: Question) => a.set === b.set
 // A thread's questions, each in its set. An approval or a review item of a thread with sets is a set of its own (master
 // review 2026-11-05, as map.mjs keeps both out of waiting_set): answered alone, neither holds another question back.
 const questionsIn = (t: Thread, base: Omit<Parameters<typeof questionsOf>[1], 'set'>) =>
-  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamped ? t.waitingStamps : []).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
+  questionsOf(t.waitingOnOwner, { ...base, set: setOf(base.worker, t) }, t.waitingStamps.map((ms, i) => (t.waitingStamped[i] ? ms : 0))).map(q => ((q.approval || q.review) && t.waitingSet ? { ...q, set: `${q.set}\n${q.text}` } : q))
 const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x, q) && !answered.has(keyOf(x)) && !chatClosed(x))
 
 // Every open question: each worker's, numbered together across the threads it holds, each stamped by its own
@@ -968,23 +968,28 @@ async function sessionStatus($: EngineInterface, pid: unknown, session: string |
   }
 }
 // The pid in a <config>/sessions/<pid>.json that names `session` (an interactive or background one), for stopAndWake's
-// pidOf: the listing drops a pid before its process ends, and a wake then starts a copy (#423). Whether it still runs
-// is stopAndWake's to read.
-async function sessionPid($: EngineInterface, session: string): Promise<number | undefined> {
+// pidOf: the listing drops a pid before its process ends, and a wake then starts a copy (#423). Whether it still runs,
+// and is still that process (procStart), is stopAndWake's to read. Two files may name it (one left by a process that
+// ended, its pid given out again, and the resumed one): the newest start is the one that may still run, as
+// liveSessions sorts them in worker.mjs.
+async function sessionPid($: EngineInterface, session: string): Promise<{ pid: number; procStart?: string } | undefined> {
   const D = await masterData($)
   if (!D) return undefined
   const dir = `${configDir(D)}/sessions`
+  let best: { pid: number; procStart?: string; at: number } | undefined
   for (const f of await $.fs.list(dir).catch(() => [])) {
     if (!f.name.endsWith('.json')) continue
     const text = await $.fs.read(`${dir}/${f.name}`).catch(() => undefined)
     try {
-      const s = typeof text === 'string' ? (JSON.parse(text) as { sessionId?: unknown; kind?: unknown; pid?: unknown }) : undefined
-      if (s?.sessionId === session && (s.kind === 'interactive' || s.kind === 'bg') && typeof s.pid === 'number' && Number.isInteger(s.pid) && s.pid > 1) return s.pid
+      const s = typeof text === 'string' ? (JSON.parse(text) as { sessionId?: unknown; kind?: unknown; pid?: unknown; procStart?: unknown; startedAt?: unknown }) : undefined
+      if (s?.sessionId !== session || (s.kind !== 'interactive' && s.kind !== 'bg') || typeof s.pid !== 'number' || !Number.isInteger(s.pid) || s.pid <= 1) continue
+      const at = typeof s.startedAt === 'number' && Number.isFinite(s.startedAt) ? s.startedAt : 0
+      if (!best || at > best.at) best = { pid: s.pid, procStart: typeof s.procStart === 'string' ? s.procStart : undefined, at }
     } catch {
       // a torn or foreign file names no session
     }
   }
-  return undefined
+  return best && { pid: best.pid, procStart: best.procStart }
 }
 // A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
 // 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
@@ -2111,7 +2116,7 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
     events,
     workers: json(registry),
     agents: listing.exitCode === 0 ? json(listing.stdout) : { error: (listing.stderr || `exit ${listing.exitCode}`).trim().slice(0, 500) },
-    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_stamps: t.waitingStamps.map(ms => (ms ? new Date(ms).toISOString() : null)), waiting_on_owner: t.waitingOnOwner })),
+    threads: threads.map(t => ({ id: t.id, domain: t.domain, status: t.status, session: t.session, waiting_at: t.waitingAt ? new Date(t.waitingAt).toISOString() : null, waiting_set: t.waitingSet || null, waiting_stamps: t.waitingStamps.map((ms, i) => (ms && t.waitingStamped[i] ? new Date(ms).toISOString() : null)), waiting_on_owner: t.waitingOnOwner })),
     drawn: cutAll(redactAll(drawn)),
     pane: cutAll(redactAll({ answered: [...answered], drafts: [...drafts], dismissed: [...dismissed], stalls: [...stalls], loose: [...loose] })),
   }

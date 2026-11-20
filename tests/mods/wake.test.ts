@@ -202,3 +202,28 @@ test('an ended listing whose session process still runs is waited for, and held 
   expect(calls.filter(c => c === 'ps 777').length).toBe(3)
   expect(calls.filter(c => c === '--resume').length).toBe(1)
 })
+
+// A session file its process left behind names a pid given out again since: the process at that pid started at
+// another time than the file's procStart, so it is not the session and never held as busy; the same start time is.
+test('a session file whose pid now runs a process started at another time is not waited for', async () => {
+  const calls: string[] = []
+  let lstart = 'Tue Nov 17 09:30:00 2026'
+  const run = async (argv: string[]) => {
+    const ps = argv.indexOf('/bin/ps')
+    if (ps >= 0) {
+      calls.push(argv.includes('lstart=') ? `lstart ${argv.at(-1)} ${argv.slice(0, ps).join(' ')}` : `ps ${argv[ps + 2]}`)
+      return argv.includes('lstart=') ? ok(`${lstart}\n`) : ok('777\n')
+    }
+    if (argv[1] === 'agents') return ok(JSON.stringify([ENDED]))
+    calls.push(argv[1])
+    return ok(WOKE)
+  }
+  const pidOf = async (s: string) => (s === ENDED.sessionId ? { pid: 777, procStart: 'Fri Nov 20 08:00:00 2026' } : undefined)
+  expect(await stopAndWake(run, 'c', ENDED.sessionId, 'x', { tries: 5, pidOf })).toEqual({ outcome: 'sent', detail: '' })
+  expect(calls).toContain('lstart 777 /usr/bin/env TZ=UTC0 LC_ALL=C')
+  expect(calls.filter(c => c === 'ps 777')).toEqual([])
+  calls.length = 0
+  lstart = 'Fri Nov 20  08:00:00 2026'
+  expect(await stopAndWake(run, 'c', ENDED.sessionId, 'x', { tries: 5, pidOf })).toEqual({ outcome: 'busy', detail: 'its process 777 still runs' })
+  expect(calls).not.toContain('--resume')
+})

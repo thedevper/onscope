@@ -4497,6 +4497,11 @@ test('tests of owned files outside --owns are named at the start and on --scope,
 // #444: the master opened in cmux's local-tmux, where restart.mjs --self can respawn it.
 const tmuxEntry = (s, e) => writeFileSync(join(s.bin, 'tmux.json'), JSON.stringify({ count: 1, sessions: [{ session_name: 'onscope-master', ...e }], socket_path: '/nowhere/server.sock' }));
 const openMaster = (s, extra = [], env = {}) => run(s, ['--master-settings', '--open', ...extra], { ONSCOPE_MASTER: '', ...env });
+// A fake tmux whose `list-panes` prints `panes` (the pane processes' pids, one a line), or exits 1 when it is null.
+const tmuxPanes = (s, panes) => {
+  writeFileSync(join(s.bin, 'tmux'), `#!/bin/sh\ncase " $* " in *" list-panes "*) ${panes === null ? 'exit 1' : `printf '%s\\n' ${panes.join(' ')}`};; esac\nexit 0\n`);
+  chmodSync(join(s.bin, 'tmux'), 0o755);
+};
 
 test('--open --tmux starts the master detached in cmux local-tmux, in its folder, with the start line, then attaches it', () => {
   const s = setup();
@@ -4531,10 +4536,31 @@ test('--open without --tmux reuses a local-tmux master: a stale entry is closed 
   assert.equal(l.code, 0, l.stderr);
   assert.deepEqual(live.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'attach']], 'never a second master');
   assert.match(l.stdout, /attached \(the master runs in it; nothing new was started\)/);
+  // Live, with the master in it although its session file names no tmux pane (Claude Code writes the field only when
+  // tmux answers it within a second at its start): its process runs under the pane's, so only attached.
+  const untagged = setup();
+  tmuxEntry(untagged, { live: true, cwd: untagged.cwd });
+  untagged.session(process.pid, { sessionId: 'live-master', name: 'onscope-master' });
+  tmuxPanes(untagged, [process.ppid]);
+  const u = openMaster(untagged);
+  assert.equal(u.code, 0, u.stderr);
+  assert.deepEqual(untagged.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'attach']], 'never closed, never a second master');
+  // Its panes cannot be read: not closed (a master may run in it), and said.
+  const unread = setup();
+  tmuxEntry(unread, { live: true, cwd: unread.cwd });
+  unread.session(process.pid, { sessionId: 'live-master', name: 'onscope-master' });
+  tmuxPanes(unread, null);
+  const ur = openMaster(unread, ['--tmux']);
+  assert.equal(ur.code, 0, ur.stderr);
+  assert.ok(!unread.calls().some((c) => ['close', 'start'].includes(c[1])), 'nothing closed or started');
+  assert.match(ur.stdout, /could not read its panes/);
+  assert.match(ur.stdout, /started no master: one may already run/);
+  assert.doesNotMatch(ur.stdout, /start the master in/, 'no start line that would put the name on a second session (#445)');
   // Live with only a shell left (the master quit after a restart.mjs --self respawn): closed and started again.
   const shell = setup();
   tmuxEntry(shell, { live: true });
   shell.session(process.pid, { sessionId: 'elsewhere', name: 'onscope-master' });
+  tmuxPanes(shell, [2147483]);
   const sh = openMaster(shell);
   assert.equal(sh.code, 0, sh.stderr);
   assert.deepEqual(shell.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'close'], ['local-tmux', 'start'], ['local-tmux', 'attach']]);

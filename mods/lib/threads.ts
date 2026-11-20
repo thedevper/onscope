@@ -21,8 +21,9 @@ export type Thread = {
   // words (map.mjs waiting_stamps). A question with no usable stamp (an older thread, a stamps line whose count does
   // not match the questions or whose waiting_stamps_at is not waiting_at, an unreadable stamp) takes waitingAt. Empty with no question.
   waitingStamps: number[]
-  // True when waitingStamps come from the thread's own waiting_stamps, false when every one is waiting_at.
-  waitingStamped: boolean
+  // Per question, in waitingStamps' order: true when its stamp is its own (read from waiting_stamps), false when it took
+  // waitingAt (an unreadable stamp among readable ones stays false: waiting_at moves with every write of the line).
+  waitingStamped: boolean[]
   destination: string
   check: string
   next: string
@@ -61,7 +62,8 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
   // Compared with any ` # …` kept, as map.mjs compares the raw lines, so both read one file the same way.
   const tag = field('waiting_stamps_at', false)
   const stamps = tag && tag !== field('waiting_at', false) ? [] : waitingLines(field('waiting_stamps'))
-  const waitingStamps = asked.map((_, i) => (stamps.length === asked.length && Date.parse(stamps[i]!)) || waitingAt)
+  const own = asked.map((_, i) => (stamps.length === asked.length && Date.parse(stamps[i]!)) || 0)
+  const waitingStamps = own.map(ms => ms || waitingAt)
   const parked = bullets('Parked').filter(b => !PLACEHOLDER.test(b))
   return {
     id: field('id'),
@@ -75,7 +77,7 @@ export function parseThread(raw: string): Omit<Thread, 'path' | 'domainDir' | 'm
     waitingAt,
     waitingSet: field('waiting_set').replace(/^null$/, ''),
     waitingStamps,
-    waitingStamped: stamps.length === asked.length && asked.length > 0,
+    waitingStamped: own.map(Boolean),
     destination: line('Destination'),
     check: line('Check'),
     next: bullets('Next')[0] ?? '',

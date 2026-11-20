@@ -56,7 +56,7 @@ function setup() {
     kids.push(p);
     p.gone = new Promise((r) => p.once('exit', r));
     await new Promise((r) => p.once('spawn', r));
-    writeFileSync(join(cfg, 'sessions', `${p.pid}.json`), JSON.stringify({ pid: p.pid, sessionId: id, kind: 'interactive', name: 'onscope-master', status, startedAt: Date.now(), procStart: procStart ?? lstart(p.pid) }));
+    writeFileSync(join(cfg, 'sessions', `${p.pid}.json`), JSON.stringify({ pid: p.pid, sessionId: id, kind: 'interactive', name: 'onscope-master', status: status ?? undefined, startedAt: Date.now(), procStart: procStart ?? lstart(p.pid) }));
     return p;
   };
   const start = (sid, env = {}) => {
@@ -109,12 +109,16 @@ test("a session with the master's name that is not an older master of this onsco
   const reused = await s.session('bbbb0000-0000-4000-8000-0000000000b2', s.settings, { procStart: 'Thu Jan  1 00:00:00 1970' });
   // An older master in the middle of a turn: never cut off.
   const busy = await s.session('bbbb0000-0000-4000-8000-0000000000b3', s.settings, { status: 'busy' });
+  // One on a permission prompt or a question (Claude Code writes status "waiting"), and one whose status is not
+  // written: the owner may be about to answer it, so only a plainly idle one is ended.
+  const waiting = await s.session('bbbb0000-0000-4000-8000-0000000000b4', s.settings, { status: 'waiting' });
+  const unknown = await s.session('bbbb0000-0000-4000-8000-0000000000b5', s.settings, { status: null });
   await sleep(1100); // all older than this master: only what each one is keeps it running
   const ctx = s.start(NEW);
   await sleep(300);
-  assert.ok(s.alive(own) && s.alive(reused) && s.alive(busy), 'none is ended');
+  assert.ok(s.alive(own) && s.alive(reused) && s.alive(busy) && s.alive(waiting) && s.alive(unknown), 'none is ended');
   assert.doesNotMatch(ctx, /Older master sessions/);
-  for (const id of ['bbbb0000-0000-4000-8000-0000000000b1', 'bbbb0000-0000-4000-8000-0000000000b2', 'bbbb0000-0000-4000-8000-0000000000b3']) {
+  for (const id of ['bbbb0000-0000-4000-8000-0000000000b1', 'bbbb0000-0000-4000-8000-0000000000b2', 'bbbb0000-0000-4000-8000-0000000000b3', 'bbbb0000-0000-4000-8000-0000000000b4', 'bbbb0000-0000-4000-8000-0000000000b5']) {
     assert.ok(ctx.split('\n').some((l) => l.includes(id) && /left running/.test(l) && /\/rename/.test(l)), `${id} named: ${ctx}`);
   }
 });

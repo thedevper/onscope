@@ -159,7 +159,8 @@ async function handOver(from, to) {
 // it), so a reused pid is never signalled, and whose command line's --settings file sets ONSCOPE_MASTER to this data
 // folder (the master settings, or cmux's copy of them). Older: started before this master's own claude (read as
 // restart.mjs masterProcess reads it), so two masters starting together never end each other, and nothing is ended
-// when this one's own process cannot be read. Not busy: a turn the owner may be in is never cut off. Any other
+// when this one's own process cannot be read. Plainly idle: a turn the owner may be in, a permission prompt or a
+// question waiting on the owner (status "waiting"), or a status not written, is never cut off. Any other
 // session with the name is left running and named.
 // The settings a command line names (`--settings <file>` or `--settings=<file>`), read as JSON. ps loses the quoting,
 // so a path with a space reads as several words: the shortest run of words from the flag on that is a settings file.
@@ -192,13 +193,13 @@ async function nameLines(D, id) {
   for (const s of others.filter((x) => x.pid !== me?.pid)) {
     let gone = false;
     try {
-      gone = s.status !== 'busy' && isMaster(s) && process.kill(s.pid, 'SIGTERM');
+      gone = s.status === 'idle' && isMaster(s) && process.kill(s.pid, 'SIGTERM');
     } catch {}
     (gone ? ended : left).push(`${s.sessionId} (pid ${s.pid}, ${s.status ?? 'status unknown'})`);
   }
   return [
     ended.length ? `Older master sessions that still carried the name onscope-master were ended (SIGTERM), so a worker's message to onscope-master now reaches only this one: ${ended.join(', ')}. Tell the owner in one line.` : '',
-    left.length ? `Also carrying the name onscope-master but not confirmed as an older master of this onscope, so left running: ${left.join(', ')}; until each is renamed (/rename in it) or quit, a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
+    left.length ? `Also carrying the name onscope-master, and left running because each is not idle (the owner may be in it) or not confirmed as an older master of this onscope: ${left.join(', ')}; until each is renamed (/rename in it) or quit, a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
   ].filter(Boolean).join('\n');
 }
 // The handoff of a fresh restart (restart.mjs --self writes D/master-handoff.json just before it respawns the pane):

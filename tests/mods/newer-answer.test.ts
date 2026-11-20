@@ -76,6 +76,15 @@ test('prose lines and a background task\'s notification are no answer, even when
   expect(newerAnswer(tail(prompt('From the master: rebase first.\npush the docs fix after CI')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeUndefined()
   // A prefix ending in a colon that is no label.
   expect(newerAnswer(tail(prompt('Note: push the docs fix after CI')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeUndefined()
+  // An @name alone is an address, no answer label: prose after it is no answer; a whole choice after it is one.
+  expect(newerAnswer(tail(prompt('@worker-3 push the docs fix after CI')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeUndefined()
+  expect(newerAnswer(tail(prompt('@worker-3: push the docs fix after CI')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeUndefined()
+  expect(newerAnswer(tail(prompt('@worker-3 push')), { choice: 'ไม่ push', at: AT }, ['push'])?.text).toBe('@worker-3 push')
+  expect(newerAnswer(tail(prompt('@worker-3 ตอบ: push (final)')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeDefined()
+  // the master's own words after an address: a choice with a stop or a note in brackets still answers
+  expect(newerAnswer(tail(prompt('@worker-3 push (final, supersedes ไม่ push)')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeDefined()
+  expect(newerAnswer(tail(prompt('@worker-3 push.')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeDefined()
+  expect(newerAnswer(tail(prompt('@worker-3 push (final) then rebase')), { choice: 'ไม่ push', at: AT }, ['push'])).toBeUndefined()
   // A task notification (a background job's output) that starts with a choice, or is only one.
   expect(newerAnswer(tail(prompt('ไม่ push จนกว่า CI ผ่าน', AT + 1, { origin: { kind: 'task-notification' } })), { choice: 'push', at: AT }, ['ไม่ push'])).toBeUndefined()
   expect(newerAnswer(tail(prompt('ไม่ push', AT + 1, { origin: { kind: 'task-notification' } })), { choice: 'push', at: AT }, ['ไม่ push'])).toBeUndefined()

@@ -28,8 +28,9 @@ export type WakeOptions = {
   // anything else is held as busy, as without it.
   status?: (pid: number) => Promise<string | undefined>
   // The pid of a live process that holds `session` (its <config>/sessions/<pid>.json), read when the listing says it
-  // has ended or does not list it: waited for before the wake, and held as busy while it runs (#423).
-  pidOf?: (session: string) => Promise<number | undefined>
+  // has ended or does not list it: waited for before the wake, and held as busy while it runs (#423). With the file's
+  // procStart, a pid now running a process started at another time (the pid given out again) is not waited for.
+  pidOf?: (session: string) => Promise<number | { pid: number; procStart?: string } | undefined>
 }
 type Shell = { pid: number; command: string }
 
@@ -59,9 +60,15 @@ export const bareChoice = (o: string) => o.replace(/\s*\((?:แนะนำ|reco
 // A letter, mark or digit of any script: a choice followed by one is part of a longer word ("push" in "pushed",
 // "ไม่" in "ไม่ได้"), never the choice itself.
 const WORD = /[\p{L}\p{M}\p{N}]/u
-// The labels a message names its answer with: "ตอบ:" / "answer:", "@worker-3", "Q2:", alone or together. Any other
-// "<words>:" ("From the master: rebase first.") is prose, never a label.
-const LABEL = /^(?:@[^\s:]+[\s:]+)?(?:(?:ตอบ|answer|Q\d+)\s*:\s*)?/i
+// The labels a message names its answer with: "ตอบ:" / "answer:", "Q2:", after an "@worker-3" or not. An "@worker-3"
+// alone is only an address: what follows it answers only when it is a whole choice ("@worker-3 B", "@worker-3 B
+// (final)"), never prose that starts with one ("@worker-3 push the docs fix after CI"). Any other "<words>:" ("From
+// the master: rebase first.") is prose, never a label.
+const AT = /^@[^\s:]+[\s:]+/
+// What may follow a choice after an "@worker-3" alone: nothing, a stop, or one note in brackets ("@worker-3 B (final,
+// supersedes A)"); never more words.
+const TAIL = /^\s*[.!]?\s*(?:\([^)]*\))?\s*[.!]?$/
+const LABEL = /^(?:ตอบ|answer|Q\d+)\s*:\s*/i
 // The pane's own late send ends with the press time (master-pane.tsx deliverQueued).
 const PRESSED = /\s*\(กดใน master pane เมื่อ [^)]*\)$/
 // The master's --approve relay (scripts/lib/approve.mjs): its last line is "<the [อนุมัติ] question> → <the pick>".
@@ -79,8 +86,16 @@ function answerIn(text: string, choices: string[]): string | undefined {
   if (only !== undefined) return only
   for (const line of text.split('\n')) {
     const t = line.trim()
-    const label = LABEL.exec(t)![0]
-    const head = RELAYED.exec(t)?.[1].trim() ?? (label ? t.slice(label.length).trim() : undefined)
+    const at = AT.exec(t)?.[0] ?? ''
+    const rest = t.slice(at.length).trim()
+    const label = LABEL.exec(rest)?.[0]
+    if (at && !label) {
+      const r = rest.replace(PRESSED, '').trim()
+      const c = byLength.find(o => r.startsWith(o) && TAIL.test(r.slice(o.length)))
+      if (c !== undefined) return c
+      continue
+    }
+    const head = RELAYED.exec(t)?.[1].trim() ?? (label ? rest.slice(label.length).trim() : undefined)
     const c = head === undefined ? undefined : byLength.find(o => head.startsWith(o) && !WORD.test(head[o.length] ?? ' '))
     if (c !== undefined) return c
   }
