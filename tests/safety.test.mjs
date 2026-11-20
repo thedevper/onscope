@@ -1709,3 +1709,122 @@ test('a yes the master pane delivered confirms in an adopted or loose session on
     }
   }
 });
+
+// #404: the owner pressed yes, then typed another message while Claude still worked; set refused with only
+// "not confirmed". The message still ends the request (it may be "wait, not yet"), but the refusal names it,
+// and a new preview asks again.
+test("set refused after an owner's message ended a pressed yes names that message; a new preview and press then confirm", () => {
+  const args = ['rm-trash', 'off'];
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    for (const absorbed of [false, true]) {
+      const how = `${label}${absorbed ? ' (absorbed mid-turn)' : ''}`;
+      const { env, safetyCli } = sandbox();
+      writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+      const pre = arm(env, args, session);
+      const file = transcript(pre.stdout);
+      press(file, `Apply this switch? ${confirmLine(pre.stdout)}`, 'Yes (Recommended)');
+      arrives({ ...env, ...extra }, session, 'also, how is\nPR 12 doing?', file, TYPED, absorbed);
+      const res = setAs({ ...env, ...extra }, session, args, file);
+      assert.equal(res.code, 2, how);
+      assert.match(res.stderr, /the owner's message "also, how is PR 12 doing\?" came after the confirm line was shown and was not a yes, so it ended that request and any yes before it no longer counts\. Run preview again and ask again\./, how);
+      const again = arm(env, args, session);
+      const line = confirmLine(again.stdout);
+      assert.ok(line, `${how}: ${again.stdout}`);
+      appendFileSync(file, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: again.stdout }] } }) + '\n');
+      press(file, `Apply this switch? ${line}`, 'Yes (Recommended)');
+      const ok = setAs({ ...env, ...extra }, session, args, file);
+      assert.equal(ok.code, 0, `${how}: ${ok.stderr}`);
+      assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+    }
+  }
+});
+
+test("the owner's message a refusal names is kept with credentials taken out", () => {
+  const args = ['rm-trash', 'off'];
+  const { env } = sandbox();
+  const pre = arm(env, args, 'owner');
+  const file = transcript(pre.stdout);
+  const token = 'ghp_' + 'a1B2c3D4e5'.repeat(4).slice(0, 36);
+  say(env, 'owner', `use ${token} for it`, file);
+  const res = setAs(env, 'owner', args, file);
+  assert.equal(res.code, 2);
+  assert.doesNotMatch(res.stderr, /ghp_/);
+  assert.doesNotMatch(readFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'safety.pending.json'), 'utf8'), /ghp_/);
+  // A message that was only the credential leaves nothing to quote: a placeholder, never "".
+  const again = arm(env, args, 'owner');
+  say(env, 'owner', token, transcript(again.stdout));
+  const bare = setAs(env, 'owner', args, transcript(again.stdout));
+  assert.equal(bare.code, 2);
+  assert.match(bare.stderr, /the owner's message "\(a message that held only a credential or private text, not shown\)" came after/);
+  assert.doesNotMatch(bare.stderr, /ghp_/);
+});
+
+// #404: the quoted message is cut at 60 characters (not UTF-16 units) with …; a plain no does not say to ask again.
+test("the owner's message a refusal names is cut at 60 characters, and after a plain no set does not say ask again", () => {
+  const args = ['rm-trash', 'off'];
+  const { env } = sandbox();
+  for (const [said, shown] of [['😀'.repeat(60), '😀'.repeat(60)], ['😀'.repeat(61), `${'😀'.repeat(60)}…`]]) {
+    const pre = arm(env, args, 'owner');
+    say(env, 'owner', said, transcript(pre.stdout));
+    const res = setAs(env, 'owner', args, transcript(pre.stdout));
+    assert.equal(res.code, 2);
+    assert.ok(res.stderr.includes(`the owner's message "${shown}" came after`), res.stderr);
+  }
+  for (const no of ['no', 'ไม่ครับ']) {
+    const pre = arm(env, args, 'owner');
+    say(env, 'owner', no, transcript(pre.stdout));
+    const res = setAs(env, 'owner', args, transcript(pre.stdout));
+    assert.equal(res.code, 2);
+    assert.match(res.stderr, /The owner said no: do not ask again unless they ask for it\./, no);
+    assert.doesNotMatch(res.stderr, /ask again\. Nothing/, no);
+  }
+});
+
+test('a refusal with no ended request, or one a newer preview replaced, keeps the plain "not confirmed" reason', () => {
+  const args = ['rm-trash', 'off'];
+  const { env } = sandbox();
+  const pre = arm(env, args, 'owner');
+  const file = transcript(pre.stdout);
+  say(env, 'owner', 'not now', file);
+  arm(env, args, 'owner'); // asked again: the new request waits, so the old message is not the reason
+  const res = setAs(env, 'owner', args, file);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /the owner has not confirmed rm-trash off/);
+  assert.doesNotMatch(res.stderr, /not now/);
+  // A typed yes turned down (the reply does not hold the confirm line) is never named as the message that ended it.
+  const again = arm(env, args, 'owner');
+  say(env, 'owner', 'yes', transcript('no confirm line here'));
+  const turned = setAs(env, 'owner', args, transcript(again.stdout));
+  assert.equal(turned.code, 2);
+  assert.match(turned.stderr, /the owner has not confirmed rm-trash off/);
+  assert.doesNotMatch(turned.stderr, /the owner's message/);
+});
+
+// #404: a second preview run as `preview … | grep confirm` was never armed, and said "not a Claude Code session".
+test('a preview the hook did not see as one plain command, in a Claude Code session, says so instead of "not a Claude Code session"', () => {
+  const { env } = sandbox();
+  const args = ['push', 'auto', '--scope', 'global'];
+  const script = join(ROOT, 'scripts', 'safety.mjs');
+  for (const command of [`node ${sh([script, 'preview', ...args])} | grep confirm`, `node ${sh([script, 'preview', ...args])}; echo done`]) {
+    hookSees(env, 's-1', command);
+    const res = node('safety.mjs', { ...env, CLAUDE_CODE_SESSION_ID: 's-1' }, ['preview', ...args]);
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /Show the owner this line exactly/, command);
+    assert.equal(lastLine(res.stdout), 'unarmed: run the preview again alone, as one plain command', command);
+    assert.match(res.stdout, /^onscope's hook did not arm this preview: run it alone as one plain command, with no pipe.*hidden by a sandbox\)\.$/m, command);
+  }
+});
+
+// #404: a repo-scoped push auto drops the machine-wide Bash(git push *) ask rule; the preview says so in one line.
+test('a narrower push switch that removes the machine-wide git push ask rule says so; a global one does not', () => {
+  const NOTE = /^Note: this removes the machine-wide Bash\(git push \*\) ask rule/m;
+  const { repo, safetyCli } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  const narrow = safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', repo);
+  assert.equal(narrow.code, 0, narrow.stderr);
+  assert.match(narrow.stdout, NOTE);
+  const wide = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+  assert.equal(wide.code, 0, wide.stderr);
+  assert.doesNotMatch(wide.stdout, NOTE);
+  const none = sandbox();
+  assert.doesNotMatch(none.safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', none.repo).stdout, NOTE);
+});

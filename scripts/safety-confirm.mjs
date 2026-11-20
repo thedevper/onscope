@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync 
 import { basename, dirname, join } from 'node:path';
 import { readJson, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
+import { clean } from './lib/redact.mjs';
 import { withLock } from './lib/lock.mjs';
 import { shellWords } from './shell-words.mjs';
 
@@ -44,13 +45,15 @@ const pending = () => {
   const now = Date.now();
   const sessions = Object.fromEntries(Object.entries(p.sessions && typeof p.sessions === 'object' ? p.sessions : {}).filter(([, e]) => (e?.request ? now - e.at < WINDOW : now - e?.armed < 60_000)));
   const sets = Object.fromEntries(Object.entries(p.sets && typeof p.sets === 'object' ? p.sets : {}).filter(([, t]) => now - t?.at < 60_000));
-  return { sessions, sets };
+  // A request an owner's prompt that was no yes ended, kept for the confirm window so set can name that prompt (#404).
+  const ended = Object.fromEntries(Object.entries(p.ended && typeof p.ended === 'object' ? p.ended : {}).filter(([, x]) => now - x?.at < WINDOW));
+  return { sessions, sets, ended };
 };
 const write = (path, value) => {
   mkdirSync(dirname(path), { recursive: true });
   writeJsonAtomic(path, value);
 };
-const save = (p) => (Object.keys(p.sessions).length || Object.keys(p.sets).length ? write(pendingPath(), p) : rmSync(pendingPath(), { force: true }));
+const save = (p) => ([p.sessions, p.sets, p.ended].some((o) => Object.keys(o).length) ? write(pendingPath(), p) : rmSync(pendingPath(), { force: true }));
 // The marks, or the reason they cannot be trusted: a marks file that exists but cannot be read,
 // parsed or has no marks array is an error, never "no marks", because the next write would wipe every used mark.
 function loadMarks() {
@@ -110,6 +113,7 @@ export function propose(request, args) {
     const [sid] = Object.entries(p.sessions).filter(([, e]) => e.args === args && Date.now() - e.armed < 60_000).sort(([, a], [, b]) => b.armed - a.armed)[0] ?? [];
     if (!sid) return false;
     p.sessions[sid] = { ...p.sessions[sid], request, at: Date.now() };
+    delete p.ended[sid];
     save(p);
     return true;
   });
@@ -119,6 +123,17 @@ const YES = new Set(['yes', 'y', 'yep', 'yeah', 'ok', 'okay', 'sure', 'confirm',
 // A short answer as isYes compares it: lowercased, Thai polite endings and trailing punctuation taken off.
 export const plainAnswer = (prompt) => String(prompt ?? '').toLowerCase().replace(/(ครับ|ค่ะ|คะ|จ้า|นะ)+/g, '').replace(/[\s.!,]+$/u, '').trim();
 export const isYes = (prompt) => YES.has(plainAnswer(prompt));
+// A plain no: set's refusal then does not tell Claude to ask again (#404).
+const NO = new Set(['no', 'n', 'nope', 'not now', 'cancel', 'stop', "don't", 'ไม่', 'ไม่เอา', 'ไม่ใช่', 'ยกเลิก', 'อย่า']);
+export const isNo = (prompt) => NO.has(plainAnswer(prompt));
+// The owner's message as set's refusal quotes it: credentials and private text taken out, cut to 60 characters
+// (not UTF-16 units) with … when cut, and a placeholder when nothing is left to show.
+const SAID = 60;
+const quoted = (prompt) => {
+  const chars = Array.from(clean(String(prompt ?? '')).replace(/\s+/g, ' ').trim());
+  if (!chars.length) return '(a message that held only a credential or private text, not shown)';
+  return chars.length > SAID ? `${chars.slice(0, SAID).join('')}…` : chars.join('');
+};
 
 // Claude's last reply in a transcript (JSONL): the text of the assistant entries in the last turn
 // that has any, a turn starting at each prompt typed into the session (not a tool result).
@@ -277,11 +292,15 @@ export function confirmPrompt(input) {
     const e = sentAs(input.transcript_path, input.prompt, entry.request);
     keep = byOther(e) && !paneDelivered(sid, input.prompt, e);
   } finally {
-    // Only the request this prompt answered: a newer preview made while the hook polled stays pending.
+    // Only the request this prompt answered: a newer preview made while the hook polled stays pending. A prompt
+    // that is not a yes is kept as what ended it, so set's refusal names it (#404: the owner pressed yes, then typed
+    // another message mid-turn, and set said only "not confirmed"); a yes turned down keeps the plain reason.
+    // record() marks only a yes, so isYes alone tells the two apart. Kept redacted: it is the owner's text.
     if (!keep) withLock(pendingPath(), () => {
       const p = pending();
       if (p.sessions[sid]?.request?.request !== entry.request.request) return;
       delete p.sessions[sid];
+      if (!isYes(input.prompt)) p.ended[sid] = { ...entry.request, at: Date.now(), said: quoted(input.prompt), no: isNo(input.prompt) };
       save(p);
     });
   }
@@ -348,8 +367,9 @@ function writeMark(r, sid) {
 // The unused mark for this request from the session the set call runs in (its one-shot token),
 // marked used; waits up to 3 s while that session's matching request is still pending (the
 // UserPromptSubmit hook runs async). Undefined when there is no token or no yes from that session.
+// `why.ended` gets the prompt that ended this request (pending().ended), for set's refusal.
 const UNUSABLE = Symbol('unusable marks file');
-export function takeMark(request, args) {
+export function takeMark(request, args, why = {}) {
   const token = withLock(pendingPath(), () => {
     const p = pending();
     const t = p.sets[args];
@@ -375,10 +395,16 @@ export function takeMark(request, args) {
     if (taken === UNUSABLE) return undefined; // said once, never retried
     if (taken) return taken;
     let waiting = false;
+    let p;
     try {
-      waiting = same(pending().sessions[token.session]?.request, request);
+      p = pending();
+      waiting = same(p.sessions[token.session]?.request, request);
     } catch {} // unreadable now: nothing more to wait for
-    if (Date.now() > until || !waiting) return undefined;
+    if (Date.now() > until || !waiting) {
+      // propose() drops it when a newer request of that session waits, so a later preview's refusal never names it.
+      if (same(p?.ended[token.session], request)) why.ended = p.ended[token.session];
+      return undefined;
+    }
     pause(100);
   }
 }

@@ -368,16 +368,17 @@ function scopeKey(args, state, unset) {
 }
 
 // An exit-2 refusal raised inside set: thrown, not process.exit, so the safety.json lock is released.
-// `reason` (or `busy`) is what a preview's fixed last line says.
+// `reason` (or `busy`, `unarmed`) is what a preview's fixed last line says.
 class Stop extends Error {
   constructor(message, { reason, busy } = {}) {
     super(message);
     Object.assign(this, { reason, busy });
   }
 }
-// A preview that cannot lead to a confirmed change ends in one of two fixed last lines, printed only by the
-// CLI entry below, so the skill needs one rule: "cannot apply: <reason>" or "busy: run the preview again".
-const lastLine = ({ reason, busy }) => (busy ? 'busy: run the preview again' : `cannot apply: ${String(reason).replace(/\s*[\r\n]+\s*/g, ' ')}`);
+// A preview that cannot lead to a confirmed change ends in one of three fixed last lines, printed only by the
+// CLI entry below, so the skill needs one rule each: "cannot apply: <reason>", "busy: run the preview again"
+// or, when the hook did not arm it (#404), "unarmed: run the preview again alone, as one plain command".
+const lastLine = ({ reason, busy, unarmed }) => (unarmed ? 'unarmed: run the preview again alone, as one plain command' : busy ? 'busy: run the preview again' : `cannot apply: ${String(reason).replace(/\s*[\r\n]+\s*/g, ' ')}`);
 
 // set writes safety.json read-modify-write, so a write runs under its lock; a preview writes nothing.
 function set(args, write, key) {
@@ -452,7 +453,12 @@ function setUnlocked(args, write, key) {
   // project switch can cover a repo), so removing even an "ask" can let a looser value through.
   const loosens = unset || loosening(line, value);
   if (write && loosens) {
-    const mark = takeMark({ scope, line, to: value }, key);
+    const why = {};
+    const mark = takeMark({ scope, line, to: value }, key, why);
+    if (!mark && why.ended) {
+      const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : 'Run preview again and ask again.';
+      throw new Stop(`onscope safety: refused: the owner's message "${why.ended.said}" came after the confirm line was shown and was not a yes, so it ended that request and any yes before it no longer counts. ${next} Nothing was written.`);
+    }
     if (!mark) {
       throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message or press a yes in an AskUserQuestion whose question holds the confirm line. Nothing was written.`);
     }
@@ -479,6 +485,11 @@ function setUnlocked(args, write, key) {
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
+    // A Bash ask rule cannot name a folder, so a narrower push switch drops it for every repo (#404): say so.
+    const asks = (s) => Array.isArray(s.permissions?.ask) && s.permissions.ask.includes(PUSH_ASK);
+    if (scope !== 'global' && asks(settings) && !asks(after)) {
+      console.log(`Note: this removes the machine-wide ${PUSH_ASK} ask rule (it cannot be limited to one folder); onscope's own hook still asks before a git push in every repo where push is ask.`);
+    }
     if (!write) {
       // A worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes that is
       // dropped: say so at once (2026-11-03: a worker asked the owner twice, and blamed a message that came
@@ -500,6 +511,15 @@ function setUnlocked(args, write, key) {
         }
         if (!asked) {
           console.log(`\nNothing written. Undo after applying: ${undo}.`);
+          // In a Claude Code session (its Bash has CLAUDE_CODE_SESSION_ID) the hook arms only a plain preview
+          // command with these exact words: a pipe, `;` or `&&` (#404: `preview … | grep confirm`) or a word the
+          // shell expands (`~`, `$VAR`) leaves it unarmed. The hook cannot say which, so the reason names the
+          // common cause first and the two others it also swallows (a held lock, a sandboxed data folder).
+          // It gets its own last line, which the skill reruns once; the reason goes on the line above it.
+          if (process.env.CLAUDE_CODE_SESSION_ID) {
+            console.log("onscope's hook did not arm this preview: run it alone as one plain command, with no pipe, ';', '&&', '~' or '$VAR' in it, as node <path>/safety.mjs preview …; if it already was, the hook could not reach the onscope data folder (held by another session, or hidden by a sandbox).");
+            return { unarmed: true };
+          }
           return { reason: 'nothing can record a yes from this session (it is not a Claude Code session, or its sandbox hides the onscope data folder)' };
         }
         console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
