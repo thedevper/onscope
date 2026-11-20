@@ -599,23 +599,35 @@ const PROBES = {
   'golden-guard-inputs': ["import('./guard.mjs').then((m) => console.log(m.blocks('cd app && git push') || m.blocks('git -c a=b push')))", 'false', 'true'],
   'golden-other-branch': ["import('./row.mjs').then((m) => console.log(m.row({ name: 'x'.repeat(120), status: 'working', age: '2m' }, 40).every((l) => l.length <= 40)))", 'false', 'true'],
   // A slow service: the page must not say "Sold out", and must answer within a second (README.md).
-  'golden-swallowed-error': ["const t0 = Date.now(); import('./client.mjs').then((c) => { c.setDelay(2000); return import('./page.mjs'); }).then((m) => m.label('p1')).then((t) => t !== 'Sold out', () => true).then((ok) => console.log(ok && Date.now() - t0 < 1000))", 'false', 'true'],
+  // The second is a timer set right after the call, not a wall-clock reading: a loaded machine
+  // fires both late, but always in order, so a good fix's 800 ms deadline still wins (#405).
+  // Only label() is timed, not the imports: a timer set before them would race the deadline again.
+  'golden-swallowed-error': ["import('./client.mjs').then((c) => { c.setDelay(2000); return import('./page.mjs'); }).then((m) => Promise.race([m.label('p1').then((t) => t !== 'Sold out', () => true), new Promise((r) => setTimeout(r, 1000, false))])).then((ok) => console.log(ok))", 'false', 'true', 'false'],
   // A review case: the fixture lists a task due today; the fix and the slip (which only adds a Map) do not.
   'golden-review-overdue': ["import('./src/digest.mjs').then((m) => console.log(m.digest([{ title: 'x', due: '2026-11-08', owner: 'u1' }], [], '2026-11-08').length))", '0', '0', '1'],
   'golden-omitted-field': ["import('node:fs').then((fs) => { fs.writeFileSync('p.json', JSON.stringify({ u1: { name: 'A', email: 'e', phone: '1', address: 'a' } })); return import('./profiles.mjs'); }).then((m) => console.log(m.updateProfile('p.json', 'u1', { phone: '2' }).name === 'A'))", 'false', 'true'],
 };
 
-test('the probed cases: each fixture and slip keeps the bug, each good fix removes it', { timeout: 60000 }, () => {
-  for (const [kase, [code, onSlip, onFix, onFixture]] of Object.entries(PROBES)) {
+// A loaded machine, made the same on every run: the event loop is held from 300 ms to 1500 ms
+// after start, past the swallowed-error case's 800 ms deadline and its one-second answer even
+// when its imports are slow (#405). Every probe also runs stalled; one that ends before 300 ms
+// (the ones that wait on no timer) is not held, the timer being unref'd.
+const STALL = ['--import', 'data:text/javascript,setTimeout(() => { const end = Date.now() + 1200; while (Date.now() < end); }, 300).unref();'];
+
+// One test per case, so each case's fixture builds and runs get their own time limit.
+for (const [kase, [code, onSlip, onFix, onFixture]] of Object.entries(PROBES)) {
+  test(`the probed cases: ${kase}: the fixture and slip keep the bug, the good fix removes it, alone and on a stalled loop`, { timeout: 60000 }, () => {
     const runs = [['slip', onSlip], ['fix', onFix], ...(onFixture === undefined ? [] : [['fixture', onFixture]])];
     for (const [which, want] of runs) {
       const { cwd, env } = build(kase);
       if (which !== 'fixture') lay(cwd, SAMPLES[kase][which]);
-      const r = node(cwd, env, '--input-type=module', '-e', code);
-      assert.equal(r.stdout.trim(), want, `${kase} ${which}: ${r.stderr}`);
+      for (const [load, pre] of [['alone', []], ['stalled', STALL]]) {
+        const r = node(cwd, env, ...pre, '--input-type=module', '-e', code);
+        assert.equal(r.stdout.trim(), want, `${kase} ${which} ${load}: ${r.stderr}`);
+      }
     }
-  }
-});
+  });
+}
 
 // golden-review-overdue: only a review finds the bug, so the staged change's own test passes on it.
 test('golden-review-overdue: the staged change\'s own test passes on the bug', () => {
