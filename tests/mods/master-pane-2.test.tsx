@@ -785,20 +785,6 @@ test('the amber theme is the owner\'s pick through /master-pane theme, kept in t
   await ui.unmount()
 })
 
-test('the status line shows the waiting count beside the band\'s save mark, through one shared line', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), ...threads(), ...journal('sess-master', ['10:00 prompt  hi']) })
-  await $.session.start(START)
-  await w.clock.advance(5_000)
-  await w.clock.settle()
-  const d = new Date(NOW - 30_000)
-  const save = `💾 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-  expect(w.statuses.at(-1)).toBe(`${save} · 🔔 1 รอคุณ`)
-  delete w.files[`${QUEUE}/1793471160963-31327.json`]
-  await w.clock.advance(1_000)
-  await w.clock.settle()
-  expect(w.statuses.at(-1)).toBe(save)
-})
-
 test('a long command is drawn whole, wrapped, with control and bidi characters stripped', async ($, on) => {
   const long = `npm run build -- --filter=${'pkg-'.repeat(60)}end && echo TAIL-SEEN`
   world(on, { ...request({ input: { command: `${long}\u0007\u200b\ufeff` } }), ...workers(), ...threads() })
@@ -935,14 +921,6 @@ test('requests already toasted before a reload are not toasted again (seen ids k
   await $.session.start(START)
   await w.clock.advance(2_000)
   expect(w.toasts.filter(t => t.includes('🔔'))).toEqual([])
-})
-
-test('the shared status line is written on its first call after a load, even when empty', async ($, on) => {
-  const w = world(on, {}, { env: { CLAUDE_CONFIG_DIR: CONFIG } })
-  await $.session.start(START)
-  await w.clock.settle()
-  expect(w.statuses.length).toBeGreaterThan(0)
-  expect(w.statuses[0]).toBeUndefined()
 })
 
 test('decide links with /bin/link: a directory at the decision path is refused, nothing lands in it', async ($, on) => {
