@@ -1,7 +1,7 @@
 // Owner decision (2026-11-02): in bypassPermissions the secret scan never asks; what it would ask
 // becomes a warning, except a credential hit, which is denied (F2). Other modes ask as before.
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
@@ -169,4 +169,55 @@ test('a push inside bash -c asks under push = ask even when git push * is a nati
   const s = sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } });
   const r = run(s, 'bash -c "git push origin main"', s.repo, 'default');
   assert.match(r.out.hookSpecificOutput?.permissionDecisionReason ?? '', /git push asks first/, r.stdout);
+});
+
+// #426: the owner approved a value at commit (scan id A), and the push of that same commit was denied again with a
+// new id B for the same lines. An approval at commit covers pushing the same value at the same file and line.
+test('bypassPermissions: the owner\'s allow at commit also lets the push of the same lines through (#426)', () => {
+  const s = sandbox();
+  const data = join(s.env.CLAUDE_CONFIG_DIR, 'onscope');
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers: [{ name: 'w1', session: 's-1', kind: 'bg' }, { name: 'w2', session: 's-2', kind: 'bg' }] }));
+  const remote = join(s.home, 'remote.git');
+  git(s.home, 'init', '-q', '--bare', remote);
+  git(s.repo, 'remote', 'add', 'origin', remote);
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  git(s.repo, 'fetch', '-q', 'origin');
+  const hook = (command, sid = 's-1') => {
+    const res = runEntry({ env: s.env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd: s.repo, session_id: sid, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command } }) });
+    assert.equal(res.code, 0, res.stderr);
+    return res.stdout.trim() ? JSON.parse(res.stdout) : {};
+  };
+  const idOf = (out) => out.hookSpecificOutput?.permissionDecisionReason?.match(/\(scan ([0-9a-f]{8})\)/)?.[1];
+  const approve = (id) => writeFileSync(join(data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'w1', id: 'a-1234abcd', kind: 'question', what: `[อนุมัติ] a test fixture key (scan ${id}) [อนุมัติ | ไม่อนุมัติ]`, decision: 'allow', by: 'owner', via: 'master' })}\n`);
+  const pw = 'pass' + 'word';
+  s.stage('api_test.go', `body := \`{"${pw}": "Xk9mQ2vL7pR4zT8w!"}\`\n`);
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const denied = hook('git commit -m x');
+  assert.equal(denied.hookSpecificOutput?.permissionDecision, 'deny', JSON.stringify(denied));
+  approve(idOf(denied));
+  assert.match(hook('git commit -m x').systemMessage ?? '', /let through once, approved by the owner/);
+  git(s.repo, 'commit', '-q', '-m', 'x');
+  assert.equal(hook('git push origin main', 's-2').hookSpecificOutput?.permissionDecision, 'deny', 'another worker\'s push is not covered');
+  // A later session that took the same worker name is not covered either (code review).
+  const workers = readFileSync(join(data, 'workers.json'), 'utf8');
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers: [{ name: 'w1', session: 's-3', kind: 'bg' }] }));
+  assert.equal(hook('git push origin main', 's-3').hookSpecificOutput?.permissionDecision, 'deny', 'the same name in another session');
+  writeFileSync(join(data, 'workers.json'), workers);
+  // Before #426: denied with a new scan id.
+  const push = hook('git push origin main');
+  assert.equal(push.hookSpecificOutput, undefined, JSON.stringify(push));
+  assert.match(push.systemMessage ?? '', /approved by the owner .*at commit/);
+  assert.equal(hook('git push origin main').hookSpecificOutput, undefined, 'a retried push of the same commit');
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  // Another value on the same line is not covered.
+  s.stage('config.js', `const key = "AKIA${'Y'.repeat(16)}";\n`);
+  git(s.repo, 'commit', '-q', '-m', 'y');
+  const other = hook('git push origin main');
+  assert.equal(other.hookSpecificOutput?.permissionDecision, 'deny', 'other content at the same place');
+  assert.match(other.hookSpecificOutput.permissionDecisionReason, /config\.js:1/);
+  // The same line in another file, at another line, is not covered either.
+  git(s.repo, 'reset', '-q', '--hard', 'HEAD~1');
+  s.stage('keys.js', `// moved\nconst key = "AKIA${'Z'.repeat(16)}";\n`);
+  git(s.repo, 'commit', '-q', '-m', 'z');
+  assert.equal(hook('git push origin main').hookSpecificOutput?.permissionDecision, 'deny', 'the same value at another line');
 });

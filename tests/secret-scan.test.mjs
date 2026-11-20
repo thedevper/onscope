@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -575,10 +575,14 @@ test('bypassPermissions: a credential found before the scan runs out of time is 
   const bin = join(s.home, 'bin');
   mkdirSync(bin);
   const real = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$(pwd)" in *slowrepo*) sleep 3 ;; esac\nexec ${real} "$@"\n`);
+  // #440: the order, not the speed. The slow repo's scan calls (the only ones passing core.attributesFile=/dev/null)
+  // hold until the scan's own timer kills them, so the slow repo always runs out of time, however long the budget,
+  // and only after the first repo was scanned. The safety lookups stay plain git. The budget is far above what the
+  // first repo takes on a loaded machine (about 2 s with 24 of these runs at once; 0.25 s alone).
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$(pwd) $*" in *slowrepo*core.attributesFile=/dev/null*) exec sleep 120 ;; esac\nexec ${real} "$@"\n`);
   chmodSync(join(bin, 'git'), 0o755);
   const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: s.repo, tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command: `git commit -m x && git -C ${slow} commit -m y` } });
-  const res = runEntry({ env: { ...s.env, ONSCOPE_SCAN_BUDGET_MS: '2000' }, PATH: `${bin}:${process.env.PATH}`, input });
+  const res = runEntry({ env: { ...s.env, ONSCOPE_SCAN_BUDGET_MS: '8000' }, PATH: `${bin}:${process.env.PATH}`, input });
   assert.equal(res.code, 0, res.stderr);
   const out = JSON.parse(res.stdout);
   assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', res.stdout);
@@ -945,4 +949,92 @@ test('a password joined by || to a later literal secret or a long number is caug
     ['x/m.sql', `UPDATE users SET ${pw} = 'x' || to_char(now(), 'YYYY-MM-DD');`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'Ab12';`]]) {
     assert.deepEqual(at(file, line), [], `caught ${line}`);
   }
+});
+
+// #437: git add <file> && git commit in one command. The scan runs before the add, so the index still holds the
+// old version of the file; what the commit takes for a file the add names is its working-tree version.
+test('a git add on the same line that names a fixed file judges its working-tree version, not the old staged one (#437)', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  asks(scan('git commit -m x'), 'the staged credential');
+  writeFileSync(join(repo, 'deploy.sh'), 'export AWS_KEY="$AWS_KEY"\n');
+  const fixed = scan('git add deploy.sh && git commit -m x');
+  assert.equal(fixed.code, 0, fixed.stderr);
+  assert.equal(fixed.stdout, '', 'the fixed file passes');
+  mkdirSync(join(repo, 'sub'));
+  const below = scan('git add ../deploy.sh && git commit -m x', join(repo, 'sub'));
+  assert.equal(below.stdout, '', 'a relative path from a subfolder');
+  // A staged file the add does not name is still read as staged, and a named file whose working tree holds one is caught.
+  stage('other.sh', `export GH=${GH}\n`);
+  const other = scan('git add deploy.sh && git commit -m x');
+  asks(other, 'staged file the add does not name');
+  assert.match(other.reason, /other\.sh:1/);
+  assert.doesNotMatch(other.reason, /deploy\.sh/);
+  writeFileSync(join(repo, 'deploy.sh'), `export AWS_KEY=${AWS}\n`);
+  assert.match(scan('git add deploy.sh && git commit -m x').reason, /deploy\.sh:1/, 'the working tree the add takes');
+  // A glob the scan cannot match the way the shell does reads the staged version, as before.
+  git(repo, 'add', 'deploy.sh');
+  writeFileSync(join(repo, 'deploy.sh'), 'fine\n');
+  assert.match(scan("git add '*.sh' && git commit -m x").reason, /deploy\.sh:1/, 'a git glob');
+  // An add that may stage less than the working tree leaves the staged version in the commit (review).
+  // A negated add (! git add) lets the commit run when it failed (code review).
+  for (const add of ['git add -n deploy.sh', 'git add --dry-run deploy.sh', 'git add -N deploy.sh', 'git add --refresh deploy.sh', 'git add -vp deploy.sh', 'git add --patch deploy.sh', '! git add deploy.sh missing.txt', 'git add deploy.sh && git apply --cached x.patch']) {
+    assert.match(scan(`${add} && git commit -m x`).reason, /deploy\.sh:1/, add);
+  }
+  // A commit on another index or tree than the add's takes what that one holds (security review).
+  const otherIndex = { ...process.env, GIT_INDEX_FILE: join(repo, '.git', 'other') };
+  writeFileSync(join(repo, 'deploy.sh'), `export AWS_KEY=${AWS}\n`);
+  assert.equal(spawnSync('git', ['add', 'deploy.sh'], { cwd: repo, env: otherIndex }).status, 0);
+  writeFileSync(join(repo, 'deploy.sh'), 'fine\n');
+  for (const line of ['git add deploy.sh && GIT_INDEX_FILE=.git/other git commit -m x', 'git add deploy.sh && env GIT_INDEX_FILE=.git/other git commit -m x', 'GIT_INDEX_FILE=.git/other git add -A && git commit -m x']) {
+    assert.match(scan(line).reason ?? '', /deploy\.sh:1/, line);
+  }
+  assert.equal(scan('GIT_INDEX_FILE=.git/other git add deploy.sh && GIT_INDEX_FILE=.git/other git commit -m x').stdout, '', 'the same index on both');
+  // A named path git reads against another work tree (--work-tree from outside it) is not read by name (code review).
+  const outside = tempDir('secret-scan-outside');
+  writeFileSync(join(outside, 'deploy.sh'), 'fine\n');
+  const wt = `git --git-dir=${join(repo, '.git')} --work-tree=${repo}`;
+  assert.match(scan(`${wt} add deploy.sh && ${wt} commit -m x`, outside).reason ?? '', /deploy\.sh:1/, 'a work tree from outside');
+});
+
+test('a git add of the whole tree joined by && judges the working tree; an add the commit may run without reads the staged version and says so (#437)', () => {
+  const { repo, stage, scan } = sandbox();
+  stage('deploy.sh', `export AWS_KEY=${AWS}\n`);
+  writeFileSync(join(repo, 'deploy.sh'), 'fine\n');
+  mkdirSync(join(repo, 'sub'));
+  for (const add of ['git add -A', 'git add --all', 'git add -u', 'git add .', 'git add :/', 'git add -A .']) {
+    const res = scan(`${add} && git commit -m x`);
+    assert.equal(res.stdout, '', `${add}: ${res.stdout}`);
+  }
+  // An add that leaves removals unstaged keeps a staged file deleted from the working tree (code review).
+  rmSync(join(repo, 'deploy.sh'));
+  for (const add of ['git add --no-all .', 'git add --ignore-removal .']) assert.match(scan(`${add} && git commit -m x`).reason ?? '', /deploy\.sh:1/, add);
+  writeFileSync(join(repo, 'deploy.sh'), 'fine\n');
+  assert.equal(scan('git add :/ && git commit -m x', join(repo, 'sub')).stdout, '', ':/ from a subfolder');
+  // The whole tree's working tree is still read: a credential there is caught.
+  writeFileSync(join(repo, 'sub', 'new.sh'), `export GH=${GH}\n`);
+  assert.match(scan('git add -A && git commit -m x').reason, /new\.sh:1/, 'an untracked file -A takes');
+  rmSync(join(repo, 'sub', 'new.sh'));
+  // A . in a subfolder, an add the commit runs without (; || & a pipe, a group), one after the commit, a missing path
+  // that fails the add: the staged version is what may be committed.
+  const staged = [
+    ['git add . && git commit -m x', join(repo, 'sub')],
+    ['git add deploy.sh ; git commit -m x'],
+    ['git add deploy.sh missing.txt ; git commit -m x'],
+    ['git add deploy.sh || git commit -m x'],
+    ['git add -A | cat && git commit -m x'],
+    ['git add -A & git commit -m x'],
+    ['(git add -A) && git commit -m x'],
+    ['git add -A\ngit commit -m x'],
+  ];
+  for (const [line, dir] of staged) {
+    const res = scan(line, dir);
+    asks(res, line);
+    assert.match(res.reason, /deploy\.sh:1/, line);
+    assert.match(res.reason, /staged version.*git add on the same line has not run yet.*run the git add as its own command first/, line);
+  }
+  const after = scan('git commit -m x && git add deploy.sh').reason;
+  assert.match(after, /deploy\.sh:1/, 'an add after the commit');
+  assert.doesNotMatch(after, /has not run yet/, 'an add after the commit gets no note (code review)');
+  assert.doesNotMatch(scan('git commit -m x').reason, /has not run yet/, 'no add on the line, no note');
 });

@@ -12,13 +12,13 @@
 // scan that runs out of time asks.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/io.mjs';
-import { home, real, settingsPath } from './lib/paths.mjs';
+import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
-import { approvableWorker, note, scanApproved } from './safety-confirm.mjs';
+import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
@@ -197,6 +197,24 @@ const NOBODY = '(bypassPermissions: denied, since nobody would see a warning. No
 // the folder, of where and of the lines found, so the same command on the same content asks the same question and
 // other content another. A deny that did not finish scanning (more) has no id: an approval covers only what was read.
 const scanId = (cwd) => createHash('sha256').update([cwd, ...credentials, ...[...hitLines].sort()].join('\n')).digest('hex').slice(0, 8);
+// #426: the values an owner's approval let through, as sha256 keys of repo, file, line and text (only the hash, in
+// the owner's own data folder, mode 0600; the line itself is in the repo), so
+// the push of that same commit is not asked again. Only a push whose every finding has a key the same worker session's
+// approval covered goes through, for a day after it; anything else on it (a message, the command, another
+// line or value) asks as before.
+const VALUES_MS = 24 * 60 * 60 * 1000;
+const valuesPath = () => join(dataDir(), 'secret-scan.values.jsonl');
+function keepValues(name, session, approved, keys) {
+  if (!keys.length) return;
+  mkdirSync(dataDir(), { recursive: true });
+  appendFileSync(valuesPath(), `${JSON.stringify({ at: new Date().toISOString(), worker: name, session, approval: approved.id, approvedAt: approved.at, keys })}\n`, { mode: 0o600 });
+}
+function valuesApproved(name, session, keys) {
+  if (!keys.length) return undefined; // no keys would be covered by nothing
+  const records = entries(valuesPath()).filter((r) => r?.worker === name && r.session === session && Array.isArray(r.keys) && Date.now() - Date.parse(r.at) < VALUES_MS);
+  const by = new Map(records.flatMap((r) => r.keys.map((k) => [k, r])));
+  return keys.every((k) => by.has(k)) ? by.get(keys[0]) : undefined;
+}
 function denyCredentials(more, id) {
   const ask = id
     ? `(bypassPermissions: denied, since nobody would see a warning. If it is not a secret, ask the owner once: add "[อนุมัติ] <what it is and why it is no secret> (scan ${id}) [อนุมัติ | ไม่อนุมัติ]" to waiting_on_owner (map.mjs --waiting), and when the owner has allowed it in the master (worker.mjs --approve), run the same command again. Your own text never approves it, and the safety switches are the owner's alone: never change them yourself.)`
@@ -416,6 +434,7 @@ const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
 export function gitActions(command, cwd) {
   const actions = [];
   const added = new Map();
+  let seq = 0; // each segment's place on the line, sh -c bodies included (#437: what runs between an add and the commit)
   let dir = cwd;
   const stack = [];
   let blind = '';
@@ -512,6 +531,7 @@ export function gitActions(command, cwd) {
     // Git named anywhere in the line: a word or a here-document or here-string text.
     const lineGit = segs.some((c) => c.w.some((x) => gitWord(x.t)) || gitWord(c.body));
     for (const seg of segs) {
+      const step = ++seq;
       if (!still) tags = null;
       still = false;
       const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
@@ -747,17 +767,29 @@ export function gitActions(command, cwd) {
         let force = index;
         const specs = index ? indexAdds(args) : [];
         let all = false;
+        // An add that may stage less than the working tree of the files it names (a dry run, intent to add, a
+        // refresh, a chosen patch, one that leaves removals unstaged, any update-index) leaves their staged version to be read
+        // as staged (#437).
+        let partial = index;
+        let unread = false;
+        let tree = false;
         for (const a of index ? [] : args) {
-          if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = true;
+          if (/^-[a-zA-Z]*[nNpie]/.test(a.t) || /^--(dry-run|intent-to-add|refresh|patch|interactive|edit|no-all|ignore-removal)$/.test(a.t)) partial = true;
+          if (a.dyn || a.t.startsWith('--pathspec-from-file')) all = unread = true;
           else if (FORCE.test(a.t) || /^-[a-zA-Z]*f/.test(a.t)) force = true;
-          else if (/^(-A|--all|-u|--update)$/.test(a.t)) all = true;
+          else if (/^(-A|--all|-u|--update)$/.test(a.t)) all = tree = true;
           else if (!a.t.startsWith('-')) specs.push(a.t);
         }
         if (specs.some((s) => s.startsWith(':') || s === '.')) all = true;
+        // An add of the whole tree (-A or -u alone, :/, or . at the top) leaves every tracked file staged as its working
+        // tree, so the commit is read from HEAD to the working tree (#437); a `.` is that only in the top folder, which the
+        // scan checks (whole holds the folder).
+        const one = specs.length === 1 ? specs[0] : undefined;
+        const whole = !index && !partial && !unread && ((tree && !specs.length) || one === ':/' || (one === '.' && resolve(ctx.dir)));
         try {
           const key = repoKey(ctx);
-          const prev = added.get(key) ?? { force: false, specs: [] };
-          added.set(key, { force: prev.force || force, specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
+          const prev = added.get(key) ?? { force: false, specs: [], partial: false, whole: false, at: [] };
+          added.set(key, { force: prev.force || force, partial: prev.partial || partial, whole: prev.whole === true || whole === true || whole || prev.whole, at: [...(prev.at ?? []), { line, from: seg.start, step, piped: seg.piped, neg: seg.w.slice(0, Math.max(0, seg.w.findIndex((x) => gitWord(x.t)))).some((x) => x.t === '!'), env: JSON.stringify(ctx.env) }], specs: all || !specs.length || prev.specs === null ? null : [...prev.specs, ...specs.map((s) => resolve(ctx.dir, s))] });
         } catch (err) {
           if (err instanceof OutOfTime) throw err;
         }
@@ -791,7 +823,22 @@ export function gitActions(command, cwd) {
           }
         }
         if (dyn) uncertain('commit');
-        else for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, raw: seg.raw, ...gone(c) });
+        else {
+          // The adds before it on its line joined to it by && only (no ; || & | newline or group): the commit runs only
+          // when they all did, so what they name is committed as its working tree (#437). Anything else may skip or fail them.
+          // Each add ran with the commit's git environment too (GIT_INDEX_FILE on one of them stages into another index), none
+          // is negated (! git add), and nothing else runs between the first of them and the commit (git apply --cached, a write).
+          const at = seg.start;
+          const env = JSON.stringify(ctx.env);
+          const chained = (entry) => {
+            const steps = new Set(entry?.at?.map((a) => a.step));
+            return !!entry?.at?.length && entry.at.every((a) => a.line === line && a.from < at && a.step < step && a.env === env && !a.piped && !a.neg && !/[;&|\n(){}`]/.test(plain(line.slice(a.from, at))))
+              && Array.from({ length: step - Math.min(...steps) }, (_, i) => step - 1 - i).every((n) => steps.has(n));
+          };
+          // An add before the commit on the line, trusted or not, has not run when the scan reads the index.
+          const prior = (entry) => !!entry?.at?.some((a) => a.step < step);
+          for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, chained, prior, raw: seg.raw, ...gone(c) });
+        }
       } else if (sub === 'push') for (const c of ways(ctx, seg.start)) actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...gone(c), tags: new Map(tags ?? []) });
     }
   };
@@ -801,6 +848,9 @@ export function gitActions(command, cwd) {
 
 const DIFF = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0'];
 
+// The file, line and text of each added line the last findInDiff call found (#426: an approval covers those values).
+let diffHits = [];
+
 // Added lines of a unified diff (or git log -p) holding a credential shape: file, line, commit.
 // `+++` names a file only in a diff header, so an added line starting "++" is still content.
 // In a log, the message lines between "commit <sha>" and its first diff are scanned too.
@@ -808,6 +858,7 @@ const DIFF = ['--text', '--no-textconv', '--no-ext-diff', '--no-color', '-U0'];
 // what leaves the machine another way (egress-scan) is read the same under any name.
 export function findInDiff(text, { tests = false } = {}) {
   const found = [];
+  diffHits = [];
   let file = '';
   let as = {};
   let n = 0;
@@ -832,7 +883,10 @@ export function findInDiff(text, { tests = false } = {}) {
       n = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
       prev = undefined;
     } else if (!header && line.startsWith('+')) {
-      if (hit(line.slice(1), prev, as)) found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
+      if (hit(line.slice(1), prev, as)) {
+        found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
+        diffHits.push({ at: found.at(-1), file, n, text: line.slice(1) });
+      }
       prev = line.slice(1);
       n++;
     }
@@ -945,7 +999,7 @@ function tagMessages(ctx, refs, found) {
   return out.tooLarge;
 }
 
-function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
+function scanUntracked(ctx, { ignored, specs }, found, unscannable, hits) {
   const top = git(ctx, ['rev-parse', '--show-toplevel']).text.trim();
   const at = { ...ctx, dir: top };
   const list = git(at, ['ls-files', '--others', '-z', ...(ignored ? [] : ['--exclude-standard']), ...(specs ? ['--', ...specs] : [])]);
@@ -968,7 +1022,7 @@ function scanUntracked(ctx, { ignored, specs }, found, unscannable) {
     }
     const lines = text.split('\n');
     const as = fileKind(name, true);
-    lines.forEach((l, i) => hit(l, lines[i - 1], as) && found.push(`${name}:${i + 1}`));
+    lines.forEach((l, i) => hit(l, lines[i - 1], as) && found.push(`${name}:${i + 1}`) && hits.push({ at: `${name}:${i + 1}`, file: name, n: i + 1, text: l }));
   }
   return false;
 }
@@ -979,6 +1033,8 @@ function scan(action) {
   const found = [];
   const unscannable = [];
   let tooLarge = false;
+  let staged; // the index read while an add on the line has not run yet (#437)
+  const hits = [];
   if (action.kind === 'push') {
     const pushedTags = [];
     const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags);
@@ -989,10 +1045,29 @@ function scan(action) {
   // push from it scans those); files the line writes there blind it.
   if (action.kind === 'commit' && !ctx.wt) {
     const add = action.added.get(repoKey(ctx));
-    diffs.push(git(ctx, ['diff', '--cached', ...DIFF]));
-    if (action.all || add) diffs.push(git(ctx, ['diff', ...DIFF]));
-    else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
-    if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs }, found, unscannable);
+    // An add earlier on the line, joined to it by &&, has not run when this reads (#437): a file it names is committed as its working
+    // tree, so that file is read from the working tree against HEAD and the rest from the index. Named literally, so a
+    // glob the shell and git would match differently stays read as staged. An add of everything (specs null) keeps
+    // the staged reading, and a hit there says so; so does an add that may stage less (partial). An add of the whole
+    // tree reads it all from HEAD to the working tree.
+    const head = () => git(ctx, ['rev-parse', '--verify', '-q', 'HEAD'], [0, 1]).status === 0;
+    // A path outside the work tree (git reads it against another folder, --work-tree from outside) is not read by name.
+    let root;
+    const top = () => (root ??= real(git(ctx, ['rev-parse', '--show-toplevel']).text.trim()));
+    const inside = (p) => real(p) === top() || real(p).startsWith(`${top()}/`);
+    const linked = action.chained?.(add);
+    const whole = linked && add.whole && !add.partial && head() && (typeof add.whole !== 'string' || real(add.whole) === top());
+    const named = linked && !whole && add.specs && !add.partial && add.specs.every(inside) && head() ? add.specs : null;
+    const rest = named ? ['--', ':/', ...named.map((p) => `:(exclude,literal)${p}`)] : [];
+    if (whole) diffs.push(git(ctx, ['diff', 'HEAD', ...DIFF]));
+    else {
+      if (named) diffs.push(git(ctx, ['diff', 'HEAD', ...DIFF, '--', ...named.map((p) => `:(literal)${p}`)]));
+      diffs.push(git(ctx, ['diff', '--cached', ...DIFF, ...rest]));
+      if (add && !named && action.prior?.(add)) staged = diffs.at(-1);
+      if (action.all || add) diffs.push(git(ctx, ['diff', ...DIFF, ...rest]));
+      else if (action.paths.length) diffs.push(git(ctx, ['diff', ...DIFF, '--', ...action.paths]));
+    }
+    if (add) tooLarge ||= scanUntracked(ctx, { ignored: add.force, specs: add.specs?.every(inside) ? add.specs : null }, found, unscannable, hits);
   }
   for (const file of action.files ?? []) {
     try {
@@ -1000,8 +1075,25 @@ function scan(action) {
       if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
     } catch {}
   }
-  for (const d of diffs) found.push(...findInDiff(d.text, { tests: true }));
-  return { found, unscannable, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
+  let stale = false;
+  for (const d of diffs) {
+    const at = findInDiff(d.text, { tests: true });
+    stale ||= d === staged && at.length > 0;
+    found.push(...at);
+    hits.push(...diffHits);
+  }
+  // Each finding read as a file, line and value gets its key, read only when asked (an approval in bypassPermissions);
+  // a finding with none (a message, the command) has no key.
+  let keys;
+  const keyOf = (at) => {
+    if (!keys) {
+      keys = new Map();
+      const repo = hits.length && git(ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim();
+      for (const h of hits) keys.set(h.at, [...(keys.get(h.at) ?? []), createHash('sha256').update([repo, h.file, h.n, h.text].join('\0')).digest('hex')]);
+    }
+    return keys.get(at) ?? [];
+  };
+  return { found, keyOf, unscannable, stale, tooLarge: tooLarge || diffs.some((d) => d.tooLarge) };
 }
 
 // What a sure upload could send, read as the plain step: a commit's staged and unstaged changes,
@@ -1025,7 +1117,7 @@ function scanAny(a) {
   const wide = a.sure === 'commit' ? [] : [scan({ ...sureScope({ ...a, sure: 'push', args: a.sure ? a.args : [] }), wide: true })];
   if (!a.sure) wide.push(scan(sureScope({ ...a, sure: 'commit', added: new Map([[repoKey(a.ctx), { force: !!a.force, specs: null }]]) })));
   const parts = [sent, ...wide];
-  return { found: [...new Set(parts.flatMap((p) => p.found))], sent: sent.found, unscannable: [...new Set(parts.flatMap((p) => p.unscannable))], tooLarge: parts.some((p) => p.tooLarge) };
+  return { found: [...new Set(parts.flatMap((p) => p.found))], sent: sent.found, unscannable: [...new Set(parts.flatMap((p) => p.unscannable))], stale: parts.some((p) => p.stale), tooLarge: parts.some((p) => p.tooLarge) };
 }
 
 function main(input) {
@@ -1042,6 +1134,7 @@ function main(input) {
   const defs = defaults(settings); // once per run: it reads /setup's record
   const asks = [];
   const warnings = [];
+  const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
   const inLine = command.split('\n').flatMap((l, i, all) => (hit(l, all[i - 1]) ? ['the command itself'] : []));
   for (const action of actions) {
     const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'}` : `git ${action.kind}`;
@@ -1049,18 +1142,22 @@ function main(input) {
     const where = (r) => (r.scope === 'default' ? 'by default' : `in ${r.scope}`);
     const sw = effective(state, 'secret-scan', scopes, defs);
     if (sw.value !== 'off') {
-      const { found, sent, unscannable, tooLarge } = action.gone ? { found: [], unscannable: [] } : action.kind === 'any' ? scanAny(action) : scan(action);
+      const { found, keyOf, sent, unscannable, stale, tooLarge } = action.gone ? { found: [], unscannable: [] } : action.kind === 'any' ? scanAny(action) : scan(action);
       found.unshift(...inLine);
       const say = (where, at) => `onscope secret scan: ${where} would include what looks like a credential at ${at.slice(0, 10).join(', ')}${at.length > 10 ? ` and ${at.length - 10} more` : ''}. Move it to an environment variable or a secret store before it leaves this machine. If it is not a secret, the owner can approve this once.`;
       if (found.length) {
-        const text = say(what, found);
+        const text = `${say(what, found)}${stale ? ' It read the staged version: a git add on the same line has not run yet when the scan reads, so if you changed the file, run the git add as its own command first.' : ''}`;
         if (sw.value === 'auto') warnings.push(text);
         else {
           asks.push(text);
           // Only a sure commit or push is denied in bypassPermissions: one read with certainty, or
           // literally git commit or git push whose arguments it cannot read (sure), on what it could
           // send (sent). A line that only mentions git (kind any) warns there, as before #223 (incident 2026-11-13).
-          if (action.kind !== 'any' || (action.sure && (sent.length || inLine.length))) credentials.push(text);
+          if (action.kind !== 'any' || (action.sure && (sent.length || inLine.length))) {
+            credentials.push(text);
+            // A finding with no file, line and value (the command itself, a message) leaves the action unkeyed.
+            if (input.permission_mode === 'bypassPermissions') valued.push(...found.map((f) => ({ keys: keyOf?.(f) ?? [], push: action.kind === 'push' })));
+          }
         }
       }
       if (unscannable.length) asks.push(`onscope secret scan: ${what} would include files it cannot scan: ${unscannable.slice(0, 10).join(', ')}${unscannable.length > 10 ? ` and ${unscannable.length - 10} more` : ''}. Approve only if you know they hold no credentials.`);
@@ -1080,7 +1177,15 @@ function main(input) {
     const name = approvableWorker(input.session_id);
     const id = name && scanId(cwd);
     const approved = id && scanApproved(id, name, input.session_id);
-    if (approved) console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through once, approved by the owner in the master at ${approved.at}, id ${approved.id})` }));
+    // A push of lines approved before (at their commit) needs no second approval: same worker, file, line and value.
+    const before = !approved && name && valued.every((v) => v.push && v.keys.length) && valuesApproved(name, input.session_id, valued.flatMap((v) => v.keys));
+    if (approved) {
+      // The approval is used already: a keep that fails loses only the push's shortcut.
+      try {
+        keepValues(name, input.session_id, approved, valued.flatMap((v) => v.keys));
+      } catch {}
+      console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through once, approved by the owner in the master at ${approved.at}, id ${approved.id})` }));
+    } else if (before) console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through, the same lines were approved by the owner in the master at ${before.approvedAt}, id ${before.approval}, at commit)` }));
     else denyCredentials(undefined, id);
   } else if (asks.length && input.permission_mode === 'bypassPermissions') {
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
