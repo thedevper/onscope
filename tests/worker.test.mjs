@@ -4016,6 +4016,44 @@ test('no --role: the brief names the installed role that fits the repo as a skil
   assert.match(fitted(readFileSync(join(s.data, 'briefs', 'fit-re.md'), 'utf8')), /`dev-backend:dev-backend`/);
 });
 
+// #381: the pick was only in the brief, so the master never saw it. The start line and the dry run name it.
+test('no --role: the start line and the dry run name the role that fits, and how to give it with --role; none fits, nothing', () => {
+  const s = setup();
+  roles(s, 'dev-web', 'dev-backend');
+  writeFileSync(join(s.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0', react: '19.2.0', 'react-dom': '19.2.0' } }));
+  const dry = start(s, 'web-fit', ['--dry-run']);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.deepEqual(JSON.parse(dry.stdout).fitted, ['dev-web']);
+  const res = start(s, 'web-fit', []);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, / Role that fits this repo: dev-web \(a web frontend\); its brief says to invoke dev-web:dev-web before the first edit\. Its rules, done-check and review questions come only with --role dev-web at the start\./);
+  // A monorepo that fits two roles: both named, and --role would keep only one.
+  const m = setup();
+  roles(m, 'dev-web', 'dev-backend');
+  for (const [f, text] of [['apps/web/package.json', JSON.stringify({ dependencies: { next: '16.0.0' } })], ['services/api/go.mod', 'module example.test/api\n']]) {
+    mkdirSync(dirname(join(m.repo, f)), { recursive: true });
+    writeFileSync(join(m.repo, f), text);
+  }
+  const two = start(m, 'mono-fit', []);
+  assert.equal(two.code, 0, two.stderr);
+  assert.match(two.stdout, / Roles that fit this repo: dev-web \(a web frontend\), dev-backend \(a server\); its brief says to invoke dev-web:dev-web, dev-backend:dev-backend before the first edit\. A start with --role keeps one role's skills and drops the others/);
+  // An explicit --role takes its place: the start names that role, never a fitted one.
+  const r = setup();
+  roles(r, 'dev-web');
+  writeFileSync(join(r.repo, 'package.json'), JSON.stringify({ dependencies: { next: '16.0.0' } }));
+  const named = roleStart(r, 'web-named', 'dev-web');
+  assert.equal(named.code, 0, named.stderr);
+  assert.deepEqual(named.out.fitted, []);
+  assert.equal(named.out.role.name, 'dev-web');
+  // A repo no installed role fits: nothing in the line or the dry run.
+  const t = setup();
+  roles(t, 'dev-web', 'dev-backend');
+  assert.deepEqual(JSON.parse(start(t, 'plain-fit', ['--dry-run']).stdout).fitted, []);
+  const none = start(t, 'plain-fit', []);
+  assert.equal(none.code, 0, none.stderr);
+  assert.doesNotMatch(none.stdout, /Role that fits/);
+});
+
 test('--role: the brief says to invoke the role\'s skill before the first edit', () => {
   const s = setup();
   roles(s, 'dev-web');
