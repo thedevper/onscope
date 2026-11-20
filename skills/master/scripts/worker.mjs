@@ -23,6 +23,9 @@
 //                                       (stop-then-wake, as the pane does); one that runs is left for SendMessage
 //   node worker.mjs --pending           every approval a worker waits on (a broker request, an [อนุมัติ] question), with its id;
 //                                       read only, so from any folder or session
+//   node worker.mjs --ask <worker> "<question>" ["<choice>"…]   the master's own [อนุมัติ] question for a worker, for an
+//                                       owner decision the worker has not asked (#403): prints its id for --approve;
+//                                       recorded in D/asks.jsonl, open an hour or until decided
 //   node worker.mjs --approve <worker> <id> allow|deny ["<choice>"]   decide one, on the owner's own word in the master chat
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
@@ -47,7 +50,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -201,7 +204,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'role', 'shares'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }]]),
     ),
   });
@@ -213,9 +216,9 @@ const { values: o, positionals } = parsed;
 const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --master-settings from the master's project folder, then start the master with: ${startLine()}`;
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
-// Only --wake, --approve and --approved take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+// Only --wake, --ask, --approve and --approved take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -410,7 +413,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.approve !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.ask !== undefined || o.approve !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -609,7 +612,23 @@ const threadFront = (thread) => frontmatter(threadText(thread));
 const rawLine = (text, k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
 // Everything one worker waits on the owner's approval for: its broker requests and its thread's [อนุมัติ] questions.
 const requestsOf = (w, all) => all.filter((r) => r.worker === w.name || (w.session && r.session === w.session));
-const questionsOf = (w) => approvalsOf(rawLine(threadText(w.thread), 'waiting_on_owner'));
+// #403: the master's own [อนุมัติ] questions for an owner decision the worker never asked (the owner's "run the
+// migration on staging" with no question of it open): D/asks.jsonl, one line each. One is open for an hour, until a decision is recorded for
+// its id after it was asked; the newest ask of an id counts.
+const ASKS_FILE = 'asks.jsonl';
+function asksOf(w) {
+  const now = Date.now();
+  const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what)).map((r) => [r.id, r]));
+  return [...mine.values()].filter((r) => now - Date.parse(r.at) < RELAY_MS && !(Date.parse(lastDecision(D, w.name, r.id)?.at) >= Date.parse(r.at)));
+}
+// A worker's open questions and when each was asked: its thread's, stamped there, then the master's asks the thread
+// does not hold (the same text is one question, one id).
+function openQuestions(w) {
+  const text = threadText(w.thread);
+  const mine = approvalsOf(rawLine(text, 'waiting_on_owner'));
+  return [...mine.map((what) => ({ what, at: askedAt(text, what) })), ...asksOf(w).filter((r) => !mine.includes(r.what))];
+}
+const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
 function pendingList() {
   const reg = readRegistry().workers ?? [];
@@ -644,6 +663,34 @@ function goneWhy(name, id) {
   if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} expired at ${hhmm(asked + wait)} with no answer recorded here: unless it was pressed in its pane before then, nothing it asked ran. Tell the owner which in one line; the broker told ${name}, which asks again in its thread with the exact command, and the owner's yes to that question here also passes the rerun's request. Run --pending for the ids now`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
 }
+// --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
+// holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a
+// question the worker asked. It decides nothing itself: --approve still needs the owner's own yes.
+function askOwner(name, [question, ...given]) {
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  const q = unTagged(String(question ?? '')).replace(/\s+/g, ' ').trim();
+  if (!q) fail('--ask takes the worker and the question: --ask <worker> "<question>" ["<choice>"…]');
+  if (q.length > 200) fail(`the question is ${q.length} characters; keep it to 200, as a worker's question`);
+  // ` ;; ` splits waiting_on_owner, and the last [a | b] holds the choices: a choice may hold neither, nor a bracket.
+  if (q.includes(';;')) fail('a question may not hold ";;"');
+  const choices = given.map((c) => c.replace(/\s+/g, ' ').trim());
+  if (choices.some((c) => !choiceLabel(c) || /[[\]|]|;;/.test(c) || c.length > 60)) fail('each choice is 1 to 60 characters, with no [ ] | or ;;, and more than a (แนะนำ) mark');
+  if (choices.length === 1) fail('give two choices or more (the yes first), or none for a plain yes or no');
+  if (choices.length && choicesOf(q).length) fail('the question already ends in [choices]: give them there or as arguments, not both');
+  if (new Set(choices.map(choiceLabel)).size !== choices.length) fail('two choices are the same');
+  const asked = `[อนุมัติ] ${q}${choices.length ? ` [${choices.join(' | ')}]` : ''}`;
+  // The worker's own question with the same words and choices, its spacing or (แนะนำ) marks aside, is this one: its id.
+  const same = (x) => `${unTagged(x).replace(/\s*\[[^\]]*\|[^\]]*\][^[]*$/, '').replace(/\s+/g, ' ').trim()} [${choicesOf(x).join(' | ')}]`;
+  const held = questionsOf(w).find((x) => same(x) === same(asked));
+  const what = held ?? asked;
+  const id = questionId(what);
+  const open = held !== undefined;
+  if (!open) appendFileSync(join(D, ASKS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: name, id, what, master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null })}\n`, { mode: 0o600 });
+  const labels = choicesOf(what);
+  process.stdout.write(`${name} ${id} question ${what}\n${open ? 'already open: ' : ''}ask the owner now: run ${PENDING_LINE} first, then AskUserQuestion with the question starting "${name} (${id})"${labels.length ? ` and the options ${labels.map((c) => `"${c}"`).join(', ')}` : ' and a yes and a no option'}; on the owner's yes, node ${WORKER_CMD} --approve ${name} ${id} allow${labels.length ? ' "<choice>"' : ''}. Open for an hour.\n`);
+  process.exit(0);
+}
 async function approve(name, [id, verdict, choice, ...more]) {
   if (!id || !/^(allow|deny)$/.test(verdict ?? '') || more.length) throw new Error('--approve takes the worker, an id --pending printed and allow or deny: --approve <worker> <id> allow|deny ["<choice>"]');
   const reg = readRegistry().workers ?? [];
@@ -671,7 +718,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // since.
   const asks = reg.flatMap((x) => [
     ...requestsOf(x, all).map((r) => ({ worker: x.name, id: r.id, at: Number(r.id.split('-')[0]) })),
-    ...questionsOf(x).map((y) => ({ worker: x.name, id: questionId(y), at: Date.parse(askedAt(threadText(x.thread), y)) })),
+    ...openQuestions(x).map((y) => ({ worker: x.name, id: questionId(y.what), at: Date.parse(y.at) })),
   ]);
   // The --pending run it reads names this master's own worker command (PENDING_LINE), as given or with `~` for home.
   const worker = [WORKER_CMD, ...(WORKER_CMD.startsWith(`${home()}/`) ? [`~${WORKER_CMD.slice(home().length)}`] : [])];
@@ -775,6 +822,13 @@ function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
   const last = lastDecision(D, name, id);
   const pressed = panePressed(name, id, last);
+  // The master asked it again after its last decision (#403): that decision is not this ask's.
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  const again = w && asksOf(w).find((x) => x.id === id);
+  if (again && (pressed.rec ?? last)) {
+    process.stdout.write(`NOT APPROVED: ${id} was asked again at ${again.at}, after its last decision; wait for the owner's answer to it\n`);
+    process.exit(1);
+  }
   const r = pressed.rec ?? last;
   const recent = r && Date.now() - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS;
   const ok = recent && r.decision === 'allow' && r.by === 'owner';
@@ -909,6 +963,7 @@ try {
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
   if (o.pending) pendingList();
+  if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it

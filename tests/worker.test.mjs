@@ -3141,6 +3141,150 @@ test('--approve allow takes the owner\'s press in the master\'s AskUserQuestion 
   assert.equal(a.decision(), `allow ${a.req.nonce}`);
 });
 
+// #403: the owner's "merge PR #6" in the master chat, for a worker that raised no merge question: --ask makes the id.
+test('--ask makes the master\'s own [อนุมัติ] question that --pending lists and --approve decides on the owner\'s press; --approved checks it', () => {
+  const s = setup();
+  const a = approvals(s);
+  const ask = run(s, ['--ask', 'refund', 'merge PR #6 into main?', 'merge', 'wait']);
+  assert.equal(ask.code, 0, ask.stderr);
+  const [, id] = /^refund (a-[0-9a-f]{8}) question \[อนุมัติ\] merge PR #6 into main\? \[merge \| wait\]$/m.exec(ask.stdout) ?? [];
+  assert.ok(id, ask.stdout);
+  assert.match(ask.stdout, new RegExp(`AskUserQuestion with the question starting "refund \\(${id}\\)" and the options "merge", "wait"; on the owner's yes, node \\S+ --approve refund ${id} allow "<choice>"`));
+  const [rec] = readFileSync(join(s.data, 'asks.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual([rec.worker, rec.id, rec.what], ['refund', id, '[อนุมัติ] merge PR #6 into main? [merge | wait]']);
+  assert.equal(statSync(join(s.data, 'asks.jsonl')).mode & 0o777, 0o600);
+  // Asked again word for word while open: the same id, no second line.
+  assert.match(run(s, ['--ask', 'refund', '[อนุมัติ] merge  PR #6 into main?', 'merge', 'wait']).stdout, new RegExp(`^refund ${id} question [\\s\\S]*already open: `));
+  assert.equal(readFileSync(join(s.data, 'asks.jsonl'), 'utf8').trim().split('\n').length, 1);
+  assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] merge PR #6 into main\\? \\[merge \\| wait\\]$`, 'm'));
+  assert.match(run(s, ['--approved', 'refund', id]).stdout, /^NOT APPROVED: no decision/);
+  // No yes of the owner's yet: refused, nothing recorded.
+  a.say([a.reply(`refund (${id}): merge PR #6?`)]);
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow', 'merge']).code, 1);
+  assert.deepEqual(a.records(), []);
+  listAgents(s, []);
+  a.say([a.reply('refund opened PR #6'), ...pressRows(`refund (${id}): merge PR #6 into main?`, 'merge (แนะนำ)', { labels: ['merge (แนะนำ)', 'wait'] })]);
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'merge']);
+  assert.equal(res.code, 0, res.stderr);
+  const [r] = a.records();
+  assert.deepEqual([r.kind, r.by, r.choice, r.what], ['question', 'owner', 'merge', rec.what]);
+  assert.match(resumes(s)[0][3], new RegExp(`^Approval from the owner, given in the master chat and recorded by worker\\.mjs --approve at \\S+, id ${id} \\(check it: node \\S+ --approved refund ${id}\\):\\n\\nmerge PR #6 into main\\? \\[merge \\| wait\\] → merge$`));
+  assert.match(run(s, ['--approved', 'refund', id]).stdout, /^APPROVED \{/);
+  // Decided: no longer pending, and the decision is not given twice.
+  assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id));
+  assert.match(run(s, ['--approve', 'refund', id, 'allow', 'merge']).stderr, /was decided already/);
+});
+
+test('--ask runs only in the master, for a registered worker, with a question and two choices or none', () => {
+  const s = setup();
+  approvals(s);
+  const outside = run(s, ['--ask', 'refund', 'merge PR #6?', 'merge', 'wait'], { ONSCOPE_MASTER: '' });
+  assert.equal(outside.code, 1);
+  assert.match(outside.stderr, /not an onscope master session/);
+  for (const [args, said] of [
+    [['--ask', 'nobody', 'merge?'], /no worker named nobody/],
+    [['--ask', 'refund'], /--ask takes the worker and the question/],
+    [['--ask', 'refund', '[อนุมัติ]  '], /--ask takes the worker and the question/],
+    [['--ask', 'refund', 'merge?', 'merge'], /give two choices or more/],
+    [['--ask', 'refund', 'merge? ;; push?'], /may not hold ";;"/],
+    [['--ask', 'refund', 'merge?', 'merge | now', 'wait'], /no \[ \] \| or ;;/],
+    [['--ask', 'refund', 'merge? [merge | wait]', 'merge', 'wait'], /not both/],
+    [['--ask', 'refund', 'merge?', 'merge', 'merge (แนะนำ)'], /two choices are the same/],
+    [['--ask', 'refund', 'x'.repeat(201)], /keep it to 200/],
+    [['--ask', 'refund', 'merge?', 'x'.repeat(61), 'wait'], /1 to 60 characters/],
+    [['--ask', 'refund', 'merge?', 'merge', '(แนะนำ)'], /more than a \(แนะนำ\) mark/],
+  ]) {
+    const res = run(s, args);
+    assert.equal(res.code, 1, args.join(' '));
+    assert.match(res.stderr, said, args.join(' '));
+  }
+  assert.equal(existsSync(join(s.data, 'asks.jsonl')), false);
+  // Choices may sit in the question itself; none at all is a plain yes or no.
+  assert.match(run(s, ['--ask', 'refund', 'merge PR #6? [merge | wait]']).stdout, /question \[อนุมัติ\] merge PR #6\? \[merge \| wait\]$/m);
+  assert.match(run(s, ['--ask', 'refund', 'tag v1.2.0?']).stdout, /question \[อนุมัติ\] tag v1\.2\.0\?\n.*a yes and a no option/);
+});
+
+test('--ask on the owner\'s merge order typed before it: the order passes the master\'s merge question, as a worker\'s', () => {
+  const s = setup();
+  const a = approvals(s);
+  listAgents(s, []);
+  a.say([a.reply('refund opened PR #6.'), a.prompt('merge PR #6')]);
+  const id = /^refund (a-[0-9a-f]{8})/.exec(run(s, ['--ask', 'refund', 'merge PR #6 into main?', 'merge', 'wait']).stdout)[1];
+  const res = run(s, ['--approve', 'refund', id, 'allow', 'merge']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual([a.records()[0].by, a.records()[0].proof], ['owner', 'order']);
+  // A stop typed after the order refuses it.
+  const s2 = setup();
+  const b = approvals(s2);
+  b.say([b.reply('refund opened PR #6.'), b.prompt('merge PR #6'), b.reply('ok'), b.prompt('wait, not yet')]);
+  const id2 = /^refund (a-[0-9a-f]{8})/.exec(run(s2, ['--ask', 'refund', 'merge PR #6 into main?', 'merge', 'wait']).stdout)[1];
+  assert.equal(run(s2, ['--approve', 'refund', id2, 'allow', 'merge']).code, 1);
+  assert.deepEqual(b.records(), []);
+});
+
+test('--ask stays open an hour: an older ask is no longer pending', () => {
+  const s = setup();
+  approvals(s);
+  const what = '[อนุมัติ] merge PR #6?';
+  const id = /^refund (a-[0-9a-f]{8})/.exec(run(s, ['--ask', 'refund', what]).stdout)[1];
+  writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - 61 * 60_000).toISOString(), worker: 'refund', id, what })}\n`);
+  assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id));
+  // A line whose id is not its text's hash is no ask.
+  writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id: 'a-00000000', what })}\n`);
+  assert.doesNotMatch(run(s, ['--pending']).stdout, /a-00000000|merge PR #6/);
+});
+
+test('--ask of a question the worker holds, its spacing and (แนะนำ) marks aside, is that question: its id, no new line', () => {
+  const s = setup();
+  const a = approvals(s, { question: MERGE_Q });
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  const res = run(s, ['--ask', 'refund', 'squash-merge  PR #3 into main?', 'merge เลย', 'not now']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] squash-merge PR #3 into main\\? \\[merge เลย \\(แนะนำ\\) \\| not now\\]\nalready open: `));
+  assert.equal(existsSync(join(s.data, 'asks.jsonl')), false);
+  // Other choices are another question.
+  assert.doesNotMatch(run(s, ['--ask', 'refund', 'squash-merge PR #3 into main?', 'merge เลย', 'later']).stdout, new RegExp(id));
+});
+
+test('--approved: an ask made again after its decision is not approved by that decision', () => {
+  const s = setup();
+  const a = approvals(s);
+  listAgents(s, []);
+  const id = /^refund (a-[0-9a-f]{8})/.exec(run(s, ['--ask', 'refund', 'deploy the docs site?']).stdout)[1];
+  a.say([...pressRows(`refund (${id}): deploy the docs site?`, 'yes', { labels: ['yes', 'no'] })]);
+  const res = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(run(s, ['--approved', 'refund', id]).stdout, /^APPROVED /);
+  assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id));
+  assert.doesNotMatch(run(s, ['--ask', 'refund', 'deploy the docs site?']).stdout, /already open/);
+  assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${id} question`, 'm'));
+  const again = run(s, ['--approved', 'refund', id]);
+  assert.equal(again.code, 1);
+  assert.match(again.stdout, new RegExp(`^NOT APPROVED: ${id} was asked again at \\S+, after its last decision`));
+});
+
+test('an ask made before --pending ran does not stop a reworded question\'s carry; one made after it does (#371)', () => {
+  for (const after of [false, true]) {
+    const s = setup();
+    const a = approvals(s, { question: RUN_Q });
+    listAgents(s, []);
+    const ask = () => run(s, ['--ask', 'refund', 'deploy the docs site?']);
+    if (!after) assert.equal(ask().code, 0);
+    const ranAt = new Date().toISOString();
+    const listed = run(s, ['--pending']).stdout;
+    const old = a.qid.exec(listed)[1];
+    if (after) assert.equal(ask().code, 0);
+    a.say([...pendingRows(listed, `node ${join(s.cfg, 'onscope', 'bin', 'worker.mjs')} --pending`, ranAt), ...pressRows(`refund (${old}): run the migration on the test database?`, 'run it', { labels: ['run it', 'skip'] })]);
+    writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_on_owner: .*$/m, 'waiting_on_owner: [อนุมัติ] run the  migration on the test database? [run it | skip]'));
+    const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+    assert.notEqual(id, old);
+    const res = run(s, ['--approve', 'refund', id, 'allow', 'run it']);
+    assert.equal(res.code, after ? 1 : 0, `${after}: ${res.stderr}`);
+    assert.equal(a.records().length, after ? 0 : 1);
+    if (!after) assert.equal(a.records()[0].proof, 'reworded');
+  }
+});
+
 test('--approve allow is refused on a press that is no owner\'s allow for that id (#352)', () => {
   const s = setup();
   const a = approvals(s);
