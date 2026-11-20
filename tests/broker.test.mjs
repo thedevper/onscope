@@ -302,12 +302,18 @@ test('node missing: the hook command is not found and the hook does not block', 
   assert.equal(res.error?.code, 'ENOENT');
 });
 
-test('the broker imports only node built-ins and scripts/lib, so nothing can throw at load before its deny catch', () => {
+test('the broker loads only node built-ins and scripts/lib at load, and approve.mjs only inside a function, so nothing can throw at load before its deny catch', () => {
   const src = readFileSync(BROKER, 'utf8');
-  const specs = [...src.matchAll(/\bimport\s*(?:[^'"()]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1] ?? m[2]);
-  assert.ok(specs.length > 0);
-  for (const s of specs) assert.match(s, /^(node:|\.\/lib\/[a-z-]+\.mjs$)/, s);
+  const statics = [...src.matchAll(/\bimport\s*(?:[^'"()]*?\bfrom\s*)?['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  const dynamics = [...src.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  const specs = [...statics, ...dynamics];
+  assert.ok(statics.length > 0);
+  for (const s of statics) assert.match(s, /^(node:|\.\/lib\/[a-z-]+\.mjs$)/, s);
   assert.doesNotMatch(src, /\bimport\s*\(\s*[^'"\s]/, 'no computed dynamic import');
+  // #403: a push's carried yes and --watch read approvals.jsonl and the queue through the master's approve.mjs. A
+  // dynamic import runs only inside a function (never at load), and serve's is inside the try that answers deny.
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\.\/skills\/master\/scripts\/lib\/approve\.mjs)$/, s);
+  for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
     for (const m of inner.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)) assert.match(m[1], /^(node:|\.\/[a-z-]+\.mjs$)/, `${lib} -> ${m[1]}`);
@@ -315,8 +321,8 @@ test('the broker imports only node built-ins and scripts/lib, so nothing can thr
 });
 
 // Integrator item: a worker's request for the secret-scan ask (a commit or push the PreToolUse scan asks
-// about) or for `safety.mjs set` / `preview` always waits for the owner. The broker has no auto-approve
-// path: stray broker.json keys and the request's permission suggestions change nothing, no decision means
+// about) or for `safety.mjs set` / `preview` always waits for the owner. The broker's one allow of its own is a
+// plain branch push in bypassPermissions riding on the owner's recorded yes (#403, tests/broker-reach.test.mjs): stray broker.json keys and the request's permission suggestions change nothing, no decision means
 // deny, and the owner's allow adds no rule (no updatedPermissions), so the next request waits again.
 test('safety.mjs set/preview and secret-scan asks from a worker always go to the owner', async () => {
   const safety = join(ROOT, 'scripts', 'safety.mjs');

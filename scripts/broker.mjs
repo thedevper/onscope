@@ -1,5 +1,6 @@
 // PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the data dir
-// and waits for queue/<id>.decision, which only a button press in the master pane writes.
+// and waits for queue/<id>.decision, which only the master writes on the owner's yes. Its one allow of its own is a
+// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
@@ -14,7 +15,8 @@
 //   output. It moves to the master plugin's hooks.json in card D2 step 2.
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { join, resolve, sep } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
@@ -97,8 +99,72 @@ function sweep(queue, now) {
 // answer (owner 2026-11-03). Questions belong in the thread, where the pane draws each with its choices.
 export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: the owner answers from the master pane, which shows only your thread\'s questions. Put every question there now, one --waiting each, with the choices at the end in brackets, each a whole sentence (your recommended one first, ending in (แนะนำ)), and its description folded into the sentence: map.mjs thread <domain> <thread> --waiting "<question> [<choice 1 (แนะนำ)> | <choice 2>]" --status waiting. Then wait for the answer typed in your session.';
 
+// #403: the push of the one branch an [อนุมัติ] question named, right after the owner's yes to it, raised a second
+// prompt that waited 600 s unseen. Only one plain push of a branch to itself (no flag but -u, no force, never main,
+// master or a tag) is carried, and only in bypassPermissions: there the secret scan never asks (it warns, or denies a
+// credential), so the prompt is the push switch's own ask rule (Bash(git push *)); in any other mode it may be the
+// scan's ask about a credential, which only the owner's own answer to it passes.
+const PUSH = /^git push(?: (?:-u|--set-upstream))* origin ((?!-)[\w./-]+)(?::\1)?$/;
+// The branch a plain push in the worker's own worktree sends, or undefined. One line only (a line break runs two
+// commands), never main, master, HEAD or a ref path (heads/main is main), and git must know it as a local
+// branch there and not as a tag (v1.2.3 pushes a tag), so the name pushes only that branch.
+export function pushedBranch(input, worktree) {
+  if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return undefined;
+  const command = String(input.tool_input?.command ?? '');
+  const m = !/[\r\n]/.test(command) && PUSH.exec(command.replace(/\s+/g, ' ').trim());
+  if (!m || /^(?:main|master|HEAD)$|^(?:refs|heads|tags|remotes)\//.test(m[1])) return undefined;
+  const cwd = resolve(String(input.cwd ?? ''));
+  const wt = typeof worktree === 'string' && worktree ? resolve(worktree) : undefined;
+  if (!wt || !(cwd === wt || cwd.startsWith(`${wt}${sep}`))) return undefined;
+  const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
+  return has(`refs/heads/${m[1]}`) && !has(`refs/tags/${m[1]}`) ? m[1] : undefined;
+}
+// The owner's recorded yes it rides on: worker `name`'s [อนุมัติ] question that asks to push `branch` (the word push
+// right before the name, or a backticked git push of it), answered by the owner with its plain yes (the first choice,
+// itself a push with no stop or condition word) within the hour (a pane press by the press's time, as --approved reads
+// it), still its latest decision, and not carried before. Only records approvals.jsonl holds count: worker.mjs
+// --approve writes by: owner only behind the owner's proof, --approved only for the owner's press. The worker writes
+// the question's words, so this is a layer like the nonce, not a boundary (skills/master/SKILL.md).
+// `lib` is skills/master/scripts/lib/approve.mjs, loaded only for a push so every other dialog stays fast.
+const NOT = /\b(?:no|not|never|nothing|don'?t|can'?t|cannot|hold|wait|stop|skip|later|cancel|without|except|but|after|until|unless|when|if|once|discard|drop|abandon|revert|undo|tomorrow)\b|\?|ไม่|อย่า(?!ง)|รอ|หยุด|ยกเลิก|ห้าม|ถ้า|หลัง|เว้น/i;
+export function carriedPush(lib, D, name, branch, now = Date.now()) {
+  const { APPROVALS_FILE, RELAY_MS, choicesOf, entries, unTagged } = lib;
+  const recs = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name);
+  const latest = new Map(recs.map((r) => [r.id, r]));
+  const used = new Set(recs.map((r) => r.carried).filter(Boolean));
+  const target = new RegExp(`\\bpush (?:(?:the|branch|-u|--set-upstream|origin) )*['"\`]?${branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-]|\\.[\\w])`, 'i');
+  return recs.findLast((r) => {
+    // Never one passed on an earlier order or a carried yes (proof order, carried): the owner did not read that question.
+    if (r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || ![undefined, 'reworded'].includes(r.proof) || latest.get(r.id) !== r || used.has(r.id)) return false;
+    if (!(now - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS)) return false;
+    const q = unTagged(String(r.what ?? '')).replace(/\s+/g, ' ');
+    const plain = choicesOf(q)[0];
+    // A question with choices: its plain yes (the first) must itself say push, with no stop or condition word.
+    if (plain === undefined ? r.choice !== undefined : (r.choice !== undefined && r.choice !== plain) || !/\bpush\b/i.test(plain) || NOT.test(plain.replace(/\(แนะนำ\)/, ''))) return false;
+    return target.test(q);
+  });
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
+  const branch = pushedBranch(input, worker.worktree);
+  // A carry that fails (a library or the lock) falls through to the owner's prompt, as before #403.
+  if (branch) try {
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    // Under the file's lock, so two pushes at once cannot both ride on one yes.
+    const yes = withLock(join(D, lib.APPROVALS_FILE), () => {
+      const r = carriedPush(lib, D, worker.name, branch);
+      if (!r) return undefined;
+      const what = lib.requestLine({ tool: input.tool_name, input: input.tool_input });
+      lib.record(D, {
+        at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what,
+        decision: 'allow', by: 'owner', via: 'broker', proof: 'carried-push', carried: r.id, session: input.session_id,
+      });
+      return r;
+    });
+    if (yes) answer('allow');
+  } catch {}
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
   const pollMs = Number(cfg.pollMs ?? 200);
@@ -144,6 +210,35 @@ async function serve(input, worker, D) {
     await new Promise((r) => setTimeout(r, pollMs));
   }
 }
+
+// #403: `node broker.mjs --watch [--for <seconds>]`, run by the master under Claude Code's Monitor: one line per
+// request a worker waits on (those open at the start too, so a re-armed watch misses none), as worker.mjs --pending
+// prints it, within a second of its queueing, so it reaches the master chat long before it denies itself. It only
+// reads the queue. It stops after --for seconds (default 1800, Monitor's longest), saying so.
+async function watch(args) {
+  const secs = args.length === 1 ? 1800 : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
+  if (!(secs > 0 && secs <= 86400)) {
+    process.stderr.write('usage: broker.mjs --watch [--for <seconds, 1 to 86400>]\n');
+    process.exit(2);
+  }
+  const { queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+  const D = dataDir();
+  const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+  const seen = new Set();
+  const end = Date.now() + secs * 1000;
+  process.stdout.write(`onscope broker: watching ${join(D, 'queue')} for worker requests for ${secs} s\n`);
+  while (Date.now() < end) {
+    for (const r of queued(D)) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      process.stdout.write(`${r.worker} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow\n`);
+    }
+    await new Promise((res) => setTimeout(res, 500));
+  }
+  process.stdout.write(`onscope broker: watch stopped after ${secs} s; start it again to keep watching\n`);
+  process.exit(0);
+}
+if (process.argv[2] === '--watch') await watch(process.argv.slice(2));
 
 const failed = (why) => `onscope broker could not queue this request (${why}). Record "waiting for approval" in your thread and carry on.`;
 let marked = false;
