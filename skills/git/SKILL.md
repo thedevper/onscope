@@ -35,6 +35,7 @@ One standard for every repo and every teammate. Why: GitHub flow and trunk-based
 - PR title = the main commit subject. The PR body says what changed and why, plus:
   - **Evidence:** how it was tested, before and after (an output, a test run, a screenshot).
   - **Door:** one-way (hard to undo: a migration, a release, a public format) or two-way, and the **blast radius**: what breaks, and for whom, if it is wrong.
+- **Issue links:** a PR that finishes an issue says `Closes #N`. A PR that holds only part of one names it only as `part of #N`, and nowhere in its title, body or commit messages puts close, closes, closed, fix, fixes, fixed, resolve, resolves or resolved before that number, not even negated: GitHub reads the keyword right before the number and ignores the words around it, so "this PR does **not** close #12" closes #12 on merge (#416). Write what is left as "#12 stays open for …".
 - Squash-merge by default, so `main` reads one commit per PR.
 
 ## Check a name
