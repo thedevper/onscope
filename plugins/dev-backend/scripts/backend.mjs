@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // dev-backend's mechanical steps. Run from the server's repo root (or pass --root):
-//   backend.mjs check [--timeout <minutes per step>] [--base <ref>]  the repo's own lint, typecheck, build and tests in every
+//   backend.mjs check [--timeout <minutes per step>] [--base <ref>] [--rollback <dir>]  the repo's own lint, typecheck, build and tests in every
 //       ecosystem it has (package.json, go.mod, pyproject.toml, composer.json, Cargo.toml), then the migrations step below.
 //       Each Go module below the root (a Go monorepo) runs in its own folder too. A failed
 //       step prints its tail, its failure lines (go test's --- FAIL, FAIL<tab>package and panic) and, when the output is
 //       longer than the tail, the path of a file with all of it
-//   backend.mjs migrations [--base <ref> | --all]            each migration changed since the default branch (or every
-//       one with --all) has a down step (a heuristic: it does not prove the step reverses the change), or a comment
+//   backend.mjs migrations [--base <ref> | --all] [--rollback <dir>]  each migration changed since the default branch (or
+//       every one with --all) has a down step (a heuristic: it does not prove the step reverses the change), a reverse
+//       script in the repo's rollback folder (rollback/, rollbacks/, down/ anywhere, and --rollback <dir>), or a comment
 //       `forward-only: <why>`
 // Each prints JSON on stdout. check exits 0 when every step found passed, 1 when one failed (or a project file cannot be
 // read), 2 when the root has a stack it does not automate (Java, Kotlin, .NET, Ruby, Elixir) and nothing failed: its
@@ -16,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -162,8 +163,8 @@ function runStep(root, ecosystem, { step, command, ranNone, noneCode, failures }
 
 const NO_TESTS = 'nothing proves the change; add the repo\'s tests and its test command (dev-backend is test first), then run check again';
 
-function migrationStep(root, base) {
-  const m = migrations(root, base, false);
+function migrationStep(root, base, rollback) {
+  const m = migrations(root, base, false, rollback);
   return { ecosystem: 'migrations', step: 'reversible', status: m.problems.length ? 'failed' : m.files.length ? 'passed' : 'none', files: m.files.length, ...(m.problems.length ? { problems: m.problems } : {}), ...(m.note ? { note: m.note } : {}) };
 }
 
@@ -190,7 +191,7 @@ function goModules(root) {
 // An ecosystem or step by name, with its module folder in a monorepo: `go (services/api)`.
 const label = (e) => (e.dir ? `${e.ecosystem} (${e.dir})` : e.ecosystem);
 
-function check(root, minutes, base) {
+function check(root, minutes, base, rollback) {
   let found = findEcosystems(root);
   const manual = manualStacks(root);
   // Go modules below the root (its own go.mod, if any, is the root ecosystem): a Go monorepo with no go.mod at its top,
@@ -198,7 +199,7 @@ function check(root, minutes, base) {
   found = found.concat(goModules(root).map((dir) => ({ ...findEcosystems(join(root, dir), dir.split('/').map((_, i, p) => join(root, ...p.slice(0, i + 1))).concat(root)).find((e) => e.ecosystem === 'go'), dir })));
   if (!found.length) {
     // Its migrations (Rails) are still checked; one that fails is a failure to fix, as anywhere.
-    const step = migrationStep(root, base);
+    const step = migrationStep(root, base, rollback);
     const message = `stack not automated (${manual.length ? manual.join(', ') : 'no package.json, go.mod, pyproject.toml, composer.json or Cargo.toml'} at ${root}): ${BY_HAND}; if the server is in a subfolder, pass --root`;
     if (step.status === 'failed') return done(1, { ok: false, automated: false, ecosystems: [], failed: 1, steps: [step], message: `a migration has no way back (fix it first); then ${message}` });
     return done(2, { ok: false, automated: false, steps: [step], message });
@@ -211,7 +212,7 @@ function check(root, minutes, base) {
   }
   const steps = [];
   for (const e of found) for (const s of e.steps) steps.push(s.command ? runStep(root, e.ecosystem, s, minutes, e.dir) : { ecosystem: e.ecosystem, dir: e.dir, step: s.step, status: 'missing' });
-  steps.push(migrationStep(root, base));
+  steps.push(migrationStep(root, base, rollback));
   for (const s of steps) if (s.tests === 0) missing.push(`${label(s)}:test (ran no tests)`);
   const failed = steps.filter((s) => s.status === 'failed').length;
   const value = { ok: !failed, ecosystems: found.map(label), failed, missing, steps };
@@ -303,21 +304,54 @@ const reverseOf = (args, kw) => {
   return all[1] && !/^\w+\s*=(?!=)/.test(all[1]) ? all[1] : null;
 };
 
-// Why a migration has no way back, or null when it has one (or says it is forward-only).
-export function migrationProblem(path, text, exists = (p) => existsSync(p)) {
+// A repo whose runner applies every *.sql in its folder keeps reverse scripts elsewhere (#419): in a folder named
+// rollback(s) or down(s), and in the one passed with --rollback. A non-empty script directly in one counts for a plain
+// .up.sql or .sql migration by its full name (0001_a) or only its version (0001): 0001_a.rollback.sql, 0001.down.sql,
+// 0001_a.sql. Prisma's migration.sql goes by its folder's name.
+const ROLLBACK_DIR = /^(?:rollbacks?|downs?)$/i;
+const reverseName = (f) => basename(f).replace(/(?:\.(?:rollback|down|undo))?\.sql$/i, '');
+// dir: the --rollback folder from the root. A named folder counts only when it is the repo's own.
+const isRollback = (f, dir) => /\.sql$/i.test(f) && (dirname(f) === dir || (ROLLBACK_DIR.test(basename(dirname(f))) && !f.split('/').slice(0, -1).some((d) => NOT_OURS.test(d))));
+const segments = (d) => (d === '.' ? [] : d.split('/'));
+// The names of the reverse scripts that serve a migration: all of the --rollback folder's, and those of the named
+// folders around it. A named folder serves the parent of the folder holding it (svc2/ for svc2/docs/rollback/, the root
+// for docs/rollback/), so another service's never counts; of those, only the nearest (svc1/db/rollback/ over a
+// top-level docs/rollback/).
+function reverseNames(rollbacks, migration, dir) {
+  const own = segments(dirname(migration));
+  const near = (f) => {
+    const holding = segments(dirname(dirname(f)));
+    if (!holding.slice(0, -1).every((d, i) => own[i] === d)) return -1;
+    let n = 0;
+    while (n < holding.length && holding[n] === own[n]) n++;
+    return n;
+  };
+  const named = rollbacks.filter((f) => dirname(f) !== dir).map((f) => ({ f, n: near(f) })).filter(({ n }) => n >= 0);
+  const best = Math.max(-1, ...named.map(({ n }) => n));
+  return new Set([...rollbacks.filter((f) => dirname(f) === dir), ...named.filter(({ n }) => n === best).map(({ f }) => f)].map(reverseName));
+}
+const SQL_RUNNER = 'a .down.sql beside it is only safe when the runner skips it (one that applies every *.sql runs it as an up step): keep the reverse script in docs/rollback/<name>.rollback.sql (Prisma: the migration folder name), or a folder passed with --rollback <dir>';
+
+// Why a migration has no way back, or null when it has one (or says it is forward-only). reversed: the names of the
+// reverse scripts in the repo's rollback folder.
+export function migrationProblem(path, text, exists = (p) => existsSync(p), reversed = new Set()) {
   if (FORWARD_ONLY.test(text)) return null;
   const name = basename(path);
   const say = (what) => `${what}; write the reverse step, or a comment \`forward-only: <why>\` when there can be none`;
   if (name.endsWith('.sql')) {
     if (/\.down\.sql$/.test(name) || /^U\d/.test(name)) return null; // the reverse files themselves
     if (/^R__/.test(name)) return null; // Flyway repeatable: rerun whole on each change, no version to undo
-    if (/\.up\.sql$/.test(name)) return exists(join(dirname(path), name.replace(/\.up\.sql$/, '.down.sql'))) ? null : say(`no ${name.replace(/\.up\.sql$/, '.down.sql')} beside it`);
     if (/\+goose\s+Up/i.test(text)) return /\+goose\s+Down[\s\S]*?^\s*(?!--)\S/im.test(text) ? null : say('its `-- +goose Down` section is missing or empty');
     if (/--\s*migrate:up/i.test(text)) return /--\s*migrate:down[\s\S]*?^\s*(?!--)\S/im.test(text) ? null : say('its `-- migrate:down` section is missing or empty');
     const flyway = /^V([\d._]+)__/.exec(name);
     if (flyway) return readdirSafe(dirname(path)).some((f) => f.startsWith(`U${flyway[1]}__`)) ? null : say(`no U${flyway[1]}__ undo file beside it`);
+    const stem = name === 'migration.sql' ? basename(dirname(path)) : name.replace(/(?:\.up)?\.sql$/, '');
+    const version = /^\d+/.exec(stem)?.[0];
+    if (reversed.has(stem) || (version && reversed.has(version))) return null;
+    const none = `no reverse script in a rollback folder; ${SQL_RUNNER}`;
+    if (/\.up\.sql$/.test(name)) return exists(join(dirname(path), `${stem}.down.sql`)) ? null : say(`no ${stem}.down.sql beside it and ${none}`);
     // Prisma (migration.sql in its own folder), Drizzle and plain SQL have no down step of their own.
-    return exists(join(dirname(path), 'down.sql')) ? null : say('plain SQL with no down step (Prisma and Drizzle generate none): no down.sql beside it');
+    return exists(join(dirname(path), 'down.sql')) || exists(join(dirname(path), `${stem}.down.sql`)) ? null : say(`plain SQL with no down step (Prisma and Drizzle generate none): no down.sql or ${stem}.down.sql beside it and ${none}`);
   }
   if (name.endsWith('.py')) {
     const up = /^[ \t]*def\s+upgrade\s*\(/m.exec(text);
@@ -421,16 +455,29 @@ function migrationFiles(root, base, all) {
   return { files: list(repoFiles(root, g)), against: 'all' };
 }
 
-export function migrations(root, base, all) {
-  const { files, against, note } = migrationFiles(root, base, all);
+// rollback: the --rollback folder, relative to root (rollbackDir).
+export function migrations(root, base, all, rollback) {
+  const { files: found, against, note } = migrationFiles(root, base, all);
+  // A reverse script in the rollback folder is no migration of its own (migrations/rollback/0001_a.sql).
+  const files = found.filter((f) => !isRollback(f, rollback));
+  // git's list keeps a file deleted but not staged: a missing or empty script (read gives '') is no way back.
+  const rollbacks = found.some((f) => f.endsWith('.sql')) ? repoFiles(root).filter((f) => isRollback(f, rollback) && read(join(root, f)).trim()) : [];
   const problems = [];
   for (const f of files) {
     const p = join(root, f);
     if (!existsSync(p)) continue;
-    const why = migrationProblem(p, read(p));
+    const why = migrationProblem(p, read(p), undefined, reverseNames(rollbacks, f, rollback));
     if (why) problems.push({ file: f, problem: why });
   }
   return { against, files, problems, ...(note ? { note } : {}) };
+}
+
+// --rollback as a folder from the root (./docs/rollback/, or an absolute path inside the root, through any symlink), or
+// null for the root itself or a folder outside it.
+export function rollbackDir(root, dir) {
+  const real = (p) => { try { return realpathSync(p); } catch { return p; } };
+  const rel = relative(real(root), real(resolve(root, dir)));
+  return !rel || rel.startsWith('..') || isAbsolute(rel) ? null : rel.split(sep).join('/');
 }
 
 function done(code, value) {
@@ -438,22 +485,26 @@ function done(code, value) {
   process.exitCode = code;
 }
 
-const USAGE = 'usage: backend.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] | backend.mjs migrations [--root <dir>] [--base <ref> | --all]\n';
+const USAGE = 'usage: backend.mjs check [--root <dir>] [--timeout <minutes>] [--base <ref>] [--rollback <dir>] | backend.mjs migrations [--root <dir>] [--base <ref> | --all] [--rollback <dir>]\n';
 
 // realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   let positionals = [];
   let o = {};
   try {
-    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' }, all: { type: 'boolean' } } }));
+    ({ positionals, values: o } = parseArgs({ allowPositionals: true, options: { root: { type: 'string' }, timeout: { type: 'string' }, base: { type: 'string' }, all: { type: 'boolean' }, rollback: { type: 'string' } } }));
   } catch (e) {
     process.stderr.write(`${e.message}\n`);
   }
   const root = resolve(o.root ?? process.cwd());
   const minutes = Number(o.timeout ?? 20);
-  if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) check(root, minutes, o.base);
+  const rollback = o.rollback === undefined ? undefined : rollbackDir(root, o.rollback);
+  if (rollback === null) {
+    process.stderr.write(`--rollback ${o.rollback}: name a folder inside the root (${root}), not the root itself\n`);
+    process.exitCode = 64;
+  } else if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) check(root, minutes, o.base, rollback);
   else if (positionals[0] === 'migrations') {
-    const m = migrations(root, o.base, o.all);
+    const m = migrations(root, o.base, o.all, rollback);
     done(m.problems.length ? 1 : 0, { ok: !m.problems.length, ...m });
   } else {
     process.stderr.write(USAGE);

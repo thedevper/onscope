@@ -274,6 +274,63 @@ test('migration reversibility: each tool\'s down or reverse form passes, its abs
   assert.equal(migrationProblem(join(flyway, 'db/migration/V2__add_c.sql'), 'ALTER TABLE t ADD c int;'), null, 'Flyway: a U file of the same version');
 });
 
+// #419: a runner that applies every migrations/*.sql would run a .down.sql there as an up step, so the repo keeps its
+// reverse scripts elsewhere.
+test('migrations: a reverse script in the repo\'s own rollback folder counts; the message warns a .down.sql beside it is only safe when the runner skips it', () => {
+  const up = { 'migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'migrations/0002_b.sql': 'CREATE TABLE b (id int);\n' };
+  // A rollback folder by its name, under the migration's full name or only its version.
+  for (const rb of [{ 'docs/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n', 'docs/rollback/0002.rollback.sql': 'DROP TABLE b;\n' }, { 'db/rollbacks/0001_a.sql': 'DROP TABLE a;\n', 'db/rollbacks/0002_b.down.sql': 'DROP TABLE b;\n' }]) {
+    const r = backend(repo({ ...up, ...rb }), ['migrations', '--all']);
+    assert.equal(r.code, 0, JSON.stringify(r.json));
+    assert.deepEqual(r.json.files, ['migrations/0001_a.up.sql', 'migrations/0002_b.sql'], 'the reverse scripts are not migrations to check');
+  }
+  // Any other folder, named with --rollback; without it, the same repo fails.
+  const other = repo({ ...up, 'ops/undo/0001_a.sql': 'DROP TABLE a;\n', 'ops/undo/0002_b.sql': 'DROP TABLE b;\n' });
+  assert.equal(backend(other, ['migrations', '--all']).code, 1);
+  for (const dir of ['ops/undo', './ops/undo/', join(other, 'ops/undo')]) assert.equal(backend(other, ['migrations', '--all', '--rollback', dir]).code, 0, dir);
+  // Prisma names every migration migration.sql: its reverse script goes by the folder's name, never the file's.
+  const prisma = { 'prisma/migrations/20261117_a/migration.sql': 'CREATE TABLE a (id int);\n' };
+  assert.equal(backend(repo({ ...prisma, 'prisma/rollback/migration.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 1);
+  assert.equal(backend(repo({ ...prisma, 'prisma/rollback/20261117_a.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 0);
+  // A monorepo: a service takes the scripts of its own rollback folder, never another service's.
+  const mono = { 'svc1/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/migrations/0001_a.up.sql': 'CREATE TABLE a (id int);\n', 'svc2/docs/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n' };
+  assert.deepEqual(backend(repo(mono), ['migrations', '--all']).json.problems.map((p) => p.file), ['svc1/migrations/0001_a.up.sql']);
+  assert.equal(backend(repo({ ...mono, 'svc1/rollback/0002.sql': 'DROP TABLE b;\n', 'svc2/rollback/0001_a.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).json.problems.length, 1, 'svc1 has its own folder: svc2\'s does not count for it');
+  // --rollback names a folder inside the root: the root itself or a folder outside it is refused, not ignored.
+  for (const dir of ['.', '..', '../elsewhere']) {
+    const r = backend(other, ['migrations', '--all', '--rollback', dir]);
+    assert.equal(r.code, 64, dir);
+    assert.match(r.stderr, /name a folder inside the root/);
+  }
+  // check passes --rollback to its migrations step.
+  const checked = repo({ 'package.json': JSON.stringify({ scripts: { test: node('console.log("# tests 1")') } }), ...up, 'ops/undo/0001_a.sql': 'DROP TABLE a;\n', 'ops/undo/0002_b.sql': 'DROP TABLE b;\n' });
+  const step = (args) => backend(checked, ['check', ...args]).json.steps.find((s) => s.ecosystem === 'migrations').status;
+  assert.equal(step([]), 'failed');
+  assert.equal(step(['--rollback', 'ops/undo']), 'passed');
+  // --rollback adds a folder: the named ones still count, and a folder holding migrations does not hide them.
+  assert.equal(backend(repo({ ...up, 'docs/rollback/0001_a.rollback.sql': 'DROP TABLE a;\n', 'ops/undo/0002_b.sql': 'DROP TABLE b;\n' }), ['migrations', '--all', '--rollback', 'ops/undo']).code, 0);
+  const hidden = backend(repo({ 'db/migrations/0001_a.sql': 'CREATE TABLE a (id int);\n' }), ['migrations', '--all', '--rollback', 'db']);
+  assert.deepEqual([hidden.code, hidden.json.files], [1, ['db/migrations/0001_a.sql']]);
+  // An empty reverse script is none; a rollback script does not stand in for an empty goose or dbmate down section.
+  assert.equal(backend(repo({ ...up, 'rollback/0001_a.sql': '\n', 'rollback/0002_b.sql': 'DROP TABLE b;\n' }), ['migrations', '--all']).code, 1);
+  assert.equal(backend(repo({ 'migrations/0001_a.sql': '-- +goose Up\nCREATE TABLE a (id int);\n-- +goose Down\n', 'rollback/0001_a.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 1);
+  // A <name>.down.sql beside a plain .sql counts, as the message says.
+  assert.equal(backend(repo({ 'migrations/0001_a.sql': 'CREATE TABLE a (id int);\n', 'migrations/0001_a.down.sql': 'DROP TABLE a;\n' }), ['migrations', '--all']).code, 0);
+  // A rollback folder inside installed packages is not the repo's own.
+  assert.equal(backend(repo({ ...up, 'node_modules/x/rollback/0001_a.sql': 'DROP TABLE a;\n', 'node_modules/x/rollback/0002_b.sql': 'DROP TABLE b;\n' }), ['migrations', '--all']).code, 1);
+  // A reverse script for another migration does not count, and the message names both ways and the runner's risk.
+  const wrong = backend(repo({ ...up, 'docs/rollback/0003_c.rollback.sql': 'DROP TABLE c;\n' }), ['migrations', '--all']);
+  assert.equal(wrong.code, 1);
+  assert.equal(wrong.json.problems.length, 2);
+  for (const p of wrong.json.problems) {
+    assert.match(p.problem, /only safe when the runner skips/);
+    assert.match(p.problem, /docs\/rollback\/.*\.rollback\.sql/);
+    assert.match(p.problem, /forward-only: <why>/);
+  }
+  // forward-only: still passes with no rollback anywhere.
+  assert.equal(backend(repo({ 'migrations/0001_a.up.sql': '-- forward-only: the table is new and empty\nCREATE TABLE a (id int);\n' }), ['migrations', '--all']).code, 0);
+});
+
 test('migrations during a merge conflict: a conflicted file is checked once, not once per stage', () => {
   const dir = repo({ 'README.md': 'x\n' });
   const git = gitIn(dir);
