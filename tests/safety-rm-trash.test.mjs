@@ -215,6 +215,50 @@ test('commands that only mention rm are left alone', () => {
   }
 });
 
+// #413: a find -exec running a shell was refused whatever its body did; now a sh, bash, dash or zsh -c body is read.
+test('find -exec runs a shell body that deletes nothing and refuses one that deletes or cannot be read', () => {
+  const R = 'rm';
+  for (const cmd of [
+    `find ~/tmp/example -maxdepth 1 -name 'run-*.log' -newermt '2026-01-01 12:00' -exec sh -c 'echo "== $1"; grep -E "pass|fail" "$1"' _ {} \\;`,
+    `find . -name '*.log' -exec sh -c 'grep x "$1"' _ {} \\;`, `find . -name '*.log' -execdir sh -c 'grep x "$1"' _ {} \\;`,
+    'find . -ok grep -l foo {} \\;', `find . -exec bash -c 'wc -l "$1"' _ {} +`, `find . -exec bash -c -- 'grep x "$1"' _ {} +`,
+    `find . -exec zsh -c 'head -1 "$1" | wc -c' _ {} \\;`, `find . -exec sh -c 'echo "$(basename "$1")"' _ {} \\;`,
+    `find . -exec "$SHELL" -c 'grep x' \\;`, `find . -exec sh -c 'grep x "$1"' _ {} \\; -exec grep -l y {} \\;`,
+    `ls; find . -exec sh -c 'grep x "$1"' _ {} \\;`, `ls &&\nfind . -exec sh -c 'grep x "$1"' _ {} \\;`,
+    `find . -name x \\\n  -exec sh -c 'grep x "$1"' _ {} \\;`, `for d in a b; do find $d -exec sh -c 'grep x "$1"' _ {} \\; ; done`,
+    `sh -c "find . -exec sh -c 'grep x \\"\\$1\\"' _ {} \\;"`,
+    // The words after an action's ; are find's own, not the action's.
+    `find . -exec sh -c 'grep x' \\; -exec ${R}dir --help \\;`,
+  ]) assert.deepEqual(trashCommand(cmd, '/T', 'S'), {}, cmd);
+  for (const cmd of [
+    // A body that deletes or moves (many files moved onto one name overwrite each other), in any form the matcher knows.
+    `find . -exec sh -c '${R} "$1"' _ {} \\;`, `find . -exec sh -c 'unlink "$1"' _ {} \\;`, `find . -exec sh -c 'shred -u "$1"' _ {} \\;`,
+    `find . -exec bash -c 'mv "$1" /tmp' _ {} \\;`, `find . -exec sh -c 'for f; do mv "$f" all.log; done' _ {} +`,
+    `find . -exec sh -c 'echo $1 && ${R} "$1"' _ {} \\;`, `find . -exec sh -c 'f() { ${R} "$1"; }; f "$1"' _ {} \\;`,
+    `find . -exec bash -c -e '${R} "$1"' _ {} \\;`, `find . -exec sh -c 'grep x "$1"\n${R} y' _ {} \\;`,
+    `find . -exec sh -c 'find "$1" -delete' _ {} \\;`, `find . -exec sh -c 'rsync -a --delete a/ "$1"' _ {} \\;`,
+    `find . -exec sh -c 'X=${R}; $X "$1"' _ {} \\;`, `find . -exec sh -c 'echo $(${R} x)' \\;`, `find . -exec sh -c '${R} -rf ~' \\;`,
+    `find . -exec sh -c 'command ${R} "$1"' _ {} \\;`, `find . -exec env sh -c '${R} x' \\;`, `find . -exec $(which sh) -c '${R} x' \\;`,
+    // A second action that deletes, after a read-only one.
+    `find . -exec sh -c 'grep x "$1"' _ {} \\; -exec ${R} {} \\;`, `find . -exec sh -c 'grep x "$1"' _ {} \\; -delete`,
+    // Code it cannot read: a script file, stdin, a $ string, {} put into a word (a file's name becomes code), a shell,
+    // interpreter, source or eval inside the body, a name made into another program, and a shell whose -c it misreads.
+    'find . -exec sh {} \\;', `echo '${R} -rf x' | find . -exec sh -s \\;`, 'find . -exec sh -c "$X" \\;',
+    `find . -exec bash deploy.sh -c 'echo' {} \\;`, `find . -exec sh -c 'cat {}' \\;`, `find . -exec env sh -c 'cat {}' \\;`,
+    `find . -exec "$SHELL" -c 'cat {}' \\;`, `echo '${R} -rf x' | find . -exec sh -c 'sh' \\;`, `find . -exec sh -c 'sh -s' \\;`,
+    `echo '${R} -rf ~' | find . -exec bash -c 'exec bash' \\;`, `find . -exec sh -c sh \\; <<'EOF'\n${R} -rf x\nEOF`,
+    `find . -exec sh -c 'bash "$1"' _ {} \\;`, `find . -exec sh -c '. "$1"' _ {} \\;`, `find . -exec sh -c 'sh < "$1"' _ {} \\;`,
+    `find . -exec sh -c 'cat "$1" | sh' _ {} \\;`, `find . -exec sh -c 'python3 "$1"' _ {} \\;`, `find . -exec sh -c 'eval "$1"' _ {} \\;`,
+    `find . -exec sh -c 'python3 -c "import shutil; shutil.rmtree(1)"' \\;`, `find . -exec zsh -c '=${R} -rf "$1"' _ {} \\;`,
+    `find . -exec bash -c 'shopt -s expand_aliases; alias d=${R}\nd -rf "$1"' _ {} \\;`,
+    `find . -exec bash -c 'hash -p /bin/${R} d; d -rf "$1"' _ {} \\;`, `find . -exec tcsh -c '-;${R} -rf $1' true {} \\;`,
+    `find . -exec fish -c '-;${R} -rf $argv' true {} \\;`,
+    // An interpreter is still refused: its code reader misses deletes such as perl's unlink @ARGV.
+    `find . -exec python3 -c 'print(1)' {} \\;`, `find . -exec perl -e 'unlink @ARGV' {} +`,
+    `find . -exec node --eval='require("fs").rmSync(process.argv[1])' {} \\;`, `find . -exec python3 tool.py -c 'print(1)' {} \\;`,
+  ]) assert.match(trashCommand(cmd, '/T', 'S').deny ?? '', /cannot be moved to the Trash/, cmd);
+});
+
 test('a Trash path with a quote in it is quoted safely', () => {
   const root = tempDir('onscope-rm-');
   writeFileSync(join(root, 'f.txt'), 'x');

@@ -83,6 +83,11 @@ const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved 
 // A program name put together at run time cannot be read, delete or not (owner decision 2026-11-10), so it has its
 // own reason and way out.
 const COMPOSED = 'a program name built at run time'
+const FIND_DELETE = 'find runs a delete for each file'
+const FIND_DELETES = /^(rm|unlink|shred|srm|mv)$/
+// The shells whose -c body a find action may run once read; csh, tcsh and fish run a -c word that starts with -.
+const READ_SHELLS = /^(sh|bash|dash|zsh)$/
+const BODY_RUNS = /^(eval|alias|hash|enable|trap|exec)$/
 // A bare $NAME program in a line that names a delete: in an interpreter's string it counts only as COMPOSED does (#350).
 const BUILT_DOLLAR = 'a command name built from $ in a line that deletes'
 // Reasons the owner removed (2026-11-19, dotclaude #40, #41: about 300-430 refusals on a user Mac, nearly all safe, none
@@ -696,10 +701,24 @@ function form(c, whole, after = false) {
     for (let k = 0; k < args.length; k++) {
       if (!FIND_RUN.test(args[k])) continue
       const end = args.findIndex((a, j) => j > k && (a === ';' || a === '+'))
-      const run = args.slice(k + 1, end < 0 ? undefined : end)
-      const prog = base(run[0] ?? '')
+      const rw = w.slice(k + 2, end < 0 ? undefined : end + 1)
+      if (end >= 0) k = end
+      const run = rw.map(x => x.t)
       if (run[0]?.includes('{}')) return COMPOSED
-      if (/^(rm|unlink|shred|srm|mv)$/.test(prog) || SHELLS.test(prog) || INTERP.test(prog) || deleteForm(run.join(' '), whole)) return 'find runs a delete for each file'
+      const { w: bw, inner } = bare(rw, whole, true)
+      const prog = base(bw[0]?.t ?? '')
+      if (inner !== undefined || FIND_DELETES.test(prog) || INTERP.test(prog)) return FIND_DELETE
+      // A shell's -c body runs when every command in it can be read and none deletes (#413: sh -c 'grep x "$1"' _ {}
+      // was refused). Refused: input fed to find, which a body may run; {} put into a word, where a file's name becomes
+      // code; and a body that runs code it does not show (readBody).
+      const body = (READ_SHELLS.test(prog) || bw[0]?.dyn) && shellBody(bw)
+      if (body) {
+        if (c.piped || c.here || body.dyn || bw.some(x => x.t !== '{}' && x.t.includes('{}')) || !readBody(body.t) ||
+          form({ ...c, w: rw }, whole, true)) return FIND_DELETE
+        continue
+      }
+      if (SHELLS.test(prog)) return FIND_DELETE
+      if (deleteForm(run.join(' '), whole) || (rw[0]?.dyn && form({ ...c, w: rw }, whole, true))) return FIND_DELETE
     }
   }
   if (name === 'rsync' && args.some(a => /^--(delete|remove-source-files)/.test(a))) return 'rsync --delete'
@@ -716,6 +735,20 @@ function form(c, whole, after = false) {
     return dry ? undefined : 'git clean'
   }
   return undefined
+}
+
+// Whether a find -exec shell body (substitutions too) runs only programs it names, none of them a delete or a mover
+// (many files moved onto one name overwrite each other), a shell or interpreter (it may read stdin or a file), source,
+// eval, or a name made into another program (alias, hash -p, zsh's =rm).
+function readBody(text) {
+  return commands(text).every(c => {
+    const { w, inner } = bare(c.w, text)
+    const p = w[0]
+    if (!p) return inner === undefined
+    const name = base(p.t)
+    return inner === undefined && !p.dyn && !p.sub && !p.t.startsWith('=') && !FIND_DELETES.test(name) &&
+      !SHELLS.test(name) && !INTERP.test(name) && !SOURCES.test(name) && !BODY_RUNS.test(name)
+  })
 }
 
 const deleteForm = (seg, whole = seg) => commands(seg).map(c => form(c, whole)).find(Boolean)
