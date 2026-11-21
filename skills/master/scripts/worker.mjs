@@ -1435,32 +1435,37 @@ function stopLate(runStart) {
   return failed.length ? `its job ${failed.join(', ')} could not be stopped: stop it in claude agents, then start again` : `its job ${jobs.join(', ')} was stopped. Start again`;
 }
 
+// The pids of worker entry `w`'s claude --bg still starting, found by ps by its last argument (the prompt naming its
+// brief), or null when ps cannot list processes.
+function startingPids(w) {
+  const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
+  // ONSCOPE_PS: tests only, a stand-in for /bin/ps, such as one that fails as /bin/ps cut off under load does (#478).
+  const r = spawnSync(process.env.ONSCOPE_PS || '/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0) return null;
+  return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m) => m && Number(m[1]) !== process.pid && m[2].includes(' --bg ') && m[2].endsWith(` ${prompt}`)).map((m) => Number(m[1]));
+}
+
 // --end of a background worker whose start never bound a session. Its claude --bg, if still starting, is ended first, found
 // by its own last argument (the prompt naming this worker's brief), so it cannot start a job afterwards; then every job
 // of its name started since the start (a live session, or listed by claude agents) is stopped. Returns { left }, what
 // could not be done ('' when all was), and { stopped }, what was. With --stopped (the owner stopped them by hand) a ps or
 // claude agents that cannot be read counts as nothing left; whatever can still be read is still ended or stopped.
-// The pids of worker entry `w`'s claude --bg still starting, found by ps by its last argument (the prompt naming its
-// brief), or null when ps cannot list processes.
-function startingPids(w) {
-  const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
-  const r = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 15000 });
-  if (r.status !== 0) return null;
-  return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(.*)$/.exec(l)).filter((m) => m && Number(m[1]) !== process.pid && m[2].includes(' --bg ') && m[2].endsWith(` ${prompt}`)).map((m) => Number(m[1]));
-}
-
 function stopUnbound(w) {
   const prompt = promptFor(w.brief || join(D, 'briefs', `${w.name}.md`));
   const starting = () => startingPids(w);
   const ended = [];
   for (const sig of ['SIGTERM', 'SIGKILL']) {
-    for (const pid of starting() ?? []) {
-      if (sig === 'SIGTERM') ended.push(`claude --bg pid ${pid}`);
+    const pids = starting();
+    for (const pid of pids ?? []) {
+      // Recorded in whichever round ends it: a ps that failed in the SIGTERM round left it to SIGKILL, unreported (#478).
+      const label = `claude --bg pid ${pid}`;
+      if (!ended.includes(label)) ended.push(label);
       try {
         process.kill(pid, sig);
       } catch {}
     }
-    for (let i = 0; i < 20 && starting()?.length; i++) sleep(250);
+    // A round that signalled nothing (ps failed or found none) has nothing to wait for.
+    if (pids?.length) for (let i = 0; i < 20 && starting()?.length; i++) sleep(250);
   }
   const still = starting();
   const unread = []; // with --stopped: what could not be read, taken as stopped by hand

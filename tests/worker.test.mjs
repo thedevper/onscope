@@ -171,6 +171,25 @@ const run = (s, args, env = {}) => {
 };
 const start = (s, name, extra = []) => run(s, ['--repo', s.repo, '--name', name, ...BASE, ...extra]);
 const workers = (s) => (existsSync(s.registry) ? JSON.parse(readFileSync(s.registry, 'utf8')).workers : []);
+// A start SIGKILLed alone while its claude --bg holds: returns the orphan's pid, still alive. Waits for bin/held or the
+// start's exit, never a set time: a 5 s cap failed 4 runs in 64 under load (#478).
+const cutOffStart = async (s) => {
+  writeFileSync(join(s.bin, 'mode'), 'hold');
+  const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
+  const exited = new Promise((r) => child.on('exit', r));
+  const held = () => (existsSync(join(s.bin, 'held')) ? Number(readFileSync(join(s.bin, 'held'), 'utf8')) : 0);
+  while (!held() && child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 50));
+  const orphan = held();
+  assert.ok(orphan > 0, 'claude --bg is still starting when the start is killed');
+  child.kill('SIGKILL');
+  await exited;
+  assert.ok(alive(orphan), 'claude --bg outlived its start');
+  return orphan;
+};
+const gone = async (pid) => {
+  for (let i = 0; i < 200 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+  return !alive(pid);
+};
 // A worker from 0.3.10 or before: its registry entry has no kind (a terminal worker).
 const terminalWorker = (s) => {
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
@@ -2888,7 +2907,7 @@ test('a start killed outright while it waits can still be bound to its session i
   const { spawn } = await import('node:child_process');
   const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd, detached: true });
   const exited = new Promise((r) => child.on('exit', r));
-  for (let i = 0; i < 100 && !existsSync(join(s.bin, 'held')); i++) await new Promise((r) => setTimeout(r, 50));
+  while (!existsSync(join(s.bin, 'held')) && child.exitCode === null && child.signalCode === null) await new Promise((r) => setTimeout(r, 50));
   assert.ok(existsSync(join(s.bin, 'held')), 'claude --bg is still starting when the start is killed');
   process.kill(-child.pid, 'SIGKILL');
   await exited;
@@ -2904,23 +2923,9 @@ test('a start killed outright while it waits can still be bound to its session i
 // The start alone SIGKILLed (not its process group) while claude --bg is still starting: claude goes on as an orphan.
 // Ending the worker stops it, whether it is still starting (it would start a job after the entry went) or has started.
 test('a start killed alone while claude --bg starts leaves no unregistered background job once the worker is ended', async () => {
-  const { spawn } = await import('node:child_process');
-  const gone = async (pid) => {
-    for (let i = 0; i < 200 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
-    return !alive(pid);
-  };
   for (const started of [false, true]) {
     const s = setup();
-    writeFileSync(join(s.bin, 'mode'), 'hold');
-    const child = spawn(process.execPath, [WORKER, '--repo', s.repo, '--name', 'refund', ...BASE], { env: { ...s.env, ONSCOPE_LOOKUP_TRIES: '200' }, cwd: s.cwd });
-    const exited = new Promise((r) => child.on('exit', r));
-    const held = () => (existsSync(join(s.bin, 'held')) ? Number(readFileSync(join(s.bin, 'held'), 'utf8')) : 0);
-    for (let i = 0; i < 100 && !held(); i++) await new Promise((r) => setTimeout(r, 50));
-    const orphan = held();
-    assert.ok(orphan > 0, 'claude --bg is still starting when the start is killed');
-    child.kill('SIGKILL');
-    await exited;
-    assert.ok(alive(orphan), 'claude --bg outlived its start');
+    const orphan = await cutOffStart(s);
     // A start again under the name says the way out.
     assert.match(start(s, 'refund').stderr, /already registered, its start cut off before it bound a session: --bind refund to its session, or --end refund, which stops what that start left running/);
     // started: it went on and started its job before the worker was ended.
@@ -2940,8 +2945,24 @@ test('a start killed alone while claude --bg starts leaves no unregistered backg
   }
 });
 
+// #478: under load the SIGTERM round's ps failed (cut off by its timeout), so the SIGKILL round ended the claude --bg and
+// --end reported nothing stopped. ONSCOPE_PS is a ps that fails on its first run and is /bin/ps after.
+test('--end reports a cut-off start\'s claude --bg as stopped when the first ps fails and the SIGKILL round ends it', async () => {
+  const s = setup();
+  const ps = join(s.bin, 'ps-once');
+  writeFileSync(ps, '#!/bin/sh\nif [ ! -e "$0.failed" ]; then : > "$0.failed"; exit 1; fi\nexec /bin/ps "$@"\n');
+  chmodSync(ps, 0o755);
+  const orphan = await cutOffStart(s);
+  const res = run(s, ['--end', 'refund'], { ONSCOPE_PS: ps });
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(existsSync(`${ps}.failed`), 'the first ps failed');
+  assert.match(res.stdout, new RegExp(`^stopped what refund's cut-off start left running \\(claude --bg pid ${orphan}\\) and removed refund`));
+  assert.ok(await gone(orphan), 'claude --bg ended');
+  assert.deepEqual(workers(s), []);
+});
+
 // The lookup cannot be read (a later Claude Code prints other output): the entry stays, and the refusal names the way
-// out. ps is /bin/ps, which a test cannot swap; its refusal ends in the same way out.
+// out. A ps that cannot list processes is refused with the same way out.
 test('--end of an unbound background worker whose lookup cannot be read keeps it and names the way out; --stopped takes it as read', () => {
   const s = setup();
   writeFileSync(s.registry, JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: null, master: 'master-sid', repo: 'demo-api', repoPath: s.repo, owns: 'api/refunds/**', thread: 'thread:shop-demo/refund-flow', brief: join(s.data, 'briefs', 'refund.md'), started: '2026-11-08T10:00:00+07:00' }] }));
