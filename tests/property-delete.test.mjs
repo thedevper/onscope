@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fc from 'fast-check';
-import { trashCommand } from '../scripts/delete-match.mjs';
+import { holdsDeleteWord, trashCommand } from '../scripts/delete-match.mjs';
 
 // 'rewrite' (a plain rm moved to the Trash), 'deny' (a delete that cannot be) or 'pass' (nothing deletes).
 const verdict = (line) => {
@@ -299,6 +299,81 @@ test('the bare word pwd in prose (a quoted argument, a quoted here-document) is 
     `cat > f.sh <<EOF\nthe pwd -delete\nEOF\n$(cat f.sh)`,
     `"$M" <<EOF\nfind $(pwd) -delete\nEOF`,
   ]) assert.equal(verdict(text), 'deny', text);
+});
+
+test('#473: the working folder by its other code names, and a delete call with no (, still count under a program built from $', () => {
+  for (const text of [
+    // FileUtils' getwd is pwd; remove_dir, remove_entry and perl's remove_tree delete with no ( around their argument.
+    "$R -rfileutils -e 'include FileUtils' -e 'rm_rf getwd'",
+    "$R -rfileutils -e 'include FileUtils' -e 'remove_dir pwd'",
+    "$R -rfileutils -e 'include FileUtils' -e 'remove_entry pwd'",
+    "$R -rfileutils -e 'FileUtils.remove_entry_secure Dir.getwd'",
+    `$R -rfileutils <<'EOF'\ninclude FileUtils\nremove_dir getwd\nEOF`,
+    // perl's Cwd: cwd and getcwd, bare or called.
+    "$P -MCwd -MFile::Path=rmtree -e 'rmtree cwd'",
+    "$P -MCwd -MFile::Path=remove_tree -e 'remove_tree(cwd)'",
+    "$P -MCwd -MFile::Path=remove_tree -e 'remove_tree getcwd'",
+    "$P -MCwd -MFile::Path=rmtree -e 'my $d = cwd; rmtree $d'",
+    "$P -MCwd -MFile::Path=rmtree -e 'rmtree(Cwd::cwd())'",
+    "$P -MCwd -MFile::Path=rmtree -e 'rmtree abs_path'",
+    // . or .. with no ( around it, made absolute, or by name; the working folder read from the environment.
+    "$R -rfileutils -e 'FileUtils.rm_rf \".\"'",
+    "$R -rfileutils -e 'include FileUtils' -e \"remove_dir '..'\"",
+    "$P -MFile::Path=rmtree -e 'rmtree \".\"'",
+    "$P -MFile::Path=rmtree -MFile::Spec -e 'rmtree(File::Spec->curdir)'",
+    "$P -MFile::Path=rmtree -MFile::Spec -e 'rmtree(File::Spec->rel2abs(\".\"))'",
+    "$R -rfileutils -e 'FileUtils.rm_rf File.expand_path(\".\")'",
+    "$PY -c 'import shutil,os; shutil.rmtree(os.curdir)'",
+    "$P -MFile::Path=rmtree -e 'rmtree $ENV{PWD}'",
+    "$PY -c 'import shutil,os; shutil.rmtree(os.environ[\"PWD\"])'",
+    "$PY -c 'import shutil,os; shutil.rmtree(os.getenv(\"OLDPWD\"))'",
+    "$R -rfileutils -e 'FileUtils.rm_rf ENV.fetch(\"PWD\")'",
+    // A member cwd counts even before : or =, which only lets off a bare cwd option key.
+    "$N -e 'const f = 1 ? process.cwd : null; require(\"fs\").rmSync(f(), { recursive: true })'",
+    // Cwd's fast names, File.absolute_path, and FileUtils' rm_f and safe_unlink, which delete files with no ( either.
+    "$P -MCwd -MFile::Path=rmtree -e 'rmtree fastgetcwd'",
+    "$R -rfileutils -e 'FileUtils.rm_rf File.absolute_path(\".\")'",
+    "$R -rfileutils -e 'FileUtils.rm_f Dir.glob(Dir.pwd + \"/*\")'",
+    "$R -rfileutils -e 'FileUtils.safe_unlink Dir.glob(\"#{Dir.getwd}/*\")'",
+  ]) assert.equal(verdict(text), 'deny', text);
+  for (const text of [
+    // A folder below the working one, a cwd option key, and the words in prose are not the root.
+    "$P -MFile::Path=rmtree -e 'rmtree \"$cwd/build\"'",
+    "$N -e 'require(\"child_process\").spawnSync(\"ls\", [], { cwd: d }); require(\"fs\").rmSync(\"build\", { recursive: true })'",
+    '"$M" thread onscope x --note "the cwd -delete a"',
+    "\"$M\" thread onscope x --note 'rm_rf getwd was let through'",
+    "\"$M\" thread onscope x --note 'rm_rf getcwd was let through'",
+    "\"$M\" thread onscope x --note 'rmtree cwd was let through'",
+    "\"$M\" thread onscope x --note 'the rmtree of curdir was let through'",
+    // A literal rm in the note takes the run-as-written path, which lets prose off too.
+    "\"$M\" thread onscope x --note 'git rm pwd stuff'",
+    // Without perl's Cwd on the line, cwd is a variable or an option key.
+    "$N -e 'require(\"child_process\").spawnSync(\"ls\", [], { cwd }); require(\"fs\").rmSync(\"build\", { recursive: true })'",
+    "$PY -c 'import os,shutil; cwd = \"build\"; shutil.rmtree(cwd)'",
+    "$R -rfileutils -e 'FileUtils.rm_rf \"./build\"'",
+  ]) assert.equal(verdict(text), 'pass', text);
+  // Only the delete calls count: a search for another remove_ name stays off the root probe, which starts a process.
+  for (const name of ['remove_dir', 'remove_entry', 'remove_entry_secure', 'remove_tree', 'remove_file']) assert.ok(holdsDeleteWord(`x ${name} y`), name);
+  assert.ok(!holdsDeleteWord('grep -rn remove_user src/'));
+  // Interpreter code that calls them is found to delete, so a literal ruby or perl line is read too (master review of #482).
+  const inRepo = (line) => { const r = trashCommand(line, '/T', 'S', '/repo'); return r.deny ? 'deny' : r.command ? 'rewrite' : 'pass'; };
+  for (const text of [
+    `ruby -e 'require "fileutils"; FileUtils.remove_dir(Dir.pwd)'`,
+    `ruby -e 'require "fileutils"; FileUtils.remove_dir("/")'`,
+    `ruby -e 'FileUtils.remove_entry_secure(Dir.home)'`,
+    `ruby -e 'require "fileutils"; FileUtils.remove_entry File.expand_path(".")'`,
+    `perl -MCwd -MFile::Path=remove_tree -e 'remove_tree(cwd)'`,
+    `perl -MFile::Path=remove_tree -e 'remove_tree($ENV{HOME})'`,
+    `ruby -rfileutils -e 'include FileUtils; rm_f Dir.glob(Dir.pwd + "/*")'`,
+    `ruby -rfileutils -e 'FileUtils.safe_unlink Dir.glob("/repo/*")'`,
+  ]) assert.equal(inRepo(text), 'deny', text);
+  for (const text of [
+    `ruby -rfileutils -e 'FileUtils.remove_dir "build"'`,
+    `perl -MFile::Path=remove_tree -e 'remove_tree "build"'`,
+    `git commit -m "fix: remove_dir no longer misses cwd"`,
+    `gh pr create --body "remove_entry of cwd and abs_path"`,
+    'grep -rn remove_dir src/',
+  ]) assert.equal(inRepo(text), 'pass', text);
 });
 
 test('a program named by $ runs as written, in prose or not; one $ set to rm right before it is still read as rm', () => {

@@ -36,8 +36,9 @@ const SHELL_OUT = /\b(system|exec\w*|spawn\w*|popen\w*|subprocess|child_process|
 const REGEX_EXEC = /(?:\/[dgimsuyv]*|(?<![\w$.])(?:[A-Z][A-Z\d_]*_)?(?:RE|re|regexp?|REGEXP?|pattern|PATTERN|rx|RX)|(?<![\w$.])[a-z]\w*(?:Re|Regexp?|Pattern))\.exec\s*\(/g
 const FIND_RUN = /^-(exec|execdir|ok|okdir)$/
 const SCRIPT_FILE = /\.(py|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh)$/
-// A call by a bare imported name or .rm( too (code review: fs.rm(…) and from os import remove; remove(…) passed).
-const DELETES_IN_CODE = /\.rm\s*\(|(?<![.\w$])(?:rm|remove|unlink|rmdir)\s*\(|os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm/
+// A call by a bare imported name or .rm( too (code review: fs.rm(…) and from os import remove; remove(…) passed), and
+// FileUtils' and File::Path's other deletes, with or without a ( (#473: remove_dir(Dir.pwd) ran as written).
+const DELETES_IN_CODE = /\.rm\s*\(|(?<![.\w$])(?:rm|remove|unlink|rmdir)\s*\(|os\.remove|Deno\.remove|\.unlink\(|\bunlink\s*[("'$]|rmtree|rmSync|unlinkSync|rm_r|rmdir|File\.(delete|unlink)|FileUtils\.rm|(?<![\w$])(?:remove_(?:dir|entry(?:_secure)?|tree|file)|rm_f|safe_unlink)(?![\w$])/
 // Python and JavaScript comments and string literals, read in one pass from the left as the language reads them, so a
 // quote inside a comment opens no string (security review 2026-11-19: `# '''` before a line of code and `# '''` after it
 // cut the code out as a string). A comment ends at any line end the language knows (Python: \r too; JS: \u2028 and
@@ -167,7 +168,7 @@ const builtWipe = (seg, whole, top, before = '') => {
 // <(…) or $(…), interpreter code that deletes, an rm of paths built from $): it is refused when its raw text holds both a
 // delete word and a hard-target word, and runs as written otherwise. Coarse on purpose (master review of 8bc5f4a: about
 // 25 more shapes ran, shell, $ and interpreter spellings alike): a harmless line holding both words is refused too.
-const DELETE_WORD = /(?<![\w-])(?:rm|rmdir|srm|shred|truncate|unlink\w*|rmtree|rmSync|rmdirSync|rm_rf|rm_r)(?![\w-])|\bremove\w*\s*\(|\bdelete\w*\s*\(|(?<![\w-])-delete\b|\bclean\s+-\w*f/
+const DELETE_WORD = /(?<![\w-])(?:rm|rmdir|srm|shred|truncate|unlink\w*|rmtree|rmSync|rmdirSync|rm_rf|rm_r|rm_f|safe_unlink|remove_(?:dir|entry(?:_secure)?|tree|file))(?![\w-])|\bremove\w*\s*\(|\bdelete\w*\s*\(|(?<![\w-])-delete\b|\bclean\s+-\w*f/
 const EDGE = String.raw`(?<=^|[\s'"\`(=,\[{])`
 const END = String.raw`(?=$|[\s'"\`);,\]}&|])`
 // Not followed by a named folder below it: "$PWD"/build/*, $(pwd)/dist and $HOME/proj name a folder under the root or
@@ -176,18 +177,22 @@ const UNDER = String.raw`(?!\s*[)\`]?\}?["']?\/+(?:\.?[\w-]|\.\.[\w-]))`
 const HARD_WORD = new RegExp([
   // ~ after a space and = is bash's [[ a =~ b ]], not the home folder.
   `${EDGE}\\/(?:\\*|\\.{1,2})?\\/?${END}`, `${EDGE}(?<!\\s=)~\\/?\\*?${END}`, String.raw`\$\{(?:HOME|OLDPWD|PWD)[^\w}][^}]*\}`,
-  String.raw`\$\{?(?:HOME|OLDPWD|PWD)\b\}?` + UNDER, String.raw`\b(?:pwd|rev-parse\s+--show-toplevel)\b` + UNDER,
+  String.raw`\$\{?(?:HOME|OLDPWD|PWD)\b\}?` + UNDER, String.raw`\b(?:pwd|getwd|rev-parse\s+--show-toplevel)\b` + UNDER,
+  // ruby's FileUtils names the working folder getwd too, and perl's Cwd cwd: a bare cwd counts only on a line that loads Cwd,
+  // since elsewhere it is a variable or a spawn option's key ({ cwd }, cwd = "build"), and cwd => is a hash key.
+  String.raw`(?<=(?:\b|-M)Cwd\b[\s\S]*)(?<![\w-])cwd\b(?!\s*=>)`,
   String.raw`\b(?:dirname|realpath|homedir|expanduser)\b`, String.raw`\bPath\s*\.\s*home\b`,
-  String.raw`\b(?:environ|ENV|env)\s*(?:\.\s*get\s*\(|\[|\{|\.)\s*["']?HOME\b`, String.raw`\bgetenv\s*\(\s*["']HOME\b`,
+  String.raw`\b(?:environ|ENV|env)\s*(?:\.\s*(?:get|fetch)\s*\(|\[|\{|\.)\s*["']?(?:HOME|PWD|OLDPWD)\b`, String.raw`\bgetenv\s*\(\s*["'](?:HOME|PWD|OLDPWD)\b`,
   // The cwd and home by other names, and . or .. as what a delete call or find works on (master review of 6350d2f).
-  String.raw`\b(?:getcwd|__dirname|abspath)\b`, String.raw`\b(?:process|Path)\s*\.\s*cwd\b`, String.raw`\bDir\s*\.\s*(?:home|pwd)\b`,
+  String.raw`\b(?:getcwd|fastcwd|fastgetcwd|fast_abs_path|fast_realpath|__dirname|abspath|abs_path|curdir)\b`, String.raw`\b(?:process|Path)\s*\.\s*cwd\b`, String.raw`\bDir\s*\.\s*(?:home|pwd)\b`,
   String.raw`\bgetent\s+passwd\b`, String.raw`\beval\s+echo\s+~`, String.raw`\bid\s+-un\b`, String.raw`\bfind\s+\.{1,2}\/?\s+(?:-delete\b|-exec(?:dir)?\s+\S*rm\b)|\bfind\s+\.{1,2}\/?\s*\|\s*xargs\b[^|;&]*\brm\b`,
-  String.raw`(?:rm\w*|unlink\w*|remove\w*|delete\w*)\s*\(\s*["']\.{1,2}\/?["']`,
+  // . or .. given to a delete call or made absolute, with or without a ( (ruby's rm_rf ".", perl's rmtree "."; #473).
+  String.raw`(?:rm\w*|unlink\w*|remove\w*|delete\w*|expand_path|absolute_path|rel2abs)\s*\(?\s*["']\.{1,2}\/?["']`,
 ].join('|'))
 const SWITCH_STEM = /\b(?:safety|workers|setup-state|settings)\b/
 const tripwire = (text, top) => DELETE_WORD.test(text) && (HARD_WORD.test(text) || (SWITCH_STEM.test(text) && /\.json\b/.test(text)) ||
   (!!top && new RegExp(`${EDGE}${top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\/?\\*?${END}`).test(text)))
-// #469: the bare word pwd (or git rev-parse --show-toplevel) is the repo root only where its output is used: in $( ),
+// #469: the bare word pwd (or getwd, cwd, git rev-parse --show-toplevel; #473) is the repo root only where its output is used: in $( ),
 // `…`, a pipe or a redirect, or as a call in interpreter code (ruby's FileUtils#pwd, perl's Shell). In prose it is a
 // word, so the tripwire of a line it cannot read exactly skips it in two places only:
 // - a quoted argument holding a blank that is the value of a long option (--note "…"; not node's --eval or --print),
@@ -203,7 +208,10 @@ const tripwire = (text, top) => DELETE_WORD.test(text) && (HARD_WORD.test(text) 
 // built from $ that runs its own arguments as code (a script that evals them) can still pass prose through: the
 // tripwire is a net for words an agent writes by mistake, not a proof.
 const INERT = /^(?![^]*\b(?:qx|readpipe)\b)[^$`\\()|;&<>%{}[\]]*$/
-const BARE_TOP = /(?<=^\s*|[\w-]\s+)(?:pwd|rev-parse\s+--show-toplevel)(?=\s*$|\s+[\w-])/g
+// The working folder's names a line may hold as a word of prose (HARD_WORD counts each of them).
+const TOP_WORDS = String.raw`pwd|getwd|getcwd|cwd|abs_path|curdir|rev-parse\s+--show-toplevel`
+const NAMES_TOP = new RegExp(String.raw`\b(?:${TOP_WORDS})\b`)
+const BARE_TOP = new RegExp(String.raw`(?<=^\s*|[\w-]\s+)(?:${TOP_WORDS})(?=\s*$|\s+[\w-])`, 'g')
 const PROSE_OPT = /^--(?!(?:eval|print|exec|execute|command|code|expression|script|require|import|run)(?![\w-]))[a-z][\w-]*$/
 const CODE_FLAG = /^-[A-Za-z]*[eEcpx]|^--$/
 // Each f keeps the length, so the spans' offsets hold in any order.
@@ -227,7 +235,7 @@ const dataOnly = (c, cs) => {
   })
 }
 const prosePwd = (text) => {
-  if (!/\b(?:pwd|rev-parse)\b/.test(text)) return text
+  if (!NAMES_TOP.test(text)) return text
   const cs = shellWords(text)
   const words = []
   const docs = []
@@ -1069,7 +1077,7 @@ export function trashCommand(command, trash, stamp, top) {
     }
     if (RUNS_AS_WRITTEN(found)) {
       if (catastrophic(seg, command, top) || builtWipe(seg, command, top, before)) return denied(CATASTROPHIC_WHY)
-      if (tripwire(command, top)) return denied(TRIPWIRE_WHY)
+      if (tripwire(command, top) && tripwire(prosePwd(command), top)) return denied(TRIPWIRE_WHY)
       continue
     }
     // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
