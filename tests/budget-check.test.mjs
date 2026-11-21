@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { alive } from '../scripts/lib/sessions.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 test('prints the B1-B7 table for this repo and exits 0', () => {
@@ -188,5 +189,89 @@ for (const [hook, note] of [[true, /B3 injected nothing/], [false, /B3 was not m
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, note);
     assert.equal(fake.calls().find((c) => c.append !== null).append, 'ทดสอบ'.repeat(400));
+  });
+}
+
+// A fake claude for C1: `--bg` starts a detached idle child as the session (its pid file in the config dir --settings
+// env names, and the pane's poll.start when ONSCOPE_MASTER is set) and prints its id, `<a|b><pid>`; `stop <id>` ends
+// it. Every call is logged.
+function fakeBgClaude() {
+  const dir = tempDir();
+  const bin = join(dir, 'claude');
+  const log = join(dir, 'calls.jsonl');
+  writeFileSync(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args: a, copied: a.includes('--plugin-dir') && fs.existsSync(a[a.indexOf('--plugin-dir') + 1] + '/scripts/budget-check.mjs') }) + '\\n');
+if (a[0] === 'stop') { try { process.kill(Number(a[1].slice(1))); } catch {} process.exit(0); }
+if (a[0] === 'rm') process.exit(0);
+if (process.env.FAKE_MODE === 'untrusted') { process.stderr.write('Workspace not trusted.\\n'); process.exit(1); }
+const set = JSON.parse(a[a.indexOf('--settings') + 1]).env;
+const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.FAKE_MODE === 'busy' ? 'for (;;);' : 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+c.unref();
+const id = (set.ONSCOPE_MASTER ? 'a' : 'b') + c.pid;
+fs.mkdirSync(set.CLAUDE_CONFIG_DIR + '/sessions', { recursive: true });
+fs.writeFileSync(set.CLAUDE_CONFIG_DIR + '/sessions/' + c.pid + '.json', JSON.stringify({ pid: c.pid, jobId: id }));
+if (set.ONSCOPE_MASTER && process.env.FAKE_MODE !== 'nopane') { fs.mkdirSync(set.ONSCOPE_MASTER, { recursive: true }); fs.writeFileSync(set.ONSCOPE_MASTER + '/pane-events.jsonl', '{"kind":"poll.start"}\\n'); }
+process.stdout.write((process.env.FAKE_MODE === 'newwords' ? 'Started job ' : 'backgrounded · ') + id + ' · x (idle — send a prompt to start)\\n');
+`, { mode: 0o755 });
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  return { bin, calls };
+}
+const fastCpu = { ONSCOPE_CPU_SETTLE_MS: '1', ONSCOPE_CPU_WINDOW_MS: '300', ONSCOPE_CPU_START_MS: '3000' };
+
+test('C1 is listed but not measured without --cpu, and starts nothing', () => {
+  const fake = fakeBgClaude();
+  const res = run('scripts/budget-check.mjs', { env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^C1 +idle CPU: bg session \+ master pane +≤ 3% of a core +not measured: run with --cpu/m);
+  assert.deepEqual(fake.calls(), []);
+});
+
+test('--cpu warns when the pane session is over 3% of a core, and still exits 0', () => {
+  const fake = fakeBgClaude();
+  const res = run('scripts/budget-check.mjs', { args: ['--cpu'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: 'busy', ...fastCpu } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^C1 +idle CPU: bg session \+ master pane +≤ 3% of a core +\d+\.\d% \(no pane \d+\.\d%, 0 s\) +⚠️/m);
+});
+
+test('--cpu measures an idle bg session with the master pane and one without, then stops and removes both', () => {
+  const fake = fakeBgClaude();
+  const res = run('scripts/budget-check.mjs', { args: ['--cpu'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, ...fastCpu } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^C1 +idle CPU: bg session \+ master pane +≤ 3% of a core +\d+\.\d% \(no pane \d+\.\d%, 0 s\) +✅/m);
+  const calls = fake.calls();
+  const bg = calls.filter((c) => c.args[0] === '--bg');
+  assert.equal(bg.length, 2);
+  const envs = bg.map((c) => JSON.parse(c.args[c.args.indexOf('--settings') + 1]).env);
+  assert.ok(envs[0].ONSCOPE_MASTER === join(envs[0].CLAUDE_CONFIG_DIR, 'onscope'), 'the pane session is the master of its own temp data dir');
+  assert.equal(envs[1].ONSCOPE_MASTER, undefined);
+  for (const c of bg) {
+    assert.equal(c.cwd, ROOT);
+    // A temp copy of the plugin, removed with the config dirs: Claude Code writes types into a --plugin-dir folder.
+    const plugin = c.args[c.args.indexOf('--plugin-dir') + 1];
+    assert.equal(plugin, join(dirname(dirname(envs[0].CLAUDE_CONFIG_DIR)), 'plugin'));
+    assert.ok(c.copied, 'the copy holds the plugin');
+    assert.ok(!existsSync(plugin), 'temp plugin copy removed');
+    assert.ok(!c.args.some((x) => x === '-p' || x === '--print'), 'no prompt: an idle session spends no tokens');
+  }
+  for (const e of envs) assert.ok(!existsSync(e.CLAUDE_CONFIG_DIR), 'temp config dir removed');
+  const stops = calls.filter((c) => c.args[0] === 'stop').map((c) => c.args[1]);
+  assert.deepEqual(stops.map((id) => id[0]).sort(), ['a', 'b']);
+  assert.equal(calls.filter((c) => c.args[0] === 'rm').length, 2);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  for (const id of stops) assert.ok(!alive(Number(id.slice(1))), `session ${id} still running`);
+});
+
+for (const [mode, why, stopped] of [['untrusted', 'not measured: claude --bg gave no session id \\(exit 1: Workspace not trusted\\.\\)', 0], ['nopane', 'not measured: the master pane did not start', 2], ['newwords', 'not measured: claude --bg gave no session id', 1]]) {
+  test(`--cpu reports "${mode}" as not measured, exits 0 and stops what it started`, () => {
+    const fake = fakeBgClaude();
+    const res = run('scripts/budget-check.mjs', { args: ['--cpu'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: mode, ...fastCpu, ONSCOPE_CPU_START_MS: '500' } });
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`^C1 .*${why}`, 'm'));
+    const stops = fake.calls().filter((c) => c.args[0] === 'stop').map((c) => c.args[1]);
+    assert.equal(stops.length, stopped);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    for (const id of stops) assert.ok(!alive(Number(id.slice(1))), `session ${id} still running`);
   });
 }

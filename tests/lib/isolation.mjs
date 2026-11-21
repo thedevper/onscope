@@ -3,14 +3,31 @@
 // whose data folder is the throwaway one, drops the caller's ONSCOPE_* and, at the end, fails when any test wrote that data
 // folder. So a test that reaches for the user's real onscope data instead of its own temp dir fails here, never in the
 // user's files (2026-11-04: a run overwrote the real master settings with lines naming the repo copy).
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+// It also fails the run when a process the suite started is still alive at the end (#468: a test's detached fake claude
+// was left looping forever, 94 of them over a day of runs, several GB): see leftovers() below.
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+// A killed run never reaches finish(), so its HOME stays in the real temp dir. tests/helpers.mjs sweeps old onscope-
+// folders from tmpdir(), but inside a run that is this run's own temp dir (TMPDIR below), so the sweep is done here.
+function sweepStale(dir) {
+  for (const name of readdirSync(dir).filter((n) => n.startsWith('onscope-'))) {
+    try {
+      const st = statSync(join(dir, name));
+      if (st.isDirectory() && Date.now() - st.mtimeMs > 6 * 3600e3) rmSync(join(dir, name), { recursive: true, force: true });
+    } catch {
+      // gone meanwhile, or not ours to remove
+    }
+  }
+}
 
 // Set in the isolated env; a process that already has it (a test file node --test spawns) is inside a run's isolation.
 export const MARK = 'ONSCOPE_TEST_ISOLATED';
 
 export function isolate() {
+  sweepStale(tmpdir());
   const home = mkdtempSync(join(tmpdir(), 'onscope-suite-'));
   const config = join(home, 'config');
   const desk = join(home, 'desk');
@@ -22,11 +39,19 @@ export function isolate() {
     return { data, text };
   });
   mkdirSync(desk);
+  // Every temp dir a test makes (os.tmpdir()) lands inside the throwaway HOME, so a process a test starts names this
+  // run's folder in its argv or env (HOME, CLAUDE_CONFIG_DIR, a script path) when the test gave it a clean env with a
+  // temp HOME or path. One started with an empty env and no temp path is not seen.
+  const tmp = join(home, 'tmp');
+  mkdirSync(tmp);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ONSCOPE_')));
-  Object.assign(env, { HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_MASTER: sentinels[0].data, ONSCOPE_CWD: desk, [MARK]: home });
+  Object.assign(env, { HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_MASTER: sentinels[0].data, ONSCOPE_CWD: desk, [MARK]: home, TMPDIR: tmp });
 
-  // Checks the sentinels, removes the throwaway HOME and returns the run's exit code (1 when a test wrote a data folder).
+  // Checks the sentinels and the leftover processes, removes the throwaway HOME and returns the run's exit code (1 when
+  // a test wrote a data folder or left a process running).
   function finish(code) {
+    const left = leftoverCheck(home);
+    code = code || left; // the first failure's own exit code is kept
     for (const { data, text } of sentinels) {
       const file = join(data, 'master-settings.json');
       const problems = existsSync(data) ? readdirSync(data, { recursive: true }).filter((f) => f !== 'master-settings.json').map((f) => `new ${f}`) : ['the folder was removed'];
@@ -40,4 +65,67 @@ export function isolate() {
     return code;
   }
   return { env, finish };
+}
+
+// The processes still alive that name `root` (the run's throwaway HOME, either spelling of its path) in their command
+// line or environment: { pid, command }. This process and the lister itself are left out. Linux reads /proc; any other
+// system asks ps, whose -E (macOS, BSD) appends each process's environment to its command. Throws when the list
+// cannot be read: a failed read is no "none left" (never an empty list for it).
+function leftovers(root) {
+  const names = [...new Set([root, realpathSync.native(root)])];
+  const hit = (text) => names.some((n) => text.includes(n));
+  const found = [];
+  if (process.platform === 'linux') {
+    for (const pid of readdirSync('/proc').filter((n) => /^\d+$/.test(n)).map(Number)) {
+      if (pid === process.pid) continue;
+      let command, environ;
+      try {
+        command = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').join(' ').trim();
+        environ = readFileSync(`/proc/${pid}/environ`, 'utf8');
+      } catch {
+        continue; // gone meanwhile, or another user's
+      }
+      if (command && (hit(command) || hit(environ))) found.push({ pid, command });
+    }
+    return found;
+  }
+  // The lister gets a bare env and no path of the run, so it never names the run itself.
+  const ps = (flags) => {
+    const r = spawnSync('ps', [...flags, '-ww', '-A', '-o', 'pid=,command='], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' }, maxBuffer: 64 * 1024 * 1024 });
+    if (r.error || r.status !== 0) throw new Error(`ps ${flags.join(' ')} failed: ${r.error?.message ?? r.stderr.trim()}`);
+    return new Map(r.stdout.split('\n').map((l) => /^\s*(\d+) (.*)$/.exec(l)).filter(Boolean).map((m) => [Number(m[1]), m[2]]));
+  };
+  const matched = [...ps(['-E'])].filter(([pid, line]) => pid !== process.pid && hit(line));
+  if (!matched.length) return found; // the clean run's case: one ps call, not two
+  const plain = ps([]); // the command alone, without the environment -E appended
+  for (const [pid] of matched) if (plain.has(pid)) found.push({ pid, command: plain.get(pid) });
+  return found;
+}
+
+// 1 (after naming and ending each) when a process the run started is still alive, else 0. Only a process seen twice,
+// 1 s apart, counts: one that was already exiting at the end is no leftover.
+function leftoverCheck(root) {
+  let left;
+  try {
+    const first = leftovers(root);
+    if (first.length) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      const again = new Map(leftovers(root).map((p) => [p.pid, p.command]));
+      left = first.filter((p) => again.get(p.pid) === p.command);
+    } else left = [];
+  } catch (e) {
+    process.stderr.write(`\nonscope test isolation: could not list the processes left after the run (${e.message}), so leftovers are unchecked.\n`);
+    return 1;
+  }
+  if (!left.length) return 0;
+  for (const { pid } of left) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // gone already
+    }
+  }
+  const list = left.map((p) => `  pid ${p.pid}: ${p.command.length > 300 ? `${p.command.slice(0, 300)}…` : p.command}`).join('\n');
+  process.stderr.write(`\nonscope test isolation: ${left.length} process(es) the suite started were still running after it ended (now ended):\n${list}\nA test must end every process it starts, detached ones too (#468).\n`);
+  return 1;
 }

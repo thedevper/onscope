@@ -6,6 +6,16 @@ onscope is a Claude Code plugin for people who keep several sessions busy at onc
 
 Everything stays small: budgets for rules, hooks, skills and code are checked by `scripts/budget-check.mjs`.
 
+## Goals
+
+Every change and every release is judged against these five (set by the owner, 2026-11-21):
+
+1. **Finish inside the scope.** A master that drives its workers to finish what was agreed, and no more.
+2. **The right tools.** It picks the tools that make the work come out efficient.
+3. **A thinking partner.** It finds something better than what was asked, and says so.
+4. **Light on tokens.** Tokens are spent only where they pay off (budgets B1-B7).
+5. **Wise with your machine.** No stray or leftover processes eating its resources: `npm test` fails when a test leaves a process running, and the budget table reports what an idle session costs in CPU (C1).
+
 ## What you get
 
 - **Master and workers.** Say "split this across the repos" in the master; it starts a new session for each worker in its own git worktree (never one of your own open sessions), gives each a brief with its destination, and closes the loop when each one reports. Workers keep their names across restarts, and the master finds them by session id, not by a name that may have drifted.
@@ -151,6 +161,6 @@ onscope ships only its own skills. These skills and plugins by other authors are
 
 ## Development
 
-`npm test` runs the tests (Node 22 or newer) under a throwaway HOME and config dir, and fails if any test wrote the onscope data folder. `npm run test:node` runs only the node tests under the same isolation; for one file, run `node --import ./tests/lib/preload.mjs --test tests/<name>.test.mjs`. `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table; `npm run budgets` also measures B1 (startup tokens) with three haiku calls, which costs about $0.01-0.02 per run and needs a logged-in `claude`. File formats are in [docs/formats.md](docs/formats.md).
+`npm test` runs the tests (Node 22 or newer) under a throwaway HOME and config dir, and fails if any test wrote the onscope data folder or left a process running (one whose command line or environment names the run's throwaway HOME; it names each one by pid and command line, then ends it). `npm run test:node` runs only the node tests under the same isolation; for one file, run `node --import ./tests/lib/preload.mjs --test tests/<name>.test.mjs`. `claude plugin validate .` checks the manifests and `node scripts/budget-check.mjs` prints the budget table; `npm run budgets` also measures B1 (startup tokens) with three haiku calls, which costs about $0.01-0.02 per run and needs a logged-in `claude`. `node scripts/budget-check.mjs --cpu` measures C1, the idle CPU of a background session with the master pane loaded and of one without, in about a minute (a 30 s window after a 10 s settle); the sessions get no prompt, so it spends no tokens, and it only warns. File formats are in [docs/formats.md](docs/formats.md).
 
 MIT licensed. Borrowed ideas are credited in [CREDITS.md](CREDITS.md).

@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { alive } from '../scripts/lib/sessions.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
@@ -42,4 +43,30 @@ test('the preload fails the run when a test wrote the data folder it was given',
   const r = runOne(`mkdirSync(process.env.CLAUDE_CONFIG_DIR + '/onscope/domains', { recursive: true });`);
   assert.equal(r.code, 1, r.out);
   assert.match(r.out, /onscope test isolation: the suite wrote the onscope data folder .*new domains/);
+});
+
+// #468: a process a test starts and leaves running fails the run, named, and is ended. Both shapes: the issue's repro
+// (a detached, unref'd child that inherits the test's env) and #466's (a clean env holding only PATH and a temp HOME).
+for (const [shape, env] of [['an inherited env', ''], ['a clean env with a temp HOME', `env: { PATH: process.env.PATH, HOME: require('node:os').tmpdir() }, `]]) {
+  test(`the preload fails the run, naming it, when a test leaves a detached child running (${shape}), and ends it`, () => {
+    const pidFile = join(tempDir(), 'child.pid');
+    const r = runOne(`const require = process.getBuiltinModule('node:module').createRequire(import.meta.url);
+  const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'leftover-468'], { ${env}detached: true, stdio: 'ignore' });
+  c.unref();
+  writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    // A killed leftover is a zombie until launchd or init reaps it, so give that a moment.
+    const end = Date.now() + 2000;
+    while (alive(pid) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    const left = alive(pid);
+    if (left) process.kill(pid, 'SIGKILL');
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, new RegExp(`still running after it ended \\(now ended\\):\\n(# )?  pid ${pid}: \\S+ -e setInterval\\(\\(\\) => \\{\\}, 1000\\) leftover-468`));
+    assert.equal(left, false, 'the leftover was ended');
+  });
+}
+
+test('a run that ends its children passes the leftover check', () => {
+  const r = runOne(`process.getBuiltinModule('node:child_process').spawnSync(process.execPath, ['-e', '0']);`);
+  assert.equal(r.code, 0, r.out);
 });

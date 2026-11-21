@@ -223,7 +223,7 @@ for (const shell of ['sh', 'bash']) {
   })
 
   // A folder outside every temp folder: in the repo, unless the repo copy itself sits in temp.
-  const outsideTemp = p => !/^\/(private\/)?tmp\//.test(p) && ![os.tmpdir(), process.env.CLAUDE_JOB_DIR && `${process.env.CLAUDE_JOB_DIR}/tmp`].some(t => t && p.startsWith(`${fs.realpathSync(t)}/`))
+  const outsideTemp = p => !/^\/(private\/)?tmp\//.test(p) && ![os.tmpdir(), process.platform === 'darwin' && execFileSync('getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim(), process.env.CLAUDE_JOB_DIR && `${process.env.CLAUDE_JOB_DIR}/tmp`].some(t => t && p.startsWith(`${fs.realpathSync(t)}/`))
   const here = fs.realpathSync(process.cwd())
   test(`${shell}: a temp name that points outside temp deletes nothing`, { skip: outsideTemp(here) ? false : 'the repo copy is inside a temp folder' }, () => {
     const out = fs.mkdtempSync(path.join(here, '.rmvars-out-'))

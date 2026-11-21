@@ -2,15 +2,18 @@
 // only warns. B1 (startup tokens) needs --b1 (`npm run budgets`): three haiku `claude -p` calls in empty temp folders (bare,
 // with --plugin-dir, and with the B3 injection appended), about $0.01-0.02 per run with a logged-in claude
 // (ONSCOPE_CLAUDE_BIN overrides the binary). Exits 1 only when --b1 was asked and B1 could not be measured.
+// C1 (idle CPU, #468) needs --cpu: two idle background sessions (no prompt, so no tokens) in temp config dirs, one with
+// the master pane loaded, for about 45 s; report only, it never changes the exit code.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import { pluginRoot } from './lib/paths.mjs';
 
 const args = process.argv.slice(2);
 const wantB1 = args.includes('--b1');
-const root = args.find((a) => a !== '--b1') || pluginRoot();
+const wantCpu = args.includes('--cpu');
+const root = args.find((a) => a !== '--b1' && a !== '--cpu') || pluginRoot();
 const chars = (s) => [...s].length;
 const read = (p) => readFileSync(join(root, p), 'utf8');
 
@@ -91,6 +94,10 @@ const resume = resumeText();
 const b3 = resume === null ? null : chars(resume);
 row('B3', 'resume injection', '≤ 2,000 chars', b3 === null ? 'not measured' : String(b3), b3 === null ? null : b3 <= 2000);
 
+// The env of every claude call this script makes: none of the caller's ONSCOPE_* (a master's would aim the plugin's hooks
+// at the real master settings, 2026-11-04).
+const childEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ONSCOPE_')));
+
 // B1: total startup tokens of one haiku turn, each call in its own empty temp folder.
 function startupTokens(extra) {
   const dir = mkdtempSync(join(tmpdir(), 'onscope-b1-'));
@@ -100,7 +107,7 @@ function startupTokens(extra) {
   // whole call to a temp config dir (the login still works: checked with Claude Code 2.1.318), and ONSCOPE_* is dropped.
   const config = join(dir, 'config');
   for (const d of [cwd, config]) mkdirSync(d);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ONSCOPE_')));
+  const env = childEnv;
   try {
     // --strict-mcp-config: MCP servers connect at different times per call, which swings totals by thousands; onscope ships none.
     // --setting-sources project: the temp cwd has no project settings, so user plugins (onscope itself, once installed) and
@@ -174,6 +181,129 @@ const codeLines = code.reduce((sum, p) => sum + lines(p), 0);
 const tsxLines = files('mods', (n) => n.endsWith('.tsx') || n.endsWith('.ts')).reduce((sum, p) => sum + lines(p), 0);
 // B7 script lines raised from 4,800 to 5,000 by the owner on 2026-11-05: the added code is guard code from real incidents, and trimming comments further would hurt reading.
 row('B7', 'script lines / mods TSX', '≤ 5,000 / ≤ 2,600', `${codeLines} / ${tsxLines}`, codeLines <= 5000 && tsxLines <= 2600);
+
+// C1: what an idle session costs the machine (goal 5). The pane polls every second, so a slow poll (#465: a 22 MB grep
+// each tick) shows here as CPU, not tokens. Each session's CPU is its process tree's, dead children summed in.
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const ms = (name, fallback) => (/^\d+$/.test(process.env[name] ?? '') ? Number(process.env[name]) : fallback);
+function cpuByPid() {
+  const tree = new Map(); // pid -> { ppid, s }
+  if (process.platform === 'linux') {
+    const tick = Number(spawnSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).stdout) || 100;
+    for (const pid of readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
+      try {
+        const f = readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /, '').split(' ');
+        tree.set(Number(pid), { ppid: Number(f[1]), s: (Number(f[11]) + Number(f[12]) + Number(f[13]) + Number(f[14])) / tick });
+      } catch {
+        // gone meanwhile
+      }
+    }
+    return tree;
+  }
+  const r = spawnSync('ps', ['-S', '-A', '-o', 'pid=,ppid=,time='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (r.error || r.status !== 0) throw new Error(`ps failed: ${r.error?.message ?? r.stderr.trim()}`);
+  for (const m of r.stdout.matchAll(/^\s*(\d+)\s+(\d+)\s+(?:(\d+)-)?([\d:.]+)\s*$/gm)) {
+    const s = m[4].split(':').reduce((sum, part) => sum * 60 + Number(part), 0) + Number(m[3] ?? 0) * 86400;
+    tree.set(Number(m[1]), { ppid: Number(m[2]), s });
+  }
+  return tree;
+}
+function treeSeconds(tree, pid) {
+  if (!tree.has(pid)) throw new Error(`session process ${pid} is gone`);
+  let sum = 0;
+  const todo = [pid];
+  while (todo.length) {
+    const p = todo.pop();
+    sum += tree.get(p).s;
+    for (const [k, v] of tree) if (v.ppid === p) todo.push(k);
+  }
+  return sum;
+}
+function idleCpu() {
+  const claude = process.env.ONSCOPE_CLAUDE_BIN || 'claude';
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'onscope-cpu-')));
+  const env = childEnv;
+  const started = [];
+  try {
+    // A copy of the plugin: Claude Code writes the mods' types and a tsconfig.json into a --plugin-dir folder.
+    const plugin = join(dir, 'plugin');
+    // .claude: a main clone's worktrees live there, each a whole repo.
+    const skip = new Set(['.claude', 'tests', 'evals', 'tsconfig.json', join('.claude-plugin', 'types')]);
+    const anywhere = new Set(['.git', 'node_modules']);
+    cpSync(root, plugin, { recursive: true, filter: (src) => !skip.has(relative(root, src)) && !anywhere.has(basename(src)) });
+    const sessions = ['pane', 'bare'].map((kind) => {
+      const config = join(dir, kind, 'config');
+      mkdirSync(config, { recursive: true });
+      // CLAUDE_CONFIG_DIR only in --settings: in the spawn env it would make the client start a daemon of its own there.
+      const settings = { env: { CLAUDE_CONFIG_DIR: config, ...(kind === 'pane' ? { ONSCOPE_MASTER: join(config, 'onscope') } : {}) } };
+      // cwd: the plugin's own folder, since a background session refuses a folder the user has not trusted (a temp one).
+      const res = spawnSync(claude, ['--bg', '--plugin-dir', plugin, '--setting-sources', 'project', '--strict-mcp-config', '--name', `cpu-check-${kind}`, '--settings', JSON.stringify(settings)], { cwd: root, env, encoding: 'utf8', timeout: 60e3 });
+      const id = /backgrounded · (\w+)/.exec(res.stdout ?? '')?.[1];
+      const said = (res.stderr || res.stdout || '').trim().split('\n')[0].slice(0, 160);
+      if (!id) throw new Error(`claude --bg gave no session id (${res.error ? res.error.code : `exit ${res.status}: ${said}`})`);
+      started.push(id);
+      return { kind, id, config };
+    });
+    const deadline = Date.now() + ms('ONSCOPE_CPU_START_MS', 30e3);
+    for (const s of sessions) {
+      for (;;) {
+        const folder = join(s.config, 'sessions');
+        const file = existsSync(folder) && readdirSync(folder).filter((f) => f.endsWith('.json')).map((f) => { try { return JSON.parse(readFileSync(join(folder, f), 'utf8')); } catch { return {}; } }).find((j) => j.jobId === s.id);
+        const events = join(s.config, 'onscope', 'pane-events.jsonl');
+        const pane = s.kind !== 'pane' || (existsSync(events) && readFileSync(events, 'utf8').includes('"poll.start"'));
+        if (file && Number.isInteger(file.pid) && pane) {
+          s.pid = file.pid;
+          break;
+        }
+        if (Date.now() > deadline) throw new Error(!file || !Number.isInteger(file.pid) ? `the ${s.kind} session wrote no pid` : 'the master pane did not start');
+        sleep(250);
+      }
+    }
+    sleep(ms('ONSCOPE_CPU_SETTLE_MS', 10e3)); // past the start-up work
+    const before = cpuByPid();
+    const t0 = Date.now();
+    sleep(ms('ONSCOPE_CPU_WINDOW_MS', 30e3));
+    const after = cpuByPid();
+    const wall = (Date.now() - t0) / 1000;
+    const pct = (s) => (100 * (treeSeconds(after, s.pid) - treeSeconds(before, s.pid))) / wall;
+    return { pane: pct(sessions[0]), bare: pct(sessions[1]), wall };
+  } finally {
+    // Also any session whose id was not read from --bg's output: every session file in these temp config dirs is ours.
+    for (const kind of ['pane', 'bare']) {
+      const folder = join(dir, kind, 'config', 'sessions');
+      for (const f of existsSync(folder) ? readdirSync(folder) : []) {
+        try {
+          const id = JSON.parse(readFileSync(join(folder, f), 'utf8')).jobId;
+          if (id && !started.includes(id)) started.push(id);
+        } catch {
+          // not a session file
+        }
+      }
+    }
+    for (const id of started) {
+      for (const verb of ['stop', 'rm']) {
+        const r = spawnSync(claude, [verb, id], { env, encoding: 'utf8', timeout: 30e3 });
+        if (r.error || r.status !== 0) process.stderr.write(`C1: claude ${verb} ${id} failed (${r.error ? r.error.code : `exit ${r.status}: ${(r.stderr || '').trim().slice(0, 160)}`}); check \`claude ps\`\n`);
+      }
+    }
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    } catch (e) {
+      process.stderr.write(`C1: could not remove ${dir}: ${e.message}\n`);
+    }
+  }
+}
+// The budget is the owner's to set; 3% of one core is a first line (2026-11-21 measured 2.1% with the pane, 1.5% without).
+let c1 = ['not measured: run with --cpu', null];
+if (wantCpu) {
+  try {
+    const c = idleCpu();
+    c1 = [`${c.pane.toFixed(1)}% (no pane ${c.bare.toFixed(1)}%, ${Math.round(c.wall)} s)`, c.pane <= 3];
+  } catch (e) {
+    c1 = [`not measured: ${e.message}`, null];
+  }
+}
+row('C1', 'idle CPU: bg session + master pane', '≤ 3% of a core', ...c1);
 
 const head = ['#', 'what', 'budget', 'now', ''];
 const width = head.map((h, k) => Math.max(chars(h), ...rows.map((r) => chars(r[k]))));
