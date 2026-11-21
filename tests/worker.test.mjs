@@ -140,7 +140,7 @@ function setup({ register = true, trust = true, master = true } = {}) {
   const osaLog = join(home, 'osascript-calls.jsonl');
   const claudeLog = join(home, 'claude-calls.jsonl');
   writeFileSync(join(bin, 'fake.json'), JSON.stringify({ log, osaLog, claudeLog, sessions: join(cfg, 'sessions'), testPid: process.pid }));
-  gitIn(repo, 'init', '-q');
+  gitIn(repo, 'init', '-q', '-b', 'main');
   writeFileSync(join(repo, 'README.md'), 'demo\n');
   gitIn(repo, 'add', '.');
   gitIn(repo, 'commit', '-qm', 'init');
@@ -358,7 +358,7 @@ test('--adopt registers an open session the owner names as a worker, with its ow
 // A repo with an origin: the clone's own default branch on a bare remote, fetched (origin/HEAD set).
 const withOrigin = (s) => {
   const remote = join(s.home, 'remote.git');
-  gitIn(s.home, 'init', '-q', '--bare', remote);
+  gitIn(s.home, 'init', '-q', '-b', 'main', '--bare', remote);
   gitIn(s.repo, 'remote', 'add', 'origin', remote);
   gitIn(s.repo, 'push', '-q', 'origin', 'HEAD');
   gitIn(s.repo, 'fetch', '-q', 'origin');
@@ -790,7 +790,7 @@ for (const how of ['the git config', '.gitmodules']) {
     const s = setup();
     const sub = join(s.repo, 'sub');
     mkdirSync(sub);
-    gitIn(sub, 'init', '-q');
+    gitIn(sub, 'init', '-q', '-b', 'main');
     writeFileSync(join(sub, 'f.txt'), 'f');
     gitIn(sub, 'add', 'f.txt');
     gitIn(sub, 'commit', '-qm', 'f');
@@ -1303,7 +1303,7 @@ test('--adopt refuses a session in a repo neither registered nor bound', () => {
   const s = setup();
   const other = join(s.home, 'work', 'other-repo');
   mkdirSync(other, { recursive: true });
-  gitIn(other, 'init', '-q');
+  gitIn(other, 'init', '-q', '-b', 'main');
   gitIn(other, 'commit', '-q', '--allow-empty', '-m', 'init');
   ownSession(s, { cwd: other });
   const res = adopt(s, 'mbp-own');
@@ -1365,6 +1365,31 @@ test('the brief holds the destination, thread, files, branch and the rules a wor
   const [w] = workers(s);
   assert.equal(w.master, 'master-sid');
   assert.equal(w.repoPath, s.repo);
+});
+
+// #476: a new worktree's node_modules is cloned from the main clone, so a worker does not reinstall it.
+test("a Node repo's start brief says to run --deps first, and --adopt clones node_modules into the worktree it makes", () => {
+  const s = setup();
+  writeFileSync(join(s.repo, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(s.repo, 'package-lock.json'), '{"lockfileVersion":3}\n');
+  gitIn(s.repo, 'add', '.gitignore', 'package-lock.json');
+  gitIn(s.repo, 'commit', '-qm', 'lock');
+  mkdirSync(join(s.repo, 'node_modules', 'left-pad'), { recursive: true });
+  writeFileSync(join(s.repo, 'node_modules', 'left-pad', 'index.js'), 'module.exports = 1;\n');
+  assert.equal(start(s, 'refund').code, 0);
+  assert.match(readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8'), /Before the first install there, run `node .*worker\.mjs"? --deps` in it/);
+  ownSession(s);
+  const res = adopt(s, 'mbp-own', 'pay');
+  assert.equal(res.code, 0, res.stderr);
+  const tree = join(s.repo, '.claude', 'worktrees', 'pay');
+  if (process.platform === 'darwin') {
+    assert.match(res.stdout, /cloned node_modules from /);
+    assert.equal(readFileSync(join(tree, 'node_modules', 'left-pad', 'index.js'), 'utf8'), 'module.exports = 1;\n');
+  } else assert.match(res.stdout, /no clone: /);
+  // No node_modules in the main clone: no --deps line.
+  const t = setup();
+  assert.equal(start(t, 'refund').code, 0);
+  assert.doesNotMatch(readFileSync(join(t.data, 'briefs', 'refund.md'), 'utf8'), /--deps/);
 });
 
 test('broker.json workerTerminal from 0.3.10 or before is no longer read: the start is a background one and says so', () => {
@@ -1921,14 +1946,15 @@ test('--end on a background worker stops its session, waits until it is gone, th
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /stopped refund's background session \(job ab12cd34; its worktree stays\) and removed refund/);
+  assert.match(res.stdout, /stopped refund's background session \(job ab12cd34\) and removed refund/);
   assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'stop'), [['stop', 'ab12cd34']]);
   assert.deepEqual(workers(s), []);
 });
 
 // --end --remove-worktree (#288): the worker's registered worktree made a real git worktree of the demo repo, on its own
-// branch, with a bare origin. `push` pushes the branch with its upstream set.
-function realTree(s, { push = false } = {}) {
+// branch, with a bare origin. `push` pushes the branch with its upstream set; `merged` lands its change on the default
+// branch by squash (one new commit, pushed), as a merged PR does.
+function realTree(s, { push = false, merged = false } = {}) {
   const [w] = workers(s);
   withOrigin(s);
   assert.equal(gitIn(s.repo, 'worktree', 'add', '-q', '-b', 'feat/refund', w.worktree).status, 0);
@@ -1936,14 +1962,20 @@ function realTree(s, { push = false } = {}) {
   gitIn(w.worktree, 'add', 'refund.md');
   gitIn(w.worktree, 'commit', '-qm', 'feat: refund');
   if (push) assert.equal(gitIn(w.worktree, 'push', '-q', '-u', 'origin', 'feat/refund').status, 0);
+  if (merged) {
+    writeFileSync(join(s.repo, 'refund.md'), 'a refund\n');
+    gitIn(s.repo, 'add', 'refund.md');
+    gitIn(s.repo, 'commit', '-qm', 'feat: refund (#1)');
+    assert.equal(gitIn(s.repo, 'push', '-q', 'origin', 'HEAD').status, 0);
+  }
   return w.worktree;
 }
 const branches = (s) => gitIn(s.repo, 'branch', '--format=%(refname:short)').stdout.split('\n').filter(Boolean);
 
-test('--end --remove-worktree removes a clean, pushed worktree and keeps its branch', () => {
+test('--end --remove-worktree removes a clean, merged worktree and keeps its branch', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
   const res = run(s, ['--end', 'refund', '--remove-worktree']);
   assert.equal(res.code, 0, res.stderr);
@@ -1972,7 +2004,7 @@ test('--end --remove-worktree takes a branch merged into the default branch by s
 test('--end --remove-worktree refuses a worktree with uncommitted or untracked changes: nothing ends', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
   writeFileSync(join(tree, 'notes.txt'), 'draft\n');
   const res = run(s, ['--end', 'refund', '--remove-worktree']);
@@ -1981,39 +2013,177 @@ test('--end --remove-worktree refuses a worktree with uncommitted or untracked c
   assert.ok(existsSync(join(tree, 'notes.txt')));
   assert.equal(workers(s).length, 1);
   assert.deepEqual(stops(s), []);
-  // Plain --end is unchanged: it ends the worker and leaves the worktree.
+  // Plain --end ends the worker and names the worktree that must stay; its files stay.
   const plain = run(s, ['--end', 'refund']);
   assert.equal(plain.code, 0, plain.stderr);
-  assert.match(plain.stdout, /\(job ab12cd34; its worktree stays\)/);
+  assert.match(plain.stdout, /\(job ab12cd34; its worktree stays\) and removed refund from the worker registry\nrefund's worktree .* stays: it holds 1 uncommitted or untracked change \(\?\? notes\.txt\)\. Tell the owner in one line\n$/);
   assert.ok(existsSync(join(tree, 'notes.txt')));
+  assert.deepEqual(workers(s), []);
 });
 
-test('--end --remove-worktree refuses a worktree with commits neither pushed nor merged: nothing ends', () => {
+test('--end --remove-worktree refuses a pushed worktree whose work is not merged: nothing ends', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
+  // Pushed, nothing ahead of its upstream: not enough (#476, only clean and merged).
   const tree = realTree(s, { push: true });
-  writeFileSync(join(tree, 'refund.md'), 'a refund, amended\n');
-  gitIn(tree, 'commit', '-qam', 'fix: amend refund');
   const res = run(s, ['--end', 'refund', '--remove-worktree']);
   assert.equal(res.code, 1);
-  assert.match(res.stderr, /its branch is ahead of origin\/feat\/refund and 2 commits hold changes .* lacks\. Nothing ended, refund and its worktree stay/);
+  assert.match(res.stderr, /its work is not merged: 1 commit hold changes origin\/main lacks\. Nothing ended, refund and its worktree stay/);
   assert.ok(existsSync(tree));
   assert.equal(workers(s).length, 1);
-  // No upstream at all is said as such.
-  gitIn(tree, 'branch', '--unset-upstream');
-  assert.match(run(s, ['--end', 'refund', '--remove-worktree']).stderr, /its branch has no upstream and 2 commits hold/);
-  // A local branch as its upstream is not pushed, though nothing is ahead of it.
-  gitIn(s.repo, 'branch', 'refund-copy', 'feat/refund');
-  gitIn(tree, 'branch', '--set-upstream-to=refund-copy');
-  assert.match(run(s, ['--end', 'refund', '--remove-worktree']).stderr, /its branch has no upstream and 2 commits hold/);
+  // Merged, then edited again: the new commit is not in main.
+  writeFileSync(join(s.repo, 'refund.md'), 'a refund\n');
+  gitIn(s.repo, 'add', 'refund.md');
+  gitIn(s.repo, 'commit', '-qm', 'feat: refund (#1)');
+  gitIn(s.repo, 'push', '-q', 'origin', 'HEAD');
+  writeFileSync(join(tree, 'refund.md'), 'a refund, amended\n');
+  gitIn(tree, 'commit', '-qam', 'fix: amend refund');
+  assert.match(run(s, ['--end', 'refund', '--remove-worktree']).stderr, /its work is not merged: 2 commits hold changes origin\/main lacks/);
   assert.ok(existsSync(tree));
+});
+
+test('--end removes a clean, merged worktree by default, names an unmerged one after the end, and --keep-worktree leaves it', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = realTree(s, { push: true, merged: true });
+  s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /stopped refund's background session \(job ab12cd34\) and removed refund from the worker registry\nremoved refund's worktree .*; its branch stays\n$/);
+  assert.equal(existsSync(tree), false);
+  assert.ok(branches(s).includes('feat/refund'));
+
+  // Pushed but not merged: the end happens, the worktree is named and stays.
+  const s2 = setup();
+  assert.equal(start(s2, 'refund').code, 0);
+  const t2 = realTree(s2, { push: true });
+  const kept = run(s2, ['--end', 'refund']);
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.match(kept.stdout, /refund's worktree .* stays: its work is not merged: 1 commit hold changes origin\/main lacks\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(t2));
+  assert.deepEqual(workers(s2), []);
+
+  // --keep-worktree: no check, merged or not.
+  const s3 = setup();
+  assert.equal(start(s3, 'refund').code, 0);
+  const t3 = realTree(s3, { push: true, merged: true });
+  const left = run(s3, ['--end', 'refund', '--keep-worktree']);
+  assert.equal(left.code, 0, left.stderr);
+  assert.doesNotMatch(left.stdout, /worktree .* (stays:|removed)|removed refund's worktree/);
+  assert.ok(existsSync(t3));
+  assert.match(run(s3, ['--who', 'refund', '--keep-worktree']).stderr, /--keep-worktree goes with --end <name>/);
+  assert.match(run(s3, ['--end', 'x', '--keep-worktree', '--remove-worktree']).stderr, /say opposite things/);
+
+  // Another session open in it (the owner looking at the merged work): the end happens, the worktree stays.
+  const s4 = setup();
+  assert.equal(start(s4, 'refund').code, 0);
+  const t4 = realTree(s4, { push: true, merged: true });
+  s4.session(process.pid, { sessionId: 'owner-look', name: 'look', cwd: join(t4, 'src') });
+  const looked = run(s4, ['--end', 'refund']);
+  assert.equal(looked.code, 0, looked.stderr);
+  assert.match(looked.stdout, /refund's worktree .* stays: session look \(pid \d+\) works in it\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(t4));
+
+  // An ignored file only it holds (a .env): git worktree remove would delete it, so it stays.
+  const s5 = setup();
+  assert.equal(start(s5, 'refund').code, 0);
+  writeFileSync(join(s5.repo, 'package.json'), '{}\n'); // node_modules beside it is an install's
+  gitIn(s5.repo, 'add', 'package.json');
+  gitIn(s5.repo, 'commit', '-qm', 'chore: package.json');
+  const t5 = realTree(s5, { push: true, merged: true });
+  writeFileSync(join(s5.repo, '.git', 'info', 'exclude'), '.env\nnode_modules/\n');
+  writeFileSync(join(t5, '.env'), 'TOKEN=mine\n');
+  mkdirSync(join(t5, 'node_modules'));
+  writeFileSync(join(t5, 'node_modules', 'x.js'), '1');
+  const env = run(s5, ['--end', 'refund']);
+  assert.equal(env.code, 0, env.stderr);
+  assert.match(env.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) that no install, build or main-clone copy gives back\. Tell the owner in one line\n$/);
+  assert.equal(readFileSync(join(t5, '.env'), 'utf8'), 'TOKEN=mine\n');
+
+  // Another worktree inside it, under a folder a build makes again: git would delete that one too.
+  const s6 = setup();
+  assert.equal(start(s6, 'refund').code, 0);
+  const t6 = realTree(s6, { push: true, merged: true });
+  writeFileSync(join(s6.repo, '.git', 'info', 'exclude'), 'build/\n');
+  gitIn(s6.repo, 'worktree', 'add', '-q', '-b', 'fix/inner', join(t6, 'build', 'inner'));
+  const nested = run(s6, ['--end', 'refund']);
+  assert.equal(nested.code, 0, nested.stderr);
+  assert.match(nested.stdout, /refund's worktree .* stays: worktree .*\/build\/inner sits inside it\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(join(t6, 'build', 'inner')));
+
+  // A session only claude agents --json lists (a job whose session file is not written yet) works in it: it stays.
+  const s7 = setup();
+  assert.equal(start(s7, 'refund').code, 0);
+  const t7 = realTree(s7, { push: true, merged: true });
+  listAgents(s7, [{ id: 'feed0001', sessionId: 'feed0001-0000-4000-8000-other', kind: 'background', name: 'other-job', cwd: join(t7, 'src'), state: 'working' }]);
+  const job = run(s7, ['--end', 'refund']);
+  assert.equal(job.code, 0, job.stderr);
+  assert.match(job.stdout, /refund's worktree .* stays: session other-job works in it\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(t7));
+  // The worker's own job in that list, under another name (renamed), is no reason to keep it.
+  const s8 = setup();
+  assert.equal(start(s8, 'refund').code, 0);
+  const t8 = realTree(s8, { push: true, merged: true });
+  listAgents(s8, [{ id: 'ab12cd34', sessionId: workers(s8)[0].session, kind: 'background', name: 'refund-renamed', cwd: t8, state: 'working' }]);
+  const own = run(s8, ['--end', 'refund']);
+  assert.equal(own.code, 0, own.stderr);
+  assert.match(own.stdout, /removed refund's worktree .*; its branch stays\n$/);
+  // Another background job of the worker's name, under another id: names are not unique, so it stays.
+  const s10 = setup();
+  assert.equal(start(s10, 'refund').code, 0);
+  const t10 = realTree(s10, { push: true, merged: true });
+  listAgents(s10, [{ id: 'beef0002', sessionId: 'beef0002-0000-4000-8000-twin', kind: 'background', name: 'refund', cwd: t10, state: 'working' }]);
+  s10.session(process.pid, { sessionId: 'beef0003-0000-4000-8000-twin', jobId: 'beef0003', kind: 'bg', name: 'refund', cwd: join(t10, 'src'), status: 'busy' });
+  const twin = run(s10, ['--end', 'refund']);
+  assert.equal(twin.code, 0, twin.stderr);
+  assert.match(twin.stdout, /refund's worktree .* stays: session refund (\(pid \d+\) )?works in it\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(t10));
+
+  // claude agents --json that cannot be read: no session can be shown not to work in it, so it stays.
+  const s9 = setup();
+  assert.equal(start(s9, 'refund').code, 0);
+  const t9 = realTree(s9, { push: true, merged: true });
+  writeFileSync(join(s9.bin, 'agents.json'), 'Error: not json');
+  const unread = run(s9, ['--end', 'refund']);
+  assert.equal(unread.code, 0, unread.stderr);
+  assert.match(unread.stdout, /refund's worktree .* stays: claude agents --json could not be read \(.*\), so no session can be shown not to work in it\. Tell the owner in one line\n$/);
+  assert.ok(existsSync(t9));
+});
+
+test('--sweep removes a clean, merged, idle worktree of a registered repo, keeps a registered worker\'s, and --deps says why it cannot clone', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = realTree(s, { push: true, merged: true });
+  const done = join(s.repo, '.claude', 'worktrees', 'done');
+  assert.equal(gitIn(s.repo, 'worktree', 'add', '-q', '-b', 'fix/done', done).status, 0);
+  const dry = run(s, ['--sweep', '--dry-run']);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /would go .*worktrees\/done \(clean, merged, idle\)/);
+  assert.match(dry.stdout, /kept .*worktrees\/refund: worker refund is registered/);
+  assert.ok(existsSync(done));
+  const res = run(s, ['--sweep']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /removed .*worktrees\/done \(branch fix\/done kept\)/);
+  assert.match(res.stdout, /1 removed .*1 kept/);
+  assert.equal(existsSync(done), false);
+  assert.ok(existsSync(tree));
+  assert.ok(branches(s).includes('fix/done'));
+  assert.match(run(s, ['--sweep', '--deps']).stderr, /two commands/);
+  assert.match(run(s, ['--sweep', '--end', 'refund']).stderr, /--sweep takes only --dry-run: --end goes on a run of its own/);
+  assert.match(run(s, ['--deps', '--dry-run']).stderr, /--deps takes nothing else: --dry-run/);
+  assert.deepEqual(workers(s).map((w) => w.name), ['refund'], 'nothing ended');
+  const deps = spawnSync(process.execPath, [WORKER, '--deps'], { env: s.env, cwd: tree, encoding: 'utf8' });
+  assert.equal(deps.status, 0, deps.stderr);
+  assert.match(deps.stdout, /^no clone: .*; run the repo's install as usual\n$/);
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [] }));
+  assert.match(run(s, ['--sweep']).stderr, /no registered repos to sweep/);
 });
 
 test('--remove-worktree goes with --end only, and never removes an adopted session\'s worktree', () => {
   const s = setup();
   assert.match(run(s, ['--who', 'refund', '--remove-worktree']).stderr, /--remove-worktree goes with --end <name>/);
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
   reg.workers[0].kind = 'adopted';
   writeFileSync(s.registry, JSON.stringify(reg));
@@ -2049,30 +2219,41 @@ test('--end --remove-worktree removes only a worktree git lists, under the repo\
 const lockTree = (s, tree, reason) => assert.equal(gitIn(s.repo, 'worktree', 'lock', '--reason', reason, tree).status, 0);
 const startOf = (pid) => spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', TZ: 'UTC', LC_ALL: 'C' } }).stdout.trim();
 
-test("--end --remove-worktree clears its own session's lock left behind, and keeps any other lock", () => {
+test("--end --remove-worktree clears a session lock whose process is gone, and keeps a hand-made or live one", () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   // Someone else's lock: nothing ends.
   lockTree(s, tree, 'on a removable disk');
   const kept = run(s, ['--end', 'refund', '--remove-worktree']);
   assert.equal(kept.code, 1);
   assert.match(kept.stderr, /it is locked \(on a removable disk\)\. Nothing ended/);
   assert.equal(workers(s).length, 1);
-  // Its own session's lock, that pid's process gone (or another program's by now): unlocked and removed.
+  // Another session's lock, its process running: that session's, kept.
   gitIn(s.repo, 'worktree', 'unlock', tree);
-  lockTree(s, tree, `claude session refund (pid ${process.pid} start Thu Jan  1 00:00:00 2026)`);
-  const res = run(s, ['--end', 'refund', '--remove-worktree']);
-  assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /removed refund's worktree .*; its branch stays/);
-  assert.equal(existsSync(tree), false);
-  assert.ok(branches(s).includes('feat/refund'));
+  lockTree(s, tree, `claude session other (pid ${process.pid} start ${startOf(process.pid)})`);
+  assert.match(run(s, ['--end', 'refund', '--remove-worktree']).stderr, new RegExp(`its lock's process ${process.pid} \\(session other\\) still runs\\. Nothing ended`));
+  assert.equal(workers(s).length, 1);
+  // A session's lock whose process is gone (that pid another program's by now), its own or another's: stale (#476),
+  // unlocked and removed.
+  for (const name of ['refund', 'other']) {
+    const sx = name === 'refund' ? s : setup();
+    if (sx !== s) assert.equal(start(sx, 'refund').code, 0);
+    const tx = sx === s ? tree : realTree(sx, { push: true, merged: true });
+    gitIn(sx.repo, 'worktree', 'unlock', tx);
+    lockTree(sx, tx, `claude session ${name} (pid ${process.pid} start Thu Jan  1 00:00:00 2026)`);
+    const res = run(sx, ['--end', 'refund', '--remove-worktree']);
+    assert.equal(res.code, 0, `${name}: ${res.stderr}`);
+    assert.match(res.stdout, /removed refund's worktree .*; its branch stays/);
+    assert.equal(existsSync(tx), false, name);
+    assert.ok(branches(sx).includes('feat/refund'));
+  }
 });
 
 test('--end --remove-worktree keeps a worktree whose lock start it cannot read while that pid runs, and a detached HEAD', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   const reason = `claude session refund (pid ${process.pid} start 2026-11-18T10:00:00Z)`;
   lockTree(s, tree, reason);
   const res = run(s, ['--end', 'refund', '--remove-worktree']);
@@ -2083,7 +2264,7 @@ test('--end --remove-worktree keeps a worktree whose lock start it cannot read w
   // Detached: refused before anything ends.
   const s2 = setup();
   assert.equal(start(s2, 'refund').code, 0);
-  const t2 = realTree(s2, { push: true });
+  const t2 = realTree(s2, { push: true, merged: true });
   gitIn(t2, 'checkout', '-q', '--detach');
   const det = run(s2, ['--end', 'refund', '--remove-worktree']);
   assert.equal(det.code, 1);
@@ -2094,7 +2275,7 @@ test('--end --remove-worktree keeps a worktree whose lock start it cannot read w
 test('--end --remove-worktree keeps a worktree whose lock a live process of its session still holds, the end done', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
-  const tree = realTree(s, { push: true });
+  const tree = realTree(s, { push: true, merged: true });
   lockTree(s, tree, `claude session refund (pid ${process.pid} start ${startOf(process.pid)})`);
   const res = run(s, ['--end', 'refund', '--remove-worktree']);
   assert.equal(res.code, 0, res.stderr);
@@ -2146,7 +2327,7 @@ test('--end, --rebrief and --rethread find a moved worker that runs under its li
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(stops(s), [['stop', 'ffff0000']]);
-  assert.match(res.stdout, /^stopped refund's background session \(job ffff0000; its worktree stays\) and removed refund/);
+  assert.match(res.stdout, /^stopped refund's background session \(job ffff0000\) and removed refund/);
   assert.deepEqual(workers(s), []);
 });
 
@@ -2376,7 +2557,7 @@ test('each stack name the catalog does not list, and each app sign for run, reac
   cases.forEach(([c, want], i) => {
     const repo = join(s.home, 'work', `stack-${i}`);
     mkdirSync(repo, { recursive: true });
-    gitIn(repo, 'init', '-q');
+    gitIn(repo, 'init', '-q', '-b', 'main');
     if (c.deps) writeFileSync(join(repo, 'package.json'), JSON.stringify({ dependencies: c.deps }));
     if (c.dir) mkdirSync(join(repo, c.dir), { recursive: true });
     writeFileSync(join(repo, c.file ?? 'README.md'), 'x\n');
@@ -2545,7 +2726,7 @@ test('a repo with no commit yet is refused: its worktree would have nothing to b
   const s = setup();
   const empty = join(s.home, 'work', 'empty-repo');
   mkdirSync(empty, { recursive: true });
-  gitIn(empty, 'init', '-q');
+  gitIn(empty, 'init', '-q', '-b', 'main');
   writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, repos: [realpathSync(empty)] }));
   const res = run(s, ['--repo', empty, '--name', 'refund', ...BASE]);
   assert.equal(res.code, 1);
@@ -2589,7 +2770,7 @@ test('--reported stamps the worker and keeps it in the registry', () => {
   assert.equal(start(s, 'refund').code, 0);
   const res = run(s, ['--reported', 'refund']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /Once its PR is merged, end it: --end refund \(its worktree stays\)/);
+  assert.match(res.stdout, /Once its PR is merged, end it: --end refund \(its worktree goes when clean and merged, else it is named\)/);
   assert.ok(Date.parse(workers(s)[0].reported));
   assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);
@@ -2749,7 +2930,7 @@ test('a start killed alone while claude --bg starts leaves no unregistered backg
     } else assert.ok(alive(orphan), 'claude --bg is still starting when --end runs: it never goes on by itself (#380)');
     const res = run(s, ['--end', 'refund']);
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, started ? /stopped what refund's cut-off start left running \(job ab12cd34; its worktree stays\) and removed refund/ : /stopped what refund's cut-off start left running \(claude --bg pid \d+; its worktree stays\) and removed refund/);
+    assert.match(res.stdout, started ? /stopped what refund's cut-off start left running \(job ab12cd34\) and removed refund/ : /stopped what refund's cut-off start left running \(claude --bg pid \d+\) and removed refund/);
     writeFileSync(join(s.bin, 'release'), '');
     assert.ok(await gone(orphan), 'claude --bg ended');
     const dir = join(s.cfg, 'sessions');

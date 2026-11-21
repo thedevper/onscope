@@ -15,8 +15,14 @@
 //   node worker.mjs --end <name>        stop a worker's background session, then take it out of the registry
 //                                       (an adopted one, and an old terminal worker from 0.3.10 or before, are
 //                                       only taken out: their sessions stay open)
-//   node worker.mjs --end <name> --remove-worktree   also remove its worktree (git worktree remove, its branch kept),
-//                                       only a background worker's, clean and pushed or merged; else nothing ends
+//                                       a background worker's worktree goes too (git worktree remove, its branch
+//                                       kept) when it is clean and its work is in the default branch; else it is named
+//   node worker.mjs --end <name> --remove-worktree   the same, but a worktree that must stay ends nothing
+//   node worker.mjs --end <name> --keep-worktree     leave its worktree as it is
+//   node worker.mjs --sweep [--dry-run]  every Claude Code worktree of the registered repos: removes the clean, merged,
+//                                       idle ones (branches kept), names the rest with size and why
+//   node worker.mjs --deps              in a new worktree: clone node_modules from the main clone (APFS copy-on-write)
+//                                       when the lockfiles match, else say why; run the install after either way
 //   node worker.mjs --end <name> --stopped   one whose start never bound a session, its jobs stopped by hand: a ps
 //                                       or claude agents --end could not read counts as nothing left
 //   node worker.mjs --wake <name> "<message>"   the master's message to a background worker whose process has ended
@@ -63,8 +69,8 @@ import { claudeLine, envNames, envPrefix, MASTER_NAME, masterStartLine, modeFlag
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
-import { jobsSince, liveSessions, quiet, readStarts, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { sameStart } from '../../../scripts/lib/proc.mjs';
+import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, liveIn, lockHeld, mainTree, missingFrom, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -290,7 +296,7 @@ try {
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -302,6 +308,25 @@ const redo = () => `Run node ${existsSync(WORKER_CMD) ? WORKER_CMD : SELF} --mas
 if (o.stopped && !o.end) fail('--stopped goes with --end <name>');
 if (o.tmux && !(o['master-settings'] && o.open)) fail('--tmux goes with --master-settings --open');
 if (o['remove-worktree'] && !o.end) fail('--remove-worktree goes with --end <name>');
+if (o['keep-worktree'] && (!o.end || o['remove-worktree'])) fail(o.end ? '--keep-worktree and --remove-worktree say opposite things: give one' : '--keep-worktree goes with --end <name>');
+if (o.sweep && o.deps) fail('--sweep and --deps are two commands: run one');
+if (o.sweep || o.deps) {
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== 'sweep' && k !== 'deps' && !(o.sweep && k === 'dry-run'));
+  if (extra.length || positionals.length) fail(`${o.sweep ? '--sweep takes only --dry-run' : '--deps takes nothing else'}: ${extra.length ? `--${extra[0]}` : `"${positionals[0].slice(0, 40)}"`} goes on a run of its own`);
+}
+// The sweep (#476): every Claude Code worktree of the registered repos, the clean, merged, idle ones removed (their
+// branches kept), the rest named with why. --deps: node_modules cloned into this worktree from the main clone when
+// the lockfiles match (APFS copy-on-write). Both are lib/worktrees.mjs's, here so the master and workers have one CLI.
+if (o.sweep || o.deps) {
+  try {
+    const repos = o.sweep ? registeredRepos() : [];
+    if (o.sweep && !repos.length) fail('no registered repos to sweep (broker.json lists none)');
+    process.stdout.write(o.deps ? depsText(cloneDeps(CWD)) : sweepText(sweep(repos, { dryRun: o['dry-run'], read: () => readLive(CFG), workers: readRegistry().workers ?? [] }), o['dry-run']));
+  } catch (err) {
+    fail(err.message.split('\n')[0]);
+  }
+  process.exit(0);
+}
 // Only --wake, --ask, --approve and --approved take words that are no option's value.
 if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
 const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
@@ -516,25 +541,9 @@ try {
 } catch (err) {
   fail(err.message);
 }
-// git's own folder and node's (its real path), then the system folders.
-let GIT_ENV;
-const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([which('git'), real(process.execPath)].map((p) => dirname(p)).concat('/usr/bin', '/bin'))].join(':'), HOME, GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) });
-function git(args, raw = false, timeout = undefined, env = gitEnv()) {
-  const res = spawnSync(which('git'), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env, timeout, maxBuffer: 256 * 1024 * 1024 });
-  if (res.status !== 0) {
-    // The subcommand: past -C <path> and -c <key=value> (a value each) and any other leading option (master review 8).
-    let i = 0;
-    while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
-    const reason = (res.stderr || res.error?.message || '').trim();
-    throw Object.assign(new Error(`git ${args[i] ?? ''} failed: ${reason}`), { reason });
-  }
-  return raw ? res.stdout : res.stdout.trim();
-}
-
 // The repo is its main working tree (also when --repo is a linked worktree).
 function resolveRepo(path) {
-  const common = realpathSync.native(git(['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir']));
-  const repo = basename(common) === '.git' ? dirname(common) : realpathSync.native(git(['-C', path, 'rev-parse', '--show-toplevel']));
+  const repo = mainTree(path);
   if (repo === HOME) throw new Error(`${path} resolves to your home folder as its git repo; pass the project's own repo`);
   // claude --worktree needs a commit to branch from.
   try {
@@ -544,13 +553,6 @@ function resolveRepo(path) {
   }
   return repo;
 }
-const registeredRepos = () => (readJson(join(D, 'broker.json'))?.repos ?? []).flatMap((r) => {
-  try {
-    return [realpathSync.native(r)];
-  } catch {
-    return [];
-  }
-});
 
 // Who holds `thread`, other than worker `except` ({ who, worker? }): a registered worker on it while it lives (its own
 // session runs, a bg one until closed, or still null while its start or its job runs: sessions.mjs threadHolder), else the map's owner of the thread when that
@@ -1027,10 +1029,13 @@ try {
     // be unregistered, with no row in the pane. One listed as the owner's own terminal (claude --resume) is left be.
     const reg = readRegistry().workers ?? [];
     const w = reg.find((x) => x.name === o.end);
-    // --remove-worktree (#288): checked before anything stops, so a refusal ends nothing; checked again once stopped.
-    const first = w && o['remove-worktree'] ? treeCheck(w) : undefined;
-    if (first?.keep) fail(`${o.end}'s worktree must stay: ${first.keep}. Nothing ended, ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
-    const stays = o['remove-worktree'] ? '' : '; its worktree stays';
+    // A background worker's worktree goes with it when it is clean and its work is in the default branch (#476; before,
+    // only with --remove-worktree, #288, so finished worktrees filled the disk). Checked before anything stops and again
+    // once stopped. One that must stay is named after the end, which still happens; --remove-worktree instead refuses
+    // to end anything then, and --keep-worktree leaves it unchecked.
+    const first = w && !o['keep-worktree'] && (o['remove-worktree'] || (w.kind === 'bg' && typeof w.worktree === 'string')) ? treeCheck(w) : undefined;
+    if (first?.keep && o['remove-worktree']) fail(`${o.end}'s worktree must stay: ${first.keep}. Nothing ended, ${o.end} and its worktree stay. Tell the owner in one line; plain --end ${o.end} ends it and keeps the worktree`);
+    const stays = !first || first.keep ? '; its worktree stays' : '';
     // One whose start was cut off before it bound a session (killed outright, 2026-11-08): its claude --bg outlives it and
     // may still be starting, to start a job once the entry is gone, or has started one. Both are stopped first.
     let cut = '';
@@ -1061,7 +1066,7 @@ try {
     if (marker) rmSync(marker, { force: true });
     const unsure = live && !live.read ? { keep: 'its session could not be shown as stopped (claude agents --json unreadable)' } : undefined;
     const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
-    const tree = ended && first ? (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first))) : undefined;
+    const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}; its branch stays\n`);
@@ -1075,7 +1080,7 @@ try {
     const at = new Date().toISOString();
     updateRegistry((ws) => ws.map((w) => (w.name === o.reported ? ((found = true), { ...w, reported: at }) : w)));
     if (!found) fail(`no worker named ${o.reported}`);
-    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree stays), then check ps for a process naming its worktree\n`);
+    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree goes when clean and merged, else it is named), then check ps for a process naming its worktree\n`);
     process.exit(0);
   }
   if (o.scope) {
@@ -1310,7 +1315,8 @@ if (o.trust !== undefined) {
 
 // A new worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it (an adopted one returned above, its folder found clean).
-const startIn = `your own git worktree of ${repo} (Claude Code made it for this session)`;
+// A Node repo's node_modules: cloned there from the main clone before the first install (#476), as --deps says.
+const startIn = `your own git worktree of ${repo} (Claude Code made it for this session)${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}`;
 let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -1542,28 +1548,15 @@ function adoptable(who, { except } = {}) {
   return s;
 }
 
-// The uncommitted changes in checkout `top` (git status, NUL-separated so no name is misread), leaving out Claude
-// Code's own worktrees under .claude/worktrees/: a rename counts unless both its paths are there.
-function uncommitted(top) {
-  // An edit inside a submodule counts: diff.ignoreSubmodules or a .gitmodules ignore=dirty/all would hide it, and the
-  // worktree would start without it (master review 9).
-  const parts = git(['-c', 'diff.ignoreSubmodules=none', '-C', top, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=none'], true).split('\0');
-  const out = [];
-  for (let i = 0; i < parts.length; i++) {
-    const e = parts[i];
-    if (!e) continue;
-    const paths = [e.slice(3), ...(/^(?:[RC].|.[RC])/.test(e) ? [parts[++i] ?? ''] : [])]; // either column R or C: two paths
-    if (!paths.every((p) => p.startsWith('.claude/worktrees/'))) out.push(e.slice(0, 3) + paths.join(' <- '));
-  }
-  return out;
-}
-
-// Worker w's worktree as --end --remove-worktree reads it before anything stops (#288): { gone } when there is none,
+// Worker w's worktree as --end reads it before anything stops (#288, #476): { gone } when there is none,
 // { keep: <why> } when it must stay, else { at, head } for the second check. Only a background worker's, under its
 // repo's .claude/worktrees/ and listed by git there: an adopted or terminal worker's session stays open. It goes when
-// it holds no uncommitted or untracked change (ignored files do not count, as for git worktree remove: they go with it) and
-// its HEAD is pushed: no commit ahead of its upstream, or its work already in the default branch by content (a squash or
-// rebase merge, its branch deleted on origin). A lock other than its own session's is someone's on purpose: kept.
+// it holds no uncommitted or untracked change, no ignored file that would be lost (lib/worktrees.mjs dirtyLine) and no
+// other worktree, and
+// its work is in the default branch by content (lib/worktrees.mjs missingFrom: a squash or rebase merge counts). Pushed
+// alone is not enough (owner, #476: only clean and merged). A lock other than a Claude session's is someone's on purpose,
+// and another session's lock whose process still runs is that session's: both kept. A session lock whose process is
+// gone is stale (#476).
 function treeCheck(w) {
   if (w.kind !== 'bg') return { keep: `${w.name} is ${w.kind === 'adopted' ? 'an adopted session, which stays open and may be working in it' : 'a terminal worker, whose session stays open'}, so its worktree is not removed` };
   const tree = typeof w.worktree === 'string' ? w.worktree : '';
@@ -1574,27 +1567,30 @@ function treeCheck(w) {
   if (at === root || !under(at, root)) return { keep: `its worktree ${tree} is not under ${root}/` };
   const entry = worktreeEntry(w.repoPath, at);
   if (!entry) return { keep: `git does not list ${tree} as a worktree of ${w.repoPath}` };
-  if (entry.locked !== undefined && !sessionLock(entry.locked, w.name)) return { keep: `it is locked (${entry.locked || 'no reason given'})` };
+  const other = otherIn(w, at);
+  if (other) return { keep: other };
+  const nested = nestedOf(w, at);
+  if (nested) return { keep: nested };
+  if (entry.locked !== undefined) {
+    const lock = sessionLock(entry.locked);
+    if (!lock) return { keep: `it is locked (${entry.locked || 'no reason given'})` };
+    if (lock.name !== w.name && lockHeld(lock)) return { keep: `its lock's process ${lock.pid} (session ${lock.name}) still runs` };
+  }
   const dirty = dirtyLine(at);
   if (dirty) return { keep: dirty };
-  // A detached HEAD: no branch keeps its commits once the worktree (and its HEAD's reflog) goes.
-  if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: 'its HEAD is detached, so no branch would keep its commits' };
+  if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: DETACHED };
   const head = quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '');
-  // Only a remote-tracking upstream counts as pushed: a branch made from local main tracks main, which may be unpushed.
-  const tracked = quiet(() => git(['-C', at, 'rev-parse', '--symbolic-full-name', '@{u}']), '');
-  const up = tracked.startsWith('refs/remotes/') ? tracked.slice(13) : '';
-  if (up && quiet(() => git(['-C', at, 'rev-list', '--count', '@{u}..HEAD']), '') === '0') return { at, head };
   let base;
   let missing;
   try {
     base = defaultBase(at);
     missing = missingFrom(at, base.ref);
   } catch (err) {
-    return { keep: `cannot tell whether its work is pushed (${err.message.split('\n')[0]})` };
+    return { keep: `cannot tell whether its work is merged (${err.message.split('\n')[0]})` };
   }
   if (missing === 0) return { at, head };
   const stale = base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : '';
-  return { keep: `${up ? `its branch is ahead of ${up}` : 'its branch has no upstream'} and ${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${stale}` };
+  return { keep: `its work is not merged: ${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${stale}` };
 }
 
 // After the worker has ended, from treeCheck's { at, head }: no fetch again, only what its session could have changed
@@ -1605,12 +1601,16 @@ function removeWorktree(w, { at, head }) {
   const dirty = dirtyLine(at);
   if (dirty) return { keep: dirty };
   if (quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '') !== head) return { keep: 'its HEAD moved after the first check' };
+  const other = otherIn(w, at);
+  if (other) return { keep: other };
+  const nested = nestedOf(w, at);
+  if (nested) return { keep: nested };
   const locked = worktreeEntry(w.repoPath, at)?.locked;
   if (locked !== undefined) {
-    const lock = sessionLock(locked, w.name);
+    const lock = sessionLock(locked);
     if (!lock) return { keep: `it is locked (${locked || 'no reason given'})` };
-    for (let i = 0; i < 8 && lockHeld(lock); i++) sleep(250); // a stopped session's own exit may still be clearing it
-    if (lockHeld(lock)) return { keep: `its session's process ${lock.pid} still holds its lock` };
+    for (let i = 0; i < 8 && lock.name === w.name && lockHeld(lock); i++) sleep(250); // a stopped session's own exit may still be clearing it
+    if (lockHeld(lock)) return { keep: lock.name === w.name ? `its session's process ${lock.pid} still holds its lock` : `its lock's process ${lock.pid} (session ${lock.name}) still runs` };
     try {
       git(['-C', w.repoPath, 'worktree', 'unlock', at]);
     } catch {} // cleared by its session's exit meanwhile: the remove says if not
@@ -1624,140 +1624,32 @@ function removeWorktree(w, { at, head }) {
   }
 }
 
-function dirtyLine(at) {
-  let dirty;
+// A live session in worktree `at` other than worker w's own background one, which --end stops (the owner looking at
+// the merged work, say): its folder must not go from under it. Checked by treeCheck and again by removeWorktree.
+// The session files and claude agents --json (readLive); a read that fails keeps it. A reason, '' for none. Only the
+// worker's own recorded session id is left out, never a name: names are not unique, and a second job named as the
+// worker works there too (master review 3 of #485). The registry records no job id, so a session of the worker's
+// under any other id (moved, or a job still starting) keeps it, named.
+function otherIn(w, at) {
+  const live = readLive(CFG);
+  if (!Array.isArray(live)) return `${live.error}, so no session can be shown not to work in it`;
+  const s = liveIn(live.filter((x) => !w.session || x.sessionId !== w.session), at);
+  return s ? `${who(s)} works in it` : '';
+}
+
+// Why worker w's worktree `at` must stay for a worktree inside it (git would delete that one with it), '' for none.
+function nestedOf(w, at) {
   try {
-    dirty = uncommitted(at);
+    const n = nestedIn(w.repoPath, at);
+    return n ? `worktree ${n.path} sits inside it` : '';
   } catch (err) {
-    return `its status could not be read (${err.message.split('\n')[0]})`;
+    return `its repo's worktrees could not be listed (${err.message.split('\n')[0]})`;
   }
-  return dirty.length ? `it holds ${dirty.length} uncommitted or untracked change${dirty.length > 1 ? 's' : ''} (${dirty.slice(0, 5).join(', ')}${dirty.length > 5 ? ', …' : ''})` : '';
 }
 
-// Worktree `at` of repo as git worktree list lists it: { locked: <reason, '' for none> } when locked, {} when not,
-// undefined when not listed.
+// Worktree `at` (a real path) of repo as git worktree list lists it; undefined when not listed or the list fails.
 function worktreeEntry(repo, at) {
-  let found;
-  let mine = false;
-  for (const f of quiet(() => git(['-C', repo, 'worktree', 'list', '--porcelain', '-z'], true), '').split('\0')) {
-    if (f.startsWith('worktree ')) {
-      if (found) break;
-      mine = real(f.slice(9)) === at;
-      if (mine) found = {};
-    } else if (mine && /^locked(?: |$)/.test(f)) found.locked = f.slice(7);
-  }
-  return found;
-}
-
-// The lock Claude Code puts on a session's worktree while it runs, as read on 2026-11-18:
-// "claude session <name> (pid <pid> start <its start in UTC, as ps lstart prints it>)". One can outlive its session
-// (seen with its pid reused by another program). Only one under the worker's own name counts as its own.
-function sessionLock(reason, name) {
-  const m = /^claude session (\S+) \(pid (\d+) start (.+)\)$/.exec(reason);
-  return m && m[1] === name ? { pid: m[2], start: m[3].replace(/\s+/g, ' ') } : null;
-}
-// Its process still runs: that pid, started at that time (a pid alone may be another program's by now). A start in any
-// other form than ps prints cannot tell a reused pid apart, so a live pid then counts as held.
-function lockHeld({ pid, start }) {
-  const p = Number(pid);
-  const now = readStarts([p]);
-  return now.has(p) && (sameStart(p, start, now) || !/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(start));
-}
-
-// The default branch an adopted worker's own worktree starts from: origin's (fetched first), else the local one.
-function defaultBase(dir) {
-  let note = '';
-  let env;
-  try {
-    git(['-C', dir, 'remote', 'get-url', 'origin']);
-    try {
-      // The owner's own environment, as their own git fetch runs: the cut-down one leaves out the system config and the
-      // PATH that a keychain or gh credential helper needs (master review 5). A network that hangs ends at 60 s, and a
-      // credential prompt fails at once. A repo location set in the environment would point -C elsewhere: left out.
-      env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-      for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[k];
-      // A host-key, passphrase or hardware-key prompt fails at once instead of waiting out the 60 s (master review 6);
-      // an ssh command the owner set (in the environment or core.sshCommand) is theirs, left as it is.
-      if (!env.GIT_SSH_COMMAND && !env.GIT_SSH && !quiet(() => git(['-C', dir, 'config', 'core.sshCommand'], false, undefined, env), '')) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
-      git(['-C', dir, 'fetch', '-q', 'origin'], false, 60_000, env);
-    } catch (err) {
-      note = (err.reason || err.message).split('\n')[0].slice(0, 160);
-    }
-  } catch {} // no origin: the local default branch
-  let head = '';
-  let guessed = '';
-  let named = '';
-  try {
-    head = git(['-C', dir, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD']);
-  } catch {
-    // origin/HEAD unset (a clone made without it, or removed): origin itself names its default branch, which may be
-    // neither main nor master (master review 7). Asked with the fetch's environment and limit.
-    // Not after a failed fetch: origin did not answer, and asking again could wait out another 60 s (master review 8).
-    if (env && note) guessed = 'the fetch above failed';
-    else if (env) {
-      try {
-        const m = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(git(['-C', dir, 'ls-remote', '--symref', 'origin', 'HEAD'], false, 60_000, env));
-        if (m) head = named = `origin/${m[1]}`;
-        else guessed = 'origin named no default branch';
-      } catch (err) {
-        guessed = (err.reason || err.message).split('\n')[0].slice(0, 160);
-      }
-    }
-  }
-  for (const ref of [head, 'origin/main', 'origin/master', 'main', 'master'].filter(Boolean)) {
-    try {
-      git(['-C', dir, 'rev-parse', '--verify', '-q', `${ref}^{commit}`]);
-    } catch {
-      continue;
-    }
-    // origin named a branch this clone has no ref for (a single-branch clone fetches only its own): said, never taken
-    // silently (master review 8).
-    const guess = guessed
-      ? `Note: origin/HEAD is not set and origin could not be asked for its default branch (${guessed}), so the worktree starts from ${ref}, which may not be the default branch. Tell the owner in one line.\n`
-      : named && ref !== named
-        ? `Note: origin names ${named.slice('origin/'.length)} as its default branch, but this clone has no ${named} (a single-branch clone fetches only its own branch), so the worktree starts from ${ref}, which is not the default branch. Tell the owner in one line.\n`
-        : '';
-    if (!note) return { ref, note: guess, failed: '' };
-    const date = quiet(() => git(['-C', dir, 'log', '-1', '--format=%cd', '--date=format:%Y-%m-%d %H:%M', ref]), 'an unknown date');
-    return { ref, failed: note, note: `Note: git fetch origin failed (${note}), so the worktree may be out of date: it starts from ${ref} as last fetched, whose newest commit is from ${date}. Tell the owner in one line.\n${guess}` };
-  }
-  throw new Error(`no default branch found in ${dir} (origin/HEAD, main or master)`);
-}
-
-// How many commits of checkout `top`'s HEAD hold work that `ref` lacks, by content (master reviews 6 and 7): a branch
-// merged by squash or rebase keeps commit ids `ref` never had, yet its work is there. One rule: every path any commit
-// in ref..HEAD touched (merges too, against each parent; no rename detection) must be the same in HEAD and in `ref`, a
-// path on one side only counting as different. A local revert of landed work, a rename onto a path `ref` has, a merge
-// that carries its own file and landed work that `ref` edited again since all differ, so all are refused. Throws when
-// it cannot tell.
-function missingFrom(top, ref) {
-  git(['-C', top, 'rev-parse', '--verify', '-q', `${ref}^{commit}`]);
-  // A shallow clone fetched with --depth can cut the history between them, so ref..HEAD would hold commits ref has
-  // (measured 2026-11-16, git 2.56: a plain fetch keeps it).
-  if (quiet(() => git(['-C', top, 'rev-parse', '--is-shallow-repository']), '') === 'true' && spawnSync(which('git'), ['-C', top, 'merge-base', ref, 'HEAD'], { env: gitEnv() }).status !== 0) {
-    throw new Error(`the clone is shallow and its history no longer reaches ${ref}; git fetch --unshallow there restores it`);
-  }
-  // A submodule's pointer counts: diff.ignoreSubmodules or a .gitmodules ignore=all would hide a commit that only moves
-  // one from both reads (master review 8). The option overrides .gitmodules; the -c overrides the config.
-  const all = ['-c', 'diff.ignoreSubmodules=none', '-C', top];
-  // Per commit: \x01 and its id, NUL, then its names, each NUL-ended, no quoting. A merge by its combined diff: only
-  // the files that differ from every parent, so its own file counts and the default branch's files merged in do not
-  // (with -m, a merge of the default branch into the branch listed the default branch's own files: master review 9).
-  const commits = new Map();
-  for (const chunk of git([...all, 'log', '--no-renames', '--ignore-submodules=none', '--diff-merges=combined', '--name-only', '-z', '--format=%x01%H', `${ref}..HEAD`], true).split('\x01').slice(1)) {
-    const [head, ...names] = chunk.split('\0');
-    if (names[0]?.startsWith('\n')) names[0] = names[0].slice(1);
-    const id = head.trim(); // a merge with no file of its own: its id and a newline
-    const paths = commits.get(id) ?? new Set();
-    for (const p of names) if (p) paths.add(p);
-    commits.set(id, paths);
-  }
-  const touched = new Set([...commits.values()].flatMap((p) => [...p]));
-  if (!touched.size) return 0;
-  // The whole tree's diff, matched here: a branch that touched thousands of paths would pass the argument limit.
-  const differ = new Set(git([...all, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', ref, 'HEAD'], true).split('\0').filter((p) => touched.has(p)));
-  // The count: HEAD's own commits that touch a path still different in `ref`, counted here, never passed as arguments.
-  return [...commits.values()].filter((p) => [...p].some((x) => differ.has(x))).length;
+  return quiet(() => worktreeList(repo), []).find((e) => real(e.path) === at);
 }
 
 // Registers session `s` as worker o.name (kind "adopted": no marker, nothing to stop), makes it its own worktree on a
@@ -1857,6 +1749,8 @@ async function adopt(s) {
     drop();
     fail(`could not make the worktree ${tree} on branch ${o.branch} (${err.message.split('\n')[0]}): nothing adopted`);
   }
+  // A Node repo's node_modules, cloned from the main clone (#476); a clone that cannot be made is said, never a stop.
+  const deps = existsSync(join(repo, 'node_modules')) ? depsText(quiet(() => cloneDeps(tree), { skip: 'the clone failed' })) : '';
   try {
     ({ peers, brief, fitted } = briefFor(adoptIn, 'adopted')); // peers again, now the name is reserved (as a start)
     mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
@@ -1875,7 +1769,7 @@ async function adopt(s) {
   }
   bound = true;
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}`);
+  process.stdout.write(`adopted session ${who} as worker ${o.name}, its own worktree ${tree} on branch ${o.branch} from ${base.ref}; the owner's checkout ${top} is left as it is. The master pane shows it on ${o.thread}. Now hand it its brief with SendMessage to "${to}": ${promptFor(briefFile)}${linked}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)} --end ${o.name} only unregisters it; the session and its worktree stay the owner's.\n${base.note}${deps}`);
   process.exit(0);
 }
 

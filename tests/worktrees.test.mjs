@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ROOT, tempDir } from './helpers.mjs';
+import { readStarts } from '../scripts/lib/sessions.mjs';
+import { cloneDeps, lockHeld, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
+
+const LIB = join(ROOT, 'skills/master/scripts/lib/worktrees.mjs');
+const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null'];
+function git(cwd, ...args) {
+  const r = spawnSync('git', [...ID, '-C', cwd, ...args], { encoding: 'utf8' });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+const commit = (cwd, file, text) => (writeFileSync(join(cwd, file), text), git(cwd, 'add', file), git(cwd, 'commit', '-qm', file));
+
+// A repo with an origin; main pushed and origin/HEAD set.
+function repo() {
+  const d = realpathSync.native(tempDir());
+  const origin = join(d, 'origin.git');
+  const r = join(d, 'repo');
+  spawnSync('git', [...ID, 'init', '-q', '-b', 'main', '--bare', origin]);
+  spawnSync('git', [...ID, 'init', '-q', '-b', 'main', r]);
+  commit(r, 'README', 'x\n');
+  git(r, 'remote', 'add', 'origin', origin);
+  git(r, 'push', '-q', 'origin', 'main');
+  git(r, 'remote', 'set-head', 'origin', 'main');
+  return r;
+}
+const add = (r, name) => {
+  const p = join(r, '.claude', 'worktrees', name);
+  git(r, 'worktree', 'add', '-q', '-b', `fix/${name}`, p);
+  return p;
+};
+// A config folder with a sessions folder and a claude on PATH whose agents --json lists `agents` (null: it fails),
+// which is what readLive reads; `env` for a CLI run.
+function liveEnv(agents = []) {
+  const d = realpathSync.native(tempDir());
+  mkdirSync(join(d, 'cfg', 'sessions'), { recursive: true });
+  mkdirSync(join(d, 'bin'));
+  writeFileSync(join(d, 'bin', 'claude'), `#!/bin/sh\n${agents === null ? 'echo agents broke >&2; exit 3' : `echo '${JSON.stringify(agents)}'`}\n`, { mode: 0o755 });
+  return { cfg: join(d, 'cfg'), bin: join(d, 'bin'), env: { ...process.env, PATH: `${join(d, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(d, 'cfg') } };
+}
+const none = () => [];
+// A pid that no longer runs.
+const gonePid = () => spawnSync('/bin/sh', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim();
+
+test('sweep removes only clean, merged, idle worktrees, clears a stale session lock and keeps every branch', () => {
+  const r = repo();
+  const merged = add(r, 'merged');
+  commit(merged, 'a.txt', 'a\n');
+  commit(merged, 'a.txt', 'a2\n');
+  // Squash-merged on main: other commit ids, same content.
+  commit(r, 'a.txt', 'a2\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  const fresh = add(r, 'fresh'); // no commit of its own
+  const dirty = add(r, 'dirty');
+  writeFileSync(join(dirty, 'notes.md'), 'mine\n');
+  const ahead = add(r, 'ahead');
+  commit(ahead, 'b.txt', 'b\n');
+  const stale = add(r, 'stale');
+  git(r, 'worktree', 'lock', '--reason', `claude session stale (pid ${gonePid()} start Sat Nov 21 09:42:25 2026)`, stale);
+  const held = add(r, 'held');
+  const start = readStarts([process.pid]).get(process.pid);
+  assert.ok(start, 'ps reads this process start');
+  git(r, 'worktree', 'lock', '--reason', `claude session held (pid ${process.pid} start ${start})`, held);
+  const manual = add(r, 'manual');
+  git(r, 'worktree', 'lock', '--reason', 'kept by hand', manual);
+  const busy = add(r, 'busy');
+  const worker = add(r, 'worker');
+  // A worktree of the repo that Claude Code did not make: not listed.
+  const own = join(r, '..', 'own');
+  git(r, 'worktree', 'add', '-q', '-b', 'own', own);
+
+  const rows = sweep([r], { read: () => [{ sessionId: 's1', name: 'busy-session', pid: 1, cwd: join(busy, 'sub') }], workers: [{ name: 'w1', worktree: worker }] });
+  const by = Object.fromEntries(rows.map((x) => [x.path.split('/').pop(), x]));
+  assert.deepEqual(Object.keys(by).sort(), ['ahead', 'busy', 'dirty', 'fresh', 'held', 'manual', 'merged', 'stale', 'worker']);
+  for (const n of ['merged', 'fresh', 'stale']) {
+    assert.equal(by[n].removed, true, `${n}: ${by[n].keep}`);
+    assert.equal(typeof by[n].kib, 'number');
+  }
+  assert.match(by.dirty.keep, /1 uncommitted or untracked change \(\?\? notes\.md\)/);
+  assert.match(by.ahead.keep, /1 commit hold changes origin\/main lacks/);
+  assert.match(by.held.keep, new RegExp(`lock's process ${process.pid} \\(session held\\) still runs`));
+  assert.match(by.manual.keep, /locked \(kept by hand\)/);
+  assert.match(by.busy.keep, /session busy-session \(pid 1\) works in it/);
+  assert.match(by.worker.keep, /worker w1 is registered/);
+  for (const p of [merged, fresh, stale]) assert.equal(existsSync(p), false, p);
+  for (const p of [dirty, ahead, held, manual, busy, worker, own]) assert.equal(existsSync(p), true, p);
+  // Branches stay.
+  for (const n of ['merged', 'fresh', 'stale']) git(r, 'rev-parse', '--verify', '-q', `refs/heads/fix/${n}`);
+  assert.equal(readFileSync(join(dirty, 'notes.md'), 'utf8'), 'mine\n');
+});
+
+test('sweep --dry-run removes nothing and says what would go', () => {
+  const r = repo();
+  const p = add(r, 'done');
+  const { env } = liveEnv();
+  const out = spawnSync(process.execPath, [LIB, 'sweep', '--dry-run', '--repo', r], { encoding: 'utf8', env });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /would go .*worktrees\/done \(clean, merged, idle\)/);
+  assert.match(out.stdout, /1 would go .*nothing removed \(--dry-run\)/);
+  assert.equal(existsSync(p), true);
+  const real = spawnSync(process.execPath, [LIB, 'sweep', '--repo', r], { encoding: 'utf8', env });
+  assert.match(real.stdout, /removed .*worktrees\/done \(branch fix\/done kept\)/);
+  assert.equal(existsSync(p), false);
+});
+
+test('sweep judges against the default branch origin names when origin/HEAD is unset, not a main beside it', () => {
+  const r = repo();
+  git(r, 'remote', 'set-head', 'origin', '--delete');
+  // A fetch by git 2.48 and later sets origin/HEAD itself; older git (as macOS ships) and this setting leave it unset.
+  git(r, 'config', 'remote.origin.followRemoteHEAD', 'never');
+  const p = add(r, 'landed');
+  commit(p, 'c.txt', 'c\n');
+  // origin's default branch is trunk, which has the work; its main does not.
+  git(p, 'push', '-q', 'origin', 'HEAD:trunk');
+  git(join(r, '..', 'origin.git'), 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
+  const [row] = sweep([r], { read: none, workers: [] });
+  assert.equal(row.removed, true, row.keep);
+  assert.equal(existsSync(p), false);
+});
+
+test('a work fetch failure is named, and an unmerged worktree is kept', () => {
+  const r = repo();
+  git(r, 'remote', 'set-url', 'origin', join(r, '..', 'no-such.git'));
+  const p = add(r, 'ahead');
+  commit(p, 'b.txt', 'b\n');
+  const [row] = sweep([r], { read: none, workers: [] });
+  assert.match(row.keep, /origin could not be fetched/);
+  assert.equal(existsSync(p), true);
+});
+
+test('a worktree with many untracked files is kept and named with the count and the first five', () => {
+  const r = repo();
+  const p = add(r, 'scratch');
+  for (const n of ['a', 'b', 'c', 'd', 'e', 'f', 'g']) writeFileSync(join(p, `${n}.md`), n);
+  const out = spawnSync(process.execPath, [LIB, 'sweep', '--repo', r], { encoding: 'utf8', env: liveEnv().env });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /kept .*worktrees\/scratch: it holds 7 uncommitted or untracked changes \(\?\? a\.md, \?\? b\.md, \?\? c\.md, \?\? d\.md, \?\? e\.md, …\)/);
+  assert.match(out.stdout, /0 removed .*1 kept/);
+  assert.equal(readFileSync(join(p, 'g.md'), 'utf8'), 'g');
+});
+
+test('an ignored file only this worktree holds keeps it; dependency and build folders and main-clone copies do not', () => {
+  const r = repo();
+  commit(r, '.gitignore', '.env\nlocal.db\nnode_modules/\n.next/\nbuild/\nout/\ndist/\n.cache/\nsettings.local.json\n');
+  commit(r, 'package.json', '{}\n');
+  mkdirSync(join(r, 'web'));
+  commit(r, 'web/package.json', '{}\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(r, 'settings.local.json'), '{"a":1}\n');
+  const env = add(r, 'env');
+  writeFileSync(join(env, '.env'), 'TOKEN=mine\n');
+  const db = add(r, 'db');
+  writeFileSync(join(db, 'local.db'), 'rows');
+  const built = add(r, 'built');
+  mkdirSync(join(built, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(join(built, 'node_modules', 'pkg', 'index.js'), '1');
+  mkdirSync(join(built, 'web', '.next'), { recursive: true });
+  writeFileSync(join(built, 'web', '.next', 'build-id'), 'x');
+  const copied = add(r, 'copied');
+  writeFileSync(join(copied, 'settings.local.json'), '{"a":1}\n'); // a .worktreeinclude copy
+  const edited = add(r, 'edited');
+  writeFileSync(join(edited, 'settings.local.json'), '{"a":2}\n');
+  const empty = add(r, 'empty');
+  mkdirSync(join(empty, 'local.db', 'a', 'b'), { recursive: true }); // an ignored folder with no file in it
+  const full = add(r, 'full');
+  mkdirSync(join(full, 'local.db', 'a'), { recursive: true });
+  writeFileSync(join(full, 'local.db', 'a', 'rows'), 'rows'); // the same folder with a file deep in it
+
+  // A build folder name with no package.json beside it (src/build, docs/out) is no build's: kept; .cache holds tokens.
+  const srcBuild = add(r, 'src-build');
+  mkdirSync(join(srcBuild, 'src', 'build'), { recursive: true });
+  writeFileSync(join(srcBuild, 'src', 'build', 'secret.env'), 'K=1\n');
+  const docsOut = add(r, 'docs-out');
+  mkdirSync(join(docsOut, 'docs', 'out'), { recursive: true });
+  writeFileSync(join(docsOut, 'docs', 'out', 'notes.local'), 'n');
+  const cache = add(r, 'cache');
+  mkdirSync(join(cache, '.cache'));
+  writeFileSync(join(cache, '.cache', 'tok'), 't');
+  const pkgDist = add(r, 'pkg-dist'); // web/package.json is beside web/dist: a workspace build
+  mkdirSync(join(pkgDist, 'web', 'dist'), { recursive: true });
+  writeFileSync(join(pkgDist, 'web', 'dist', 'x.js'), '1');
+
+  const by = Object.fromEntries(sweep([r], { read: none }).map((x) => [x.path.split('/').pop(), x]));
+  assert.match(by['src-build'].keep ?? '', /1 ignored file \(src\/build\/\)/);
+  assert.match(by['docs-out'].keep ?? '', /1 ignored file \(docs\/out\/\)/);
+  assert.match(by.cache.keep ?? '', /1 ignored file \(\.cache\/\)/);
+  assert.equal(readFileSync(join(srcBuild, 'src', 'build', 'secret.env'), 'utf8'), 'K=1\n');
+  assert.match(by.env.keep ?? '', /1 ignored file \(\.env\) that no install, build or main-clone copy gives back/);
+  assert.match(by.db.keep ?? '', /1 ignored file \(local\.db\)/);
+  assert.match(by.edited.keep ?? '', /1 ignored file \(settings\.local\.json\)/);
+  assert.match(by.full.keep ?? '', /1 ignored file \(local\.db\/\)/);
+  for (const n of ['built', 'copied', 'empty', 'pkg-dist']) assert.equal(by[n].removed, true, `${n}: ${by[n].keep}`);
+  assert.equal(readFileSync(join(env, '.env'), 'utf8'), 'TOKEN=mine\n');
+  assert.equal(existsSync(join(db, 'local.db')), true);
+  assert.equal(readFileSync(join(edited, 'settings.local.json'), 'utf8'), '{"a":2}\n');
+});
+
+test('a worktree another worktree sits inside is kept, whatever hides the inner one', () => {
+  const r = repo();
+  commit(r, '.gitignore', '.claude/\nbuild/\n');
+  commit(r, 'package.json', '{}\n'); // so build/ is a build's, and only the worktree list tells
+  git(r, 'push', '-q', 'origin', 'main');
+  const outer = add(r, 'outer');
+  const inner = join(outer, '.claude', 'worktrees', 'inner');
+  git(r, 'worktree', 'add', '-q', '-b', 'fix/inner', inner);
+  writeFileSync(join(inner, 'work.md'), 'mine\n');
+  const box = add(r, 'box');
+  const built = join(box, 'build', 'wt'); // under a folder a build makes again, so only the worktree list tells
+  git(r, 'worktree', 'add', '-q', '-b', 'fix/wt', built);
+  writeFileSync(join(built, 'work.md'), 'mine\n');
+
+  const by = Object.fromEntries(sweep([r], { read: none }).map((x) => [x.path.split('/').pop(), x]));
+  assert.match(by.outer.keep ?? '', /worktree .*\/outer\/\.claude\/worktrees\/inner sits inside it/);
+  assert.match(by.box.keep ?? '', /worktree .*\/box\/build\/wt sits inside it/);
+  assert.equal(readFileSync(join(inner, 'work.md'), 'utf8'), 'mine\n');
+  assert.equal(readFileSync(join(built, 'work.md'), 'utf8'), 'mine\n');
+  // removeTree checks again: a worktree made inside after the judge keeps it too.
+  const late = add(r, 'late');
+  const e = worktreeList(r).find((x) => x.path === late);
+  git(r, 'worktree', 'add', '-q', '-b', 'fix/late-in', join(late, 'build', 'in'));
+  assert.match(removeTree(r, e, []).keep ?? '', /late\/build\/in sits inside it/);
+  assert.ok(existsSync(join(late, 'build', 'in')));
+});
+
+test('another repo cloned where nested worktrees go keeps the worktree and is named', () => {
+  const r = repo();
+  const host = add(r, 'host');
+  spawnSync('git', [...ID, 'init', '-q', '-b', 'main', join(host, '.claude', 'worktrees', 'clone')]);
+  writeFileSync(join(host, '.claude', 'worktrees', 'clone', 'x.md'), 'x');
+  const [row] = sweep([r], { dryRun: true, read: none });
+  assert.match(row.keep ?? '', /1 uncommitted or untracked change \(\?\? \.claude\/worktrees\/clone\/\)/);
+});
+
+test('sweep keeps a detached HEAD, as --end does', () => {
+  const r = repo();
+  const p = join(r, '.claude', 'worktrees', 'loose');
+  git(r, 'worktree', 'add', '-q', '--detach', p);
+  const [row] = sweep([r], { read: none });
+  assert.equal(row.removed, false);
+  assert.match(row.keep ?? '', /HEAD is detached, so no branch would keep its commits/);
+  assert.ok(existsSync(p));
+});
+
+test('a sessions read that fails keeps every worktree, in the judge and again before a removal', () => {
+  const r = repo();
+  const a = add(r, 'a');
+  const b = add(r, 'b');
+  const rows = sweep([r], { read: () => ({ error: 'claude agents --json could not be read (exit 3)' }) });
+  assert.equal(rows.length, 2);
+  for (const x of sweep([r], { dryRun: true, read: () => ({ error: 'claude agents --json could not be read (exit 3)' }) })) {
+    assert.equal(x.may, false, 'the judge itself keeps it, not only the removal');
+    assert.match(x.keep ?? '', /could not be read \(exit 3\), so no session/);
+  }
+  for (const x of rows) assert.match(x.keep ?? '', /claude agents --json could not be read \(exit 3\), so no session can be shown not to work in it/);
+  // Readable to judge, unreadable when it comes to remove.
+  let n = 0;
+  const later = sweep([r], { read: () => (n++ ? { error: 'the session files could not be read (EACCES)' } : []) });
+  for (const x of later) assert.match(x.keep ?? '', /session files could not be read/);
+  for (const p of [a, b]) assert.ok(existsSync(p), p);
+});
+
+test('readLive is the session files plus the sessions claude agents lists; either read failing is an error, never none', () => {
+  const was = process.env.PATH;
+  try {
+    const ok = liveEnv([{ kind: 'background', name: 'bg-job', sessionId: 'j1', cwd: '/x/y', state: 'working', pid: 7 }, { kind: 'background', name: 'over', sessionId: 'j2', cwd: '/x/z', state: 'done' }]);
+    process.env.PATH = `${ok.bin}:${was}`;
+    assert.deepEqual(readLive(ok.cfg).map((s) => s.name), ['bg-job'], 'a listed job counts; one that has ended does not');
+    assert.match(readLive(join(ok.cfg, 'no-such')).error ?? '', /session files could not be read/);
+    const bad = liveEnv(null);
+    process.env.PATH = `${bad.bin}:${was}`;
+    assert.match(readLive(bad.cfg).error ?? '', /claude agents --json could not be read \(agents broke\)/);
+    // A list on stdout but a failing exit: not a list to trust.
+    writeFileSync(join(bad.bin, 'claude'), "#!/bin/sh\necho '[]'\nexit 3\n", { mode: 0o755 });
+    assert.match(readLive(bad.cfg).error ?? '', /claude agents --json could not be read \(exit 3\)/);
+  } finally {
+    process.env.PATH = was;
+  }
+});
+
+test('sessionLock and lockHeld read Claude Code lock reasons', () => {
+  assert.deepEqual(sessionLock('claude session w-1 (pid 42 start Sat Nov 21  9:42:25 2026)'), { name: 'w-1', pid: 42, start: 'Sat Nov 21 9:42:25 2026' });
+  assert.equal(sessionLock('kept by hand'), null);
+  assert.equal(sessionLock(''), null);
+  const start = readStarts([process.pid]).get(process.pid);
+  assert.equal(lockHeld({ pid: process.pid, start }), true);
+  assert.equal(lockHeld({ pid: process.pid, start: 'Mon Jan  1 00:00:00 2001'.replace(/\s+/g, ' ') }), false, 'pid given out again');
+  assert.equal(lockHeld({ pid: Number(gonePid()), start }), false, 'process gone');
+  assert.equal(lockHeld({ pid: process.pid, start: 'yesterday' }), true, 'an unreadable start keeps a live pid held');
+  // ps failed or timed out (no row at all): a live pid is still held, a gone one is not.
+  assert.equal(lockHeld({ pid: process.pid, start }, new Map()), true, 'a failed ps read is no proof the process is gone');
+  assert.equal(lockHeld({ pid: Number(gonePid()), start }, new Map()), false);
+});
+
+test('removeTree re-checks before it removes: a moved HEAD, a session started in it, a lock taken again', () => {
+  const r = repo();
+  const p = add(r, 'w');
+  const e = worktreeList(r).find((x) => x.path === p);
+  assert.match(removeTree(r, { ...e, head: '0'.repeat(40) }, []).keep, /HEAD moved/);
+  assert.match(removeTree(r, e, [{ sessionId: 's1', name: 'look', pid: process.pid, cwd: join(p, 'sub') }]).keep, /session look \(pid \d+\) started in it meanwhile/);
+  const gone = `claude session old (pid ${gonePid()} start Sat Nov 21 9:42:25 2026)`;
+  git(r, 'worktree', 'lock', '--reason', gone, p);
+  const held = `claude session new (pid ${process.pid} start ${readStarts([process.pid]).get(process.pid)})`;
+  git(r, 'worktree', 'unlock', p);
+  git(r, 'worktree', 'lock', '--reason', held, p);
+  assert.match(removeTree(r, { ...e, locked: gone }, []).keep, /locked again/);
+  assert.ok(existsSync(p));
+  git(r, 'worktree', 'unlock', p);
+  git(r, 'worktree', 'lock', '--reason', gone, p);
+  assert.deepEqual(removeTree(r, { ...e, locked: gone }, []), {});
+  assert.equal(existsSync(p), false);
+});
+
+test('deps clones node_modules only when every lockfile matches', () => {
+  const r = repo();
+  writeFileSync(join(r, '.gitignore'), 'node_modules/\n');
+  commit(r, 'package-lock.json', '{"lockfileVersion":3}\n');
+  git(r, 'add', '.gitignore');
+  git(r, 'commit', '-qm', 'ignore');
+  mkdirSync(join(r, 'node_modules', 'pkg', 'bin'), { recursive: true });
+  writeFileSync(join(r, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+  spawnSync('ln', ['-s', '../pkg/index.js', join(r, 'node_modules', 'pkg', 'bin', 'link')]);
+
+  const same = add(r, 'same');
+  const res = cloneDeps(same);
+  if (process.platform === 'darwin') {
+    assert.equal(res.cloned, join(r, 'node_modules'), res.skip);
+    assert.equal(readFileSync(join(same, 'node_modules', 'pkg', 'index.js'), 'utf8'), 'module.exports = 1;\n');
+    assert.ok(lstatSync(join(same, 'node_modules', 'pkg', 'bin', 'link')).isSymbolicLink(), 'links stay links');
+    assert.equal(git(same, 'status', '--porcelain'), '', 'nothing left in the worktree but node_modules');
+  } else assert.match(res.skip, /macOS \(APFS\) only/);
+  assert.match(cloneDeps(same).skip ?? '', /already there|APFS/);
+  assert.match(cloneDeps(same, { platform: 'linux' }).skip, /already there|macOS/);
+
+  const other = add(r, 'other');
+  writeFileSync(join(other, 'package-lock.json'), '{"lockfileVersion":3,"x":1}\n');
+  assert.match(cloneDeps(other).skip, /package-lock\.json differs from the main clone's/);
+  const extra = add(r, 'extra');
+  writeFileSync(join(extra, 'yarn.lock'), '#\n');
+  assert.match(cloneDeps(extra).skip, /yarn\.lock differs/);
+  assert.match(cloneDeps(r).skip, /main clone itself/);
+  assert.match(cloneDeps(add(r, 'linux'), { platform: 'linux' }).skip, /macOS \(APFS\) only/);
+  // Another volume (an APFS one too: the mount type alone would pass it): cp -c would copy in full.
+  if (process.platform === 'darwin') assert.match(cloneDeps(add(r, 'vol'), { devOf: (p) => (p === r ? 1 : 2) }).skip, /not on one APFS volume/);
+  // From a folder inside the worktree: node_modules goes to its top, and the copy leaves nothing behind in its git folder.
+  if (process.platform === 'darwin') {
+    const sub = add(r, 'sub');
+    mkdirSync(join(sub, 'src'));
+    assert.equal(cloneDeps(join(sub, 'src')).cloned, join(r, 'node_modules'));
+    assert.ok(existsSync(join(sub, 'node_modules', 'pkg', 'index.js')));
+    assert.equal(existsSync(join(sub, 'src', 'node_modules')), false);
+    assert.deepEqual(readdirSync(join(r, '.git', 'worktrees', 'sub')).filter((f) => f.startsWith('onscope-')), []);
+  }
+});
+
+test('deps never clones a main clone node_modules that is a symbolic link', () => {
+  const r = repo();
+  writeFileSync(join(r, '.git', 'info', 'exclude'), 'node_modules\n');
+  commit(r, 'package-lock.json', '{}\n');
+  mkdirSync(join(r, 'shared'));
+  symlinkSync(join(r, 'shared'), join(r, 'node_modules'));
+  assert.match(cloneDeps(add(r, 'a')).skip, /node_modules is a symbolic link/);
+});
+
+test('deps with no node_modules in the main clone or no lockfile leaves the install to the repo', () => {
+  const r = repo();
+  const p = add(r, 'a');
+  assert.match(cloneDeps(p).skip, /main clone has no node_modules/);
+  mkdirSync(join(r, 'node_modules'));
+  writeFileSync(join(r, '.git', 'info', 'exclude'), 'node_modules/\n');
+  assert.match(cloneDeps(p).skip, /no lockfile/);
+  const out = spawnSync(process.execPath, [LIB, 'deps', p], { encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /^no clone: no lockfile.*run the repo's install as usual/);
+});
