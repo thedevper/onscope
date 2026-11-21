@@ -69,7 +69,7 @@ import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
-import { ended, listAgents, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
+import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
@@ -600,7 +600,7 @@ const threadLine = (thread, parent) => (parent ? `${thread} (part of ${parent}, 
 // The environment a worker's claude runs with: the master's own variables left out, so a worker never reads as a
 // master (ONSCOPE_MASTER) or as inside the master's cmux surface. A declaration: --wake runs before the start code.
 function workerEnv() {
-  return Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ONSCOPE_|CMUX_)|^(CLAUDECODE|CLAUDE_CODE_ENTRYPOINT|CLAUDE_CODE_SSE_PORT)$/.test(k)));
+  return Object.fromEntries(Object.entries(process.env).filter(([k]) => !MASTER_VAR.test(k)));
 }
 // The engine's process.run, as the pane gives it (scripts/lib/wake.mjs): undefined when the program cannot start or
 // runs past its time. Run without the master's variables (workerEnv): a `claude --resume --bg` that starts Claude
@@ -1008,15 +1008,15 @@ try {
     if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}; its branch stays\n`);
     process.exit(0);
   }
-  // The master got this worker's done report: the pane stops warning that it never arrived. The worker
-  // stays in the registry (and the pane) until the owner closes it (owner 2026-11-03: workers ended on
-  // their report vanished from the pane one by one).
+  // The master got this worker's done report: the pane stops warning that it never arrived. The mark ends
+  // nothing (owner 2026-11-03: workers ended on their report vanished from the pane one by one); once the
+  // worker's PR is merged the master runs --end itself (#467).
   if (o.reported) {
     let found = false;
     const at = new Date().toISOString();
     updateRegistry((ws) => ws.map((w) => (w.name === o.reported ? ((found = true), { ...w, reported: at }) : w)));
     if (!found) fail(`no worker named ${o.reported}`);
-    process.stdout.write(`marked ${o.reported} as reported; it stays a worker until the owner closes it\n`);
+    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree stays), then check ps for a process naming its worktree\n`);
     process.exit(0);
   }
   if (o.scope) {

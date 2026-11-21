@@ -101,6 +101,18 @@ const heldAs = (a) => (a.kind !== 'background'
   ? { outcome: 'open', detail: `listed as ${a.kind ?? 'no kind'}` }
   : { outcome: 'busy', detail: stateOf(a) })
 
+// The master's own variables, which no worker gets (worker.mjs workerEnv, #401): a `claude --resume --bg` that starts
+// Claude Code's background service gives it its environment, and every background session the service starts after
+// takes it, so each one would read as a master and run the pane's poll (#465).
+const MASTER_PREFIXES = ['ONSCOPE', 'CMUX'];
+const MASTER_NAMES = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT'];
+export const MASTER_VAR = new RegExp(`^(${MASTER_PREFIXES.join('|')})_|^(${MASTER_NAMES.join('|')})$`);
+// The same names dropped from a command's environment where the caller cannot set it, only add to it (the pane:
+// `$.process.run`'s env is laid over the host's): `/bin/sh -c` unsets them, then execs the command, so ps shows it as
+// itself. A variable name holds only [A-Za-z0-9_]; a line of a multi-line value that looks like one unsets nothing set.
+export const WITHOUT_MASTER = `for v in $(env | grep -oE '^(${MASTER_PREFIXES.join('|')})_[A-Za-z0-9_]*='); do unset "\${v%=}"; done; unset ${MASTER_NAMES.join(' ')}; exec "$@"`;
+export const withoutMaster = (argv) => ['/bin/sh', '-c', WITHOUT_MASTER, 'sh', ...argv]
+
 // `claude agents --json`, its entries that are objects; undefined when it cannot be run or read. `run` as stopAndWake's.
 export async function listAgents(run, claude) {
   const r = await run([claude, 'agents', '--json'], 15_000)

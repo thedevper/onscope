@@ -48,6 +48,8 @@ export const ENVELOPE: RegExp = W.ENVELOPE
 export const peerBody: (origin: { body?: unknown } | undefined, text: string) => string | undefined = W.peerBody
 export const delivered: (tail: string | null | undefined, s: { text: string; at: number }, peers?: boolean) => number | undefined = W.delivered
 export const TAIL_BYTES: number = W.TAIL_BYTES
+export const WITHOUT_MASTER: string = W.WITHOUT_MASTER
+export const withoutMaster: (argv: string[]) => string[] = W.withoutMaster
 export const userMessageIn: (run: Run, cfg: string | null | undefined, text: string) => (id: string | undefined, dir: string | undefined, since: number) => Promise<boolean> = W.userMessageIn
 
 // A newer answer for a kept one (#420): the owner pressed a choice in the pane, the answer was kept (its worker busy

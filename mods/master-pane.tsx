@@ -36,7 +36,7 @@ import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
-import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn } from './lib/wake'
+import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
 import type { LimitStop } from './lib/limit'
@@ -238,8 +238,10 @@ type Drawn = { id: string; kind: string; text: string; actions: string[]; why?: 
 let drawn: Drawn[] = []
 const drawnSig = new Map<string, string>() // item id -> its last logged look, so a redraw logs only a change
 
-// The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env) and
-// no worker claim is set. Any other session draws no card and reads no queue.
+// The data dir, only in a master session: ONSCOPE_MASTER names it (master-settings.json env), the session runs in
+// ONSCOPE_CWD (a master start is refused anywhere else) and no worker claim is set. Any other session draws no card
+// and reads no queue. The folder matters: a background session the master's environment reached (Claude Code's
+// background service started with it, #465) inherits both variables, but runs in its own worktree.
 // It rests only on the env, fixed for the session, so it is worked out once per module copy and again after a
 // session.start: each env read is an engine call, and a poll tick used to make 7 of them (#411).
 let masterAt: Promise<string | undefined> | undefined
@@ -250,7 +252,15 @@ async function masterDataNow($: EngineInterface): Promise<string | undefined> {
   const D = await dataDir($)
   const master = absDir(await $.env.get('ONSCOPE_MASTER'))
   const claim = await $.env.get('ONSCOPE_CLAIM')
-  return D && master === D && !claim ? D : undefined
+  if (!D || master !== D || claim) return undefined
+  // ONSCOPE_CWD is the real folder (master-start.mjs compares realpath(cwd) to it); a root reached through a link
+  // is resolved once. A root below it is the master after a /cd or a worktree move (the root follows both).
+  const home = absDir(await $.env.get('ONSCOPE_CWD'))
+  const root = absDir(await $.session.root())
+  if (!home || !root) return undefined
+  const inside = (p: string | undefined) => !!p && (p === home || p.startsWith(`${home}/`))
+  if (inside(root)) return D
+  return inside(absDir((await $.fs.stat(root, { resolve: true }).catch(() => undefined))?.realPath)) ? D : undefined
 }
 
 // A file the poll reads every second is read and parsed again only when the folder's listing shows its mtime or
@@ -360,7 +370,8 @@ function parseWorkers(text: string): Worker[] | string {
 
 // One `claude agents --json`, claude found on PATH (cmux's shim passes a subcommand straight through). About 3 s
 // on a busy machine (2026-11-03), so 5 s timed out now and then.
-const listAgents = async ($: EngineInterface) => $.process.run(['claude', 'agents', '--json'], { timeoutMs: 15_000 })
+// Without the master's variables too: should a listing ever start the background service, it starts clean (#465).
+const listAgents = async ($: EngineInterface) => $.process.run(withoutMaster(['claude', 'agents', '--json']), { timeoutMs: 15_000 })
 // A node script of the plugin. A run that cannot start, with no node on PATH, says what to install, once per load.
 let nodeMissingSaid = false
 const runNode = async ($: EngineInterface, args: string[], timeoutMs: number) => {
@@ -453,15 +464,25 @@ async function processLive($: EngineInterface, session: string, fresh = false): 
 // last; undefined when not found. Not the first: an adopted session that entered its worktree has its transcript moved
 // under the worktree's folder, so its first cwd is the checkout, where `claude --resume` finds no such conversation
 // (master review 9).
+// Read once per transcript and kept while its size and mtime stay (#465): a closed worker's question asks it at every
+// poll, and its transcript (22 MB, measured) does not change. A grep that fails is not kept.
+const cwdRead = new Map<string, { size: number; mtimeMs: number; cwd: string | undefined }>()
 async function sessionCwd($: EngineInterface, session: string): Promise<string | undefined> {
   const D = await masterData($)
   const config = D ? configDir(D) : undefined
   const file = config ? await transcriptById($, config, session) : undefined
   if (!file) return undefined
+  const st = await $.fs.stat(file).catch(() => undefined)
+  const had = st && cwdRead.get(file)
+  if (had && had.size === st.size && had.mtimeMs === st.mtimeMs) return had.cwd
   const r = await $.process.run(['grep', '-o', '"cwd":"[^"]*"', file], { timeoutMs: 3_000 }).catch(() => undefined)
-  if (r?.exitCode !== 0) return undefined
+  // grep exits 1 when no line matches: a transcript that names no folder, kept as such. Exit 1 with output (a
+  // signal), any other code or a cut output is not kept: the next poll reads it again.
+  if (!r || r.isStdoutTruncated || !(r.exitCode === 0 || (r.exitCode === 1 && !r.stdout && !r.stderr))) return undefined
   const cwds = [...r.stdout.matchAll(/"cwd":"([^"]*)"/g)].map(m => m[1]!)
-  return cwds.find(c => transcriptIn(config, session, c) === file) ?? cwds.at(-1)
+  const cwd = cwds.find(c => transcriptIn(config, session, c) === file) ?? cwds.at(-1)
+  if (st) keepAt(cwdRead, file, { size: st.size, mtimeMs: st.mtimeMs, cwd }, 50)
+  return cwd
 }
 
 // Gone: not in GONE_POLLS good listings in a row, and no process runs it.
@@ -995,13 +1016,18 @@ async function sessionPid($: EngineInterface, session: string): Promise<{ pid: n
 // A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
 // 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
 const wakeBackoff = new Map<string, { at: number; misses: number }>()
+// A claude the pane runs to stop or wake a worker runs without the master's variables (withoutMaster): with no
+// background service running, that `claude --resume --bg` starts one, and every background session it starts after
+// would inherit them (#465; worker.mjs's own runs drop them the same way, #401).
+const runBare = ($: EngineInterface, claude: string) => (argv: string[], timeoutMs: number) =>
+  $.process.run(argv[0] === claude ? withoutMaster(argv) : argv, { timeoutMs }).catch(() => undefined)
 function bgTarget($: EngineInterface, session: string, cwd: string | undefined, job: string | undefined): Target {
-  const run = (argv: string[], timeoutMs: number) => $.process.run(argv, { timeoutMs }).catch(() => undefined)
   return {
     send: async (text, stopShell = false) => {
       if (waking.has(session)) return 'busy'
       const claude = await findTool($, 'claude')
       if (!claude) return 'unreached'
+      const run = runBare($, claude)
       waking.add(session)
       try {
         const pause = (ms: number) => new Promise<void>(resolve => {
@@ -2073,7 +2099,7 @@ async function stopBg($: EngineInterface, agent: Agent, tree: string | undefined
   if (now.pid !== agent.pid || stateOf(now) !== 'idle') return `worker ยัง${stateLabel(stateOf(now))}อยู่`
   const claude = await findTool($, 'claude')
   if (!claude) return missingTool('claude')
-  return (await run([claude, 'stop', now.id || agent.sessionId!.slice(0, 8)]))?.exitCode === 0 ? undefined : 'claude stop ไม่สำเร็จ'
+  return (await runBare($, claude)([claude, 'stop', now.id || agent.sessionId!.slice(0, 8)], 15_000))?.exitCode === 0 ? undefined : 'claude stop ไม่สำเร็จ'
 }
 
 // What a worktree still holds that closing its session would strand: uncommitted or unpushed work, or why that
@@ -2649,7 +2675,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       const t = threads.find(t => w.thread && t.id === w.thread)
       if (!t || !finished({ check: checkMark(t.check), status: t.status }) || doneToasted.has(w.name)) continue
       doneToasted.add(w.name)
-      if (doneSeeded) toast($, `✅ onscope: ${w.name} เสร็จแล้ว ตรวจแล้วกด ปิด worker ในกล่องว่างของ master pane`)
+      if (doneSeeded) toast($, `✅ onscope: ${w.name} เสร็จแล้ว master ปิดให้เองเมื่อ PR merge แล้ว`)
     }
     doneSeeded = true
   }

@@ -2589,7 +2589,7 @@ test('--reported stamps the worker and keeps it in the registry', () => {
   assert.equal(start(s, 'refund').code, 0);
   const res = run(s, ['--reported', 'refund']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /stays a worker/);
+  assert.match(res.stdout, /Once its PR is merged, end it: --end refund \(its worktree stays\)/);
   assert.ok(Date.parse(workers(s)[0].reported));
   assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);

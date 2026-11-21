@@ -421,6 +421,100 @@ test('a worker session (ONSCOPE_CLAIM set) is never a master, even with ONSCOPE_
   await ui.unmount()
 })
 
+// #465: Claude Code's background service, started by a `claude --bg` run with the master's environment, gave it to every
+// background session after; each read as a master (ONSCOPE_MASTER inherited) and ran the whole poll in its worktree.
+test('a background session that inherited the master\'s variables in its own worktree is no master', async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...closedSession('/work/old') }, { idle: true })
+  w.self.root = '/work/shop-demo-web-workers/worker-3'
+  await $.session.start({ ...START, cwd: w.self.root })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/ไม่ใช่ master/)
+  await missPolls(w)
+  expect(w.listed.filter(p => p.startsWith(QUEUE))).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'grep' || r.includes('agents'))).toEqual([])
+  await ui.unmount()
+})
+
+test('a master whose root moved below ONSCOPE_CWD is the master; a folder that only starts with its name is not', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() }, { idle: true })
+  w.self.root = '/work/master/.claude/worktrees/side'
+  await $.session.start({ ...START, cwd: w.self.root })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/รอคุณ/)
+  await ui.unmount()
+  w.self.root = '/work/master-old'
+  await $.session.start({ ...START, cwd: w.self.root })
+  const other = await $.ui.mount(pane('terminal'))
+  expect(await texts(other)).toMatch(/ไม่ใช่ master/)
+  await other.unmount()
+})
+
+test('a master whose root is a link to ONSCOPE_CWD is the master', async ($, on) => {
+  const w = world(on, { ...request(), ...workers() }, { idle: true })
+  w.self.root = '/links/master'
+  w.self.links['/links/master'] = '/work/master'
+  await $.session.start({ ...START, cwd: w.self.root })
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toMatch(/ไม่ใช่ master/)
+  expect(await texts(ui)).toMatch(/รอคุณ/)
+  await ui.unmount()
+})
+
+test('the pane wakes and stops a worker without the master\'s variables, so a background service it starts has none', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking('ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? [คลิปเดิม | ถ่ายใหม่]') }, { idle: true, env: { ...MASTER_ENV, CMUX_SOCKET_PATH: '/tmp/cmux.sock', CLAUDECODE: '1' } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(woke(w)).toEqual(['ถ่ายใหม่'])
+  expect(w.claudeEnvs.some(c => c.argv[1] === 'agents')).toBe(true)
+  const wakes = w.claudeEnvs.filter(c => c.argv[1] === '--resume' || c.argv[1] === 'stop' || c.argv[1] === 'agents')
+  expect(wakes.filter(c => c.argv[1] !== 'agents').map(c => c.argv[1])).toEqual(['stop', '--resume'])
+  for (const c of wakes) {
+    expect(Object.keys(c.env).filter(k => /^(ONSCOPE_|CMUX_|CLAUDECODE$)/.test(k))).toEqual([])
+    expect(c.env.PATH).toBe('/usr/local/bin') // the rest of the environment is kept
+  }
+  await ui.unmount()
+})
+
+// #465: a closed worker's question asked processLive at every poll, and each one grepped its whole transcript (22 MB).
+test('a closed session\'s folder is read from its transcript once across polls, again only when the file changes', async ($, on) => {
+  const files = closedSession('/work/old')
+  const w = world(on, files, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await missPolls(w, 12)
+  const greps = () => w.runs.filter(r => r[0] === 'grep').length
+  expect(greps()).toBe(1)
+  const t = `${CONFIG}/projects/-work-old/sess-gone.jsonl`
+  files[t] = { text: `${(files[t] as { text: string }).text}{"type":"user","cwd":"/work/old"}\n`, mtimeMs: NOW + 1 }
+  await missPolls(w, 3)
+  expect(greps()).toBe(2)
+  await ui.unmount()
+})
+
+test('a closed session\'s transcript that names no folder is grepped once, not at every poll', async ($, on) => {
+  const files = closedSession('/work/old')
+  files[`${CONFIG}/projects/-work-old/sess-gone.jsonl`] = { text: '{"type":"user"}\n', mtimeMs: NOW - 60_000 }
+  const w = world(on, files, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await missPolls(w, 12)
+  expect(w.runs.filter(r => r[0] === 'grep').length).toBe(1)
+  await ui.unmount()
+})
+
+test('a grep killed by a signal is not kept: the next poll reads the transcript again', async ($, on) => {
+  const files = closedSession('/work/old')
+  const t = `${CONFIG}/projects/-work-old/sess-gone.jsonl`
+  files[t] = { ...(files[t] as { text: string; mtimeMs: number }), grepKilled: true }
+  const w = world(on, files, { idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await missPolls(w, 12)
+  expect(w.runs.filter(r => r[0] === 'grep').length).toBeGreaterThan(1)
+  await ui.unmount()
+})
+
 test('the waiting block and the rows carry the Thai labels of master-pane.md', async ($, on) => {
   world(on, { ...request(), ...workers(), ...threads() })
   await $.session.start(START)

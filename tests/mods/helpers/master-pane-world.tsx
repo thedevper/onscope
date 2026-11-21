@@ -5,6 +5,7 @@ import { mock, test as kitTest } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { WALL_BASE_MS } from './wall'
+import { MASTER_VAR, WITHOUT_MASTER } from '../../../scripts/lib/wake.mjs'
 import realEvents from '../../fixtures/real/pane-events'
 import realPeer from '../../fixtures/real/peer-message'
 import realLimit from '../../fixtures/real/usage-limit'
@@ -18,7 +19,7 @@ export const QUEUE = `${DATA}/queue`
 export const NOW = new Date(2026, 10, 1, 10, 15).getTime()
 export const NONCE = '0123456789abcdef0123456789abcdef'
 export const CLONE = '/work/shop-demo-api-workers/worker-2'
-export const MASTER_ENV = { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA, PATH: '/usr/local/bin' }
+export const MASTER_ENV = { CLAUDE_CONFIG_DIR: CONFIG, ONSCOPE_MASTER: DATA, ONSCOPE_CWD: '/work/master', PATH: '/usr/local/bin' }
 const PANE = 'onscope-master'
 
 // Each mocked second runs a master-pane poll (about 0.7 ms here, several times that on a loaded CI runner), so what a
@@ -51,7 +52,8 @@ export function test(name: string, ...rest: readonly [body: TestBody] | readonly
   })
 }
 
-type Files = Record<string, { text: string; mtimeMs: number } | { unreadable: true; mtimeMs: number }>
+// grepKilled: a grep on this file is killed by a signal, which the engine reports as exit 1 with what it printed so far.
+type Files = Record<string, { text: string; mtimeMs: number; grepKilled?: true } | { unreadable: true; mtimeMs: number }>
 
 export const request = (o: Partial<Record<string, unknown>> = {}, stem = '1793471160963-31327') => ({
   [`${QUEUE}/${stem}.json`]: {
@@ -152,8 +154,11 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   }
   const clock = { ...kitClock, advance: spend(kitClock.advance), set: spend(kitClock.set) }
   on('env.get', (_, e) => ({ value: env[e.name] }))
-  const self = { id: 'sess-master' } // this master's session id; a test moves it as /clear or /resume does
+  // this master's session id (a test moves it as /clear or /resume does) and the folder it runs in
+  // links: a folder the session's root may name through a link, and where it lands
+  const self = { id: 'sess-master', root: '/work/master', links: {} as Record<string, string> }
   on('session.id', () => ({ value: self.id }))
+  on('session.root', () => ({ value: self.root }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => e)
@@ -225,6 +230,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   on('fs.stat', async (_, e) => {
     stats.push(e.path)
     await live.onStat?.(e.path)
+    if (e.path in self.links) return { value: { kind: 'dir', size: 0, mtimeMs: NOW, isLink: true, realPath: self.links[e.path] } } as never
     const f = files[e.path]
     // A running worker's transcript (live.transcript): its size in bytes, for the offset an answer is read from.
     if (!f && /\/projects\/[^/]+\/[^/]+\.jsonl$/.test(e.path) && live.transcript !== undefined) return { value: { kind: 'file', size: bytes(live.transcript).length, mtimeMs: NOW, isLink: false } } as never
@@ -250,7 +256,13 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     if (!seen.size && e.path !== QUEUE) throw new Error(`ENOENT ${e.path}`) // the broker keeps its queue folder
     return { value: [...seen.values()] }
   })
-  on('process.run', (_, e): never => {
+  // Each claude the pane runs, with the environment it starts with: the session's, less the master's variables when
+  // the run goes through withoutMaster (`/bin/sh -c <WITHOUT_MASTER> sh <argv…>`, unwrapped here to its command).
+  const claudeEnvs: { argv: string[]; env: Record<string, string> }[] = []
+  on('process.run', (_, raw): never => {
+    const bare = raw.argv[0] === '/bin/sh' && raw.argv[1] === '-c' && raw.argv[2] === WITHOUT_MASTER && raw.argv[3] === 'sh'
+    const e = bare ? { ...raw, argv: raw.argv.slice(4) } : raw
+    if (/(^|\/)claude$/.test(e.argv[0] ?? '')) claudeEnvs.push({ argv: [...e.argv], env: Object.fromEntries(Object.entries(env).filter(([k]) => !bare || !MASTER_VAR.test(k))) })
     runs.push([...e.argv])
     if (live.missing.has(e.argv[0] ?? '')) throw new Error(`spawn ${e.argv[0]} ENOENT`)
     if (e.argv[0] === '/bin/link') {
@@ -311,6 +323,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
       // -m 1: the first match only; else every one, a line each.
       const all = f && 'text' in f ? [...f.text.matchAll(/"cwd":"[^"]*"/g)].map(m => m[0]) : []
       const out = e.argv.includes('-m') ? all.slice(0, 1) : all
+      if (f && 'grepKilled' in f) return { value: { exitCode: 1, stdout: `${out.join('\n')}\n`, stderr: '' } } as never
       return { value: out.length ? { exitCode: 0, stdout: `${out.join('\n')}\n`, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
     }
     if (e.argv[0] === '/bin/dd') {
@@ -363,7 +376,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, handed, copies, fillModes, live, self, invalidates: () => invalidates }
+  return { claudeEnvs, delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, handed, copies, fillModes, live, self, invalidates: () => invalidates }
 }
 
 // The answers that reached a background worker: each wake's text, in order.
