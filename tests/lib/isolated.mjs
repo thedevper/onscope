@@ -2,7 +2,7 @@
 // file against the one mod it tests: tests/mods/helpers/roots.mjs) under the
 // isolation in isolation.mjs, the same one the --import preload gives npm run test:node and single-file runs.
 // Test files named as arguments run alone, in place of the suite (node tests/lib/isolated.mjs tests/x.test.mjs).
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { constants } from 'node:os';
 import { resolve } from 'node:path';
@@ -40,16 +40,31 @@ const group = (pid, sig) => {
     // the group is gone already
   }
 };
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) {
-  process.on(sig, () => {
-    if (!stopped) process.stderr.write(`\nnpm test: ${sig} received, stopping the suite\n`);
-    stopped ||= 128 + constants.signals[sig];
-    if (!child) return;
-    const { pid } = child;
-    group(pid, sig);
-    setTimeout(() => group(pid, 'SIGKILL'), 5000).unref();
-  });
-}
+const stop = (sig, why) => {
+  if (!stopped) process.stderr.write(`\nnpm test: ${why}, stopping the suite\n`);
+  stopped ||= 128 + constants.signals[sig];
+  if (!child) return;
+  const { pid } = child;
+  group(pid, sig);
+  setTimeout(() => group(pid, 'SIGKILL'), 5000).unref();
+};
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) process.on(sig, () => stop(sig, `${sig} received`));
+// #488: a test file whose process never ended (a check it started was left running) once held two runs, and their
+// heavy-check slots, for 40+ minutes. A run still going after the limit (a whole suite takes ~7 min) is stopped as on a
+// SIGTERM, so it fails and frees its slot, and names the test files still running then (node --test's own process aside).
+// ONSCOPE_TEST_RUN_LIMIT_S sets the limit in seconds.
+const asked = process.env.ONSCOPE_TEST_RUN_LIMIT_S;
+const fits = Number(asked) >= 1 && Number(asked) <= 2147483; // setTimeout fires at once past 2^31-1 ms
+const limit = fits ? Number(asked) : 30 * 60;
+if (asked !== undefined && !fits) process.stderr.write(`npm test: ONSCOPE_TEST_RUN_LIMIT_S=${JSON.stringify(asked)} ignored (not a number of seconds from 1 to 2147483); the run limit is ${limit} s\n`);
+const running = () => {
+  const ps = child && spawnSync('ps', ['-A', '-ww', '-o', 'pgid=,command='], { encoding: 'utf8' });
+  if (!ps || ps.status !== 0) return `unknown (${ps ? ps.stderr.trim() || `ps exited ${ps.status}` : 'no step running'})`;
+  const names = ps.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter(([pgid, ...cmd]) => Number(pgid) === child.pid && !cmd.includes('--test'));
+  const tests = [...new Set(names.flatMap(([, ...cmd]) => cmd.filter((a) => a.endsWith('.test.mjs'))))];
+  return tests.join(', ') || 'none found (the step itself is stuck)';
+};
+setTimeout(() => stop('SIGTERM', `still running after the ${limit} s run limit; test files still running: ${running()}`), limit * 1000).unref();
 
 let code = 0;
 for (const [cmd, args] of steps) {

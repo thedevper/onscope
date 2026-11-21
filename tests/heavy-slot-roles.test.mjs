@@ -4,13 +4,22 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { readStarts } from '../scripts/lib/sessions.mjs';
-import { ROOT, tempDir } from './helpers.mjs';
+import { endChild, ROOT, tempDir } from './helpers.mjs';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// A test that never settles fails at its timeout instead of holding the suite (#488). Its first after hook ends the
+// processes it started (t.kids), so they are gone before any of its temp dirs is removed.
+const test = (name, fn) =>
+  nodeTest(name, { timeout: 60_000 }, (t) => {
+    t.kids = [];
+    t.after(() => Promise.all(t.kids.map(endChild)));
+    return fn(t);
+  });
+
 async function until(fn, what, ms = 20000) {
-  for (const end = Date.now() + ms; Date.now() < end; await wait(25)) if (fn()) return;
+  for (const deadline = Date.now() + ms; Date.now() < deadline; await wait(25)) if (fn()) return;
   assert.fail(`timed out waiting for: ${what}`);
 }
 
@@ -39,7 +48,7 @@ const webRepo = () => repo({ 'package.json': JSON.stringify({ scripts: { test: '
 function fullMachine(t) {
   const home = tempDir('onscope-slot-roles-home-');
   const holder = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
-  t.after(() => holder.exitCode === null && holder.signalCode === null && holder.kill('SIGKILL'));
+  t.kids.push(holder);
   const file = join(home, '.claude', 'onscope', 'heavy-slots.json');
   mkdirSync(dirname(file), { recursive: true });
   const start = readStarts([holder.pid]).get(holder.pid);
@@ -55,7 +64,7 @@ function start(t, script, args, cwd, bin, home, extra = {}) {
   k.stdout.on('data', (d) => (k.out += d));
   k.stderr.on('data', (d) => (k.err += d));
   k.done = new Promise((r) => k.on('exit', r));
-  t.after(() => k.exitCode === null && k.signalCode === null && k.kill('SIGKILL'));
+  t.kids.push(k);
   return k;
 }
 

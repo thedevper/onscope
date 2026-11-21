@@ -2,19 +2,25 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test as nodeTest } from 'node:test';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
-import { ROOT, tempDir } from './helpers.mjs';
+import { endChild, ROOT, tempDir } from './helpers.mjs';
 
 const LIB = join(ROOT, 'scripts/lib/heavy-slot.mjs');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+// A test that never settles fails at its timeout instead of holding the suite (#488).
+const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
+
+// #488: a test's checks end, and are seen to end, before its temp dir is removed. A live check rewrites
+// heavy-slots.json there, so the removal failed (ENOTEMPTY), and a failed after hook skipped the hooks after it: the
+// check was never killed and kept this file's process, and the suite's heavy-check slot, alive for 40+ minutes.
 
 // Each test has its own config dir, so its slots are its own and never the machine's.
 function machine(t) {
+  const kids = [];
+  t.after(() => Promise.all(kids.map(endChild))); // before tempDir()'s hook, so it runs first
   const config = join(tempDir(), 'config');
   const env = { PATH: process.env.PATH, HOME: join(config, '..'), CLAUDE_CONFIG_DIR: config };
-  const kids = [];
-  t.after(() => kids.forEach((k) => k.exitCode === null && k.signalCode === null && k.kill('SIGKILL')));
   // A check that takes a slot, prints "held" once it has one and holds it until it is sent "release" (or killed).
   const check = (label, extra = {}) => {
     const code = `const m = await import(${JSON.stringify(LIB)});
@@ -42,7 +48,7 @@ process.stdin.on('data', () => { release(); console.log('released'); process.exi
 const liveEntry = (id, extra = {}) => ({ id, pid: process.pid, start: readStarts([process.pid]).get(process.pid), label: id, cwd: `/w/${id}`, since: new Date().toISOString(), ...extra });
 
 async function until(fn, what, ms = 20000) {
-  for (const end = Date.now() + ms; Date.now() < end; await wait(25)) if (fn()) return;
+  for (const deadline = Date.now() + ms; Date.now() < deadline; await wait(25)) if (fn()) return;
   assert.fail(`timed out waiting for: ${what}`);
 }
 const held = (k) => /held/.test(k.out);

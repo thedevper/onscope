@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
-import { ROOT, tempDir } from './helpers.mjs';
+import { endChild, ROOT, tempDir } from './helpers.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
 // like a master (its own HOME, config dir and ONSCOPE_*). The file reports the env it saw and may write a data folder.
@@ -73,6 +74,8 @@ for (const [shape, env] of [['an inherited env', ''], ['a clean env with a temp 
 // that run leaves nothing behind, so its non-zero exit (130) can only come from the stop itself.
 for (const [sig, detached] of [['SIGTERM', true], ['SIGINT', false]]) {
   test(`a ${sig} to the npm test runner stops the whole suite, runs finish() and exits non-zero`, async (t) => {
+    let runner;
+    t.after(() => runner && endChild(runner, { signal: 'SIGTERM' })); // before tempDir()'s hook: the runner's HOME is that dir
     const dir = tempDir();
     const ready = join(dir, 'ready.json');
     const file = join(dir, 'slow.test.mjs');
@@ -88,8 +91,7 @@ test('slow', async () => {
 `);
     // TMPDIR keeps the inner run's HOME inside this run's, so this run's own leftover check sees what it leaves.
     const env = { PATH: process.env.PATH, HOME: dir, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) };
-    const runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    t.after(() => runner.exitCode === null && runner.signalCode === null && runner.kill('SIGTERM'));
+    runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     runner.stdout.on('data', (d) => (out += d));
     runner.stderr.on('data', (d) => (out += d));
@@ -129,6 +131,49 @@ test('slow', async () => {
   });
 }
 
+// #488: a test file whose process never ends (its test passed, but a child it started still runs on its pipes) once held
+// two runs, and their heavy-check slots, for 40+ minutes. Past the run limit the runner stops it as on a SIGTERM.
+test('a run still going past its run limit (a test file that never ends) is stopped, names the file, fails and leaves nothing', { timeout: 60_000 }, async (t) => {
+  let runner;
+  t.after(() => runner && endChild(runner, { signal: 'SIGTERM' })); // before tempDir()'s hook: the runner's HOME is that dir
+  const dir = tempDir();
+  const file = join(dir, 'stuck.test.mjs');
+  const mark = `stuck-488-${process.pid}-${Date.now()}`;
+  writeFileSync(file, `import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+test('passes, but leaves a check running', () => {
+  spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ${JSON.stringify(mark)}], { stdio: 'pipe' });
+});
+`);
+  const env = { PATH: process.env.PATH, HOME: dir, ONSCOPE_TEST_RUN_LIMIT_S: '3', ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) };
+  runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  runner.stdout.on('data', (d) => (out += d));
+  runner.stderr.on('data', (d) => (out += d));
+  const t0 = Date.now();
+  const [code] = await once(runner, 'exit');
+  assert.ok(Date.now() - t0 < 30000, `the run limit ended it (took ${Date.now() - t0} ms)`);
+  assert.equal(code, 143, `stopped as on a SIGTERM, got ${code}:\n${out}`);
+  assert.match(out, /npm test: still running after the 3 s run limit; test files still running: \S*\/stuck\.test\.mjs, stopping the suite/);
+  const left = () => {
+    const ps = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,command='], { encoding: 'utf8' });
+    assert.equal(ps.status, 0, ps.stderr);
+    return ps.stdout.split('\n').filter((l) => l.includes(mark));
+  };
+  for (let i = 0; i < 30 && left().length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(left(), [], 'the stuck check was ended');
+});
+
+test('a run limit that is not 1..2147483 seconds is ignored, and the run says so', () => {
+  const file = join(tempDir(), 'quick.test.mjs');
+  writeFileSync(file, "import { test } from 'node:test';\ntest('quick', () => {});\n");
+  for (const bad of ['abc', '0', '3000000']) {
+    const r = spawnSync(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env: { PATH: process.env.PATH, HOME: join(file, '..'), ONSCOPE_TEST_RUN_LIMIT_S: bad, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, new RegExp(`ONSCOPE_TEST_RUN_LIMIT_S="${bad}" ignored \\(not a number of seconds from 1 to 2147483\\); the run limit is 1800 s`));
+  }
+});
+
 test('a run that ends its children passes the leftover check', () => {
   const r = runOne(`process.getBuiltinModule('node:child_process').spawnSync(process.execPath, ['-e', '0']);`);
   assert.equal(r.code, 0, r.out);
@@ -139,20 +184,21 @@ test('a run that ends its children passes the leftover check', () => {
 // nothing: no throwaway HOME is made while it waits, and a SIGTERM then ends it at once.
 test('npm test waits for a heavy-check slot when they are all held, saying so; a file run does not wait', async (t) => {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  let runner;
+  // Before tempDir()'s hook: the runner's HOME is that dir. SIGTERM, not SIGKILL: a runner that wrongly started the
+  // suite stops all of it on SIGTERM (#472).
+  t.after(() => Promise.all([endChild(holder), runner && endChild(runner, { signal: 'SIGTERM' })]));
   const home = tempDir();
   const config = join(home, 'config');
   const tmp = join(home, 'tmp');
   mkdirSync(join(config, 'onscope'), { recursive: true });
   mkdirSync(tmp);
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  t.after(() => holder.kill('SIGKILL'));
   for (let end = Date.now() + 5000; !readStarts([holder.pid]).get(holder.pid) && Date.now() < end; ) await wait(25);
   const entry = { id: 'h', pid: holder.pid, start: readStarts([holder.pid]).get(holder.pid), label: 'build', cwd: '/w/app', since: new Date().toISOString() };
   writeFileSync(join(config, 'onscope', 'heavy-slots.json'), JSON.stringify({ limit: 1, holders: [entry], waiting: [] }));
   const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: tmp };
-  const runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  // SIGTERM, not SIGKILL: a runner that wrongly started the suite stops all of it on SIGTERM (#472).
-  t.after(() => runner.exitCode === null && runner.signalCode === null && runner.kill('SIGTERM'));
+  runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   runner.stdout.on('data', (d) => (out += d));
   runner.stderr.on('data', (d) => (out += d));

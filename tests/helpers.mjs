@@ -1,5 +1,6 @@
 // Test helpers: run a script as a subprocess with a clean environment that points only at temp dirs.
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +24,8 @@ for (const name of (() => { try { return readdirSync(tmpdir()); } catch { return
 // so a full run leaves nothing behind; some tests copy the node binary into theirs. A remove that fails names the test
 // and what was left in the error itself: rmSync's retries only retry the rmdir, so one file a leftover process writes
 // mid-remove fails it (ENOTEMPTY), and a filtered or cut log once kept only failureType, not the test (2026-11-08).
+// The failure fails the file (exit code 1) and is not thrown: a thrown after hook skips the test's hooks after it, and
+// one skipped hook was the one that killed the leftover process, which then kept the file alive for 40+ minutes (#488).
 export function tempDir(prefix = 'onscope-test-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   after((t) => {
@@ -35,10 +38,25 @@ export function tempDir(prefix = 'onscope-test-') {
       } catch (e) {
         left = `unreadable (${e.code})`;
       }
-      throw new Error(`temp dir cleanup failed after test "${t?.name}" in ${process.argv[1]}: ${err.code}; left: ${left}`, { cause: err });
+      const msg = `temp dir cleanup failed after test "${t?.name}" in ${process.argv[1]}: ${err.code}; left: ${left}`;
+      // A diagnostic shows under its test in the spec report; a file-level hook has none, so stderr.
+      if (t?.diagnostic) t.diagnostic(msg);
+      else process.stderr.write(`${msg}\n`);
+      process.exitCode = 1;
     }
   });
   return dir;
+}
+
+// Ends a child a test started and waits for it to exit, at most 5 s: after hooks get no test timeout, and a child
+// whose spawn failed (no pid) never emits 'exit', and on Node 22.23 its kill() never returns, blocking the file (#488).
+// A runner gets SIGTERM, so it stops its own children too.
+export async function endChild(k, { signal = 'SIGKILL' } = {}) {
+  if (!k.pid || k.exitCode !== null || k.signalCode !== null) return;
+  k.kill(signal);
+  let timer;
+  await Promise.race([once(k, 'exit'), new Promise((r) => (timer = setTimeout(r, 5000)))]);
+  clearTimeout(timer);
 }
 
 // env holds only PATH plus what the test passes, so the real HOME and CLAUDE_CONFIG_DIR never leak in.
