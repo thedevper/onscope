@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
+import { DEFAULT_LIMIT } from '../scripts/lib/heavy-slot.mjs';
 import { ROOT } from './helpers.mjs';
 
 // The branch rule lives in the git skill only: a copy in the brief drifted once (it accepted fix/a.b).
@@ -95,4 +99,32 @@ test('the brief names the role skill to load first from the repo and the files t
   assert.match(line, /Name each skill you invoked, or why none applied, in your report/);
   assert.match(skill, /pick `--role` by the files the task owns as well as by the repo, by the list in the brief's "Skills to load first" line/);
   assert.match(skill, /for a web frontend PR start a `--role qa-web` worker/);
+});
+
+// #481: a worker tells a check waiting for a heavy-check slot from a hung one by the line it prints; the brief's default
+// and that line's start must be what takeSlot really uses and prints (a waiter behind this process's own holder).
+test('the brief names the heavy-check slot default and the wait line takeSlot prints', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  assert.match(brief, new RegExp(`at most ${DEFAULT_LIMIT} at once on the whole machine by default`));
+  const config = mkdtempSync(join(tmpdir(), 'brief-slot-'));
+  try {
+    const lib = pathToFileURL(join(ROOT, 'scripts', 'lib', 'heavy-slot.mjs')).href;
+    const code = `import { takeSlot } from ${JSON.stringify(lib)};
+const lines = []; const say = (l) => lines.push(l);
+const first = await takeSlot({ label: 'a', say, pollMs: 50 });
+delete process.env.ONSCOPE_HEAVY_SLOT_HELD; // else the next take runs as a check nested in this slot and never waits
+const next = takeSlot({ label: 'npm test', say, pollMs: 50 });
+await new Promise((r) => setTimeout(r, 300)); first(); (await next)();
+console.log(JSON.stringify(lines));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      encoding: 'utf8', timeout: 30000,
+      env: { PATH: process.env.PATH, HOME: config, CLAUDE_CONFIG_DIR: config, ONSCOPE_HEAVY_SLOTS: '1' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const [wait] = JSON.parse(r.stdout);
+    assert.ok(wait.startsWith('heavy-check slots: '), wait);
+    assert.ok(brief.includes('a `heavy-check slots: …` line'));
+  } finally {
+    rmSync(config, { recursive: true, force: true });
+  }
 });
