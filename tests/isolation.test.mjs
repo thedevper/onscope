@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { alive } from '../scripts/lib/sessions.mjs';
+import { alive, readStarts } from '../scripts/lib/sessions.mjs';
 import { ROOT, tempDir } from './helpers.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
@@ -132,4 +132,40 @@ test('slow', async () => {
 test('a run that ends its children passes the leftover check', () => {
   const r = runOne(`process.getBuiltinModule('node:child_process').spawnSync(process.execPath, ['-e', '0']);`);
   assert.equal(r.code, 0, r.out);
+});
+
+// #481: the whole suite waits for a machine-wide heavy-check slot; a run of named files does not. The slots are full
+// (limit 1, held by a live process that started at its recorded time), so the full run must say it waits and start
+// nothing: no throwaway HOME is made while it waits, and a SIGTERM then ends it at once.
+test('npm test waits for a heavy-check slot when they are all held, saying so; a file run does not wait', async (t) => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const home = tempDir();
+  const config = join(home, 'config');
+  const tmp = join(home, 'tmp');
+  mkdirSync(join(config, 'onscope'), { recursive: true });
+  mkdirSync(tmp);
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => holder.kill('SIGKILL'));
+  for (let end = Date.now() + 5000; !readStarts([holder.pid]).get(holder.pid) && Date.now() < end; ) await wait(25);
+  const entry = { id: 'h', pid: holder.pid, start: readStarts([holder.pid]).get(holder.pid), label: 'build', cwd: '/w/app', since: new Date().toISOString() };
+  writeFileSync(join(config, 'onscope', 'heavy-slots.json'), JSON.stringify({ limit: 1, holders: [entry], waiting: [] }));
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, TMPDIR: tmp };
+  const runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  // SIGTERM, not SIGKILL: a runner that wrongly started the suite stops all of it on SIGTERM (#472).
+  t.after(() => runner.exitCode === null && runner.signalCode === null && runner.kill('SIGTERM'));
+  let out = '';
+  runner.stdout.on('data', (d) => (out += d));
+  runner.stderr.on('data', (d) => (out += d));
+  const exited = new Promise((r) => runner.on('exit', (code, signal) => r({ code, signal })));
+  for (let end = Date.now() + 20000; !/npm test waits/.test(out) && Date.now() < end; ) await wait(25);
+  assert.match(out, new RegExp(`heavy-check slots: 1 of 1 in use \\(pid ${holder.pid} build in /w/app, 0 min\\); 0 ahead of you; npm test waits`));
+  await wait(500);
+  assert.deepEqual(readdirSync(tmp), [], 'nothing started while it waits');
+  runner.kill('SIGTERM');
+  assert.equal((await exited).signal, 'SIGTERM');
+  const file = join(tempDir(), 'one.test.mjs');
+  writeFileSync(file, "import { test } from 'node:test';\ntest('one', () => {});\n");
+  const one = spawnSync(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, encoding: 'utf8', timeout: 30000 });
+  assert.equal(one.status, 0, one.stdout + one.stderr);
+  assert.doesNotMatch(one.stderr, /waits/);
 });

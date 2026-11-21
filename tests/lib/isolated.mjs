@@ -7,13 +7,18 @@ import { once } from 'node:events';
 import { constants } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { takeSlot } from '../../scripts/lib/heavy-slot.mjs';
 import { isolate } from './isolation.mjs';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
-const { env, finish } = isolate();
 // A flag (npm test -- --test-name-pattern=x) goes to node --test; a file argument replaces the suite.
 const flags = process.argv.slice(2).filter((a) => a.startsWith('-'));
 const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) => resolve(f));
+// #481: the whole suite is a heavy check, so it waits for a machine-wide slot (scripts/lib/heavy-slot.mjs); a run of
+// named files does not. Taken before isolate() (the slots live in the real onscope data folder, not the throwaway one)
+// and before the stop handlers below, so a signal while it waits ends this runner at once, holding nothing.
+if (!files.length) process.on('exit', await takeSlot({ label: 'npm test', cwd: ROOT }));
+const { env, finish } = isolate();
 
 // spec, not TAP (node's default when piped): it lists each failing test by name and file:line after the totals, so a
 // cut log (`| tail`) still names it. A TAP run once lost the name of its one failure that way (2026-11-08).

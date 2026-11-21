@@ -45,7 +45,9 @@ export function isolate() {
   const tmp = join(home, 'tmp');
   mkdirSync(tmp);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ONSCOPE_')));
-  Object.assign(env, { HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_MASTER: sentinels[0].data, ONSCOPE_CWD: desk, [MARK]: home, TMPDIR: tmp });
+  // ONSCOPE_HEAVY_SLOTS 0: a check a test starts (a role check, a nested suite) takes no heavy-check slot, so it never
+  // waits behind the run's own slot or writes a slot file into this throwaway data folder (#481).
+  Object.assign(env, { HOME: home, CLAUDE_CONFIG_DIR: config, ONSCOPE_MASTER: sentinels[0].data, ONSCOPE_CWD: desk, ONSCOPE_HEAVY_SLOTS: '0', [MARK]: home, TMPDIR: tmp });
 
   // Checks the sentinels and the leftover processes, removes the throwaway HOME and returns the run's exit code (1 when
   // a test wrote a data folder or left a process running).

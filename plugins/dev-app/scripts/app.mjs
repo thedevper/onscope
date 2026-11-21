@@ -14,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 // A verbatim copy of qa-web's reader (a test keeps the two equal): dev-app must work without qa-web installed.
 import { parseBug } from './lib/formats.mjs';
+import { takeSlot } from './lib/slot.mjs';
 
 const TAIL = 30;
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -221,8 +222,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   }
   const root = resolve(o.root ?? process.cwd());
   const minutes = Number(o.timeout ?? 20);
-  if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) check(root, minutes);
-  else if (positionals[0] === 'bugs') bugs(root, o.dir ?? 'qa/bugs');
+  if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) {
+    await takeSlot('dev-app check', root);
+    check(root, minutes);
+  } else if (positionals[0] === 'bugs') bugs(root, o.dir ?? 'qa/bugs');
   else {
     process.stderr.write(USAGE);
     process.exitCode = 64;

@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { takeSlot } from './lib/slot.mjs';
 
 const print = (v) => process.stdout.write(JSON.stringify(v, null, 2) + '\n');
 
@@ -337,6 +338,8 @@ if (isMain) {
       const root = resolve(opt.root ?? process.cwd());
       if (!statSync(root).isDirectory()) throw new Error(`${root} is not a folder`);
       if (opt.base && !opt.changed) throw new Error('--base goes with --changed');
+      // Only --trusted builds images and inits Terraform providers: the heavy run. The linters alone are light.
+      if (opt.trusted) await takeSlot('dev-ops check', root);
       const s = { root: relative(process.cwd(), root) || '.', ...check(root, { trusted: opt.trusted, changed: opt.changed ? opt.base ?? defaultBase(root) : undefined }) };
       print(s);
       process.exit(s.failed ? 1 : 0);

@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { takeSlot } from './lib/slot.mjs';
 
 const TAIL = 30;
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -504,8 +505,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   if (rollback === null) {
     process.stderr.write(`--rollback ${o.rollback}: name a folder inside the root (${root}), not the root itself\n`);
     process.exitCode = 64;
-  } else if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) check(root, minutes, o.base, rollback);
-  else if (positionals[0] === 'migrations') {
+  } else if (positionals[0] === 'check' && Number.isFinite(minutes) && minutes > 0) {
+    await takeSlot('dev-backend check', root);
+    check(root, minutes, o.base, rollback);
+  } else if (positionals[0] === 'migrations') {
     const m = migrations(root, o.base, o.all, rollback);
     done(m.problems.length ? 1 : 0, { ok: !m.problems.length, ...m });
   } else {
