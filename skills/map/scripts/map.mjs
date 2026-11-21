@@ -396,8 +396,8 @@ const cmds = {
     console.log(`${ids.size} item(s) ${o.yes ? 'saved' : 'dropped'}`);
   },
 
-  // Parked idea: rodu when this folder has a rodu workspace, else .onscope/parked.md in the repo,
-  // else the domain's parked.md.
+  // Parked idea: an explicit --domain writes the domain's parked.md (#480: in a worktree the repo's file went with
+  // it); without one, rodu when this folder has a rodu workspace, else .onscope/parked.md in the repo.
   park() {
     const idea = val(pos[0], 'idea');
     if (o.thread && !o.domain) fail('--thread needs --domain');
@@ -408,24 +408,24 @@ const cmds = {
     // RODU_DIR counts only when it holds cwd and sits below HOME.
     const rd = process.env.RODU_DIR && S.real(process.env.RODU_DIR);
     const inRodu = rd && !S.atOrAboveHome(rd) && (S.real(cwd) === rd || S.real(cwd).startsWith(rd + sep));
-    const rodu = (inRodu || up(cwd, '.rodu')) && roduOnPath();
-    const repo = gitTop(cwd);
+    const rodu = !o.domain && (inRodu || up(cwd, '.rodu')) && roduOnPath();
+    const repo = !o.domain && gitTop(cwd);
     const file = rodu ? null : repo ? join(repo, '.onscope', 'parked.md') : join(S.domainDir(domain(o.domain ?? fail('no repo here: name the domain with --domain'))), 'parked.md');
     const line = `- [ ] ${S.stamp().date} ${idea}${o.from ? ` (from: ${val(o.from, 'from')})` : ''}\n`;
     // The thread card first: it checks the domain and thread ownership before anything is written.
+    // --thread needs --domain, so its card is always in the domain's parked.md.
     if (o.thread) {
-      const where = rodu ? 'rodu' : repo ? '.onscope/parked.md' : 'parked.md';
       pos.splice(0, 2, o.domain, o.thread);
       // Only the card is written: every other thread edit given to park (a --park of its own and a --take too) is
       // dropped and said, never passed on.
       const drop = [...EDITS, 'note', 'take'].filter((k) => o[k] !== undefined);
       if (drop.length) console.log(`park --thread writes only the card; not written: --${drop.join(', --')}`);
-      Object.assign(o, Object.fromEntries(drop.map((k) => [k, undefined])), { park: [`${idea} (card: ${where})`] });
+      Object.assign(o, Object.fromEntries(drop.map((k) => [k, undefined])), { park: [`${idea} (card: parked.md)`] });
       cmds.thread();
     }
     if (rodu) console.log(`rodu is set up here: add the card with: rodu add ${JSON.stringify(idea)}`);
     else {
-      appendPlain(repo ? join(repo, '.onscope') : dirname(file), line);
+      appendPlain(dirname(file), line);
       console.log(`parked in ${file}`);
     }
   },

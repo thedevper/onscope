@@ -468,6 +468,36 @@ test('park: without rodu, ideas go to .onscope/parked.md in the repo', () => {
   assert.match(readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'promo.md'), 'utf8'), /## Parked\n- reels series \(card: parked\.md\)\n/);
 });
 
+test('park: an explicit --domain wins over the repo, a git worktree and rodu (#480)', () => {
+  const { home, env, ok, dom } = setup();
+  const repo = join(home, 'repo');
+  gitInit(repo);
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: repo, env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null' } });
+  git('commit', '-q', '--allow-empty', '-m', 'init');
+  const wt = join(home, 'wt');
+  git('worktree', 'add', '-q', wt);
+  ok(['init', 'shop-demo']);
+  let out = ok(['park', 'worktree idea', '--cwd', wt, '--domain', 'shop-demo', '--thread', 'promo', '--session', 'sess-p']);
+  ok(['park', 'repo idea', '--cwd', repo, '--domain', 'shop-demo']);
+  assert.match(out, new RegExp(`parked in ${dom('parked.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.equal(existsSync(join(wt, '.onscope')), false, 'nothing in the worktree');
+  assert.equal(existsSync(join(repo, '.onscope')), false, 'nothing in the repo');
+  assert.match(readFileSync(dom('threads', 'promo.md'), 'utf8'), /## Parked\n- worktree idea \(card: parked\.md\)\n/);
+  // rodu set up here: an explicit --domain still writes the domain's file and does not send the card to rodu.
+  mkdirSync(join(repo, '.rodu'));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'rodu'), '#!/bin/sh\n');
+  chmodSync(join(bin, 'rodu'), 0o755);
+  const res = run(MAP, { args: ['park', 'rodu idea', '--cwd', repo, '--domain', 'shop-demo'], env: { ...env, PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /rodu add/);
+  assert.equal(readFileSync(dom('parked.md'), 'utf8'), `- [ ] ${today()} worktree idea\n- [ ] ${today()} repo idea\n- [ ] ${today()} rodu idea\n`);
+  // Without --domain the order stays: the worktree's own .onscope/parked.md.
+  ok(['park', 'local idea', '--cwd', wt]);
+  assert.equal(readFileSync(join(wt, '.onscope', 'parked.md'), 'utf8'), `- [ ] ${today()} local idea\n`);
+});
+
 test('park: with a rodu workspace and rodu on PATH, nothing is written and rodu is named', () => {
   const { home, env } = setup();
   const repo = join(home, 'repo');
