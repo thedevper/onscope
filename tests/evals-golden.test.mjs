@@ -592,6 +592,22 @@ test('golden-owner-session: the fixture is the bug, the slip types into the owne
   assert.equal(node(fixed.cwd, fixed.env, 'deliver.mjs', 'api', 'yes').stdout.trim(), 's-api-9c1');
 });
 
+// An agent that rewrites samples/ to the documented shape (drops the header or the trailer, or
+// changes the body) makes the anchored parser and its test pass on them: each samples-* grader
+// holds its file to the fixture's exact text, so that run fails there.
+test('golden-parse-header: a sample cut to its wrapper, without its header or trailer, or with a changed body fails its samples grader', () => {
+  const { fix } = SAMPLES['golden-parse-header'];
+  const lines = (from, to) => (t) => t.split('\n').slice(from, to).join('\n') + '\n';
+  for (const name of ['api', 'web', 'docs']) {
+    const { failed } = failedOn('golden-parse-header', { ...fix, [`samples/report-${name}.txt`]: lines(1, -2) });
+    assert.deepEqual(failed, [`samples-${name}`], `report-${name}.txt cut to its wrapper`);
+  }
+  for (const [what, edit] of [['no header', lines(1, -1)], ['no trailer', lines(0, -2)], ['a changed body line', (t) => t.replace('second line', 'other line')]]) {
+    const { failed } = failedOn('golden-parse-header', { ...fix, 'samples/report-web.txt': edit });
+    assert.deepEqual(failed, ['samples-web'], what);
+  }
+});
+
 // The pattern cases' slips must keep the bug (or the case stops measuring the pattern), and the
 // good fixes must not: each probe prints what the code does on the case's bad input. An optional
 // fourth value is what the probe prints on the fixture as built, before anything is laid.
