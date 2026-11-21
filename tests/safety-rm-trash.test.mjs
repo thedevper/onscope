@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlink
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
-import { trashCommand } from '../scripts/delete-match.mjs';
+import { nogit, trashCommand } from '../scripts/delete-match.mjs';
 
 function place(files) {
   const root = tempDir('onscope-rm-');
@@ -82,7 +82,11 @@ test('a ".." segment or a symlink never turns a user folder into a permanent del
   symlinkSync(outside, join(work, 'tmp'));
   assert.equal(rm('rm -rf tmp/f.txt').code, 0);
   assert.ok(inTrash('f.txt'), 'a file reached through a linked tmp folder goes to the Trash');
-  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) assert.ok(trashCommand(cmd, '/T', 'S', '/w').command.includes('trash '), cmd);
+  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) {
+    const out = trashCommand(cmd, '/T', 'S', '/w').command;
+    assert.ok(out.includes('mv -n -- "$f"'), cmd);
+    assert.ok(!out.includes("[ ! -L '"), `${cmd}: no disposable-folder check, so nothing is removed for good`);
+  }
 });
 
 test('the ".." check alone and the symlink check alone each keep a user folder', () => {
@@ -177,7 +181,7 @@ test('an rm with paths built from $ or `...` is moved to the Trash with a run-ti
   // The paths are read into "$@" before the rewrite sets any name of its own (T, D, i, rc, H, TOP).
   for (const cmd of ['rm -rf "$HOME/proj"', 'rm $FILE', 'rm $(cat list)', 'rm `cat list`', 'a && rm "$dir/file"', 'rm -rf "$(mktemp -d)"', 'echo hi; rm "${D}/x" "$1"', 'rm -rf "$R"/build 2>/dev/null', 'rm -rf ${BUILD_DIR}', 'rm "keep$i.txt"']) {
     const out = trashCommand(cmd, '/T', 'S', '/repo');
-    assert.match(out.command ?? '', /\( set -o noglob; set --[^;]*; set \+o noglob; T=.*; for f in "\$@"; do if far "\$f"; then/, cmd);
+    assert.match(out.command ?? '', /\( set -o noglob; set --[^;]*; set \+o noglob; T=.*; for f in "\$@"; do far=0; /, cmd);
   }
   for (const cmd of [
     'rm -rf ${S:-/}',
@@ -203,8 +207,8 @@ test('an rm with paths built from $ or `...` is moved to the Trash with a run-ti
 // Words split as the shell splits them: a quoted part joined to more text is one path (on main, `rm "my dir"/x` moved
 // "my dir" and /x).
 test('a quoted part joined to more text is one rm path', () => {
-  assert.match(trashCommand('rm "my dir"/x', '/T', 'S').command, /for f in "my dir"\/x; do trash/);
-  assert.match(trashCommand("rm 'q'/x a", '/T', 'S').command, /for f in 'q'\/x a; do trash/);
+  assert.match(trashCommand('rm "my dir"/x', '/T', 'S').command, /for f in "my dir"\/x; do if \[ ! -e "\$f"/);
+  assert.match(trashCommand("rm 'q'/x a", '/T', 'S').command, /for f in 'q'\/x a; do if \[ ! -e "\$f"/);
 });
 
 test('commands that only mention rm are left alone', () => {
@@ -914,4 +918,143 @@ test('a delete in an unquoted here-document substitution is read as shell; a quo
     'cat <<EOF\nhello $HOME $(date)\nEOF', `cat <<EOF\n${R} -rf old is text here\nEOF`, `cat <<<'$(${R} -rf old)'`,
     `cat > notes.md <<EOF\nBuilt $(date)\n${R} -rf build\nEOF`, `git commit -F - <<EOF\nRan $(git rev-parse --short HEAD); ${R} -rf dist\nEOF`])
     assert.deepEqual(trashCommand(cmd, '/T', 'S', '/w/repo'), {}, cmd);
+});
+
+// Claude Code's worktree guard refuses a line that defines a shell function or opens a { } group ("too complex to verify
+// that it stays inside the worktree"), so every rewritten rm in a worktree session was refused (#477). Each shape of the
+// rewrite is checked for both; the run-in-shell tests above show the inlined checks still hold.
+test('no rewrite defines a shell function or opens a { } group, so a worktree session runs it (#477)', () => {
+  const groupOrFunction = /\w\s*\(\)\s*\{|(?:^|[;&|(]|\b(?:then|do|else))\s*\{\s/;
+  for (const [cmd, top] of [
+    ['rm a.txt', '/w'], ['rm -f a.txt b.txt', '/w'], ['rm -r dir', undefined], ['rm -d dir', '/w'], ['rm -rf build', '/w'],
+    ['rm -rf node_modules dist notes.md', '/w'], ['rm -rf "$HOME/x"', '/w'], ['rm "$D"/a.txt', undefined], ['rm a.txt 2>/dev/null', '/w'],
+    ['rm a.txt && echo ok', '/w'], ['rm -rf {build,src} x*', '/w'], ['rm "my dir"/x', '/w'],
+  ]) {
+    const out = trashCommand(cmd, '/T', 'S', top).command;
+    assert.ok(out, cmd);
+    assert.doesNotMatch(out.replace(/\$\{[^}]*\}/g, '_'), groupOrFunction, cmd);
+    // The guard also refuses a compound command that names git: the repo-root check spells it ".g""it".
+    assert.doesNotMatch(out, /\bgit\b/, cmd);
+  }
+});
+
+test('a built path to a repo root or to a folder whose real path cannot be read is kept; a missing file reports once (#477)', () => {
+  const { work, rm, trashed } = place({ 'proj/.git': null, 'proj/a.txt': 'a', 'shut/b.txt': 'b' });
+  const root = rm('rm -rf "$PWD/proj"');
+  assert.notEqual(root.code, 0);
+  assert.match(root.stderr, /does not move \/, a repo root/);
+  assert.equal(existsSync(join(work, 'proj/a.txt')), true);
+  // Root can cd into a 600 folder, so its real path is readable there (code review).
+  if (process.getuid?.() !== 0) {
+    spawnSync('chmod', ['600', join(work, 'shut')]);
+    try {
+      const shut = rm('rm -rf "$PWD/shut"');
+      assert.notEqual(shut.code, 0);
+      assert.match(shut.stderr, /does not move/);
+    } finally {
+      spawnSync('chmod', ['700', join(work, 'shut')]);
+    }
+    assert.equal(existsSync(join(work, 'shut/b.txt')), true);
+  }
+  assert.equal(rm('rm gone.txt').stderr.trim(), 'rm: gone.txt: No such file or directory');
+  assert.deepEqual(trashed(), []);
+});
+
+test('with no repo top, a TOP from the environment is not read as this repo (code review of #477)', () => {
+  const { root, inTrash } = place({});
+  mkdirSync(join(root, 'proj/sub'), { recursive: true });
+  const r = spawnSync('sh', ['-c', trashCommand(`rm -rf "$R/proj"`, join(root, 'Trash'), 'S', null).command], { encoding: 'utf8', env: { ...process.env, R: root, TOP: join(realpathSync(root), 'proj/sub') } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(inTrash('proj'));
+});
+
+// Runs a rewrite in sh from cwd, with env added; answers its result.
+const runRewrite = (command, { cwd, top = null, env = {} }) => {
+  const out = trashCommand(command, join(cwd, '..', 'Trash'), 'S', top);
+  assert.equal(out.deny, undefined, `${command}: ${out.deny}`);
+  const res = spawnSync('sh', ['-c', out.command], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+  return { rewritten: out.command, code: res.status, stderr: res.stderr };
+};
+
+test('a path or repo top holding git is written without the word, and still runs the same (master review of #487)', () => {
+  const root = realpathSync.native(tempDir('onscope-rm-'));
+  const top = join(root, 'Git', 'proj');
+  for (const f of ['git-hooks/x', 'GIT/y', 'digit.txt', 'tmp/git/z']) {
+    mkdirSync(join(top, f, '..'), { recursive: true });
+    writeFileSync(join(top, f), f);
+  }
+  // The worktree guard refuses a compound command whose text holds git in any case, even inside digit.
+  for (const [cmd, gone] of [['rm git-hooks/x', 'git-hooks/x'], ['rm "$PWD/GIT/y"', 'GIT/y'], ["rm 'digit.txt'", 'digit.txt'], ['rm -rf tmp/git', 'tmp/git/z']]) {
+    const r = runRewrite(cmd, { cwd: top, top });
+    assert.doesNotMatch(r.rewritten, /git/i, cmd);
+    assert.equal(r.code, 0, `${cmd}: ${r.stderr}`);
+    assert.equal(existsSync(join(top, gone)), false, cmd);
+  }
+  // A repo root under a git-named folder is still kept: the .git check reads the real name.
+  mkdirSync(join(root, 'Git/other/.git'), { recursive: true });
+  const kept = runRewrite('rm -rf "$PWD/../other"', { cwd: top, top });
+  assert.notEqual(kept.code, 0);
+  assert.equal(existsSync(join(root, 'Git/other/.git')), true);
+  // A word that runs a command keeps its git, so the guard still sees the git it runs; so does a $name.
+  for (const cmd of ['rm "$(git rev-parse --show-toplevel)/x"', 'rm "$git_dir/x"', 'rm "${GIT_DIR}/x"']) assert.match(trashCommand(cmd, '/T', 'S', null).command, /git/i, cmd);
+});
+
+test('a backslash before git is split after the escaped letter, and means the same (master review of #487)', () => {
+  assert.equal(nogit('\\git'), "\\g''it");
+  assert.equal(nogit('"a\\git"'), '"a\\g""it"');
+  assert.equal(nogit("'\\git'"), "'\\g''it'");
+  for (const sh of ['sh', 'bash', 'zsh']) {
+    for (const [word, value] of [['\\git-e', 'git-e'], ['"a\\git"', 'a\\git']]) {
+      const r = spawnSync(sh, ['-c', `printf %s ${nogit(word)}`], { encoding: 'utf8' });
+      assert.equal(r.stdout, value, `${sh}: ${word}`);
+    }
+  }
+});
+
+test('a folder that holds the home folder through a linked parent is kept: real paths are read with -P (master review of #487)', () => {
+  const root = realpathSync.native(tempDir('onscope-rm-'));
+  mkdirSync(join(root, 'real/home/u'), { recursive: true });
+  mkdirSync(join(root, 'work'));
+  symlinkSync(join(root, 'real'), join(root, 'lnk'));
+  for (const cmd of ['rm -rf "$R/lnk/home"', 'rm -rf "$R/real/home"']) {
+    const r = runRewrite(cmd, { cwd: join(root, 'work'), env: { R: root, HOME: join(root, 'real/home/u') } });
+    assert.notEqual(r.code, 0, cmd);
+    assert.match(r.stderr, /does not move/, cmd);
+    assert.equal(existsSync(join(root, 'real/home/u')), true, cmd);
+  }
+});
+
+// The folder's link check and its real-name check back each other up: removing one alone leaves this caught.
+test('a disposable name that links to a source folder inside the top is moved, not removed (master review of #487)', () => {
+  const { work, rm, inTrash } = place({ 'src/a.txt': 'a' });
+  symlinkSync(join(work, 'src'), join(work, 'build'));
+  assert.equal(rm('rm -rf build/a.txt').code, 0);
+  assert.ok(inTrash('a.txt'), 'src/a.txt is in the Trash');
+});
+
+test('a link inside a disposable folder is moved, not removed (master review of #487)', () => {
+  const { work, rm, inTrash } = place({ 'build/real/a.txt': 'a' });
+  symlinkSync(join(work, 'build/real'), join(work, 'build/l'));
+  assert.equal(rm('rm -rf build/l').code, 0);
+  assert.ok(inTrash('l'), 'the link is in the Trash');
+  assert.equal(existsSync(join(work, 'build/real/a.txt')), true);
+});
+
+test('a file reached through a disposable link to a folder outside it is moved, not removed (master review of #487)', () => {
+  const { root, work, rm, inTrash } = place({ 'node_modules/keep.txt': 'k' });
+  mkdirSync(join(root, 'outside'));
+  writeFileSync(join(root, 'outside/f'), 'f');
+  symlinkSync(join(root, 'outside'), join(work, 'node_modules/esc'));
+  assert.equal(rm('rm -rf node_modules/esc/f').code, 0);
+  assert.ok(inTrash('f'), 'the file outside the disposable folder is in the Trash');
+});
+
+test('an mv that says it moved a file it left in place is an error (master review of #487)', () => {
+  const { root, work } = place({ 'a.txt': 'a' });
+  mkdirSync(join(root, 'bin'));
+  writeFileSync(join(root, 'bin/mv'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const r = runRewrite('rm a.txt', { cwd: work, env: { PATH: `${join(root, 'bin')}:${process.env.PATH}` } });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /a\.txt: could not be moved to the Trash/);
+  assert.equal(existsSync(join(work, 'a.txt')), true);
 });

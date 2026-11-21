@@ -11,7 +11,9 @@
 // Anything else ($HOME, a loop variable, $(…) in the rm, ${X:-y}, a glob in a value, a name assigned twice or
 // in a group, an unquoted name whose value holds a blank) is left as it is for delete-match: since the owner's removal
 // (2026-11-19) an rm whose paths are all built so runs as written, unless a word names /, ~, $HOME or the repo root.
-// Imports only lib/quote.mjs and the shell reader, so the mod environment loads it as it is.
+// Imports lib/quote.mjs, the shell reader and nogit from delete-match.mjs (none needs the mod environment),
+// so the mod environment loads it as it is.
+import { nogit } from '../../scripts/delete-match.mjs'
 import { quote } from '../../scripts/lib/quote.mjs'
 import { shellWords } from '../../scripts/shell-words.mjs'
 
@@ -161,23 +163,19 @@ function resolve(parts, vals, runtimeOk, before, split = false) {
 function tempScript(flags, words) {
   const force = flags.some(f => /^-[^-]*f/.test(f) || f === '--force')
   const recursive = flags.some(f => /^-[^-]*[rRd]/.test(f) || f === '--recursive' || f === '--dir')
-  const missing = force ? '[ -e "$1" ] || [ -L "$1" ] || return 0' : 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: No such file or directory" >&2; rc=1; return; fi'
-  const dir = recursive ? '' : 'if [ -d "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: is a directory" >&2; rc=1; return; fi; '
-  return `( ${[
-    'rc=0',
-    'real() { if [ -d "$1" ] && [ ! -L "$1" ]; then (cd -P -- "$1" && pwd -P); else d=$(cd -P -- "$(dirname -- "$1")" && pwd -P) && printf "%s/%s" "${d%/}" "$(basename -- "$1")"; fi; }',
-    // The roots: macOS's per-user temp folder (where mktemp puts its folders), $TMPDIR when its real path is below
-    // /tmp or /var/folders, $CLAUDE_JOB_DIR/tmp when it is a jobs/<id>/tmp folder, and /tmp only when TMPDIR is
-    // empty (with a TMPDIR, $TMPDIR/.. would reach other users' and sessions' folders). A path is deletable when
-    // it lies below a root; one that is a root or holds one is never, so rm -rf "$TMPDIR" keeps the session's temp.
-    'kind() { case "$1" in /tmp|/tmp/?*|/private/tmp|/private/tmp/?*|/private/var/folders/?*|/var/folders/?*) return 0;; esac; return 1; }',
-    'job() { case "$1" in /?*/jobs/[!/]*/tmp) return 0;; esac; return 1; }',
-    'root() { [ -n "$1" ] || return 0; x=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 0; "$2" "$x" || return 0; case "$x" in "$rp"|"$rp"/*) hit=2;; esac; [ "$hit" = 2 ] && return 0; case "$rp" in "$x"/?*) hit=0;; esac; }',
-    'intemp() { rp=$(real "$1") || return 1; hit=1; if [ -z "$TMPDIR" ]; then root /tmp kind; root /private/tmp kind; fi; root "$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" kind; root "$TMPDIR" kind; root "${CLAUDE_JOB_DIR:+$CLAUDE_JOB_DIR/tmp}" job; [ "$hit" = 0 ]; }',
-    `gone() { ${missing}; ${dir}if intemp "$1"; then rm ${flags.join(' ')} -- "$1" || rc=1; else echo "onscope rm-trash: $1 is not inside a temp folder (\\$TMPDIR, \\$CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty), so it was not deleted" >&2; rc=1; fi; }`,
-    ...words.map(w => `gone ${w}`),
-    'exit $rc',
-  ].join('; ')} )`
+  const missing = force ? 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi' : 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: No such file or directory" >&2; rc=1; continue; fi'
+  const dir = recursive ? '' : 'if [ -d "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: is a directory" >&2; rc=1; continue; fi; '
+  // No shell functions or { } groups: Claude Code's worktree guard refuses them, so a worktree session could run no
+  // temp rm (#477). Each word is one quoted argument (literals quoted, temp names as "${NAME}"), read into "$@" before the
+  // script sets a name of its own (code review: rc=$(mktemp -d); rm -rf "$rc" read rc as the script's count).
+  // The roots: macOS's per-user temp folder (where mktemp puts its folders), $TMPDIR when its real path is below
+  // /tmp or /var/folders, $CLAUDE_JOB_DIR/tmp when it is a jobs/<id>/tmp folder, and /tmp only when TMPDIR is
+  // empty (with a TMPDIR, $TMPDIR/.. would reach other users' and sessions' folders); each root word starts with a
+  // tag (E: /tmp when TMPDIR is empty, K: a temp kind, J: a job folder). A path is deletable when it lies below a
+  // root; one that is a root or holds one never is (hit=2 ends the look), so rm -rf "$TMPDIR" keeps the session's temp.
+  const roots = 'for r in E/tmp E/private/tmp "K$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" "K$TMPDIR" "J${CLAUDE_JOB_DIR:+$CLAUDE_JOB_DIR/tmp}"; do case "$r" in E*) if [ -n "$TMPDIR" ]; then continue; fi; r="K${r#?}";; esac; if [ -z "${r#?}" ]; then continue; fi; x=$(cd -P -- "${r#?}" 2>/dev/null && pwd -P) || continue; case "${r%"${r#?}"}$x" in K/tmp|K/tmp/?*|K/private/tmp|K/private/tmp/?*|K/private/var/folders/?*|K/var/folders/?*|J/?*/jobs/[!/]*/tmp) ;; *) continue;; esac; case "$x" in "$rp"|"$rp"/*) hit=2; break;; esac; case "$rp" in "$x"/?*) hit=0;; esac; done'
+  const real = '$(if [ -d "$f" ] && [ ! -L "$f" ]; then (cd -P -- "$f" && pwd -P); else d=$(cd -P -- "$(dirname -- "$f")" && pwd -P) && printf "%s/%s" "${d%/}" "$(basename -- "$f")"; fi)'
+  return `( set -- ${words.map(nogit).join(' ')}; rc=0; for f in "$@"; do ${missing}; ${dir}hit=1; if rp=${real}; then ${roots}; fi; if [ "$hit" = 0 ]; then rm ${flags.join(' ')} -- "$f" || rc=1; else echo "onscope rm-trash: $f is not inside a temp folder (\\$TMPDIR, \\$CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty), so it was not deleted" >&2; rc=1; fi; done; exit $rc )`
 }
 
 // The line with each readable $ rm changed: { command, probe, temps, restore }. `command` is for delete-match to

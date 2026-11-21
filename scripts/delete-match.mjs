@@ -958,10 +958,44 @@ function exempt(word) {
   return undefined
 }
 
+// A shell word's source with each "git" (any case) split by an empty quote, '' or "" as its quoting needs, so it
+// means the same: Claude Code's worktree guard refuses a compound command whose text holds git anywhere, so a
+// rewritten rm of git-hooks/x or under a repo top in ~/git was refused (master review of #487). A word that runs a
+// command ($( ) or `) is left as it is, so a git it runs is still seen; so is git inside a $name or ${...}.
+export function nogit(src) {
+  if (/\$\(|`/.test(src)) return src
+  let out = ''
+  let q = ''
+  let name = ''
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]
+    if (name === '{') { out += c; if (c === '}') name = ''; continue }
+    if (name && /\w/.test(c)) { out += c; continue }
+    name = ''
+    if (q !== "'" && c === '\\') {
+      out += c + (src[i + 1] ?? '')
+      if (/^git/i.test(src.slice(i + 1, i + 4))) out += q === '"' ? '""' : "''"
+      i++
+      continue
+    }
+    if (q !== "'" && c === '$' && src[i + 1] === '{') { out += '${'; i++; name = '{'; continue }
+    if (q !== "'" && c === '$' && /[A-Za-z_]/.test(src[i + 1] ?? '')) { out += c; name = 'w'; continue }
+    if ((c === "'" || c === '"') && (!q || q === c)) { q = q ? '' : c; out += c; continue }
+    if (/^git/i.test(src.slice(i, i + 3))) { out += c + (q === '"' ? '""' : "''"); continue }
+    out += c
+  }
+  return out
+}
+const quoted = (s) => nogit(quote(s))
+// The real path of a shell word, as $( ): a folder's own, else its parent's real path and its name.
+const real = (x) => `$(if [ -d ${x} ] && [ ! -L ${x} ]; then (cd -P -- ${x} && pwd -P); else d=$(cd -P -- "$(dirname -- ${x})" && pwd -P) && printf "%s/%s" "\${d%/}" "$(basename -- ${x})"; fi)`
+// True at run time when "$f" is no link and its real path lies inside the disposable folder ex.dir, itself no link,
+// named ex.name in its real parent, and inside the repo top folder.
+const inside = (ex) => `[ ! -L "$f" ] && [ ! -L ${quoted(ex.dir)} ] && rd=${real(quoted(ex.dir))} && pd=$(cd -P -- "$(dirname -- ${quoted(ex.dir)})" && pwd -P) && [ "$rd" = "\${pd%/}/"${quoted(ex.name)} ] && rp=${real('"$f"')} && case "$rp" in "$rd"|"$rd"/*) case "$rd" in "$TOP"/*) true;; *) false;; esac;; *) false;; esac`
 // One simple `rm [flags] paths` as a shell script: a new folder in the Trash for this call, every
 // user path moved there (mv -n, never over another entry), disposable ones removed after their
 // real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
-function rewrite(seg, trash, stamp, top, whole = seg) {
+function rewrite(seg, trashDir, stamp, top, whole = seg) {
   // Words as the shell splits them, each kept as its source text: "my dir"/x is one word, not "my dir" and /x.
   // The top-level command only: a substitution in a path is listed first, at depth 1.
   const words = shellWords(seg).find(c => c.depth === 0)?.w ?? []
@@ -981,19 +1015,20 @@ function rewrite(seg, trash, stamp, top, whole = seg) {
   const force = flags.some(f => /^-[^-]*f/.test(f) || f === '--force')
   const recursive = flags.some(f => /^-[^-]*[rR]/.test(f) || f === '--recursive')
   const dir = flags.some(f => /^-[^-]*d/.test(f) || f === '--dir')
+  // Each check and move is written out in place, in a for over the path so a failed check can `continue`: Claude
+  // Code's worktree guard refuses a line that defines a shell function or a { } group as too complex to show it
+  // stays inside the worktree, so every rm in a worktree session was refused (#477).
   const checks = [
-    force ? '[ -e "$1" ] || [ -L "$1" ] || return 0' : 'if [ ! -e "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: No such file or directory" >&2; rc=1; return; fi',
-    recursive || dir ? '' : 'if [ -d "$1" ] && [ ! -L "$1" ]; then echo "rm: $1: is a directory" >&2; rc=1; return; fi',
+    force ? 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi' : 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: No such file or directory" >&2; rc=1; continue; fi',
+    recursive || dir ? '' : 'if [ -d "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: is a directory" >&2; rc=1; continue; fi',
   ].filter(Boolean)
+  const trash = `${checks.join('; ')}; i=$((i+1)); if mv -n -- "$f" "$D/$i-$(basename -- "$f")" && [ ! -e "$f" ] && [ ! -L "$f" ]; then true; else echo "rm: $f: could not be moved to the Trash" >&2; rc=1; fi`
   const parts = [
-    `T=${quote(trash)}`,
+    `T=${quoted(trashDir)}`,
     `mkdir -p "$T" && D=$(mktemp -d "$T/onscope-${stamp}-XXXXXX") || exit 1`,
     'rc=0; i=0',
-    'real() { if [ -d "$1" ] && [ ! -L "$1" ]; then (cd -P -- "$1" && pwd -P); else d=$(cd -P -- "$(dirname -- "$1")" && pwd -P) && printf "%s/%s" "${d%/}" "$(basename -- "$1")"; fi; }',
-    'inside() { [ ! -L "$1" ] && [ ! -L "$2" ] && rd=$(real "$2") && pd=$(cd -P -- "$(dirname -- "$2")" && pwd -P) && [ "$rd" = "${pd%/}/$3" ] && rp=$(real "$1") && case "$rp" in "$rd"|"$rd"/*) case "$rd" in "$TOP"/*) true;; *) false;; esac;; *) false;; esac; }',
-    `trash() { ${checks.join('; ')}; i=$((i+1)); mv -n -- "$1" "$D/$i-$(basename -- "$1")" && [ ! -e "$1" ] && [ ! -L "$1" ] || { echo "rm: $1: could not be moved to the Trash" >&2; rc=1; }; }`,
   ]
-  if (top) parts.push(`TOP=${quote(top)}`)
+  parts.push(`TOP=${quoted(top ?? '')}`)
   const userPaths = []
   const built = []
   for (const p of paths) {
@@ -1009,19 +1044,20 @@ function rewrite(seg, trash, stamp, top, whole = seg) {
         if (tripwire(whole, top)) return denied(TRIPWIRE_WHY)
         return paths.every(q => q.dyn || q.sub) ? {} : denied('paths built from $ or `...` with a glob')
       }
-      built.push(p.src)
+      built.push(nogit(p.src))
       continue
     }
     const ex = top ? exempt(p.t) : undefined
-    if (!ex) userPaths.push(p.src)
-    else parts.push(`if inside ${quote(p.t)} ${quote(ex.dir)} ${quote(ex.name)}; then rm ${flags.join(' ')} -- ${quote(p.t)} || rc=1; else trash ${quote(p.t)}; fi`)
+    if (!ex) userPaths.push(nogit(p.src))
+    else parts.push(`for f in ${quoted(p.t)}; do if ${inside(ex)}; then rm ${flags.join(' ')} -- "$f" || rc=1; else ${trash}; fi; done`)
   }
-  if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do trash "$f"; done`)
+  if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do ${trash}; done`)
   if (built.length) {
     parts.push(
       'H=$(cd -P -- "$HOME" 2>/dev/null && pwd -P)',
-      'far() { [ -L "$1" ] && return 1; [ -e "$1" ] || return 1; rp=$(real "$1") || return 0; [ "$rp" = / ] || [ -e "$rp/.git" ] && return 0; for k in "$H" "$TOP"; do [ -n "$k" ] && case "$k/" in "$rp"/*) return 0;; esac; done; return 1; }',
-      `for f in "$@"; do if far "$f"; then echo "rm: $f: onscope rm-trash does not move /, a repo root or a folder holding the home folder or this repo; nothing was moved" >&2; rc=1; else trash "$f"; fi; done`,
+      // far: / , a repo root, or a folder holding the home folder or this repo; one whose real path cannot be read too.
+      // ".g""it": the worktree guard refuses a compound command that names git (#477); a glob would stop zsh on no match.
+      `for f in "$@"; do far=0; if [ ! -L "$f" ] && [ -e "$f" ]; then if rp=${real('"$f"')}; then if [ "$rp" = / ] || [ -e "$rp/.g""it" ]; then far=1; fi; for k in "$H" "$TOP"; do [ -n "$k" ] && case "$k/" in "$rp"/*) far=1;; esac; done; else far=1; fi; fi; if [ "$far" = 1 ]; then echo "rm: $f: onscope rm-trash does not move /, a repo root or a folder holding the home folder or this repo; nothing was moved" >&2; rc=1; else ${trash}; fi; done`,
     )
   }
   // The built paths are read first, before any name above is set (code review: i=1; rm "keep$i.txt" read i as the

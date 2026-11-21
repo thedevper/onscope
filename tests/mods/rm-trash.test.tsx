@@ -76,14 +76,14 @@ test('rm of a user file becomes a move into its own Trash folder', async ($, on)
   expect(ran.length).toBe(1)
   expect(ran[0]).toContain(`T='/home/test/TestTrash'`)
   expect(ran[0]).toContain('mktemp -d "$T/onscope-')
-  expect(ran[0]).toContain('mv -n -- "$1"')
+  expect(ran[0]).toContain('mv -n -- "$f"')
 })
 
 test('a trailing 2>/dev/null on a plain rm is kept on the move; any other redirect is still denied', async ($, on) => {
   const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'cd q3 && rm -r filt2 2>/dev/null; git clone -q src filt2' })
   expect(ran.length).toBe(1)
-  expect(ran[0]).toContain('mv -n -- "$1"')
+  expect(ran[0]).toContain('mv -n -- "$f"')
   expect(ran[0]).toMatch(/^cd q3 && \( .* \) 2>\/dev\/null; git clone -q src filt2$/)
   for (const command of ['rm a.txt > log', 'rm a.txt 2>&1', 'rm a.txt 2>/dev/null > log']) {
     expect(text(await $.tool.call({ tool: 'Bash', command }))).toContain('cannot be moved to the Trash')
@@ -114,10 +114,10 @@ test('a delete that cannot be rewritten is denied and never runs', async ($, on)
 test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp one is checked when it runs', async ($, on) => {
   const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'S=/work/shop-demo-api/scratch; rm -rf $S/pr44 && mkdir -p $S/pr44' })
-  expect(ran[0]).toContain(`for f in '/work/shop-demo-api/scratch/pr44'; do trash "$f"; done`)
+  expect(ran[0]).toContain(`for f in '/work/shop-demo-api/scratch/pr44'; do if [ ! -e "$f" ]`)
   expect(ran[0]).toMatch(/\)\s*&& mkdir -p \$S\/pr44$/)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; mkdir "$TMPDIR/old"' })
-  expect(ran[1]).toContain('gone "${TMPDIR}"\'/old\'')
+  expect(ran[1]).toContain('set -- "${TMPDIR}"\'/old\'; rc=0; for f in "$@"; do')
   expect(ran[1]).not.toContain('mv -n')
   expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
   // A temp rm still counts as a delete for the line's other denies. Owner 2026-11-19: a built program name runs as
@@ -125,7 +125,7 @@ test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp
   expect(text(await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; $X -rf /' }))).toContain('it names /, ~, $HOME or the repo root')
   expect(ran.length).toBe(2)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$HOME/proj"' })
-  expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*if far "\$f"; then/)
+  expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*do far=0; /)
 })
 
 test('owner 2026-11-15: with rm-trash off, a temp rm through $ runs as written', async ($, on) => {
@@ -230,14 +230,14 @@ test('disposable folders are exempt only inside the repo top folder safety.mjs r
   const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
   expect(ran[0]).toContain("TOP='/work/shop-demo-api'")
-  expect(ran[0]).toContain("inside 'build'")
+  expect(ran[0]).toContain("[ ! -L 'build' ]")
 })
 
 test('outside a repo (or a repo at HOME) nothing is exempt: build goes to the Trash too', async ($, on) => {
   const ran = world(on, { show: { rmTrash: 'ask', top: null } })
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(ran[0]).not.toContain("inside 'build'")
-  expect(ran[0]).toContain('trash "$f"')
+  expect(ran[0]).not.toContain("[ ! -L 'build' ]")
+  expect(ran[0]).toContain('mv -n -- "$f"')
 })
 
 test('with no data dir (a bad CLAUDE_CONFIG_DIR) rm still goes to the Trash', async ($, on) => {
@@ -404,8 +404,8 @@ test('a program word built from $ counts as claude with -p, --continue, --resume
 test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {
   const ran = world(on, { show: 'off-but-failed' })
   await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(ran[0]).not.toContain("inside 'build'")
-  expect(ran[0]).toContain('trash "$f"')
+  expect(ran[0]).not.toContain("[ ! -L 'build' ]")
+  expect(ran[0]).toContain('mv -n -- "$f"')
 })
 
 const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks']

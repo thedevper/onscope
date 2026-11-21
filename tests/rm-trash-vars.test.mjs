@@ -144,7 +144,7 @@ test('expansions it cannot read are moved to the Trash when they run, never gues
     }
     assert.equal(verdict(line), 'trash', line)
     assert.equal(readVars(line, 'S').command, line, line)
-    assert.match(final(line, '/T'), /if far "\$f"; then/, line)
+    assert.match(final(line, '/T'), /do far=0; /, line)
   }
 })
 
@@ -610,4 +610,36 @@ test('a glob in the sets of a tr -d names no delete on a line with a $ program (
     `X=${R}; $X -rf / | tr -d '*'`,
     "$X -rf ~ | tr -d '*'",
   ]) assert.deepEqual(kinds(line), ['block'], line)
+})
+
+// Claude Code's worktree guard refuses a shell function or a { } group, so a temp rm built with them never ran in a
+// worktree session (#477). Each temp shape is checked, and a run with two words shows the loop takes each.
+test('a temp rm defines no shell function and opens no { } group, and takes each of its words (#477)', () => {
+  const groupOrFunction = /\w\s*\(\)\s*\{|(?:^|[;&|(]|\b(?:then|do|else))\s*\{\s/
+  for (const line of ['rm -rf "$TMPDIR/a"', 'rm "$TMPDIR/a" "$TMPDIR/b"', 'rm -f $CLAUDE_JOB_DIR/tmp/x', 'd=$(mktemp -d) && rm -rf "$d"', 'rm -rf "$TMPDIR/a" 2>/dev/null; echo ok']) {
+    const out = final(line, '/T')
+    assert.match(out, /not inside a temp folder/, line)
+    assert.doesNotMatch(out.replace(/\$\{[^}]*\}/g, '_'), groupOrFunction, line)
+  }
+  const tmp = fs.realpathSync(tempDir('rmvars-two-'))
+  fs.writeFileSync(`${tmp}/a`, 'a')
+  fs.writeFileSync(`${tmp}/b`, 'b')
+  const r = run('sh', final('rm "$TMPDIR/a" "$TMPDIR/none" "$TMPDIR/b"', '/x'), { TMPDIR: tmp })
+  assert.notEqual(r.status, 0)
+  assert.equal(r.stderr.trim(), `rm: ${tmp}/none: No such file or directory`)
+  assert.deepEqual(fs.readdirSync(tmp), [])
+  // A temp name that is also one the script sets (rc, f, d) is read before the script sets it (code review).
+  for (const name of ['rc', 'f', 'd']) {
+    // macOS mktemp -d makes it in the user temp folder whatever TMPDIR says, so check the folder it printed.
+    const r2 = run('sh', final(`${name}=$(mktemp -d) && rm -rf "$${name}" && echo "$${name}"`, '/x'), { TMPDIR: tmp })
+    assert.equal(r2.status, 0, `${name}: ${r2.stderr}`)
+    assert.ok(r2.stdout.trim().startsWith('/'), name)
+    assert.equal(fs.existsSync(r2.stdout.trim()), false, `${name}: ${r2.stdout}`)
+  }
+  // A temp path holding git is written without the word, as the worktree guard needs (master review of #487).
+  fs.mkdirSync(`${tmp}/Git-x`)
+  const line = final('rm -rf "$TMPDIR/Git-x"', '/x')
+  assert.doesNotMatch(line, /git/i)
+  assert.equal(run('sh', line, { TMPDIR: tmp }).status, 0)
+  assert.deepEqual(fs.readdirSync(tmp), [])
 })
