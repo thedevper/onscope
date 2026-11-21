@@ -3053,7 +3053,9 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
   for (const [why, rows, said] of [
     ['a worker\'s or peer\'s message after the owner\'s yes', [shown, a.prompt('yes'), peer], /not the owner's own \(origin peer/],
     ['a suggestion the owner accepted (Claude\'s own text)', [shown, a.prompt('yes', { promptSource: 'suggestion_accepted' })], /promptSource suggestion_accepted/],
-    ['a task notification', [shown, a.prompt('yes', { origin: { kind: 'task-notification' }, promptSource: 'system' })], /origin task-notification/],
+    // #425: a notification is skipped when the latest prompt is looked for, and it never is the yes itself.
+    ['a task notification', [shown, a.prompt('yes', { origin: { kind: 'task-notification' }, promptSource: 'system' })], /holds no prompt/],
+    ['a task notification after a peer\'s message', [shown, a.prompt('yes'), peer, a.prompt('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' }, promptSource: 'system' })], /not the owner's own \(origin peer/],
     ['a no', [shown, a.prompt('ไม่อนุมัติ 1763300000000-4242')], /not a plain yes/],
     ['a yes to something the reply did not show', [a.reply('merge PR #3?'), a.prompt('yes')], /neither the owner's latest prompt nor the master's reply/],
     ['a yes older than 15 minutes', [shown, a.prompt('yes', { timestamp: new Date(Date.now() - 16 * 60_000).toISOString() })], /older than 15 minutes/],
@@ -3068,6 +3070,21 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
   // The owner naming the id in the prompt is enough without the reply showing it.
   a.say([a.reply('two requests wait.'), a.prompt('อนุมัติ 1763300000000-4242')]);
   assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 0);
+});
+
+// #425 comment: the owner's yes, then a background task's notification before the master ran --approve. The notification
+// is Claude Code's own, not a message from anyone: it does not hide the owner's yes.
+test('--approve allow takes the owner\'s yes when a task notification landed after it', () => {
+  const s = setup();
+  const a = approvals(s);
+  const notice = (n) => a.prompt(`<task-notification>\n<task-id>b${n}</task-id>\n<status>completed</status>\n</task-notification>`, { origin: { kind: 'task-notification', producer: 'session-task' }, promptSource: 'system' });
+  a.say([a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?'), a.prompt('อนุมัติ'), notice(1), a.reply('a job ended'), notice(2)]);
+  const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(a.decision(), `allow ${a.req.nonce}`);
+  const [r] = a.records();
+  assert.equal(r.by, 'owner');
+  assert.equal(r.prompt, 'อนุมัติ');
 });
 
 test('--approve deny needs no yes from the owner, and is recorded as the master\'s', () => {
@@ -3134,6 +3151,104 @@ test('--approve allow on an adopted or running worker\'s question prints the exa
   assert.equal(a.records()[0].choice, 'wait');
 });
 
+// pane-approvals-batch (4): --pending lists a request asked again (the same worker session, tool and input) once, the
+// newest, as the pane draws it (#439); a request with other input is its own line.
+test('--pending lists only the newest of a worker\'s repeated requests, as the pane does', () => {
+  const s = setup();
+  const a = approvals(s);
+  const again = { ...a.req, id: '1763300000500-4243', nonce: 'e'.repeat(32), created: new Date(Date.now() + 1000).toISOString() };
+  const other = { ...a.req, id: '1763300000600-4244', nonce: 'd'.repeat(32), input: { command: 'git push origin feat/other' } };
+  for (const r of [again, other]) writeFileSync(join(s.data, 'queue', `${r.id}.json`), JSON.stringify(r));
+  const lines = run(s, ['--pending']).stdout.trim().split('\n').filter((l) => / request /.test(l));
+  assert.deepEqual(lines.map((l) => l.split(' ')[1]), [again.id, other.id]);
+});
+
+// pane-approvals-batch (2), #425: the owner answered in the pane. --approve then records nothing and wakes nobody: the
+// pane's delivery that has not reached the session yet, or the press in the worker's session, is the answer.
+test('--approve on a question the owner answered in the pane says so, records nothing more and wakes nobody', () => {
+  const s = setup();
+  const a = approvals(s);
+  const asked = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_on_owner:/m, `waiting_at: ${asked}\nwaiting_on_owner:`));
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok')]);
+  listAgents(s, []);
+  writeFileSync(join(s.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), session: a.w.session, text: 'push feat/refund and open the PR? → push', worker: 'refund', by: 'pane' })}\n`);
+  const res = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^refund's ${id} was decided in the pane: the pane sent the owner's allow "push" at \\d\\d:\\d\\d, not in refund's session yet\\. Nothing recorded or sent here`));
+  assert.deepEqual(a.records(), []);
+  assert.deepEqual(resumes(s), []);
+  // The owner's later no, typed here, is another answer: it is recorded and sent, never dropped.
+  const no = run(s, ['--approve', 'refund', id, 'deny']);
+  assert.doesNotMatch(no.stdout, /decided in the pane/);
+  assert.deepEqual(a.records().map((r) => r.decision), ['deny']);
+  assert.equal(resumes(s).length, 1);
+  // A delivery from before the question was asked is no answer to it.
+  writeFileSync(join(s.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - 120_000).toISOString(), session: a.w.session, text: 'push feat/refund and open the PR? → push', worker: 'refund', by: 'pane' })}\n`);
+  listAgents(s, []);
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow']).code, 0);
+  assert.equal(a.records().length, 2);
+  assert.equal(a.records()[1].via, 'master');
+  assert.equal(resumes(s).length, 2);
+  // A free-text reply the pane sent is no press: --approve goes on to the owner's proof.
+  writeFileSync(join(s.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), session: a.w.session, text: 'push feat/refund and open the PR? → รอ CI ก่อน', worker: 'refund', by: 'pane' })}\n`);
+  listAgents(s, []);
+  assert.doesNotMatch(run(s, ['--approve', 'refund', id, 'deny']).stdout, /decided in the pane/);
+  assert.equal(a.records().length, 3);
+});
+
+// A press the pane recorded counts on an ask with no stamp too, within the hour, as the pane reads a record.
+test('--approve on an unstamped question with the pane\'s recorded press says so and records nothing more', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  const pressed = { at: new Date(Date.now() - 60_000).toISOString(), worker: 'refund', id, kind: 'question', what: PUSH_Q, decision: 'allow', choice: 'push', by: 'owner', via: 'pane' };
+  writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify(pressed)}\n`);
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok')]);
+  listAgents(s, []);
+  const res = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^refund's ${id} was decided in the pane: allow "push" \\(\\d\\d:\\d\\d\\), recorded\\.`));
+  assert.deepEqual(a.records(), [pressed]);
+  assert.deepEqual(resumes(s), []);
+});
+
+// A wake that may have reached the worker (its transcript does not show the message) records no wake line, so the pane
+// never offers to send the approval a second time.
+test('--approve whose wake may have reached the worker records no failed wake', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok')]);
+  listAgents(s, []);
+  writeFileSync(join(s.bin, 'mode'), 'wordless lost');
+  const res = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, new RegExp(`do not send it again; tell the owner in one line\\. The allow on ${id} stays recorded$`, 'm'));
+  assert.deepEqual(a.records().map((r) => r.kind), ['question']);
+});
+
+// pane-approvals-batch (3): --approve records before it wakes; a wake that fails leaves the record, and a wake line
+// after it (no id, no decision) holds the words for the pane's ส่งซ้ำ. --approved still reads the decision.
+test('--approve that cannot wake the worker keeps the decision recorded and records the failed wake with its words', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok')]);
+  writeFileSync(join(s.bin, 'agents.json'), 'not json');
+  const res = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, new RegExp(`claude agents --json failed; nothing was sent to refund\\. The allow on ${id} stays recorded; the pane offers ส่งซ้ำ of it`));
+  const [rec, wake] = a.records();
+  assert.equal(rec.id, id);
+  assert.equal(rec.decision, 'allow');
+  assert.deepEqual({ ...wake, at: undefined }, { at: undefined, worker: 'refund', kind: 'wake', of: rec.at, what: PUSH_Q, why: 'claude agents --json failed; nothing was sent to refund', text: wake.text });
+  assert.match(wake.text, new RegExp(`^Approval from the owner, .* at ${rec.at}, id ${id} .*→ push$`, 's'));
+  assert.equal(wake.id, undefined);
+  assert.match(run(s, ['--approved', 'refund', id]).stdout, /^APPROVED \{/);
+});
+
 // #352: the owner's press in the master's own AskUserQuestion is the owner's yes, read the way scripts/safety-confirm.mjs
 // confirmPressed reads a pressed safety answer (the shape of a real master transcript, 2026-11-19): Claude's tool_use
 // with only the questions, then the result with permissionDecision source user_temporary and toolUseResult.answers.
@@ -3189,7 +3304,11 @@ test('--ask makes the master\'s own [อนุมัติ] question that --pend
   assert.match(run(s, ['--approved', 'refund', id]).stdout, /^NOT APPROVED: no decision/);
   // No yes of the owner's yet: refused, nothing recorded.
   a.say([a.reply(`refund (${id}): merge PR #6?`)]);
-  assert.equal(run(s, ['--approve', 'refund', id, 'allow', 'merge']).code, 1);
+  const refused = run(s, ['--approve', 'refund', id, 'allow', 'merge']);
+  assert.equal(refused.code, 1);
+  // #425: not in the pane, so the refusal says to ask it here, never that it waits in the pane.
+  assert.match(refused.stderr, new RegExp(`${id} is the master's own --ask question, which the pane does not show: ask it here`));
+  assert.doesNotMatch(refused.stderr, /รอในแท็บ pane/);
   assert.deepEqual(a.records(), []);
   listAgents(s, []);
   a.say([a.reply('refund opened PR #6'), ...pressRows(`refund (${id}): merge PR #6 into main?`, 'merge (แนะนำ)', { labels: ['merge (แนะนำ)', 'wait'] })]);
@@ -4048,23 +4167,30 @@ test('a worker\'s brief has it ask approvals through the master, check a relayed
   assert.match(brief, /\[อนุมัติ\] question \[choice 1 \| choice 2\]`, the yes first: only the first choice approves, and any other is a no\./);
 });
 
-test('the master is told to relay every approval in its chat with --pending and --approve, never sending the owner to a worker', () => {
+// #425 (owner 2026-11-21: one place to answer = the master pane): the master says one line, never re-asks in chat; a
+// yes the owner types unasked still goes through --approve.
+test('the master leaves every approval to the pane in one line, keeps --approve for a yes the owner types unasked, and never sends the owner to a worker', () => {
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **Approvals** ('));
   assert.ok(line);
-  assert.match(line, /--pending/);
+  assert.match(line, /one place to answer, the master pane/);
+  assert.match(line, /its id \(from `--pending`\), what it asks and `รอในแท็บ pane`.*; never ask it again in chat, never AskUserQuestion it/);
+  assert.match(line, /\*\*A yes the owner types here unasked\*\*/);
   assert.match(line, /--approve <worker> <id> allow/);
   assert.match(line, /Never tell the owner to go to a worker's session or type there/);
-  assert.doesNotMatch(skill, /tell the owner in one line to answer it in the pane/);
+  assert.doesNotMatch(line, /ask once, here only/);
+  assert.doesNotMatch(skill, /show it to the owner at once/);
+  assert.doesNotMatch(skill, /ask the owner about it here/);
   const home = tempDir();
   const data = join(home, 'config', 'onscope');
   mkdirSync(data, { recursive: true });
   writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, repos: [] }));
   const res = runScript('skills/master/scripts/master-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MASTER: data }, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's1', cwd: join(home, 'm') }) });
   assert.equal(res.code, 0, res.stderr);
-  const rule = contextOf(res.stdout).split('\n').find((l) => l.includes('Every approval reaches the owner here'));
-  assert.ok(rule);
-  assert.match(rule, /worker\.mjs --pending/);
+  const rule = contextOf(res.stdout).split('\n').find((l) => l.includes('Every approval is answered in the pane'));
+  assert.ok(rule, 'rule 7 says the pane is where an approval is answered');
+  assert.match(rule, /`รอในแท็บ pane`\) and never ask it again in this chat: no AskUserQuestion/);
+  assert.match(rule, /Only a yes or no the owner types here unasked[^.]*goes through `worker\.mjs --approve`/);
   assert.match(rule, /Never send the owner to a worker's session to approve/);
 });
 

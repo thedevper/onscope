@@ -73,7 +73,7 @@ import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transc
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, WAKE_FAILED, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
@@ -682,7 +682,7 @@ async function wakeWorker(name, words, { relay = false } = {}) {
   }
   if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
   if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}; nothing was sent. Try once more later, then tell the owner`);
-  throw new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`);
+  throw Object.assign(new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`), { mayHaveReached: true });
 }
 
 // --pending, --approve, --approved (lib/approve.mjs): the owner approves from the master chat (owner 2026-11-16).
@@ -701,6 +701,19 @@ const threadFront = (thread) => frontmatter(threadText(thread));
 const rawLine = (text, k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
 // Everything one worker waits on the owner's approval for: its broker requests and its thread's [อนุมัติ] questions.
 const requestsOf = (w, all) => all.filter((r) => r.worker === w.name || (w.session && r.session === w.session));
+// As the pane draws them (#439): a request a newer one of the same worker session asks again (the same tool and input)
+// is left out, only the newest of them listed; an older one the broker still waits on comes back once that is decided.
+function newestOf(reqs) {
+  const newest = new Map();
+  for (const r of reqs) {
+    const k = `${r.session}\n${r.worker}\n${r.tool}\n${JSON.stringify(r.input)}`;
+    const o = newest.get(k);
+    const [t, ot] = [Date.parse(r.created), Date.parse(o?.created)];
+    if (!o || t > ot || (t === ot && r.id > o.id)) newest.set(k, r);
+  }
+  const kept = new Set(newest.values());
+  return reqs.filter((r) => kept.has(r));
+}
 // #403: the master's own [อนุมัติ] questions for an owner decision the worker never asked (the owner's "run the
 // migration on staging" with no question of it open): D/asks.jsonl, one line each. One is open for an hour, until a decision is recorded for
 // its id after it was asked; the newest ask of an id counts.
@@ -723,7 +736,7 @@ function pendingList() {
   const reg = readRegistry().workers ?? [];
   const all = queued(D);
   const lines = reg.flatMap((w) => [
-    ...requestsOf(w, all).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)})`),
+    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)})`),
     ...questionsOf(w).map((q) => `${w.name} ${questionId(q)} question ${q}`),
   ]);
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
@@ -794,6 +807,14 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // The label as the question shows it, its (แนะนำ) mark and all, is the same choice (#295).
   if (choice !== undefined) choice = choiceLabel(choice);
   if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${choices.length ? choices.map((c) => `"${c}"`).join(' or ') : 'no choices'}; "${choice}" is none of them`);
+  // #425: the pane is the one place to answer. A question the owner already answered there the same way is not decided
+  // again here: nothing is recorded and the worker is not woken a second time. Another answer (a later no) goes on.
+  const inPane = q ? paneDecided(w, id, q) : undefined;
+  const same = (p) => p.decision === verdict && (verdict === 'deny' || (p.choice ?? choices[0]) === (choice ?? choices[0]));
+  if (inPane && same(inPane)) {
+    process.stdout.write(`${name}'s ${id} was decided in the pane: ${inPane.said}. Nothing recorded or sent here; say so in one line.\n`);
+    process.exit(0);
+  }
   const allow = verdict === 'allow';
   const sid = allow ? recordedMaster() : quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null;
   const others = reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]).filter((x) => x !== id);
@@ -834,7 +855,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // The owner's own no about the id (another choice pressed, or a stop or no typed after the press) undoes every yes
   // older than it: a typed yes, an earlier merge order, a carried yes.
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
-  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. Show the owner ${name}'s ${id} in your reply and ask; run this again after the owner's own yes`);
+  // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
+  if (allow && !proof.ok && asksOf(w).some((r) => r.what === q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
+  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked`);
   const at = new Date().toISOString();
   const rec = {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
@@ -866,7 +889,43 @@ async function approve(name, [id, verdict, choice, ...more]) {
   recordApproval(D, rec);
   const asked = unTagged(q);
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
-  await wakeWorker(name, [`${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`], { relay: true });
+  const text = `${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`;
+  try {
+    await wakeWorker(name, [text], { relay: true });
+  } catch (err) {
+    // Recorded, not delivered: the record stands, and the pane offers ส่งซ้ำ of these same words (#425), never a new answer.
+    // A wake that may have reached the worker (a copy started, the transcript unconfirmed) gets no line: never twice.
+    let kept = !err.mayHaveReached;
+    if (kept) {
+      try {
+        recordApproval(D, { at: new Date().toISOString(), worker: name, kind: WAKE_FAILED, of: at, what: q, why: String(err.message).slice(0, 300), text });
+      } catch {
+        kept = false;
+      }
+    }
+    throw new Error(`${err.message}. The ${verdict} on ${id} stays recorded${kept ? '; the pane offers ส่งซ้ำ of it' : ''}`);
+  }
+}
+// #425: how the owner already answered question `q` (id `id`) of worker `w` in the pane, or undefined: a press recorded
+// since it was asked, a press in the worker's own session (recorded now, as --approved would), or the pane's delivery
+// of an answer to it that has not reached the session yet.
+function paneDecided(w, id, q) {
+  const last = lastDecision(D, w.name, id);
+  const since = Date.parse(openQuestions(w).find((x) => x.what === q)?.at);
+  // For this ask only: since its stamp, else (no stamp) within the hour, as the pane reads a record.
+  const fresh = (iso) => (Number.isFinite(since) ? Date.parse(iso) >= since : Date.now() - Date.parse(iso) < RELAY_MS);
+  const said = (r, how) => ({ decision: r.decision, choice: r.choice, said: `${r.decision}${r.choice ? ` "${r.choice}"` : ''} ${how}` });
+  if (last?.via === 'pane' && fresh(last.at)) return said(last, `(${hhmm(last.promptAt ?? last.at)}), recorded`);
+  const p = panePressed(w.name, id, last);
+  if (p.rec) return said(p.rec, `(${hhmm(p.rec.promptAt)}), recorded now`);
+  // The pane's delivery not yet in the session, read as paneProof reads a delivered press: the pane's own shapes and
+  // one of the question's choices, so a free-text reply is none.
+  const deliveries = transcriptEntries(join(D, 'pane-deliveries.jsonl')).filter((d) => d?.by === 'pane' && d.worker === w.name && fresh(d.at));
+  const asPrompt = (d) => ({ type: 'user', timestamp: d.at, origin: { kind: 'plugin', name: 'onscope', asUser: true }, message: { content: String(d.text ?? '').trim() } });
+  const sent = paneProof(deliveries.map(asPrompt), q, w.name, Date.now(), { deliveries, others: questionsOf(w).filter((x) => x !== q) });
+  if (!sent.decision) return undefined;
+  const r = said(sent, `at ${hhmm(sent.entry.timestamp)}, not in ${w.name}'s session yet`);
+  return { ...r, said: `the pane sent the owner's ${r.said}` };
 }
 // Run by a worker, before it acts on a relayed approval: the record, not the message, is the proof.
 // #356: the owner's press in the master pane is recorded here too, on the worker's first --approved after it: the

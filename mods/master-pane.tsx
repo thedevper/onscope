@@ -34,6 +34,7 @@ import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/l
 import type { Moved } from './lib/live'
 import { editsOf, journalTimes, latestOf, scopeOf } from './lib/scope'
 import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
+import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
@@ -306,12 +307,14 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
 // #425: what the master recorded for an [อนุมัติ] question (worker.mjs --approve: the owner's answer in the master chat),
 // keyed `<worker>\n<its waiting_on_owner line>` as --approve writes it. Its pane row closes at once, read-only, so the
 // owner never answers one decision twice. Only the master's records: a press here already shows as this pane's own.
-type ChatDecision = { decision: string; choice?: string; at: number }
+// unsent: --approve recorded it but could not wake the worker (a wake line after it, WAKE_FAILED): the words it
+// carried, which ส่งซ้ำ sends again, never a new answer.
+type ChatDecision = { decision: string; choice?: string; at: number; unsent?: string }
 const NO_DECISIONS = new Map<string, ChatDecision>()
 let chatDecided = NO_DECISIONS
 let chatReadAt = 0 // the poll's clock when chatDecided was read, for the checks made outside a drawing
 async function readChatDecided($: EngineInterface, D: string, listed?: Listed): Promise<Map<string, ChatDecision>> {
-  const path = `${D}/approvals.jsonl`
+  const path = `${D}/${APPROVALS_FILE}`
   if (!listed) return NO_DECISIONS
   const had = unchanged(path, listed)
   if (had) return had.value as Map<string, ChatDecision>
@@ -320,10 +323,15 @@ async function readChatDecided($: EngineInterface, D: string, listed?: Listed): 
   const map = new Map<string, ChatDecision>()
   for (const line of text.split('\n')) {
     try {
-      const r = JSON.parse(line) as { worker?: unknown; what?: unknown; kind?: unknown; via?: unknown; decision?: unknown; choice?: unknown; at?: unknown }
+      const r = JSON.parse(line) as { worker?: unknown; what?: unknown; kind?: unknown; via?: unknown; decision?: unknown; choice?: unknown; at?: unknown; of?: unknown; text?: unknown }
       const at = Date.parse(String(r.at))
-      if (r.kind === 'question' && r.via === 'master' && typeof r.worker === 'string' && typeof r.what === 'string' && typeof r.decision === 'string' && Number.isFinite(at))
-        map.set(`${r.worker}\n${r.what.trim()}`, { decision: r.decision, ...(typeof r.choice === 'string' ? { choice: r.choice } : {}), at })
+      if (typeof r.worker !== 'string' || typeof r.what !== 'string') continue
+      const k = `${r.worker}\n${r.what.trim()}`
+      if (r.kind === 'question' && r.via === 'master' && typeof r.decision === 'string' && Number.isFinite(at))
+        map.set(k, { decision: r.decision, ...(typeof r.choice === 'string' ? { choice: r.choice } : {}), at })
+      // A failed wake marks the record it follows, and only that one: a newer record of the same question stands alone.
+      const of = map.get(k)
+      if (r.kind === WAKE_FAILED && of && typeof r.text === 'string' && Date.parse(String(r.of)) === of.at) map.set(k, { ...of, unsent: r.text })
     } catch {
       // a torn or foreign line decides nothing
     }
@@ -331,11 +339,12 @@ async function readChatDecided($: EngineInterface, D: string, listed?: Listed): 
   keepParsed(path, listed, map)
   return map
 }
-// A record counts for this ask only: written after a stamped question was asked, else within the hour (RELAY_MS of
-// approve.mjs, which an id that is its text's hash needs: the same words asked again later are a new ask).
-const RELAY_MS = 60 * 60 * 1000
+// A record counts for this ask only: written after a stamped question was asked, else within the hour (RELAY_MS, as
+// approve.mjs reads it: an id that is its text's hash needs it, the same words asked again later being a new ask).
+// One whose wake failed counts for the hour only: after that --approved refuses it, so the question is open again.
 const chatDecisionOf = (q: Question, now: number) => {
   const r = q.approval && q.raw ? chatDecided.get(`${q.worker}\n${q.raw}`) : undefined
+  if (r?.unsent !== undefined && now - r.at >= RELAY_MS) return undefined
   return r && (q.stamped && q.askedAt ? r.at >= q.askedAt : now - r.at < RELAY_MS) ? r : undefined
 }
 // Decided in the master's chat: answered, for the set's send and the focus as for the drawing, so a pick held in the
@@ -1217,8 +1226,8 @@ async function decideMerge($: EngineInterface, pair: string, join: boolean) {
 // several repos wait on): shown once, and the pick goes to each of them.
 async function answerIn($: EngineInterface, q: Question, option: string, surface: RenderSurface, asked: Question[], twins: Question[] = []) {
   await note($, 'answer.pressed', { worker: q.worker, question: q.text, option, twins: twins.map(x => x.worker) })
-  // A twin whose own answer was already sent (not yet seen) is not answered twice.
-  for (const x of [q, ...twins.filter(t => !answered.has(keyOf(t)))]) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
+  // A twin whose own answer was already sent (not yet seen), or that the master's chat decided, is not answered twice.
+  for (const x of [q, ...twins.filter(t => !answered.has(keyOf(t)))].filter(x => !chatClosed(x))) await answerOne($, x, x.text === q.text ? option : `${aboutOf(q)} → ${option}`, surface, asked)
 }
 
 // A question's item id in the pane, by its slot (slotOf): Button keys must be unique per question.
@@ -1663,6 +1672,20 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
   } finally {
     delivering.delete(worker)
   }
+}
+
+// ส่งซ้ำ on a decision the master's chat recorded but could not deliver (#425): its recorded words are kept as an
+// approval answer and sent the way a kept answer is (deliverQueued: word for word, and never twice when they are
+// already in the worker's session).
+// at: the record's own time, so the dedupe also finds the first wake's words had they landed after all.
+async function resendRecorded($: EngineInterface, q: Question, chat: ChatDecision) {
+  const key = keyOf(q)
+  if (answered.has(key) || chat.unsent === undefined) return
+  answered.set(key, { text: chat.unsent, at: chat.at, seen: false, queued: true, approval: true })
+  await note($, 'answer.resend-recorded', { worker: q.worker, question: q.text })
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
+  await deliverQueued($, q.worker, 'resend')
 }
 
 // ทิ้ง on a queued answer: it is not sent, and its question can be answered again.
@@ -2236,6 +2259,8 @@ async function currentTheme($: EngineInterface): Promise<Theme> {
 const pad = (n: number) => String(n).padStart(2, '0')
 const DAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']
 const clock = (ms: number) => (Number.isFinite(ms) ? `${pad(new Date(ms).getHours())}:${pad(new Date(ms).getMinutes())}` : '?')
+// How a decision the master's chat recorded reads on its row.
+const chatSaid = (c: ChatDecision) => `ตอบแล้วใน chat ของ master: ${c.decision === 'allow' ? 'อนุมัติ' : 'ไม่อนุมัติ'}${c.choice ? ` "${c.choice}"` : ''} (${clock(c.at)})`
 // The clock, with the day and month when `ms` is not on the same day as `now`.
 const clockOn = (ms: number, now: number) => (new Date(ms).toDateString() === new Date(now).toDateString() ? clock(ms) : `${new Date(ms).getDate()}/${new Date(ms).getMonth() + 1} ${clock(ms)}`)
 const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.floor(ms / 1000))}s` : ms < 3_600_000 ? `${Math.floor(ms / 60_000)}m` : `${Math.floor(ms / 3_600_000)}h`)
@@ -2559,7 +2584,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const reg = await readWorkers($, D, inD('workers.json'))
   if (top) {
     const was = chatDecided
-    chatDecided = await readChatDecided($, D, inD('approvals.jsonl'))
+    chatDecided = await readChatDecided($, D, inD(APPROVALS_FILE))
     chatReadAt = now
     if (chatDecided !== was) $.ui.invalidate('ui.render')
   }
@@ -3117,8 +3142,13 @@ export const register: Register = on => {
       const pick = (o: string) => onPress($, () => answerIn($, q, o, e.surface, asked, twins).then(focusNext($, q, focusable)), `answer:${key}`)
       const like = suggested(q)
       // A pick held here and then decided in the chat: the chat's decision stands, and the held pick is not sent.
-      const chat = sent === undefined ? chatDecisionOf(q, now) : undefined
-      const answerable = sent === undefined && picked === undefined && !chat
+      // Twins: the buttons go only once every one of them is decided (in the chat, or sent from here); a press then
+      // answers only the ones still open (answerIn).
+      const decidedIn = [q, ...twins].map(x => ({ x, chat: chatDecisionOf(x, now) }))
+      const undecided = decidedIn.filter(({ x, chat }) => !chat && !answered.has(keyOf(x)))
+      const inChat = sent === undefined ? decidedIn.filter(d => d.chat) : []
+      const chat = undecided.length ? undefined : inChat[0]?.chat
+      const answerable = sent === undefined && picked === undefined && undecided.length > 0
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
       const peered = answered.get(key)?.peer === true
@@ -3176,7 +3206,16 @@ export const register: Register = on => {
             {chip(`ans-${id}-change`, 'เปลี่ยน', onPress($, () => unpick($, key).then(focusNext($, q, focusable, true))), 'quiet')}
           </Box>
         )}
-        {chat && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {chat.decision === 'allow' ? 'อนุมัติ' : 'ไม่อนุมัติ'}{chat.choice ? ` "${chat.choice}"` : ''} ({clock(chat.at)}) รอ {q.worker} รับ</Text>}
+        {chat && !chat.unsent && <Text color={P.ok} wrap="wrap">  ✓ {chatSaid(chat)} รอ {q.worker} รับ</Text>}
+        {/* Recorded by --approve, not delivered: ส่งซ้ำ sends the recorded words, and no new answer is offered. Each
+            twin's own record, whatever the others' state. */}
+        {inChat.filter(d => d.chat!.unsent !== undefined).map(({ x, chat: c }) => (
+          <Box key={`unsent-${x.worker}`} flexDirection="row" flexWrap="wrap" columnGap={2} paddingLeft={2}>
+            <Text color={P.warn} wrap="wrap">⚠ {chatSaid(c!)} แต่ปลุก {x.worker} ไม่สำเร็จ คำตอบยังไม่ถึง</Text>
+            {WORKER_NAME.test(x.worker) && chip(x === q ? `resend-chat-${id}` : `resend-chat-${id}-${x.worker}`, 'ส่งซ้ำ', onPress($, () => resendRecorded($, x, c!)), 'normal', nextKey())}
+          </Box>
+        ))}
+        {undecided.length > 0 && inChat.length > 0 && <Text color={P.ok} wrap="wrap">  ✓ ตอบแล้วใน chat ของ master: {inChat.map(d => d.x.worker).join(', ')} กดที่นี่ตอบเฉพาะ {undecided.map(d => d.x.worker).join(', ')}</Text>}
         {answerable && q.options.length > 0 && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="column" alignItems="flex-start" paddingLeft={2}>
             {q.options.map((o, k) => chip(`ans-${id}-${k}`, o, pick(o), k === 0 ? 'primary' : 'normal', nextKey()))}

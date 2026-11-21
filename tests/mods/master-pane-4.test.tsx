@@ -1784,6 +1784,124 @@ test('a set whose approval was answered in the master chat sends its other quest
   await ui.unmount()
 })
 
+// pane-approvals-batch (1), #425: twins (one approval two workers ask) lose their buttons only once every one is
+// decided; with one decided in the master chat, a press answers only the other, never the decided one a second time.
+test('a twin decided in the master chat keeps the buttons for the other twin, and a press answers only that one', async ($, on) => {
+  const REFUND = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const rec = (worker: string, at: number) => JSON.stringify({ at: iso(at), worker, id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const files: Record<string, { text: string; mtimeMs: number }> = {
+    ...workers(), ...threads(),
+    [REFUND]: { text: thread('thread:refund-flow', 'admin approves a refund in one click', ASK_PUSH), mtimeMs: NOW - 60_000 },
+    [CHECKOUT]: { text: thread('thread:checkout', 'new checkout page', ASK_PUSH), mtimeMs: NOW - 60_000 },
+  }
+  const w = world(on, files, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const answer = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').find(k => /^ans-worker-\d-0$/.test(k))
+  expect(await answer()).toBeDefined()
+  for (const [worker, at] of [['worker-3', NOW + 1_000], ['worker-2', NOW + 6_000]] as const) {
+    files[`${DATA}/approvals.jsonl`] = { text: `${rec(worker, at)}\n`, mtimeMs: at }
+    await w.clock.advance(5_000)
+    const other = worker === 'worker-3' ? 'worker-2' : 'worker-3'
+    expect(await texts(ui)).toContain(`ตอบแล้วใน chat ของ master: ${worker} กดที่นี่ตอบเฉพาะ ${other}`)
+    expect(await answer()).toBeDefined()
+  }
+  await ui.press({ key: (await answer())! })
+  expect(((w.store.get('masterPaneAnswered') ?? []) as [string, unknown][]).map(([k]) => k.split('\n')[0])).toEqual(['worker-3'])
+  expect(sends(w)).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('twins both decided in the master chat lose their buttons', async ($, on) => {
+  const REFUND = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const rec = (worker: string) => JSON.stringify({ at: iso(NOW + 1_000), worker, id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const files: Record<string, { text: string; mtimeMs: number }> = {
+    ...workers(), ...threads(),
+    [REFUND]: { text: thread('thread:refund-flow', 'admin approves a refund in one click', ASK_PUSH), mtimeMs: NOW - 60_000 },
+    [CHECKOUT]: { text: thread('thread:checkout', 'new checkout page', ASK_PUSH), mtimeMs: NOW - 60_000 },
+    [`${DATA}/approvals.jsonl`]: { text: `${rec('worker-2')}\n${rec('worker-3')}\n`, mtimeMs: NOW + 1_000 },
+  }
+  const w = world(on, files, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(5_000)
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => /^ans-worker-\d-/.test(k))).toEqual([])
+  expect(await texts(ui)).toMatch(/✓ ตอบแล้วใน chat ของ master: อนุมัติ "push"/)
+  await ui.unmount()
+})
+
+// pane-approvals-batch (3), #425: --approve recorded the owner's yes but could not wake the worker (a wake line after
+// the record). The row offers ส่งซ้ำ of the recorded words, never the answer buttons again; a wake line of an older
+// record marks nothing.
+test('a chat decision whose wake failed offers ส่งซ้ำ of its recorded words, never a new answer', async ($, on) => {
+  const RECORDED = 'Approval from the owner, given in the master chat and recorded by worker.mjs --approve at x, id a-00000000 (check it: node w --approved worker-3 a-00000000):\n\npush branch ขึ้น origin? [push | ไม่ push] → push'
+  const rec = (at: number) => JSON.stringify({ at: iso(at), worker: 'worker-3', id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const wake = (of: number) => JSON.stringify({ at: iso(of + 500), worker: 'worker-3', kind: 'wake', of: iso(of), what: ASK_PUSH, why: 'could not wake worker-3', text: RECORDED })
+  const files: Record<string, { text: string; mtimeMs: number }> = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }
+  files[`${DATA}/approvals.jsonl`] = { text: `${wake(NOW + 1_000)}\n${rec(NOW + 2_000)}\n`, mtimeMs: NOW + 2_000 }
+  const w = world(on, files, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(5_000)
+  expect(await label(ui, 'resend-chat-worker-3')).toBeUndefined()
+  files[`${DATA}/approvals.jsonl`] = { text: `${files[`${DATA}/approvals.jsonl`]!.text}${wake(NOW + 2_000)}\n`, mtimeMs: NOW + 6_000 }
+  await w.clock.advance(5_000)
+  expect(await texts(ui)).toMatch(/⚠ ตอบแล้วใน chat ของ master: อนุมัติ "push" \(\d\d:\d\d\) แต่ปลุก worker-3 ไม่สำเร็จ/)
+  expect(await label(ui, 'resend-chat-worker-3')).toBe('ส่งซ้ำ')
+  expect(await label(ui, 'ans-worker-3-0')).toBeUndefined()
+  await ui.press({ key: 'resend-chat-worker-3' })
+  for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
+  expect(woke(w)).toEqual([RECORDED])
+  expect(await label(ui, 'ans-worker-3-0')).toBeUndefined()
+  await ui.unmount()
+})
+
+// Past the hour --approved refuses a master record, so a wake that never landed leaves the question open: no ส่งซ้ำ of
+// words the worker cannot check, the answer buttons back.
+test('a chat decision whose wake failed over an hour ago offers the buttons again, not ส่งซ้ำ', async ($, on) => {
+  // A stamped ask, so the record counts for that ask with no hour of its own; only the failed wake ends it.
+  const at = NOW - 3_700_000
+  const rec = JSON.stringify({ at: iso(at), worker: 'worker-3', id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const wake = JSON.stringify({ at: iso(at + 500), worker: 'worker-3', kind: 'wake', of: iso(at), what: ASK_PUSH, why: 'could not wake worker-3', text: 'Approval from the owner … → push' })
+  const files: Record<string, { text: string; mtimeMs: number }> = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }
+  files[CHECKOUT] = { text: thread('thread:checkout', 'new checkout page', ASK_PUSH).replace('waiting_on_owner:', `waiting_at: ${iso(NOW - 4_000_000)}\nwaiting_stamps: ${iso(NOW - 4_000_000)}\nwaiting_on_owner:`), mtimeMs: NOW - 60_000 }
+  files[`${DATA}/approvals.jsonl`] = { text: `${rec}\n`, mtimeMs: at }
+  const w = world(on, files, { agents: [AGENTS[0], IDLE_W3] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(5_000)
+  // Delivered (no wake line): the record stands past the hour, as before.
+  expect(await label(ui, 'ans-worker-3-0')).toBeUndefined()
+  files[`${DATA}/approvals.jsonl`] = { text: `${rec}\n${wake}\n`, mtimeMs: NOW + 6_000 }
+  await w.clock.advance(5_000)
+  expect(await label(ui, 'resend-chat-worker-3')).toBeUndefined()
+  expect(await label(ui, 'ans-worker-3-0')).toBeDefined()
+  await ui.unmount()
+})
+
+// Twins: each twin's own failed wake shows on the row with its own ส่งซ้ำ, sending only that twin's recorded words.
+test('a twin whose chat decision could not be delivered gets its own ส่งซ้ำ on the row', async ($, on) => {
+  const REFUND = `${DATA}/domains/shop-demo/threads/refund-flow.md`
+  const rec = (worker: string) => JSON.stringify({ at: iso(NOW + 1_000), worker, id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'allow', choice: 'push', by: 'owner', via: 'master', master: 'sess-master' })
+  const wake = JSON.stringify({ at: iso(NOW + 1_500), worker: 'worker-3', kind: 'wake', of: iso(NOW + 1_000), what: ASK_PUSH, why: 'could not wake worker-3', text: 'words for worker-3' })
+  const files: Record<string, { text: string; mtimeMs: number }> = {
+    ...workers(), ...threads(),
+    [REFUND]: { text: thread('thread:refund-flow', 'admin approves a refund in one click', ASK_PUSH), mtimeMs: NOW - 60_000 },
+    [CHECKOUT]: { text: thread('thread:checkout', 'new checkout page', ASK_PUSH), mtimeMs: NOW - 60_000 },
+    [`${DATA}/approvals.jsonl`]: { text: `${rec('worker-2')}\n${rec('worker-3')}\n${wake}\n`, mtimeMs: NOW + 1_500 },
+  }
+  const w = world(on, files, { idle: true, cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(5_000)
+  expect(await texts(ui)).toMatch(/⚠ ตอบแล้วใน chat ของ master: อนุมัติ "push" \(\d\d:\d\d\) แต่ปลุก worker-3 ไม่สำเร็จ/)
+  expect(await texts(ui)).not.toMatch(/แต่ปลุก worker-2 ไม่สำเร็จ/)
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect(keys.filter(k => k.startsWith('resend-chat-'))).toHaveLength(1)
+  expect(keys.filter(k => /^ans-worker-\d-/.test(k))).toEqual([])
+  await ui.unmount()
+})
+
 // #457: two live masters write one pane-events.jsonl, so the heartbeat names its master's session; pane-watch.mjs
 // reads only its own master's stamps.
 test("the pane's poll.start and poll.alive carry its master's session id", async ($, on) => {

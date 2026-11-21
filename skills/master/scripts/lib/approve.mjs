@@ -1,5 +1,6 @@
 // The owner's approval given in the master chat (owner 2026-11-16: "คำสั่งผ่าน master ถือเป็นคำสั่งของฉัน"; the owner
-// works over remote control and cannot press the pane or open a worker's session). worker.mjs --pending lists what
+// works over remote control and cannot open a worker's session). Since #425 the pane is the one place to answer, and
+// this path stays only for a yes the owner types in the master unasked. worker.mjs --pending lists what
 // every worker waits on (a PermissionRequest the broker queued, an [อนุมัติ] question in its thread), each with an id;
 // --approve <worker> <id> allow|deny decides one. An allow needs the master's own transcript to show the owner gave it:
 // the latest prompt is the owner's (as safety-confirm reads it: origin human, promptSource typed or queued, so a
@@ -13,8 +14,9 @@ import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { entries, isResult, isYes, plainAnswer, textOf, typedByOwner } from '../../../../scripts/safety-confirm.mjs';
 
-export { entries };
-export const APPROVALS_FILE = 'approvals.jsonl';
+import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
+
+export { entries, APPROVALS_FILE, RELAY_MS, WAKE_FAILED };
 const WINDOW_MS = 15 * 60 * 1000; // as long as a safety switch's yes stays good
 export const APPROVAL_FROM = 'Approval from the owner, given in the master chat and recorded by worker.mjs --approve';
 export const DENIAL_FROM = 'Not approved: a no from the master chat, recorded by worker.mjs --approve';
@@ -66,7 +68,9 @@ export const requestLine = (r) => {
 
 // A prompt the session got: a user entry that is no tool result. Claude Code's own meta lines with no origin (hook
 // context, reminders) are not prompts; a peer's message is (isMeta with origin peer), so it counts as the latest.
-const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === true && e.origin == null);
+// #425: a harness task notification (a background job ended) is Claude Code's, not anyone's message: no prompt, so one
+// that lands after the owner's yes or press never hides it.
+const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === true && e.origin == null) && e.origin?.kind !== 'task-notification';
 // Approval-shaped: a yes, or one of these, once every id, the worker's name and the choice are taken out.
 const APPROVE_WORDS = new Set(['อนุมัติ', 'อนุมัติเลย', 'อนุมัติทั้งหมด', 'อนุญาต', 'approve', 'approved', 'approve all', 'allow', 'ทั้งหมด', 'all']);
 const approves = (text, drop) => {
@@ -379,7 +383,5 @@ export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
 // The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && (id === undefined || r.id === id)).at(-1);
-// How long a relayed approval stays good for --approved: a question's id is its text's hash, so the same question
-// asked again later is a new ask, never approved by an old record.
-export const RELAY_MS = 60 * 60 * 1000;
+// A failed wake's line (kind wake) is no decision.
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && (id === undefined || r.id === id)).at(-1);
