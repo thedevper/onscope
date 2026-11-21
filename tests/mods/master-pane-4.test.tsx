@@ -1783,3 +1783,29 @@ test('a set whose approval was answered in the master chat sends its other quest
   expect(sends(w)[0]).not.toContain('push')
   await ui.unmount()
 })
+
+// #457: two live masters write one pane-events.jsonl, so the heartbeat names its master's session; pane-watch.mjs
+// reads only its own master's stamps.
+test("the pane's poll.start and poll.alive carry its master's session id", async ($, on) => {
+  const w = world(on, { ...workers(), ...asking(ASK_CLIP) })
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.start')).toMatchObject([{ by: 'session.start', master: 'sess-master' }])
+  expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }])
+})
+
+// #457 review: a /clear or /resume goes on under another id with no new poll.start; the next tick stamps it at once,
+// not ALIVE_MS later, so pane-watch finds this master's id before its grace ends.
+// Master review of #464: the id is read at each tick, so a session.end seen before the id moves stamps no old id.
+test('a master that goes on under another id writes poll.alive with the new id at the next tick', async ($, on) => {
+  const w = world(on, { ...workers(), ...asking(ASK_CLIP) })
+  await $.session.start(START)
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }])
+  await $.session.end({ sessionId: 'sess-master', reason: 'clear' })
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.alive')).toHaveLength(1) // ended, id not moved yet: nothing to stamp
+  w.self.id = 'sess-master-2'
+  await w.clock.advance(2_000)
+  expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }, { master: 'sess-master-2' }])
+})

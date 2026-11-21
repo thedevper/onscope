@@ -174,6 +174,7 @@ const ALIVE_MS = 10 * 60_000 // poll.alive this often, so a reader of the log se
 let tickAt = 0 // when the last tick started
 let tickGen = 0
 let aliveAt = -Infinity
+let aliveFor: string | undefined // the session id the last poll.alive carried
 const NO_ERROR = { message: '', at: -Infinity, skipped: 0 }
 let lastError = NO_ERROR
 let pollTroubled = false
@@ -2434,7 +2435,9 @@ async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitSt
 // Background work: a queue listing each second and the agents listing on its own TTL; a change
 // redraws the pane, a new request raises one toast, and the status line part counts what waits.
 // Issue #402: the pane's own life is logged (pane.open, pane.closed, poll.start, poll.error, poll.stuck, and poll.alive
-// every ALIVE_MS), so a pane that stops leaves a trace; the life events are written at once, not at the next tick's
+// every ALIVE_MS), so a pane that stops leaves a trace; poll.start and poll.alive carry this session's id (`master`),
+// as two live masters share the log and pane-watch.mjs reads only its own (#457), and a tick that finds the id
+// changed (/clear, /resume go on under another id with no new poll.start) writes poll.alive at once; the life events are written at once, not at the next tick's
 // flush. A tick that throws is logged with its message; the same message again within ALIVE_MS is counted, and the
 // count written (as `skipped`) when another message, a good tick or ALIVE_MS ends the run. One tick that never settles
 // no longer wedges every later one: past TICK_STUCK_MS the next runs, and the stuck one, should it resume, stops at its
@@ -2453,9 +2456,11 @@ async function tick($: EngineInterface) {
   let now = tickAt
   try {
     now = tickAt = await $.clock.now()
-    if (now - aliveAt >= ALIVE_MS) {
+    const master = await $.session.id().catch(() => undefined)
+    if (now - aliveAt >= ALIVE_MS || master !== aliveFor) {
       aliveAt = now
-      await note($, 'poll.alive', { ms: POLL_MS })
+      aliveFor = master
+      await note($, 'poll.alive', { ms: POLL_MS, master })
     }
     await tickNow($, () => { if (gen !== tickGen) throw SUPERSEDED }, now)
     pollTroubled = false
@@ -2682,7 +2687,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
 function startPolling($: EngineInterface, by: string) {
   if (poll) return
   poll = $.clock.every(POLL_MS, () => void tick($).catch(err => note($, 'poll.error', { message: errText(err) }).catch(() => undefined)))
-  void noteNow($, 'poll.start', { by, ms: POLL_MS }).catch(() => undefined)
+  void $.session.id().catch(() => undefined).then(master => noteNow($, 'poll.start', { by, ms: POLL_MS, master })).catch(() => undefined)
 }
 
 async function openPane($: EngineInterface, t: Theme, focus: boolean, by: string) {

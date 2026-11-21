@@ -101,3 +101,36 @@ test('a log it cannot read never fails the prompt', () => {
   assert.equal(res.code, 0);
   assert.match(res.stderr, /onscope pane-watch:/);
 });
+
+// #457: a second live master's pane writes the same log, so its fresh lines hid this master's lost pane. The pane
+// stamps its heartbeat (poll.start, poll.alive) with its session id (`master`): this master's newest stamped line
+// decides; another master's stamped lines and the unstamped ones between them are not this master's pane.
+test("only this master's own stamped lines count once the log carries stamps", () => {
+  const D = tempDir();
+  const mine = (msAgo, kind = 'poll.alive') => line(msAgo, kind, { master: MASTER });
+  const other = (msAgo) => line(msAgo, 'poll.alive', { master: 'bbbbbbbb-1111-2222-3333-444444444444' });
+  write(D, 'pane-events.jsonl', [mine(STALE_MS + 1), other(60_000), line(30_000, 'item.drawn')]);
+  assert.equal(paneState(D, NOW, MASTER), 'stale', "another master's fresh lines never hide this one's lost pane");
+  write(D, 'pane-events.jsonl', [other(STALE_MS + 1), line(STALE_MS + 1, 'item.drawn')]);
+  assert.equal(paneState(D, NOW, MASTER), 'stale', 'only another master stamps: this one has no pane');
+  write(D, 'pane-events.jsonl', [mine(60_000, 'poll.start'), other(30_000), line(10_000, 'item.drawn')]);
+  assert.equal(paneState(D, NOW, MASTER), 'alive');
+  write(D, 'pane-events.1.jsonl', [mine(5 * 60_000)]);
+  write(D, 'pane-events.jsonl', [other(30_000)]);
+  assert.equal(paneState(D, NOW, MASTER), 'alive', 'its stamp in the older file, after the turn-over');
+  // A log with no stamp at all (a pane from before them): the newest line decides, as before.
+  write(D, 'pane-events.1.jsonl', []);
+  write(D, 'pane-events.jsonl', [line(STALE_MS + 1, 'poll.alive'), line(60_000, 'item.drawn')]);
+  assert.equal(paneState(D, NOW, MASTER), 'alive');
+  // Its stamp is found behind a busy tail: the real log writes up to about 120 KB in 15 minutes (2026-11-21).
+  const filler = Array.from({ length: 2000 }, (_, i) => line(30_000, 'item.drawn', { text: `row ${i} ${'x'.repeat(100)}` }));
+  write(D, 'pane-events.jsonl', [mine(5 * 60_000), other(60_000), ...filler]);
+  assert.equal(paneState(D, NOW, MASTER), 'alive', "this master's stamp a few hundred KB back");
+});
+
+test("the hook in a master whose pane is lost speaks though another master's pane logs", () => {
+  const { D, go } = hook();
+  const now = Date.now();
+  writeFileSync(join(D, 'pane-events.jsonl'), [{ at: new Date(now - STALE_MS - 60_000).toISOString(), kind: 'poll.alive', master: MASTER }, { at: new Date(now).toISOString(), kind: 'poll.alive', master: 'bbbbbbbb-1111-2222-3333-444444444444' }].map((l) => `${JSON.stringify(l)}\n`).join(''));
+  assert.equal(contextOf(go().stdout), NOTICE);
+});

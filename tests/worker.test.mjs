@@ -2896,10 +2896,10 @@ const map = (s, args) => {
 const threadFile = (s, name) => join(s.data, 'domains', 'shop-demo', 'threads', `${name}.md`);
 const NO_THREAD = BASE.filter((a, i) => a !== '--thread' && BASE[i - 1] !== '--thread');
 // A session file as Claude Code writes it (CFG/sessions/<pid>.json): the captured sample of its kind (tests/fixtures/real,
-// so a refreshed sample reaches holderOf here too) at this pid, now, then `over`. Each field `over` sets is one the
+// so a refreshed sample reaches holderOf here too) at this pid, now (its procStart that pid's own start, as Claude Code writes it), then `over`. Each field `over` sets is one the
 // test is about; the rest stay as captured (the interactive one's tmux, the bg one's peer name source).
 // A bg one's jobId is its sessionId's first 8 characters, as in the sample.
-const realSession = (s, pid, over = {}) => s.session(pid, { ...(over.kind === 'bg' ? { ...bgSample, jobId: over.sessionId?.slice(0, 8) ?? bgSample.jobId } : interactiveSample), pid, cwd: s.cwd, startedAt: Date.now(), messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, ...over });
+const realSession = (s, pid, over = {}) => s.session(pid, { ...(over.kind === 'bg' ? { ...bgSample, jobId: over.sessionId?.slice(0, 8) ?? bgSample.jobId } : interactiveSample), pid, cwd: s.cwd, startedAt: Date.now(), messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, procStart: startOf(pid), ...over });
 
 test('a start on a thread the master owns in the map is refused in one line naming it; its destination stays', () => {
   const s = setup();

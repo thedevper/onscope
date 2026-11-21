@@ -1,9 +1,11 @@
 // Claude Code's live sessions and who holds a thread, one reader for worker.mjs, map.mjs (--take) and lock.mjs
 // (docs/formats.md: <config>/sessions/<pid>.json; callers pass the workers.json list). Imports nothing from skills/, so lock.mjs keeps a
 // hook's load chain inside scripts/. peer-guard.mjs keeps its own copy by design; a test holds it to this one.
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { configDir } from './paths.mjs';
+import { parseStarts, psStartArgv, sameStart } from './proc.mjs';
 
 // fn's value, or `or` when it throws or gives nothing (a file that cannot be read counts as not there).
 export const quiet = (fn, or) => {
@@ -25,12 +27,24 @@ export function alive(pid) {
   }
 }
 
+// The start times of `pids` (proc.mjs parseStarts), by one ps; an empty Map when ps fails or no pid is given.
+export function readStarts(pids) {
+  if (!pids.length) return new Map();
+  const [cmd, ...args] = psStartArgv(pids);
+  return parseStarts(quiet(() => spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000 }).stdout, ''));
+}
+
 // Live interactive and background sessions (kind "interactive" or "bg", pid running; a bg one also has its short
-// jobId), newest first. A file that is not JSON or not a session is skipped.
-export const liveSessions = (cfg = configDir()) => quiet(() => readdirSync(join(cfg, 'sessions')), [])
-  .filter((f) => f.endsWith('.json')).map((f) => quiet(() => JSON.parse(readFileSync(join(cfg, 'sessions', f), 'utf8'))))
-  .filter((s) => typeof s?.sessionId === 'string' && s.sessionId && (s.kind === 'interactive' || s.kind === 'bg') && alive(s.pid))
-  .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+// jobId), newest first. A file that is not JSON or not a session is skipped, and so is one whose pid runs another
+// process than the one it records (procStart differs: the pid given out again, proc.mjs sameStart). A file with no
+// procStart, or a start ps cannot read, counts by its pid alone.
+export function liveSessions(cfg = configDir()) {
+  const found = quiet(() => readdirSync(join(cfg, 'sessions')), [])
+    .filter((f) => f.endsWith('.json')).map((f) => quiet(() => JSON.parse(readFileSync(join(cfg, 'sessions', f), 'utf8'))))
+    .filter((s) => typeof s?.sessionId === 'string' && s.sessionId && (s.kind === 'interactive' || s.kind === 'bg') && alive(s.pid));
+  const starts = readStarts(found.filter((s) => typeof s.procStart === 'string').map((s) => s.pid));
+  return found.filter((s) => sameStart(s.pid, s.procStart, starts) !== false).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+}
 
 export const threadId = (t) => (t.startsWith('thread:') ? t : `thread:${t}`);
 export const sameDir = (a, b) => quiet(() => realpathSync.native(a) === realpathSync.native(b), false);

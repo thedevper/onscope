@@ -14,7 +14,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { splitCommand } from '../../../scripts/lib/caller.mjs';
-import { MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { envNames, envPrefix, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { startWords } from '../../../scripts/lib/proc.mjs';
 import { configDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { which } from '../../../scripts/lib/tools.mjs';
 import { checkName, domainDir, frontmatter, listDomains, sessionSlug } from '../../map/scripts/store.mjs';
@@ -73,21 +74,6 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } =
   return { line, manual, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', cwd, `${end}; ${line}; exec ${quote(shell)} -l`] };
 }
 
-// The variables a line started in a tmux pane clears (`env -u`): the session ids, every CMUX_* but CMUX_SOCKET_PATH,
-// and what a Claude Code session sets for the processes it runs. The tmux server cmux's local-tmux runs keeps the
-// environment of the process that started it: read with show-environment -g on 2026-11-21, it carried another
-// session's CLAUDECODE, CLAUDE_PID, CLAUDE_CODE_SESSION_ID and CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN, so a master
-// started there took that session's messaging socket. A background session's CLAUDE_JOB_DIR (master-start.mjs drops
-// ONSCOPE_MASTER under it, so the master would not record itself) and a worker's claim token too. Never
-// CLAUDE_CONFIG_DIR or a setting the owner exports (CLAUDE_EFFORT stays: it may be the owner's).
-const SESSION_VARS = /^(?:CLAUDECODE|CLAUDE_PID|CLAUDE_JOB_DIR|ONSCOPE_CLAIM|CLAUDE_CODE_(?:SESSION_ATTENDED|ENTRYPOINT|EXECPATH|MESSAGING_[A-Z0-9_]+|CHILD_[A-Z0-9_]+))$/;
-export const clearNames = (names) => [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...names.filter((n) => (/^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH') || SESSION_VARS.test(n)).sort()])];
-// What a start line in tmux runs under: those variables cleared, and the given PATH (the starting session's, not the
-// tmux server's, fixed when the server started, maybe without node). `names` are the variables in play: this
-// process's and tmux's, read from show-environment's lines (NAME=value, or -NAME for one removed) by envNames.
-export const envPrefix = (names, path) => `env ${clearNames(names).map((n) => `-u ${n}`).join(' ')} PATH=${quote(path)}`;
-export const envNames = (text) => String(text ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean);
-
 // The step that ends the old master in the respawned pane, or '' when `old` is not a pid with a start time. Only
 // that process: the pid must still have the start time read before the respawn (ps lstart, words joined by one
 // space, read with LC_ALL=C TZ=UTC0 both times: the pane gets tmux's environment, whose TZ may differ from the
@@ -95,7 +81,7 @@ export const envNames = (text) => String(text ?? '').split('\n').map((l) => /^-?
 // /bin/sh: the line itself may be read by fish (tmux's default-shell), which has no while or $((…)); the script
 // holds no single quote and no backslash, so one pair of single quotes carries it through either shell.
 export function endOld(old) {
-  const start = String(old?.start ?? '').trim().split(/\s+/).join(' ');
+  const start = startWords(old?.start);
   if (!Number.isInteger(old?.pid) || old.pid <= 1 || !/^[A-Za-z0-9: ]+$/.test(start)) return '';
   const p = old.pid;
   return `/bin/sh -c ${quote(`set -- $(LC_ALL=C TZ=UTC0 ps -o lstart= -p ${p}); [ "$*" = "${start}" ] || exit 0; kill -TERM ${p} 2>/dev/null; n=0; while [ $n -lt 50 ] && kill -0 ${p} 2>/dev/null; do sleep 0.1; n=$((n+1)); done; kill -0 ${p} 2>/dev/null && kill -KILL ${p}; exit 0`)}`;

@@ -541,10 +541,12 @@ test('--take refuses a live owner (the master, a registered bg worker), takes fr
   const cfg = env.CLAUDE_CONFIG_DIR;
   const sessions = join(cfg, 'sessions');
   const kids = [];
+  // A live session file carries its process's own start, as Claude Code writes it; a sample's fixed one reads as a reused pid.
+  const startOf = (pid) => execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', TZ: 'UTC', LC_ALL: 'C' } }).trim();
   const live = (s) => {
     const kid = spawn('sleep', ['30'], { stdio: 'ignore' });
     kids.push(kid);
-    writeFileSync(join(sessions, `${kid.pid}.json`), JSON.stringify({ ...s, pid: kid.pid }));
+    writeFileSync(join(sessions, `${kid.pid}.json`), JSON.stringify({ ...s, pid: kid.pid, procStart: startOf(kid.pid) }));
   };
   const ended = (s) => {
     const pid = Number(execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }));

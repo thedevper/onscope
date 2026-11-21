@@ -152,9 +152,11 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   }
   const clock = { ...kitClock, advance: spend(kitClock.advance), set: spend(kitClock.set) }
   on('env.get', (_, e) => ({ value: env[e.name] }))
-  on('session.id', () => ({ value: 'sess-master' }))
+  const self = { id: 'sess-master' } // this master's session id; a test moves it as /clear or /resume does
+  on('session.id', () => ({ value: self.id }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => e)
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('session.receive', (_, e) => ({ text: e.text }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
@@ -361,7 +363,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   })
   // What landed in the queue as a decision, by file name.
   const decisions = () => Object.fromEntries(Object.entries(files).filter(([p]) => p.endsWith('.decision')).map(([p, f]) => [p.slice(QUEUE.length + 1), 'text' in f ? f.text : '']))
-  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, handed, copies, fillModes, live, invalidates: () => invalidates }
+  return { delivered, clock, writes, runs, toasts, tools, listed, reads, stats, store, decisions, files, statuses, fills, sends, handed, copies, fillModes, live, self, invalidates: () => invalidates }
 }
 
 // The answers that reached a background worker: each wake's text, in order.

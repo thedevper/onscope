@@ -29,27 +29,35 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
   const sessions = join(cfg, 'sessions');
   mkdirSync(sessions);
   const kid = spawn('sleep', ['30'], { stdio: 'ignore' });
+  const old = spawn('sleep', ['30'], { stdio: 'ignore' });
   try {
-    const put = (s, pid, sessionId) => writeFileSync(join(sessions, `${pid}.json`), JSON.stringify({ ...s, pid, sessionId, messagingSocketPath: `/tmp/cc-socks/${pid}.sock` }));
+    // Each file records its own process's start (procStart, as Claude Code writes it), but one: a file left by a
+    // session whose pid was given out again since records another start, and is no live session (#455 card).
+    const startOf = (pid) => execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' } }).trim();
+    const put = (s, pid, sessionId, procStart = startOf(pid)) => writeFileSync(join(sessions, `${pid}.json`), JSON.stringify({ ...s, pid, sessionId, procStart, messagingSocketPath: `/tmp/cc-socks/${pid}.sock` }));
     put(interactive, kid.pid, 'live-interactive');
     put(bg, process.pid, 'live-bg');
     put(bg, 1, 'eperm-bg'); // runs, under root
     const ended = endedPid();
-    put(interactive, ended, 'ended');
+    put(interactive, ended, 'ended', interactive.procStart);
+    put(interactive, old.pid, 'reused', 'Fri Nov  6 06:49:03 2026'); // its pid now another program's
+    const { procStart, ...unstamped } = bg; // a file with no procStart cannot tell a reused pid: counted by its pid
+    writeFileSync(join(sessions, `${process.ppid}.json`), JSON.stringify({ ...unstamped, pid: process.ppid, sessionId: 'no-start', messagingSocketPath: `/tmp/cc-socks/${process.ppid}.sock` }));
     writeFileSync(join(sessions, '7.json'), '{"pid": 7, "sess'); // cut off mid-write
     writeFileSync(join(sessions, 'notes.txt'), 'not a session');
     const lib = liveSessions(cfg).map((s) => s.sessionId);
-    assert.deepEqual(new Set(lib), new Set(['live-interactive', 'live-bg', 'eperm-bg']));
+    assert.deepEqual(new Set(lib), new Set(['live-interactive', 'live-bg', 'eperm-bg', 'no-start']));
 
     // peer-guard as a start installs it: <config>/onscope/peer-guard.mjs, its config folder the parent.
     mkdirSync(join(cfg, 'onscope'));
     copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), join(cfg, 'onscope', 'peer-guard.mjs'));
     const { fromMaster } = await import(pathToFileURL(join(cfg, 'onscope', 'peer-guard.mjs')).href);
     const guardSees = (pid) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`).why);
-    const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended };
+    const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended, reused: old.pid, 'no-start': process.ppid };
     for (const [id, pid] of Object.entries(files)) assert.equal(guardSees(pid), lib.includes(id), id);
   } finally {
     kid.kill();
+    old.kill();
   }
 });
 

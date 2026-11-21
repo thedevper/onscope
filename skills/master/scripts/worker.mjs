@@ -59,12 +59,12 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { claudeLine, envNames, envPrefix, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
-import { envNames, envPrefix } from './restart.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
-import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { jobsSince, liveSessions, quiet, readStarts, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
+import { sameStart } from '../../../scripts/lib/proc.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -209,7 +209,7 @@ function openTerminal(name, cwd, line) {
 // name too, #445). One stale (left by a reboot), or live with no master in it (a shell left after the master quit:
 // restart.mjs --self respawns the pane as `…; <start line>; exec <shell> -l`), is closed first. Then the start line
 // runs there detached, in the master folder, and is attached in front. tmux runs it with its server's environment,
-// which keeps the session that started the server (restart.mjs clearNames): those variables are cleared and this
+// which keeps the session that started the server (scripts/lib/master.mjs clearNames): those variables are cleared and this
 // PATH is given, as restart.mjs --self does. The line is built before anything is closed, so a line that cannot be
 // built closes nothing. Returns { where, note }, where '' when it did not open; undefined when no such session exists
 // and --tmux was not given (the caller opens a workspace or a window as before).
@@ -1600,8 +1600,9 @@ function sessionLock(reason, name) {
 // Its process still runs: that pid, started at that time (a pid alone may be another program's by now). A start in any
 // other form than ps prints cannot tell a reused pid apart, so a live pid then counts as held.
 function lockHeld({ pid, start }) {
-  const now = quiet(() => spawnSync('ps', ['-p', pid, '-o', 'lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', TZ: 'UTC', LC_ALL: 'C' } }).stdout.trim().replace(/\s+/g, ' '), '');
-  return !!now && (now === start || !/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(start));
+  const p = Number(pid);
+  const now = readStarts([p]);
+  return now.has(p) && (sameStart(p, start, now) || !/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(start));
 }
 
 // The default branch an adopted worker's own worktree starts from: origin's (fetched first), else the local one.

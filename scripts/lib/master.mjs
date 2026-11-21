@@ -57,3 +57,18 @@ export function modeFlags(argv) {
   }
   return keep;
 }
+
+// The variables a line started in a tmux pane clears (`env -u`): the session ids, every CMUX_* but CMUX_SOCKET_PATH,
+// and what a Claude Code session sets for the processes it runs. The tmux server cmux's local-tmux runs keeps the
+// environment of the process that started it: read with show-environment -g on 2026-11-21, it carried another
+// session's CLAUDECODE, CLAUDE_PID, CLAUDE_CODE_SESSION_ID and CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN, so a master
+// started there took that session's messaging socket. A background session's CLAUDE_JOB_DIR (master-start.mjs drops
+// ONSCOPE_MASTER under it, so the master would not record itself) and a worker's claim token too. Never
+// CLAUDE_CONFIG_DIR or a setting the owner exports (CLAUDE_EFFORT stays: it may be the owner's).
+const SESSION_VARS = /^(?:CLAUDECODE|CLAUDE_PID|CLAUDE_JOB_DIR|ONSCOPE_CLAIM|CLAUDE_CODE_(?:SESSION_ATTENDED|ENTRYPOINT|EXECPATH|MESSAGING_[A-Z0-9_]+|CHILD_[A-Z0-9_]+))$/;
+export const clearNames = (names) => [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', ...names.filter((n) => (/^CMUX_[A-Z0-9_]+$/.test(n) && n !== 'CMUX_SOCKET_PATH') || SESSION_VARS.test(n)).sort()])];
+// What a start line in tmux runs under: those variables cleared, and the given PATH (the starting session's, not the
+// tmux server's, fixed when the server started, maybe without node). `names` are the variables in play: this
+// process's and tmux's, read from show-environment's lines (NAME=value, or -NAME for one removed) by envNames.
+export const envPrefix = (names, path) => `env ${clearNames(names).map((n) => `-u ${n}`).join(' ')} PATH=${quote(path)}`;
+export const envNames = (text) => String(text ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean);

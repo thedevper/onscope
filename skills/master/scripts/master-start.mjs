@@ -1,9 +1,10 @@
 // SessionStart hook of the master (its own entry in hooks/hooks.json, beside the core's scripts/session-start.mjs):
 // the worker claim, the master page and the master settings notes. It prints nothing when it has nothing to say,
 // so a session with no master set up gets no context from it. Every part fails alone, never the hook.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
@@ -95,6 +96,20 @@ function masterNotes(cwd) {
   return `${why}${stale.length ? 'The master settings were rewritten without them.' : 'The master settings were rewritten to run the installed onscope through its shims, whatever its version.'} Run worker.mjs only as: node ${shim} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once that the master can be restarted when convenient to load the new settings.`;
 }
 
+// The statuses an older master is ended in at once: no turn runs, or it waits on the owner (owner 2026-11-21: one on a
+// prompt is ended too; the prompt is kept in its conversation).
+const IDLE = new Set(['idle', 'waiting']);
+// The waiter ends one only once its turn has ended: idle, or waiting for the owner's next input. A permission prompt
+// mid-turn ("waitingFor": "permission prompt") is a turn under way, never cut off.
+const turnEnded = (s) => s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed');
+// How often, and how long, the waiter reads a busy older master's session file.
+const WAIT_EVERY_MS = 1000;
+const WAIT_FOR_MS = 12 * 3600e3;
+// The waiter nameLines leaves for a busy older master (not the hook: no stdin is read).
+if (process.argv[2] === '--end-when-idle') {
+  await endWhenIdle(JSON.parse(process.argv[3]));
+  process.exit(0);
+}
 const input = await readStdin();
 // A background session is never the master (issue #401). Claude Code's background service (`claude daemon run`) keeps
 // the environment of the `claude --bg` that started it, and every background session takes the service's, not its
@@ -159,8 +174,10 @@ async function handOver(from, to) {
 // it), so a reused pid is never signalled, and whose command line's --settings file sets ONSCOPE_MASTER to this data
 // folder (the master settings, or cmux's copy of them). Older: started before this master's own claude (read as
 // restart.mjs masterProcess reads it), so two masters starting together never end each other, and nothing is ended
-// when this one's own process cannot be read. Plainly idle: a turn the owner may be in, a permission prompt or a
-// question waiting on the owner (status "waiting"), or a status not written, is never cut off. Any other
+// when this one's own process cannot be read. One idle, or waiting on a prompt or a question (status "waiting": no
+// work runs; its conversation is kept, `claude --resume` opens it), is ended at once. One in a turn (busy), or whose
+// status is not written, is never cut off: a detached waiter (--end-when-idle) ends it once its status reads idle or
+// waiting (#456; an older master kept the name while busy or waiting, and every worker report was refused). Any other
 // session with the name is left running and named.
 // The settings a command line names (`--settings <file>` or `--settings=<file>`), read as JSON. ps loses the quoting,
 // so a path with a space reads as several words: the shortest run of words from the flag on that is a settings file.
@@ -174,33 +191,79 @@ function settingsOf(command) {
   return undefined;
 }
 async function nameLines(D, id) {
-  const { liveSessions } = await import('../../../scripts/lib/sessions.mjs');
+  const { liveSessions, readStarts } = await import('../../../scripts/lib/sessions.mjs');
   const others = liveSessions(configDir()).filter((s) => s.kind === 'interactive' && s.name === 'onscope-master' && s.sessionId !== id);
   if (!others.length) return '';
   const { masterProcess } = await import('./restart.mjs');
+  const { sameStart, startWords } = await import('../../../scripts/lib/proc.mjs');
   const ps = (args) => spawnSync('ps', args, { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' }, timeout: 5000 }).stdout ?? '';
-  const words = (t) => String(t ?? '').trim().split(/\s+/).join(' ');
   const me = masterProcess(ps);
-  const since = (t) => Date.parse(`${words(t)} GMT`);
+  const since = (t) => Date.parse(`${startWords(t)} GMT`);
+  const starts = readStarts(others.map((s) => s.pid));
   const isMaster = (s) => {
-    const start = words(ps(['-o', 'lstart=', '-p', String(s.pid)]));
-    if (!start || start !== words(s.procStart) || !(since(start) < since(me?.start))) return false;
+    if (sameStart(s.pid, s.procStart, starts) !== true || !(since(starts.get(s.pid)) < since(me?.start))) return false;
     const env = settingsOf(ps(['-ww', '-o', 'command=', '-p', String(s.pid)]).trim())?.env;
     return typeof env?.ONSCOPE_MASTER === 'string' && real(env.ONSCOPE_MASTER) === real(D);
   };
-  const ended = [];
-  const left = [];
+  const [ended, later, left] = [[], [], []];
   for (const s of others.filter((x) => x.pid !== me?.pid)) {
-    let gone = false;
+    const what = `${s.sessionId} (pid ${s.pid}, ${s.status ?? 'status unknown'})`;
+    const file = join(configDir(), 'sessions', `${s.pid}.json`);
     try {
-      gone = s.status === 'idle' && isMaster(s) && process.kill(s.pid, 'SIGTERM');
-    } catch {}
-    (gone ? ended : left).push(`${s.sessionId} (pid ${s.pid}, ${s.status ?? 'status unknown'})`);
+      if (!isMaster(s)) left.push(what);
+      // its status read again after isMaster's ps calls (up to seconds): a prompt sent meanwhile makes it busy
+      else if (IDLE.has(stillSession(readSettings(file), s)?.status)) (process.kill(s.pid, 'SIGTERM') ? ended : left).push(what);
+      else {
+        const job = { file, pid: s.pid, procStart: s.procStart, sessionId: s.sessionId, D, id, me: { pid: me.pid, start: me.start } };
+        spawn(process.execPath, [fileURLToPath(import.meta.url), '--end-when-idle', JSON.stringify(job)], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+        later.push(what);
+      }
+    } catch {
+      left.push(what);
+    }
   }
   return [
-    ended.length ? `Older master sessions that still carried the name onscope-master were ended (SIGTERM), so a worker's message to onscope-master now reaches only this one: ${ended.join(', ')}. Tell the owner in one line.` : '',
-    left.length ? `Also carrying the name onscope-master, and left running because each is not idle (the owner may be in it) or not confirmed as an older master of this onscope: ${left.join(', ')}; until each is renamed (/rename in it) or quit, a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
+    ended.length ? `Older master sessions that still carried the name onscope-master were ended (SIGTERM; each conversation is kept, claude --resume opens it), so a worker's message to onscope-master now reaches only this one: ${ended.join(', ')}. Tell the owner in one line.` : '',
+    later.length ? `Older master sessions in a turn also carry the name onscope-master; each is ended once its turn ends (idle, or waiting for the owner's input), never cut off: ${later.join(', ')}. Until then a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
+    left.length ? `Also carrying the name onscope-master, and left running because each is not confirmed as an older master of this onscope: ${left.join(', ')}; until each is renamed (/rename in it) or quit, a worker's message to onscope-master is refused as ambiguous. Tell the owner in one line.` : '',
   ].filter(Boolean).join('\n');
+}
+// The waiter: ends `job.pid` once its turn has ended (turnEnded), its file read again right before the signal. It stops, signalling nothing, when that file
+// is gone or no longer shows the same session under the master's name (quit, renamed; a file caught mid-write is read
+// again), when the pid runs another process than the one recorded (proc.mjs sameStart), when the master that left it
+// has quit (`job.me`, its claude: the owner may have gone back to the older one), when a newer master took the data
+// folder (master-session.json names another id; that one leaves its own waiter), or after WAIT_FOR_MS.
+// `now` (a session file just read) when it still shows session `was` under the master's name, else undefined.
+function stillSession(now, was) {
+  return now?.sessionId === was.sessionId && now.name === 'onscope-master' ? now : undefined;
+}
+async function endWhenIdle(job) {
+  const { readStarts } = await import('../../../scripts/lib/sessions.mjs');
+  const { sameStart } = await import('../../../scripts/lib/proc.mjs');
+  const read = readSettings; // a file that cannot be read or parsed: null
+  for (const end = Date.now() + WAIT_FOR_MS; Date.now() < end; await new Promise((r) => setTimeout(r, WAIT_EVERY_MS))) {
+    const s = read(job.file);
+    if (s === null && existsSync(job.file)) continue;
+    if (!stillSession(s, job)) return;
+    if (read(join(job.D, 'master-session.json'))?.sessionId !== job.id) return;
+    try {
+      // both still run: no ps each second, only before the signal
+      process.kill(job.pid, 0);
+      process.kill(job.me.pid, 0);
+    } catch {
+      return;
+    }
+    if (turnEnded(s)) {
+      const starts = readStarts([job.pid, job.me.pid]);
+      if (sameStart(job.pid, job.procStart, starts) !== true || sameStart(job.me.pid, job.me.start, starts) !== true) return;
+      // read again after ps: a prompt sent meanwhile started a turn, and the wait goes on
+      if (!turnEnded(stillSession(read(job.file), job))) continue;
+      try {
+        process.kill(job.pid, 'SIGTERM');
+      } catch {}
+      return;
+    }
+  }
 }
 // The handoff of a fresh restart (restart.mjs --self writes D/master-handoff.json just before it respawns the pane):
 // one line telling the new master where its note is, read once and removed. Only a record from another session,

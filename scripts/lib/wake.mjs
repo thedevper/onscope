@@ -10,9 +10,10 @@
 // would kill (stopped only at the owner's own press, when the job is a background shell after its turn ended: shellOnly);
 // waiting is a dialog; and the same session listed as anything but background is the owner's own
 // terminal (`claude --resume <id>`), whose draft a stop would lose. One still listed whose process has ended (state
-// blocked, no pid) is woken with nothing to stop. The caller holds the answer meanwhile. No
-// imports: the pane runs in the engine, which loads no node modules. One copy for the pane (mods/lib/wake.ts, which
+// blocked, no pid) is woken with nothing to stop. The caller holds the answer meanwhile. No node imports (proc.mjs
+// has none): the pane runs in the engine, which loads no node modules. One copy for the pane (mods/lib/wake.ts, which
 // holds the types and what each outcome means) and for the master's worker.mjs --wake.
+import { parseStarts, psStartArgv, sameStart } from './proc.mjs'
 
 // The transcript of `session` run in `cwd`, under the config dir `cfg`: <cfg>/projects/<cwd with every other
 // character a dash>/<session>.jsonl; null for an id or folder that cannot be one.
@@ -268,17 +269,11 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
   // <config>/sessions/<pid>.json, alive) gives that process: waited for as after a stop, and one that runs on is the
   // session running, held as busy for the caller to send by SendMessage, never woken.
   // A file left by a process that ended without removing it may name a pid given out again since: one whose start time
-  // (ps lstart, read in UTC as Claude Code writes procStart) differs from the file's is another process, never waited for.
+  // differs from the file's procStart (proc.mjs sameStart) is another process, never waited for.
   if (pid === undefined && o.pidOf) {
     const f = await o.pidOf(session).catch(() => undefined)
     const p = typeof f === 'number' ? f : f?.pid
-    const reused = async () => {
-      if (typeof f?.procStart !== 'string') return false
-      const ps = await run(['/usr/bin/env', 'TZ=UTC0', 'LC_ALL=C', '/bin/ps', '-o', 'lstart=', '-p', String(p)], 3_000)
-      const words = (t) => t.trim().split(/\s+/).join(' ')
-      const now = ps?.exitCode === 0 ? words(ps.stdout) : ''
-      return now !== '' && now !== words(f.procStart)
-    }
+    const reused = async () => typeof f?.procStart === 'string' && sameStart(p, f.procStart, parseStarts((await run(psStartArgv([p]), 3_000))?.stdout)) === false
     if (Number.isInteger(p) && p > 1 && !(await reused())) {
       pid = p
       if (!(await gone())) return { outcome: 'busy', detail: `its process ${p} still runs` }

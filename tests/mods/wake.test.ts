@@ -212,7 +212,7 @@ test('a session file whose pid now runs a process started at another time is not
     const ps = argv.indexOf('/bin/ps')
     if (ps >= 0) {
       calls.push(argv.includes('lstart=') ? `lstart ${argv.at(-1)} ${argv.slice(0, ps).join(' ')}` : `ps ${argv[ps + 2]}`)
-      return argv.includes('lstart=') ? ok(`${lstart}\n`) : ok('777\n')
+      return argv.includes('lstart=') ? ok(`  777 ${lstart}\n`) : ok('777\n')
     }
     if (argv[1] === 'agents') return ok(JSON.stringify([ENDED]))
     calls.push(argv[1])

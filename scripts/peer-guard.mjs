@@ -3,6 +3,7 @@
 // worker start and names that copy in the worker settings, run by bare `node` with onFailure "block": a recorded
 // plugin or node path would die at an upgrade, and the hook with it. So it imports nothing but node's own modules,
 // and finds the data folder (D) as the folder it sits in, the config folder as D's parent.
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync, appendFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +19,18 @@ const real = (p) => {
   }
 };
 
-// Live sessions, as worker.mjs liveSessions reads them: CFG/sessions/<pid>.json whose process runs.
+// Is session file `s`'s pid still the process it records (its procStart, as ps lstart prints it in UTC)? The rule of
+// scripts/lib/proc.mjs sameStart, kept here since this copy imports nothing but node's own modules. A start not
+// recorded or not read counts as the same.
+const words = (t) => String(t ?? '').trim().split(/\s+/).join(' ');
+function sameStart(s) {
+  if (typeof s.procStart !== 'string' || !words(s.procStart)) return true;
+  const now = words(spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(s.pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' }, timeout: 5000 }).stdout);
+  return !now || now === words(s.procStart);
+}
+
+// Live sessions, as scripts/lib/sessions.mjs liveSessions reads them: CFG/sessions/<pid>.json whose process runs
+// (the caller checks sameStart on the one it picks: one ps, not one per file).
 function liveSessions() {
   const alive = (pid) => {
     try {
@@ -45,7 +57,7 @@ function liveSessions() {
 export function fromMaster(from) {
   const sock = /^uds:(\/\S+\.sock)$/.exec(from)?.[1];
   if (!sock) return { ok: false, why: `"${String(from).slice(0, 120)}" is not a local session's address (uds:/…/<pid>.sock): not your master` };
-  const s = liveSessions().find((x) => x.messagingSocketPath === sock);
+  const s = liveSessions().find((x) => x.messagingSocketPath === sock && sameStart(x));
   if (!s) return { ok: false, why: `no live session has the address ${sock}: not your master` };
   let master;
   try {
