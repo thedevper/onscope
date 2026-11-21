@@ -60,7 +60,8 @@ function check(root, minutes) {
     const r = spawnSync(pm, args, { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
     // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
     const tail = (t) => (t ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
-    const status = r.status === 0 ? 'passed' : 'failed';
+    // A step that timed out, was killed or did not start never passed: a runner can exit 0 on the timeout's SIGTERM (#479).
+    const status = !r.error && !r.signal && r.status === 0 ? 'passed' : 'failed';
     const why = r.error?.code === 'ETIMEDOUT' ? `timed out after ${minutes} min` : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : undefined;
     const entry = { step, script, command: `${pm} ${args.join(' ')}`, status, code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
     if (why) entry.why = why;

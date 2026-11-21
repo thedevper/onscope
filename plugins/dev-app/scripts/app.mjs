@@ -93,14 +93,16 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint }, minute
   const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
   // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
   const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
-  const none = noneCode !== undefined && r.status === noneCode;
+  // A step that timed out, was killed or did not start never passed: a runner can exit 0 on the timeout's SIGTERM (#479).
+  const ran = !r.error && !r.signal;
+  const none = ran && noneCode !== undefined && r.status === noneCode;
   let why;
   if (r.error?.code === 'ENOENT') why = `${command[0]} not found: install the repo's tools (its own setup step) and run again`;
   else if (r.error?.code === 'ETIMEDOUT') why = `timed out after ${minutes} min`;
   else if (r.error) why = r.error.message;
   else if (r.signal) why = `killed by ${r.signal}`;
   else if (r.status !== 0 && !none) why = hint;
-  const entry = { stack, step, command: command.join(' '), status: r.status === 0 || none ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
+  const entry = { stack, step, command: command.join(' '), status: ran && (r.status === 0 || none) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
   if (entry.status === 'failed') entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');

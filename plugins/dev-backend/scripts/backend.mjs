@@ -140,8 +140,10 @@ function runStep(root, ecosystem, { step, command, ranNone, noneCode, failures }
   const tail = (s) => (s ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
   const why = r.error?.code === 'ENOENT' ? `${command[0]} not found: install the repo's tools (its own setup step) and run again`
     : r.error?.code === 'ETIMEDOUT' ? `timed out after ${minutes} min` : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : undefined;
-  const none = noneCode !== undefined && r.status === noneCode;
-  const entry = { ecosystem, dir, step, command: command.join(' '), status: r.status === 0 || none ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
+  // A step that timed out, was killed or did not start never passed: a runner can exit 0 on the timeout's SIGTERM (#479).
+  const ran = !r.error && !r.signal;
+  const none = ran && noneCode !== undefined && r.status === noneCode;
+  const entry = { ecosystem, dir, step, command: command.join(' '), status: ran && (r.status === 0 || none) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
   if (entry.status === 'failed') {
