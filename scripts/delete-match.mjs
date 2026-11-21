@@ -187,6 +187,75 @@ const HARD_WORD = new RegExp([
 const SWITCH_STEM = /\b(?:safety|workers|setup-state|settings)\b/
 const tripwire = (text, top) => DELETE_WORD.test(text) && (HARD_WORD.test(text) || (SWITCH_STEM.test(text) && /\.json\b/.test(text)) ||
   (!!top && new RegExp(`${EDGE}${top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\/?\\*?${END}`).test(text)))
+// #469: the bare word pwd (or git rev-parse --show-toplevel) is the repo root only where its output is used: in $( ),
+// `…`, a pipe or a redirect, or as a call in interpreter code (ruby's FileUtils#pwd, perl's Shell). In prose it is a
+// word, so the tripwire of a line it cannot read exactly skips it in two places only:
+// - a quoted argument holding a blank that is the value of a long option (--note "…"; not node's --eval or --print),
+//   with no code flag (-e, -c, -p, -x, a cluster holding one, or --) before it, on a line that is one simple command:
+//   no ; & | ( ) < > ` \ newline or $ outside it but in the program's own word (eval joins "$"$LP 'env pwd' $RP into
+//   $( env pwd ) when LP holds a "(");
+// - the text of a quoted here-document fed to a literal cat or tee, on a line with no ( ) ` \ or | outside such texts,
+//   whose file no other command of the line runs: one naming it does so only as < input to a literal program given a
+//   script of its own and no code flag (bash check.sh < f.md).
+// Inert text holds none of $ ` \ ( ) | ; & < > % { } [ ] and no qx or readpipe, and the word counts only between blanks
+// with a plain word or the text's edge on each side, so Dir.pwd, Dir::pwd, %x{pwd} or system "pwd" still count. Only
+// that word is let off: /, ~ and the rest still count (eval joins its arguments: $M find 'x / -delete'). A program
+// built from $ that runs its own arguments as code (a script that evals them) can still pass prose through: the
+// tripwire is a net for words an agent writes by mistake, not a proof.
+const INERT = /^(?![^]*\b(?:qx|readpipe)\b)[^$`\\()|;&<>%{}[\]]*$/
+const BARE_TOP = /(?<=^\s*|[\w-]\s+)(?:pwd|rev-parse\s+--show-toplevel)(?=\s*$|\s+[\w-])/g
+const PROSE_OPT = /^--(?!(?:eval|print|exec|execute|command|code|expression|script|require|import|run)(?![\w-]))[a-z][\w-]*$/
+const CODE_FLAG = /^-[A-Za-z]*[eEcpx]|^--$/
+// Each f keeps the length, so the spans' offsets hold in any order.
+const blank = (text, spans, f) => spans.reduce((t, [a, b]) => t.slice(0, a) + f(t.slice(a, b)) + t.slice(b), text)
+// Whether every other command of the line leaves the files a here-document to cat or tee writes as data. A glob, a
+// brace, a $ or a quote could name a file unseen ($R f*.rb, $R ${F}b, load "f.r" "b") and a short option could load
+// it by its stem ($R -rf loads f.rb, node f runs f.js), so each other command's words after its program are plain and
+// no short option, and one naming a file's stem does so only as < input to a literal program given a script of its own.
+const PLAIN = /^[\w./~@%+=:,-]+$/
+const dataOnly = (c, cs) => {
+  const files = [...c.raw.matchAll(/>>?\s*([^\s<>|&;]+)/g)].map((m) => m[1])
+  if (c.w[0].src === 'tee') files.push(...c.w.slice(1).filter((x) => !/^-/.test(x.src)).map((x) => x.src))
+  const stems = files.map((f) => new RegExp(`(?<![\\w-])${escape(base(unquote(f)).replace(/\..*$/, ''))}(?![\\w-])`))
+  return cs.every((d) => {
+    if (d === c || !d.w[0]) return d === c
+    const args = d.w.slice(1)
+    const rest = d.raw.slice(d.raw.indexOf(d.w[0].src) + d.w[0].src.length)
+    if (/[*?[\]{}$'"]/.test(rest) || !args.every((x) => PLAIN.test(x.src) && !/^-[^-]/.test(x.src))) return false
+    return stems.every((s) => !s.test(d.raw) || (!d.w[0].dyn && !args.some((x) => s.test(x.src)) &&
+      args.some((x) => !/^-/.test(x.src)) && new RegExp(`<\\s*\\S*${s.source}`).test(d.raw)))
+  })
+}
+const prosePwd = (text) => {
+  if (!/\b(?:pwd|rev-parse)\b/.test(text)) return text
+  const cs = shellWords(text)
+  const words = []
+  const docs = []
+  const heads = []
+  for (const c of cs) {
+    if (c.here && hereQuoted(c.raw) && INERT.test(c.body) && c.w[0] && !c.w[0].dyn && /^(?:cat|tee)$/.test(c.w[0].src) && dataOnly(c, cs)) {
+      const at = text.indexOf(c.body, c.end)
+      if (at >= 0) docs.push([at, at + c.body.length])
+    }
+    let from = c.start
+    let code = false
+    for (const [i, x] of c.w.entries()) {
+      const at = text.indexOf(x.src, from)
+      if (at < 0) break
+      from = at + x.src.length
+      if (i === 0) heads.push([at, from])
+      const inner = unquote(x.src) // one line only: its . stops at a newline
+      if (!code && i > 1 && PROSE_OPT.test(c.w[i - 1].src) && inner !== x.src && / /.test(inner) && INERT.test(inner)) {
+        words.push([at + 1, from - 1]) // the text inside the quotes
+      }
+      code ||= CODE_FLAG.test(x.src)
+    }
+  }
+  const spaces = (s) => ' '.repeat(s.length)
+  const off = docs.length ? (/[()`\\|]/.test(blank(text, docs, spaces)) ? [] : docs)
+    : /[;&|()<>`\\\n$]/.test(blank(text, [...words, ...heads], spaces)) ? [] : words
+  return blank(text, off, (s) => s.replace(BARE_TOP, (w) => '_'.repeat(w.length)))
+}
 // Whether a line names a delete at all: the mod probes such a line again with the repo's top folder.
 export const holdsDeleteWord = text => DELETE_WORD.test(text)
 const TRIPWIRE_WHY = 'a line it cannot read exactly names a delete and /, ~, $HOME, the repo root or a switch file'
@@ -995,7 +1064,7 @@ export function trashCommand(command, trash, stamp, top) {
     const seg = feed ? c.w.map(x => x.src).join(' ') + feed : c.raw
     if (!found) {
       if (builtWipe(seg, command, top, before)) return denied(CATASTROPHIC_WHY)
-      if (unreadable(c, command) && tripwire(command, top)) return denied(TRIPWIRE_WHY)
+      if (unreadable(c, command) && tripwire(command, top) && tripwire(prosePwd(command), top)) return denied(TRIPWIRE_WHY)
       continue
     }
     if (RUNS_AS_WRITTEN(found)) {

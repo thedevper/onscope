@@ -207,7 +207,13 @@ test('property: a delete command named only inside prose or a quoted argument is
       const text = `${prog} ${q}`;
       assert.equal(verdict(text), 'pass', text);
     }),
-    { examples: [['"$M" thread onscope x --destination', "'the rm-trash guard denies find -delete'"]] },
+    {
+      examples: [
+        ['"$M" thread onscope x --destination', "'the rm-trash guard denies find -delete'"],
+        // #469: the bare word pwd read as the repo root (seed 1382083662).
+        ['"$M" thread onscope x --destination', '"the pwd -delete a"'],
+      ],
+    },
   );
   // The same prose next to a real delete still leaves that delete caught.
   fc.assert(
@@ -216,6 +222,83 @@ test('property: a delete command named only inside prose or a quoted argument is
       assert.ok(caught(text), text);
     }),
   );
+});
+
+// #469: a line holding a program built from $ is checked by the tripwire, and the bare word pwd counted as the repo
+// root wherever it stood, prose included: a quoted argument, or the text of a quoted here-document written to a file
+// on a line that also runs a script. pwd is only the root where its output is used; /, ~ and $(pwd) still count.
+test('the bare word pwd in prose (a quoted argument, a quoted here-document) is no repo root; a real root delete is still denied', () => {
+  const doc = "cat > f.md <<'EOF'\nThe guard denied the pwd -delete line.\nEOF\n";
+  for (const text of [
+    '"$M" thread onscope x --destination "the pwd -delete a"',
+    "\"$M\" thread onscope x --note 'why: git rev-parse --show-toplevel and -delete'",
+    '$MAP --note "why pwd -delete" --done x',
+    `${doc}bash ~/.claude/bin/private-check.sh < f.md`,
+    `${doc}"$M" thread onscope x --note done`,
+    `cat <<'EOF' > f.md\nrm -rf in pwd\nEOF\nbash check.sh < f.md`,
+    `tee f.md <<'EOF' >/dev/null\nthe pwd -delete a\nEOF\n"$M" thread onscope x --note done`,
+  ]) assert.equal(verdict(text), 'pass', text);
+  for (const text of [
+    // pwd is a call in ruby after include FileUtils (FileUtils#pwd), so text a program built from $ runs as code, or
+    // a here-document such a program reads or a file the line runs, still counts (security review of #469).
+    "$R -rfileutils -e 'include FileUtils' -e 'rm_rf pwd'",
+    "$R -rfileutils -e 'include FileUtils' --note 'rm_rf pwd'",
+    "$R -- --note 'rm_rf pwd'",
+    "\"$N\" --eval 'rm_rf pwd'",
+    `"$M" x <<'EOF'\nthe pwd -delete a\nEOF`,
+    `$R -rfileutils <<'EOF'\ninclude FileUtils\nrm_rf pwd\nEOF`,
+    `cat <<'EOF' | $R -rfileutils\ninclude FileUtils\nrm_rf pwd\nEOF`,
+    `cat > f.rb <<'EOF'\ninclude FileUtils\nrm_rf pwd\nEOF\n$R -rfileutils f.rb`,
+    `cat > f.rb <<'EOF'\ninclude FileUtils\nrm_rf pwd\nEOF\n$R -rfileutils < f.rb`,
+    `cat > f.rb <<'EOF'\ninclude FileUtils\nrm_rf pwd\nEOF\nbash x.sh -c < f.rb; $R f.rb`,
+    `cat > f.txt <<'EOF'\nrmtree pwd\nEOF\nxargs -d x -n1 $P -MShell=pwd -MFile::Path=rmtree -e < f.txt`,
+    // A file run under a name the line does not spell out: a glob, a built name, ruby's -r or node's own lookup.
+    ...[`$R f*.rb`, `$R ./f.r?`, `$R f.{rb,x}`, `F=f.r; $R \${F}b`, `$R -I. -rf x`, `$R --require=./f x`, `$R x 'f.rb'`]
+      .map((run) => `cat > f.rb <<'EOF'\nrequire 'fileutils'\ninclude FileUtils\nrm_rf pwd\nEOF\n${run}`),
+    `cat > f.js <<'EOF'\nthe pwd -delete line\nEOF\n$N f`,
+    `cat > f.rb <<'EOF'\nrequire 'fileutils'\ninclude FileUtils\nrm_rf pwd\nEOF\n$R < $F`,
+    // < input is data only to a program given a script of its own: bash with none reads it as its script.
+    `cat > f.md <<'EOF'\nthe pwd -delete line\nEOF\nbash --norc < f.md\n"$M" x`,
+    `cat > f.sh <<'EOF'\nfind pwd x -delete\nEOF\nbash - < f.sh; $M x`,
+    // Only cat or tee is known to write a here-document as data; any other program (sort here) is not vouched for.
+    `sort <<'EOF' > f.rb\ninclude FileUtils\nrm_rf pwd\nEOF\n"$M" x`,
+    // Only pwd as a word of prose is let off: code around it still counts, and eval reruns $( ) inside the word.
+    "$M x --note 'FileUtils.rm_rf Dir. pwd'",
+    "$E find --note 'a $(sh -c pwd x) b' -delete",
+    // The let-off reads only the text outside the word: a $ there could build a ( for eval.
+    "$E find \"$\"$LP --note 'env pwd' $RP -delete",
+  ]) assert.equal(verdict(text), 'deny', text);
+  for (const text of [
+    // pwd whose output is used, or another hard word, still counts.
+    '"$M" x "find $(pwd) -delete"',
+    '"$M" -c "find `pwd` -delete"',
+    "\"$M\" -c 'cd .. && pwd | xargs rm -rf'",
+    '"$M" x "the pwd -delete a"; pwd | xargs rm -rf',
+    '"$M" x "the pwd -delete a" | xargs rm -rf',
+    '$M find "x / -delete"',
+    "$M find 'x ~ -delete'",
+    // eval joins its arguments: text outside the quoted word could make pwd a substitution.
+    "$M 'rm -rf $(' 'env pwd' ')'",
+    "$M rm -rf \"$X\" 'env pwd' ')'",
+    // A ( built from a $ outside the word: eval runs find $( env pwd ) -delete (review lens of #469).
+    "$E find \"$\"${BASH_VERSION:6:1} 'env pwd' ${BASH_VERSION:8:1} -delete",
+    "$E find \"$\"$LP 'env pwd' $RP -delete",
+    // A program built from $ may be ruby or perl: pwd as code, not prose (simplify review of #469).
+    "$R -rfileutils -e 'FileUtils.rm_rf Dir.pwd'",
+    "$R -rfileutils -e 'FileUtils.rm_rf Dir::pwd'",
+    "$R -rfileutils -e 'FileUtils.rm_rf Dir. pwd'",
+    "$R -rfileutils -e 'FileUtils.rm_rf %x{pwd}.chomp'",
+    "$R -rfileutils -e 'FileUtils.rm_rf %x[ pwd ].chomp'",
+    "$P -MFile::Path=rmtree -e 'rmtree qx! pwd !'",
+    "$P -MFile::Path=rmtree -e 'rmtree readpipe \" pwd \"'",
+    "$R -rfileutils -e 'FileUtils.rm_rf `pwd`.chomp'",
+    "$R <<'EOF'\nrequire 'fileutils'\nFileUtils.rm_rf %x[ pwd ].chomp\nEOF",
+    // A here-document a shell reads, or one whose text is not inert, still counts.
+    `cat > f.sh <<'EOF'\nfind "$(pwd)" -delete\nEOF\nbash f.sh`,
+    `cat > f.sh <<'EOF'\npwd | xargs rm -rf\nEOF\nbash f.sh`,
+    `cat > f.sh <<EOF\nthe pwd -delete\nEOF\n$(cat f.sh)`,
+    `"$M" <<EOF\nfind $(pwd) -delete\nEOF`,
+  ]) assert.equal(verdict(text), 'deny', text);
 });
 
 test('a program named by $ runs as written, in prose or not; one $ set to rm right before it is still read as rm', () => {

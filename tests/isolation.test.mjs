@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -63,6 +63,69 @@ for (const [shape, env] of [['an inherited env', ''], ['a clean env with a temp 
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, new RegExp(`still running after it ended \\(now ended\\):\\n(# )?  pid ${pid}: \\S+ -e setInterval\\(\\(\\) => \\{\\}, 1000\\) leftover-468`));
     assert.equal(left, false, 'the leftover was ended');
+  });
+}
+
+// #472: a SIGTERM to npm test killed the runner alone; node --test and its test files ran on, reparented, and finish()
+// never ran. The runner is started on one slow test file that starts a child in its group and, for SIGTERM, a detached
+// one too (which leaves the group, so only finish()'s leftover check ends it), each naming the run's HOME. For SIGINT the
+// second child ignores the signal and stays in the group, so the runner's SIGKILL to the group ends it before finish();
+// that run leaves nothing behind, so its non-zero exit (130) can only come from the stop itself.
+for (const [sig, detached] of [['SIGTERM', true], ['SIGINT', false]]) {
+  test(`a ${sig} to the npm test runner stops the whole suite, runs finish() and exits non-zero`, async (t) => {
+    const dir = tempDir();
+    const ready = join(dir, 'ready.json');
+    const file = join(dir, 'slow.test.mjs');
+    writeFileSync(file, `import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+test('slow', async () => {
+  const loop = (detached, code = '') => spawn(process.execPath, ['-e', code + 'setInterval(() => {}, 1000)', process.env.HOME], { detached, stdio: 'ignore' });
+  const kids = [loop(false).pid, ${detached ? 'loop(true).pid' : 'loop(false, "process.on(\'SIGINT\', () => {});").pid'}];
+  writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ home: process.env.HOME, pids: [process.pid, process.ppid, ...kids] }));
+  await new Promise((r) => setTimeout(r, 120000));
+});
+`);
+    // TMPDIR keeps the inner run's HOME inside this run's, so this run's own leftover check sees what it leaves.
+    const env = { PATH: process.env.PATH, HOME: dir, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) };
+    const runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => runner.exitCode === null && runner.signalCode === null && runner.kill('SIGTERM'));
+    let out = '';
+    runner.stdout.on('data', (d) => (out += d));
+    runner.stderr.on('data', (d) => (out += d));
+    const exited = new Promise((r) => runner.on('exit', (code, signal) => r({ code, signal })));
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (let end = Date.now() + 30000; !existsSync(ready) && Date.now() < end; ) await wait(50);
+    assert.ok(existsSync(ready), `the slow test never started:\n${out}`);
+    await wait(100); // the file is whole once its writer returned
+    const { home, pids } = JSON.parse(readFileSync(ready, 'utf8'));
+    runner.kill(sig);
+    const { code, signal } = await exited;
+    // The signal itself stopped node --test, not the 5 s SIGKILL fallback.
+    assert.doesNotMatch(out, /ended by SIGKILL/, 'node --test ended on the forwarded signal');
+    for (let end = Date.now() + 3000; pids.some(alive) && Date.now() < end; ) await wait(50);
+    const left = pids.filter(alive);
+    const ps = spawnSync('ps', ['-A', '-ww', '-E', '-o', 'pid=,command='], { encoding: 'utf8' });
+    assert.equal(ps.status, 0, ps.stderr);
+    const named = ps.stdout.split('\n').filter((l) => l.includes(home));
+    for (const pid of left) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // it ended between the check and the kill
+      }
+    }
+    assert.deepEqual(left, [], `still alive after the runner ended:\n${out}`);
+    assert.deepEqual(named, [], 'no process names the run HOME');
+    assert.equal(signal, null, 'the runner exits by itself, not killed by the signal');
+    if (detached) {
+      assert.ok(code !== 0, `non-zero exit, got ${code}:\n${out}`);
+      assert.match(out, /still running after it ended \(now ended\)/, 'finish() ran its leftover check');
+    } else {
+      assert.equal(code, 130, `128 + SIGINT, got ${code}:\n${out}`);
+      assert.doesNotMatch(out, /still running after it ended/);
+    }
+    assert.ok(!existsSync(home), 'finish() removed the run HOME');
   });
 }
 
