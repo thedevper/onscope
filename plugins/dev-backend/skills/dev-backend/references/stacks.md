@@ -83,6 +83,7 @@ Skills when installed: `database-migrations` (expand-contract, backfills, per-to
 Dashboards, alerts, tracing backends and SLOs are not dev-backend's: the dev-ops role.
 - **Structured:** key-value logs (`log/slog` in Go, `logging.getLogger(__name__)` with arguments in Python, the repo's logger in Node or PHP), one event per line. Each line carries the trace id and span id of the request when the app has tracing (dev-ops sets that up), else a request id. [R-log-1] [R-log-2] [R-log-3] [R-sec-8]
 - **Never logged:** passwords, tokens, session ids, keys, connection strings, card data or personal data; mask or drop them, and strip newlines from values a user sent. [R-sec-8]
+- **An auth refusal logs why:** every 401 or 403 an auth guard returns logs a reason code (`auth.missing_token`, `auth.bad_token`, `auth.expired`) and the route, never the token or secret, at a level the error sweep reads: ERROR on a machine-to-machine or partner endpoint, where a refusal means a broken caller config, not a stranger. [R-method] [R-sec-8]
 - **Secrets** come from the runtime (a secrets manager, or the environment when nothing better exists), never from code or a committed file; `.env.example` holds placeholders only. [R-sec-10] [R-asvs-5]
 
 ## By language: what the done-check runs

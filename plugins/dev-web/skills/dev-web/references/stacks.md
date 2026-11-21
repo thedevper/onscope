@@ -76,6 +76,8 @@ Researched on Next.js 16.4 and React 19.3 [R-next-1] [R-react-3]. Skills when in
 - **One client module** per API (`lib/api/<name>.ts`): it builds the URL, sends the request and parses the response with a schema, so a changed response fails in one place with a clear error, not as `undefined` deep in a component. [R-method]
 - **Every request has three outcomes on screen:** loading, success (including empty), and error with a way to retry. Use the repo's data library (TanStack Query, SWR, the framework's loader) where it has one. [R-method] [R-next-5]
 - **Validate before sending:** required fields, formats and lengths are checked in the browser, with the error next to the field. [R-a11y-6] While the request runs, show a "sending" state and ignore a second submit with a guard, rather than relying on a disabled button. [R-a11y-8] The server checks again; the client check is for the user, not for safety. [R-next-8]
+- **A server route never swallows a failed backend call:** a route handler or Server Action that calls a backend checks every response; on a failure it logs the status and a reason at error level (never the token or secret it sent) and returns a state the page shows, never a silent skip or a success. [R-method]
+- **A page waiting on a server-side confirmation ends:** it has an end state for "still pending after N minutes" that says what to do next and how to get help, never an endless spinner. [R-method]
 - **Tests** mock the API at the network edge (MSW, or Playwright's `page.route`) with the response shapes the real API returns, including its error shape; a full-stack repo can run the real local API instead. [R-method]
 
 ## Build and preview
