@@ -41,6 +41,19 @@ test('no node: a commit or push asks, naming why; any other command goes ahead s
   }
 });
 
+// #527: the fallback reads the command field, not the whole hook JSON, and in bypass it warns instead of going on unseen.
+test('no node, with sed: only the command is read, and a commit or push in bypass warns', () => {
+  const PATH = noNode();
+  symlinkSync(spawnSync('/bin/sh', ['-c', 'command -v sed'], { encoding: 'utf8' }).stdout.trim(), join(PATH, 'sed'));
+  const quiet = runEntry({ PATH, input: { cwd: '/tmp/git-push', tool_input: { command: 'ls -la', description: 'before git commit and git push' } } });
+  assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, '', '']);
+  const asked = runEntry({ PATH, input: { tool_input: { command: "g''it commit -m x", description: 'save' } } });
+  assert.equal(JSON.parse(asked.stdout).hookSpecificOutput.permissionDecision, 'ask');
+  const warned = runEntry({ PATH, input: { permission_mode: 'bypassPermissions', tool_input: { command: 'git push' } } });
+  assert.equal(warned.status, 0);
+  assert.match(JSON.parse(warned.stdout).systemMessage, /node missing, secret scan could not run \(bypassPermissions: not asked\)/);
+});
+
 test('without node, a command naming neither commit nor push passes silently (no raw-text git pre-filter)', () => {
   const PATH = noNode();
   const res = runEntry({ PATH, input: { tool_input: { command: 'npm test' } } });

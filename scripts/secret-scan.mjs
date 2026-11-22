@@ -73,7 +73,7 @@ function placeholder(value, word = true, test = false) {
 function standIn(keyed, text, test) {
   if (keyed) {
     const value = /[:=]\s*["']?([^"'\s]+)["']?$/.exec(text)?.[1];
-    return value !== undefined && placeholder(value, true, test);
+    return value !== undefined && (placeholder(value, true, test) || madeUp(value));
   }
   const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@]+):([^\s@/]+)@([^\s/:?#"',]*)/gi)];
   if (urls.length) return urls.every(([, user, pass, host]) => placeholder(pass, pass === user || /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\]|[\w-]+)$/i.test(host)));
@@ -92,6 +92,33 @@ const isTestFile = (file) => TEST_FILE.test(file);
 // How a file's lines are read: a test file's fixtures get leniency only when the caller opts in (the commit and push
 // scan; egress reads every file the same), and an .sql file's lines may start an SQL statement.
 const fileKind = (file, tests) => ({ test: tests && isTestFile(file), sql: /\.sql$/i.test(file) });
+// A value plainly typed by hand, not drawn at random (#518: a test fixture GH_TOKEN=<prefix>_abcdefghijklmnop1234
+// stopped a commit): 8 or more letters or digits in order (abcdefgh, 01234567) or the same one 8 or more times
+// (xxxxxxxx), and that run is more than half the value's letters and digits, so a weak real password with a short
+// run in it (password12345678) stays a finding. Only the generic key = value shape reads it (standIn), on the value
+// after the key's = or : (a key name such as ABCDEFGH_TOKEN does not count), and never a URL there: a vendor prefix
+// (AKIA, ghp_, sk-) at its full length stays a finding however it reads.
+function madeUp(value) {
+  if (value.includes('://')) return false;
+  const runs = value.match(/[A-Za-z0-9]+/g) ?? [];
+  let longest = 0;
+  let covered = 0;
+  for (const r of runs) {
+    // Split each word into its in-order runs (abcd, 0123) and same-character runs (zzzz); a run of 4+ counts as typed.
+    for (const step of [1, 0]) {
+      let typed = 0;
+      for (let i = 0, n = 1; i <= r.length; i++) {
+        if (i > 0 && i < r.length && r.charCodeAt(i) === r.charCodeAt(i - 1) + step) n++;
+        else if (i > 0) [typed, longest, n] = [typed + (n >= 4 ? n : 0), Math.max(longest, n), 1];
+      }
+      covered = Math.max(covered, typed);
+    }
+  }
+  // One run is most of the value, and typed runs cover three quarters of it: Company123456789 (9 of 16) stays a
+  // finding (code review), and so does a key-length tail of two hex runs.
+  const total = runs.join('').length;
+  return longest >= 8 && longest * 2 > total && covered * 4 >= total * 3;
+}
 const shapeHit = (line, test) => EVERY.some(({ re, keyed }) => [...line.matchAll(re)].some((m) => !standIn(keyed, m[0], test)));
 // A quoted password that only starts an expression, a short prefix joined by SQL's || to something that is not a
 // literal (SET password = 'tmp_' || md5(random()::text), || $1, || col; #369), fills no secret: the value is made

@@ -24,7 +24,8 @@ import { readJson, readStdin } from './lib/io.mjs';
 import { home, real, settingsPath } from './lib/paths.mjs';
 import { BINDERS, boundNames, hereQuoted, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames, WRAPPERS } from './shell-words.mjs';
 
-// Every Bash call starts this hook, so the scan's modules load only for a line naming gh, curl or wget.
+// The sh wrapper (hooks.json) starts node only for a command that names gh, curl or wget or may build one (#527);
+// even then the scan's modules load only for a line main() reads.
 let findInDiff, spawnSync, GIT_SAFE, safety;
 async function load() {
   ({ findInDiff } = await import('./secret-scan.mjs'));
@@ -401,9 +402,13 @@ function lineFiles(command, cwd) {
   return [...seen];
 }
 
+// Whether main() reads this command at all: it names gh, curl or wget, or may build one (SUBST). The catch below
+// blocks exactly these lines when the scan errors (#527).
+const mayEgress = (command) => typeof command === 'string' && (EGRESS_WORD.test(command) || SUBST.test(command));
+
 async function main(input) {
   const command = input.tool_input?.command;
-  if (typeof command !== 'string' || !(EGRESS_WORD.test(command) || SUBST.test(command))) return;
+  if (!mayEgress(command)) return;
   const cwd = input.cwd || process.cwd();
   const list = sends(command, cwd);
   if (!list.length) return;
@@ -491,8 +496,9 @@ if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.
     input = await readStdin();
     await main(input);
   } catch (err) {
-    // Only a line that names gh, curl or wget is blocked; every other command goes on.
-    if (typeof input?.tool_input?.command === 'string' && !EGRESS_WORD.test(input.tool_input.command)) process.exit(0);
+    // Only a line main() would read is blocked (mayEgress, #527); every other command goes on.
+    const command = input?.tool_input?.command;
+    if (typeof command === 'string' && !mayEgress(command)) process.exit(0);
     // Exit 2 blocks the call, and Claude reads the reason: an unscanned send never slips through.
     console.error(`onscope egress scan could not run (${err.code ?? err.name}: ${String(err.message).split('\n')[0]}), so this send is blocked. The owner can say "turn the secret scan off in this repo" to bypass the scan.`);
     process.exit(2);

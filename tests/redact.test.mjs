@@ -23,7 +23,7 @@ test('every credential shape is caught', () => {
 });
 
 test('ordinary text is not flagged', () => {
-  for (const text of ['git commit -m "fix login token refresh"', 'see https://example.test/docs', 'password reset flow', 'the key is in the vault', 'sk-short']) {
+  for (const text of ['git commit -m "fix login token refresh"', 'see https://example.test/docs', 'password reset flow', 'the key is in the vault', 'sk-short', `[[${'s' + 'k-'}example-memory-earnings-preview-2026]]`]) { // #513: a kebab-case slug
     assert.equal(hasCredential(text), false, text);
   }
 });

@@ -20,7 +20,10 @@ export const VENDOR_SHAPES = [
   re('<S>github_pat_[A-Za-z0-9_]{22,}<E>'), // GitHub fine-grained token
   re('<S>xox[abprs]-[A-Za-z0-9-]{10,}<E>'), // Slack tokens
   re('<S>(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}<E>'), // Stripe secret and restricted keys
-  re('<S>sk-[A-Za-z0-9_-]{20,}'), // OpenAI / Anthropic style secret keys
+  // OpenAI / Anthropic style secret keys. Not a lower-case kebab-case slug (#513: a note named sk-<words>-2026): every
+  // part a word of letters, a number of up to 4 digits or a short tag such as q3 or v2, the whole run. A real key
+  // mixes case and digits in a part (a UUID-shaped one has long mixed parts).
+  re('<S>sk-(?!(?:[a-z]{1,20}|\\d{1,4}|[a-z]{1,2}\\d{1,2})(?:-(?:[a-z]{1,20}|\\d{1,4}|[a-z]{1,2}\\d{1,2}))+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{20,}'),
   re('<S>AIza[0-9A-Za-z_-]{35}'), // Google API key
   re('<S>glpat-[A-Za-z0-9_-]{20,}'), // GitLab personal access token
   re('<S>npm_[A-Za-z0-9]{36}<E>'), // npm token

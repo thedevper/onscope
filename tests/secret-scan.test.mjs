@@ -87,6 +87,56 @@ test('a placeholder in a generic shape passes: a template, an ordinary word, fil
   assert.deepEqual(findInDiff(diffOf([`a = "${at('u', '{p}')}" b = "${at('app', R)}"`])), ['f.txt:1']);
 });
 
+// #518: a test fixture typed by hand (an alphabet after a token prefix) stopped a commit; #513: a lower-case
+// kebab-case note slug after sk- did too. Built at run time, so this file passes an older scanner.
+test('a value typed in order or a kebab-case sk- slug passes; a random value, a weak real password or a real sk- key stops', () => {
+  const gp = 'gh' + 'p_';
+  const sk = 's' + 'k-';
+  const abc = 'abcdefghijklmnop';
+  const R = 'Xk9mQ2vL7pR4zT8w' + 'B3nC6yH1jF5dS0aE';
+  const pass = [
+    `x='GH_TOKEN=${gp}${abc}qrstuvwxyz0123'`, // the issue's line, in a file that is no test by its name
+    `x='GH_TOKEN=${gp}${abc}1234'`,
+    `API_KEY=${'0123456789'}abcdef`,
+    `SECRET: ${'x'.repeat(24)}`,
+    // The same key 8 or more times, and a run of exactly 8 that is more than half the value.
+    `API_KEY=${'z'.repeat(16)}`,
+    `API_KEY=${abc.slice(0, 8)}-q1`,
+    `see [[${sk}example-memory-earnings-preview-2026]]`,
+    `slug = "${sk}acme-corp-q3-notes-2026"`,
+  ];
+  for (const line of pass) assert.deepEqual(findInDiff(diffOf([line], 'tests/example.sh')), [], `caught ${line}`);
+  const stop = [
+    `x='GH_TOKEN=${gp}${R}abcd'`,
+    `API_KEY=${R}`,
+    // A short run in a real-looking value: the run is not most of it.
+    `DB_PASSWORD=password${'12345678'}`,
+    // Weak real passwords with a long run in them (code review): the run is not three quarters of the value.
+    `MYSQL_PASSWORD=Company${'123456789'}`,
+    `ADMIN_PASSWORD=Qwerty${'1234567890'}`,
+    `DB_PASSWORD=password${'123456789'}`,
+    `API_KEY=Xk9mQ2vL-${abc}qrstu`,
+    `API_KEY=${R}${abc}`,
+    // A key name in order does not count; the value is what is read.
+    `ABCDEFGHIJ_TOKEN=${R}`,
+    // A URL's host in order never hides its password.
+    `DATABASE_URL=postgres:\x2f/app:${R}@abcdefghij.example.com/db`,
+    // A vendor prefix at its full length stays a finding however its value reads.
+    `x = "${gp}${abc}${abc}${abc.slice(0, 4)}"`,
+    `${sk}${R}${R}`,
+    `${sk}proj-${R}`,
+    `${sk}ant-api03-${R}`,
+    `${sk}example-${R}`,
+    // A mixed letters-and-digits part, as a UUID-shaped key has, is no slug word.
+    `${sk}3f9a2c1d-7b4e-4a8f-9c2d-1e5f7a9b3c4d`,
+    // Slug limits: a letters-only part in mixed case, a word past 20 letters, a number past 4 digits.
+    `${sk}AbCdEfGhIj-KlMnOpQrSt-UvWx`,
+    `${sk}abcdefghijklmnopqrstuvwxyz-notes`,
+    `${sk}123456789-notes-draft`,
+  ];
+  for (const line of stop) assert.deepEqual(findInDiff(diffOf([line], 'tests/example.sh')), ['tests/example.sh:1'], `missed ${line}`);
+});
+
 // #369: a made-up fixture in a Go test stopped a commit, and so did SQL setting a password column to an expression
 // or a short literal. Values are built at run time, as above, so this file passes an older scanner too.
 test('a marked fixture in a test file, a SQL expression and a short test literal pass; real-looking values still stop', () => {
