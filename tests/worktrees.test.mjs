@@ -94,6 +94,66 @@ test('sweep removes only clean, merged, idle worktrees, clears a stale session l
   assert.equal(readFileSync(join(dirty, 'notes.md'), 'utf8'), 'mine\n');
 });
 
+// #497: main edited a squash- or rebase-merged file again since, so the path differs, yet the branch adds nothing.
+test('sweep removes a branch squash- or rebase-merged before main edited its file again, and keeps one with work main lacks', () => {
+  const r = repo();
+  commit(r, 'f.txt', 'a\nb\nc\nd\ne\nf\ng\nh\n');
+  commit(r, 's.txt', 'one\n');
+  commit(r, 'r.txt', 'x\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  const landed = add(r, 'landed'); // squashed after main edited a line in its context, then main edits more: merging it back leaves main as it is
+  commit(landed, 'f.txt', 'a\nB1\nc\nd\ne\nf\ng\nh\n');
+  commit(landed, 'f.txt', 'a\nB1\nC2\nd\ne\nf\ng\nh\n');
+  const appended = add(r, 'appended'); // squashed, then main edits the line before and appends right after it: merging it back conflicts
+  commit(appended, 's.txt', 'one\ntwo\n');
+  commit(appended, 's.txt', 'one\ntwo\nmore\n');
+  const rebased = add(r, 'rebased'); // its two commits rebased onto main, then main appends right after them
+  commit(rebased, 'r.txt', 'x\ny\n');
+  commit(rebased, 'r.txt', 'x\ny\nz\n');
+  const extra = add(r, 'extra'); // landed's two lines, then a third main never got
+  commit(extra, 'f.txt', 'a\nB1\nc\nd\ne\nf\ng\nh\n');
+  commit(extra, 'f.txt', 'a\nB1\nC2\nD3\ne\nf\ng\nh\n');
+  const conflict = add(r, 'conflict'); // a line main later changed its own way
+  commit(conflict, 'f.txt', 'a\nb\nc\nd\ne\nf\nG1\nh\n');
+  commit(r, 'f.txt', 'a\nb\nc\nd\nE\nf\ng\nh\n'); // before the squash: its patch is no longer landed's
+  commit(r, 'f.txt', 'a\nB1\nC2\nd\nE\nf\ng\nh\n');
+  commit(r, 's.txt', 'one\ntwo\nmore\n');
+  commit(r, 'r.txt', 'x\ny\n');
+  commit(r, 'r.txt', 'x\ny\nz\n');
+  commit(r, 'f.txt', 'a\nB1\nC2\nd\nE\nf\nG-main\nH-later\n');
+  commit(r, 's.txt', 'ONE\ntwo\nmore\nthree\n'); // its context line too: only an undo without context still applies
+  commit(r, 'r.txt', 'x\ny\nz\nw\n');
+  const reverted = add(r, 'reverted'); // undoes landed work main still has
+  commit(reverted, 'f.txt', 'a\nb\nC2\nd\nE\nf\nG-main\nH-later\n');
+  commit(r, 't.txt', 'p\n');
+  commit(r, 'k.txt', 'k1\nk2\nk3\nk4\nk5\nk6\n');
+  const deleted = add(r, 'deleted'); // deletes a line main still has: undoing that always applies, no patch of main matches
+  commit(deleted, 'k.txt', 'k1\nk3\nk4\nk5\nk6\n');
+  commit(r, 'k.txt', 'k1\nk2\nk3\nk4\nk5\nK6\n');
+  const dropped = add(r, 'dropped'); // squashed, then main reverts it: its patch is in main, its line no longer
+  commit(dropped, 't.txt', 'p\nq\n');
+  commit(r, 'n.txt', 'n\n'); // else main's squash is the very same commit as dropped's
+  commit(r, 't.txt', 'p\nq\n');
+  commit(r, 't.txt', 'p\n');
+  const merged = add(r, 'merged'); // its commit is in main, but its merge of main added a file main has its own way
+  commit(merged, 'u.txt', 'u1\n');
+  commit(r, 'm.txt', 'm\n');
+  git(merged, 'merge', '-q', '--no-ff', '--no-commit', 'main');
+  commit(merged, 'extra.txt', 'secret\n');
+  commit(r, 'u.txt', 'u1\n');
+  commit(r, 'extra.txt', 'other\n');
+  git(r, 'push', '-q', 'origin', 'main');
+
+  const by = Object.fromEntries(sweep([r], { read: none }).map((x) => [x.path.split('/').pop(), x]));
+  for (const n of ['landed', 'appended', 'rebased']) {
+    assert.equal(by[n].removed, true, `${n}: ${by[n].keep}`);
+    git(r, 'rev-parse', '--verify', '-q', `refs/heads/fix/${n}`);
+  }
+  assert.match(by.extra.keep, /2 commits hold changes origin\/main lacks/);
+  for (const n of ['conflict', 'reverted', 'deleted', 'dropped', 'merged']) assert.match(by[n].keep ?? 'removed', /1 commit hold changes origin\/main lacks/, `${n}: ${by[n].keep ?? 'removed'}`);
+  for (const p of [extra, conflict, reverted, deleted, dropped, merged]) assert.equal(existsSync(p), true, p);
+});
+
 test('sweep --dry-run removes nothing and says what would go', () => {
   const r = repo();
   const p = add(r, 'done');

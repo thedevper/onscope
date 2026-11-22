@@ -1,7 +1,8 @@
 // Worker worktrees (#476): what a finished one holds, its removal, a sweep of every one under the registered repos,
 // and node_modules for a new one by APFS clone. A worktree goes only by plain `git worktree remove` (never --force,
 // never the Trash: the Trash gives no space back until emptied), and only when it is clean, every commit of its HEAD
-// is in the default branch by content (a squash merge counts) and no session works in it. Its branch stays.
+// is in the default branch by content (a squash or rebase merge counts, also when the default branch edited
+// those files again since and still holds what the branch added) and no session works in it. Its branch stays.
 // Native checked first (Claude Code 2.1.330): `claude rm` gates on pushed, not merged, and knows only the sessions
 // still listed; worktree.symlinkDirectories shares one node_modules, so a worker's npm install would write into the
 // main clone's; .worktreeinclude copies file by file.
@@ -11,7 +12,8 @@
 //                                                           the registered ones, <onscope data>/broker.json)
 //   node worktrees.mjs deps [<worktree>]                    clone the main clone's node_modules into it
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -27,8 +29,8 @@ let GIT;
 let GIT_ENV;
 // git's own folder and node's, then the system folders; no system config, no hooks, no fsmonitor (as worker.mjs runs it).
 const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([dirname(GIT ??= which('git')), dirname(real(process.execPath)), '/usr/bin', '/bin'])].join(':'), HOME: quiet(() => real(home()), process.env.HOME ?? ''), GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) });
-export function git(args, raw = false, timeout = undefined, env = gitEnv()) {
-  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env, timeout, maxBuffer: 256 * 1024 * 1024 });
+export function git(args, raw = false, timeout = undefined, env = gitEnv(), input = undefined) {
+  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env, timeout, input, maxBuffer: 256 * 1024 * 1024 });
   if (res.status !== 0) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
@@ -241,7 +243,8 @@ export function defaultBase(dir) {
 // How many commits of checkout `top`'s HEAD hold work that `ref` lacks, by content: every path any commit in
 // ref..HEAD touched (merges by their combined diff, no rename detection) must be the same in HEAD and in `ref`.
 // A squash or rebase merge counts as in; a local revert of landed work, or landed work `ref` edited again since,
-// does not. Throws when it cannot tell. worker.mjs's --end and --adopt use it too (master reviews 6-9).
+// does not (the sweep's judge also asks landed below). Throws when it cannot tell. worker.mjs's --end and --adopt
+// use it too (master reviews 6-9).
 export function missingFrom(top, ref) {
   git(['-C', top, 'rev-parse', '--verify', '-q', `${ref}^{commit}`]);
   if (quiet(() => git(['-C', top, 'rev-parse', '--is-shallow-repository']), '') === 'true' && spawnSync((GIT ??= which('git')), ['-C', top, 'merge-base', ref, 'HEAD'], { env: gitEnv() }).status !== 0) {
@@ -261,6 +264,37 @@ export function missingFrom(top, ref) {
   if (!touched.size) return 0;
   const differ = new Set(git([...all, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', ref, 'HEAD'], true).split('\0').filter((p) => touched.has(p)));
   return [...commits.values()].filter((p) => [...p].some((x) => differ.has(x))).length;
+}
+
+// Whether checkout `top`'s HEAD adds nothing to `ref` though missingFrom counts commits: `ref` edited a landed path
+// again after a squash or rebase merge (#497). Taken when merging HEAD into `ref` leaves `ref`'s tree as it is, or
+// when a patch of `ref` matches it (every commit patch-equal to one in `ref`, a rebase merge; HEAD's whole change
+// since the fork equal to one commit of `ref`, a squash merge) and that change still undoes cleanly on `ref`'s tree,
+// so `ref` holds what HEAD added: a later revert in `ref`, or a merge commit's own content, stays. A local revert of
+// landed work matches none. Throws when git fails.
+export function landed(top, ref) {
+  const at = ['-c', 'diff.ignoreSubmodules=none', '--literal-pathspecs', '-C', top];
+  // A conflict exits 1: not taken here, the patch checks below may still take it.
+  if (quiet(() => git([...at, 'merge-tree', '--write-tree', ref, 'HEAD']), '') === git([...at, 'rev-parse', `${ref}^{tree}`])) return true;
+  const fork = git([...at, 'merge-base', ref, 'HEAD']);
+  const diff = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary']; // a binary change by its bytes
+  const change = git([...at, 'diff', ...diff, fork, 'HEAD'], true);
+  const ids = (patch) => git([...at, 'patch-id', '--stable'], true, undefined, gitEnv(), patch).split('\n').map((l) => l.split(' ')[0]).filter(Boolean);
+  const paths = git([...at, 'diff', '--no-renames', '--name-only', '-z', fork, 'HEAD'], true).split('\0').filter(Boolean);
+  const [mine] = ids(change);
+  const matched = !/^\+/m.test(git([...at, 'cherry', ref, 'HEAD'])) || (Boolean(mine) && ids(git([...at, 'log', '-p', ...diff, `${fork}..${ref}`, '--', ...paths], true)).includes(mine));
+  if (!matched) return false;
+  // Undo HEAD's change, without context lines (ref may have edited around them), on a scratch index of ref's tree.
+  const dir = mkdtempSync(join(tmpdir(), 'onscope-landed-'));
+  try {
+    const env = { ...gitEnv(), GIT_INDEX_FILE: join(dir, 'index') };
+    git([...at, 'read-tree', ref], false, undefined, env);
+    const undo = spawnSync(GIT, [...at, 'apply', '--cached', '--check', '-R', '--unidiff-zero'], { input: git([...at, 'diff', ...diff, '-U0', fork, 'HEAD'], true), encoding: 'utf8', env });
+    if (undo.error) throw undo.error;
+    return undo.status === 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 // The first of the live sessions `live` whose folder is `at` or inside it.
@@ -293,7 +327,7 @@ export function judge(repo, e, { base, live = [], workers = [] }) {
   } catch (err) {
     return { keep: `cannot tell whether its work is in ${base.ref} (${first(err)})` };
   }
-  if (missing) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}` };
+  if (missing && !quiet(() => landed(at, base.ref), false)) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}` };
   return { remove: true };
 }
 
