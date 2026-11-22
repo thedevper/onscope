@@ -101,3 +101,23 @@ test('the role lens counts a finished task that never loaded its required role s
   assert.match(l, /docs or tests alone owe none/);
   assert.match(l, /a tool_use entry with `"name":"Skill"` and that exact `input\.skill`; a text match elsewhere in the file \(a brief, a file it read\) is no load/);
 });
+
+// #491: a master whose folder is not the PR's repo ran code-review with "high <PR#>"; its bare `gh pr diff <n>` failed
+// ("not a git repository") or, inside another repo, read that repo's PR #n. The skill names the repo in every read and
+// skips code-review to the manual pass when the session's folder is not the target's repo.
+test('the review skill names the PR repo and skips code-review when the session folder is another repo', () => {
+  const text = read('skills/review/SKILL.md');
+  assert.match(text, /`gh pr diff <n> -R <owner\/repo>`/);
+  assert.match(text, /first run `gh repo view --json nameWithOwner -q \.nameWithOwner` in this session's folder/);
+  assert.match(text, /`gh pr view <n> -R <owner\/repo>` for a PR\)/);
+  assert.match(text, /When it fails or prints another repo, [^\n]*`skipped: session folder is not <owner\/repo>`, and the manual pass runs/);
+});
+
+// The 2026-11-22 tune: "the day after its date" read 6 of 105 reviews, and `git log -1` on tune-notes.md gives the
+// file's newest commit (a later trim moves the window). The window starts at the commit that added the note's line.
+test('the self-tune window starts at the commit that added the newest note', () => {
+  const step7 = read('skills/review/SKILL.md').split('## 7. Self-tune')[1];
+  assert.match(step7, /--since <that note's --until> --until <now, from date -Iseconds>/);
+  assert.match(step7, /git log --reverse --format=%cI -S '- <note date>:' -- skills\/review\/references\/tune-notes\.md/);
+  assert.doesNotMatch(step7, /git log -1 /);
+});

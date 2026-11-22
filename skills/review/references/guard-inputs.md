@@ -18,6 +18,8 @@ Read when the diff adds or changes a check, guard, matcher, regex, filter, allow
 - Another language's code doing the same thing (`shutil.rmtree('/')`, `os.system('rm -rf ~')`, `find . -delete`).
 - Every spelling of the target: the repo root by its literal path, `$PWD`, `$(pwd)`, `git rev-parse --show-toplevel`, `getcwd`, `process.cwd()`, `__dirname`; home by `~`, `$HOME`, `Dir.home`, `getent passwd`, `eval echo ~`; `.`, `*` or `.??*` after `cd ~` or `cd /`; the cwd alone, since a session starts in the repo root.
 - An exempted program or form (a `tr -d` exemption) holds only where none of these makes or reaches it: indirection (`${!v}`, `declare -n`, `local -n`, `typeset -n`); a command defined at run time (`eval`, `source`, `.`, a copied `declare -f` function, also inside `bash -c "$(…)"`); another program by the same name found through `PATH=`, `env PATH=` or `hash -p`; a wrapper's inner command (`env -S'sh -c …'`); the guarded text printed into a pipe (`set -x`, `2>&1`, `|&`).
+- A backslash before the word (`\git`, `\rm`) and the word inside a path (a repo under a folder named for it, `rm` of a hooks folder): a rewrite leaves the first whole and must not trip on the second.
+- A word list the guard matches (a list of delete calls): each word the change adds elsewhere (`remove_dir`, `remove_tree`) joins that list, with a case per word.
 - Refuse what it cannot parse (a name from `$( )`, a script from a file); a guard that leaked in two review rounds in a row without that rule is a design finding, not one more spelling.
 - The look-alikes that must still run: `grep -r`, `cp -r`, `rsync -r`, `npm` with no `cd` to a hard target.
 
