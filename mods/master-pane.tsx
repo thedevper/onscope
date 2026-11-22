@@ -2541,14 +2541,13 @@ async function noteNow($: EngineInterface, kind: string, data: Record<string, un
   if (D) await flush($, D)
 }
 
-// Told once per trouble (cleared by the next good tick): the owner's way back is /master-pane, else /restart. A plan with
-// no /restart (Team, Enterprise: #507) tries /reload-plugins (unproven to bring back mods a Claude Code update
-// dropped), else asks the master to restart itself: restart.mjs --self keeps the master's --settings and --name,
-// which /exit and a plain `claude --continue` would drop.
+// Told once per trouble (cleared by the next good tick): the owner's way back is /master-pane, else saying restart: the
+// master restarts itself with restart.mjs --self on every plan (#511; /restart is missing on Team and Enterprise, #507)
+// and keeps its --settings and --name, which /exit and a plain `claude --continue` would drop.
 function pollTrouble($: EngineInterface, why: string) {
   if (pollTroubled) return
   pollTroubled = true
-  toast($, `onscope: master pane ${why} ถ้า pane ยังไม่อัปเดต พิมพ์ /master-pane ถ้า Claude Code ไม่รู้จัก /master-pane พิมพ์ /restart (ถ้าแพ็กเกจของคุณไม่มี /restart: ลองพิมพ์ /reload-plugins ถ้ายังไม่หาย บอก Claude ว่า "restart master")`)
+  toast($, `onscope: master pane ${why} ถ้า pane ยังไม่อัปเดต พิมพ์ /master-pane ถ้า Claude Code ไม่รู้จัก /master-pane บอก Claude ว่า "restart master"`)
 }
 
 const errText = (err: unknown) => (err instanceof Error ? `${err.name}: ${err.message}` : String(err))

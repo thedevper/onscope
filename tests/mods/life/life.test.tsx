@@ -1,5 +1,5 @@
 // Issue #402: the master pane logs its own life to pane-events.jsonl, and a poll that stops is started again and the
-// owner told the way back (/master-pane, else /restart).
+// owner told the way back (/master-pane, else telling Claude "restart master").
 import { expect } from 'claude-code/testing'
 import { AGENTS, ASK_CLIP, asking, eventsOf, eventsOfKind, MASTER_CMD, pane, START, test, workers, world, type W } from '../helpers/master-pane-world'
 
@@ -58,7 +58,7 @@ test('one tick that never settles no longer wedges the poll: it is logged, the n
   expect(kinds(w)).toContain('question.seen')
   const told = w.toasts.filter(t => /master pane ค้าง/.test(t))
   expect(told).toHaveLength(1)
-  expect(told[0]).toMatch(/\/master-pane.*\/restart/)
+  expect(told[0]).toMatch(/\/master-pane.*restart master/)
 })
 
 test('a poll stuck for good still leaves its trace in the file', { mockedBudgetMs: 8 * 60_000 }, async ($, on) => {

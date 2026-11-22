@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
 import { spawnSync } from 'node:child_process';
-import { endOld, masterProcess, paneHolds, selfRespawn } from '../skills/master/scripts/restart.mjs';
+import { carriedFlags, endOld, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds } from '../skills/master/scripts/restart.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -220,14 +220,14 @@ test('restart.mjs --self starts a fresh master only once its handoff is in a thr
   assert.ok(!existsSync(handoff), 'a failed respawn leaves no handoff');
 });
 
-test('without --self it restarts nothing and says what to do instead', () => {
+test('without --self or --session it restarts nothing and says what to do instead', () => {
   const res = run('skills/master/scripts/restart.mjs', { env: { HOME: tempDir() } });
   assert.equal(res.code, 1);
-  assert.match(res.stdout, /restarts only the master \(--self\).*type \/reload-plugins/);
+  assert.match(res.stdout, /restarts the master \(--self\) or this session \(--session, inside tmux or cmux\)/);
   // A session name, as restart.mjs took before 0.3.11: the same line, never a stack trace.
   const named = run('skills/master/scripts/restart.mjs', { args: ['worker-1'], env: { HOME: tempDir() } });
   assert.equal(named.code, 1);
-  assert.match(named.stdout, /restarts only the master/);
+  assert.match(named.stdout, /restarts the master/);
   assert.equal(named.stderr, '');
 });
 
@@ -241,4 +241,127 @@ test('a respawn clears another session\'s Claude Code variables from tmux\'s env
   const unset = [...args.at(-1).matchAll(/-u ([A-Z0-9_]+)/g)].map((m) => m[1]);
   for (const n of cleared) assert.ok(unset.includes(n), `${n} cleared`);
   for (const n of kept) assert.ok(!unset.includes(n), `${n} kept`);
+});
+
+// #511: any session restarts itself (--session), for a plan with no /restart: the same pane or surface, folder and
+// conversation, with its name, permission mode, model and settings.
+// argv as masterProcess reads it from ps: split on blanks, so the name 'my work' and the prompt come in words.
+const PROC = { ...OLD, argv: ['claude', '--dangerously-skip-permissions', '--settings', '/s/x.json', '--model', 'opus[1m]', '--name', 'my', 'work', '--continue', 'fix', 'the', 'bug'] };
+// What the session record and the file system say: its name, and which files exist.
+const SEEN = { name: 'my work', exists: (p) => p.startsWith('/') };
+const sessionEnv = (extra = {}) => ({ PATH: `${CLAUDE_DIR}:/usr/bin:/bin`, SHELL: '/opt/homebrew/bin/fish', TMUX: '/tmp/tmux-501/default,7,0', TMUX_PANE: '%4', CLAUDE_CODE_SESSION_ID: SID, ...extra });
+const CMUX_ENV = { TMUX: '', TMUX_PANE: '', CMUX_SURFACE_ID: SURF, CMUX_WORKSPACE_ID: 'WS-1' };
+
+test('a session carries its name, mode, model, settings and plugin folders, never a prompt or another resume', () => {
+  assert.deepEqual(carriedFlags(PROC.argv, SEEN), ['--dangerously-skip-permissions', '--settings', '/s/x.json', '--model', 'opus[1m]', '--name', 'my work']);
+  assert.deepEqual(carriedFlags(PROC.argv, { exists: SEEN.exists }), ['--dangerously-skip-permissions', '--settings', '/s/x.json', '--model', 'opus[1m]'], 'no record: a name cut short by ps is left out');
+  const is = (want) => (p) => p === want;
+  assert.deepEqual(carriedFlags(['claude', '--permission-mode', 'auto', '--model=sonnet', '-n', 'w', '--plugin-dir', '/p', '--setting-sources=user', '--resume', 'x', '-p', 'hi'], { exists: is('/p') }), ['--permission-mode', 'auto', '--model=sonnet', '--plugin-dir', '/p', '--setting-sources=user', '--name', 'w']);
+  assert.deepEqual(carriedFlags(['claude', '--model']), [], 'a flag with no value left');
+  // A value ps split on its spaces is joined again until it is a file (or JSON, for --settings).
+  assert.deepEqual(carriedFlags(['claude', '--settings', '/my', 'dir/x.json', '--model', 'm'], { exists: is('/my dir/x.json') }), ['--settings', '/my dir/x.json', '--model', 'm']);
+  assert.deepEqual(carriedFlags(['claude', '--settings=/my', 'dir/x.json'], { exists: is('/my dir/x.json') }), ['--settings=/my dir/x.json']);
+  assert.deepEqual(carriedFlags(['claude', '--settings', '{"env":', '{}}', '--plugin-dir', 'p'], { exists: is('p') }), ['--settings', '{"env": {}}', '--plugin-dir', 'p']);
+  assert.throws(() => carriedFlags(['claude', '--settings', '/gone.json', 'fix']), /--settings value .* could not be read back/);
+  // A prompt's words that look like a flag (tail -n 50) never rename it: the name is the record's.
+  assert.deepEqual(carriedFlags(['claude', '--model', 'm', 'show', 'tail', '-n', '50'], { name: 'w' }), ['--model', 'm', '--name', 'w']);
+});
+
+test('in tmux a session respawns its pane in its folder: old claude ended, an absolute claude resumes its id, then the shell', () => {
+  const r = sessionRestart(sessionEnv(), PROC, { ...SEEN, cwd: '/work/my app', tmuxNames: ['CMUX_SURFACE_ID', 'CMUX_SOCKET_PATH'] });
+  assert.equal(r.error, undefined);
+  const claude = `'${join(CLAUDE_DIR, 'claude')}' --dangerously-skip-permissions --settings /s/x.json --model 'opus[1m]' --name 'my work' --resume ${SID}`;
+  assert.deepEqual(r.tmux.slice(0, 6), ['respawn-pane', '-k', '-t', '%4', '-c', '/work/my app']);
+  assert.equal(r.tmux[6], `${endOld(PROC)}; env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID -u CMUX_SURFACE_ID PATH='${CLAUDE_DIR}:/usr/bin:/bin' ${claude}; exec '/opt/homebrew/bin/fish' -l`);
+  assert.equal(r.manual, `type /exit, then in '/work/my app': claude --dangerously-skip-permissions --settings /s/x.json --model 'opus[1m]' --name 'my work' --resume ${SID}`);
+  // tmux wins over cmux variables (cmux's local-tmux runs tmux inside a cmux surface).
+  assert.ok(sessionRestart(sessionEnv({ CMUX_SURFACE_ID: SURF, CMUX_WORKSPACE_ID: 'W' }), PROC, { ...SEEN, cwd: '/w', cmux: '/bin/cmux', shellParent: true }).tmux);
+  // tmux expands formats in -c: a folder named a#(cmd) would run cmd (reproduced on tmux 3.8); ## is a literal #.
+  const hash = sessionRestart(sessionEnv(), PROC, { ...SEEN, cwd: '/w/C#(touch x)' });
+  assert.equal(hash.tmux[5], '/w/C##(touch x)');
+  assert.match(hash.manual, /in '\/w\/C#\(touch x\)':/, 'the line to type keeps the folder as it is');
+  // A CLAUDE_CONFIG_DIR the shell exported is carried (the pane starts in the tmux server's environment).
+  const cfg = sessionRestart(sessionEnv({ CLAUDE_CONFIG_DIR: '/c/my cfg' }), PROC, { ...SEEN, cwd: '/w' });
+  assert.match(cfg.tmux[6], / PATH='[^']*' CLAUDE_CONFIG_DIR='\/c\/my cfg' '[^']*\/claude' /);
+});
+
+test('in cmux a helper ends the old claude, then cmux send types the resume line into the surface\'s shell', () => {
+  const r = sessionRestart(sessionEnv(CMUX_ENV), PROC, { ...SEEN, cwd: '/work/my app', shellParent: true, cmux: '/opt/cmux' });
+  assert.equal(r.error, undefined);
+  assert.deepEqual({ surface: r.cmux.surface, workspace: r.cmux.workspace }, { surface: SURF, workspace: 'WS-1' });
+  assert.equal(r.cmux.text, `cd '/work/my app' && claude --dangerously-skip-permissions --settings /s/x.json --model 'opus[1m]' --name 'my work' --resume ${SID}\\n`);
+  // The script run for real: a live "claude" of that start time is ended, then the fake cmux gets the send.
+  const dir = tempDir();
+  const fake = join(dir, 'cmux');
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  chmodSync(fake, 0o755);
+  const pid = Number(spawnSync('/bin/sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim());
+  const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout;
+  const live = sessionRestart(sessionEnv(CMUX_ENV), { pid, start, argv: ['claude'] }, { cwd: '/w', shellParent: true, cmux: fake });
+  spawnSync('/bin/sh', ['-c', live.cmux.script, 'sh', fake, 'WS-1', SURF, live.cmux.text]);
+  assert.equal(spawnSync('kill', ['-0', String(pid)]).status, 1, 'the old claude was ended');
+  assert.equal(readFileSync(join(dir, 'args'), 'utf8'), `send\n--workspace\nWS-1\n--surface\n${SURF}\n--\ncd '/w' && claude --resume ${SID}\\n\n`);
+});
+
+test('a session refuses, with the line to type when it has one, outside tmux and cmux or without its id, claude, folder or shell', () => {
+  const cases = [
+    [{ ONSCOPE_MASTER: '/m' }, PROC, {}, /this is the master; it restarts with --self/],
+    [{ CLAUDE_CODE_SESSION_ID: '' }, PROC, {}, /id is unknown.*claude --continue/],
+    [{ CLAUDE_CODE_SESSION_ID: '$(x)' }, PROC, {}, /id is unknown/],
+    [{}, undefined, {}, new RegExp(`claude process was not found; type /exit, then claude --resume ${SID} in its folder`)],
+    [{}, PROC, { cwd: undefined }, /folder was not found/],
+    [{}, PROC, { cwd: 'rel' }, /folder was not found/],
+    [{}, { ...PROC, start: '' }, {}, /could not be ended safely; type \/exit, then in/],
+    [{ TMUX: '' }, PROC, {}, new RegExp(`^this session is in neither tmux nor cmux; type /exit, then in '/w': claude .* --resume ${SID}$`)],
+    [{ PATH: '/usr/bin:/bin' }, PROC, {}, /ต้องติดตั้ง claude.*; type \/exit/],
+    [{ SHELL: '/a\\b/fish' }, PROC, {}, /backslash/],
+    [{}, { ...PROC, argv: ['claude', '--settings', '/a\\b'] }, {}, /backslash/],
+    [{}, { ...PROC, argv: ['claude', '--settings', 'gone.json'] }, {}, /--settings value of its command line could not be read back.*; type \/exit, then claude --resume/],
+    [CMUX_ENV, PROC, { cmux: undefined }, /cmux was not found on PATH; type \/exit/],
+    [CMUX_ENV, PROC, { shellParent: false }, /no shell runs this claude, so its cmux surface would close/],
+    [{ ...CMUX_ENV, CMUX_WORKSPACE_ID: '' }, PROC, {}, /neither tmux nor cmux/],
+  ];
+  for (const [extra, proc, opts, why] of cases) {
+    const r = sessionRestart(sessionEnv(extra), proc, { ...SEEN, cwd: '/w', cmux: '/opt/cmux', shellParent: true, ...opts });
+    assert.ok(!r.tmux && !r.cmux, JSON.stringify(extra));
+    assert.match(r.error ?? '', why, JSON.stringify(extra));
+  }
+});
+
+test('a cmux surface holds this session only when its process rows lead from the claude up to that surface', () => {
+  // As cmux --id-format uuids top --processes --format tsv prints it (cmux 0.65): cpu, memory, count, kind, id, parent, title.
+  const top = ['0.0\t1\t3\tworkspace\tWS-1\tWIN\tx', `0.0\t1\t3\tsurface\t${SURF}\tPANE\t~/w - fish`, `0.0\t1\t1\tprocess\t27156\t${SURF.toLowerCase()}\tfish`, '0.0\t1\t1\tprocess\t39238\t27156\tclaude', '0.0\t1\t1\tprocess\t39523\t39238\tnode', '0.0\t1\t1\tsurface\tOTHER\tPANE\ty', '0.0\t1\t1\tprocess\t500\tOTHER\tzsh', '0.0\t1\t1\tprocess\t501\t500\tclaude'].join('\n');
+  assert.equal(surfaceHolds(top, SURF, 39238), true, 'its claude, under the surface\'s shell');
+  assert.equal(surfaceHolds(top, SURF, 501), false, 'a claude of another surface');
+  assert.equal(surfaceHolds(top, SURF, 777), false, 'a process cmux does not list');
+  assert.equal(surfaceHolds('', SURF, 39238), false, 'cmux top failed');
+  assert.equal(surfaceHolds(top, '27156', 39238), false, 'a pid is no surface');
+});
+
+test('restart.mjs --session hands the respawn to tmux, prints the plan on a dry run, and refuses a leaked pane or no shell', () => {
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "\${FAKE_PANE_PID:-$PPID}"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\nkill $PPID\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...sessionEnv(), HOME: dir, ONSCOPE_TMUX: fake };
+  const dry = underClaude(['--session', '--dry-run'], env);
+  assert.equal(dry.code, 0, dry.stdout);
+  assert.match(dry.stdout, /^restart: would run tmux 'respawn-pane' '-k' '-t' '%4' '-c' '\//);
+  assert.ok(!existsSync(join(dir, 'args')), 'a dry run respawns nothing');
+  const r = underClaude(['--session'], env);
+  assert.equal(r.code, 143, 'restart.mjs ended by tmux (SIGTERM)');
+  const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
+  // The folder is the fake claude's own (lsof), here this test's.
+  assert.deepEqual(args.slice(0, 6), ['respawn-pane', '-k', '-t', '%4', '-c', realpathSync(process.cwd())]);
+  assert.match(args[6], new RegExp(`^/bin/sh -c '[^']*'; env -u CLAUDE_CODE_SESSION_ID .*/claude' --resume ${SID}; exec '/opt/homebrew/bin/fish' -l$`));
+  const leaked = underClaude(['--session'], { ...env, FAKE_PANE_PID: '999999' });
+  assert.equal(leaked.code, 1);
+  assert.match(leaked.stdout, /^restart: skipped: tmux pane %4 does not run this session.*; type \/exit, then in /);
+  // In cmux, a claude no shell runs (here this test runner starts it): its surface would close, so nothing is sent.
+  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  chmodSync(join(dir, 'cmux'), 0o755);
+  rmSync(join(dir, 'args'));
+  const cmux = underClaude(['--session'], { ...env, ...CMUX_ENV, PATH: `${dir}:${env.PATH}` });
+  assert.equal(cmux.code, 1);
+  assert.match(cmux.stdout, /^restart: skipped: no shell runs this claude/);
 });
