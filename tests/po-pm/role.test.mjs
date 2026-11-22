@@ -18,8 +18,8 @@ test('po-pm declares all three points at versions this onscope reads, and they r
   assert.deepEqual(r.notes, []);
   assert.deepEqual(r.brief.skills, ['po-pm:po-pm']);
   assert.equal(r.doneCheck.blocks, true, 'a requirements file qa-web cannot read, or a criterion no test can check, means not done');
-  assert.equal(r.review.questions.length, 7);
-  for (const topic of [/^Problem first:/, /^Testable criteria:/, /^Scope:/, /^Who may do what:/, /^Prioritisation:/, /^Success metrics:/, /^Experiments:/]) {
+  assert.equal(r.review.questions.length, 8);
+  for (const topic of [/^Problem first:/, /^Testable criteria:/, /^Scope:/, /^Who may do what:/, /^Prioritisation:/, /^Success metrics:/, /^Experiments:/, /^Direction:/]) {
     assert.ok(r.review.questions.some((q) => topic.test(q)), String(topic));
   }
 });

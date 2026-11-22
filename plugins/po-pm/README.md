@@ -8,6 +8,7 @@ It works alone and needs no other plugin. Building pages, endpoints and deploys 
 
 | Step | How |
 |---|---|
+| Direction | Asked for a roadmap or where a project can go, it lays out 2 to 4 product and business options first: who each is for, the problem, the revenue model, a cited competitor and price survey, the legal and data-licence limits, and the cheapest test that would kill it. `pm.mjs economics` computes each option's revenue, LTV, LTV:CAC, payback and break-even from inputs that each name their source. One option is recommended; the backlog comes from it. |
 | Discovery | Names the problem, who has it and the job they are trying to get done before any solution. Interview questions ask about what people did last time, never what they would do; notes keep what was said apart from what you concluded. |
 | PRD | One page per bet: the problem, who, goals with a metric, non-goals, the appetite (how much time it is worth), the risks and the open questions. Anything not known is written as an assumption with how to check it. |
 | Stories and criteria | Each story is a requirement in `qa/requirements.md` with the asker's words quoted, and criteria a test can check: what a person sees or does, with a number where there is one. Who may do what goes in a roles table. Ids never change. |
@@ -31,6 +32,7 @@ Say to Claude:
 - "Write a PRD for booking appointments online" / "เขียน PRD ระบบจองคิวออนไลน์"
 - "Turn this feature request into user stories with acceptance criteria" / "แตก user story พร้อม acceptance criteria"
 - "Help me prioritise these ten feature requests" / "จัดลำดับความสำคัญฟีเจอร์พวกนี้ให้หน่อย"
+- "Where can this project go, and how could it make money?" / "โปรเจกต์นี้ไปทางไหนได้บ้าง ทำเงินยังไง"
 - "Plan the first release: what is the smallest thing we can ship?" / "วาง roadmap แบ่ง release"
 - "How do we know this worked? Set the success metrics" / "ตั้ง metric วัดผลฟีเจอร์นี้"
 - "Design an A/B test for the new checkout" / "ออกแบบ A/B test"
@@ -44,7 +46,7 @@ po-pm works alone. With onscope installed too, an onscope master can start a pro
 
 - [formats.md](formats.md): the requirements file po-pm writes (qa-web's format, version 1) and the product documents beside it in `docs/product/`.
 - `skills/po-pm/SKILL.md`: the product flow, with references read when needed, each practice tagged with its source in `references/research.md`.
-- `scripts/pm.mjs`: `check` (the requirements files the branch changed, against the default branch) and `requirements` (one file read, with the next free ids). `scripts/lib/formats.mjs` is qa-web's parser, copied byte for byte. Node's standard library only.
+- `scripts/pm.mjs`: `check` (the requirements files the branch changed, against the default branch), `requirements` (one file read, with the next free ids) and `economics` (a strategy's options, their unit economics computed). `scripts/lib/formats.mjs` is qa-web's parser, copied byte for byte. Node's standard library only.
 - `onscope-role.json`, `onscope-role.md`, `recommend.json`: read only by onscope.
 
 ## License

@@ -46,7 +46,7 @@
     {
       "name": "po-pm",
       "source": "./plugins/po-pm",
-      "description": "The product owner and product manager job: discovery (problem, users, jobs to be done, interviews), a PRD with scope and non-goals, user stories with testable acceptance criteria in the qa/requirements.md file dev-web, dev-backend and qa-web build and test from, prioritisation, a roadmap cut into release slices, success metrics and experiment design."
+      "description": "The product owner and product manager job: product and business direction before the backlog (business options, revenue models, unit economics computed in code, competitors and prices, licence risks, cheap tests), discovery (problem, users, jobs to be done, interviews), a PRD with scope and non-goals, user stories with testable acceptance criteria in the qa/requirements.md file dev-web, dev-backend and qa-web build and test from, prioritisation, a roadmap cut into release slices, success metrics and experiment design."
     },
     {
       "name": "ux-ui",

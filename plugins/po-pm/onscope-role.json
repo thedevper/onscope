@@ -24,7 +24,8 @@
       "Who may do what: is every action that some role must not do a row in ## Roles with yes or no for each role, and an action allowed only on one's own records split into two rows?",
       "Prioritisation: is the order backed by a named method whose inputs are written down (RICE reach, impact, confidence and effort; or MoSCoW with Must at no more than about 60% of the effort), with the confidence lowered where there is no evidence?",
       "Success metrics: does each goal have one metric with its baseline, target and date, a guardrail metric that must not get worse, and a note of where the number is read?",
-      "Experiments: does any A/B test have its hypothesis, one primary metric, guardrails, the minimum detectable effect and the sample size it gives, and a run length in whole weeks, all written before it starts, with no peeking stop?"
+      "Experiments: does any A/B test have its hypothesis, one primary metric, guardrails, the minimum detectable effect and the sample size it gives, and a run length in whole weeks, all written before it starts, with no peeking stop?",
+      "Direction: when the work is a roadmap or a direction, does docs/product/strategy.md name 2 to 4 options with their users, problem and revenue model, numbers printed by pm.mjs economics from inputs that each name a source, a dated competitor and price survey, the legal and data-licence risks, a cheap test with its success line per option, and one recommendation waiting for the owner's yes?"
     ]
   },
   "recommend": {

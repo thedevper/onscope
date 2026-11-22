@@ -54,6 +54,10 @@ app: A booking app for a small practice
 
 Plain Markdown, no format the scripts read. Each links to the requirement ids it covers, so a reader can go from a
 goal to the criteria that build it.
+- `strategy.md`: the direction, when a roadmap or "where can this go" was asked: 2 to 4 product and business options,
+  the competitors and prices, the legal and licence risks, a cheap test per option and the recommended one.
+- `strategy/options.json`: each option's inputs, each `{ "value": <number>, "source": "…" }`, which
+  `pm.mjs economics` reads (the one file here a script reads; its fields are in the skill's strategy reference).
 - `prd-<slug>.md`: one per feature or bet (the sections are in the skill).
 - `roadmap.md`: Now, Next, Later, each item an outcome with the requirement ids of its first slice.
 - `metrics.md`: each goal's metric, baseline, target, date, guardrail and where the number is read.

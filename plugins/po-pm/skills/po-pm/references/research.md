@@ -1,6 +1,6 @@
 # Research: product owner / product manager practice
 
-Sources read 2026-11-17; this file expires 2027-11-17 (these frameworks change slowly).
+Sources read 2026-11-17 (direction: 2026-11-22); this file expires 2027-11-17 (these frameworks change slowly; prices, data licences and laws in the direction sources change faster, so a strategy cites its own, dated).
 
 ## Discovery (read 2026-11-17)
 
@@ -67,6 +67,27 @@ Sources read 2026-11-17; this file expires 2027-11-17 (these frameworks change s
 - **[R-metric-8]** Fix the sample size before starting and do not stop when results first look significant; repeated peeking inflates false positives (ten looks turn a 1% level into about 5%). — https://www.evanmiller.org/how-not-to-run-an-ab-test.html (2010-04-18)
 - **[R-metric-9]** Compute the sample size per variant from the baseline rate, the minimum detectable effect, power and significance level. — https://www.evanmiller.org/ab-testing/sample-size.html (no date shown)
 
+## Product and business direction (read 2026-11-22)
+
+- **[R-strategy-1]** Fill a Lean Canvas by working out the problem and the customer segment together, listing the top 1-3 problems with how early adopters solve them today (even by doing nothing), leaving the unfair advantage for last, testing pricing early as one of the riskiest parts, and choosing the first segment by pain, then ease of reach, then price, then market size. — https://leanstack.com/LeanCanvas.pdf (no date shown)
+- **[R-strategy-2]** Revenue streams are the cash each customer segment brings, as one-time or recurring payments, based on what that segment will pay for, and a business may have more than one. — https://www.strategyzer.com/business-model-canvas/revenue-streams (2024-04-24)
+- **[R-strategy-3]** Position in order: the competitive alternatives customers would use without you (often the status quo, a spreadsheet or doing nothing), your unique attributes, the value they enable, the customers who care most, then the market category; about 25% of enterprise deals are lost to "no decision". — https://www.lennysnewsletter.com/p/positioning (2021-01-26)
+- **[R-strategy-4]** For subscription unit economics, aim for LTV above 3 times CAC (the best reach 7-8) and recover CAC within 12 months (the best in 5-7). — https://www.forentrepreneurs.com/saas-metrics-2/ (no date shown)
+- **[R-strategy-5]** Have the willingness-to-pay conversation before designing the product, asking for an acceptable, an expensive and a prohibitively expensive price to find the price cliffs; in a 2014 Simon-Kucher study 72% of new products missed their targets and about 80% of companies left price to the end. — https://review.firstround.com/its-price-before-product-period/ (2016-11-07)
+- **[R-strategy-6]** Size a market bottom-up, as the price times the units you can reach in a narrow segment; top-down industry-report figures carry little information. — https://forentrepreneurs.com/calculating-tam (no date shown)
+- **[R-strategy-7]** Test demand with pretotypes before building: a fake door (a link, form or ad for something not built), a non-working stand-in (a Pinocchio), or a Mechanical Turk where people do what the technology would. — https://www.nesta.org.uk/blog/development-and-testing-for-public-labs-fake-it-before-you-make-it (2015-07-01)
+- **[R-strategy-8]** In the EU a database that is not original can still be protected by the sui generis database right when obtaining, verifying or presenting its contents took substantial investment, and scraping it can infringe that right. — https://digital-strategy.ec.europa.eu/en/policies/protection-databases (2026-11-20)
+- **[R-strategy-9]** In a competitor survey list 5-7 alternatives across direct competitors, indirect ones (spreadsheets) and substitute behaviours (manual tracking, doing nothing), with each one's pricing model and where its paywall sits. — https://productschool.com/blog/skills/product-manager-competitive-analysis (2025-05-06)
+- **[R-strategy-10]** Traditional LTV is the average gross profit per account (ARPA × gross margin) divided by churn; it breaks when churn is negative. — https://www.forentrepreneurs.com/ltv/ (no date shown)
+- **[R-strategy-11]** A concierge test delivers the service by hand, openly, to 5-10 early users; in a Wizard of Oz test the person is hidden behind what looks automated. — https://learningloop.io/plays/concierge (no date shown)
+- **[R-strategy-12]** Start with cheap discovery experiments and put off building, the most expensive way to learn, running several tests per hypothesis at about one a week. — https://www.strategyzer.com/library/how-to-select-the-next-best-test-from-the-experiment-library (2020-08-27)
+- **[R-strategy-13]** Redistributing exchange data needs a distributor agreement and fees; Nasdaq requires its Global Data Agreement, charges for non-display (machine) use and requires a prominent notice on delayed data, and treats only derived data that cannot be turned back into a substitute differently. — https://www.nasdaqtrader.com/content/AdministrationSupport/Policy/USEquitiesandOptionsDataPolicies.pdf (no date shown)
+- **[R-strategy-14]** Processing personal data under the GDPR needs one of six lawful bases: consent, contract, legal obligation, vital interests, public task or legitimate interests. — https://gdpr-info.eu/art-6-gdpr/ (no date shown)
+- **[R-strategy-15]** Under Thailand's PDPA consent is the default basis, given before or at collection in clear language, with a few other bases (research, vital interest, contract, legitimate interest), and sensitive data needs explicit consent. — https://www.tilleke.com/insights/thailand-operationalising-pdpa-lawful-basis-sensitive-personal-data-and-data-processing-safeguards/ (2022-11-01)
+- **[R-strategy-16]** Selling advice about securities makes one an investment adviser who generally must register with the SEC; the publisher exclusion covers only impersonal, bona fide advice in general and regular circulation not timed to market events. — https://www.sec.gov/divisions/investment/noaction/2015/jonathon-hendricks-012615-202a.htm (2015-01-26)
+- **[R-strategy-17]** The Van Westendorp price sensitivity meter asks four questions (too cheap, a bargain, getting expensive, too expensive) and reads the acceptable price range between the points of marginal cheapness and marginal expensiveness. — https://www.surveymonkey.com/market-research/resources/van-westendorp-price-sensitivity-meter/ (2021-05-07)
+- **[R-strategy-18]** A business plan covers the purpose, problem, solution, why now, market, the competition and alternatives (direct and indirect, with a plan to win), the business model, team, financials and vision. — https://sequoiacap.com/article/writing-a-business-plan (no date shown)
+
 ## Prior art: product skills and spec tools for agents (read 2026-11-17)
 
 Open-source skills and spec tools that hand product work to coding agents, each read in its repository (the date is the repository's last push). Only permissive licenses (MIT, Apache-2.0) were adapted, as ideas in our own words; see CREDITS.md.
@@ -96,3 +117,5 @@ Open-source skills and spec tools that hand product work to coding agents, each 
 - One metric or many: Kohavi favours a single overall evaluation criterion [R-metric-6] and Amplitude a single North Star [R-metric-3], while HEART expects several categories chosen per product [R-metric-1] and OKRs use 3-5 key results per objective [R-metric-5].
 - Question count: one prior-art skill caps the questions before a first PRD draft at three [R-prior-2] and another at three open markers [R-prior-4], while the round-based interview asks every settled question at once, however many [R-prior-1].
 - MoSCoW budgets count effort, not the number of items [R-prio-2]; RICE also counts effort but produces a ranked score rather than buckets [R-prio-1].
+- Price questions: Ramanujam asks three (acceptable, expensive, prohibitive) [R-strategy-5], while Van Westendorp asks four, including "too cheap" [R-strategy-17].
+- Market sizing: the bottom-up method prefers reachable units times price and distrusts top-down figures [R-strategy-6], while Sequoia's plan only asks to name the customer and the market [R-strategy-18].

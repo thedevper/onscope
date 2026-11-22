@@ -16,8 +16,8 @@ const tags = (text) => [...text.matchAll(/\[(R-[\w-]+)\]/g)].map((m) => m[1]);
 // Lines inside fenced blocks are templates, not practices.
 const prose = (text) => text.replace(/```[\s\S]*?```/g, '');
 
-test('the reference pages are the five the skill links to', () => {
-  assert.deepEqual(Object.keys(pages).sort(), ['discovery.md', 'metrics.md', 'prd.md', 'prioritise.md', 'stories.md']);
+test('the reference pages are the six the skill links to', () => {
+  assert.deepEqual(Object.keys(pages).sort(), ['discovery.md', 'metrics.md', 'prd.md', 'prioritise.md', 'stories.md', 'strategy.md']);
 });
 
 for (const [name, text] of Object.entries(pages)) {
@@ -53,5 +53,5 @@ test("SKILL.md's description triggers in Thai and English and names what it is n
   const skill = readFileSync(join(ROOT, 'plugins', 'po-pm', 'skills', 'po-pm', 'SKILL.md'), 'utf8');
   const description = /^description: (.+)$/m.exec(skill)?.[1] ?? '';
   assert.ok(description.length <= 1024, `${description.length} characters`);
-  for (const word of [/PRD/, /acceptance criteria/, /RICE/, /roadmap/, /A\/B test/, /แตก user story/, /จัดลำดับ/, /\bNot for\b/]) assert.match(description, word);
+  for (const word of [/PRD/, /acceptance criteria/, /RICE/, /roadmap/, /unit economics/, /โมเดลธุรกิจ/, /A\/B test/, /แตก user story/, /จัดลำดับ/, /\bNot for\b/]) assert.match(description, word);
 });

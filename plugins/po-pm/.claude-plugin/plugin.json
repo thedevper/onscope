@@ -1,7 +1,7 @@
 {
   "name": "po-pm",
   "version": "0.1.0",
-  "description": "The product owner and product manager job: discovery (the problem, its users, their jobs to be done, interviews that ask about the past), a PRD with goals, non-goals and an appetite, user stories with testable acceptance criteria written into qa/requirements.md in the format qa-web tests and dev-web and dev-backend build from, prioritisation (RICE, MoSCoW), a roadmap cut into thin release slices, success metrics with guardrails, and A/B test design.",
+  "description": "The product owner and product manager job: product and business direction before the backlog (options, revenue models, unit economics computed in code, competitors and prices, licence risks, cheap tests), discovery (the problem, its users, their jobs to be done, interviews that ask about the past), a PRD with goals, non-goals and an appetite, user stories with testable acceptance criteria written into qa/requirements.md in the format qa-web tests and dev-web and dev-backend build from, prioritisation (RICE, MoSCoW), a roadmap cut into thin release slices, success metrics with guardrails, and A/B test design.",
   "author": {
     "name": "thedevper"
   },

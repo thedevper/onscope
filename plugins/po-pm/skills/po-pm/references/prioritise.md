@@ -23,6 +23,7 @@ A ranking and a roadmap are proposals: write them with their inputs shown, recom
 
 ## The roadmap
 
+- A roadmap asked for as a direction ("where can this go") starts from the option [strategy.md](strategy.md) recommended and the owner chose; its first Now item is that option's cheapest test [R-roadmap-2] [R-roadmap-5].
 - Lay it out as Now, Next, Later, with no dates; certainty falls from left to right. Each item is a problem or outcome tied to an objective ("first-time patients book without calling"), not a feature with a deadline [R-roadmap-1].
 - Give the team objectives with measurable results and let them find the solution; keep a date only where something real needs one (a contract, an event), and say why [R-roadmap-2].
 - File it at `docs/product/roadmap.md`, each Now item with the requirement ids of its first slice [R-roadmap-1].

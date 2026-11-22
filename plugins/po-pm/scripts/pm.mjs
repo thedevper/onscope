@@ -6,13 +6,16 @@
 //       is gone (struck is fine; deleted or renumbered is not)
 //   pm.mjs requirements [<file>]          one file (default qa/requirements.md): its problems, its vague criteria, and
 //       the next free requirement and criterion ids, struck ones counted
+//   pm.mjs economics <file.json>          a strategy's options (references/strategy.md): each one's revenue, LTV, LTV:CAC,
+//       CAC payback, break-even customers and profit a month, the flags a reader should see, and which inputs are guesses
 // Each prints JSON on stdout. check exits 0 when every changed file passes (also when none changed: it says so), 1 when
-// one fails. requirements exits 0 when the file reads clean, 1 when not. A wrong option exits 64.
+// one fails. requirements and economics exit 0 when the file reads clean, 1 when not. A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { economics } from './lib/economics.mjs';
 import { parseRequirements } from './lib/formats.mjs';
 
 export const REQUIREMENTS = 'qa/requirements.md';
@@ -140,7 +143,7 @@ function done(code, value) {
   process.exitCode = code;
 }
 
-const USAGE = 'usage: pm.mjs check [--root <dir>] [--base <ref> | --all] | pm.mjs requirements [<file>] [--root <dir>]\n';
+const USAGE = 'usage: pm.mjs check [--root <dir>] [--base <ref> | --all] | pm.mjs requirements [<file>] [--root <dir>] | pm.mjs economics <file.json> [--root <dir>]\n';
 
 // realpath: an install path through a symlink (/tmp on macOS, a linked ~/.claude) must still run the CLI.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
@@ -171,6 +174,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       const text = readFileSync(file, 'utf8');
       const r = checkText(text);
       done(r.problems.length ? 1 : 0, { ok: !r.problems.length, file, ...r, next: nextIds(text) });
+    }
+  } else if (positionals[0] === 'economics' && positionals.length === 2) {
+    const file = resolve(root, positionals[1]);
+    try {
+      const r = economics(JSON.parse(readFileSync(file, 'utf8')));
+      done(r.ok ? 0 : 1, { file, ...r });
+    } catch (e) {
+      done(1, { ok: false, file, problems: [`${file}: ${e.code === 'ENOENT' ? 'not found' : e.message}`] });
     }
   } else {
     process.stderr.write(USAGE);
