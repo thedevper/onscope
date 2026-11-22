@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/calls-due.mjs"], "timeout": 10 } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "WebSearch|WebFetch|Bash|mcp__(plugin_exa_)?exa__.*", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/private-words.mjs"], "timeout": 10, "onFailure": "block" } ] },
+      { "matcher": "Bash|WebFetch", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/broker-hosts.mjs"], "timeout": 10, "onFailure": "block" } ] }
+    ]
+  }
+}

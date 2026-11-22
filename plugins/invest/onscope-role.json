@@ -1,0 +1,31 @@
+{
+  "$comment": "invest's connection points with onscope (onscope docs/formats.md, Role file). Read only by onscope's worker.mjs --role invest; invest itself never reads it.",
+  "role": "invest",
+  "brief": {
+    "v": 1,
+    "skills": [
+      "invest",
+      "calls"
+    ],
+    "rules": "onscope-role.md"
+  },
+  "doneCheck": {
+    "v": 1,
+    "run": "node {{plugin}}/scripts/calls.mjs check",
+    "pass": "it exits 0 with failed 0: every call in the calls file has a confidence 0-100, a resolution date, kill criteria and a written date before its event and resolution, every outcome is 1, 0 or a void with a reason, and no line reads as an order; no invest config means no calls were written, which passes",
+    "blocks": true,
+    "onFail": "exit 1: each listed line is wrong; never edit the file: void a bad call with its reason (calls.mjs void <id> --reason) and write it again correctly before its event; a config that cannot be read is fixed first"
+  },
+  "review": {
+    "v": 1,
+    "questions": [
+      "Bear case: does every analysis carry the strongest case against its view, also when the view is bullish, and for a real decision did the bear-case agent read the draft?",
+      "Numbers from code: is every figure (growth, margin, multiple, return, base rate, probability) computed in a script step from fetched data and shown with its source and as-of date, and is anything not computed or sourced written as unknown?",
+      "Facts and views apart: does each fact carry its source and date, is each view marked as a view, and is a consensus figure from a news or web search marked secondary?",
+      "No orders: is there no buy or sell instruction, position size, price order or broker or trading API call anywhere in the work, its notes or its calls?",
+      "Calls: is every scorable view written as a call before its event, as one sentence that resolves plainly to 1 or 0 on a named source and date, with kill criteria, and was every outcome resolved 1 or 0 with evidence or voided with a reason?",
+      "Privacy: did every outside query carry tickers and general words only, never holdings, sizes, costs, ledger numbers or a line from the vault?",
+      "Base rates: do scenario probabilities sum to 100 and rest on base rates or analogs with their n and window, and is a small n said plainly?"
+    ]
+  }
+}

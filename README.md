@@ -22,7 +22,7 @@ Every change and every release is judged against these five (set by the owner, 2
 - **The master pane.** Counters (idle, working, waiting for you, done, parked), a board of workers, each one's latest message, quota meters that stay up between turns, and the questions and approvals waiting for you, each one a key press away.
 - **Safety lines, not prompts.** `/setup` writes auto-mode rules into your settings once. Commits run freely, pushes ask until you switch them, money and production need your own words, and `rm` moves files to the Trash instead.
 - **Memory that follows the work.** Each domain (a system, a business) keeps its threads, decisions, open questions and facts with expiry dates. A new session says where work stopped, then waits.
-- **Role plugins, each usable alone.** qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm and ux-ui are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations.
+- **Role plugins, each usable alone.** qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm and ux-ui are in the same marketplace; a worker started with `--role` gets the role's rules, done-check, review questions and recommendations. The optional invest plugin (personal investing analysis with scored calls, never orders) is there too and works with `--role invest`.
 - **Review that tunes itself.** The `review` skill picks a depth from the diff, fixes real findings in your own change, and logs every outcome so checks that never catch anything get cut.
 
 ## Built from real incidents

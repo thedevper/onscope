@@ -1,6 +1,6 @@
 {
   "name": "onscope",
-  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui), and rodu as a recommended companion plugin.",
+  "description": "onscope, its role plugins (qa-web, qa-backend, qa-app, dev-web, dev-backend, dev-app, dev-ops, po-pm, ux-ui, invest), and rodu as a recommended companion plugin.",
   "owner": { "name": "thedevper" },
   "plugins": [
     {
@@ -52,6 +52,11 @@
       "name": "ux-ui",
       "source": "./plugins/ux-ui",
       "description": "Designs how a product works and looks: UX (usability tests, IA, flows, wireframes, interaction, microcopy), UI (DTCG 2025.10 tokens, components with every state, motion) and WCAG 2.2 AA accessibility, for web, iOS, Android, desktop and game menus. Writes a design contract developers build from, checked by script; never writes product code."
+    },
+    {
+      "name": "invest",
+      "source": "./plugins/invest",
+      "description": "Optional personal investing analysis that never trades: your notes and free public data, numbers from code, facts apart from views, a bear case every time; scored calls (Brier and Brier skill score, a weekly review) and your return after fees, tax and FX against buy-and-hold. Hooks keep private words out of searches and stop broker API hosts."
     },
     {
       "name": "rodu",

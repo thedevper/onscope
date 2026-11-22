@@ -1,0 +1,18 @@
+{
+  "name": "invest",
+  "version": "0.1.0",
+  "description": "Personal investing analysis that never trades: a stock, an earnings print, an event or the market from your own notes and free public data, numbers computed in code, facts kept apart from views, a bear case every time; scored calls (Brier and Brier skill score against a base rate, a weekly review) and the outcome that decides it, your return after fees, tax and FX against buy-and-hold. Hooks keep private words out of web searches and stop broker and trading API hosts.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "investing",
+    "equity-research",
+    "forecasting",
+    "brier-score",
+    "calibration",
+    "decision-journal"
+  ]
+}
