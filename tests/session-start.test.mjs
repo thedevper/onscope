@@ -138,9 +138,14 @@ test('a newer tag on the remote adds one line with the releases behind and what 
   const lines = ctx.split('\n').filter((l) => l.includes('is installed;'));
   assert.equal(lines.length, 1);
   assert.match(lines[0], warn, 'the whole warning is one line');
+  // #507: /restart needs a Pro, Max or Ultra plan; /reload-plugins works on every plan.
+  assert.match(lines[0], /then the user types \/reload-plugins .*\/exit and run `claude --continue` in the same folder/);
   assert.match(start('clear'), warn);
   for (const s of ['resume', 'compact']) assert.doesNotMatch(start(s), warn, s);
   assert.doesNotMatch(start('startup', { env: { ONSCOPE_CLAIM: 'w1' } }), warn, 'a worker leaves it to its master');
+  const master = start('startup', { env: { ONSCOPE_MASTER: '/x' } });
+  assert.match(master, /asks Claude to restart the master/, 'the master is never told to /exit and claude --continue');
+  assert.doesNotMatch(master, /run `claude --continue`/);
   assert.doesNotMatch(start('startup', { pluginRoot: ROOT }), /is installed;/, 'a dev copy outside the plugin cache');
 });
 

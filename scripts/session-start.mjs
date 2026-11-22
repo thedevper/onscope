@@ -122,7 +122,7 @@ function versionLine() {
   const behind = remoteTags(url).map(semver).filter((v) => v && cmp(v, have) > 0).sort(cmp);
   if (!behind.length) return '';
   const n = behind.length;
-  return `onscope ${have.join('.')} is installed; its marketplace has ${behind.at(-1).join('.')} (${n} release${n === 1 ? '' : 's'} behind). Tell the user in one line, once, in their language: say "update onscope" and Claude runs \`claude plugin marketplace update ${market} && claude plugin update ${name}@${market}\`, then /restart.`;
+  return `onscope ${have.join('.')} is installed; its marketplace has ${behind.at(-1).join('.')} (${n} release${n === 1 ? '' : 's'} behind). Tell the user in one line, once, in their language: say "update onscope" and Claude runs \`claude plugin marketplace update ${market} && claude plugin update ${name}@${market}\`, then the user types /reload-plugins to load it (it works on every plan, unlike /restart; if it reports a load error, ${process.env.ONSCOPE_MASTER ? 'the user asks Claude to restart the master: /exit and a plain claude --continue drop the master\'s settings and name' : '/exit and run \`claude --continue\` in the same folder'}).`;
 }
 
 const input = await readStdin();
