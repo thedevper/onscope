@@ -2884,9 +2884,33 @@ test('--who finds a moved worker that runs under its live id, and reads a stoppe
   listAgents(s, [{ ...moved, pid: undefined, status: undefined, state: 'blocked' }]);
   const off = run(s, ['--who', 'refund']);
   assert.equal(off.code, 1);
-  assert.match(off.stderr, new RegExp(`worker refund has no live session \\(session ${MOVED} has ended: wake it with --wake refund\\)`));
+  assert.match(off.stderr, new RegExp(`worker refund has no live session \\(session ${MOVED} has ended: wake it with --wake refund -- "<message>"\\)`));
   assert.equal(run(s, ['--wake', 'refund', 'hello']).code, 0);
   assert.deepEqual(resumes(s).map((a) => a[1]), [MOVED]);
+});
+
+// #500: a worker that reported done, its PR open, then stopped (no longer listed: SendMessage says "No agent named
+// … is reachable"). --who named no --wake, so the master ended it and started a second worker only for the go line.
+// --who points to --wake, and --wake resumes the same session with the go line: no --end, no new worker.
+test('a worker that reported done and stopped: --who names --wake, and --wake gives it the go line in its own session (#500)', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  assert.equal(run(s, ['--reported', 'refund']).code, 0);
+  listAgents(s, []);
+  const who = run(s, ['--who', 'refund']);
+  assert.equal(who.code, 1);
+  assert.match(who.stderr, new RegExp(`worker refund has no live session \\(session ${w.session} is not running: wake it with --wake refund -- "<message>"\\)`));
+  const go = run(s, ['--wake', 'refund', '--', 'go: merge PR #7 by the squash-and-fast-forward rule']);
+  assert.equal(go.code, 0, go.stderr);
+  assert.deepEqual(resumes(s).map((a) => a[1]), [w.session], 'its own session, no second worker');
+  assert.match(resumes(s)[0][3], /go: merge PR #7/);
+  assert.deepEqual(stops(s), []);
+  assert.deepEqual(workers(s).map((x) => x.name), ['refund'], 'still registered: no --end');
+  // A moved worker stopped since: --who names the id --wake will wake, the last live one the pane wrote.
+  const MOVED = 'ffff0000-0000-4000-8000-moved';
+  writeFileSync(join(s.data, 'last-live.json'), JSON.stringify([['refund', [w.session, MOVED]]]));
+  assert.match(run(s, ['--who', 'refund']).stderr, new RegExp(`session ${MOVED} is not running: wake it with --wake refund`));
 });
 
 test('the brief names the fixed master name, not the master session’s current name', () => {

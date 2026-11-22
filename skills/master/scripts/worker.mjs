@@ -1106,7 +1106,11 @@ try {
     const live = await listAgents(runFor, need('claude'));
     if (!live) fail('claude agents --json failed; nothing was looked up');
     const s = liveAgents(reg, live).get(w.name);
-    if (!s || ended(s)) fail(`worker ${o.who} has no live session${w.kind === 'adopted' ? ` (session ${w.session} is not open; an adopted session is never woken). ${rebindHint(o.who)}` : s ? ` (session ${s.sessionId} has ended: wake it with --wake ${o.who})` : w.session ? ` (session ${w.session} is not running)` : '; bind it with --bind'}`);
+    // #500: ended or no longer listed alike, a background worker is woken with --wake (a SendMessage reaches nothing);
+    // the line said so only for one still listed, so the master ended a done worker to give its go line.
+    // Named as --wake will wake it: a moved worker stopped since, at the last live id the pane wrote.
+    const wake = w.kind === 'bg' ? `: wake it with --wake ${o.who} -- "<message>"` : ': a terminal worker from onscope 0.3.10 or before, which nothing wakes; the owner answers in its tab';
+    if (!s || ended(s)) fail(`worker ${o.who} has no live session${w.kind === 'adopted' ? ` (session ${w.session} is not open; an adopted session is never woken). ${rebindHint(o.who)}` : s ? ` (session ${s.sessionId} has ended${wake})` : w.session ? ` (session ${lastLive(lastLiveIds(), w) ?? w.session} is not running${wake})` : `; bind it with --bind ${o.who}`}`);
     // Another live session with the same name makes SendMessage to that name ambiguous (owner 2026-11-03:
     // two sessions shared one name, the worker and an old idle one).
     const twins = !s.name ? [] : live.filter((x) => x.name === s.name && x.sessionId !== s.sessionId && !ended(x));
