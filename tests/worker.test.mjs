@@ -2125,6 +2125,116 @@ test('--end --remove-worktree refuses a worktree with uncommitted or untracked c
   assert.deepEqual(workers(s), []);
 });
 
+// #510: a merged worker's own scratch files (tmp/, untracked or ignored) kept its worktree at every --end. They go to the
+// Trash (a fake trash here, into HOME/.Trash) and the worktree goes; any other file, a tracked tmp/ file or a trash that
+// fails still keeps it.
+const fakeTrash = (s, body = 'mkdir -p "$HOME/.Trash" && mv "$1" "$HOME/.Trash/"') => {
+  writeFileSync(join(s.bin, 'trash'), `#!/bin/sh\n${body}\n`);
+  chmodSync(join(s.bin, 'trash'), 0o755);
+};
+const scratchTree = (s) => {
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = realTree(s, { push: true, merged: true });
+  s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
+  mkdirSync(join(tree, 'tmp', 'probe'), { recursive: true });
+  writeFileSync(join(tree, 'tmp', 'probe', 'notes.md'), 'scratch\n');
+  writeFileSync(join(tree, 'tmp', 'out.log'), 'log\n');
+  return tree;
+};
+test('#510: --end --remove-worktree takes a merged worktree whose only extra files are under tmp/, which goes to the Trash', () => {
+  const s = setup();
+  fakeTrash(s);
+  const tree = scratchTree(s);
+  const res = run(s, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /removed refund's worktree .* \(its tmp\/ went to the Trash\); its branch stays/);
+  assert.equal(existsSync(tree), false);
+  assert.equal(readFileSync(join(s.home, '.Trash', 'tmp', 'probe', 'notes.md'), 'utf8'), 'scratch\n');
+  // Ignored by the repo's own rules: the same.
+  const s2 = setup();
+  fakeTrash(s2);
+  writeFileSync(join(s2.repo, '.gitignore'), 'tmp/\n');
+  gitIn(s2.repo, 'add', '.gitignore');
+  gitIn(s2.repo, 'commit', '-qm', 'ignore tmp');
+  const t2 = scratchTree(s2);
+  const ok = run(s2, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(existsSync(t2), false);
+});
+test('#510: tmp/ beside another untracked file, a tracked tmp/ file, or a trash that fails keeps the worktree', () => {
+  const s = setup();
+  fakeTrash(s);
+  const tree = scratchTree(s);
+  writeFileSync(join(tree, 'notes.txt'), 'draft\n');
+  const res = run(s, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /it holds 1 uncommitted or untracked change \(\?\? notes\.txt\)\. Nothing ended/);
+  assert.ok(existsSync(join(tree, 'tmp', 'out.log')));
+  // A file in tmp/ git tracks: all of tmp/ is work.
+  const s2 = setup();
+  fakeTrash(s2);
+  const t2 = scratchTree(s2);
+  gitIn(t2, 'add', 'tmp/out.log');
+  gitIn(t2, 'commit', '-qm', 'keep the log');
+  const tracked = run(s2, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(tracked.code, 1);
+  assert.match(tracked.stderr, /\?\? tmp\/probe\/notes\.md/);
+  assert.ok(existsSync(t2));
+  // The trash fails: the worker ends, its worktree and tmp/ stay, said.
+  const s3 = setup();
+  fakeTrash(s3, 'echo "trash: cannot move" >&2; exit 1');
+  const t3 = scratchTree(s3);
+  const failed = run(s3, ['--end', 'refund']);
+  assert.equal(failed.code, 0, failed.stderr);
+  assert.match(failed.stdout, /refund's worktree .* stays: its tmp\/ could not go to the Trash \(trash: cannot move\)\. Tell the owner/);
+  assert.ok(existsSync(join(t3, 'tmp', 'out.log')));
+  // Locked by its own stopped session (a stale lock --end clears), then the trash fails: the lock is back as it was.
+  const s6 = setup();
+  fakeTrash(s6, 'echo "trash: cannot move" >&2; exit 1');
+  const t6 = scratchTree(s6);
+  const reason = `claude session refund (pid ${process.pid} start Thu Jan  1 00:00:00 2026)`;
+  assert.equal(gitIn(s6.repo, 'worktree', 'lock', '--reason', reason, t6).status, 0);
+  const relocked = run(s6, ['--end', 'refund']);
+  assert.equal(relocked.code, 0, relocked.stderr);
+  assert.match(relocked.stdout, /stays: its tmp\/ could not go to the Trash \(trash: cannot move\)/);
+  assert.ok(gitIn(s6.repo, 'worktree', 'list', '--porcelain').stdout.split('\n').includes(`locked ${reason}`));
+  // A repo cloned into tmp/ keeps its own uncommitted work: the worktree stays.
+  const s4 = setup();
+  fakeTrash(s4);
+  const t4 = scratchTree(s4);
+  gitIn(t4, 'init', '-q', 'tmp/repro');
+  const nested = run(s4, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(nested.code, 1);
+  assert.match(nested.stderr, /\?\? tmp\/.*Nothing ended/);
+  assert.ok(existsSync(join(t4, 'tmp', 'out.log')));
+  // No trash command on PATH: --remove-worktree refuses before anything ends.
+  const s5 = setup();
+  const t5 = scratchTree(s5);
+  const tools = join(s5.home, 'tools');
+  mkdirSync(tools);
+  for (const t of ['git', 'node', 'sh', 'find']) symlinkSync(spawnSync('/bin/sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), join(tools, t));
+  const none = run(s5, ['--end', 'refund', '--remove-worktree'], { PATH: `${s5.bin}:${tools}` });
+  assert.equal(none.code, 1, none.stdout);
+  assert.match(none.stderr, /\?\? tmp\/.*Nothing ended/);
+  assert.equal(workers(s5).length, 1);
+  assert.ok(existsSync(join(t5, 'tmp', 'out.log')));
+});
+test('#510: a tmp/ git tracks files in, and nothing else, does not keep a merged worktree', () => {
+  const s = setup();
+  fakeTrash(s, 'echo "trash must not run" >&2; exit 1');
+  assert.equal(start(s, 'refund').code, 0);
+  writeFileSync(join(s.repo, '.gitignore'), 'tmp/*\n!tmp/.keep\n');
+  mkdirSync(join(s.repo, 'tmp'));
+  writeFileSync(join(s.repo, 'tmp', '.keep'), '');
+  gitIn(s.repo, 'add', '.gitignore', 'tmp/.keep');
+  gitIn(s.repo, 'commit', '-qm', 'keep tmp');
+  const tree = realTree(s, { push: true, merged: true });
+  s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
+  const res = run(s, ['--end', 'refund', '--remove-worktree']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(existsSync(tree), false);
+});
+
 test('--end --remove-worktree refuses a pushed worktree whose work is not merged: nothing ends', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
@@ -4876,6 +4986,25 @@ test('two workers in one repo: the later brief names the earlier one and the sta
   const old = run(s, ['--rebrief', 'web-a']);
   assert.equal(old.code, 0, old.stderr);
   assert.doesNotMatch(brief('web-a'), /\*\*Shared repo:\*\*/);
+});
+
+// #512: each new worker in a repo printed a Tell line for every earlier one, and the message woke an idle or waiting
+// worker for nothing. Those are not told; a busy one, one running a shell or one mid-turn on a permission dialog still is.
+test('#512: a start beside an idle or waiting worker prints no Tell line for it; a busy, shell or permission-waiting one is still told', () => {
+  for (const [status, told, waitingFor] of [['idle', false], ['waiting', false, 'input needed'], ['waiting', true, 'permission'], ['busy', true], ['shell', true]]) {
+    const s = setup();
+    assert.equal(start(s, 'web-a', ['--thread', 'shop-demo/web-a']).code, 0);
+    const a = workers(s).find((w) => w.name === 'web-a');
+    s.session(process.pid, { sessionId: a.session, cwd: a.worktree, kind: 'bg', name: 'web-a', status, ...(waitingFor ? { waitingFor } : {}) });
+    const second = start(s, 'web-b', ['--thread', 'shop-demo/web-b']);
+    assert.equal(second.code, 0, second.stderr);
+    if (told) assert.match(second.stdout, /Tell web-a with SendMessage to "web-a": web-b now works in your repo too/, status);
+    else {
+      assert.doesNotMatch(second.stdout, /Tell web-a/, status);
+      assert.match(second.stdout, new RegExp(`web-a works in this repo too but is ${status}, so it was not told`), status);
+    }
+    assert.match(readFileSync(join(s.data, 'briefs', 'web-b.md'), 'utf8'), /^\*\*Shared repo:\*\* web-a works in this repo too/m, status);
+  }
 });
 
 // A locale catalog every task adds keys to forced one merge order (2026-11-17): --shares lets each worker add its own.

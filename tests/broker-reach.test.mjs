@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
@@ -93,6 +93,81 @@ test('a pane press recorded by --approved carries too; its time is the press', a
   const s = setup([yes({ via: 'pane', at: ago(1), promptAt: ago(30), choice: 'push and open the PR' })]);
   assert.equal(await outcome(s, 'git push origin fix/demo:fix/demo'), 'allow');
   assert.equal(await outcome(setup([yes({ proof: 'reworded', from: 'push it' })]), 'git push origin fix/demo'), 'allow', 'a reworded press is the owner\'s own');
+});
+
+// #529: the owner's press carried only a bare `git push`, while workers mostly push as `git push -u origin <branch> 2>&1 |
+// tail -3` or from `cd <worktree> &&` (a sample of 20 days of worker transcripts): a second request then waited unseen
+// and expired. The same push with its output cut, -q, or run in the worktree by cd or -C carries; nothing else does.
+test('#529: a push cut with 2>&1 | tail, quiet, or run in the worktree by cd or git -C carries the press', async () => {
+  if (!existsSync(join(WT, 'lnk'))) symlinkSync(OTHER, join(WT, 'lnk'));
+  // A real folder `a c` and, beside it, `a  c` (two spaces) a link to another repo: bash keeps the two spaces.
+  mkdirSync(join(WT, 'a c'), { recursive: true });
+  mkdirSync(join(WT, 'src'), { recursive: true });
+  if (!existsSync(join(WT, 'a  c'))) symlinkSync(OTHER, join(WT, 'a  c'));
+  assert.equal(await outcome(setup([yes()]), `cd "${WT}/a c" && git push origin fix/demo`, undefined, OTHER), 'allow', 'a quoted folder with one space');
+  for (const command of ['git push -u origin fix/demo 2>&1 | tail -3', 'git push origin fix/demo 2>&1', 'git push -u origin fix/demo 2>&1 | tail -n 5', 'git push -q -u origin fix/demo']) {
+    assert.equal(await outcome(setup([yes()]), command), 'allow', command);
+  }
+  // From another folder (the session's cwd is elsewhere), into the worktree.
+  for (const command of [`cd ${WT} && git push -u origin fix/demo 2>&1 | tail -5`, `cd "${WT}" && git push origin fix/demo`, `git -C ${WT} push -u origin fix/demo`]) {
+    assert.equal(await outcome(setup([yes()]), command, undefined, OTHER), 'allow', command);
+  }
+  for (const command of [
+    'git push origin fix/demo | tee out.txt',
+    'git push origin fix/demo 2>&1 | tail -3 | sh',
+    'git push origin fix/demo 2>&1 | tail -3; git push origin main',
+    'git push origin fix/demo 2>&1 | tail -3 && git push origin main',
+    'git push origin fix/demo > out.txt 2>&1',
+    'git push -q --force origin fix/demo',
+    `cd ${WT} && git push --force origin fix/demo`,
+    `cd ${WT}; git push origin fix/demo`,
+    `cd ${OTHER} && git push origin fix/demo`,
+    `git -C ${OTHER} push origin fix/demo`,
+    'cd $HOME && git push origin fix/demo',
+    'cd demo && git push origin fix/demo', // relative: CDPATH may send bash elsewhere
+    'cd src && git push origin fix/demo', // relative, to a folder that is in the worktree: still asked
+    `git -C ${WT}/lnk push origin fix/demo`, // a link inside the worktree to another repo
+    `cd ${WT}/lnk && git push origin fix/demo`,
+    `git -C ${WT}/lnk/.. push origin fix/demo`, // .. climbs from the link's target
+    'cd -P && git push origin fix/demo',
+    `cd ${WT} && cd ${OTHER} && git push origin fix/demo`,
+    `cd "${WT}/a  c" && git push origin fix/demo`, // two spaces inside the quotes: the link, not `a c`
+    `cd "${WT}/a\tc" && git push origin fix/demo`,
+    `cd "${WT}/a\u00a0c" && git push origin fix/demo`,
+    `git -C "${WT}/a  c" push origin fix/demo`,
+    'git\tpush origin fix/demo',
+    'git push  origin fix/demo',
+    'git push origin\u00a0fix/demo',
+    `cd /tmp\u00a0&& git push origin fix/demo`, // bash does not split on U+00A0
+    `cd ${WT}\t&& git push origin fix/demo`,
+  ]) assert.equal(await outcome(setup([yes()]), command), 'queued', command);
+});
+
+// #529: a push that expired is asked again in the brief's words ([run it again | not now]); the owner's press on that
+// re-ask carries the rerun's request too, so a third ask never follows. Only when it holds that one push command.
+test('#529: the owner\'s press on the re-ask of an expired push carries the rerun', async () => {
+  const reAsk = (cmd) => `[อนุมัติ] run \`${cmd}\` again? Its request expired at 10:02 unanswered; nothing ran [run it again | not now]`;
+  const pressed = (what, o = {}) => yes({ what, via: 'pane', at: ago(1), promptAt: ago(2), choice: 'run it again', ...o });
+  const cmd = 'git push -u origin fix/demo 2>&1 | tail -3';
+  assert.equal(await outcome(setup([pressed(reAsk(cmd))]), cmd), 'allow');
+  assert.equal(await outcome(setup([pressed(reAsk('git push -u origin fix/other'))]), 'git push -u origin fix/demo'), 'queued', 'another branch');
+  assert.equal(await outcome(setup([pressed(reAsk('git push --force origin fix/demo'))]), 'git push origin fix/demo'), 'queued', 'a forced push asked');
+  assert.equal(await outcome(setup([pressed(reAsk(cmd), { choice: 'not now', decision: 'deny' })]), cmd), 'queued', 'not now');
+  assert.equal(await outcome(setup([pressed(`[อนุมัติ] run \`${cmd}\` and \`git push origin main\` again? Its request expired at 10:02 unanswered; nothing ran [run it again | not now]`)]), cmd), 'queued', 'two commands');
+  assert.equal(await outcome(setup([pressed(reAsk(`cd ${WT} && ${cmd}`))]), cmd), 'allow', 'the rerun quoted from cd <worktree>');
+  assert.equal(await outcome(setup([pressed(reAsk(`git -C ${OTHER} push origin fix/demo`))]), cmd), 'queued', 'a push asked from another folder');
+  // A quoted push the words outside it (push -q, cd <worktree>) do not name as a push still carries on run it again.
+  for (const quotedCmd of ['git push -q origin fix/demo', `cd ${WT} && git push origin fix/demo`]) {
+    assert.equal(await outcome(setup([pressed(reAsk(quotedCmd))]), quotedCmd), 'allow', quotedCmd);
+  }
+  // A question that never asks to run it again: the quote is a reference, not the ask.
+  for (const q of ['[อนุมัติ] delete the old branch? see `git push -q origin fix/demo` [run it again | no]', '[อนุมัติ] delete the old branch? see `git push origin fix/demo` [run it again | no]']) {
+    assert.equal(await outcome(setup([pressed(q)]), 'git push -q origin fix/demo'), 'queued', q);
+  }
+  // The quote collapsed would name `a c`; bash would run it in the link `a  c`.
+  assert.equal(await outcome(setup([pressed(reAsk(`cd "${WT}/a  c" && git push -q origin fix/demo`))]), 'git push -q origin fix/demo'), 'queued', 'a quoted double space');
+  const first = `[อนุมัติ] push with \`${cmd}\`? [run the full test suite (แนะนำ) | push now]`;
+  assert.equal(await outcome(setup([pressed(first, { choice: 'run the full test suite' })]), cmd), 'queued', 'a yes that runs something else first');
 });
 
 test('no carry without the owner\'s own fresh plain yes to a push of that very branch', async () => {

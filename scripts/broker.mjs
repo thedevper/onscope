@@ -13,10 +13,10 @@
 //   plugin has one hooks.json and no switch for one hook. With no master or worker it exits at once: measured
 //   2026-11-06 (node 22, median of 30 runs) 30 ms per permission dialog against 23 ms for bare node, no
 //   output. It moves to the master plugin's hooks.json in card D2 step 2.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
@@ -104,20 +104,46 @@ export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: t
 // master or a tag) is carried, and only in bypassPermissions: there the secret scan never asks (it warns, or denies a
 // credential), so the prompt is the push switch's own ask rule (Bash(git push *)); in any other mode it may be the
 // scan's ask about a credential, which only the owner's own answer to it passes.
-const PUSH = /^git push(?: (?:-u|--set-upstream))* origin ((?!-)[\w./-]+)(?::\1)?$/;
-// The branch a plain push in the worker's own worktree sends, or undefined. One line only (a line break runs two
-// commands), never main, master, HEAD or a ref path (heads/main is main), and git must know it as a local
-// branch there and not as a tag (v1.2.3 pushes a tag), so the name pushes only that branch.
+// #529: as workers really push (20 days of worker transcripts): mostly with the output cut (`2>&1 | tail -3`), some
+// quiet (-q), some from `cd <worktree> &&` or as `git -C <worktree> push`. Those carry too; a folder is one word with no
+// expansion ($, `, ~, globs), and nothing else may follow or precede (another pipe, a redirect to a file, ; or a second &&).
+const DIR = String.raw`("[^-"$\x60\\][^"$\x60\\]*"|'[^-'][^']*'|[^-\s"'$\x60\\;&|<>()~*?[\]{}#=][^\s"'$\x60\\;&|<>()~*?[\]{}]*)`;
+const CD = new RegExp(String.raw`^cd ${DIR} && (.*)$`);
+const PUSH = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* origin (?<b>(?!-)[\w./-]+)(?::\k<b>)?(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+const unquote = (w) => (/^["']/.test(w) ? w.slice(1, -1) : w);
+// Folder `at` is the worktree or inside it, by real paths: bash's cd and git -C follow a link, so
+// <worktree>/link-to-another-repo is not inside it.
+function inside(at, worktree) {
+  const real = (d) => { try { return realpathSync.native(d); } catch { return undefined; } };
+  const wt = typeof worktree === 'string' && worktree ? real(resolve(worktree)) : undefined;
+  const a = at ? real(at) : undefined;
+  return Boolean(wt && a && (a === wt || a.startsWith(`${wt}${sep}`)));
+}
+// The branch a plain push sends and the folder it runs in, from `cwd`, or undefined. Words split by one ASCII space
+// only: bash keeps a tab, two spaces or a non-ASCII space (U+00A0) inside a quoted folder and does not split on a
+// non-ASCII one, so the command is read as bash reads it, never collapsed (a line break runs two commands).
+export function pushOf(command, cwd = '') {
+  let c = command.replace(/^ +| +$/g, '');
+  if (/[^\S ]| {2}/.test(c)) return undefined;
+  let at = resolve(cwd);
+  const cd = CD.exec(c);
+  if (cd && !isAbsolute(unquote(cd[1]))) return undefined; // bash looks a relative cd up in CDPATH first
+  if (cd) [at, c] = [resolve(at, unquote(cd[1])), cd[2]];
+  const m = PUSH.exec(c);
+  // A .. after a link climbs from the link's target, not from where resolve() puts it.
+  if ([cd?.[1], m?.[1]].some((d) => d !== undefined && /(?:^|\/)\.\.(?:\/|$)/.test(unquote(d)))) return undefined;
+  return m ? { branch: m.groups.b, cwd: m[1] ? resolve(at, unquote(m[1])) : at } : undefined;
+}
+// The branch a plain push in the worker's own worktree sends, or undefined: never main, master, HEAD or a ref path
+// (heads/main is main), and git must know it as a local branch there and not as a tag (v1.2.3 pushes a tag), so the
+// name pushes only that branch.
 export function pushedBranch(input, worktree) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return undefined;
-  const command = String(input.tool_input?.command ?? '');
-  const m = !/[\r\n]/.test(command) && PUSH.exec(command.replace(/\s+/g, ' ').trim());
-  if (!m || /^(?:main|master|HEAD)$|^(?:refs|heads|tags|remotes)\//.test(m[1])) return undefined;
-  const cwd = resolve(String(input.cwd ?? ''));
-  const wt = typeof worktree === 'string' && worktree ? resolve(worktree) : undefined;
-  if (!wt || !(cwd === wt || cwd.startsWith(`${wt}${sep}`))) return undefined;
+  const { cwd, branch } = pushOf(String(input.tool_input?.command ?? ''), String(input.cwd ?? '')) ?? {};
+  if (!branch || /^(?:main|master|HEAD)$|^(?:refs|heads|tags|remotes)\//.test(branch)) return undefined;
+  if (!inside(cwd, worktree)) return undefined;
   const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
-  return has(`refs/heads/${m[1]}`) && !has(`refs/tags/${m[1]}`) ? m[1] : undefined;
+  return has(`refs/heads/${branch}`) && !has(`refs/tags/${branch}`) ? branch : undefined;
 }
 // The owner's recorded yes it rides on: worker `name`'s [อนุมัติ] question that asks to push `branch` (the word push
 // right before the name, or a backticked git push of it), answered by the owner with its plain yes (the first choice,
@@ -127,7 +153,7 @@ export function pushedBranch(input, worktree) {
 // the question's words, so this is a layer like the nonce, not a boundary (skills/master/SKILL.md).
 // `lib` is skills/master/scripts/lib/approve.mjs, loaded only for a push so every other dialog stays fast.
 const NOT = /\b(?:no|not|never|nothing|don'?t|can'?t|cannot|hold|wait|stop|skip|later|cancel|without|except|but|after|until|unless|when|if|once|discard|drop|abandon|revert|undo|tomorrow)\b|\?|ไม่|อย่า(?!ง)|รอ|หยุด|ยกเลิก|ห้าม|ถ้า|หลัง|เว้น/i;
-export function carriedPush(lib, D, name, branch, now = Date.now()) {
+export function carriedPush(lib, D, name, branch, now = Date.now(), worktree = '') {
   const { APPROVALS_FILE, RELAY_MS, choicesOf, entries, unTagged } = lib;
   const recs = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name);
   const latest = new Map(recs.map((r) => [r.id, r]));
@@ -137,11 +163,21 @@ export function carriedPush(lib, D, name, branch, now = Date.now()) {
     // Never one passed on an earlier order or a carried yes (proof order, carried): the owner did not read that question.
     if (r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || ![undefined, 'reworded'].includes(r.proof) || latest.get(r.id) !== r || used.has(r.id)) return false;
     if (!(now - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS)) return false;
-    const q = unTagged(String(r.what ?? '')).replace(/\s+/g, ' ');
+    const raw = unTagged(String(r.what ?? ''));
+    const q = raw.replace(/\s+/g, ' ');
     const plain = choicesOf(q)[0];
-    // A question with choices: its plain yes (the first) must itself say push, with no stop or condition word.
-    if (plain === undefined ? r.choice !== undefined : (r.choice !== undefined && r.choice !== plain) || !/\bpush\b/i.test(plain) || NOT.test(plain.replace(/\(แนะนำ\)/, ''))) return false;
-    return target.test(q);
+    // #529: a question that quotes its one command, a plain push of this branch (the brief's re-ask of an expired push:
+    // "run `<command>` again? … [run it again | not now]"): its plain yes may say run, not push. The span is read from
+    // the question's own text (not collapsed), and its words outside the span and the choices must ask to run it.
+    const spans = raw.match(/`[^`]*`/g) ?? [];
+    const asked = spans.length === 1 ? pushOf(spans[0].slice(1, -1), worktree) : undefined;
+    const stem = spans.length === 1 ? raw.replace(spans[0], ' ').replace(/\[[^\]]*\]\s*$/, '') : '';
+    const quoted = asked?.branch === branch && inside(asked.cwd, worktree) && /\b(?:re-?run|run|again)\b/i.test(stem);
+    // Its yes says push, or run it again: "run the checks first" runs something else.
+    const yesWord = quoted ? /\bpush\b|\brun (?:it |that |the push )?again\b/i : /\bpush\b/i;
+    // A question with choices: its plain yes (the first) must itself say so, with no stop or condition word.
+    if (plain === undefined ? r.choice !== undefined : (r.choice !== undefined && r.choice !== plain) || !yesWord.test(plain) || NOT.test(plain.replace(/\(แนะนำ\)/, ''))) return false;
+    return quoted || target.test(q);
   });
 }
 
@@ -154,7 +190,7 @@ async function serve(input, worker, D) {
     const { withLock } = await import('./lib/lock.mjs');
     // Under the file's lock, so two pushes at once cannot both ride on one yes.
     const yes = withLock(join(D, lib.APPROVALS_FILE), () => {
-      const r = carriedPush(lib, D, worker.name, branch);
+      const r = carriedPush(lib, D, worker.name, branch, Date.now(), worker.worktree);
       if (!r) return undefined;
       const what = lib.requestLine({ tool: input.tool_name, input: input.tool_input });
       lib.record(D, {

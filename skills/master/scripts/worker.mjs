@@ -70,7 +70,7 @@ import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.m
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
+import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -381,6 +381,10 @@ async function tellPeers(peers, name) {
   const { of, blind, running } = await liveOf(readRegistry().workers ?? []);
   return peers.map((w) => {
     const s = of(w);
+    // #512: a message starts a turn, so a worker whose turn ended (idle, or waiting for input: master-start.mjs turnEnded)
+    // is not told: each new worker in its repo woke it for nothing. It hears it with the next thing it is sent, or reads
+    // it in a rebriefed brief. One waiting on a permission dialog is mid-turn and is told.
+    if (s?.status === 'idle' || (s?.status === 'waiting' && s.waitingFor === 'input needed')) return ` ${w.name} works in this repo too but is ${s.status}, so it was not told (a message would wake it): add it to the next message you send ${w.name}, or run --rebrief ${w.name} then.`;
     return s
       ? ` Tell ${w.name} with SendMessage to "${sendTo(s, running)}": ${name} now works in your repo too, so ${SHARED}.`
       : ` ${w.name} works in this repo too but has no live session${blind}: run --rebrief ${w.name}, so it reads that it shares the repo when it resumes.`;
@@ -1069,7 +1073,7 @@ try {
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
-    if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}; its branch stays\n`);
+    if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The mark ends
@@ -1586,7 +1590,7 @@ function treeCheck(w) {
     if (!lock) return { keep: `it is locked (${entry.locked || 'no reason given'})` };
     if (lock.name !== w.name && lockHeld(lock)) return { keep: `its lock's process ${lock.pid} (session ${lock.name}) still runs` };
   }
-  const dirty = dirtyLine(at);
+  const dirty = dirtyLine(at, { scratch: Boolean(quiet(() => which('trash'), '')) }); // no trash: tmp/ keeps it, up front
   if (dirty) return { keep: dirty };
   if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: DETACHED };
   const head = quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '');
@@ -1608,7 +1612,7 @@ function treeCheck(w) {
 // left. Returns {} when removed, else as treeCheck.
 function removeWorktree(w, { at, head }) {
   if (!existsSync(at)) return { gone: true };
-  const dirty = dirtyLine(at);
+  const dirty = dirtyLine(at, { scratch: Boolean(quiet(() => which('trash'), '')) }); // no trash: tmp/ keeps it, up front
   if (dirty) return { keep: dirty };
   if (quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '') !== head) return { keep: 'its HEAD moved after the first check' };
   const other = otherIn(w, at);
@@ -1625,12 +1629,27 @@ function removeWorktree(w, { at, head }) {
       git(['-C', w.repoPath, 'worktree', 'unlock', at]);
     } catch {} // cleared by its session's exit meanwhile: the remove says if not
   }
+  // #510: the worker's own scratch folder, tmp/ (no file in it tracked: dirtyLine's scratch), goes to the Trash first,
+  // so plain git worktree remove does not refuse it and nothing in it is deleted for good.
+  // A tmp/ git tracks files in (a committed tmp/.keep) passed dirtyLine clean, so git worktree remove takes it as is.
+  const keep = (why) => {
+    if (locked) quiet(() => git(['-C', w.repoPath, 'worktree', 'lock', '--reason', locked, at])); // its lock back as it was
+    return { keep: why };
+  };
+  const tmp = join(at, 'tmp');
+  let trashed = false;
+  if (quiet(() => lstatSync(tmp), null) && quiet(() => scratchFree(at), false)) {
+    const bin = quiet(() => which('trash'), '');
+    if (!bin) return keep('its tmp/ could not go to the Trash: no trash command on PATH');
+    const r = spawnSync(bin, [tmp], { encoding: 'utf8', timeout: 60e3 });
+    if (r.status !== 0 || quiet(() => lstatSync(tmp), null)) return keep(`its tmp/ could not go to the Trash (${(r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0]})`);
+    trashed = true;
+  }
   try {
     git(['-C', w.repoPath, 'worktree', 'remove', at]);
-    return {};
+    return { trashed };
   } catch (err) {
-    if (locked) quiet(() => git(['-C', w.repoPath, 'worktree', 'lock', '--reason', locked, at])); // its lock back as it was
-    return { keep: err.message.split('\n')[0] };
+    return keep(`${err.message.split('\n')[0]}${trashed ? ' (its tmp/ already went to the Trash)' : ''}`);
   }
 }
 

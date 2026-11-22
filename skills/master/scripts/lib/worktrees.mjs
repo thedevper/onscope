@@ -133,13 +133,25 @@ export function ignoredLost(top, main = quiet(() => mainTree(top), '')) {
 }
 const some = (n, what, list) => `it holds ${n} ${what}${n > 1 ? 's' : ''} (${list.slice(0, 5).join(', ')}${n > 5 ? ', …' : ''})`;
 // Why worktree `at` is not clean enough to remove, '' when it is: uncommitted or untracked changes (nested worktrees
-// too), or ignored files that would be lost (ignoredLost).
-export function dirtyLine(at) {
+// too), or ignored files that would be lost (ignoredLost). With `scratch` (worker.mjs --end, which moves it to the Trash
+// first: #510), untracked or ignored files under a top-level tmp/ that git tracks nothing in are no work.
+// tmp/ is the worker's own scratch: git tracks nothing in it and it holds no repo of its own (a clone made there keeps
+// its own uncommitted work). A find that fails counts as a repo.
+export const scratchFree = (at) => {
+  if (git(['-C', at, 'ls-files', '--', 'tmp'], true).trim() !== '') return false;
+  const r = spawnSync('find', [join(at, 'tmp'), '-name', '.git', '-print', '-quit'], { encoding: 'utf8', timeout: 30e3 });
+  return r.status === 0 && r.stdout.trim() === '';
+};
+export function dirtyLine(at, { scratch = false } = {}) {
   let dirty;
   let lost;
   try {
     dirty = uncommitted(at, { all: true });
     lost = ignoredLost(at);
+    if (scratch && (dirty.some((e) => e.startsWith('?? tmp/')) || lost.some((p) => p.startsWith('tmp/'))) && scratchFree(at)) {
+      dirty = dirty.filter((e) => !/^\?\? tmp\//.test(e));
+      lost = lost.filter((p) => !p.startsWith('tmp/'));
+    }
   } catch (err) {
     return `its status could not be read (${first(err)})`;
   }
