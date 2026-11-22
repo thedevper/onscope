@@ -27,12 +27,13 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 12 planned entries', () => {
+test('hooks.json holds the 13 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
       'PermissionRequest:scripts/broker.mjs',
       'PostToolUse:scripts/journal.mjs',
+      'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
       'PreToolUse:scripts/egress-scan.mjs',
       'PreToolUse:scripts/secret-scan.mjs',

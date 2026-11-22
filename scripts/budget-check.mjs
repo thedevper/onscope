@@ -55,6 +55,7 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 // B4 raised from 9 to 10: approved by the owner in the master pane 2026-11-06 (thread core-links-cut; card D2 step 1: the master's own SessionStart entry; the design's split is core 8 + master 2).
 // B4 raised from 10 / 2 to 11 / 3: approved by the owner 2026-11-13 (thread egress-gate): the F1 egress gate (scripts/egress-scan.mjs) is a third blocking PreToolUse Bash hook.
 // B4 raised from 11 / 3 to 12 / 3: approved by the owner 2026-11-20 (thread pane-gone-notice, issue #415): the master's pane watch is a sync UserPromptSubmit hook, the only way to add context each turn (journal.mjs is async), and sh-gated so non-master prompts start no node.
+// B4 raised from 12 / 3 to 13 / 3: approved by the owner in the master chat 2026-11-22 (thread skill-usage-log, issue #516): the skill usage log is an async PostToolUse hook on the Skill tool only; blocking stays 3.
 row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
@@ -167,7 +168,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 12 / ≤ 3', `${handlers} / ${blocking}`, handlers <= 12 && blocking <= 3);
+row('B4', 'hooks (entries / blocking)', '≤ 13 / ≤ 3', `${handlers} / ${blocking}`, handlers <= 13 && blocking <= 3);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);

@@ -12,7 +12,8 @@
       { "hooks": [ { "type": "command", "command": "sh", "args": ["-c", "[ -n \"$ONSCOPE_MASTER\" ] || exit 0; exec node \"$1\"", "onscope-pane-watch", "${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/pane-watch.mjs"], "timeout": 5 } ] }
     ],
     "PostToolUse": [
-      { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }
+      { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] },
+      { "matcher": "Skill", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/skill-usage.mjs", "hook"], "async": true } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] }
