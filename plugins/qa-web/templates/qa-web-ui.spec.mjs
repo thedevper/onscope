@@ -32,21 +32,38 @@ function fill(path) {
 // Ready for a picture or a scan: web fonts loaded, the images that are not lazy done, nothing marked aria-busy, and the
 // page no longer changing for half a second (a list a script renders once its data arrives). Playwright discourages
 // waiting for network idle (a page that polls never gets there); each wait is capped, and the screenshot itself waits
-// for two pictures in a row to match.
+// for two pictures in a row to match. A wait that runs out or a page that moves on is no fault, but a page or browser
+// that closed is: it fails here, saying so, rather than at the next check's first call ("Target page, context or
+// browser has been closed" from toHaveScreenshot), so the report names a browser that ended mid-check (machine load,
+// a killed process), not a fault of the site.
 async function settle(page) {
+  const browser = page.context().browser();
+  // The call a close ended can reject before Playwright marks the page closed or the browser disconnected, so its own
+  // error counts too, and the browser's 'disconnected' gets a second to land before the wording is picked.
+  const closed = async (e) => {
+    if (!page.isClosed() && browser?.isConnected() !== false && !/Target page, context or browser has been closed|Target closed|Browser has been closed/.test(String(e?.message ?? e))) return;
+    if (browser?.isConnected()) {
+      let ended, timer;
+      await Promise.race([new Promise((ok) => browser.once('disconnected', (ended = ok))), new Promise((ok) => (timer = setTimeout(ok, 1000)))]);
+      browser.off('disconnected', ended);
+      clearTimeout(timer);
+    }
+    const how = browser?.isConnected() === false ? 'the browser ended (disconnected)' : 'the page closed';
+    throw new Error(`${how} while ${page.url()} was settling, before any check ran: a browser that ended mid-check, not a fault of the site (${String(e?.message ?? e).split('\n')[0]})`, { cause: e });
+  };
   await page.evaluate(() => Promise.race([
     Promise.all([document.fonts?.ready, ...[...document.images].filter((i) => !i.complete && i.loading !== 'lazy')
       .map((i) => new Promise((done) => { i.addEventListener('load', done, { once: true }); i.addEventListener('error', done, { once: true }); }))]),
     new Promise((done) => setTimeout(done, 5000)),
-  ])).catch(() => {});
-  await page.locator('[aria-busy="true"]').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+  ])).catch(closed);
+  await page.locator('[aria-busy="true"]').first().waitFor({ state: 'detached', timeout: 5000 }).catch(closed);
   await page.evaluate(() => new Promise((done) => {
     const watch = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(finish, 500); });
     let quiet = setTimeout(finish, 500);
     const cap = setTimeout(finish, 3000);
     function finish() { watch.disconnect(); clearTimeout(quiet); clearTimeout(cap); done(); }
     watch.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
-  })).catch(() => {});
+  })).catch(closed);
 }
 
 async function open(page, path) {

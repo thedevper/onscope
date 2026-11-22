@@ -144,6 +144,11 @@ test('flatten: layers from the project and title, a missing first screenshot cou
   assert.deepEqual(errors.map((x) => [x.layer, x.status]), [['errors', 'failed']]);
   assert.match(compose({ run: { kind: 'local' }, tests: errors, criteria: [], bugs: [], root: '/repo' }).body, /\| UI: no script errors \| 1 fail \|/);
   assert.deepEqual(flatten({}), []);
+  // stderr is the last attempt's, text and base64 buffer entries joined (where DEBUG=pw:browser logs how the browser ended); none is ''.
+  const retried = flatten({ suites: [{ specs: [{ title: 'AC1.1 works', tests: [{ projectName: 'regression', status: 'flaky', results: [
+    { stderr: [{ text: 'first try\n' }] }, { stderr: [{ text: 'pw:browser <process did exit: ' }, { buffer: Buffer.from('exitCode=null, signal=SIGKILL>\n').toString('base64') }] }] }] }] }] });
+  assert.equal(retried[0].stderr, 'pw:browser <process did exit: exitCode=null, signal=SIGKILL>\n');
+  assert.equal(t[0].stderr, '');
 });
 
 test('untested: a criterion counts as tested only when a regression title names its exact id', () => {

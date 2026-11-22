@@ -4,13 +4,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { flatten } from '../../plugins/qa-web/scripts/lib/report.mjs';
-import { tempDir } from '../helpers.mjs';
+import { endChild, tempDir } from '../helpers.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const QA = join(HERE, '..', '..', 'plugins', 'qa-web', 'scripts', 'qa.mjs');
@@ -61,18 +63,12 @@ const qa = (dir, env, ...args) => {
 
 // The message for a check on Playwright statuses: each test that did not pass, its own error first, then each abnormal
 // browser exit (a signal or a non-zero code; a clean exitCode=0, signal=null close is not named): under the test when
-// one of its attempts logged it, else from the run's stderr (a browser that ended between tests).
+// its last attempt logged it (flatten's stderr), else from the run's stderr (a browser that ended between tests).
 const EXIT = /<process did exit: (?!exitCode=0, signal=null>)[^>]*>/g;
-function why(resultsFile, tests, runStderr) {
-  const stderr = new Map();
-  const walk = (s) => {
-    for (const spec of s.specs ?? []) for (const t of spec.tests) stderr.set(`${t.projectName}\0${spec.title}`, t.results.flatMap((r) => r.stderr ?? []).map((e) => e.text ?? '').join(''));
-    (s.suites ?? []).forEach(walk);
-  };
-  JSON.parse(readFileSync(resultsFile, 'utf8')).suites.forEach(walk);
+function why(tests, runStderr) {
   let named = false;
   const lines = tests.filter((t) => t.status !== 'passed').map((t) => {
-    const exits = stderr.get(`${t.project}\0${t.title}`)?.match(EXIT) ?? [];
+    const exits = t.stderr.match(EXIT) ?? [];
     named ||= exits.length > 0;
     return [`${t.project} › ${t.title}: ${t.status}`, `  ${t.error.split('\n').slice(0, 3).join('\n  ')}`,
       ...exits.map((x) => `  the browser process ended under this test: ${x}`)].join('\n');
@@ -96,6 +92,41 @@ test('a browser that does not start is named by its own error, not by a debug li
   const r = qa(dir, {}, 'run');
   assert.equal(r.code, 3, r.stderr);
   assert.equal(r.json.error, 'browserType.launch: Target page, context or browser has been closed', r.stdout);
+});
+
+// A browser that ends while the UI spec's settle() waits fails the test there, saying so, not at toHaveScreenshot's first
+// call as "screencast.hideOverlays: Target page, context or browser has been closed" (#492's incident). The page keeps an
+// aria-busy element, so settle() waits on it, and asks this test's server to SIGKILL the browser: the one whose profile
+// sits in this run's own TMPDIR.
+test('the UI spec: a browser that ends while the page settles fails there, named as a browser that ended', { skip, timeout: 120_000 }, async (t) => {
+  const dir = sandbox();
+  const tmp = tempDir('onscope-qa-web-closed-');
+  mkdirSync(join(dir, 'closed'));
+  cpSync(join(HERE, '..', '..', 'plugins', 'qa-web', 'templates', 'qa-web-ui.spec.mjs'), join(dir, 'closed', 'qa-web-ui.spec.mjs'));
+  const port = await freePort();
+  writeFileSync(join(dir, 'closed.config.mjs'), `export default { testDir: 'closed', reporter: [['json', { outputFile: 'closed.json' }]], workers: 1, retries: 0, projects: [{ name: 'qa-web-desktop', use: { baseURL: 'http://127.0.0.1:${port}' } }] };\n`);
+  const server = createHttpServer((q, r) => {
+    if (q.url === '/kill') { spawnSync('pkill', ['-KILL', '-f', tmp]); r.end(); return; }
+    r.setHeader('content-type', 'text/html');
+    r.end(`<html lang="en"><body><div aria-busy="true">loading</div><script>addEventListener('load', () => setTimeout(() => fetch('/kill'), 300))</script></body></html>`);
+  });
+  await new Promise((ok) => server.listen(port, '127.0.0.1', ok));
+  const run = spawn(process.execPath, [join(PW, 'cli.js'), 'test', '-c', 'closed.config.mjs', '--grep', 'screenshot'], { cwd: dir, env: { ...process.env, TMPDIR: tmp, PLAYWRIGHT_BROWSERS_PATH: browsers, QA_WEB_PAGES: '["/"]', CI: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  run.stdout.on('data', (d) => (out += d));
+  run.stderr.on('data', (d) => (out += d));
+  try {
+    await once(run, 'close', { signal: t.signal }); // the test's timeout ends the wait, and the finally the run
+  } finally {
+    await endChild(run);
+    server.close();
+  }
+  const results = join(dir, 'closed.json');
+  assert.ok(existsSync(results), `Playwright wrote no results (exit ${run.exitCode}):\n${out}`);
+  const [r] = flatten(JSON.parse(readFileSync(results, 'utf8')));
+  assert.equal(r.status, 'failed', out);
+  assert.match(r.error, /^Error: the browser ended \(disconnected\) while http:\/\/127\.0\.0\.1:\d+\/ was settling, before any check ran: a browser that ended mid-check, not a fault of the site \(/, r.error);
+  assert.doesNotMatch(r.error, /hideOverlays/);
 });
 
 test('dry run: the whole site, both screen sizes, a known bug, a planted accessibility fault, then the PR comment', { skip, timeout: 600_000 }, async () => {
@@ -226,14 +257,13 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
   // First run with a server fault: the broken page's checks fail on a 5xx and the baselines written are provisional.
   const first = qa(dir, { ...env, BROKEN: '1' }, 'run');
   assert.equal(first.code, 0, first.stderr);
-  const mainFile = join(dir, '.qa-web', 'results.json');
-  const main = flatten(JSON.parse(readFileSync(mainFile, 'utf8')));
+  const main = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8')));
   const of = (re) => main.filter((t) => re.test(t.title) && /^qa-web-/.test(t.project));
-  assert.ok(main.some((t) => t.title === 'sign in' && t.status === 'passed'), `the sign-in ran through the test: command\n${why(mainFile, main.filter((t) => t.title === 'sign in'), first.stderr)}`);
+  assert.ok(main.some((t) => t.title === 'sign in' && t.status === 'passed'), `the sign-in ran through the test: command\n${why(main.filter((t) => t.title === 'sign in'), first.stderr)}`);
   const account = of(/ \/account$/);
-  assert.deepEqual(account.map((t) => t.status).sort(), ['baseline', 'baseline', 'passed', 'passed', 'passed', 'passed', 'passed', 'passed'], `signed in, with the env: greeting\n${why(mainFile, account, first.stderr)}`);
+  assert.deepEqual(account.map((t) => t.status).sort(), ['baseline', 'baseline', 'passed', 'passed', 'passed', 'passed', 'passed', 'passed'], `signed in, with the env: greeting\n${why(account, first.stderr)}`);
   assert.equal(of(/^screenshot \/visit\/\{visit\.id\}$/).length, 2);
-  assert.ok(of(/\/visit\//).every((t) => t.status !== 'failed'), `the page value filled in /visit/42\n${why(mainFile, of(/\/visit\//), first.stderr)}`);
+  assert.ok(of(/\/visit\//).every((t) => t.status !== 'failed'), `the page value filled in /visit/42\n${why(of(/\/visit\//), first.stderr)}`);
   assert.ok(of(/ \/broken$/).every((t) => t.status === 'failed' && /server answered 5xx on \/broken/.test(t.error)));
   assert.equal(first.json.run.serverErrors, 8);
   assert.equal(first.json.run.provisional.serverErrors, 8);
@@ -273,9 +303,8 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
   assert.equal(re.json.run.provisional, null);
   const third = qa(dir, env, 'run');
   assert.equal(third.code, 0, third.stderr);
-  const thirdFile = join(dir, '.qa-web', 'results.json');
-  const shots = flatten(JSON.parse(readFileSync(thirdFile, 'utf8'))).filter((t) => t.layer === 'screenshot');
-  assert.deepEqual(shots.map((t) => t.status), Array(6).fill('passed'), why(thirdFile, shots, third.stderr));
+  const shots = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'results.json'), 'utf8'))).filter((t) => t.layer === 'screenshot');
+  assert.deepEqual(shots.map((t) => t.status), Array(6).fill('passed'), why(shots, third.stderr));
 
   // A browser that is not there fails before any test, in one message.
   const none = qa(dir, { ...env, PLAYWRIGHT_BROWSERS_PATH: tempDir('onscope-qa-web-nobrowser-') }, 'run');

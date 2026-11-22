@@ -21,7 +21,8 @@ const failedAt = (steps = []) => (function hit(list) { return list.some((s) => (
 // fixed bug's test failing is the bug back).
 export const openBugFailure = (t, bugs) => t.layer === 'bugs' && t.failedAt === 'check' && bugs.some((b) => b.meta.status === 'open' && b.meta.test === t.file);
 
-// Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, images, failedAt?, trace? }.
+// Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, stderr, images, failedAt?,
+// trace? }. stderr: what the last attempt wrote there (with DEBUG=pw:browser, how its browser process ended).
 // status: passed | failed | flaky | skipped | baseline (a first screenshot was written, nothing to compare yet) |
 // known-bug (marked expected-to-fail, test.fail(), and it failed: Playwright's `expected` is no pass then).
 export function flatten(results) {
@@ -30,6 +31,7 @@ export function flatten(results) {
     for (const spec of suite.specs ?? []) for (const t of spec.tests ?? []) {
       const last = t.results?.at(-1) ?? {};
       const error = plain(last.error?.message ?? last.errors?.[0]?.message ?? '');
+      const stderr = (last.stderr ?? []).map((e) => e.text ?? (e.buffer ? Buffer.from(e.buffer, 'base64').toString() : '')).join('');
       const ui = /^qa-web-(desktop|mobile)$/.test(t.projectName ?? '');
       const layer = ui ? LAYERS.find((l) => spec.title.startsWith(`${l} `)) ?? 'layout' : t.projectName === 'qa-web-bugs' ? 'bugs' : 'regression';
       let status = { expected: 'passed', unexpected: 'failed', flaky: 'flaky', skipped: 'skipped' }[t.status] ?? 'failed';
@@ -37,7 +39,7 @@ export function flatten(results) {
       if (status === 'passed' && t.expectedStatus === 'failed') status = 'known-bug';
       const images = (last.attachments ?? []).filter((a) => a.path && /^image\//.test(a.contentType ?? '')).map((a) => ({ name: a.name, path: a.path }));
       const trace = (last.attachments ?? []).find((a) => a.name === 'trace' && a.path)?.path;
-      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, images, ...((status === 'failed' || status === 'known-bug') && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
+      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, stderr, images, ...((status === 'failed' || status === 'known-bug') && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
     }
     for (const s of suite.suites ?? []) walk(s, s.file ?? file);
   };
