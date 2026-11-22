@@ -1,4 +1,4 @@
-// qa-web UI spec 4. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
+// qa-web UI spec 5. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
 // pictures are the last good version every run is compared with, one set per OS (Playwright adds the platform to
 // each name). It runs once per screen size (projects qa-web-desktop and qa-web-mobile). The pages, masks, clock and
 // page values come from the requirements front matter (formats.md); content marked data-qa-web-mask is masked too.

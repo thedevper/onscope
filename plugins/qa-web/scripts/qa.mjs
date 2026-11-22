@@ -37,8 +37,9 @@ const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
 // The generated files carry a version on their first line; an older one lacks what this qa-web passes to it.
 const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
 // Each file's own version: the UI spec went to 3 with the optional performance and security layers, and to 4 with the
-// page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance; the config to 3 with traces.
-const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 4 };
+// page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance, and to 5 with settle() failing on a
+// closed page or browser and naming it; the config to 3 with traces.
+const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 5 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 const historyFile = join(out, 'history.jsonl');
 // The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.

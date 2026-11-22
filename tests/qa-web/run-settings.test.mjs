@@ -265,9 +265,15 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   assert.match(readFileSync(join(dir, 'playwright.qa-web.config.mjs'), 'utf8'), /^\/\/ qa-web config 3\./);
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
   assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
-  // Each file has its own version: a UI spec from before the page-error check (3) is refused while the config (3) is current.
-  writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), '// qa-web UI spec 3. Written by qa-web\n');
-  assert.match(cli(dir, 'run').json.message, /qa-web-ui\.spec\.mjs was written by an older qa-web \(version 3; this one writes 4\)/);
-  assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', 'v3', 'qa', 'qa-web-ui.spec.mjs')]);
-  assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 4\./);
+  // Each file has its own version: a UI spec from before the page-error check (3), or from before settle() failed on a
+  // closed page (4), is refused while the config (3) is current; the refresh keeps it by its own version.
+  for (const v of [3, 4]) {
+    writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), `// qa-web UI spec ${v}. Written by qa-web\n`);
+    const stale = cli(dir, 'run');
+    assert.equal(stale.code, 1);
+    assert.match(stale.json.message, new RegExp(`qa-web-ui\\.spec\\.mjs was written by an older qa-web \\(version ${v}; this one writes 5\\)\\. Run \`qa\\.mjs init --refresh\``));
+    assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', `v${v}`, 'qa', 'qa-web-ui.spec.mjs')]);
+    assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 5\./);
+  }
+  assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
 });
