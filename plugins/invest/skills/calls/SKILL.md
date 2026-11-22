@@ -5,7 +5,7 @@ description: Scored investing calls - write a call before the event (a confidenc
 
 # calls
 
-Every number here comes from `scripts/calls.mjs` and `scripts/outcome.mjs` in this plugin (`node <plugin>/scripts/calls.mjs …`); never compute or round a score by hand. The calls file is the config's `calls`, else `<vault>/invest/calls.jsonl` (config: the `invest` skill, section 0). It is append-only: a call is never edited after it is written.
+Every number here comes from `scripts/calls.mjs` and `scripts/outcome.mjs` in this plugin (`node <plugin>/scripts/calls.mjs …`); never compute or round a score by hand. The calls file is the config's `calls`, else `<vault>/invest/calls.jsonl` (config: the `invest` skill, section 0). It is append-only: a call is never edited after it is written. In a git vault with the config's `save`, `add`, `resolve`, `void` and `repair` commit the file through that command themselves; when it refuses, nothing was written: tell the user what it said, never append to the file by hand.
 
 ## Write a call
 A call is one sentence about the world that will be plainly true or false on a date, never an instruction to trade ("ACME's FY revenue, as filed, grows more than 10%", not "buy ACME"; the script refuses order words).

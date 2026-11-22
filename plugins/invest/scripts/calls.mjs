@@ -8,11 +8,13 @@
 //   calls.mjs list [--open] | due | score | review | check | repair        (each takes --file <path> and --json where it prints)
 // Brier = mean((confidence/100 - result)^2). BSS = 1 - Brier / Brier(reference), the reference being each call's base
 // rate, or the resolved calls' own hit rate for a call without one. Only node's standard library; nothing is sent.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { callsPath, expand, isDate, loadConfig, round, today } from './lib/config.mjs';
+import { callsPath, expand, isDate, loadConfig, round, today, vaultRelative } from './lib/config.mjs';
 
 const day = (iso) => String(iso).slice(0, 10);
 // Now as local ISO time with its UTC offset, such as 2026-11-22T21:30:05+07:00.
@@ -144,7 +146,86 @@ function fileOf(values) {
   if (cfg.error) return { error: cfg.error };
   const file = callsPath(cfg.config);
   if (!file) return { error: cfg.exists ? `${cfg.path} names no "calls" file and no "vault"` : `no invest config at ${cfg.path} (write it, or pass --file)`, missingConfig: !cfg.exists, noCalls: cfg.exists };
-  return { file };
+  return { file, config: cfg.config };
+}
+
+// How a write reaches the file. A calls file inside a git vault, with a "save" command in the config, goes through that
+// command as the invest skill's notes do (#531): each new file is staged whole at its vault path and the command runs as
+// <save> "<message>" <staging folder> <read-at commit>, so the vault is never left with an uncommitted edit for a later
+// save to refuse. Anything else (--file, a calls file outside the vault, no save, a vault that is no git repo, no git
+// installed) is written in place, as before.
+// git and the save see the vault only: a GIT_DIR or GIT_WORK_TREE from a hook or a wrapper would point them elsewhere.
+const vaultEnv = () => {
+  const env = { ...process.env };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[k];
+  return env;
+};
+
+function saverOf(where) {
+  const { save, vault } = where.config ?? {};
+  if (!save || !vault) return null;
+  let rel;
+  try {
+    rel = vaultRelative(where.file, vault);
+  } catch (e) {
+    die(`cannot read the calls path ${where.file}: ${e.message}`);
+  }
+  if (!rel) return null;
+  // LC_ALL=C: git translates its messages, and "not a git repository" is matched below.
+  const head = spawnSync('git', ['-C', vault, 'rev-parse', '--verify', '-q', 'HEAD'], { encoding: 'utf8', env: { ...vaultEnv(), LC_ALL: 'C' } });
+  if (head.error?.code === 'ENOENT') return null;
+  if (head.error) die(`cannot run git to read the vault's commit before the save: ${head.error.message}`);
+  if (head.status !== 0) {
+    if (/not a git repository/i.test(head.stderr)) return null;
+    // A repo with no commit yet: there is no read-at commit, and the save gets an empty one.
+    if (head.status === 1 && !head.stdout.trim()) return { save, vault, rel, readAt: '' };
+    die(`cannot read the vault's commit (git rev-parse HEAD in ${vault}): ${head.stderr.trim()}`);
+  }
+  return { save, vault, rel, readAt: head.stdout.trim() };
+}
+
+const saveTimeout = () => {
+  const s = Number(process.env.INVEST_SAVE_TIMEOUT);
+  return Number.isFinite(s) && s > 0 ? s : 120;
+};
+
+// files: { <vault path>: <whole new text> }. Nothing is written in the vault but by the save command, and the vault is
+// read after it: a save that exits 0 must leave each file holding its new text.
+function saveThrough(saver, files, message) {
+  const rels = Object.keys(files);
+  const onVault = (rel) => (existsSync(join(saver.vault, rel)) ? readFileSync(join(saver.vault, rel), 'utf8') : null);
+  const before = Object.fromEntries(rels.map((rel) => [rel, onVault(rel)]));
+  const stage = mkdtempSync(join(tmpdir(), 'invest-calls-'));
+  let r;
+  try {
+    for (const [rel, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(stage, rel)), { recursive: true });
+      writeFileSync(join(stage, rel), text);
+    }
+    // The command is the user's own shell line (such as "bash ~/bin/vault-save.sh"); the three arguments go in as "$@",
+    // so no message or path is ever spliced into the shell text. What it prints goes to stderr, so --json stays JSON.
+    // A hung save (a lock, a prompt for a password) is stopped after $INVEST_SAVE_TIMEOUT seconds, 120 by default; exec
+    // makes the save command itself the process the signal reaches, not only sh.
+    r = spawnSync('sh', ['-c', `exec ${saver.save} "$@"`, 'save', message, stage, saver.readAt], { stdio: ['ignore', 2, 2], env: vaultEnv(), timeout: saveTimeout() * 1000 });
+  } finally {
+    // Removed before any die below: process.exit skips a finally still pending.
+    rmSync(stage, { recursive: true, force: true });
+  }
+  // A stopped save's own children (git, a push) can outlive it, so what the vault holds now says nothing for sure.
+  if (r.error?.code === 'ETIMEDOUT') die(`the save command was stopped after ${saveTimeout()} s and may still be running (its git or push steps can outlive it): check the vault (git status, git log) before running this again`);
+  const changed = rels.filter((rel) => onVault(rel) !== before[rel]);
+  const missed = rels.filter((rel) => onVault(rel) !== files[rel]);
+  if (r.error || r.status !== 0) {
+    const why = r.error?.message ?? `exit ${r.status}`;
+    // A save can fail after its commit (exit 3 for "committed but not pushed", say): the vault read tells these apart.
+    if (!missed.length) die(`${rels.join(' and ')} in the vault holds the new text, but the save command reported ${why}: check its output above for the step it did not finish`);
+    if (changed.length) die(`the save command failed (${why}) after it changed ${changed.join(' and ')} in the vault, which may now be uncommitted: check it and commit or restore it before running this again`);
+    // A calls file written in place before #531 is still uncommitted, and a careful save refuses it every time.
+    const dirty = spawnSync('git', ['-C', saver.vault, 'status', '--porcelain', '--', ...rels], { encoding: 'utf8', env: vaultEnv() }).stdout?.trim();
+    const hint = dirty ? `\n${rels.join(' or ')} has uncommitted changes in the vault (written in place by an older calls.mjs?); commit it once, then run this again` : '';
+    die(`the save command did not save the calls file, so nothing was written (${why})${hint}`);
+  }
+  if (missed.length) die(`the save command exited 0 but ${missed.join(' and ')} in the vault does not hold the new text, so this write is not saved: the save must copy every file in the staging folder, overwriting`);
 }
 
 const die = (msg) => {
@@ -154,7 +235,9 @@ const die = (msg) => {
 
 // The one sanctioned edit of the append-only file: lines that are not JSON objects move, as written, to <file>.bad,
 // and the rest is written back unchanged through a temporary file and a rename, so a crash leaves one whole file.
-function repair(file) {
+// In a git vault with "save", both files go through the save command instead, in one commit.
+function repair(where) {
+  const { file } = where;
   if (!existsSync(file)) return console.log(`calls: no file at ${file}; nothing to repair`);
   const { bad } = readLines(file);
   if (!bad.length) return console.log(`calls: every line of ${file} reads; nothing to repair`);
@@ -169,10 +252,17 @@ function repair(file) {
     } catch {}
     (ok ? keep : moved).push(raw);
   }
-  appendFileSync(`${file}.bad`, `${moved.join('\n')}\n`);
-  const tmp = `${file}.repair-${process.pid}`;
-  writeFileSync(tmp, keep.length ? `${keep.join('\n')}\n` : '');
-  renameSync(tmp, file);
+  const kept = keep.length ? `${keep.join('\n')}\n` : '';
+  const saver = saverOf(where);
+  if (saver) {
+    const oldBad = existsSync(`${file}.bad`) ? readFileSync(`${file}.bad`, 'utf8') : '';
+    saveThrough(saver, { [saver.rel]: kept, [`${saver.rel}.bad`]: `${oldBad}${moved.join('\n')}\n` }, 'invest: calls repair');
+  } else {
+    appendFileSync(`${file}.bad`, `${moved.join('\n')}\n`);
+    const tmp = `${file}.repair-${process.pid}`;
+    writeFileSync(tmp, kept);
+    renameSync(tmp, file);
+  }
   console.log(`calls: moved ${moved.length} line${moved.length === 1 ? '' : 's'} to ${file}.bad; run "calls.mjs check" next`);
 }
 
@@ -201,16 +291,19 @@ function main(argv) {
     process.exit(all.length ? 1 : 0);
   }
   if (where.error) die(where.error);
-  if (cmd === 'repair') return repair(where.file);
+  if (cmd === 'repair') return repair(where);
   const { lines, bad } = readLines(where.file);
   // A torn or hand-broken line is skipped, never fatal: the file is append-only, so one bad line would stop every command.
   if (bad.length) process.stderr.write(`calls: skipped ${bad.length} line${bad.length === 1 ? '' : 's'} that cannot be read (${bad.join('; ')}); "calls.mjs repair" moves them to ${where.file}.bad\n`);
   const { calls, problems } = fold(lines);
   const write = (obj) => {
-    mkdirSync(dirname(where.file), { recursive: true });
+    const saver = saverOf(where);
+    const old = existsSync(where.file) ? readFileSync(where.file, 'utf8') : '';
     // After a torn last line (no newline), the new line starts on its own line instead of joining the torn one.
-    const torn = existsSync(where.file) && !/(^|\n)$/.test(readFileSync(where.file, 'utf8'));
-    appendFileSync(where.file, `${torn ? '\n' : ''}${JSON.stringify(obj)}\n`);
+    const line = `${/(^|\n)$/.test(old) ? '' : '\n'}${JSON.stringify(obj)}\n`;
+    if (saver) return saveThrough(saver, { [saver.rel]: old + line }, `invest: calls ${cmd} ${obj.id}`);
+    mkdirSync(dirname(where.file), { recursive: true });
+    appendFileSync(where.file, line);
   };
   // Stamped in local time with its offset, so its day is the same local day today() gives and add checks against.
   const at = process.env.INVEST_TODAY ? `${on}T12:00:00.000Z` : localStamp();

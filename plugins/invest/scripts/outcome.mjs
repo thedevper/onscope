@@ -13,10 +13,9 @@
 // The benchmark buys bench_price*fx worth of units with each flow (sells on a withdrawal) and pays no fee or tax, so
 // the hurdle is plain buy-and-hold. The result is read at the last value row, or at --at.
 import { readFileSync, realpathSync } from 'node:fs';
-import { sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { expand, isDate, loadConfig, round } from './lib/config.mjs';
+import { expand, isDate, loadConfig, round, vaultRelative } from './lib/config.mjs';
 
 function splitCsv(line) {
   const out = [];
@@ -131,17 +130,7 @@ function main(argv) {
     fail(`cannot read the ledger ${ledger}: ${e.message}`);
   }
   // The ledger stays outside the vault, so its numbers never ride along with a vault commit.
-  if (cfg.config.vault) {
-    let vault = null;
-    try {
-      vault = realpathSync.native(expand(cfg.config.vault));
-    } catch {
-      // no vault folder: nothing to be inside
-    }
-    // realpathSync.native returns the case on disk; macOS and Windows folders still compare without case.
-    const same = (s) => (process.platform === 'darwin' || process.platform === 'win32' ? s.toLowerCase() : s);
-    if (vault && (same(real) === same(vault) || same(real).startsWith(same(vault) + sep))) fail(`the ledger ${ledger} is inside the vault; keep it outside (the vault is committed and synced)`);
-  }
+  if (cfg.config.vault && vaultRelative(real, expand(cfg.config.vault)) !== null) fail(`the ledger ${ledger} is inside the vault; keep it outside (the vault is committed and synced)`);
   if (values.at && !isDate(values.at)) fail('--at must be YYYY-MM-DD');
   let r;
   try {

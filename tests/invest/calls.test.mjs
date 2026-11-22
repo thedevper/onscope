@@ -1,11 +1,13 @@
 // invest's calls: the scoring math (Brier, the reference, BSS, calibration), the fold's problem list, and the CLI on a
 // mock calls file in a throwaway home. Mockup data only.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from '../helpers.mjs';
 import { due, fold, orderWords, review, score } from '../../plugins/invest/scripts/calls.mjs';
+import { vaultRelative } from '../../plugins/invest/scripts/lib/config.mjs';
 
 const CALLS = 'plugins/invest/scripts/calls.mjs';
 const call = (id, confidence, extra = {}) => ({ op: 'call', id, at: '2026-01-05T10:00:00Z', claim: `ACME claim ${id}`, confidence, resolves_on: '2026-03-01', kill: ['ACME revenue below 1.0bn by 2026-03-01'], base_rate: null, line: 1, ...extra });
@@ -251,4 +253,263 @@ test('a torn line is skipped with a warning, a new call starts its own line afte
   assert.deepEqual(readFileSync(file, 'utf8').trim().split('\n'), [good, add.stdout.trim()]);
   assert.equal(run(CALLS, { env, args: ['check'] }).code, 0);
   assert.match(run(CALLS, { env, args: ['repair'] }).stdout, /nothing to repair/);
+});
+
+// #531: a git vault whose save command refuses any uncommitted edit, as a careful user's save script does.
+function gitVault() {
+  const h = tempDir('onscope-invest-git-');
+  const vault = join(h, 'vault');
+  mkdirSync(join(vault, 'invest'), { recursive: true });
+  mkdirSync(join(h, 'tmp'));
+  const genv = { HOME: h, TMPDIR: join(h, 'tmp'), GIT_CONFIG_NOSYSTEM: '1', GIT_AUTHOR_NAME: 'Mock', GIT_AUTHOR_EMAIL: 'mock@example.test', GIT_COMMITTER_NAME: 'Mock', GIT_COMMITTER_EMAIL: 'mock@example.test' };
+  const git = (...a) => {
+    const r = spawnSync('git', ['-C', vault, ...a], { env: { PATH: process.env.PATH, ...genv }, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${a.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  git('init', '-q');
+  writeFileSync(join(vault, 'README.md'), 'mock vault\n');
+  git('add', 'README.md');
+  git('commit', '-qm', 'init');
+  // <save> "<message>" <staging folder> <read-at commit>: refuses an uncommitted edit or a moved HEAD, else copies and commits.
+  const save = join(h, 'save.sh');
+  writeFileSync(save, [
+    'set -e',
+    `cd '${vault}'`,
+    'if [ -n "$(git status --porcelain)" ]; then echo "save: refused, uncommitted edits in the vault" >&2; exit 1; fi',
+    'if [ "$(git rev-parse HEAD)" != "$3" ]; then echo "save: refused, the vault moved since $3" >&2; exit 1; fi',
+    'cp -R "$2"/. .',
+    'git add -A',
+    'git commit -qm "$1"',
+    'echo "save: committed $(git rev-parse --short HEAD)"',
+  ].join('\n'));
+  const cfg = join(h, 'invest.json');
+  writeFileSync(cfg, JSON.stringify({ vault, save: `sh ${save}` }));
+  return { h, vault, git, save, file: join(vault, 'invest', 'calls.jsonl'), env: { ...genv, INVEST_CONFIG: cfg, INVEST_TODAY: '2026-01-05' } };
+}
+const ADD = ['add', '--claim', 'ACME closes above 100 on 2026-02-01', '--confidence', '55', '--resolves', '2026-02-01', '--kill', 'x'];
+
+test('in a git vault with a save command, add, resolve and void commit the calls file through it, so a later save is not refused (#531)', () => {
+  const { h, git, save, file, env } = gitVault();
+  const add = run(CALLS, { env, args: [...ADD, '--json'] });
+  assert.equal(add.code, 0, add.stderr);
+  const id = JSON.parse(add.stdout).id;
+  assert.equal(git('status', '--porcelain'), '', 'the calls file is committed, not left as an uncommitted edit');
+  assert.match(git('log', '-1', '--format=%s'), /^invest: calls/);
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl'), add.stdout.trim());
+
+  const later = { ...env, INVEST_TODAY: '2026-02-02' };
+  const r = run(CALLS, { env: later, args: ['resolve', id, '--result', '1', '--evidence', 'mock close, 2026-02-01'] });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(readFileSync(file, 'utf8').trim().split('\n').length, 2);
+  const add2 = run(CALLS, { env: later, args: ['add', '--claim', 'ACME closes above 120 on 2026-03-01', '--confidence', '40', '--resolves', '2026-03-01', '--kill', 'x', '--json'] });
+  assert.equal(add2.code, 0, add2.stderr);
+  const v = run(CALLS, { env: later, args: ['void', JSON.parse(add2.stdout).id, '--reason', 'mock: source never published'] });
+  assert.equal(v.code, 0, v.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('rev-list', '--count', 'HEAD'), '5', 'one commit per write');
+
+  // The skill's next note save goes through, which #531 saw refused.
+  const stage = join(h, 'stage');
+  mkdirSync(join(stage, 'invest', 'analysis'), { recursive: true });
+  writeFileSync(join(stage, 'invest', 'analysis', '2026-02-02-acme.md'), 'mock note\n');
+  const note = spawnSync('sh', [save, 'invest: acme', stage, git('rev-parse', 'HEAD')], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' });
+  assert.equal(note.status, 0, note.stderr);
+  assert.equal(run(CALLS, { env: later, args: ['check'] }).code, 0);
+});
+
+test('a refused save writes nothing: the call is not in the vault, the error names the save, and the user edit stays as it was', () => {
+  const { h, vault, git, file, env } = gitVault();
+  writeFileSync(join(vault, 'README.md'), 'the user is editing this\n');
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 1);
+  assert.match(add.stderr, /save.*refused, uncommitted edits/s);
+  assert.equal(existsSync(file), false, 'nothing is written past the save');
+  assert.equal(readFileSync(join(vault, 'README.md'), 'utf8'), 'the user is editing this\n');
+  assert.equal(git('rev-list', '--count', 'HEAD'), '1');
+  assert.deepEqual(readdirSync(join(h, 'tmp')), [], 'the staging folder is removed after a refused save too');
+  assert.doesNotMatch(add.stderr, /commit it once/, 'the README edit is the user\'s, not the calls file');
+});
+
+test('a calls file left uncommitted by an older calls.mjs: the refusal says to commit it once, and after that the save goes through', () => {
+  const { git, file, env } = gitVault();
+  writeFileSync(file, `${JSON.stringify({ ...call('c-1', 70), line: undefined })}\n`);
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 1);
+  assert.match(add.stderr, /invest\/calls\.jsonl has uncommitted changes .*commit it once/);
+  assert.equal(readFileSync(file, 'utf8').trim().split('\n').length, 1, 'nothing appended');
+  git('add', 'invest/calls.jsonl');
+  git('commit', '-qm', 'calls');
+  const again = run(CALLS, { env, args: ADD });
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl').split('\n').length, 2);
+});
+
+test('--file, a calls file outside the vault, or no save command writes the file directly, as before', () => {
+  const { h, git, file, env } = gitVault();
+  const out = join(h, 'elsewhere.jsonl');
+  assert.equal(run(CALLS, { env, args: [...ADD, '--file', out] }).code, 0);
+  assert.equal(readFileSync(out, 'utf8').trim().split('\n').length, 1);
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault: join(h, 'vault'), calls: out, save: 'sh /nonexistent/save.sh' }));
+  assert.equal(run(CALLS, { env, args: ADD }).code, 0, 'a calls file outside the vault never runs the save');
+  assert.equal(readFileSync(out, 'utf8').trim().split('\n').length, 2);
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault: join(h, 'vault') }));
+  assert.equal(run(CALLS, { env, args: ADD }).code, 0);
+  assert.ok(existsSync(file));
+  assert.equal(git('rev-list', '--count', 'HEAD'), '1', 'no save command: nothing is committed');
+});
+
+test('--file into the vault, or a vault that is no git repo, writes in place even with a save command set', () => {
+  const { h, git, save, file, env } = gitVault();
+  assert.equal(run(CALLS, { env, args: [...ADD, '--file', file] }).code, 0, 'an explicit --file is the user\'s own path');
+  assert.match(git('status', '--porcelain'), /\?\? invest\//);
+  assert.equal(git('rev-list', '--count', 'HEAD'), '1');
+
+  const plain = join(h, 'plain-vault');
+  mkdirSync(plain);
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault: plain, save: `sh ${save}` }));
+  const r = run(CALLS, { env: { ...env, LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8' }, args: ADD });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(readFileSync(join(plain, 'invest', 'calls.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('a calls path through a symlink to the vault still goes through the save', () => {
+  const { h, vault, git, save, env } = gitVault();
+  symlinkSync(vault, join(h, 'link'));
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault, calls: join(h, 'link', 'invest', 'calls.jsonl'), save: `sh ${save}` }));
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 0, add.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('rev-list', '--count', 'HEAD'), '2');
+});
+
+test('repair in a git vault with a save command commits both files in one save', () => {
+  const { git, file, env } = gitVault();
+  const good = JSON.stringify({ ...call('c-1', 70), line: undefined });
+  writeFileSync(file, `${good}\n{"op":"call","id":"c-2\n`);
+  git('add', 'invest/calls.jsonl');
+  git('commit', '-qm', 'calls with a torn line');
+  const rep = run(CALLS, { env, args: ['repair'] });
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl'), good);
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl.bad'), '{"op":"call","id":"c-2');
+  assert.equal(git('log', '-1', '--format=%s'), 'invest: calls repair');
+  assert.equal(run(CALLS, { env, args: ['check'] }).code, 0);
+});
+
+// A save script of the test's own, called as the real one is.
+const saveWith = (h, name, lines) => {
+  const p = join(h, name);
+  writeFileSync(p, lines.join('\n'));
+  return `sh ${p}`;
+};
+
+test('a save that exits 0 without writing the calls file is a failed write, never a success', () => {
+  const { h, vault, file, env } = gitVault();
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault, save: saveWith(h, 'noop.sh', ['exit 0']) }));
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 1, 'the call was never saved');
+  assert.match(add.stderr, /exited 0 but invest\/calls\.jsonl in the vault does not hold the new text/);
+  assert.equal(existsSync(file), false);
+});
+
+test('a save that changes the file to other text and then fails says the vault changed, not that nothing was written', () => {
+  const { h, vault, env } = gitVault();
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault, save: saveWith(h, 'half.sh', [`cd '${vault}'`, 'echo "half a line" > invest/calls.jsonl', 'echo "save: commit failed" >&2', 'exit 1']) }));
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 1);
+  assert.match(add.stderr, /save: commit failed/);
+  assert.match(add.stderr, /failed \(exit 1\) after it changed invest\/calls\.jsonl in the vault/);
+  assert.doesNotMatch(add.stderr, /nothing was written/);
+});
+
+test('a vault repo with no commit yet goes through the save with an empty read-at commit', () => {
+  const { h, env } = gitVault();
+  const fresh = join(h, 'fresh');
+  mkdirSync(fresh);
+  const gitIn = (...a) => spawnSync('git', ['-C', fresh, ...a], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' });
+  assert.equal(gitIn('init', '-q').status, 0);
+  const save = saveWith(h, 'first.sh', ['set -e', `cd '${fresh}'`, '[ -z "$3" ] || { echo "save: expected no read-at, got $3" >&2; exit 1; }', 'cp -R "$2"/. .', 'git add -A', 'git commit -qm "$1"']);
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault: fresh, save }));
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 0, add.stderr);
+  assert.equal(gitIn('rev-list', '--count', 'HEAD').stdout.trim(), '1');
+  assert.equal(gitIn('status', '--porcelain').stdout, '');
+});
+
+test('no git on the PATH writes in place; a GIT_DIR from outside does not move the save to another repo', () => {
+  const { git, file, env } = gitVault();
+  const add = run(CALLS, { env: { ...env, PATH: '/nonexistent-bin' }, args: ADD });
+  assert.equal(add.code, 0, add.stderr);
+  assert.equal(readFileSync(file, 'utf8').trim().split('\n').length, 1);
+  git('add', 'invest/calls.jsonl');
+  git('commit', '-qm', 'calls');
+  const again = run(CALLS, { env: { ...env, GIT_DIR: '/nonexistent/repo/.git', GIT_WORK_TREE: '/nonexistent' }, args: ADD });
+  assert.equal(again.code, 0, again.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('rev-list', '--count', 'HEAD'), '3');
+});
+
+test('repair through the save keeps the lines already in .bad and adds the new ones after them', () => {
+  const { git, file, env } = gitVault();
+  const good = JSON.stringify({ ...call('c-1', 70), line: undefined });
+  writeFileSync(file, `${good}\n{"op":"call","id":"c-3\n`);
+  writeFileSync(`${file}.bad`, '{"op":"call","id":"c-old\n');
+  git('add', 'invest');
+  git('commit', '-qm', 'calls with a torn line and an old .bad');
+  const rep = run(CALLS, { env, args: ['repair'] });
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl.bad'), '{"op":"call","id":"c-old\n{"op":"call","id":"c-3');
+  assert.equal(git('show', 'HEAD:invest/calls.jsonl'), good);
+});
+
+test('after a torn last line, a call added through the save starts its own line', () => {
+  const { git, file, env } = gitVault();
+  const good = JSON.stringify({ ...call('c-1', 70), line: undefined });
+  writeFileSync(file, `${good}\n{"op":"call","id":"c-2`);
+  git('add', 'invest/calls.jsonl');
+  git('commit', '-qm', 'calls with a torn last line');
+  const add = run(CALLS, { env, args: [...ADD, '--json'] });
+  assert.equal(add.code, 0, add.stderr);
+  assert.deepEqual(git('show', 'HEAD:invest/calls.jsonl').split('\n'), [good, '{"op":"call","id":"c-2', add.stdout.trim()]);
+});
+
+test('a save that hangs is stopped after INVEST_SAVE_TIMEOUT seconds, and the error says it may still be running, never that nothing was written', () => {
+  const { h, vault, env } = gitVault();
+  // The stub writes its pid, then sleeps past the timeout: with exec, the signal reaches it, not only sh.
+  const pidFile = join(h, 'save.pid');
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault, save: saveWith(h, 'hang.sh', [`echo $$ > '${pidFile}'`, 'exec sleep 30']) }));
+  const t0 = Date.now();
+  const add = run(CALLS, { env: { ...env, INVEST_SAVE_TIMEOUT: '1' }, args: ADD });
+  assert.ok(Date.now() - t0 < 15000, 'the timeout stopped the save');
+  assert.equal(add.code, 1);
+  assert.match(add.stderr, /stopped after 1 s and may still be running.*check the vault \(git status, git log\)/);
+  assert.doesNotMatch(add.stderr, /nothing was written/);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the save script itself got the signal');
+});
+
+test('a save that commits and then exits non-zero (such as 3 for "not pushed") says the file was written, not that it may be uncommitted', () => {
+  const { h, vault, git, env } = gitVault();
+  writeFileSync(env.INVEST_CONFIG, JSON.stringify({ vault, save: saveWith(h, 'nopush.sh', [`cd '${vault}'`, 'cp -R "$2"/. .', 'git add -A', 'git commit -qm "$1"', 'echo "save: committed, push failed" >&2', 'exit 3']) }));
+  const add = run(CALLS, { env, args: ADD });
+  assert.equal(add.code, 1);
+  assert.match(add.stderr, /save: committed, push failed/);
+  assert.match(add.stderr, /invest\/calls\.jsonl in the vault holds the new text, but the save command reported exit 3/);
+  assert.doesNotMatch(add.stderr, /may now be uncommitted|nothing was written/);
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('vaultRelative: the vault itself is "", a path inside is its vault path, a sibling with the same prefix is outside', () => {
+  const h = tempDir('onscope-invest-rel-');
+  const vault = join(h, 'vault');
+  mkdirSync(vault);
+  assert.equal(vaultRelative(vault, vault), '');
+  assert.equal(vaultRelative(`${vault}/`, vault), '');
+  assert.equal(vaultRelative(join(vault, 'invest', 'calls.jsonl'), vault), join('invest', 'calls.jsonl'));
+  assert.equal(vaultRelative(join(h, 'vault2', 'x'), vault), null);
 });

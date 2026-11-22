@@ -11,9 +11,9 @@
 //   "save": "bash ~/bin/vault-save.sh"      optional command that saves a staged folder into the vault
 // }
 // A relative path is read from the config file's own folder.
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 
 const home = () => process.env.HOME || homedir();
 // ~ is the home folder; a relative path is read from base (the config's own folder), never from where a hook runs.
@@ -54,6 +54,34 @@ export function loadConfig(env = process.env) {
 export function callsPath(config) {
   if (config.calls) return expand(config.calls);
   return config.vault ? join(expand(config.vault), 'invest', 'calls.jsonl') : null;
+}
+
+// A path as on disk: symlinks resolved through its nearest folder that exists, so a file not yet written still resolves.
+function onDisk(p) {
+  const tail = [];
+  for (let head = p; ; head = dirname(head)) {
+    try {
+      return join(realpathSync.native(head), ...tail);
+    } catch (e) {
+      if (e.code !== 'ENOENT' || dirname(head) === head) throw e;
+      tail.unshift(basename(head));
+    }
+  }
+}
+
+// Where path sits inside vault ('' for the vault itself), else null: both read as on disk, and on macOS and Windows,
+// whose folders compare without case, a name differing only in case is the same. A vault that does not exist holds nothing.
+export function vaultRelative(path, vault) {
+  let v;
+  try {
+    v = realpathSync.native(vault);
+  } catch {
+    return null;
+  }
+  const p = onDisk(path);
+  const same = (s) => (process.platform === 'darwin' || process.platform === 'win32' ? s.toLowerCase() : s);
+  if (same(p) === same(v)) return '';
+  return same(p).startsWith(same(v) + sep) ? p.slice(v.length + 1) : null;
 }
 
 // The private words, from the list and the file. Throws when a named file cannot be read: the caller fails closed.

@@ -40,7 +40,7 @@ Every path and private word lives in your own config, never in the plugin: `~/.c
 }
 ```
 
-`calls` defaults to `<vault>/invest/calls.jsonl`. `save`, if set, is your own script that commits notes into the vault safely; without it the skill follows the vault's own `CLAUDE.md`. The ledger must sit outside the vault.
+`calls` defaults to `<vault>/invest/calls.jsonl`. `save`, if set, is your own script that commits notes into the vault safely; without it the skill follows the vault's own `CLAUDE.md`. It is called as `<save> "<message>" <staging folder> <read-at commit>`, with the new files at their vault paths in the staging folder; it copies them over the vault's own, overwriting, and should refuse when the vault's commit is no longer the read-at one (empty in a repo with no commit yet), since a staged file is the whole new file and two writes at once would otherwise drop one. When the calls file is inside a git vault and `save` is set, `calls.mjs add`, `resolve`, `void` and `repair` write through it too, one commit per write, so the calls file is never left uncommitted for a later save to refuse; a refused save writes nothing and prints why. `save` is one command, run with `exec` (not a chain such as `cd x && ./save.sh`). A save is stopped after `$INVEST_SAVE_TIMEOUT` seconds (120 by default); its own child processes can outlive it, so a stopped save says to check the vault before running again. A vault inside a larger git repo passes that repo's HEAD as the read-at commit. A calls file outside the vault, or a vault without `save`, is written in place. The ledger must sit outside the vault.
 
 ## Use
 
