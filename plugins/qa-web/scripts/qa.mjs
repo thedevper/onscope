@@ -197,11 +197,13 @@ function prepare() {
 // One Chromium launch before the run: a missing browser fails here in a second, not once per test after a full run.
 function preflight(env) {
   const mod = playwrightModule(root);
-  const code = `const m = await import(${JSON.stringify(pathToFileURL(mod).href)}); const b = await (m.chromium ?? m.default.chromium).launch(); await b.close();`;
+  // The launch error's message goes to stdout: stderr starts with whatever came first, such as a DEBUG=pw:* line or
+  // Node's banner for an uncaught error, not the error itself.
+  const code = `try { const m = await import(${JSON.stringify(pathToFileURL(mod).href)}); const b = await (m.chromium ?? m.default.chromium).launch(); await b.close(); } catch (e) { process.stdout.write(String(e?.message ?? e)); process.exit(1); }`;
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: root, env, encoding: 'utf8', timeout: 120_000 });
   if (r.status === 0) return;
-  const why = (r.stderr || r.error?.message || '').split('\n').find((l) => /\S/.test(l) && !/^\s+at /.test(l))?.trim() ?? `exit ${r.status}`;
-  if (/Executable doesn't exist/.test(r.stderr ?? '')) {
+  const why = (r.stdout || r.stderr || r.error?.message || '').split('\n').find((l) => /\S/.test(l) && !/^\s+at /.test(l))?.trim() ?? `exit ${r.status}`;
+  if (/Executable doesn't exist/.test(`${r.stdout}${r.stderr}`)) {
     fail(3, 'Playwright\'s browser is not installed for the version this repo uses. Installing it is a setup step like `npm ci`: run `npx playwright install chromium`, then run QA again.', { error: why });
   }
   fail(3, `Chromium does not start, so no check can run: ${why}`, { error: why });
