@@ -578,6 +578,43 @@ test('--adopt refuses a squash-merged branch whose lines the default branch edit
   gitIn(s.repo, 'switch', '-q', 'feat/own');
   refusedAhead(s, 1);
 });
+// lib/worktrees.mjs landed() (#504): a branch merged by squash or rebase whose file the default branch edited again on
+// another line since adds nothing, so it is taken; the same with one commit of its own the default branch lacks is not.
+const LINES = 'a\nb\nc\nd\ne\nf\ng\nh\n';
+const editedLater = (s, how, extra) => {
+  writeFileSync(join(s.repo, 'f.txt'), LINES);
+  gitIn(s.repo, 'add', 'f.txt');
+  gitIn(s.repo, 'commit', '-qm', 'f');
+  withOrigin(s);
+  const main = gitIn(s.repo, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').stdout.trim().replace(/^origin\//, '');
+  gitIn(s.repo, 'switch', '-q', '-c', 'feat/own');
+  writeFileSync(join(s.repo, 'f.txt'), LINES.replace('b', 'B'));
+  gitIn(s.repo, 'commit', '-qam', 'B');
+  landed(s, main, how);
+  gitIn(s.repo, 'switch', '-q', main);
+  writeFileSync(join(s.repo, 'f.txt'), LINES.replace('b', 'B').replace('h', 'H'));
+  gitIn(s.repo, 'commit', '-qam', 'H');
+  assert.equal(gitIn(s.repo, 'push', '-q', 'origin', main).status, 0);
+  gitIn(s.repo, 'switch', '-q', 'feat/own');
+  if (extra) {
+    writeFileSync(join(s.repo, 'c.txt'), 'c');
+    gitIn(s.repo, 'add', 'c.txt');
+    gitIn(s.repo, 'commit', '-qm', 'c');
+  }
+};
+for (const how of ['squash', 'rebase']) {
+  test(`--adopt takes a ${how}-merged branch whose file the default branch edited again, and refuses one with more`, () => {
+    const s = setup();
+    editedLater(s, how, false);
+    ownSession(s);
+    const res = adopt(s, 'mbp-own');
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(readFileSync(join(workers(s)[0].worktree, 'f.txt'), 'utf8'), LINES.replace('b', 'B').replace('h', 'H'));
+    const t = setup();
+    editedLater(t, how, true);
+    refusedAhead(t, 2);
+  });
+}
 
 // Master review 7: with origin/HEAD unset, the base fell back to main or master, the wrong one where origin's default
 // branch is another (develop). origin names it; main or master only when it cannot be asked, said on its own line.
@@ -2019,6 +2056,54 @@ test('--end --remove-worktree takes a branch merged into the default branch by s
   assert.equal(existsSync(tree), false);
   assert.ok(branches(s).includes('feat/refund'));
 });
+
+// lib/worktrees.mjs landed() (#504) for --end too: merged by squash or rebase, then the default branch edited a file
+// of it again on another line.
+const endEditedLater = (s, how, extra) => {
+  assert.equal(start(s, 'refund').code, 0);
+  writeFileSync(join(s.repo, 'f.txt'), LINES);
+  gitIn(s.repo, 'add', 'f.txt');
+  gitIn(s.repo, 'commit', '-qm', 'f');
+  const tree = realTree(s, { push: true });
+  writeFileSync(join(tree, 'f.txt'), LINES.replace('b', 'B'));
+  gitIn(tree, 'commit', '-qam', 'B');
+  assert.equal(gitIn(tree, 'push', '-q', 'origin', 'feat/refund').status, 0);
+  if (how === 'rebase') {
+    writeFileSync(join(s.repo, 'other.txt'), 'merged first\n');
+    gitIn(s.repo, 'add', 'other.txt');
+    gitIn(s.repo, 'commit', '-qm', 'other');
+    for (const c of gitIn(s.repo, 'rev-list', '--reverse', 'HEAD..feat/refund').stdout.trim().split('\n')) assert.equal(gitIn(s.repo, 'cherry-pick', c).status, 0);
+  } else {
+    assert.equal(gitIn(s.repo, 'merge', '-q', '--squash', 'feat/refund').status, 0);
+    gitIn(s.repo, 'commit', '-qm', 'feat: refund (#1)');
+  }
+  writeFileSync(join(s.repo, 'f.txt'), LINES.replace('b', 'B').replace('h', 'H'));
+  gitIn(s.repo, 'commit', '-qam', 'H');
+  assert.equal(gitIn(s.repo, 'push', '-q', 'origin', 'HEAD').status, 0);
+  if (extra) {
+    writeFileSync(join(tree, 'more.md'), 'more\n');
+    gitIn(tree, 'add', 'more.md');
+    gitIn(tree, 'commit', '-qm', 'more');
+  }
+  return tree;
+};
+for (const how of ['squash', 'rebase']) {
+  test(`--end --remove-worktree takes a ${how}-merged branch whose file the default branch edited again, and keeps one with more`, () => {
+    const s = setup();
+    const tree = endEditedLater(s, how, false);
+    const res = run(s, ['--end', 'refund', '--remove-worktree']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(existsSync(tree), false);
+    assert.ok(branches(s).includes('feat/refund'));
+    const s2 = setup();
+    const t2 = endEditedLater(s2, how, true);
+    const no = run(s2, ['--end', 'refund', '--remove-worktree']);
+    assert.equal(no.code, 1);
+    assert.match(no.stderr, /its work is not merged: 2 commits hold changes origin\/main lacks\. Nothing ended, refund and its worktree stay/);
+    assert.ok(existsSync(t2));
+    assert.equal(workers(s2).length, 1);
+  });
+}
 
 test('--end --remove-worktree refuses a worktree with uncommitted or untracked changes: nothing ends', () => {
   const s = setup();

@@ -70,7 +70,7 @@ import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.m
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, liveIn, lockHeld, mainTree, missingFrom, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, who, worktreeList } from './lib/worktrees.mjs';
+import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -1562,7 +1562,8 @@ function adoptable(who, { except } = {}) {
 // repo's .claude/worktrees/ and listed by git there: an adopted or terminal worker's session stays open. It goes when
 // it holds no uncommitted or untracked change, no ignored file that would be lost (lib/worktrees.mjs dirtyLine) and no
 // other worktree, and
-// its work is in the default branch by content (lib/worktrees.mjs missingFrom: a squash or rebase merge counts). Pushed
+// its work is in the default branch by content (lib/worktrees.mjs unmerged, as the sweep asks: a squash or
+// rebase merge counts, also when the default branch edited its files again since). Pushed
 // alone is not enough (owner, #476: only clean and merged). A lock other than a Claude session's is someone's on purpose,
 // and another session's lock whose process still runs is that session's: both kept. A session lock whose process is
 // gone is stale (#476).
@@ -1593,7 +1594,7 @@ function treeCheck(w) {
   let missing;
   try {
     base = defaultBase(at);
-    missing = missingFrom(at, base.ref);
+    missing = unmerged(at, base.ref);
   } catch (err) {
     return { keep: `cannot tell whether its work is merged (${err.message.split('\n')[0]})` };
   }
@@ -1704,7 +1705,7 @@ async function adopt(s) {
   const stale = base.failed ? ` origin could not be fetched (${base.failed}), so ${base.ref} may be out of date and this may be wrong.` : '';
   let ahead;
   try {
-    ahead = missingFrom(top, base.ref);
+    ahead = unmerged(top, base.ref); // 0 also when merged by squash or rebase and edited again since, as the sweep judges
   } catch (err) {
     ahead = NaN;
     base.why = err.message.split('\n')[0];

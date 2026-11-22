@@ -154,6 +154,84 @@ test('sweep removes a branch squash- or rebase-merged before main edited its fil
   for (const p of [extra, conflict, reverted, deleted, dropped, merged]) assert.equal(existsSync(p), true, p);
 });
 
+// A branch that reverted its own landed commit changes nothing since its fork, so merging it back leaves main as it
+// is; its revert is still work main lacks (a whole file, and one line of two landed files). Not a revert: an edit the
+// branch undid before main edited that file for its own reasons, and a branch that merged main back after its squash.
+test('sweep keeps a branch that reverted its own squash-landed work, whole or in part, and removes look-alikes', () => {
+  const r = repo();
+  commit(r, 'x.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'y.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'e.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'f.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'g.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'h.txt', 'a\nb\nc\nd\ne\n');
+  commit(r, 'i.txt', 'a\nb\nc\nd\ne\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  // Main edited the file before it landed the branch's edit; and a revert of one of a commit's two lines.
+  const before = add(r, 'before');
+  commit(before, 'f.txt', 'a\nB\nc\nd\ne\n');
+  git(before, 'revert', '--no-edit', 'HEAD');
+  const half = add(r, 'half');
+  commit(half, 'g.txt', 'a\nB\nc\nD\ne\n');
+  commit(half, 'g.txt', 'a\nB\nc\nd\ne\n');
+  // A revert with a commit main has after it; and a revert through a merge of a side branch.
+  const later = add(r, 'later');
+  commit(later, 'h.txt', 'a\nB\nc\nd\ne\n');
+  git(later, 'revert', '--no-edit', 'HEAD');
+  commit(later, 'q.txt', 'q\n');
+  const side = add(r, 'side');
+  commit(side, 'i.txt', 'a\nB\nc\nd\ne\n');
+  git(side, 'switch', '-q', '-c', 'side-revert');
+  git(side, 'revert', '--no-edit', 'HEAD');
+  git(side, 'switch', '-q', '-');
+  git(side, 'merge', '-q', '--no-ff', '--no-edit', 'side-revert');
+  // Reverted after landing, and main edited the file again since: still a revert main lacks.
+  const added = add(r, 'added');
+  commit(added, 'z.txt', 'z\nz2\n');
+  git(added, 'revert', '--no-edit', 'HEAD');
+  const edited = add(r, 'edited');
+  commit(edited, 'e.txt', 'a\nB\nc\nd\ne\n');
+  git(edited, 'revert', '--no-edit', 'HEAD');
+  const undone = add(r, 'undone');
+  commit(undone, 'a.txt', 'a\n');
+  commit(undone, 'x.txt', 'a\nB\nc\nd\ne\n');
+  git(undone, 'revert', '--no-edit', 'HEAD');
+  const remerged = add(r, 'remerged');
+  commit(remerged, 'y.txt', 'a\nB\nc\nd\ne\n');
+  const whole = add(r, 'whole');
+  commit(whole, 'w.txt', 'w\n');
+  git(whole, 'revert', '--no-edit', 'HEAD');
+  const part = add(r, 'part');
+  commit(part, 'p1.txt', 'p1\n');
+  commit(part, 'p2.txt', 'p2\n');
+  git(part, 'revert', '--no-edit', 'HEAD');
+  commit(r, 'n.txt', 'n\n'); // else main's squash is the very same commit as the branch's
+  commit(r, 'w.txt', 'w\n');
+  commit(r, 'p1.txt', 'p1\n');
+  commit(r, 'p2.txt', 'p2\n');
+  commit(r, 'a.txt', 'a\n');
+  commit(r, 'y.txt', 'a\nB\nc\nd\ne\n');
+  commit(r, 'z.txt', 'z\nz2\n');
+  commit(r, 'e.txt', 'a\nB\nc\nd\ne\n');
+  commit(r, 'z.txt', 'Z\nz2\n');
+  commit(r, 'e.txt', 'a\nB\nc\nd\nE\n');
+  commit(r, 'f.txt', 'A\nb\nc\nd\ne\n');
+  commit(r, 'f.txt', 'A\nB\nc\nd\ne\n');
+  commit(r, 'g.txt', 'a\nB\nc\nD\ne\n');
+  commit(r, 'g.txt', 'a\nB\nc\nD\nE\n');
+  commit(r, 'h.txt', 'a\nB\nc\nd\ne\n');
+  commit(r, 'q.txt', 'q\n');
+  commit(r, 'i.txt', 'a\nB\nc\nd\ne\n');
+  git(remerged, 'merge', '-q', '--no-edit', 'main');
+  commit(r, 'x.txt', 'a\nb\nc\nd\nE\n');
+  commit(r, 'y.txt', 'a\nB\nc\nd\nE\n');
+  git(r, 'push', '-q', 'origin', 'main');
+  const by = Object.fromEntries(sweep([r], { read: none }).map((x) => [x.path.split('/').pop(), x]));
+  for (const n of ['whole', 'part', 'added', 'edited', 'before', 'half', 'later', 'side']) assert.match(by[n].keep ?? 'removed', /commits? hold changes origin\/main lacks/, `${n}: ${by[n].keep ?? 'removed'}`);
+  for (const p of [whole, part, added, edited, before, half, later, side]) assert.equal(existsSync(p), true, p);
+  for (const n of ['undone', 'remerged']) assert.equal(by[n].removed, true, `${n}: ${by[n].keep}`);
+});
+
 test('sweep --dry-run removes nothing and says what would go', () => {
   const r = repo();
   const p = add(r, 'done');

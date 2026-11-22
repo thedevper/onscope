@@ -241,18 +241,25 @@ export function defaultBase(dir) {
 }
 
 // How many commits of checkout `top`'s HEAD hold work that `ref` lacks, by content: every path any commit in
-// ref..HEAD touched (merges by their combined diff, no rename detection) must be the same in HEAD and in `ref`.
-// A squash or rebase merge counts as in; a local revert of landed work, or landed work `ref` edited again since,
-// does not (the sweep's judge also asks landed below). Throws when it cannot tell. worker.mjs's --end and --adopt
-// use it too (master reviews 6-9).
-export function missingFrom(top, ref) {
+// ref..HEAD touched (merges by their combined diff, no rename detection) must be the same in HEAD and in `ref`. A
+// squash or rebase merge counts as in, also when `ref` edited those files again since (landed below); a local revert
+// of landed work does not. Throws when it cannot tell (master reviews 6-9); a landed check that fails counts as not
+// landed. The sweep's judge, worker.mjs's --end and --adopt all ask this (#504).
+export function unmerged(top, ref) {
+  const a = ahead(top, ref);
+  return a.n && quiet(() => landed(top, ref, a), false) ? 0 : a.n;
+}
+
+// The count `n` of commits in ref..HEAD that touched a path in `differ` (the touched paths that differ between HEAD
+// and `ref`); `commits` maps each commit to the paths it touched.
+function ahead(top, ref) {
   git(['-C', top, 'rev-parse', '--verify', '-q', `${ref}^{commit}`]);
   if (quiet(() => git(['-C', top, 'rev-parse', '--is-shallow-repository']), '') === 'true' && spawnSync((GIT ??= which('git')), ['-C', top, 'merge-base', ref, 'HEAD'], { env: gitEnv() }).status !== 0) {
     throw new Error(`the clone is shallow and its history no longer reaches ${ref}; git fetch --unshallow there restores it`);
   }
   const all = ['-c', 'diff.ignoreSubmodules=none', '-C', top];
   const commits = new Map();
-  for (const chunk of git([...all, 'log', '--no-renames', '--ignore-submodules=none', '--diff-merges=combined', '--name-only', '-z', '--format=%x01%H', `${ref}..HEAD`], true).split('\x01').slice(1)) {
+  for (const chunk of git([...all, 'log', '--topo-order', '--no-renames', '--ignore-submodules=none', '--diff-merges=combined', '--name-only', '-z', '--format=%x01%H', `${ref}..HEAD`], true).split('\x01').slice(1)) {
     const [head, ...names] = chunk.split('\0');
     if (names[0]?.startsWith('\n')) names[0] = names[0].slice(1);
     const id = head.trim();
@@ -261,35 +268,62 @@ export function missingFrom(top, ref) {
     commits.set(id, paths);
   }
   const touched = new Set([...commits.values()].flatMap((p) => [...p]));
-  if (!touched.size) return 0;
+  if (!touched.size) return { n: 0, commits, differ: new Set() };
   const differ = new Set(git([...all, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', ref, 'HEAD'], true).split('\0').filter((p) => touched.has(p)));
-  return [...commits.values()].filter((p) => [...p].some((x) => differ.has(x))).length;
+  return { n: [...commits.values()].filter((p) => [...p].some((x) => differ.has(x))).length, commits, differ };
 }
 
-// Whether checkout `top`'s HEAD adds nothing to `ref` though missingFrom counts commits: `ref` edited a landed path
+// Whether checkout `top`'s HEAD adds nothing to `ref` though ahead counts commits: `ref` edited a landed path
 // again after a squash or rebase merge (#497). Taken when merging HEAD into `ref` leaves `ref`'s tree as it is, or
 // when a patch of `ref` matches it (every commit patch-equal to one in `ref`, a rebase merge; HEAD's whole change
 // since the fork equal to one commit of `ref`, a squash merge) and that change still undoes cleanly on `ref`'s tree,
 // so `ref` holds what HEAD added: a later revert in `ref`, or a merge commit's own content, stays. A local revert of
-// landed work matches none. Throws when git fails.
-export function landed(top, ref) {
+// landed work matches none. `a` is ahead's. Throws when git fails.
+function landed(top, ref, { commits }) {
   const at = ['-c', 'diff.ignoreSubmodules=none', '--literal-pathspecs', '-C', top];
-  // A conflict exits 1: not taken here, the patch checks below may still take it.
-  if (quiet(() => git([...at, 'merge-tree', '--write-tree', ref, 'HEAD']), '') === git([...at, 'rev-parse', `${ref}^{tree}`])) return true;
+  // Merging `rev` into `into` (from `base`, else their merge base) leaves `into` as it is. A conflict exits 1: not held.
+  const holds = (into, rev, base) => quiet(() => git([...at, 'merge-tree', '--write-tree', ...(base ? [`--merge-base=${base}`] : []), into, rev]), '') === git([...at, 'rev-parse', `${into}^{tree}`]);
+  if (!holds(ref, 'HEAD') && !patched(at, ref)) return false;
+  // Each of HEAD's own commits whose change `ref` held, by merge or by patch, at one of its commits since the fork that
+  // touched those files (it may have edited them again since): what HEAD changed after it must merge cleanly into that
+  // commit or a later one. This only refuses more; the check above has taken HEAD's whole change already. A local
+  // revert of landed work (whole or in part, also when `ref` edited that file before or after it landed, and with more
+  // commits after it) changes HEAD back from it, which a merge from the fork cannot see, since the branch's net change
+  // is then only what `ref` already has.
   const fork = git([...at, 'merge-base', ref, 'HEAD']);
-  const diff = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary']; // a binary change by its bytes
-  const change = git([...at, 'diff', ...diff, fork, 'HEAD'], true);
-  const ids = (patch) => git([...at, 'patch-id', '--stable'], true, undefined, gitEnv(), patch).split('\n').map((l) => l.split(' ')[0]).filter(Boolean);
+  const head = git([...at, 'rev-parse', 'HEAD']);
+  for (const [c, touched] of commits) {
+    // `ref` itself first: most landed branches pass here, and the scan below runs only for what does not.
+    if (c === head || !touched.size || holds(ref, 'HEAD', c)) continue;
+    const after = git([...at, 'diff', '--no-renames', '--name-only', '-z', c, 'HEAD'], true).split('\0').filter(Boolean);
+    const by = git([...at, 'log', '--topo-order', '--reverse', '--format=%H', '--no-renames', `${fork}..${ref}`, '--', ...touched, ...after], true).split('\n').filter(Boolean);
+    // c's own change, not its state: a revert's state is the fork's, which every commit of `ref` would hold.
+    const i = by.findIndex((m) => holds(m, c, `${c}^`) || undoes(at, m, `${c}^`, c));
+    // From there on (a commit before it lacks c's change, so undoing c would look held).
+    if (i >= 0 && !by.slice(i).some((m) => holds(m, 'HEAD', c))) return false;
+  }
+  return true;
+}
+
+// HEAD's change since its fork from `ref` is in `ref` by patch (a rebase or squash whose merge conflicts with later edits).
+function patched(at, ref) {
+  const fork = git([...at, 'merge-base', ref, 'HEAD']);
   const paths = git([...at, 'diff', '--no-renames', '--name-only', '-z', fork, 'HEAD'], true).split('\0').filter(Boolean);
-  const [mine] = ids(change);
-  const matched = !/^\+/m.test(git([...at, 'cherry', ref, 'HEAD'])) || (Boolean(mine) && ids(git([...at, 'log', '-p', ...diff, `${fork}..${ref}`, '--', ...paths], true)).includes(mine));
-  if (!matched) return false;
-  // Undo HEAD's change, without context lines (ref may have edited around them), on a scratch index of ref's tree.
+  const ids = (patch) => git([...at, 'patch-id', '--stable'], true, undefined, gitEnv(), patch).split('\n').map((l) => l.split(' ')[0]).filter(Boolean);
+  const [mine] = ids(git([...at, 'diff', ...DIFF, fork, 'HEAD'], true));
+  const matched = !/^\+/m.test(git([...at, 'cherry', ref, 'HEAD'])) || (Boolean(mine) && ids(git([...at, 'log', '-p', ...DIFF, `${fork}..${ref}`, '--', ...paths], true)).includes(mine));
+  return matched && undoes(at, ref, fork, 'HEAD');
+}
+
+const DIFF = ['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary']; // a binary change by its bytes
+
+// The change from..to undoes on `into`'s tree, without context lines (`into` may have edited around them).
+function undoes(at, into, from, to) {
   const dir = mkdtempSync(join(tmpdir(), 'onscope-landed-'));
   try {
     const env = { ...gitEnv(), GIT_INDEX_FILE: join(dir, 'index') };
-    git([...at, 'read-tree', ref], false, undefined, env);
-    const undo = spawnSync(GIT, [...at, 'apply', '--cached', '--check', '-R', '--unidiff-zero'], { input: git([...at, 'diff', ...diff, '-U0', fork, 'HEAD'], true), encoding: 'utf8', env });
+    git([...at, 'read-tree', into], false, undefined, env);
+    const undo = spawnSync(GIT, [...at, 'apply', '--cached', '--check', '-R', '--unidiff-zero'], { input: git([...at, 'diff', ...DIFF, '-U0', from, to], true), encoding: 'utf8', env });
     if (undo.error) throw undo.error;
     return undo.status === 0;
   } finally {
@@ -323,11 +357,11 @@ export function judge(repo, e, { base, live = [], workers = [] }) {
   if (base.error) return { keep: `its work cannot be checked (${base.error})` };
   let missing;
   try {
-    missing = missingFrom(at, base.ref);
+    missing = unmerged(at, base.ref);
   } catch (err) {
     return { keep: `cannot tell whether its work is in ${base.ref} (${first(err)})` };
   }
-  if (missing && !quiet(() => landed(at, base.ref), false)) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}` };
+  if (missing) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}` };
   return { remove: true };
 }
 
