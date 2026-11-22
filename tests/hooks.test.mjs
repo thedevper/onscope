@@ -17,12 +17,13 @@ const argv = (h) => h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
 // It has no `if` filter: `Bash(git *)` does not match /usr/bin/git, sudo git or sh -c "git ...",
 // so sh reads the command field itself (#527): node starts only when, with quotes and backslashes taken out, it names
 // git (any case), holds a $ or a backtick (a name built from other text), or names safety (safety.mjs preview|set).
+// A command field sed cannot read falls back to the whole input, so the gate errs toward starting node (#541).
 export const SECRET_SCAN = {
   type: 'command',
   command: 'sh',
   args: [
     '-c',
-    "input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/\\1/;s/\\\\n//g;s/[\\\\\"'\"'\"']//g;p;}' 2>/dev/null) || cmd=$input; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
+    "input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/=\\1/;s/\\\\n//g;s/[\\\\\"'\"'\"']//g;p;}' 2>/dev/null); case $cmd in =*) cmd=${cmd#=} ;; *) cmd=$input ;; esac; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
     'onscope-secret-scan',
     '${CLAUDE_PLUGIN_ROOT}/scripts/secret-scan.mjs',
   ],
@@ -131,10 +132,11 @@ test('every refusing guard fails closed, and only those', () => {
 // What Claude Code does with a hook's run (hooks docs): exit 2 refuses; any other non-zero exit is a hook
 // error, which refuses only with onFailure block. Exit 0 goes on (its JSON may still ask or deny).
 const refuses = (h, res) => res.status === 2 || (res.status !== 0 && h.onFailure === 'block');
+// A module that throws before the guard's own try/catch, loaded with --import: it shows that node started the guard.
+const crash = `data:text/javascript,${encodeURIComponent('throw new Error("guard crashed while loading")')}`;
 
 test('a guard that crashes while it loads still refuses the call (#519)', () => {
-  // A module that throws before the guard's own try/catch, in the real node, through the real hook entry.
-  const crash = `data:text/javascript,${encodeURIComponent('throw new Error("guard crashed while loading")')}`;
+  // The crash module, in the real node, through the real hook entry.
   for (const file of REFUSING) {
     const h = handlers.find((x) => script(x) === file);
     // The crash comes before the input is read, so one command stands for all.
@@ -179,7 +181,6 @@ test('with no node the egress scan asks before a send only, reading the command,
 // #527: with onFailure block a scan that cannot load refuses the call, so the wrapper starts node only for a call the
 // scan reads: a command a load error would refuse is one that could send. Every other call skips the node start.
 test('each scan wrapper starts node only for a call that could send, read from the command field (#527)', () => {
-  const crash = `data:text/javascript,${encodeURIComponent('throw new Error("guard crashed while loading")')}`;
   const cases = {
     'scripts/secret-scan.mjs': {
       starts: ['git commit -m x', 'cd a && git push', "g''it commit -m x", 'g\\it push', 'sh -c "gi""t push"', 'GIT push', '/usr/bin/git push', 'x=$(printf gi%st); $x push', 'x=gi; ${x}t push', '`echo git` push', '`echo g``echo it` push','ls &&\\\n git push', 'gi\\\nt commit -m x', 'echo ok; g\\\ni\\\nt push', 'node /x/safety.mjs preview commit auto'],
@@ -207,6 +208,36 @@ test('each scan wrapper starts node only for a call that could send, read from t
       const res = hook(command, 'git push and gh gist create, then curl');
       assert.deepEqual([res.status, res.stdout, res.stderr], [0, '', ''], `${file}: ${command} must not start node`);
     }
+  }
+});
+
+// #541: sed -n exits 0 when nothing matches, so `|| cmd=$input` never ran and an input whose command field the
+// pattern cannot read left cmd empty (or, for a "command" key whose value is no string, the bare `"command": [` line):
+// the gate let the call through and no scan started. sed marks a value it read with a leading =; anything else falls
+// back to the whole input, so the gate errs toward running the scan.
+test('each scan wrapper runs the scan when it cannot read the command field (#541)', () => {
+  const sends = { 'scripts/secret-scan.mjs': 'git push origin main', 'scripts/egress-scan.mjs': 'gh gist create notes.txt' };
+  for (const [file, command] of Object.entries(sends)) {
+    const h = handlers.find((x) => script(x) === file);
+    const shapes = [
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { cmd: command } }, // a renamed key
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { Command: command } }, // another case
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: command.split(' ') } }, // not a string
+      { hook_event_name: 'PreToolUse', tool_name: 'Bash', input: command }, // no tool_input at all
+    ];
+    for (const shape of shapes) {
+      for (const input of [JSON.stringify(shape), JSON.stringify(shape, null, 2)]) {
+        const res = spawnSync(h.command, argv(h), { env: { PATH: process.env.PATH, HOME: tempDir(), NODE_OPTIONS: `--import=${crash}` }, input, encoding: 'utf8', timeout: h.timeout * 1000 });
+        assert.match(res.stderr, /guard crashed while loading/, `${file}: ${input} must reach the scan`);
+        assert.ok(refuses(h, res), `${file}: ${input}`);
+      }
+    }
+    // A sed that fails prints nothing: the wrapper takes the whole input too.
+    const bin = tempDir('onscope-badsed-');
+    for (const tool of ['cat', 'node']) symlinkSync(spawnSync('/bin/sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim(), join(bin, tool));
+    writeFileSync(join(bin, 'sed'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const res = spawnSync('/bin/sh', argv(h), { env: { PATH: bin, HOME: tempDir(), NODE_OPTIONS: `--import=${crash}` }, input: hookInput(command), encoding: 'utf8', timeout: h.timeout * 1000 });
+    assert.match(res.stderr, /guard crashed while loading/, `${file}: a failing sed must still reach the scan`);
   }
 });
 
