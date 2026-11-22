@@ -376,3 +376,25 @@ test('a registry with non-object entries: deny for a marked session, no output f
     assert.equal(existsSync(s.queue), false, `${label}: nothing queued`);
   }
 });
+
+// #489: Monitor kills a command at its timeout_ms (default 5 minutes, at most 30). The master's watch must name
+// timeout_ms, and the broker's default watch must end before that cap, so the broker's own `watch stopped` line ends
+// the stream (one wake) rather than racing Monitor's expiry notice.
+test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs it with that cap (#489)", async () => {
+  const s = setup();
+  const child = spawn(process.execPath, [BROKER, '--watch'], { env: s.env });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  const closed = new Promise((r) => child.on('close', r));
+  try {
+    await waitFor(() => /for \d+ s\n/.test(out));
+  } finally {
+    child.kill('SIGTERM');
+    await closed;
+  }
+  const secs = Number(out.match(/for (\d+) s\n/)[1]);
+  assert.ok(secs < 1800 && secs >= 1700, `default watch ${secs} s, Monitor caps at 1800 s`);
+  const step5 = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8').split('\n').find((l) => l.startsWith('5. **Watch the broker**'));
+  assert.match(step5, /`timeout_ms: 1800000`/, "step 5 names Monitor's timeout_ms at its cap");
+  assert.match(step5, /expiry notice/, "step 5 says what to do on Monitor's expiry notice");
+});

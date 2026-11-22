@@ -214,9 +214,10 @@ async function serve(input, worker, D) {
 // #403: `node broker.mjs --watch [--for <seconds>]`, run by the master under Claude Code's Monitor: one line per
 // request a worker waits on (those open at the start too, so a re-armed watch misses none), as worker.mjs --pending
 // prints it, within a second of its queueing, so it reaches the master chat long before it denies itself. It only
-// reads the queue. It stops after --for seconds (default 1800, Monitor's longest), saying so.
+// reads the queue. It stops after --for seconds, saying so. The default, 1790, ends just inside Monitor's longest
+// timeout_ms (1800000; its default is 5 minutes, #489), so this `watch stopped` line ends the stream, not Monitor's kill.
 async function watch(args) {
-  const secs = args.length === 1 ? 1800 : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
+  const secs = args.length === 1 ? 1790 : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
   if (!(secs > 0 && secs <= 86400)) {
     process.stderr.write('usage: broker.mjs --watch [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
