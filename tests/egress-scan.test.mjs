@@ -37,10 +37,14 @@ function world({ safety, remote = 'https://github.com/me/shop-demo-api.git' } = 
 }
 const silent = (r, what) => assert.equal(r.stdout, '', `${what}: ${r.stdout}`);
 
-test('the hook entry runs node on scripts/egress-scan.mjs for Bash, next to the secret scan', () => {
+test('the hook entry runs scripts/egress-scan.mjs for Bash, next to the secret scan', () => {
   const group = hooks.PreToolUse.find((g) => g.hooks.includes(ENTRY));
   assert.equal(group.matcher, 'Bash');
-  assert.equal(ENTRY.command, 'node');
+  // #519: the sh wrapper (no node: ask before a send only) runs the scan, and an error of the scan refuses the call.
+  assert.equal(ENTRY.command, 'sh');
+  assert.equal(ENTRY.args[0], '-c');
+  assert.equal(ENTRY.args.at(-1), '${CLAUDE_PLUGIN_ROOT}/scripts/egress-scan.mjs');
+  assert.equal(ENTRY.onFailure, 'block');
 });
 
 test('gh repo create --push is a push: committed credentials ask, a clean repo asks by the push switch', () => {
