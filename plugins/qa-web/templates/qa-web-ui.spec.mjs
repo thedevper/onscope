@@ -1,13 +1,14 @@
-// qa-web UI spec 5. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
+// qa-web UI spec 6. Written by qa-web (`qa.mjs init`); safe to commit, with the -snapshots folder beside it: those
 // pictures are the last good version every run is compared with, one set per OS (Playwright adds the platform to
-// each name). It runs once per screen size (projects qa-web-desktop and qa-web-mobile). The pages, masks, clock and
-// page values come from the requirements front matter (formats.md); content marked data-qa-web-mask is masked too.
+// each name). It runs once per screen size (projects qa-web-desktop and qa-web-mobile). The pages, masks, hidden
+// content, clock and page values come from the requirements front matter (formats.md); content marked
+// data-qa-web-mask is masked too.
 // Two layers run only when qa.mjs turns them on (QA_WEB_SETTINGS layers): performance when the repo has Lighthouse,
 // a passive security look when the site is served over https. Why each check is done this way: the qa-web skill's
 // references/research.md.
 import { chromium, expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -155,11 +156,21 @@ async function middleRun(measure) {
   return { runs, lhr: [...runs].sort((a, b) => scoreOf(a) - scoreOf(b))[Math.floor((runs.length - 1) / 2)] };
 }
 
-// Masks from the requirements: a selector for every page, or "/page selector" for one page.
-const masks = (page, path) => [
-  page.locator('[data-qa-web-mask]'),
-  ...(qa.mask ?? []).filter((m) => !m.startsWith('/') || m.split(/\s+/, 1)[0] === path).map((m) => page.locator(m.startsWith('/') ? m.replace(/^\S+\s+/, '') : m)),
-];
+// The selectors of a mask: or hide: list that apply to this page: a selector for every page, or "/page selector" for one.
+const forPage = (list, path) => (list ?? []).filter((m) => !m.startsWith('/') || m.split(/\s+/, 1)[0] === path).map((m) => (m.startsWith('/') ? m.replace(/^\S+\s+/, '') : m));
+const masks = (page, path) => [page.locator('[data-qa-web-mask]'), ...forPage(qa.mask, path).map((m) => page.locator(m))];
+// hide: content is made invisible while the screenshot is taken, keeping its space, so its box is left out of the
+// comparison and what is around it is still compared; a mask's box is drawn where the element is, so an element
+// placed by the server's own clock moves the box. toHaveScreenshot takes the stylesheet as a file (stylePath,
+// Playwright 1.41; it has no style option). One rule per entry, each inside :is(), which drops a selector the browser
+// cannot read and keeps the rest; its descendants too, since a child may set visibility: visible of its own.
+function hidden(path, testInfo) {
+  const selectors = forPage(qa.hide, path);
+  if (!selectors.length) return {};
+  const file = testInfo.outputPath('qa-web-hide.css');
+  writeFileSync(file, selectors.map((s) => `:is(${s}), :is(${s}) * { visibility: hidden !important; }\n`).join(''));
+  return { stylePath: file };
+}
 
 // Used when the repo has not installed @axe-core/playwright: the faults a person meets first.
 function basicChecks() {
@@ -179,10 +190,10 @@ function basicChecks() {
 }
 
 for (const path of pages) {
-  test(`screenshot ${path}`, async ({ page }) => {
+  test(`screenshot ${path}`, async ({ page }, testInfo) => {
     await open(page, path);
     // ui-tolerance in the requirements: the share of pixels that may differ (anti-aliasing), else Playwright's 0.
-    await expect(page).toHaveScreenshot(shot(path), { fullPage: true, animations: 'disabled', mask: masks(page, path), ...(qa.uiTolerance !== undefined && { maxDiffPixelRatio: qa.uiTolerance }) });
+    await expect(page).toHaveScreenshot(shot(path), { fullPage: true, animations: 'disabled', mask: masks(page, path), ...hidden(path, testInfo), ...(qa.uiTolerance !== undefined && { maxDiffPixelRatio: qa.uiTolerance }) });
   });
 
   // The WCAG 2.0, 2.1 and 2.2 A and AA rules axe tags [R-a11y-1]; moderate findings and up fail, minor ones are left out

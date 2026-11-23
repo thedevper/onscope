@@ -199,12 +199,12 @@ test('the generated config: the sign-in brings its own setup and teardown to the
   assert.equal(existsSync(server), true);
 });
 
-test('bug-test hands Playwright --repeat-each and ui-tolerance, and keeps a failed test\'s trace after its own folder goes', () => {
+test('bug-test hands Playwright --repeat-each, ui-tolerance and hide, and keeps a failed test\'s trace after its own folder goes', () => {
   const dir = tmp();
   cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
   const front = readFileSync(join(dir, 'qa', 'requirements.md'), 'utf8');
   // test: stands in for `playwright test`: it notes what it was given and fails one bug test with a trace.
-  writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', 'qa-web: 1\nui-tolerance: 0.05\ntest: node pw.mjs'));
+  writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', 'qa-web: 1\nui-tolerance: 0.05\nhide: ["/app .now-line", .ad]\ntest: node pw.mjs'));
   writeFileSync(join(dir, 'pw.mjs'), `import { mkdirSync, writeFileSync } from 'node:fs';
 const qa = JSON.parse(process.env.QA_WEB_SETTINGS);
 writeFileSync('seen.json', JSON.stringify({ args: process.argv.slice(2), qa }));
@@ -222,11 +222,23 @@ writeFileSync(qa.results, JSON.stringify({ suites: [{ file: 'qa/bugs/x.qa.ts', s
   const seen = JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8'));
   assert.deepEqual(seen.args.slice(-3), ['qa/bugs/x.qa.ts', '--repeat-each', '3']);
   assert.equal(seen.qa.uiTolerance, 0.05);
+  assert.deepEqual(seen.qa.hide, ['/app .now-line', '.ad']);
   const [t] = r.json.tests;
   assert.equal(t.status, 'failed');
   assert.match(t.trace, /^\.qa-web[/\\]traces[/\\]bug-test-\d+-1\.zip$/);
   assert.equal(readFileSync(join(dir, t.trace), 'utf8'), 'TRACE', 'the copy is still there after the call\'s own folder is removed');
   assert.equal(existsSync(seen.qa.output), false);
+  // #557: toHaveScreenshot before Playwright 1.41 ignores stylePath without a word, so a run with something to hide is
+  // refused there; a bug test takes no qa-web screenshot, and an empty hide: hides nothing.
+  const pkg = join(dir, 'node_modules', '@playwright', 'test', 'package.json');
+  writeFileSync(pkg, readFileSync(pkg, 'utf8').replace('"1.55.0"', '"1.40.1"'));
+  assert.equal(cli(dir, 'bug-test', 'qa/bugs/x.qa.ts', '--preview', 'https://example.test').code, 0);
+  const old = cli(dir, 'run', '--preview', 'https://example.test');
+  assert.equal(old.code, 3);
+  assert.match(old.json.message, /hide: needs Playwright 1\.41 or newer/);
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace(/^hide: .*$/m, 'hide: []'));
+  assert.doesNotMatch(JSON.stringify(cli(dir, 'run', '--preview', 'https://example.test').json), /hide: needs Playwright/);
 });
 
 test('CLI: --rebaseline only after a provisional run and never with --accept-ui; an older generated config is refused; bug-test needs files', () => {
@@ -244,6 +256,16 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   for (const [tol, ok] of [['0.01', true], ['0', true], ['0.1', true], ['.05', true], ['0.2', false], ['1', false], ['1%', false]]) {
     writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', `qa-web: 1\nui-tolerance: ${tol}`));
     assert.equal(/ui-tolerance \S+ must be a share of the pixels from 0 to 0\.1/.test(JSON.stringify(cli(dir, 'requirements').json.problems)), !ok, `ui-tolerance: ${tol}`);
+  }
+  // hide: is mask:'s form, and each selector goes into a stylesheet: one that could end or open a rule is refused.
+  for (const [hide, want] of [['[.now-line, "/app .a, .b"]', null], ['.now-line', /hide must be a list/], ['["/app"]', /hide "\/app" names a page but no selector/],
+    ['[".x{color:red}"]', /hide "\.x\{color:red\}" must be a CSS selector/], ['[".x;"]', /must be a CSS selector/], ['[".x /* y */"]', /must be a CSS selector/],
+    ['["/customers/{customer.id} .now-line"]', null], ['["text=Now"]', /Playwright's own selectors/], ['[".a >> .b"]', /Playwright's own selectors/],
+    ['["/app .x:has-text(\'Now\')"]', /Playwright's own selectors/], ['["[data-at=now]"]', null]]) {
+    writeFileSync(join(dir, 'qa', 'requirements.md'), front.replace('qa-web: 1', `qa-web: 1\nhide: ${hide}`));
+    const problems = cli(dir, 'requirements').json.problems.filter((p) => /^hide/.test(p));
+    if (want) assert.match(problems.join('\n'), want, `hide: ${hide}`);
+    else assert.deepEqual(problems, [], `hide: ${hide}`);
   }
   writeFileSync(join(dir, 'qa', 'requirements.md'), front);
   standIn(dir);
@@ -266,14 +288,15 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
   assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced, [], 'a current file is left as it is');
   // Each file has its own version: a UI spec from before the page-error check (3), or from before settle() failed on a
-  // closed page (4), is refused while the config (3) is current; the refresh keeps it by its own version.
-  for (const v of [3, 4]) {
+  // closed page (4), or from before hide: (5), is refused while the config (3) is current; the refresh keeps it by its
+  // own version.
+  for (const v of [3, 4, 5]) {
     writeFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), `// qa-web UI spec ${v}. Written by qa-web\n`);
     const stale = cli(dir, 'run');
     assert.equal(stale.code, 1);
-    assert.match(stale.json.message, new RegExp(`qa-web-ui\\.spec\\.mjs was written by an older qa-web \\(version ${v}; this one writes 5\\)\\. Run \`qa\\.mjs init --refresh\``));
+    assert.match(stale.json.message, new RegExp(`qa-web-ui\\.spec\\.mjs was written by an older qa-web \\(version ${v}; this one writes 6\\)\\. Run \`qa\\.mjs init --refresh\``));
     assert.deepEqual(cli(dir, 'init', '--refresh').json.replaced.map((r) => r.old), [join(realpathSync(dir), '.qa-web', 'old', `v${v}`, 'qa', 'qa-web-ui.spec.mjs')]);
-    assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 5\./);
+    assert.match(readFileSync(join(dir, 'qa', 'qa-web-ui.spec.mjs'), 'utf8'), /^\/\/ qa-web UI spec 6\./);
   }
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
 });

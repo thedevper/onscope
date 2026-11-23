@@ -38,9 +38,9 @@ const UI_SPEC = join('qa', 'qa-web-ui.spec.mjs');
 // The generated files carry a version on their first line; an older one lacks what this qa-web passes to it.
 const VERSION = { [CONFIG]: /qa-web config (\d+)/, [UI_SPEC]: /qa-web UI spec (\d+)/ };
 // Each file's own version: the UI spec went to 3 with the optional performance and security layers, and to 4 with the
-// page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance, and to 5 with settle() failing on a
-// closed page or browser and naming it; the config to 3 with traces.
-const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 5 };
+// page-error check, the wider axe rules, three Lighthouse runs and ui-tolerance, to 5 with settle() failing on a
+// closed page or browser and naming it, and to 6 with hide:; the config to 3 with traces.
+const CURRENT = { [CONFIG]: 3, [UI_SPEC]: 6 };
 const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 const historyFile = join(out, 'history.jsonl');
 // The runs so far, oldest first; a line that does not read (a hand edit, a cut write) is left out.
@@ -54,6 +54,17 @@ function requirements() {
   // differ. Above a tenth, a real change to a page would pass unseen.
   const tol = data.meta?.['ui-tolerance'];
   if (tol !== undefined && !(/^(0|0?\.\d+)$/.test(String(tol)) && Number(tol) <= 0.1)) problems.push(`ui-tolerance "${tol}" must be a share of the pixels from 0 to 0.1, such as 0.01`);
+  // hide: is a list like mask:, but each selector goes into a stylesheet, so it is CSS: it cannot close or open a rule,
+  // and Playwright's own selectors (text=, >>, :has-text()), which mask: takes, mean nothing to the browser there. A
+  // page such as /customers/{customer.id} has braces of its own, so only the part after the page is read.
+  const hide = data.meta?.hide;
+  if (typeof hide === 'string') problems.push('hide must be a list, such as [.now-line]');
+  else for (const h of [].concat(hide ?? [])) {
+    const css = String(h).startsWith('/') ? String(h).replace(/^\S+\s*/, '') : String(h);
+    if (String(h).startsWith('/') && !css) problems.push(`hide "${h}" names a page but no selector: "/page selector"`);
+    else if (/[{};]|\/\*/.test(css)) problems.push(`hide "${h}" must be a CSS selector, without { } ; or a comment`);
+    else if (/>>|^[\w-]+=|^\/\/|:(has-text|text|text-is|text-matches|visible|nth-match|left-of|right-of|above|below|near)\b/.test(css)) problems.push(`hide "${h}" must be a CSS selector: Playwright's own selectors (text=, >>, :has-text()) work in mask: only`);
+  }
   // checks: what a test names in its title and QA tracks one by one, the criteria and the role matrix's cells.
   return { file, ...data, checks: [...data.criteria, ...data.matrix.cells], problems };
 }
@@ -163,6 +174,7 @@ const settings = (meta, layers = {}) => ({
   storageState: meta['storage-state'],
   values: meta.values && join(root, meta.values),
   mask: meta.mask && [].concat(meta.mask),
+  hide: meta.hide && [].concat(meta.hide),
   clock: meta.clock,
   ...(meta['ui-tolerance'] !== undefined && { uiTolerance: Number(meta['ui-tolerance']) }),
   bugTests: meta['bug-tests'] ?? 'own',
@@ -183,7 +195,7 @@ function prepare() {
   const stale = older();
   if (stale.length) {
     const { file, version } = stale[0];
-    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT[file]}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests: (e2e/bug-<n>-*.spec.ts marked test.fail() → bug-tests: expected-fail); environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
+    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT[file]}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests: (e2e/bug-<n>-*.spec.ts marked test.fail() → bug-tests: expected-fail); environment or webServer env → env: or env-file:; a wrapper command → test:; covered, hidden or frozen content → mask:, hide: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
   }
   const where = target(req.meta);
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
@@ -243,6 +255,9 @@ function run() {
   if (opt.rebaseline && !existsSync(provisional)) fail(1, 'no provisional baselines here: --rebaseline only replaces baselines written in a run with failing checks or server errors. For an intended change, use --accept-ui after the user confirms it.');
   const ctx = prepare();
   const { where, qa } = ctx;
+  // Only the UI screenshots read hide:, and an older toHaveScreenshot ignores stylePath without a word, so the content
+  // would be compared after all. A Playwright that cannot be read from the repo root is named as such.
+  if (qa.hide?.length && !playwrightAtLeast(root, 1, 41)) fail(3, 'hide: needs Playwright 1.41 or newer (toHaveScreenshot\'s stylePath), and the @playwright/test found from the repo root is older or could not be read; update it, or use mask: for now.');
   // Nothing from an earlier run may pass for this one: its results always, its notes when it was for another PR.
   const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
   for (const f of ['run.json', 'results.json', 'bugs.json', 'bugs-alone.json', 'server.json']) rmSync(join(out, f), { force: true });

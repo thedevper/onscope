@@ -26,7 +26,8 @@ document.getElementById('f').addEventListener('submit', (e) => {
 };
 
 // For the signed-in dry run: /login?u=x signs in; /account needs it and the server's QA_GREETING, and shows a value
-// that changes every load (masked by the requirements) and the browser's date (fixed by the clock); /visit/42 is the
+// that changes every load (masked by the requirements), a line the server places by its own clock (hidden by the requirements, #557)
+// and the browser's date (fixed by the clock); /visit/42 is the
 // one visit there is; /broken answers 500 while BROKEN is set; /bump and /count are data the bug tests share.
 let count = 0;
 const html = (res, status, body) => { res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' }); res.end(body); };
@@ -40,6 +41,7 @@ const more = {
     if (!/\bsession=sam\b/.test(req.headers.cookie ?? '')) { res.writeHead(302, { location: '/login' }); return res.end(); }
     if (!process.env.QA_GREETING) return html(res, 500, page('Error', '<h1>Server error</h1>'));
     html(res, 200, page('Account', `<h1>${process.env.QA_GREETING}, Sam</h1><p class="now">Loaded ${process.hrtime.bigint()}</p>
+<div style="position:relative;height:60px"><hr class="now-line" style="position:absolute;margin:0;width:100%;top:${process.hrtime.bigint() % 60n}px"></div>
 <p>Today is <span id="d"></span></p><script>document.getElementById('d').textContent = new Date().toString();</script>`));
   },
   '/visit/42': (req, res) => html(res, 200, page('Visit', '<h1>Visit 42</h1>')),

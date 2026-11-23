@@ -159,12 +159,30 @@ test('optional layers: performance only when the repo has lighthouse, security o
   assert.match(rewrite.performance.why, /only rewrote screenshot baselines/);
 });
 
+// #557: hide: picks its selectors per page as mask: does; hidden() writes them into one stylesheet for stylePath.
+test('UI spec hide: a selector for every page or one page, one visibility:hidden rule each with its children; none means no stylePath', () => {
+  const src = readFileSync(new URL('../../plugins/qa-web/templates/qa-web-ui.spec.mjs', import.meta.url), 'utf8');
+  const from = src.indexOf('const forPage');
+  const body = src.slice(from, src.indexOf('\n}\n', src.indexOf('function hidden', from)) + 3).replace(/^const masks.*$/m, '');
+  const written = {};
+  const make = (hide) => new Function('qa', 'writeFileSync', `${body}; return { forPage, hidden };`)({ hide }, (f, t) => { written[f] = t; });
+  const hide = ['.ad', '/app .now-line, .clock', '/book .x'];
+  const { forPage, hidden } = make(hide);
+  assert.deepEqual(forPage(hide, '/app'), ['.ad', '.now-line, .clock']);
+  assert.deepEqual(forPage(undefined, '/app'), []);
+  const info = { outputPath: (n) => `/out/${n}` };
+  assert.deepEqual(hidden('/app', info), { stylePath: '/out/qa-web-hide.css' });
+  // One forgiving :is() rule per entry, children included: a selector the browser cannot read drops alone.
+  assert.equal(written['/out/qa-web-hide.css'], ':is(.ad), :is(.ad) * { visibility: hidden !important; }\n:is(.now-line, .clock), :is(.now-line, .clock) * { visibility: hidden !important; }\n');
+  assert.deepEqual(make(['/book .x']).hidden('/app', info), {}, 'no stylesheet for a page with nothing to hide');
+});
+
 // The UI spec runs only inside Playwright; its plain helpers (security look, site errors, Lighthouse's middle run) are
 // taken from the template and run here.
 function templateSecurity() {
   const src = readFileSync(new URL('../../plugins/qa-web/templates/qa-web-ui.spec.mjs', import.meta.url), 'utf8');
   const from = src.indexOf('const sessionLike');
-  const body = src.slice(from, src.indexOf('// Masks from the requirements', from));
+  const body = src.slice(from, src.indexOf('// The selectors of a mask', from));
   return new Function(`${body}; return { sessionLike, securityFindings, siteErrors, middleRun };`)();
 }
 

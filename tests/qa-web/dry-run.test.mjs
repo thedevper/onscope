@@ -220,9 +220,9 @@ test('dry run: an expected-to-fail test leaves its criterion failing, as a known
 });
 
 // The pilot's faults, end to end: signed-in pages, the server's environment through `env:` and the repo's own test
-// command, a page with an id, a mask and a fixed clock, a server error that makes the baselines provisional and a
+// command, a page with an id, a mask, a hidden moving line and a fixed clock, a server error that makes the baselines provisional and a
 // --rebaseline that clears them, bug tests in a run of their own, and one that depends on another's data.
-test('dry run: sign-in, environment, page values, masks and clock, provisional baselines, bug tests apart', { skip, timeout: 600_000 }, async () => {
+test('dry run: sign-in, environment, page values, masks, hide and clock, provisional baselines, bug tests apart', { skip, timeout: 600_000 }, async () => {
   const dir = sandbox();
   const env = { PORT: String(await freePort()) };
   const today = new Date().toLocaleDateString('sv-SE');
@@ -232,7 +232,7 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
     '---', 'qa-web: 1', 'pages: [/account, "/visit/{visit.id}", /broken]',
     'auth: qa/auth.setup.mjs', 'storage-state: qa/.auth/user.json', 'values: qa/values.json',
     'env: [QA_GREETING=Hello]', 'test: QA_TEST_CMD=yes node node_modules/@playwright/test/cli.js test',
-    'mask: ["/account .now"]', 'clock: 2026-01-15T09:00:00Z', '---',
+    'mask: ["/account .now"]', 'hide: ["/account .now-line"]', 'clock: 2026-01-15T09:00:00Z', '---',
     '## R1 Account', '- AC1.1 A signed-in visitor sees their account.', '- AC1.2 Visits keep their count.',
   ].join('\n'));
   writeFileSync(join(dir, 'qa', 'values.json'), JSON.stringify({ visit: { id: 42 } }));
@@ -297,7 +297,7 @@ test('dry run: sign-in, environment, page values, masks and clock, provisional b
   assert.match(report, new RegExp(`Screenshot baselines are per OS: this run compared ${process.platform}'s`));
 
   // The fault fixed: --rebaseline rewrites the baselines and they stop being provisional; the next run compares
-  // clean, with the changing number masked and the browser's date fixed.
+  // clean, with the changing number masked, the moving line hidden (#557) and the browser's date fixed.
   const re = qa(dir, env, 'run', '--rebaseline');
   assert.equal(re.code, 0, re.stderr);
   assert.equal(re.json.run.provisional, null);
