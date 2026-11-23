@@ -104,13 +104,23 @@ test('the role lens counts a finished task that never loaded its required role s
 
 // #491: a master whose folder is not the PR's repo ran code-review with "high <PR#>"; its bare `gh pr diff <n>` failed
 // ("not a git repository") or, inside another repo, read that repo's PR #n. The skill names the repo in every read and
-// skips code-review to the manual pass when the session's folder is not the target's repo.
-test('the review skill names the PR repo and skips code-review when the session folder is another repo', () => {
+// skips code-review to the manual pass when the session's folder is not the target's repo: even given a PR URL, which
+// it reads with `gh pr diff` (release notes v2.1.329), code-review greps callers and reads CLAUDE.md in this folder (#524).
+test('the review skill names the PR repo, sends a PR as its URL and skips code-review when the folder is another repo', () => {
   const text = read('skills/review/SKILL.md');
   assert.match(text, /`gh pr diff <n> -R <owner\/repo>`/);
   assert.match(text, /first run `gh repo view --json nameWithOwner -q \.nameWithOwner` in this session's folder/);
   assert.match(text, /`gh pr view <n> -R <owner\/repo>` for a PR\)/);
+  assert.match(text, /a PR as its URL \(`medium https:\/\/github\.com\/<owner\/repo>\/pull\/123`\)/);
   assert.match(text, /When it fails or prints another repo, [^\n]*`skipped: session folder is not <owner\/repo>`, and the manual pass runs/);
+});
+
+// #524: in both probe runs on Claude Code 2.1.330, native code-review marked a broken CLAUDE.md rule Nit, so step 4
+// reads the marks as hints and does not dismiss a rule Nit as taste.
+test('the review skill reads code-review marks as hints and acts on CLAUDE.md Nits', () => {
+  const step4 = read('skills/review/SKILL.md').split('## 4. Fix or card')[1].split('## 5.')[0];
+  assert.match(step4, /`code-review`'s marks\*\* \(Important, Pre-existing, Nit\) are hints/);
+  assert.match(step4, /a Nit that breaks a CLAUDE\.md rule is real: fix it in our own change, report it on another author's/);
 });
 
 // The 2026-11-22 tune: "the day after its date" read 6 of 105 reviews, and `git log -1` on tune-notes.md gives the
