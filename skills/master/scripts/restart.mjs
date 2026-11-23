@@ -51,7 +51,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // own start in a cmux workspace typed it (worker.mjs --open): the surface's shell runs it with its own environment,
 // through cmux's shim. `cmux` is the absolute cmux; `shellParent` whether a shell runs the master's claude (the
 // surface keeps that shell; without one it would close). The caller checks the surface holds it (surfaceHolds).
-export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old, cmux, shellParent = false } = {}) {
+// `surface` ({ surface, workspace }, surfaceOf) stands in for those ids when the master's env lacks them (#566).
+export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old, cmux, shellParent = false, surface } = {}) {
   const sid = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || '';
   if (!env.ONSCOPE_MASTER) return { error: 'this is not a master session' };
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown" };
@@ -78,22 +79,25 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old, cm
     return { error: err.message };
   }
   if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) {
-    if (!env.CMUX_SURFACE_ID || !env.CMUX_WORKSPACE_ID) return { error: `the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+    // Typed in the tab's own shell, so no env -u and no PATH: the short line the owner can type too (#566). Not in a
+    // tmux tab: its shell has the tmux server's env, which may hold another session's ids, so the long line stays.
     let text;
     try {
       const flags = [...modeFlags(argv), ...modelOf(argv)];
       noBackslash(flags); // cmux send reads a backslash as an escape; \n alone is Enter
       const typed = (r) => `cd ${quote(cwd)} && ${masterStartLine(file, flags, { resume: r })}`;
-      manual = typed(sid);
+      if (!env.TMUX) manual = typed(sid);
       text = `${resume ? manual : typed()}\\n`;
     } catch (err) {
       return { error: err.message };
     }
+    const ids = cmuxIds(env, surface);
+    if (!ids) return { error: `the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
     const end = endOld(old);
     if (!cmux) return { error: `cmux was not found on PATH; to restart it, quit it and type in its tab: ${manual}`, line: manual };
     if (!shellParent) return { error: `no shell runs this master's claude, so its cmux surface would close when it ends; to restart it, quit it and type in its tab: ${manual}`, line: manual };
     if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
-    return { manual, sid, cmux: { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID, script: CMUX_SCRIPT(end, old.pid), text } };
+    return { manual, sid, cmux: { ...ids, script: CMUX_SCRIPT(end, old.pid), text } };
   }
   const end = endOld(old);
   if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
@@ -250,8 +254,8 @@ export function carriedFlags(argv, { name, exists = () => false } = {}) {
 // has no respawn: a helper outside this session ends the old claude, then types the line into the surface's shell
 // with cmux send), or { error } with the manual line when there is one. tmux comes first: cmux's local-tmux runs tmux
 // inside a cmux surface. `name` and `exists` go to carriedFlags (exists defaults to a file in `cwd`). The caller still
-// checks that the pane or surface holds this claude.
-export function sessionRestart(env, proc, { cwd, tmuxNames = [], shellParent = false, cmux, name, exists = (p) => existsSync(resolve(cwd, p)) } = {}) {
+// checks that the pane or surface holds this claude. `surface` (surfaceOf) stands in for missing cmux ids, as in selfRespawn.
+export function sessionRestart(env, proc, { cwd, tmuxNames = [], shellParent = false, cmux, name, surface, exists = (p) => existsSync(resolve(cwd, p)) } = {}) {
   if (env.ONSCOPE_MASTER) return { error: 'this is the master; it restarts with --self (master skill)' };
   const sid = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || '';
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown, so it cannot be resumed; type /exit, then claude --continue in its folder" };
@@ -284,26 +288,59 @@ export function sessionRestart(env, proc, { cwd, tmuxNames = [], shellParent = f
       return { error: `${err.message}; ${manual}` };
     }
   }
-  if (env.CMUX_SURFACE_ID && env.CMUX_WORKSPACE_ID) {
+  const ids = cmuxIds(env, surface);
+  if (ids) {
     if (!cmux) return { error: `cmux was not found on PATH; ${manual}` };
     if (!shellParent) return { error: `no shell runs this claude, so its cmux surface would close when it ends; ${manual}` };
     // A bare claude: the surface's own shell runs it as the owner's typing did, through cmux's shim and its hooks.
     // cmux send reads \n as Enter; the line holds no other backslash (noBackslash above).
     const text = `cd ${quote(cwd)} && ${start}\\n`;
-    return { manual, cmux: { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID, script: CMUX_SCRIPT(end, proc.pid), text } };
+    return { manual, cmux: { ...ids, script: CMUX_SCRIPT(end, proc.pid), text } };
   }
   return { error: `this session is in neither tmux nor cmux; ${manual}` };
 }
 
-// Whether cmux surface `surface` runs process `pid` (this session's claude): in `top`, the output of
-// `cmux --id-format uuids top --workspace <its id> --processes --format tsv` (rows: cpu, memory, count, kind, id,
-// parent, title), the process rows from that pid up lead to that surface. A CMUX_SURFACE_ID that leaked in from
-// another surface leads elsewhere. Not cmux tree's tty: it is null for most terminals (cmux 0.65, 2026-11-22).
-export function surfaceHolds(top, surface, pid) {
-  const parent = new Map(String(top ?? '').split('\n').map((l) => l.split('\t')).filter((c) => c[3] === 'process').map((c) => [c[4], c[5]]));
+// Whether cmux surface `surface` runs process `pid` (this session's claude): surfaceOf over the same `top` finds that
+// surface. A CMUX_SURFACE_ID that leaked in from another surface leads elsewhere. Not cmux tree's tty: it is null for
+// most terminals (cmux 0.65, 2026-11-22).
+export function surfaceHolds(top, surface, pid, workspace) {
+  const at = surfaceOf(top, pid);
+  const same = (a, b) => String(a).toUpperCase() === String(b).toUpperCase();
+  return Boolean(at) && same(at.surface, surface) && (workspace === undefined || same(at.workspace, workspace));
+}
+
+// The surface and workspace of a session in cmux: its CMUX_* ids, else `surface` (surfaceOf), else undefined.
+const cmuxIds = (env, surface) => (env.CMUX_SURFACE_ID && env.CMUX_WORKSPACE_ID ? { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID } : surface);
+
+// The cmux surface that runs process `pid`, with its workspace ({ surface, workspace }), from `top`, the output of
+// `cmux --id-format uuids top --all --processes --format tsv` (rows: cpu, memory, count, kind, id, parent, title), for
+// a session whose env has no CMUX_SURFACE_ID or CMUX_WORKSPACE_ID (#566: a master opened in cmux had neither). A
+// process row's parent is a pid, a surface or an agent tag, and one process may be listed under a tag and its surface,
+// so every parent is kept and a surface parent wins. Undefined when no surface, or no workspace above it, is found.
+export function surfaceOf(top, pid) {
+  const rows = String(top ?? '').split('\n').map((l) => l.split('\t')).filter((c) => c.length >= 6);
+  const up = new Map();
+  for (const c of rows) {
+    const key = `${c[3]}:${c[4].toUpperCase()}`;
+    up.set(key, [...(up.get(key) ?? []), c[5]]);
+  }
+  const surfaceIds = new Set(rows.filter((c) => c[3] === 'surface').map((c) => c[4].toUpperCase()));
   let at = String(pid);
-  for (let hop = 0; hop < 16 && parent.has(at); hop++) at = parent.get(at);
-  return at !== String(pid) && at.toUpperCase() === String(surface).toUpperCase();
+  for (let hop = 0; hop < 16; hop++) {
+    const parents = up.get(`process:${at}`) ?? [];
+    const surface = parents.find((p) => surfaceIds.has(p.toUpperCase()));
+    if (surface) {
+      const pane = up.get(`surface:${surface.toUpperCase()}`)?.[0];
+      const workspace = pane && up.get(`pane:${pane.toUpperCase()}`)?.[0];
+      // The surface row's own spelling of its id, as cmux send is given it.
+      const id = rows.find((c) => c[3] === 'surface' && c[4].toUpperCase() === surface.toUpperCase())[4];
+      return workspace && up.has(`workspace:${workspace.toUpperCase()}`) ? { surface: id, workspace } : undefined;
+    }
+    const next = parents.find((p) => up.has(`process:${p}`));
+    if (!next) return undefined;
+    at = next;
+  }
+  return undefined;
 }
 
 // A folder as respawn-pane's -c takes it: tmux expands formats there, so `#(cmd)` in a folder name (a cloned repo's
@@ -339,13 +376,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   };
   let cmux;
   try {
-    cmux = process.env.CMUX_SURFACE_ID ? which('cmux', { path: process.env.PATH ?? '' }) : undefined;
+    // Also with only cmux's socket, or its app's bundle id (inherited from the cmux app), set: a master opened in cmux may lack its ids (#566).
+    cmux = process.env.CMUX_SURFACE_ID || process.env.CMUX_SOCKET_PATH || process.env.__CFBundleIdentifier === 'com.cmuxterm.app' ? which('cmux', { path: process.env.PATH ?? '' }) : undefined;
   } catch {}
+  // Every surface's processes, read once: the lookup and the check walk the same listing.
+  let listing;
+  const top = () => (listing ??= spawnSync(cmux, ['--id-format', 'uuids', 'top', '--all', '--processes', '--format', 'tsv'], { encoding: 'utf8', timeout: 10000 }));
+  // Why the listing could not be read, when it was read and failed; else ''.
+  const topFailed = () => (listing && listing.status !== 0 ? ` (cmux top failed: ${(listing.stderr || listing.error?.message || `exit ${listing.status}`).trim().split('\n')[0]})` : '');
+  // A "neither tmux nor cmux" refusal names a failed lookup, which is not the same as no cmux (#566).
+  const because = (error) => String(error).replace('in neither tmux nor cmux', (m) => m + topFailed());
+  // No ids in the env (#566): the surface that runs claude `proc`, from cmux. Its own check below then holds by construction.
+  const lookup = (proc) => (cmux && proc && !process.env.TMUX && !cmuxIds(process.env) ? surfaceOf(top().stdout, proc.pid) : undefined);
   // Whether cmux surface `c.surface` runs claude `pid`; else the reason it does not, for the skipped line.
   const surfaceRefusal = (c, pid) => {
-    const top = spawnSync(cmux, ['--id-format', 'uuids', 'top', '--workspace', c.workspace, '--processes', '--format', 'tsv'], { encoding: 'utf8', timeout: 10000 });
-    if (surfaceHolds(top.stdout, c.surface, pid)) return '';
-    return top.status === 0 ? ' (its CMUX_SURFACE_ID came from elsewhere)' : ` (cmux top failed: ${(top.stderr || top.error?.message || '').trim().split('\n')[0]})`;
+    if (surfaceHolds(top().stdout, c.surface, pid, c.workspace)) return '';
+    return topFailed() || (cmuxIds(process.env) ? ' (its CMUX_SURFACE_ID or CMUX_WORKSPACE_ID came from elsewhere)' : ' (cmux no longer lists it there)');
   };
   // The helper in its own process group, so it outlives the claude it ends.
   const helper = (c) => ['-c', c.script, 'sh', cmux, c.workspace, c.surface, c.text];
@@ -361,9 +407,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const rec = proc ? liveSessions().find((s) => s.pid === proc.pid) : undefined;
     const name = rec?.name;
     const env = /^[0-9A-Fa-f-]{36}$/.test(rec?.sessionId ?? '') ? { ...process.env, CLAUDE_CODE_SESSION_ID: rec.sessionId } : process.env;
-    const r = sessionRestart(env, proc, { cwd, tmuxNames: names, shellParent, cmux, name: typeof name === 'string' && name ? name : undefined });
+    const r = sessionRestart(env, proc, { cwd, tmuxNames: names, shellParent, cmux, surface: lookup(proc), name: typeof name === 'string' && name ? name : undefined });
     if (r.error) {
-      say(`skipped: ${r.error}`);
+      say(`skipped: ${because(r.error)}`);
       process.exit(1);
     }
     const going = o['dry-run'] ? 'would run' : 'restarting; this turn ends here:';
@@ -395,10 +441,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   }
   const fresh = !o['resume-same'];
   const master = masterProcess();
-  const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master, cmux, shellParent: Boolean(cmux) && shellRuns(master) });
+  const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master, cmux, shellParent: Boolean(cmux) && shellRuns(master), surface: lookup(master) });
   const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
   if (r.error || h.error) {
-    process.stdout.write(`${MASTER_NAME}: skipped: ${r.error || h.error}\n`);
+    process.stdout.write(`${MASTER_NAME}: skipped: ${r.error ? because(r.error) : h.error}\n`);
     process.exit(1);
   }
   if (r.cmux) {

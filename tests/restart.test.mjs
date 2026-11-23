@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { carriedFlags, endOld, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds } from '../skills/master/scripts/restart.mjs';
+import { carriedFlags, endOld, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf } from '../skills/master/scripts/restart.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -71,8 +71,10 @@ test('the master does not restart itself outside tmux and cmux, outside a master
   const cases = [
     [{ ONSCOPE_MASTER: '' }, /not a master session/],
     // The line typed by hand carries no handoff, so it resumes the same id even where tmux would start a fresh one.
-    [{ TMUX: '' }, new RegExp(`^the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID .*/claude bin/claude' .* --resume '${SID}' --name onscope-master$`)],
-    [{ TMUX_PANE: 'a:0' }, /in neither tmux nor cmux/],
+    // Short (#566): typed in the tab's own shell, so no env -u and no PATH; it resumes the same id.
+    [{ TMUX: '' }, new RegExp(`^the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: cd '/work/proj' && claude [^=]* --resume '${SID}' --name onscope-master$`)],
+    // A tmux tab whose pane is unusable keeps the long line: its shell has the tmux server's env.
+    [{ TMUX_PANE: 'a:0' }, /in neither tmux nor cmux; to restart it, quit it and type in its tab: env -u CLAUDE_CODE_SESSION_ID /],
     // A bare claude would come from the tmux server's PATH, and no folder would resume in the pane's own.
     [{ PATH: '/usr/bin:/bin' }, /^ต้องติดตั้ง claude \(https:\/\/code\.claude\.com\/docs\/en\/setup\)$/],
     [{ ONSCOPE_CWD: 'proj' }, /records no absolute folder/],
@@ -330,7 +332,7 @@ test('a session refuses, with the line to type when it has one, outside tmux and
 
 test('a cmux surface holds this session only when its process rows lead from the claude up to that surface', () => {
   // As cmux --id-format uuids top --processes --format tsv prints it (cmux 0.65): cpu, memory, count, kind, id, parent, title.
-  const top = ['0.0\t1\t3\tworkspace\tWS-1\tWIN\tx', `0.0\t1\t3\tsurface\t${SURF}\tPANE\t~/w - fish`, `0.0\t1\t1\tprocess\t27156\t${SURF.toLowerCase()}\tfish`, '0.0\t1\t1\tprocess\t39238\t27156\tclaude', '0.0\t1\t1\tprocess\t39523\t39238\tnode', '0.0\t1\t1\tsurface\tOTHER\tPANE\ty', '0.0\t1\t1\tprocess\t500\tOTHER\tzsh', '0.0\t1\t1\tprocess\t501\t500\tclaude'].join('\n');
+  const top = ['0.0\t1\t3\tworkspace\tWS-1\tWIN\tx', '0.0\t1\t3\tpane\tPANE\tWS-1\t', `0.0\t1\t3\tsurface\t${SURF}\tPANE\t~/w - fish`, `0.0\t1\t1\tprocess\t27156\t${SURF.toLowerCase()}\tfish`, '0.0\t1\t1\tprocess\t39238\t27156\tclaude', '0.0\t1\t1\tprocess\t39523\t39238\tnode', '0.0\t1\t1\tsurface\tOTHER\tPANE\ty', '0.0\t1\t1\tprocess\t500\tOTHER\tzsh', '0.0\t1\t1\tprocess\t501\t500\tclaude'].join('\n');
   assert.equal(surfaceHolds(top, SURF, 39238), true, 'its claude, under the surface\'s shell');
   assert.equal(surfaceHolds(top, SURF, 501), false, 'a claude of another surface');
   assert.equal(surfaceHolds(top, SURF, 777), false, 'a process cmux does not list');
@@ -403,10 +405,54 @@ test('in a cmux surface the master is restarted by a helper that ends it, then t
   assert.match(selfRespawn(masterEnv({ ...CMUX_MASTER, CMUX_WORKSPACE_ID: '' }), argv, [], { old: OLD, cmux: '/opt/cmux', shellParent: true }).error, /^the master is in neither tmux nor cmux/);
 });
 
+// cmux --id-format uuids top --all --processes --format tsv, as cmux 0.65 printed it on 2026-11-23 (made-up ids): a
+// process row's parent is a pid, a surface, or an agent tag, and the same process may be listed under a tag and a surface.
+const TOP_ALL = [
+  '2.5\t1\t15\twindow\tWIN\ttotal\t',
+  '0.4\t1\t10\tworkspace\tWS-1\tWIN\tonscope master',
+  '0.4\t1\t4\ttag\tWS-1:tag:claude_code\tWS-1\tIdle',
+  '0.3\t1\t1\tprocess\t39238\tWS-1:tag:claude_code\t2.1.330',
+  '0.4\t1\t10\tpane\tPANE-1\tWS-1\t',
+  `0.4\t1\t9\tsurface\t${SURF}\tPANE-1\t~/w - fish`,
+  `0.0\t1\t1\tprocess\t27156\t${SURF.toLowerCase()}\tfish`,
+  '0.3\t1\t1\tprocess\t39238\t27156\t2.1.330',
+  '0.0\t1\t1\tprocess\t39523\t39238\tnode',
+  '0.0\t1\t2\tworkspace\tWS-2\tWIN\tother',
+  '0.0\t1\t2\tpane\tPANE-2\tWS-2\t',
+  '0.0\t1\t2\tsurface\tOTHER\tPANE-2\ty',
+  '0.0\t1\t1\tprocess\t500\tOTHER\tzsh',
+  '0.0\t1\t1\tprocess\t501\t500\tclaude',
+].join('\n');
+
+test('without CMUX ids the master\'s surface and workspace are found from cmux top --all by its claude\'s pid (#566)', () => {
+  assert.deepEqual(surfaceOf(TOP_ALL, 39238), { surface: SURF, workspace: 'WS-1' }, 'past the tag row, up to its surface, spelt as its own row spells it');
+  assert.deepEqual(surfaceOf(TOP_ALL, 501), { surface: 'OTHER', workspace: 'WS-2' });
+  assert.equal(surfaceOf(TOP_ALL, 777), undefined, 'a process cmux does not list');
+  assert.equal(surfaceOf('', 39238), undefined, 'cmux top failed');
+  assert.equal(surfaceOf(TOP_ALL.replace('\tPANE-1\t~/w', '\tNOPANE\t~/w'), 39238), undefined, 'a surface with no workspace above it');
+  // The surface found stands in for the missing ids.
+  const env = masterEnv({ ...CMUX_MASTER, CMUX_WORKSPACE_ID: '', CMUX_SURFACE_ID: '' });
+  const r = selfRespawn(env, ['claude'], [], { old: OLD, cmux: '/opt/cmux', shellParent: true, surface: surfaceOf(TOP_ALL, 39238) });
+  assert.equal(r.error, undefined);
+  assert.deepEqual({ surface: r.cmux.surface, workspace: r.cmux.workspace }, { surface: SURF, workspace: 'WS-1' });
+  // A surface found in another workspace than the one named does not hold it.
+  assert.equal(surfaceHolds(TOP_ALL, SURF, 39238, 'WS-1'), true);
+  assert.equal(surfaceHolds(TOP_ALL, SURF, 39238, 'WS-2'), false, 'a CMUX_WORKSPACE_ID from elsewhere');
+  // Ids set in the env win over a lookup.
+  assert.equal(selfRespawn(masterEnv(CMUX_MASTER), ['claude'], [], { old: OLD, cmux: '/opt/cmux', shellParent: true, surface: { surface: 'OTHER', workspace: 'WS-2' } }).cmux.surface, SURF);
+  // Not found: a short line, typed in the tab's own shell (no env -u, no PATH).
+  const none = selfRespawn(env, ['claude'], [], { old: OLD, cmux: '/opt/cmux', shellParent: true });
+  assert.match(none.error, /^the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: cd '\/work\/proj' && claude /);
+  assert.ok(!/env -u|PATH=/.test(none.error) && none.error.length < 600, none.error);
+  // Any other session (--session) takes the found surface the same way.
+  const s = sessionRestart(sessionEnv({ TMUX: '', TMUX_PANE: '' }), PROC, { ...SEEN, cwd: '/w', cmux: '/opt/cmux', shellParent: true, surface: surfaceOf(TOP_ALL, 501) });
+  assert.deepEqual({ surface: s.cmux.surface, workspace: s.cmux.workspace }, { surface: 'OTHER', workspace: 'WS-2' });
+});
+
 test('restart.mjs --self in a cmux surface ends the master and types its line there, and refuses a surface that does not run it', () => {
   const dir = tempDir();
   // A fake cmux: top lists this run's claude (restart.mjs's parent) under the surface, unless FAKE_OTHER; send records its arguments.
-  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nif [ "$3" = top ]; then c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nif [ "$3" = top ]; then [ "$4" = --all ] || exit 2; [ -n "$FAKE_FAIL" ] && { echo 'socket gone' >&2; exit 1; }; c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tworkspace\\tWS-1\\tWIN\\tw\\n0\\t1\\t1\\tpane\\tP\\tWS-1\\t\\n0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
   chmodSync(join(dir, 'cmux'), 0o755);
   const env = { ...masterEnv(CMUX_MASTER), HOME: dir, PATH: `${dir}:${CLAUDE_DIR}:/usr/bin:/bin` };
   // As in a cmux surface, a shell runs the master's claude: sh, kept by the command after it, starts bash, which becomes it.
@@ -421,9 +467,20 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   const dry = inShell(['--self', '--resume-same', '--dry-run']);
   assert.equal(dry.code, 0, dry.stdout);
   assert.match(dry.stdout, /^onscope-master: would run \/bin\/sh '-c' /);
+  // No CMUX ids in the master's env (#566): its surface is found from cmux top --all by its claude's pid.
+  const found = inShell(['--self', '--resume-same', '--dry-run'], { CMUX_SURFACE_ID: '', CMUX_WORKSPACE_ID: '', CMUX_SOCKET_PATH: '/tmp/cmux-test.sock' });
+  assert.equal(found.code, 0, found.stdout);
+  assert.match(found.stdout, new RegExp(`^onscope-master: would run /bin/sh '-c' .* 'WS-1' '${SURF}' 'cd `));
+  const lost = inShell(['--self', '--resume-same', '--dry-run'], { CMUX_SURFACE_ID: '', CMUX_WORKSPACE_ID: '', CMUX_SOCKET_PATH: '/tmp/cmux-test.sock', FAKE_OTHER: '1' });
+  assert.equal(lost.code, 1);
+  assert.match(lost.stdout, /^onscope-master: skipped: the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: cd '\/work\/proj' && claude /);
+  // cmux top fails: the refusal says so, not only "neither tmux nor cmux".
+  const failed = inShell(['--self', '--resume-same', '--dry-run'], { CMUX_SURFACE_ID: '', CMUX_WORKSPACE_ID: '', CMUX_SOCKET_PATH: '/tmp/cmux-test.sock', FAKE_FAIL: '1' });
+  assert.equal(failed.code, 1);
+  assert.match(failed.stdout, /^onscope-master: skipped: the master is in neither tmux nor cmux \(cmux top failed: socket gone\); to restart it, quit it and type in its tab: cd /);
   const other = inShell(['--self', '--resume-same'], { FAKE_OTHER: '1' });
   assert.equal(other.code, 1);
-  assert.match(other.stdout, /^onscope-master: skipped: cmux surface .* does not run this master \(its CMUX_SURFACE_ID came from elsewhere\); to restart it, quit it and type in its tab: cd /);
+  assert.match(other.stdout, /^onscope-master: skipped: cmux surface .* does not run this master \(its CMUX_SURFACE_ID or CMUX_WORKSPACE_ID came from elsewhere\); to restart it, quit it and type in its tab: cd /);
   assert.ok(!existsSync(join(dir, 'args')), 'nothing was sent');
   // The master's claude stays on after restart.mjs ends, as a live master does: the helper ends it, then types the line.
   const r = inShell(['--self', '--resume-same'], {}, { idle: true });
