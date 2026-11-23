@@ -35,12 +35,12 @@ test('the sample requirements file reads clean: ids, struck criteria skipped, a 
 
 test('the example in formats.md is itself a valid requirements file and a valid bug report', () => {
   const blocks = [...readFileSync(join(PLUGIN, 'formats.md'), 'utf8').matchAll(/```markdown\n([\s\S]*?)```/g)].map((m) => m[1]);
-  assert.equal(blocks.length, 2);
+  assert.equal(blocks.length, 3); // the requirements file, the feature map (feature-map.test.mjs), the bug report
   const req = parseRequirements(blocks[0].replace('- AC2.1 …', '- AC2.1 A visitor signs in.'));
   assert.deepEqual(req.problems, []);
   assert.equal(req.data.meta.start, 'npm run dev');
   assert.deepEqual(req.data.matrix.cells.map((c) => `${c.id} ${c.allowed}`), ['P1/admin true', 'P1/staff false', 'P1/patient false', 'P2/admin true', 'P2/staff true', 'P2/patient false']);
-  assert.deepEqual(parseBug(blocks[1]).problems, []);
+  assert.deepEqual(parseBug(blocks[2]).problems, []);
 });
 
 test('requirements problems are plain sentences: version, numbering, duplicates, empty requirement, bad page and url', () => {

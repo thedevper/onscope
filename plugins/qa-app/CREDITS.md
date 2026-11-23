@@ -18,6 +18,7 @@ the explorer, the judge, the reviewer, the bug format and `scripts/lib/formats.m
 | [maestro-skill](https://github.com/eagleisbatman/maestro-skill) | eagleisbatman | MIT | the per-framework selector idea (listed in recommend.json, not bundled) |
 | [Maestro docs](https://docs.maestro.dev) | mobile.dev | Apache-2.0, ideas only | baselines from `takeScreenshot`, JUnit reports, tags, analytics off |
 | [Apple accessibility docs](https://developer.apple.com/documentation/accessibility/performing-accessibility-audits-for-your-app) | Apple | ideas only | the 44×44 point target, and where the in-app audits belong |
+| [pstack](https://github.com/cursor/plugins/tree/main/pstack) (cursor/plugins) | Lauren Tan | MIT, ideas only | a feature map in the app's repo, read before testing and kept true by whoever walks it; a path that no longer reaches its feature reported as a finding of its own |
 
 ## Used, not bundled
 The Maestro CLI (Apache-2.0, mobile.dev), agent-device (MIT, Callstack) and Xcode's `simctl` (Apple) are used from

@@ -54,3 +54,11 @@ or any line whose tool's major version has changed since, before relying on it.
   https://developer.apple.com/documentation/accessibility/performing-accessibility-audits-for-your-app
 - **[R-a11y-2]** A tap target is at least 44×44 points on iOS. —
   https://developer.apple.com/design/human-interface-guidelines/accessibility
+
+## Feature map (read 2026-11-23)
+- **[R-pstack-1]** pstack's verification map keeps, in the app's repo, one entry per feature with how a user gets to
+  it, its preconditions and its traps, read before driving the app and updated by whoever finds it wrong; an
+  unreachable path is reported with the step tried, never passed by another way. Ideas only, in our own words: we
+  keep navigation alone (no expected results), and a lost path is a finding of its own. —
+  https://github.com/cursor/plugins/tree/main/pstack/skills/create-verification-skill (2026-07-30); talk: Lauren
+  Tan, "All Code Is Slop (Except Mine)", AI Engineer Code Summit, November 2026

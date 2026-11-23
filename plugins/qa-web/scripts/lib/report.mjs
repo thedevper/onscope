@@ -2,6 +2,7 @@
 // the review notes. The comment reports; it never blocks a merge.
 import { existsSync, readdirSync } from 'node:fs';
 import { relative } from 'node:path';
+import { mapSection } from './feature-map.mjs';
 import { SEVERITY } from './formats.mjs';
 
 const LAYERS = ['regression', 'screenshot', 'accessibility', 'layout', 'errors', 'performance', 'security', 'bugs'];
@@ -152,6 +153,7 @@ function answered(run) {
 // snapshots: the OSes with baselines (platforms()); bugs: [{ file, meta, sections }]; review and explore: the
 // reviewer's and the explorer's notes, markdown or ''; history: the lines of .qa-web/history.jsonl, this run last;
 // proposed: the explorer's proposed acceptance criteria (.qa-web/proposed.md), markdown or ''.
+// map: the feature map's broken entries [{ name, broken }] and the problems in the file (featureMap() in qa.mjs).
 // changed: the bug report files changed on this branch or in the working tree (absolute paths); blob: the address a
 // repo path is linked under (https://github.com/<owner>/<repo>/blob/<sha>/), or null.
 // Returns { body, attach, missing, full?, warnings }: attach lists the image files the body references, for `gh pr
@@ -188,7 +190,7 @@ const fits = (r, limit) => r.body.length + ATTACH_LINK * r.attach.length <= limi
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 // The comment's text. brief: the open bugs neither new this run nor changed are one line each, with no pictures.
-function build({ run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true, history = [], proposed = '', changed = [], blob = null }, brief) {
+function build({ map = { broken: [], problems: [] }, run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true, history = [], proposed = '', changed = [], blob = null }, brief) {
   const attach = [];
   const missing = []; // named, but not on disk: gh would refuse the whole comment over one missing --attach file
   const img = (path, alt) => {
@@ -266,6 +268,9 @@ function build({ run, tests, criteria, bugs, review, explore, root, snapshots = 
       if (diff) out.push(`  ${img(diff.path, `${t.title} (${t.project})`)}`);
     }
   }
+
+  const mapLines = mapSection(map, 'site');
+  if (mapLines.length) out.push('', ...mapLines);
 
   if (known.length) {
     out.push('', '### Known bugs (expected to fail)', '', 'Each test is marked expected-to-fail, so the criteria it names count as failing, not passed. Once the code passes, remove the mark; change nothing else in the test.', '');

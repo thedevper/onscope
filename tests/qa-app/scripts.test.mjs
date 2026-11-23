@@ -308,3 +308,26 @@ test('a bug marked fixed whose flow fails again is a regression: it fails the ru
   qa(['report', '--pr', '7']);
   assert.match(readFileSync(join(dir, '.qa-app', 'comment.md'), 'utf8'), /\*\*Regressed:\*\* bugs marked fixed whose flow fails again: BUG-1\./);
 });
+
+test("feature-map.mjs is qa-web's, byte for byte: both roles read and write the same qa/feature-map.md", () => {
+  assert.equal(readFileSync(join(PLUGIN, 'scripts', 'lib', 'feature-map.mjs'), 'utf8'), readFileSync(join(ROOT, 'plugins', 'qa-web', 'scripts', 'lib', 'feature-map.mjs'), 'utf8'), 'copy plugins/qa-web/scripts/lib/feature-map.mjs over it');
+});
+
+test('map: no map is no problem, a screen entry is checked against the requirements, and report carries a broken entry', () => {
+  const { dir, qa } = repo();
+  const none = qa(['map']);
+  assert.equal(none.status, 0);
+  assert.deepEqual(none.json.unmapped, ['AC1.1', 'AC1.2', 'AC1.3', 'P1/staff', 'P1/patient']);
+  const map = (checks) => `---\nqa-feature-map: 1\n---\n\n## Book an appointment\n- on: app\n- checks: [${checks}]\n- where: Home\n- reach: Launch the app fresh; the home screen lists the slots.\n- walked: 2026-11-01\n- broken: 2026-11-02 the Book tab is gone\n`;
+  writeFileSync(join(dir, 'qa', 'feature-map.md'), map('AC1.1, AC1.9'));
+  const bad = qa(['map']);
+  assert.equal(bad.status, 1);
+  assert.match(bad.json.problems.join(), /AC1\.9 is not in the requirements file/);
+  writeFileSync(join(dir, 'qa', 'feature-map.md'), map('AC1.1, AC1.2'));
+  const ok = qa(['map']);
+  assert.equal(ok.status, 0, JSON.stringify(ok.json.problems));
+  assert.deepEqual(ok.json.unmapped, ['AC1.3', 'P1/staff', 'P1/patient']);
+  qa(['run', '--pr', '7']);
+  qa(['report', '--pr', '7']);
+  assert.match(readFileSync(join(dir, '.qa-app', 'comment.md'), 'utf8'), /### Feature map\n\n.*not app bugs by themselves\.\n\n- \*\*Book an appointment\*\*: 2026-11-02 the Book tab is gone\n/);
+});

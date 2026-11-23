@@ -115,6 +115,59 @@ tags: [kept]
 - **`config.yaml`** in `qa/app/` (Maestro's workspace file) is never run as a flow; files named
   `*.qa-app-record.yaml` are qa-app's own and never committed.
 
+## Feature map: `qa/feature-map.md`
+
+Where each feature lives and how a tester gets there, kept between runs so an explorer or a judge follows a known
+path instead of finding it again. **Navigation only:** what a feature must do stays in the requirements file, and
+no entry names the code. qa-web and qa-app read and write the same file; a feature on both the site and the app has
+an entry for each, told apart by `on`. `qa.mjs map` checks it against this page and the requirements file.
+
+```markdown
+---
+qa-feature-map: 1              # format version, required
+---
+
+# Feature map
+
+## Book an appointment
+- on: site
+- checks: [AC1.1, AC1.2, AC1.3]
+- where: /book
+- reach: Open / signed out, press "Book a visit" in the header.
+- needs: nothing
+- walked: 2026-11-23
+
+## Cancel any booking (staff)
+- on: site
+- checks: [P1/staff, P1/patient]
+- where: /admin/bookings/{booking.id}
+- reach: Sign in as the staff account, open Bookings in the side menu, press the first row.
+- needs: the staff and patient accounts (QA notes); a booking the test makes itself
+- walked: 2026-11-20
+- broken: 2026-11-23 Bookings is no longer in the side menu; the page still opens by its address
+```
+
+- **An entry** is a `## <feature name>` heading (unique in the file), then `- key: value` lines. No numbers, so
+  explorers side by side never take the same id.
+- **`on`** (required): `site` for an entry qa-web walks, `app` for one qa-app walks. Each tool reads, lists and
+  reports only its own entries.
+- **`checks`**: the criteria and role cells it reaches (`[AC1.2, P1/staff]`, or `a11y`), each one in the
+  requirements file. `qa.mjs map` lists under `unmapped` the checks no entry names yet.
+- **`where`** (required): the page's address pattern (`/customers/{customer.id}`) or the screen's name as a person
+  sees it (`Booking details`), never a source file or folder.
+- **`reach`** (required): the steps from a fresh start (signed out, or a fresh launch), a deep link or a route, on
+  one line. Every line of an entry is a `- key: value` line.
+- **`needs`**: the role, the seed record or id, the flag or setting it takes. Accounts by their name in `## QA
+  notes`; never a password or secret.
+- **`walked`** (required): the date someone last reached the feature by these steps. An entry not walked in 30
+  days is listed under `stale`: the next explorer walks it first.
+- **`broken`** (only while it is): the date and what no longer works. A walk that cannot reach the feature by the
+  entry's steps is a finding of its own (the site or app moved, or broke on the way), reported in the comment's
+  "Feature map" section, not a bug report unless a criterion breaks. Whoever finds the new way rewrites `reach`,
+  sets `walked` and removes `broken`.
+- A run that could not reach a feature at all says so in its explore notes' `## Not tested` list as
+  `- not reached: <feature or criterion>: <why>`, so missed checks from a lost path can be counted.
+
 ## Bug report: `qa/bugs/BUG-<n>-<slug>.md`
 
 ```markdown

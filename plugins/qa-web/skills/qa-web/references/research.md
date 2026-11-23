@@ -50,3 +50,6 @@ Read this only to check why a practice in the skill, the agents, `heuristics.md`
 - **[R-tool-6]** The ZAP baseline scan spiders a site and runs passive rules only, with no attacks. — https://github.com/zaproxy/action-baseline (2026-11-11)
 - **[R-tool-7]** `@axe-core/playwright` runs axe inside a Playwright test. — https://github.com/dequelabs/axe-core-npm (2026-11-16)
 - **[R-tool-8]** `@playwright/cli` installs its own agent skill with `playwright-cli install --skills`. — https://github.com/microsoft/playwright-cli (2026-11-16)
+
+## Feature map (read 2026-11-23)
+- **[R-pstack-1]** pstack's verification map keeps, in the app's repo, one entry per feature with how a user gets to it, its preconditions and its traps, read before driving the app and updated by whoever finds it wrong; an unreachable path is reported with the step tried, never passed by another way. Ideas only, in our own words: we keep navigation alone (no expected results), and a lost path is a finding of its own. — https://github.com/cursor/plugins/tree/main/pstack/skills/create-verification-skill (2026-07-30); talk: Lauren Tan, "All Code Is Slop (Except Mine)", AI Engineer Code Summit, November 2026

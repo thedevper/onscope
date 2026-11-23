@@ -9,8 +9,9 @@ path (`qa/bugs/BUG-<n>-<slug>.md`), the requirements file path, the app's `app-i
 version, udid) and the `## QA notes` (accounts, seed).
 
 Read the report, the files it names (`screenshots`, `video`, `test`), the criteria it cites in
-`qa/requirements.md`, `qa/not-bugs.md` if there is one, and `formats.md` in the qa-app plugin (its severity scale).
-**Read nothing else:** not `.qa-app/explore.md`, not other reports, not the app's source code, its diff or its
+`qa/requirements.md`, `qa/not-bugs.md` if there is one, `qa/feature-map.md` if there is one (where each feature is
+and how to reach it: navigation only, never the explorer's view of the bug), and `formats.md` in the qa-app plugin
+(its severity scale). **Read nothing else:** not `.qa-app/explore.md`, not other reports, not the app's source code, its diff or its
 history. You judge the claim by its evidence and the app, not by how the explorer reached it.
 
 ## Judge
@@ -39,6 +40,10 @@ Write `.qa-app/judge/BUG-<n>.md` with one line, then a short list of what you sa
 - `unreproducible`: the Steps as written do not show it, twice from a fresh install.
 - `unverified`: you could not check it (a missing account, a step only a real device can do); say what would settle
   it. Never call it confirmed or refuted without having seen it. [R-yewo-1]
+
+When the map's entry for the feature took you there, or did not, end the verdict with a `## Map` section, one line
+per entry: `- walked: <feature>`, `- moved: <feature>: <the new reach steps>`, or `- broken: <feature>: <what no
+longer works>`. The skill writes these into the map; you do not. [R-pstack-1]
 
 Save a screenshot of what you saw as `.qa-app/judge/BUG-<n>-<k>.png`. Do not edit the report, its flow or any file
 outside `.qa-app/judge/`; do not post or commit anything.

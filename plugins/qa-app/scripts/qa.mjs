@@ -2,6 +2,8 @@
 // qa-app's mechanical steps. Run from the app's repo root (or pass --root):
 //   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each one's flow
+//   qa.mjs map                                       check the feature map (qa/feature-map.md); list its stale and broken
+//                                                    entries and the checks no entry names
 //   qa.mjs doctor                                    which tools are there, and what to install for each one missing
 //   qa.mjs run [--pr N] [--accept-ui]                build, install and run the Maestro suite on the pinned simulator,
 //                                                    then the bug flows; writes missing screenshot baselines first
@@ -15,6 +17,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readF
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { loadFeatureMap, mapSection } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
 import { a11yFindings, bugId, parseFlow, parseJunit, pickDevice, recordCopy, replayed } from './lib/app.mjs';
 
@@ -40,8 +43,9 @@ const ENV = { ...process.env, MAESTRO_CLI_NO_ANALYTICS: '1', MAESTRO_CLI_ANALYSI
 const sh = (cmd, args, o = {}) => spawnSync(cmd, args, { cwd: root, env: ENV, encoding: 'utf8', maxBuffer: 64 << 20, ...o });
 const inRepo = (p) => typeof p === 'string' && p !== '' && !/^[/\\~]|^[a-zA-Z]:|(^|[/\\])\.\.([/\\]|$)/.test(p);
 
+const reqFile = resolve(root, opt.file ?? 'qa/requirements.md');
 function requirements() {
-  const file = resolve(root, opt.file ?? 'qa/requirements.md');
+  const file = reqFile;
   if (!existsSync(file)) fail(2, `no requirements file at ${file}: ask the user for what the app must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
   const { data, problems } = parseRequirements(readFileSync(file, 'utf8'));
   // The app's own keys (formats.md, "The app under test"), checked here: formats.mjs stays byte-equal with qa-web's copy.
@@ -76,6 +80,9 @@ function bugs() {
   });
 }
 const nextBug = (list) => Math.max(0, ...list.map((b) => bugNum(basename(b.file)))) + 1;
+
+// The feature map (formats.md), shared with qa-web, checked against the requirements when there is a file.
+const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks : null, today: today(), on: 'app' });
 
 // Each tool qa-app uses, how it is checked, and what to install when it is missing. Nothing is installed here: the
 // skill asks the user first.
@@ -340,6 +347,8 @@ function report() {
   if (res.regressed?.length) L.push(`**Regressed:** bugs marked fixed whose flow fails again: ${res.regressed.join(', ')}. Reopen each report (status: open) or fix the app.`, '');
   if (res.passingBugs?.length) L.push(`Bug flows that now pass (fixed, or the flow no longer reaches the bug): ${res.passingBugs.join(', ')}.`, '');
   if (res.baselines?.written?.length) L.push(`New screenshot baselines: ${res.baselines.written.length} (commit them with qa/app/baseline.json).`, '');
+  const mapLines = mapSection(featureMap(), 'app');
+  if (mapLines.length) L.push(...mapLines, '');
   for (const [f, title] of [['review.md', 'Against the requirements'], ['proposed.md', 'Proposed criteria']]) if (read(f)) L.push(`### ${title}`, '', read(f), '');
   const notTested = /^#+\s*Not tested\b[^\n]*\n([\s\S]*?)(?=^#|(?![\s\S]))/m.exec(read('explore.md'))?.[1].trim();
   L.push('### Not tested', '', notTested || '- Nothing listed by the explorer.', '- A simulator cannot show real purchases, push delivery from APNs, the camera, Face ID or Touch ID on real hardware, or real network and battery conditions: check those on a device before release.', '');
@@ -359,6 +368,10 @@ if (cmd === 'requirements') {
   const list = bugs();
   print({ ok: list.every((b) => !b.problems.length), next: nextBug(list), bugs: list.map((b) => ({ ...b, file: relative(root, b.file) })) });
   process.exit(list.every((b) => !b.problems.length) ? 0 : 1);
+} else if (cmd === 'map') {
+  const m = featureMap();
+  print({ ok: !m.problems.length, ...m });
+  process.exit(m.problems.length ? 1 : 0);
 } else if (cmd === 'doctor') {
   const tools = doctor();
   print({ ok: tools.every((t) => t.need !== 'run' || t.ok), tools });
@@ -367,4 +380,4 @@ if (cmd === 'requirements') {
 else if (cmd === 'bug-test') bugTest();
 else if (cmd === 'a11y') a11y();
 else if (cmd === 'report') report();
-else fail(1, 'usage: qa.mjs requirements | bugs | doctor | run [--pr N] [--accept-ui] | bug-test <flow>… [--repeat-each N] | a11y [--file F] [--min N] | report [--pr N]');
+else fail(1, 'usage: qa.mjs requirements | bugs | map | doctor | run [--pr N] [--accept-ui] | bug-test <flow>… [--repeat-each N] | a11y [--file F] [--min N] | report [--pr N]');

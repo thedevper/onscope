@@ -2,6 +2,8 @@
 // qa-web's mechanical steps. Run from the web app's repo root (or pass --root):
 //   qa.mjs requirements [--file qa/requirements.md]  check the requirements file (formats.md); exit 2 when missing
 //   qa.mjs bugs [--dir qa/bugs]                      check every bug report; print the line that reruns each one's test
+//   qa.mjs map                                       check the feature map (qa/feature-map.md); list its stale and broken
+//                                                    entries and the checks no entry names
 //   qa.mjs init [--refresh]                          write playwright.qa-web.config.mjs and qa/qa-web-ui.spec.mjs if missing;
 //                                                    --refresh replaces older ones, keeping each under .qa-web/old/
 //   qa.mjs target [--pr N | --preview URL]           where QA runs: preview deploy, else the local dev server
@@ -16,6 +18,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readF
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { loadFeatureMap } from './lib/feature-map.mjs';
 import { parseBug, parseRequirements } from './lib/formats.mjs';
 import { addHistory, parseHistory, compose, count, flatten, historyEntry, openBugFailure, platforms, replayed } from './lib/report.mjs';
 import { envFor, findPreview, localTarget, optionalLayers, playwrightAtLeast, playwrightCli, playwrightModule, repoConfig, scriptHint, shellQuote } from './lib/target.mjs';
@@ -96,6 +99,8 @@ function bugs() {
     return { file: join(dir, f), ...data, problems };
   });
 }
+// The feature map (formats.md), checked against the requirements when there is a file.
+const featureMap = () => loadFeatureMap(root, { checks: existsSync(reqFile) ? requirements().checks.map((c) => c.id) : null, today: today(), on: 'site' });
 // The next free bug number, from the file names (a report with a broken front matter still holds its number).
 const nextBug = (list) => Math.max(0, ...list.map((b) => Number(/BUG-(\d+)/.exec(b.file.split(/[/\\]/).pop())[1]))) + 1;
 
@@ -384,7 +389,7 @@ function report() {
   const tests = [...read1(record.results), ...read1(record.bugResults).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
-  const { body, attach, missing, full, warnings } = compose({ run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });
+  const { body, attach, missing, full, warnings } = compose({ map: featureMap(), run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });
   const file = join(out, 'comment.md');
   writeFileSync(file, body);
   // Over GitHub's limit the comment is shortened (#539); the whole report stays beside it, and an older one goes.
@@ -419,6 +424,7 @@ const commands = {
   // rerun: the line that runs a bug's test as qa-web does (its config, settings, sign-in and bug project), for a
   // developer's done-check; a bare `playwright test <file>`, even with `-c playwright.qa-web.config.mjs`, lacks them.
   bugs: () => { const b = bugs(); return { ok: b.every((x) => !x.problems.length), next: `BUG-${nextBug(b)}`, bugs: b.map(({ file, meta, problems }) => ({ file, id: meta.id, status: meta.status, problems, ...(typeof meta.test === 'string' && !problems.some((p) => p.startsWith('test ')) && { rerun: `node ${shellQuote(SELF)} bug-test ${shellQuote(meta.test)}` }) })) }; },
+  map: () => { const m = featureMap(); return { ok: !m.problems.length, ...m }; },
   init,
   target: () => target(existsSync(reqFile) ? requirements().meta : {}),
   run,

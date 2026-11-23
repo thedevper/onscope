@@ -75,8 +75,10 @@ fails is reported as "not run", never as a pass. [R-yewo-1]
    number, today's date, the next free bug number (`next` from `qa.mjs bugs`), the `app-id`, the pinned simulator
    (`device` in the run's output), the `## QA notes`, and what to check by hand: the criteria of `replayed.none` and
    `replayed.failing`, plus those new or changed since the last run, the role cells among them, and the `vague` list.
-   A first run has nothing kept yet: everything is checked by hand. Explorers share one simulator, so start one at a
-   time. It writes a bug report and a failing bug flow for each bug, keeps each passing check of a criterion as a
+   A first run has nothing kept yet: everything is checked by hand. Run `qa.mjs map` first and give it the map's
+   `stale`, `broken` and `unmapped` lists: it follows `qa/feature-map.md` (formats.md, "Feature map", shared with
+   qa-web) to reach each feature, and updates the entries it walks, moves or adds in the same run. [R-pstack-1]
+   Explorers share one simulator, so start one at a time. It writes a bug report and a failing bug flow for each bug, keeps each passing check of a criterion as a
    kept flow, writes `.qa-app/explore.md` (with a `## Not tested` list) and `.qa-app/proposed.md`. Check its
    reports with `qa.mjs bugs`; drop or fix one that fails the format.
    - **Judge.** Start one `qa-app-judge` agent per bug for every critical bug and every bug the explorer marked
@@ -88,18 +90,22 @@ fails is reported as "not run", never as a pass. [R-yewo-1]
      - `unreproducible`: run its flow alone (`qa.mjs bug-test <flow> --repeat-each 3`); still failing at its check,
        keep it with the judge's note under Actual; else drop the report and its flow.
      - `unverified`: keep it, and say under Actual what the judge could not check.
+     - A `## Map` section in a verdict: write its lines into `qa/feature-map.md` (`walked` today, a new `reach`, or
+       `broken`; a walked or moved entry loses its `broken`), then run `qa.mjs map`.
 6. **Review against the requirements.** Start the `qa-app-reviewer` agent with the PR number and the requirements
    file. It writes `.qa-app/review.md`.
 7. **Rerun** `qa.mjs run` (same flags) so the new flows appear in the results, then `qa.mjs report --pr <N>`. It
    writes `.qa-app/comment.md` and prints the images to attach; `missingImages` names screenshots a report lists
-   that are not on disk, `invalidBugs` the reports it left out. The comment ends with what was not tested, including
+   that are not on disk, `invalidBugs` the reports it left out. The map's broken entries and problems are a "Feature
+   map" section of their own (a path that no longer reaches its feature: not an app bug unless a criterion breaks).
+   The comment ends with what was not tested, including
    what a simulator cannot show (heuristics.md, "What a simulator cannot show"). [R-kit-2] Show the user the
    proposals: the requirements file changes only after their yes.
 8. **Post.** Show the user the comment and the image list. A PR comment is seen by others: post only after their
    yes, as shown: `gh pr comment <N> --body-file .qa-app/comment.md --attach <file>` (one `--attach` per image or
    video).
-9. **Keep the suite growing.** Commit the new bug reports, their flows, the kept flows, `qa/not-bugs.md` and any new
-   baselines with `qa/app/baseline.json`, on a branch of their own, and offer a PR. For a developer fixing a bug,
+9. **Keep the suite growing.** Commit the new bug reports, their flows, the kept flows, `qa/not-bugs.md`,
+   `qa/feature-map.md` and any new baselines with `qa/app/baseline.json`, on a branch of their own, and offer a PR. For a developer fixing a bug,
    give the `rerun` line `qa.mjs bugs` prints for it. When a bug is fixed, its flow passes and is listed under
    `passingBugs`: set its `status: fixed`.
 
