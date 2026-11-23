@@ -62,7 +62,7 @@ export function parseRequest(stem: string, text: string): Request | string {
   }
 }
 
-const EDITS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const EDITS = new Set(['Edit', 'Write', 'NotebookEdit'])
 const READS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite'])
 
 // What the card shows as the request's subject: the command, the file, or the input as JSON.

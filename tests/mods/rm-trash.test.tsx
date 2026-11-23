@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { nativeGuarded } from '../../mods/rm-trash.tsx'
 import { skillInstall } from '../../scripts/install-command.mjs'
 
 // The plugin folder the engine loads the mod from: two levels above this test file.
@@ -14,7 +15,7 @@ const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CON
 // and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
 // 'off-but-failed' prints off but exits 1.
 type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail'; aliases?: Record<string, string> }
+type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; root?: string; version?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail'; aliases?: Record<string, string> }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
 // path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
@@ -31,6 +32,8 @@ function world(on: any, w: World = {}) {
   const exists = (p: string) => p in files || Object.keys(files).some(f => f.startsWith(`${p}/`))
   on('env.get', (_: any, e: any) => ({ value: env[e.name] }))
   on('session.cwd', () => ({ value: w.cwd ?? CWD }))
+  on('session.root', () => ({ value: w.root ?? CWD }))
+  on('session.version', () => ({ value: { version: w.version ?? '2.1.330' } }))
   on('fs.exists', (_: any, e: any) => ({ value: exists(e.path) }))
   on('fs.read', (_: any, e: any) => (e.path in files ? { value: files[e.path] } : { deny: 'ENOENT' }))
   on('fs.stat', (_: any, e: any) => {
@@ -464,4 +467,59 @@ test('interpreter code that deletes the repo top folder by its literal path is d
   const fine = `python3 -c 'import shutil; shutil.${R}tree("${CWD}/build")'`
   await $.tool.call({ tool: 'Bash', command: fine })
   expect([...ran]).toEqual([fine])
+})
+
+// #522: Claude Code 2.1.330's own dangerous-rm check refused, even in a headless bypassPermissions session, an rm of
+// the root, a top-level folder, the home folder or the working folder and its parents; the move hid the rm from it and
+// the working folder went to the Trash. Such an rm by an absolute or ~ path now reaches that check as written.
+test('an rm of the root, a top-level folder, home or the working folder and its parents passes on as written', async ($, on) => {
+  const ran = world(on)
+  const lines = ['rm -rf /', 'rm -d /', 'rm -rf /opt', 'rm -rf /opt/', 'rm -rf ~', 'rm -d ~/', 'rm -rf /home/test', `rm -rf ${CWD}`, 'rm -rf /work', 'rm -rf /work/', 'rm -rf /tmp /opt', 'rm -rf / && rm -d /opt']
+  for (const command of lines) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(lines)
+})
+
+test('an rm below those, or by a relative path, still becomes a move into the Trash', async ($, on) => {
+  const ran = world(on)
+  const lines = ['rm -rf ~/build', 'rm -rf /opt/tool', `rm -rf ${CWD}/build2`, 'rm -rf .', 'rm -rf ..', 'rm -rf ~x', `rm -rf ${CWD}/x/..`, 'rm -rf //opt', 'rm a.txt && rm -rf /tmp', 'rm -rf ~ ~/tmp/x', 'rm -rf /opt a.txt', 'rm -rf -- /opt', `rm -rf ~/build ; rm -rf ${CWD}`]
+  for (const command of lines) await $.tool.call({ tool: 'Bash', command })
+  expect(ran.length).toBe(lines.length)
+  for (const [i, command] of lines.entries()) expect(`${command} -> ${ran[i]}`).toContain('mv -n -- "$f"')
+})
+
+test('a \\rm of a top-level folder never runs as written: its spelling was not measured against the native check', async ($, on) => {
+  const ran = world(on)
+  await $.tool.call({ tool: 'Bash', command: '\\rm -rf /opt' })
+  expect(ran).not.toContain('\\rm -rf /opt')
+})
+
+test('the pass-through itself: every path guarded, rm spelled plainly, no --', () => {
+  const g = (line: string) => nativeGuarded(line, '/home/test', [CWD, CWD])
+  expect(g('rm -rf ~ /opt')).toBe(true)
+  expect(g('rm -rf ~ /home/test/tmp/x')).toBe(false)
+  expect(g('\\rm -rf /')).toBe(false)
+  expect(g("'rm' -rf /")).toBe(false)
+  expect(g('rm -rf -- /')).toBe(false)
+})
+
+test('the working folder counts when it holds both the project root and the folder a shell cd moved to', async ($, on) => {
+  const ran = world(on, { cwd: `${CWD}/sub` })
+  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}` })
+  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}/sub` })
+  expect(ran[0]).toBe(`rm -rf ${CWD}`)
+  expect(ran[1]).toContain('mv -n -- "$f"')
+})
+
+test('after a cd out of the project, neither the project root nor the new folder passes on', async ($, on) => {
+  const ran = world(on, { cwd: '/srv/elsewhere/deep' })
+  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}` })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf /srv/elsewhere' })
+  expect(ran[0]).toContain('mv -n -- "$f"')
+  expect(ran[1]).toContain('mv -n -- "$f"')
+})
+
+test('an engine older than 2.1.330 keeps the move, since its own rm check was not measured', async ($, on) => {
+  const ran = world(on, { version: '2.1.329' })
+  await $.tool.call({ tool: 'Bash', command: 'rm -rf /opt' })
+  expect(ran[0]).toContain('mv -n -- "$f"')
 })

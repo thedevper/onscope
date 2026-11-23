@@ -8,6 +8,8 @@
 // here-documents that delete, and an unquoted here-document's $( ) or `…` that deletes; osascript `do shell script`
 // with rm. A $NAME assigned literally earlier in the line goes to the Trash; one below $TMPDIR, $CLAUDE_JOB_DIR/tmp,
 // or /tmp when TMPDIR is empty, is removed after a run-time check.
+// Passes on as written, for Claude Code's own dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each
+// naming the root, a top-level folder, home, or a folder holding the project and the shell's folder (nativeGuarded).
 // Runs as written, nothing moved (owner 2026-11-19, about 300-430 refusals on a user Mac, none a real catch): an rm
 // whose paths are built from $ or `…` and cannot be read, interpreter code (a here-document or one-liner) that
 // deletes, and a program name built at run time ($(…), `…`, ${X}m, a bare $NAME in a line that deletes, a glob,
@@ -44,6 +46,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { bare, base, commands, holdsDeleteWord, SHELLS, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
+import { absDir } from '../scripts/lib/posix.mjs'
 import { dataDir } from './lib/paths'
 import { readVars } from './lib/rm-vars.mjs'
 
@@ -159,6 +162,47 @@ function absPath(value: string | undefined): string | undefined {
   return parts.length ? `/${parts.join('/')}` : undefined
 }
 
+// Claude Code's own dangerous-rm check (measured on 2.1.330, #522) asks before an rm of the root, a top-level folder,
+// the home folder, or the working folder or one of its parents, and refuses it where nobody can answer, in
+// bypassPermissions too. A rewrite into a move hides the rm from it: a headless bypass session moved its whole working
+// folder to the Trash unasked. So a plain rm naming one of those, spelled as an absolute or ~ path, is passed on as
+// written for that check. A relative one (., ..) stays a move: this hook cannot tell which folder the shell is in.
+// Only a line whose every command is such an rm, with no `$`-built or glob word, passes: a line that also holds another
+// command (another rm, a find -delete) keeps the move, so nothing else in it runs as a real delete once someone approves.
+// Every path of the rm must be such a path, so no other path in it is really deleted once someone approves. The path
+// must be spelled as it resolves (no `.`, `..` or `//` in it), and the rm must be the line's own first word spelled
+// `rm` (no wrapper such as timeout or xargs, no \rm or quotes) with no `--`: those were not measured. folders are the session's project root
+// ($.session.root()) and the shell's folder ($.session.cwd()); a folder counts only when it holds both, since which of
+// the two the native check reads was not measured once a cd moved the shell.
+export function nativeGuarded(command: string, home: string | undefined, folders: (string | undefined)[]): boolean {
+  const resolved = (value: string | undefined) => absDir(value, true)
+  const h = resolved(home)
+  const held = folders.map(resolved)
+  const all = commands(command)
+  return all.length > 0 && all.every(c => {
+    const w = c.w
+    if (w[0]?.src !== 'rm' || w.some(x => x.dyn || x.glob || x.t === '--')) return false
+    const paths = w.slice(1).filter(x => !x.t.startsWith('-'))
+    return paths.length > 0 && paths.every(x => {
+      const literal = h && /^~(\/|$)/.test(x.t) ? h + x.t.slice(1) : x.t
+      const path = resolved(literal)
+      if (!path || path !== (literal.replace(/\/+$/, '') || '/')) return false
+      const holds = (f: string | undefined) => Boolean(f && (f === path || f.startsWith(`${path}/`)))
+      return path === '/' || path.split('/').length === 2 || path === h || held.every(holds)
+    })
+  })
+}
+
+// That check was measured on 2.1.330 only: an older engine, or one that cannot say, keeps the move.
+async function hasNativeRmCheck($: EngineInterface): Promise<boolean> {
+  try {
+    const [major, minor, patch] = (await $.session.version()).version.split(/[.-]/).map(Number)
+    return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 330)))
+  } catch {
+    return false
+  }
+}
+
 // The Trash folder: ONSCOPE_TRASH_DIR when set, else ~/.Trash (macOS) or the freedesktop Trash.
 // Only an absolute path that is not / is used; none means the rm is denied, never run as written.
 async function trashDir($: EngineInterface): Promise<string | undefined> {
@@ -234,6 +278,7 @@ export const register: Register = on => {
     }
     if (here.off) return next(e)
     if (probe.deny) return { deny: probe.deny }
+    if ((await hasNativeRmCheck($)) && nativeGuarded(e.command, await $.env.get('HOME'), [await $.session.root(), await $.session.cwd()])) return next(e)
     // With no temp rm, command is the probe, whose rewrite was just read.
     if (vars.temps && !trashCommand(vars.command, '/T', stamp).command) return next({ ...e, command: vars.restore(vars.command) })
     const trash = await trashDir($)
