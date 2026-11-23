@@ -39,8 +39,11 @@ test('policy lint: the broker has no plain file-write call; stdout goes through 
   const src = readFileSync(join(ROOT, 'scripts', 'broker.mjs'), 'utf8');
   assert.doesNotMatch(src, /writeFileSync|appendFileSync|createWriteStream|openSync|renameSync|copyFileSync/);
   for (const m of src.matchAll(/writeSync\(([^,]*),/g)) assert.equal(m[1], '1', 'writeSync only to stdout');
-  assert.equal((src.match(/writeJsonAtomic\(/g) ?? []).length, 1);
+  // Two writes: the request, and (#550) --watch --once's list of request ids it printed, in the data dir, never the queue.
+  assert.equal((src.match(/writeJsonAtomic\(/g) ?? []).length, 2);
   assert.match(src, /writeJsonAtomic\(requestPath,/);
+  assert.match(src, /writeJsonAtomic\(seenFile,/);
+  assert.match(src, /const seenFile = join\(D, 'watch-seen\.json'\);/);
 });
 
 test('policy lint: the master skill writes an approval in one place only, after the owner\'s proof', () => {

@@ -395,9 +395,12 @@ test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs i
   // the line that makes it the default when no --for is given.
   const src = readFileSync(BROKER, 'utf8');
   const secs = Number(src.match(/\bconst WATCH_SECONDS = ([\d_]+)/)?.[1].replaceAll('_', ''));
-  assert.match(src, /args\.length === 1 \? WATCH_SECONDS :/, 'a --watch with no --for runs WATCH_SECONDS');
+  assert.match(src, /rest\.length === 0 \? \(once \? ONCE_SECONDS : WATCH_SECONDS\) :/, 'a --watch with no --for runs WATCH_SECONDS');
   assert.ok(secs < 1800 && secs >= 1700, `default watch ${secs} s, Monitor caps at 1800 s`);
   const step5 = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8').split('\n').find((l) => l.startsWith('5. **Watch the broker**'));
+  // #550: the main form is --once under a background Bash (no 30-minute cap); Monitor is the fallback.
+  assert.match(step5, /`node \$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/broker\.mjs --watch --once` with the Bash tool and `run_in_background: true`/, 'step 5 runs --once in the background');
+  assert.match(step5, /start it again the same way at once, with no chat text/, 'step 5 re-arms it silently');
   assert.match(step5, /`timeout_ms: 1800000`/, "step 5 names Monitor's timeout_ms at its cap");
   assert.match(step5, /expiry notice/, "step 5 says what to do on Monitor's expiry notice");
 });

@@ -247,34 +247,64 @@ async function serve(input, worker, D) {
   }
 }
 
-// #403: `node broker.mjs --watch [--for <seconds>]`, run by the master under Claude Code's Monitor: one line per
+// #403: `node broker.mjs --watch [--once [--fresh]] [--for <seconds>]`, the plain form run by the master under Claude Code's Monitor: one line per
 // request a worker waits on (those open at the start too, so a re-armed watch misses none), as worker.mjs --pending
 // prints it, within a second of its queueing, so it reaches the master chat long before it denies itself. It only
 // reads the queue. It stops after --for seconds, saying so. The default, 1790, ends just inside Monitor's longest
 // timeout_ms (1800000; its default is 5 minutes, #489), so this `watch stopped` line ends the stream, not Monitor's kill.
 // #545: no start line. Each stdout line wakes the master, and a start line at each re-arm cost a turn and a reply with
 // nothing for the owner; only requests and the stop line (the master's cue to re-arm) are printed.
+// #550: `--watch --once` is for Bash run_in_background, which has no 30-minute cap: it waits up to --for seconds
+// (default a day) for a request this master has not been shown, prints it (with any others within a second) and
+// exits, so the master wakes once per request, not every 30 minutes. A re-armed --once skips the ids an earlier --once
+// printed that still wait (D/watch-seen.json), else it would wake at once on the same request. `--once --fresh`, at a
+// master start, ignores that file: a new master was shown nothing yet.
 const WATCH_SECONDS = 1790;
+const ONCE_SECONDS = 86400;
 async function watch(args) {
-  const secs = args.length === 1 ? WATCH_SECONDS : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
+  const once = args[1] === '--once';
+  const fresh = once && args[2] === '--fresh'; // a master start: show every open request, as a plain --watch does
+  const rest = args.slice(1 + once + fresh);
+  const secs = rest.length === 0 ? (once ? ONCE_SECONDS : WATCH_SECONDS) : rest[0] === '--for' && rest.length === 2 && /^\d{1,5}$/.test(rest[1]) ? Number(rest[1]) : NaN;
   if (!(secs > 0 && secs <= 86400)) {
-    process.stderr.write('usage: broker.mjs --watch [--for <seconds, 1 to 86400>]\n');
+    process.stderr.write('usage: broker.mjs --watch [--once [--fresh]] [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
   }
   const { queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const D = dataDir();
+  const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
+  const openIds = () => new Set(queued(D).map((r) => r.id));
   const seen = new Set();
+  if (once && !fresh) {
+    let old;
+    try {
+      old = readJson(seenFile);
+    } catch {} // a damaged seen file only means a request may be shown twice
+    const open = openIds();
+    for (const id of Array.isArray(old) ? old : []) if (open.has(id)) seen.add(id);
+  }
   const end = Date.now() + secs * 1000;
-  while (Date.now() < end) {
+  let doneAt = Infinity; // --once: a second after its first request
+  while (Date.now() < end && Date.now() < doneAt) {
     for (const r of queued(D)) {
       if (seen.has(r.id)) continue;
       seen.add(r.id);
+      if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
       process.stdout.write(`${r.worker} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }
-  process.stdout.write(`onscope broker: watch stopped after ${secs} s; start it again to keep watching\n`);
+  if (once) {
+    try {
+      const open = openIds();
+      writeJsonAtomic(seenFile, [...seen].filter((id) => open.has(id)));
+    } catch (err) {
+      process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
+    }
+  }
+  // A --once that printed a request ends there; the stop line is only for a watch that saw none.
+  if (doneAt === Infinity) process.stdout.write(`onscope broker: watch stopped after ${secs} s; start it again to keep watching\n`);
   process.exit(0);
 }
 if (process.argv[2] === '--watch') await watch(process.argv.slice(2));

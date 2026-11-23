@@ -23,15 +23,20 @@ test('a master session is told to carry out a guarded order of the owner by the 
   assert.ok(skill && existsSync(join(ROOT, 'skills', skill, 'SKILL.md')), `the named skill exists: ${skill}`);
 });
 
-// 2026-11-19: the master's report after each worker message repeated the whole pending list. One line: what changed
-// and how many still wait; the full list on a status request only.
-test('the master reports a worker message in one line with how many still wait, the full list only on a status request', () => {
+// 2026-11-19: the master's report after each worker message repeated the whole pending list. #550: then every reply
+// ended with `N still waiting` and in-between steps got replies. One line per outcome, no trailer, the count only on an
+// asked status.
+test('the master reports only outcomes, one line each, with no N-still-waiting trailer outside an asked status', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /After each worker message, report in one line what changed and `N still waiting`; the full pending list only when the owner asks for status\./);
+  assert.match(rules, /The chat says outcomes only \(#550\): one line each for a PR merged, a worker blocked or asking, an approval waiting, a question for the owner\./);
+  assert.match(rules, /No `N still waiting` trailer: the count belongs only in a status the owner asked for/);
+  assert.doesNotMatch(rules, /report in one line what changed and `N still waiting`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, one line:**'));
   assert.ok(line);
   assert.match(line, /Never repeat the whole pending list/);
+  assert.match(line, /No `N still waiting` trailer/);
+  assert.doesNotMatch(line, /PR merged; 1 still waiting/);
 });
 
 // #433: "merging this PR does not deploy" was said of a repo whose push to main fires the live build. The master reads
@@ -51,7 +56,7 @@ test('the master reads a repo\'s deploy triggers or its map fact before saying a
 // worker's report is short, its detail in the thread.
 test('the master keeps routine events to one line, its open decisions in the pane, and a worker reports in short', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /A Monitor event or a worker message with nothing for the owner gets at most that one line, and a re-armed watch none\./);
+  assert.match(rules, /No reply text at all for a watch stopping or re-armed, a test pass on the way to a merge, a rebase notice to other workers, or a worker's still-working note\./);
   assert.match(rules, /name one in chat only when it is added or answered, never the open ones again/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const keep = skill.split('\n').find((l) => l.startsWith("- **The owner's open decisions, in one place (#545):**"));
@@ -67,7 +72,7 @@ test('the master keeps routine events to one line, its open decisions in the pan
 // message starts with the worker's name in brackets, and the master skill says which chat lines no plugin can hide.
 test('the master starts its one line per worker message with [worker-name] and names the chat lines it cannot hide', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /That line starts with the worker's name in brackets, `\[api-refunds\] PR merged; 1 still waiting`/);
+  assert.match(rules, /That line starts with the worker's name in brackets, `\[api-refunds\] PR merged`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, one line:**'));
   assert.match(line, /The line starts with `\[<worker>\]`/);

@@ -243,6 +243,62 @@ test('--watch prints each waiting request once, at once, with the id the master 
   await Promise.all([b.done, w.done]);
 });
 
+// #550: --once runs under Bash run_in_background (no 30-minute cap) and wakes the master once per request.
+test('--watch --once exits after printing a new request, and a re-armed --once does not wake on it again', async () => {
+  const s = setup();
+  const w = run(['--watch', '--once', '--for', '20'], s.env);
+  const b = run([], s.env, push('git push origin fix/demo'));
+  const o = await w.done;
+  assert.equal(o.code, 0, o.stderr);
+  const id = readdirSync(s.queue).find((f) => f.endsWith('.json')).slice(0, -5);
+  assert.deepEqual(o.stdout.split('\n').filter(Boolean).map((l) => l.split(' ').slice(0, 2).join(' ')), [`worker-1 ${id}`], 'the request alone, then exit');
+  const again = await run(['--watch', '--once', '--for', '2'], s.env).done;
+  assert.equal(again.stdout, 'onscope broker: watch stopped after 2 s; start it again to keep watching\n', 'the shown request does not wake it again');
+  // A master start (--fresh) and a plain --watch still show every open request.
+  const fresh = await run(['--watch', '--once', '--fresh', '--for', '20'], s.env).done;
+  assert.match(fresh.stdout, new RegExp(`^worker-1 ${id} request `), 'a new master is shown it again');
+  assert.doesNotMatch(fresh.stdout, /watch stopped/, 'a --once that printed a request ends without the stop line');
+  const plain = run(['--watch', '--for', '20'], s.env);
+  assert.ok(await waitFor(() => plain.out().split('\n').find((l) => l.startsWith(`worker-1 ${id} `)), 3000), 'plain --watch shows it');
+  b.child.kill('SIGTERM');
+  plain.child.kill('SIGTERM');
+  await Promise.all([b.done, plain.done]);
+});
+
+// A --for that ends inside the second after a print still saves the seen ids, and a seen file that cannot be written
+// says so and exits 0, never a crash the master would re-arm into a loop.
+test('--watch --once saves what it printed when --for ends first, and a seen file it cannot write is not a crash', async () => {
+  const s = setup();
+  const b = run([], s.env, push('git push origin fix/demo'));
+  await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json')), 3000);
+  const o = await run(['--watch', '--once', '--for', '1'], s.env).done;
+  assert.match(o.stdout, /^worker-1 \S+ request /, o.stderr);
+  assert.doesNotMatch(o.stdout, /watch stopped/);
+  assert.equal(JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8')).length, 1, 'the printed id is saved');
+  const t = setup();
+  const b2 = run([], t.env, push('git push origin fix/demo'));
+  await waitFor(() => existsSync(t.queue) && readdirSync(t.queue).some((f) => f.endsWith('.json')), 3000);
+  mkdirSync(join(t.data, 'watch-seen.json'));
+  const bad = await run(['--watch', '--once', '--for', '20'], t.env).done;
+  assert.equal(bad.code, 0, bad.stderr);
+  assert.match(bad.stdout, /^worker-1 \S+ request /);
+  assert.match(bad.stderr, /could not save .*watch-seen\.json/);
+  b.child.kill('SIGTERM');
+  b2.child.kill('SIGTERM');
+  await Promise.all([b.done, b2.done]);
+});
+
+test('--watch --once with a damaged seen file still shows the request', async () => {
+  const s = setup();
+  const b = run([], s.env, push('git push origin fix/demo'));
+  await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json')), 3000);
+  writeFileSync(join(s.data, 'watch-seen.json'), '{not json');
+  const o = await run(['--watch', '--once', '--for', '20'], s.env).done;
+  assert.match(o.stdout, /^worker-1 \S+ request /, o.stderr);
+  b.child.kill('SIGTERM');
+  await b.done;
+});
+
 test('--watch ends by itself after --for seconds, saying so', async () => {
   const s = setup();
   const o = await run(['--watch', '--for', '1'], s.env).done;
