@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { contextOf, ROOT, tempDir } from './helpers.mjs';
@@ -44,6 +46,11 @@ if (process.env.STAY) {
 }
 `;
 
+// The signal a process exits by (null when it exits by itself, or never started).
+const gone = (p) => once(p, 'exit').then(([, signal]) => signal, () => null);
+// The waiter slowed as under heavy load (#537, #538), for NODE_OPTIONS: a file URL, so a clone path with a space works.
+const SLOW = `--import=${pathToFileURL(join(ROOT, 'tests', 'fixtures', 'slow-end-when-idle.mjs')).href}`;
+
 function setup() {
   const home = tempDir();
   const cfg = join(home, 'config');
@@ -63,7 +70,7 @@ function setup() {
   const session = async (id, file, { procStart, status = 'idle' } = {}) => {
     const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)', '--', '--settings', file, '--name', 'onscope-master'], { stdio: 'ignore', argv0: '/opt/fake/bin/claude' });
     kids.push(p);
-    p.gone = new Promise((r) => p.once('exit', r));
+    p.gone = gone(p);
     await new Promise((r) => p.once('spawn', r));
     writeFileSync(join(cfg, 'sessions', `${p.pid}.json`), JSON.stringify({ pid: p.pid, sessionId: id, kind: 'interactive', name: 'onscope-master', status: status ?? undefined, startedAt: Date.now(), procStart: procStart ?? lstart(p.pid) }));
     return p;
@@ -80,14 +87,17 @@ function setup() {
     const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: sid, cwd: home, source: 'startup' });
     const p = spawn(process.execPath, [join(home, 'relay.cjs'), '--settings', settings, '--name', 'onscope-master', '--', START], { argv0: '/opt/fake/bin/claude', env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MASTER: data, STAY: '1', ...env }, cwd: home, stdio: ['pipe', 'ignore', 'inherit'] });
     kids.push(p);
-    p.gone = new Promise((r) => p.once('exit', r));
+    p.gone = gone(p);
     p.stdin.end(input);
     const out = join(home, 'relay.out');
     for (let i = 0; i < 200 && !existsSync(out); i++) await sleep(50);
     return { ctx: contextOf(readFileSync(out, 'utf8')), claude: p };
   };
   const alive = (p) => p.exitCode === null && p.signalCode === null;
-  const ended = (p) => Promise.race([p.gone.then(() => true), sleep(5000).then(() => false)]);
+  // Ended by a SIGTERM (the hook's or the waiter's), waited for to its exit (#537, #538): a 5 s window here lost the
+  // race to the waiter's start and poll under heavy load. A fake claude that is never ended exits by itself after
+  // 60 s with no signal, so a miss fails then, never hangs; a waiter more than ~50 s late fails too.
+  const ended = async (p) => (await p.gone) === 'SIGTERM';
   // Read when the start returns: tempDir's own after hook removes the folder before done() runs (#466).
   let newer;
   const newerPid = () => newer;
@@ -108,10 +118,10 @@ function setup() {
     writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), status: value, ...more }));
   };
   // The waiter itself (master-start.mjs --end-when-idle), started on `job` as nameLines starts it: its process.
-  const waiter = (job) => {
-    const p = spawn(process.execPath, [START, '--end-when-idle', JSON.stringify(job)], { stdio: 'ignore' });
+  const waiter = (job, env = {}) => {
+    const p = spawn(process.execPath, [START, '--end-when-idle', JSON.stringify(job)], { stdio: 'ignore', env: { ...process.env, ...env } });
     kids.push(p);
-    p.gone = new Promise((r) => p.once('exit', r));
+    p.gone = gone(p);
     return p;
   };
   return { home, cfg, data, settings, copy, plain, session, start, startLive, waiter, alive, ended, done, newerPid, running, status };
@@ -214,9 +224,24 @@ process.exit(r.status ?? 1);
   assert.ok(await s.ended(older), 'ended by the waiter once its turn ended');
 });
 
+// #537, #538: under heavy load the waiter starts late and its ps start check can come back empty (ps cut off at its
+// timeout). Here the waiter (only it: tests/fixtures/slow-end-when-idle.mjs) starts 8 s late and its first two start
+// checks read nothing; it signals on neither, and still ends the older master once a check reads both starts.
+test('a waiter slowed by load still ends a busy older master once its turn ends', async (t) => {
+  const s = setup();
+  t.after(s.done);
+  const cut = join(s.home, 'ps-cut');
+  const busy = await s.session('ffff0000-0000-4000-8000-0000000000e9', s.settings, { status: 'busy' });
+  await sleep(1100);
+  await s.startLive(NEW, { NODE_OPTIONS: SLOW, ONSCOPE_TEST_PS_CUT: cut });
+  s.status(busy, 'idle');
+  assert.ok(await s.ended(busy), 'ended by the waiter once its turn ended, however late');
+  assert.equal(readFileSync(cut, 'utf8'), 'cut\ncut\n', 'never signalled on a start check that read nothing');
+});
+
 // Master review of #464: the waiter's own guards, each on its own. `job` is what nameLines hands it; `me` stands for
 // the new master's claude.
-test('the waiter signals nothing when a pid runs another process than the one recorded, or the new master quit', async (t) => {
+test('the waiter signals nothing when a pid runs another process than the one recorded, or the new master quit', { timeout: 120_000 }, async (t) => {
   const s = setup();
   t.after(s.done);
   writeFileSync(join(s.data, 'master-session.json'), JSON.stringify({ sessionId: NEW }));
@@ -225,7 +250,8 @@ test('the waiter signals nothing when a pid runs another process than the one re
     const me = await s.session(`${id.slice(0, -2)}ff`, s.plain);
     return { p, me, job: { file: join(s.cfg, 'sessions', `${p.pid}.json`), pid: p.pid, procStart: lstart(p.pid), sessionId: id, D: s.data, id: NEW, me: { pid: me.pid, start: lstart(me.pid) } } };
   };
-  const quit = (w) => Promise.race([w.gone.then(() => true), sleep(5000).then(() => false)]);
+  // Waited for to its exit, as ended() is (#537): a waiter that never stops fails on the test's timeout, never on load.
+  const quit = async (w) => (await w.gone, true);
   // as recorded: ended (so each case below fails on its own guard, not on the job)
   const ok = await job('eeee0000-0000-4000-8000-0000000000e1', 'idle');
   assert.ok(await quit(s.waiter(ok.job)), 'the waiter stops');
@@ -248,6 +274,13 @@ test('the waiter signals nothing when a pid runs another process than the one re
   busy.me.kill('SIGKILL');
   assert.ok(await quit(w), 'stops once the new master quit');
   assert.ok(s.alive(busy.p), 'the busy master runs on');
+  // ps never gives a start (not allowed here, or cut off every time): the waiter gives up after 10 reads in a row,
+  // never signalling, and runs no ps a second for 12 h
+  const noPs = await job('eeee0000-0000-4000-8000-0000000000e5', 'idle');
+  const cut = join(s.home, 'ps-cut-all');
+  assert.ok(await quit(s.waiter(noPs.job, { NODE_OPTIONS: SLOW, ONSCOPE_TEST_LATE_MS: '0', ONSCOPE_TEST_PS_CUTS: '1000', ONSCOPE_TEST_PS_CUT: cut })), 'the waiter stops');
+  assert.equal(readFileSync(cut, 'utf8'), 'cut\n'.repeat(10), 'ten unreadable starts, then it gave up');
+  assert.ok(s.alive(noPs.p), 'never signalled on a start it could not read');
 });
 
 // The one waiting to end a busy master stops without signalling it when that master quit or was renamed meanwhile,

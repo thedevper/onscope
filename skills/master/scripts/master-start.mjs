@@ -105,6 +105,9 @@ const turnEnded = (s) => s?.status === 'idle' || (s?.status === 'waiting' && s.w
 // How often, and how long, the waiter reads a busy older master's session file.
 const WAIT_EVERY_MS = 1000;
 const WAIT_FOR_MS = 12 * 3600e3;
+// A ps that gives no start this many times in a row is broken here (not allowed, or cut off every time), not slow:
+// the waiter gives up then, as it did on the first one before #538, never signalling and no ps a second for 12 h.
+const UNREAD_MAX = 10;
 // The waiter nameLines leaves for a busy older master (not the hook: no stdin is read).
 if (process.argv[2] === '--end-when-idle') {
   await endWhenIdle(JSON.parse(process.argv[3]));
@@ -230,8 +233,8 @@ async function nameLines(D, id) {
 }
 // The waiter: ends `job.pid` once its turn has ended (turnEnded), its file read again right before the signal. It stops, signalling nothing, when that file
 // is gone or no longer shows the same session under the master's name (quit, renamed; a file caught mid-write is read
-// again), when the pid runs another process than the one recorded (proc.mjs sameStart), when the master that left it
-// has quit (`job.me`, its claude: the owner may have gone back to the older one), when a newer master took the data
+// again), when the pid runs another process than the one recorded (proc.mjs sameStart; a start ps cannot give is
+// read again), when the master that left it has quit (`job.me`, its claude: the owner may have gone back to the older one), when a newer master took the data
 // folder (master-session.json names another id; that one leaves its own waiter), or after WAIT_FOR_MS.
 // `now` (a session file just read) when it still shows session `was` under the master's name, else undefined.
 function stillSession(now, was) {
@@ -241,6 +244,7 @@ async function endWhenIdle(job) {
   const { readStarts } = await import('../../../scripts/lib/sessions.mjs');
   const { sameStart } = await import('../../../scripts/lib/proc.mjs');
   const read = readSettings; // a file that cannot be read or parsed: null
+  let unread = 0;
   for (const end = Date.now() + WAIT_FOR_MS; Date.now() < end; await new Promise((r) => setTimeout(r, WAIT_EVERY_MS))) {
     const s = read(job.file);
     if (s === null && existsSync(job.file)) continue;
@@ -254,8 +258,16 @@ async function endWhenIdle(job) {
       return;
     }
     if (turnEnded(s)) {
+      // Another process on either pid (false): stop. A start ps did not give (undefined: ps cut off at its timeout or
+      // failed, as under heavy load, #538): never signalled on it, read again at the next poll instead of giving up.
       const starts = readStarts([job.pid, job.me.pid]);
-      if (sameStart(job.pid, job.procStart, starts) !== true || sameStart(job.me.pid, job.me.start, starts) !== true) return;
+      const same = [sameStart(job.pid, job.procStart, starts), sameStart(job.me.pid, job.me.start, starts)];
+      if (same.includes(false)) return;
+      if (same.includes(undefined)) {
+        if (++unread >= UNREAD_MAX) return;
+        continue;
+      }
+      unread = 0;
       // read again after ps: a prompt sent meanwhile started a turn, and the wait goes on
       if (!turnEnded(stillSession(read(job.file), job))) continue;
       try {
