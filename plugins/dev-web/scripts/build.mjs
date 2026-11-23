@@ -3,7 +3,8 @@
 //   build.mjs check [--timeout <minutes>]  run the repo's own lint, typecheck, build and test scripts from package.json
 //   build.mjs bugs [--dir qa/bugs]         list QA's bug reports and whether each regression test is still marked to fail
 // Each prints JSON on stdout. check exits 0 when every step it found passed, 1 when one failed, 2 with no package.json,
-// 3 when package.json has no test script (nothing proves the change); bugs exits 0. A wrong option exits 64.
+// 3 when package.json has no test script (nothing proves the change); bugs exits 0. A build that stops once on Next.js's
+// upgrade nudge runs once more, marked retried: 'next-upgrade-nudge', the nudge's text kept as nudge. A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -23,6 +24,19 @@ const STEPS = [
 // npm init's placeholder test script fails by design: it is no test.
 const PLACEHOLDER = /no test specified/;
 const TAIL = 30;
+// Next.js 16.4 stops `next build` once to show an upgrade recommendation (SecurityFatalError for an advisory,
+// UpgradeNudgeError for a newer version) and leaves a receipt that lets the same command pass for 5 minutes (#540;
+// next/dist/lib/upgrade/nudge.js). That run says nothing about the code, so the build runs once more, only on both lines.
+const NEXT_NUDGE = [/\b(?:SecurityFatalError|UpgradeNudgeError)\b/, /Retry the same command to continue/i];
+// The retry replaces the first run's output, so the nudge's own lines (the error name to the retry line, the advisory
+// or version text between) are kept: for SecurityFatalError they are Next's security advisory for this version.
+const NUDGE_LINES = 15;
+function nudgeLines(text) {
+  const lines = text.split('\n');
+  const from = lines.findIndex((l) => NEXT_NUDGE[0].test(l));
+  const to = lines.findIndex((l, i) => i >= from && NEXT_NUDGE[1].test(l));
+  return lines.slice(from, to < 0 ? from + NUDGE_LINES : Math.min(to + 1, from + NUDGE_LINES)).join('\n').trim();
+}
 
 export function packageManager(root, pkg) {
   const declared = /^(npm|pnpm|yarn|bun)@/.exec(pkg.packageManager ?? '')?.[1];
@@ -58,7 +72,15 @@ function check(root, minutes) {
     const args = ['run', script];
     const t = Date.now();
     // CI=1 makes watch-by-default runners (vitest, jest under some configs) run once.
-    const r = spawnSync(pm, args, { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+    const spawn = () => spawnSync(pm, args, { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
+    let r = spawn();
+    let retried, nudge;
+    // Only a run that ended on its own with an error: a timeout or a kill is a failure as it stands.
+    if (step === 'build' && !r.error && !r.signal && r.status !== 0 && NEXT_NUDGE.every((re) => re.test(`${r.stdout}\n${r.stderr}`))) {
+      retried = 'next-upgrade-nudge';
+      nudge = nudgeLines(`${r.stdout}\n${r.stderr}`);
+      r = spawn();
+    }
     // Each stream's own tail: joined first, a long stderr would push the real error on stdout out of view.
     const tail = (t) => (t ?? '').trimEnd().split('\n').slice(-TAIL).join('\n');
     // A step that timed out, was killed or did not start never passed: a runner can exit 0 on the timeout's SIGTERM (#479).
@@ -66,6 +88,7 @@ function check(root, minutes) {
     const why = r.error?.code === 'ETIMEDOUT' ? `timed out after ${minutes} min` : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : undefined;
     const entry = { step, script, command: `${pm} ${args.join(' ')}`, status, code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
     if (why) entry.why = why;
+    if (retried) Object.assign(entry, { retried, nudge });
     if (status === 'failed') entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
     out.push(entry);
   }

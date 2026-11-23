@@ -94,6 +94,67 @@ test('check: a step that runs past --timeout fails, saying so', () => {
   assert.match(r.json.steps[3].why, /timed out after 0.03 min/);
 });
 
+// A fake build in its own file (npm's `> node -e …` banner on stdout would echo inline code, nudge text and all) that
+// logs each run to runs.log and prints Next.js's upgrade nudge (#540) to stderr on the runs listed in `nudge`.
+// The wording of next@16.4.3's dist/lib/upgrade/nudge.js.
+const NUDGE = 'SecurityFatalError: Your version of Next.js is affected by a known security vulnerability.\n**We strongly recommend you upgrade Next.js.**\nThis command stopped to show the upgrade recommendation. Retry the same command to continue the original task.';
+const FAKE = 'node fake.js';
+const fakeRepo = (scripts, nudge, text = NUDGE) => repo(scripts, { 'fake.js': `const fs=require('fs');fs.appendFileSync('runs.log','x');const n=fs.readFileSync('runs.log','utf8').length;if(${JSON.stringify(nudge)}.includes(n)){console.error(${JSON.stringify(text)});process.exit(1)}` });
+const runs = (dir) => readFileSync(join(dir, 'runs.log'), 'utf8').length;
+
+test('check: a build that stops once on the Next.js upgrade nudge runs once more and says so (#540)', () => {
+  const dir = fakeRepo({ build: FAKE, test: node('') }, [1]);
+  const r = build(dir, 'check');
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  const b = r.json.steps[2];
+  assert.deepEqual([b.status, b.retried, runs(dir)], ['passed', 'next-upgrade-nudge', 2]);
+  assert.equal(b.nudge, NUDGE, 'the first run\'s security advisory is kept, not swallowed by the retry');
+});
+
+test('check: a retried build keeps only the nudge\'s own lines, not the log around it', () => {
+  const dir = fakeRepo({ build: FAKE, test: node('') }, [1], `Creating an optimized production build ...\n${NUDGE}\n    at nudgeUpgradeForAgent (nudge.js:1:1)`);
+  const r = build(dir, 'check');
+  assert.equal(r.json.steps[2].nudge, NUDGE);
+});
+
+test('check: the newer-version nudge (UpgradeNudgeError) is retried the same way', () => {
+  const dir = fakeRepo({ build: FAKE, test: node('') }, [1], NUDGE.replace('SecurityFatalError', 'UpgradeNudgeError'));
+  const r = build(dir, 'check');
+  assert.deepEqual([r.code, r.json.steps[2].retried, runs(dir), r.json.steps[2].nudge], [0, 'next-upgrade-nudge', 2, NUDGE.replace('SecurityFatalError', 'UpgradeNudgeError')]);
+});
+
+test('check: a build that nudges again is retried only once and fails with the tail', () => {
+  const dir = fakeRepo({ build: FAKE, test: node('') }, [1, 2, 3]);
+  const r = build(dir, 'check');
+  assert.equal(r.code, 1);
+  const b = r.json.steps[2];
+  assert.deepEqual([b.status, b.retried, runs(dir), b.nudge], ['failed', 'next-upgrade-nudge', 2, NUDGE]);
+  assert.match(b.tail, /SecurityFatalError/);
+});
+
+test('check: any other failure, a half-match of the nudge, or the nudge on another step is not retried', () => {
+  for (const [scripts, nudge, text, step, why] of [
+    [{ build: FAKE, test: node('') }, [1], 'Error: Module not found', 2, 'a real build error'],
+    [{ build: FAKE, test: node('') }, [1], 'SecurityFatalError: blocked', 2, 'SecurityFatalError without the retry line'],
+    [{ build: FAKE, test: node('') }, [1], 'Retry the same command to continue', 2, 'the retry line without SecurityFatalError'],
+    [{ test: FAKE }, [1], NUDGE, 3, 'the nudge text on the test step'],
+  ]) {
+    const dir = fakeRepo(scripts, nudge, text);
+    const r = build(dir, 'check');
+    const s = r.json.steps[step];
+    assert.deepEqual([r.code, s.status, s.retried, s.nudge, runs(dir)], [1, 'failed', undefined, undefined, 1], why);
+  }
+});
+
+test('check: a build that passes or times out with the nudge text in its output runs once', () => {
+  const passed = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)})` });
+  const r = build(passed, 'check');
+  assert.deepEqual([r.code, r.json.steps[2].retried, runs(passed)], [0, undefined, 1], 'a passing build');
+  const hung = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)});setTimeout(() => {}, 30000)` });
+  const t = build(hung, 'check', '--timeout', '0.03');
+  assert.deepEqual([t.code, t.json.steps[2].status, t.json.steps[2].retried, runs(hung)], [1, 'failed', undefined, 1], 'a timed-out build');
+});
+
 test('usage: an unknown command or a bad --timeout is refused', () => {
   assert.equal(build(tempDir('onscope-dev-web-'), 'deploy').code, 64);
   assert.equal(build(tempDir('onscope-dev-web-'), 'check', '--timeout', 'soon').code, 64);
