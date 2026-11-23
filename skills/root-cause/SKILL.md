@@ -31,6 +31,9 @@ A test that passes sometimes depends on something other than the code it guards.
 - **Polluter:** passes alone, fails in the suite. Run it after half of the earlier files, keep the half that breaks it, repeat until one file is left; then name what that file leaves behind (env var, cwd, a module cache, a mock, a temp file, a timer, a listener) and clean it up where it is made, not in the victim.
 - **Race:** two actors on shared state with no enforced order. Log both sides with timestamps, then force the bad interleaving (an injected delay or a hook that holds one side) until it fails every time. Make the gap far wider than any fixed sleep, timeout or retry the code might use (hundreds of ms or more, or a hold that only the real end condition releases), so a sleep-only fix still fails; check the new test fails on a sleep-only variant of the fix as well as on the old code. Assert the bad outcome did not happen (no second copy, no duplicate, no lost write), not only the good one: a test checking only "it resumed" passed while a second copy ran. Fix with an ordering or an atomic step (wait on the real end condition, create-exclusive, compare-and-swap, a lock with an owner). A smaller window is not a fix.
 - A rerun is honest only when the cause is known and outside this change (a provider outage, a bug already fixed on main); say so in the report.
+- **Cause not shown.** When the loop cannot be built and the probes (section 3 too) still show no cause, the work ends one of two ways, never in a retry, sleep or skip and never in an endless hunt:
+  - A probe shows a likely cause (a trace, a log line, a measurement) though the failure itself never reproduced: fix that cause, and the report (`Cause: likely, not reproduced`) and the PR say the failure itself was not reproduced.
+  - No probe shows any cause: quarantine the test (move it out of the suite that gates: a removal, reported as one, not a fix) or delete it, with a dated note of what was tried and a card (🅿) to restore it. A flaky test left in teaches agents to rerun. The Claude Code team's rule too: [How the Claude Code team thinks about verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/) (Addy Osmani, 2026-11-16).
 
 ## 5. Test first, then fix
 - Turn the confirming probe into a regression test that fails on the current code for the stated reason. Run it and keep the failing output. If it passes before the fix, it does not test the cause: back to step 2.
@@ -48,4 +51,4 @@ Evidence: the probe that showed it, and its output
 Fix:      what changed (file:line)
 Test:     the test, its failing run before the fix, and the pass after
 ```
-A cause you could not prove is written `unproven`, with what was tried and the next probe.
+A cause you could not prove is written `unproven`, with what was tried and the next probe, or for a flake the section 4 end it took.
