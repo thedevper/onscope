@@ -40,7 +40,8 @@ const LOG_MAX = 32 * 1024 * 1024;
 // Programs that run another command named in their arguments, read by their own rule below, not as wrappers: the
 // WRAPPERS marked runner, and find.
 const runner = (name) => name === 'find' || (Object.hasOwn(WRAPPERS, name) && !!WRAPPERS[name]?.runner);
-const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0)$/i;
+// This machine: curl and the system resolver send *.localhost to loopback too (#558).
+const LOOPBACK = /^(([\w-]+\.)*localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0)$/i;
 const expandHome = (p) => p.replace(/^~(?=\/|$)/, home());
 // owner/repo from `owner/repo` or a github.com URL, lowercased.
 const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\.git$/, '').toLowerCase();
@@ -69,7 +70,7 @@ const GH_VALUE = {
   item: /^(-R|--repo|-b|--body|-F|--body-file|-t|--title|-B|--base|-H|--head|-a|--assignee|-l|--label|-m|--milestone|-r|--reviewer|-T|--template|-p|--project|--add-[a-z]+|--remove-[a-z]+)$/,
 };
 const CURL_VALUE = /^(-d|--data|--data-ascii|--data-binary|--data-raw|--data-urlencode|--json|-F|--form|--form-string|-T|--upload-file|-X|--request|-H|--header|-o|--output|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-x|--proxy|-m|--max-time|--connect-timeout|-w|--write-out|-K|--config|--url|-r|--range|-E|--cert|--key|--cacert|--resolve|--retry|-C|--continue-at|-Y|-y|--limit-rate|--interface|--oauth2-bearer|--connect-to|--preproxy|--socks4|--socks4a|--socks5|--socks5-hostname|--doh-url|--url-query|--expand-[\w-]+|--variable)$/;
-const WGET_VALUE = /^(-O|--output-document|-o|--output-file|-P|--directory-prefix|-U|--user-agent|--header|--method|--user|--password|-t|--tries|-T|--timeout|-e|--execute|--post-data|--post-file|--body-data|--body-file)$/;
+const WGET_VALUE = /^(-O|--output-document|-o|--output-file|-P|--directory-prefix|-U|--user-agent|--header|--method|--user|--password|-t|--tries|-T|--timeout|-e|--execute|--post-data|--post-file|--body-data|--body-file|-i|--input-file|-B|--base)$/;
 
 // [flag, value] pairs and positionals. `--x=v` splits; a short bundle (`-sSd@f`, `-Xv`) gives each
 // letter as a flag until one that takes a value, which takes the rest or the next word.
@@ -182,18 +183,119 @@ function curl(args) {
   for (const v of config) at(v, v.t);
   const sends = headers.length > 0 || config.length > 0 || p.has(/^(-d|--data|--data-ascii|--data-binary|--data-raw|--data-urlencode|--json|-F|--form|--form-string|-T|--upload-file|--url-query|--expand-data|--variable)$/);
   if (!sends) return;
-  const redirect = p.has(/^(-x|--proxy|--preproxy|--socks[\w-]*|--connect-to|--resolve|--doh-url)$/);
-  return { what: 'curl upload', urls: [...p.pos, ...p.get(/^--url$/)], files, stdin, redirect, dynData: config.length > 0 || p.flags.some(([, v]) => v?.dyn) };
+  // A config file (-K) can name more URLs or a proxy, so it is never loopback either.
+  const redirect = p.has(/^(-x|-K|--(expand-)?(proxy|preproxy|socks[\w-]*|connect-to|resolve|doh-url|config))$/);
+  return { what: 'curl upload', urls: [...p.pos, ...p.get(/^--url$/), ...p.get(/^--expand-url$/).map((v) => ({ ...v, expand: true }))], files, stdin, redirect, dynData: config.length > 0 || p.flags.some(([, v]) => v?.dyn) };
 }
 
 function wget(args) {
   const p = parse(args, WGET_VALUE);
   if (!p.has(/^--(post|body)-(data|file)$/)) return;
   const files = p.get(/^--(post|body)-file$/);
-  return { what: 'wget upload', redirect: p.has(/^(-e|--execute)$/), urls: p.pos, files: files.filter((v) => v.t !== '-'), stdin: files.some((v) => v.t === '-'), dynData: p.flags.some(([, v]) => v?.dyn) };
+  // wget takes any unique start of a long option (--input=, --exec=); --config can set a proxy.
+  const redirect = p.has(/^(-e|-i)$/) || p.flags.some(([f]) => /^--[\w-]{2,}$/.test(f) && ['--execute', '--input-file', '--config'].some((o) => o.startsWith(f)));
+  return { what: 'wget upload', redirect, urls: p.pos, files: files.filter((v) => v.t !== '-'), stdin: files.some((v) => v.t === '-'), dynData: p.flags.some(([, v]) => v?.dyn) };
 }
 
 const hostOf = (u) => /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/]*@)?(\[[^\]]*\]|[^/:?#]+)/i.exec(u)?.[1] ?? '';
+// The host of a URL word that no expansion can change, else '' (#558). A word with an expansion keeps its host only
+// when every expansion is quoted (an unquoted one may split into a second URL) and the host, with any literal port,
+// is closed by / ? or # before the first one: in the host or port it can move the host (PORT=1@evil.example).
+// {{name}} in --expand-url counts as an expansion. $NAME or ${NAME} of a name in known (literalNames) is its value;
+// unquoted only when split is false and the value holds no blank or glob.
+function fixedHost(u, known = new Map(), split = true) {
+  if (!u.dyn && !(u.expand && u.t.includes('{{'))) return hostOf(u.t);
+  const src = (u.src ?? '').replace(/^--[\w-]+=/, '');
+  if (!src) return '';
+  let lit = '';
+  let q = '';
+  let done = false;
+  for (let k = 0; k < src.length; k++) {
+    const c = src[k];
+    const ref = c === '$' && /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(src.slice(k));
+    // zsh changes an unbraced $H by a modifier or subscript after it ($H:s/a/b/, $H:r, $H[1]): its value is unknown.
+    const name = ref && !(ref[2] && /^(\[|:[^\d$/"'])/.test(src.slice(k + ref[0].length))) && (ref[1] ?? ref[2]);
+    if (q === "'") {
+      if (c === "'") q = '';
+      else if (!done) lit += c;
+    } else if (name && known.has(name) && (q || (!split && !/[\s*?[\]]/.test(known.get(name))))) {
+      if (!done) lit += known.get(name);
+      k += ref[0].length - 1;
+    } else if (c === '$' || c === '`') {
+      if (!q) return '';
+      done = true;
+    } else if (c === '\\') {
+      if (!q) return '';
+      // In double quotes only \$ \` \" \\ drop the backslash; the shell keeps it before any other character.
+      const n = src[++k] ?? '';
+      if (!done) lit += '$`"\\'.includes(n) ? n : `\\${n}`;
+    } else if (c === '"') q = q ? '' : '"';
+    else if (c === "'" && !q) q = "'";
+    else if (!done) lit += c;
+    if (u.expand && lit.includes('{{')) done = true;
+  }
+  // Every expansion known: the whole URL is shown.
+  if (!done) return hostOf(lit);
+  const m = /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/?#]*@)?(\[[^\]]*\]|[^/:?#@[{]+)(?::\d+)?[/?#]/i.exec(lit);
+  return m?.[1] ?? '';
+}
+
+// Names this line surely set to a literal before each segment runs (#558): PORT=8197; curl "localhost:$PORT/x".
+// Only a top-level NAME=value or export NAME=value command counts, joined to what runs before it by ; a newline or &&
+// (&& only while no ; or newline follows it before the send), with no pipe, || or & on the way. Any command but the few
+// in KEEPS drops every name: a keyword's body may run in any order or not at all, and bash and zsh have many builtins
+// that set a name (read, printf -v, print -v, zparseopts, wait -p…). A function this line defines, or any other
+// assignment of the name, drops it too. A name the shell sets itself ($_ after every command, PWD after cd) is never known.
+// The secret scan and delete-match keep their own resolvers of names set earlier on a line; sharing one is card work.
+const KEEPS = new Set(['cd', 'echo', 'true', 'false', ':', 'test', '[', 'sleep', 'mkdir', 'pwd', 'ls', 'cat', 'curl', 'wget']);
+const SHELL_SET = /^(_|PWD|OLDPWD|REPLY|OPTARG|OPTIND|RANDOM|SRANDOM|SECONDS|LINENO|PPID|UID|EUID|GID|EGID|ERRNO|HISTCMD|MATCH|MBEGIN|MEND|match|mbegin|mend|status|pipestatus|argv|(BASH|ZSH|EPOCH|TTY)\w*)$/;
+function literalNames(command, segs) {
+  const before = new Map();
+  // zsh's ${(P)X::=v} sets the name held in X, which the line never writes: such a line knows no name.
+  if (command.includes('${(')) return before;
+  const known = new Map();
+  // A name the line may set where no NAME= word shows it, in arithmetic ($((H=134744072)) makes H 8.8.8.8, $[H++],
+  // a[H=1]=x, ${x:H=1}) or in ${H=x}, ${H:=x} and zsh's ${H::=x}, is never known: the line names more assignments of it
+  // than its NAME= words.
+  const words = new Map();
+  for (const s of segs) for (const x of s.w) if (x.assign) {
+    const n = /^[A-Za-z_]\w*/.exec(x.t)[0];
+    words.set(n, (words.get(n) ?? 0) + 1);
+  }
+  const moved = (n) => (command.match(new RegExp(String.raw`(^|[^\w$])${n}\s*(::?|\*\*|<<|>>|[-+*/%&|^])?=(?!=)|(^|\W)${n}\s*(\+\+|--)|(\+\+|--)\s*${n}\b`, 'g')) ?? []).length > (words.get(n) ?? 0);
+  // Names set after a &&: they ran only if what came before passed, so a ; or newline before the send drops them.
+  let chained = new Set();
+  let prev = 0;
+  for (const seg of segs) {
+    let gap = '';
+    let sure = false;
+    const first = seg.w[0];
+    const assigns = first && !first.dyn && first.t === 'export' ? seg.w.slice(1) : seg.w;
+    const setsOnly = assigns.length > 0 && assigns.every((x) => x.assign);
+    if (seg.depth === 0) {
+      gap = command.slice(prev, seg.start);
+      prev = seg.end;
+      // A gap with a pipe, ||, & or a ( ) group: this segment may not run, or not in this shell.
+      sure = /^(\s|;|&&)*$/.test(gap);
+      if (!sure || (first && !KEEPS.has(first.t) && !setsOnly)) known.clear();
+      if (/[;\n]/.test(gap)) {
+        for (const n of chained) known.delete(n);
+        chained = new Set();
+      }
+    }
+    before.set(seg, new Map(known));
+    for (const x of seg.w) if (x.assign) known.delete(/^[A-Za-z_]\w*/.exec(x.t)[0]);
+    if (sure && setsOnly) {
+      for (const x of assigns) {
+        const [, n, v] = /^([A-Za-z_]\w*)=(.*)$/s.exec(x.t) ?? [];
+        if (!n || x.dyn || SHELL_SET.test(n) || moved(n)) continue;
+        known.set(n, v);
+        if (/&&/.test(gap)) chained.add(n);
+      }
+    }
+  }
+  return before;
+}
 
 // A word whose substitution may build gh, curl or wget from any text, which the line's words do not show ($(printf
 // g%sh), $(echo g''h), $(echo g)h), as the secret scan's subAny does for git (#335). Two shapes run a literal name: a
@@ -211,10 +313,33 @@ const leadsBuilt = (x) => built(x) && /^["']?\s*(\$\(|`)/.test(x.src ?? '');
 // even when it names no gh, curl or wget.
 const SUBST = new RegExp(String.raw`\$\(|` + '`' + String.raw`|[<>]\(|(^|[^\w.-])(${BINDERS.join('|')})(?=[\s<>;&|]|$)`);
 
+// A line that may set a proxy, where curl or wget reads its config (HOME, CURL_HOME, XDG_CONFIG_HOME, WGETRC) or the
+// program path: a loopback URL may still go to another host, so nothing on it is loopback (#558).
+// zsh's path, cdpath and fpath arrays are tied to PATH and its kin, and HOME[1,-1]=x sets HOME.
+const SETS_NAME = [...BINDERS, 'export', 'declare', 'typeset', 'local', 'readonly', 'getopts', 'for', 'select', 'unset', 'print', 'vared', 'zparseopts', 'integer', 'float'];
+const REROUTE = new RegExp(String.raw`\b\w*_(proxy|PROXY)\b|(^|[^\w$])(PATH|HOME|CURL_HOME|XDG_CONFIG_HOME|WGETRC|SYSTEM_WGETRC)(\[[^\]]*\])?\s*\+?=|(^|[;&|\n({]\s*|\b(export|declare|typeset|local|readonly)\s+(-\w+\s+)*)(path|cdpath|fpath)(\[[^\]]*\])?\+?=|\b(${SETS_NAME.join('|')})\b[^;&|\n]*\b(PATH|HOME|CURL_HOME|XDG_CONFIG_HOME|WGETRC|SYSTEM_WGETRC)\b`);
+// Also read after quote removal (HO""ME=x). A sourced file, a setter whose name word comes from an expansion
+// (export "$X=…", printf -v "$X"), or a line that makes curl or wget another program (a function, alias, hash -p) may
+// set or run anything.
+function rerouted(command, segs) {
+  if (REROUTE.test(command) || REROUTE.test(segs.map((s) => s.w.map((x) => x.t).join(' ')).join(';'))) return true;
+  if (/\(\s*\)|(^|[\s;&|(])function\s/.test(command)) return true;
+  return segs.some(({ w: [first, ...args] }) => {
+    const t = first?.t ?? '';
+    if (/^(source|\.|alias|hash|enable|disable)$/.test(t)) return true;
+    const named = args.some((x) => x.dyn && /[$`]/.test((x.src ?? '').split('=')[0]));
+    return named && SETS_NAME.includes(t) && (!/^print/.test(t) || args.some((x) => /^-\w*v/.test(x.t)));
+  });
+}
+
 // Every send in a command line, with wrapped lines (sh -c, eval) read recursively.
-export function sends(command, cwd, depth = 0, outer = false) {
+export function sends(command, cwd, depth = 0, outer = false, wrapped = false) {
   const out = [];
   const segs = shellWords(command);
+  const reroute = wrapped || rerouted(command, segs);
+  const literal = literalNames(command, segs);
+  // A line that names IFS may split an unquoted known value into a second URL.
+  const split = /\bIFS\b/.test(command);
   const line = outer || segs.some((s) => s.w.some((x) => EGRESS_WORD.test(x.t)) || EGRESS_WORD.test(s.body));
   let dir = cwd;
   let dirLost = false;
@@ -256,7 +381,7 @@ export function sends(command, cwd, depth = 0, outer = false) {
       const code = name === 'eval' ? args.map((a) => a.t).join(' ') : codeWord?.t;
       const mark = { ...(dirLost && { dirLost }), ...(gitBefore && { gitBefore }) };
       if (leadsBuilt(codeWord)) uncertain(`a ${name} whose program comes from a substitution`);
-      else if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line).map((s) => ({ ...s, ...mark })));
+      else if (code !== undefined && depth < 4) out.push(...sends(code, dir, depth + 1, line, reroute).map((s) => ({ ...s, ...mark })));
       else if ((seg.piped || seg.here) && line) uncertain(`a ${name} fed through a pipe or here-document`);
       continue;
     }
@@ -272,8 +397,9 @@ export function sends(command, cwd, depth = 0, outer = false) {
     const send = name === 'gh' ? gh(args, dir) : name === 'curl' ? curl(args) : name === 'wget' ? wget(args) : undefined;
     if (!send) continue;
     if (send.urls) {
-      const hosts = send.urls.filter((u) => !u.dyn).map((u) => hostOf(u.t)).filter(Boolean);
-      if (hosts.length && hosts.every((h) => LOOPBACK.test(h)) && !send.urls.some((u) => u.dyn) && !send.redirect && !env.proxy) continue;
+      const all = send.urls.map((u) => fixedHost(u, literal.get(seg), split));
+      const hosts = all.filter(Boolean);
+      if (all.length && all.every((h) => LOOPBACK.test(h)) && !send.redirect && !env.proxy && !reroute) continue;
       send.target = hosts.length ? [...new Set(hosts)].join(', ') : 'an unknown host';
       send.own = false;
     }
