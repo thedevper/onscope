@@ -5,7 +5,7 @@ description: Restart this Claude Code session in place - same pane, folder, conv
 
 # Restart this session
 
-1. **The master** (ONSCOPE_MASTER is set): restart it with the master skill's `restart.mjs --self`, not this.
+1. **The master** (ONSCOPE_MASTER is set): restart it with the master skill's `restart.mjs --self`, not this; it works in a tmux pane or a cmux surface.
 2. **Where `/restart` exists** (it is listed among the slash commands), name it first in one line: the user types `/restart`. Use the script below when the user asks you to do it, or `/restart` is not there.
 3. **Otherwise**, as the last step of the turn: write one line that the session comes back on the same conversation in a few seconds, then run
 

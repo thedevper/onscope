@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The master restarts itself, so it picks up new settings and plugins:
-//   node restart.mjs --self --thread <name> [--dry-run]   (only inside tmux) a fresh session: same name and settings,
+//   node restart.mjs --self --thread <name> [--dry-run]   (inside tmux or a cmux surface) a fresh session: same name and settings,
 //                                                          a new id, no --resume; its handoff note is in thread <name>
 //   node restart.mjs --self --resume-same [--dry-run]     the old way: --resume <its id>, the whole context carried over
 // Fresh is the default (owner 2026-11-13): a master resumed all day carried about 268k tokens of context into every
@@ -26,7 +26,7 @@ import { installedRoot, TARGETS } from './shim.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// The master restarting itself (--self), only inside tmux: `tmux respawn-pane -k` on its own pane (TMUX_PANE)
+// The master restarting itself (--self) inside tmux: `tmux respawn-pane -k` on its own pane (TMUX_PANE)
 // ends it and runs, in that same pane and its recorded folder, its start line (same name and settings; with
 // `resume`, --resume <its id> too, else a fresh session under a new id), then the shell, so the pane keeps one. tmux does it all: nothing is typed into any session
 // and no cmux id is read (a master's own restart once typed its resume line into another session, because
@@ -45,7 +45,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // `old` is the master's own claude ({ pid, start }, masterProcess): the pane ends it before the new one starts.
 // respawn-pane -k only hangs the pane up, and a claude that lives through SIGHUP stayed on, idle beside the new
 // master and still holding its thread, while its tool call (this script) was the one killed (2026-11-15).
-export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } = {}) {
+// In a cmux surface (no tmux pane: CMUX_SURFACE_ID and CMUX_WORKSPACE_ID, #551) it returns { cmux } instead, as
+// sessionRestart does for any other session there: cmux has no respawn, so a helper outside this master ends `old`,
+// then types `cd <folder> && <start line>` into the surface's shell with cmux send. A bare claude, as the master's
+// own start in a cmux workspace typed it (worker.mjs --open): the surface's shell runs it with its own environment,
+// through cmux's shim. `cmux` is the absolute cmux; `shellParent` whether a shell runs the master's claude (the
+// surface keeps that shell; without one it would close). The caller checks the surface holds it (surfaceHolds).
+export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old, cmux, shellParent = false } = {}) {
   const sid = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || '';
   if (!env.ONSCOPE_MASTER) return { error: 'this is not a master session' };
   if (!/^[0-9A-Fa-f-]{36}$/.test(sid)) return { error: "this session's id is unknown" };
@@ -71,11 +77,34 @@ export function selfRespawn(env, argv, tmuxNames = [], { resume = false, old } =
   } catch (err) {
     return { error: err.message };
   }
-  if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) return { error: `the master is not in tmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+  if (!env.TMUX || !/^%\d+$/.test(env.TMUX_PANE ?? '')) {
+    if (!env.CMUX_SURFACE_ID || !env.CMUX_WORKSPACE_ID) return { error: `the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+    let text;
+    try {
+      const flags = [...modeFlags(argv), ...modelOf(argv)];
+      noBackslash(flags); // cmux send reads a backslash as an escape; \n alone is Enter
+      const typed = (r) => `cd ${quote(cwd)} && ${masterStartLine(file, flags, { resume: r })}`;
+      manual = typed(sid);
+      text = `${resume ? manual : typed()}\\n`;
+    } catch (err) {
+      return { error: err.message };
+    }
+    const end = endOld(old);
+    if (!cmux) return { error: `cmux was not found on PATH; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+    if (!shellParent) return { error: `no shell runs this master's claude, so its cmux surface would close when it ends; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+    if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
+    return { manual, sid, cmux: { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID, script: CMUX_SCRIPT(end, old.pid), text } };
+  }
   const end = endOld(old);
   if (!end) return { error: `this master's claude process was not found, so it could not be ended before a new one starts; to restart it, quit it and type in its tab: ${manual}`, line: manual };
   return { line, manual, sid, args: ['respawn-pane', '-k', '-t', env.TMUX_PANE, '-c', tmuxLiteral(cwd), `${end}; ${line}; exec ${quote(shell)} -l`] };
 }
+
+// The helper run in cmux: it ends the old claude (`end`, endOld), gives the surface's shell a moment to draw its
+// prompt, then types the line: /bin/sh -c <this> sh <cmux> <workspace> <surface> <text>. cmux has no respawn to
+// replace what runs there, so while old claude `pid` still lives (endOld skipped a pid whose start time changed, or
+// it lived through the kill) nothing is typed: the line would land in that claude's prompt.
+const CMUX_SCRIPT = (end, pid) => `${end}; sleep 1; kill -0 ${pid} 2>/dev/null && exit 1; exec "$1" send --workspace "$2" --surface "$3" -- "$4"`;
 
 // The step that ends the old master in the respawned pane, or '' when `old` is not a pid with a start time. Only
 // that process: the pid must still have the start time read before the respawn (ps lstart, words joined by one
@@ -260,9 +289,8 @@ export function sessionRestart(env, proc, { cwd, tmuxNames = [], shellParent = f
     if (!shellParent) return { error: `no shell runs this claude, so its cmux surface would close when it ends; ${manual}` };
     // A bare claude: the surface's own shell runs it as the owner's typing did, through cmux's shim and its hooks.
     // cmux send reads \n as Enter; the line holds no other backslash (noBackslash above).
-    // The sleep gives the surface's shell a moment to draw its prompt once claude has ended, before the line is typed.
     const text = `cd ${quote(cwd)} && ${start}\\n`;
-    return { manual, cmux: { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID, script: `${end}; sleep 1; exec "$1" send --workspace "$2" --surface "$3" -- "$4"`, text } };
+    return { manual, cmux: { surface: env.CMUX_SURFACE_ID, workspace: env.CMUX_WORKSPACE_ID, script: CMUX_SCRIPT(end, proc.pid), text } };
   }
   return { error: `this session is in neither tmux nor cmux; ${manual}` };
 }
@@ -304,18 +332,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
   const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => envNames(tmux(['show-environment', ...a]).stdout));
   const parentOf = (pid) => Number(psOut(['-o', 'ppid=', '-p', String(pid)]).trim()) || 0;
+  // Whether a shell runs claude process `proc` (in cmux the surface keeps that shell, which gets the line typed).
+  const shellRuns = (proc) => {
+    const parent = proc ? parentOf(proc.pid) : 0;
+    return parent > 1 && /^(?:sh|bash|zsh|fish|dash|ksh|tcsh|csh|nu)$/.test(basename(psOut(['-o', 'comm=', '-p', String(parent)]).trim()).replace(/^-/, ''));
+  };
+  let cmux;
+  try {
+    cmux = process.env.CMUX_SURFACE_ID ? which('cmux', { path: process.env.PATH ?? '' }) : undefined;
+  } catch {}
+  // Whether cmux surface `c.surface` runs claude `pid`; else the reason it does not, for the skipped line.
+  const surfaceRefusal = (c, pid) => {
+    const top = spawnSync(cmux, ['--id-format', 'uuids', 'top', '--workspace', c.workspace, '--processes', '--format', 'tsv'], { encoding: 'utf8', timeout: 10000 });
+    if (surfaceHolds(top.stdout, c.surface, pid)) return '';
+    return top.status === 0 ? ' (its CMUX_SURFACE_ID came from elsewhere)' : ` (cmux top failed: ${(top.stderr || top.error?.message || '').trim().split('\n')[0]})`;
+  };
+  // The helper in its own process group, so it outlives the claude it ends.
+  const helper = (c) => ['-c', c.script, 'sh', cmux, c.workspace, c.surface, c.text];
   if (o.session) {
     const say = (t) => process.stdout.write(`restart: ${t}\n`);
     const proc = masterProcess();
     // Its claude's own folder (lsof's cwd line), not this script's: a Bash tool's cd moves only the tool's shell. lsof is in
     // /usr/sbin on macOS, which a trimmed PATH may lack.
     const cwd = proc && /^n(\/.*)$/m.exec(spawnSync('lsof', ['-a', '-p', String(proc.pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 10000, env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/usr/sbin:/usr/bin` } }).stdout ?? '')?.[1];
-    const parent = proc ? parentOf(proc.pid) : 0;
-    const shellParent = parent > 1 && /^(?:sh|bash|zsh|fish|dash|ksh|tcsh|csh|nu)$/.test(basename(psOut(['-o', 'comm=', '-p', String(parent)]).trim()).replace(/^-/, ''));
-    let cmux;
-    try {
-      cmux = process.env.CMUX_SURFACE_ID ? which('cmux', { path: process.env.PATH ?? '' }) : undefined;
-    } catch {}
+    const shellParent = shellRuns(proc);
     // Its name from Claude Code's record of it: exact (ps splits a name with a space) and current after /rename.
     // Its id from there too when it has one: the record follows the live conversation (after /clear), the variable may not.
     const rec = proc ? liveSessions().find((s) => s.pid === proc.pid) : undefined;
@@ -340,29 +380,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       say(`failed: tmux ${t.status === 0 ? 'did not end this session' : `refused: ${(t.stderr || t.error?.message || '').trim()}`}; ${r.manual}`);
       process.exit(1);
     }
-    const top = spawnSync(cmux, ['--id-format', 'uuids', 'top', '--workspace', r.cmux.workspace, '--processes', '--format', 'tsv'], { encoding: 'utf8', timeout: 10000 });
-    if (!surfaceHolds(top.stdout, r.cmux.surface, proc.pid)) {
-      say(`skipped: cmux surface ${r.cmux.surface} does not run this session${top.status === 0 ? ' (its CMUX_SURFACE_ID came from elsewhere)' : ` (cmux top failed: ${(top.stderr || top.error?.message || '').trim().split('\n')[0]})`}; ${r.manual}`);
+    const why = surfaceRefusal(r.cmux, proc.pid);
+    if (why) {
+      say(`skipped: cmux surface ${r.cmux.surface} does not run this session${why}; ${r.manual}`);
       process.exit(1);
     }
-    const argv = ['-c', r.cmux.script, 'sh', cmux, r.cmux.workspace, r.cmux.surface, r.cmux.text];
+    const argv = helper(r.cmux);
     // The helper's own failure has no one to tell: the line to type is printed now, for a surface left at its shell.
     say(`${going} /bin/sh ${argv.map(quote).join(' ')}`);
     if (!o['dry-run']) say(`if it is not back in a few seconds, type: ${r.cmux.text.slice(0, -2)}`);
     if (o['dry-run']) process.exit(0);
-    // Its own process group, so the helper outlives this session's claude, which it ends.
     spawn('/bin/sh', argv, { detached: true, stdio: 'ignore' }).unref();
     process.exit(0);
   }
   const fresh = !o['resume-same'];
   const master = masterProcess();
-  const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master });
+  const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master, cmux, shellParent: Boolean(cmux) && shellRuns(master) });
   const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
   if (r.error || h.error) {
     process.stdout.write(`${MASTER_NAME}: skipped: ${r.error || h.error}\n`);
     process.exit(1);
   }
-  if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
+  if (r.cmux) {
+    const why = surfaceRefusal(r.cmux, master.pid);
+    if (why) {
+      process.stdout.write(`${MASTER_NAME}: skipped: cmux surface ${r.cmux.surface} does not run this master${why}; to restart it, quit it and type in its tab: ${r.manual}\n`);
+      process.exit(1);
+    }
+  } else if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
     process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.manual}\n`);
     process.exit(1);
   }
@@ -383,8 +428,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   const handoff = join(process.env.ONSCOPE_MASTER, 'master-handoff.json');
   if (fresh && !o['dry-run']) writeJsonAtomic(handoff, { from: r.sid, domain: h.domain, thread: h.thread, at: new Date().toISOString() });
   const notes = [refreshed, fresh ? `a fresh session (new id); it reads its handoff in ${h.thread}` : ''].filter(Boolean);
-  process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} tmux ${r.args.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
+  const [cmd, argv] = r.cmux ? ['/bin/sh', helper(r.cmux)] : ['tmux', r.args];
+  process.stdout.write(`${MASTER_NAME}: ${o['dry-run'] ? 'would run' : 'restarting; this turn ends here:'} ${cmd} ${argv.map(quote).join(' ')}\n${notes.map((n) => `${MASTER_NAME}: note: ${n}\n`).join('')}`);
   if (o['dry-run']) process.exit(0);
+  if (r.cmux) {
+    // cmux has no respawn: the helper ends this master, then types the line. Its own failure has no one to tell (the
+    // settings and the handoff record stay; a line typed by hand resumes the same id, and master-start reads no
+    // record from its own id), so the line to type is printed now.
+    process.stdout.write(`${MASTER_NAME}: if it is not back in a few seconds, type in its tab: ${r.manual}\n`);
+    spawn('/bin/sh', argv, { detached: true, stdio: 'ignore' }).unref();
+    process.exit(0);
+  }
   const t = tmux(r.args);
   // Reached only when tmux did not end this session (given a few seconds to).
   if (t.status === 0) await sleep(5000);
