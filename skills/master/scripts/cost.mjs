@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+// Where a master's tokens go (#575): read-only. Reads the Claude Code transcripts
+// (<config>/projects/<folder>/<session>.jsonl, and each session's subagents/*.jsonl) of the master and its
+// workers and prints, per session, the input, cache-write, cache-read and output tokens, the cache-hit rate
+// the cache misses and the first call's prompt size (the fixed cost every session pays before any work), plus
+// totals.
+// --since <date>: a date alone is local midnight.
+//
+//   node cost.mjs [--since <date>] [--json]      --since defaults to 7 days ago
+//
+// Which sessions: the master's (master-session.json, and every transcript in the master's own project folder,
+// ONSCOPE_CWD in master-settings.json, so past masters count too), the workers in the registry, and any
+// transcript whose first prompt is a worker brief from this data dir: an ended worker leaves the registry,
+// but its transcript still opens with "Read your onscope worker brief at <D>/briefs/<name>.md and start."
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { readJson } from '../../../scripts/lib/io.mjs';
+import { MASTER_NAME } from '../../../scripts/lib/master.mjs';
+import { configDir, dataDir } from '../../../scripts/lib/paths.mjs';
+import { quiet } from '../../../scripts/lib/sessions.mjs';
+import { parseDate } from '../../../scripts/lib/skill-usage.mjs';
+import { transcriptFile } from '../../../scripts/lib/wake.mjs';
+
+const HEAD = 512 * 1024; // the first prompt sits after the SessionStart hooks' output, well inside this
+const ID = /^[A-Za-z0-9-]{1,100}$/;
+const TOKENS = ['input', 'cacheWrite', 'cacheRead', 'output'];
+const SUMS = ['calls', ...TOKENS, 'misses', 'compactions'];
+
+// The parsed lines of a JSONL text that hold one of `has`, one at a time: tool output is most of a transcript's bytes,
+// and a line without `has` is never parsed. A line cut off by a write in progress is skipped.
+function* lines(text, ...has) {
+  for (const l of text.split('\n')) {
+    if (!has.some((h) => l.includes(h))) continue;
+    try {
+      yield JSON.parse(l);
+    } catch {}
+  }
+}
+
+// Sum one transcript's API calls at or after `since` (ms). An assistant message is written once per content
+// block, each line carrying the same message id and usage, so each id counts once (its last line wins: it
+// holds the final output count). A later call that read under half its prompt from the cache rewrote it: right
+// after a compaction (a compact_boundary line between it and the call before) that is a `compactions`, the
+// expected cost of a summary replacing the context; any other is a miss (the cache expired, or the model, tools
+// or system prompt changed). `first` is the session's own first call, null when that call came before `since`.
+const empty = () => ({ ...Object.fromEntries(SUMS.map((k) => [k, 0])), first: null, models: {} });
+
+export function usageOf(text, since = 0) {
+  const calls = new Map();
+  let line = 0;
+  let compacted = false;
+  for (const r of lines(text, '"usage"', '"compact_boundary"')) {
+    line += 1;
+    if (r.type === 'system' && r.subtype === 'compact_boundary') {
+      compacted = true;
+      continue;
+    }
+    const u = r?.message?.usage;
+    if (r.type !== 'assistant' || !u || r.message.model === '<synthetic>') continue;
+    const key = r.message.id ?? r.requestId ?? `line ${line}`;
+    const was = calls.get(key);
+    calls.set(key, { u, model: r.message.model, in: !since || Date.parse(r.timestamp) >= since, compact: was ? was.compact : compacted });
+    if (!was) compacted = false;
+  }
+  const t = empty();
+  let i = 0;
+  for (const { u, model, in: inside, compact } of calls.values()) {
+    const call = { input: u.input_tokens || 0, cacheWrite: u.cache_creation_input_tokens || 0, cacheRead: u.cache_read_input_tokens || 0, output: u.output_tokens || 0 };
+    if (!inside) {
+      i += 1;
+      continue;
+    }
+    if (i++ === 0) t.first = promptOf(call);
+    else if (call.cacheRead < promptOf(call) / 2) t[compact ? 'compactions' : 'misses'] += 1;
+    t.calls += 1;
+    for (const k of TOKENS) t[k] += call[k];
+    t.models[model] = (t.models[model] || 0) + 1;
+  }
+  return t;
+}
+
+const promptOf = (t) => t.input + t.cacheWrite + t.cacheRead;
+export const hitRate = (t) => (promptOf(t) ? t.cacheRead / promptOf(t) : 0);
+
+function add(a, b) {
+  for (const k of SUMS) a[k] += b[k];
+  for (const [m, n] of Object.entries(b.models)) a.models[m] = (a.models[m] || 0) + n;
+  return a;
+}
+
+function head(file) {
+  const fd = openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(HEAD);
+    return buf.subarray(0, readSync(fd, buf, 0, HEAD, 0)).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// The worker name when the transcript's first typed prompt is a brief from data dir D, else null.
+export function briefName(text, D) {
+  for (const r of lines(text, '"type":"user"')) {
+    if (r.type !== 'user' || typeof r.message?.content !== 'string') continue;
+    const m = /^Read your onscope worker brief at (.+)\/briefs\/([A-Za-z0-9._-]+)\.md and start\.$/.exec(r.message.content.trim());
+    return m && m[1] === D ? m[2] : null;
+  }
+  return null;
+}
+
+const list = (dir) => quiet(() => readdirSync(dir), []);
+
+// Every session the master paid for since `since`: {rows: [{name, session, main, subagents}], skipped}. A file
+// that cannot be read is named in `skipped`, never counted as nothing in silence.
+export function collect({ since = 0, config = configDir(), D = dataDir() } = {}) {
+  const projects = join(config, 'projects');
+  if (!existsSync(projects)) throw new Error(`no transcripts folder at ${projects}`);
+  const named = new Map(); // session id -> name
+  const masterSession = readJson(join(D, 'master-session.json'))?.sessionId;
+  if (ID.test(masterSession ?? '')) named.set(masterSession, 'master');
+  for (const w of readJson(join(D, 'workers.json'))?.workers ?? []) if (ID.test(w?.session ?? '')) named.set(w.session, w.name);
+  const masterCwd = readJson(join(D, 'master-settings.json'))?.env?.ONSCOPE_CWD;
+  const masterFile = typeof masterCwd === 'string' ? transcriptFile(config, 'x', masterCwd) : null;
+  const masterFolder = masterFile && basename(dirname(masterFile));
+
+  const rows = [];
+  const skipped = [];
+  for (const folder of list(projects)) {
+    for (const f of list(join(projects, folder))) {
+      if (!f.endsWith('.jsonl')) continue;
+      const session = basename(f, '.jsonl');
+      const file = join(projects, folder, f);
+      const subDir = join(projects, folder, session, 'subagents');
+      try {
+        // A file last written before `since` holds nothing after it.
+        const fresh = (p) => !since || statSync(p).mtimeMs >= since;
+        const subs = list(subDir).filter((s) => s.endsWith('.jsonl')).map((s) => join(subDir, s)).filter(fresh);
+        if (!fresh(file) && !subs.length) continue;
+        // The master's folder may hold the owner's own sessions too; the master's transcript carries its name.
+        const name = named.get(session) ?? (folder === masterFolder ? (head(file).includes(`"agentName":"${MASTER_NAME}"`) ? 'master' : null) : briefName(head(file), D));
+        if (!name) continue;
+        const main = usageOf(readFileSync(file, 'utf8'), since);
+        const subagents = subs.reduce((a, s) => {
+          const u = usageOf(readFileSync(s, 'utf8'), since);
+          if (u.calls) a.count += 1;
+          return add(a, u);
+        }, { ...empty(), count: 0 });
+        if (main.calls || subagents.calls) rows.push({ name, session, main, subagents });
+      } catch (err) {
+        skipped.push(`${session}: ${err.code ?? err.message}`);
+      }
+    }
+  }
+  rows.sort((a, b) => (b.name === 'master') - (a.name === 'master') || a.name.localeCompare(b.name) || a.session.localeCompare(b.session));
+  return { rows, skipped };
+}
+
+export function totals(rows) {
+  const t = { sessions: rows.length, main: empty(), subagents: { ...empty(), count: 0 }, firstPrompt: 0 };
+  for (const r of rows) {
+    add(t.main, r.main);
+    add(t.subagents, r.subagents);
+    t.subagents.count += r.subagents.count;
+    t.firstPrompt += r.main.first ?? 0;
+  }
+  return t;
+}
+
+const n = (x) => x.toLocaleString('en-US');
+const pct = (t) => `${(hitRate(t) * 100).toFixed(1)}%`;
+const model = (t) => Object.entries(t.models).sort((a, b) => b[1] - a[1])[0]?.[0] ?? '-';
+
+export function render(rows, since, skipped = []) {
+  const head = ['session', 'id', 'model', 'calls', 'input', 'cache-write', 'cache-read', 'output', 'hit', 'miss', 'compact', 'first'];
+  const line = (label, id, t, first = t.first) => [label, id, model(t), n(t.calls), n(t.input), n(t.cacheWrite), n(t.cacheRead), n(t.output), pct(t), n(t.misses), n(t.compactions), first == null ? '-' : n(first)];
+  const table = [head];
+  for (const r of rows) {
+    if (r.main.calls) table.push(line(r.name, r.session.slice(0, 8), r.main));
+    if (r.subagents.calls) table.push(line(`  ${r.name} subagents (${r.subagents.count})`, '', r.subagents));
+  }
+  const t = totals(rows);
+  const all = add(add(empty(), t.main), t.subagents);
+  table.push(line(`total main (${t.sessions} sessions)`, '', t.main, t.firstPrompt));
+  table.push(line(`total subagents (${t.subagents.count})`, '', t.subagents));
+  table.push(line('total', '', all));
+  const width = head.map((_, i) => Math.max(...table.map((r) => r[i].length)));
+  const out = table.map((r) => r.map((c, i) => (i < 3 ? c.padEnd(width[i]) : c.padStart(width[i]))).join('  ').trimEnd());
+  const day = new Date(since);
+  const local = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+  const unread = skipped.length ? [`${skipped.length} transcript(s) could not be read and are not counted: ${skipped.slice(0, 5).join('; ')}`] : [];
+  return [`onscope cost since ${local} (first = the first call's prompt tokens; hit = cache-read / all prompt tokens; miss = later calls that read under half their prompt from the cache, compact = those right after a compaction; first is - for a session that began before it)`, ...out, ...unread].join('\n');
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  try {
+    const { values: o } = parseArgs({ options: { since: { type: 'string' }, json: { type: 'boolean' } } });
+    const since = o.since === undefined ? Date.now() - 7 * 86400e3 : parseDate(o.since, 'since').getTime();
+    const { rows, skipped } = collect({ since });
+    process.stdout.write(`${o.json ? JSON.stringify({ since: new Date(since).toISOString(), rows, totals: totals(rows), skipped }, null, 2) : render(rows, since, skipped)}\n`);
+  } catch (err) {
+    process.stderr.write(`onscope cost: ${err.message}\n`);
+    process.exit(1);
+  }
+}
