@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// gc.auto=0 below: no commit or fetch here leaves a detached maintenance writing after the script ends.
 // The caller's GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or -c settings would point every command at its repo.
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
@@ -15,7 +16,7 @@ const env = {
   GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
 };
 function git(cwd, ...args) {
-  const r = spawnSync('git', ['-c', 'init.defaultBranch=main', '-c', 'protocol.file.allow=always', ...args], { cwd, env, encoding: 'utf8' });
+  const r = spawnSync('git', ['-c', 'init.defaultBranch=main', '-c', 'protocol.file.allow=always', '-c', 'gc.auto=0', ...args], { cwd, env, encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`git ${args.join(' ')} in ${cwd}: ${r.stderr.trim()}`);
   return r.stdout.trim();
 }
@@ -37,6 +38,10 @@ function origin(name) {
   const bare = join(root, `${name}.git`);
   const seed = join(root, `${name}-seed`);
   git(root, 'init', '-q', '--bare', bare);
+  // A push here starts an auto gc or maintenance that holds objects/maintenance.lock, and a local clone
+  // copying objects/ dies when the lock goes mid-copy (#559). A local push drops the pusher's -c, so the
+  // origin's own config turns it off (receive.autogc works on every git version, maintenance.auto from 2.47).
+  git(bare, 'config', 'receive.autogc', 'false');
   git(root, 'init', '-q', seed);
   commit(seed, 'a.txt', 'one\n', 'base');
   git(seed, 'push', '-q', bare, 'main');

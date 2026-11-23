@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const SCRIPT = join(ROOT, 'skills/review/scripts/repo-states.mjs');
-const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+// No GIT_DIR or the like from the caller: the push below would go to the caller's repo.
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd, ...args) => spawnSync('git', args, { cwd, env, encoding: 'utf8' });
 const out = (cwd, ...args) => {
   const r = git(cwd, ...args);
@@ -50,4 +51,10 @@ test('repo-states makes each named state, inside the folder given', () => {
   assert.match(out(odd, 'status', '--porcelain'), /"with space\/na\\303\\257ve\.txt"/, 'plain status quotes and escapes');
   const z = out(odd, 'status', '--porcelain', '-z').split('\0');
   assert.ok(z.includes('R  with space/naïve.txt') && z.includes('old.txt') && z.includes('?? tab\there.txt'), z.join('|'));
+
+  // #559: a push into an origin started a detached `git maintenance run --auto` holding
+  // objects/maintenance.lock, and a local clone of that origin died when the lock went mid-copy.
+  const p = spawnSync('git', ['push', '-q', 'origin', 'HEAD:refs/heads/probe'], { cwd: dir.unpushed, env: { ...env, GIT_TRACE: '1' }, encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  assert.doesNotMatch(p.stderr, /maintenance run --auto|gc --auto/, 'the push started auto maintenance in its origin');
 });
