@@ -277,3 +277,72 @@ test('CLI: --rebaseline only after a provisional run and never with --accept-ui;
   }
   assert.doesNotMatch(cli(dir, 'run').json.message, /older qa-web/);
 });
+
+// #534: a repo from qa-web 1 kept its bug tests as e2e/bug-<n>-*.spec.ts marked test.fail(), run by a bug project
+// added by hand to the old config. After init --refresh the bug run takes only qa/bugs/*.qa.ts (own), so a spec the
+// repo's own config leaves out ran nowhere, unseen. The refresh says so and how to move them, and the run and the
+// comment name each open bug whose test ran in no project. No browser: the repo's `test:` command stands in for
+// Playwright and writes a result for the repo's suite alone, as when its config ignores the bug specs.
+test('init --refresh names bug tests outside qa/bugs/; a run and its comment name an open bug whose test ran nowhere', () => {
+  const dir = tmp();
+  cpSync(SAMPLE, dir, { recursive: true });
+  standIn(dir);
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'index.js'), "export const defineConfig = (c) => c; export const devices = {}; export const chromium = { launch: async () => ({ close: async () => {} }) };\n");
+  writeFileSync(join(dir, 'fake-pw.mjs'), [
+    "import { writeFileSync } from 'node:fs';",
+    'const s = JSON.parse(process.env.QA_WEB_SETTINGS);',
+    "const spec = { title: 'AC1.1 shows the slots', file: 'e2e/booking.spec.ts', tests: [{ projectName: 'regression', status: 'expected', results: [{}] }] };",
+    "writeFileSync(s.results, JSON.stringify({ suites: [{ file: 'e2e/booking.spec.ts', specs: [spec] }] }));",
+  ].join('\n'));
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace('qa-web: 1\n', 'qa-web: 1\ntest: node fake-pw.mjs\n'));
+  writeFileSync(join(dir, 'e2e', 'bug-101-example.spec.ts'), "import { test } from '@playwright/test';\ntest.fail('BUG-101 the book link is missing', async () => {});\n");
+  const report = readFileSync(join(dir, 'qa', 'bugs', 'BUG-1-empty-phone.md'), 'utf8');
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-101-example.md'), report.replace('id: BUG-1', 'id: BUG-101').replace('test: e2e/booking.spec.ts', 'test: e2e/bug-101-example.spec.ts'));
+  writeFileSync(join(dir, 'playwright.qa-web.config.mjs'), '// written by an older qa-web\nexport default {};\n');
+
+  const refreshed = cli(dir, 'init', '--refresh');
+  assert.equal(refreshed.code, 0, refreshed.stderr);
+  assert.match(refreshed.json.notes[0], /^2 open bug tests are outside qa\/bugs\/ \(e2e\/booking\.spec\.ts, e2e\/bug-101-example\.spec\.ts\)\. With `bug-tests: own`/);
+  assert.match(refreshed.json.notes[0], /set `bug-tests: expected-fail`.*move it to qa\/bugs\/BUG-<n>-<slug>\.qa\.ts with no test\.fail\(\) and its assertion in `test\.step\('check', …\)`/);
+  assert.equal(cli(dir, 'init', '--refresh').json.notes, undefined, 'said once, with the refresh, not by every init');
+
+  const r = cli(dir, 'run');
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.run.notRun.map((n) => [n.id, n.test]), [['BUG-101', 'e2e/bug-101-example.spec.ts']], 'BUG-1 ran in the repo\'s suite');
+  assert.match(r.json.run.notRun[0].why, /^with `bug-tests: own` \(the default\) the bug run takes only qa\/bugs\/\*\.qa\.ts, and the repo's suite does not pick this file up\. .*set `bug-tests: expected-fail`/);
+  const fits = cli(dir, 'report').json;
+  assert.match(fits.body, /⚠️ BUG-101's test \(`e2e\/bug-101-example\.spec\.ts`\) did not run: with `bug-tests: own`/);
+  assert.deepEqual([fits.warnings, fits.fullReport, fits.chars], [undefined, undefined, fits.body.length]);
+  // #539 at the CLI: a comment too long for GitHub is shortened, says so, and keeps the whole report beside it; the
+  // next report that fits removes that copy, so an old one is never read as this run's.
+  const notes = join(dir, '.qa-web', 'review.md');
+  writeFileSync(notes, `- ${'y'.repeat(70_000)}\n`);
+  const long = cli(dir, 'report').json;
+  assert.ok(long.chars <= 65536 && readFileSync(join(dir, '.qa-web', 'comment.md'), 'utf8').length === long.chars, String(long.chars));
+  assert.match(long.warnings.join('\n'), /more than one GitHub comment holds[\s\S]*cut at \d+/);
+  assert.match(readFileSync(long.fullReport, 'utf8'), /y{70000}/);
+  writeFileSync(notes, '- short\n');
+  assert.equal(cli(dir, 'report').json.fullReport, undefined);
+  assert.equal(existsSync(long.fullReport), false);
+  // In a git repo a report changed on this branch stays in full: one committed since the default branch (here a clone
+  // with no origin, so no origin/HEAD: main is the default), and one not yet committed, a name git would quote too.
+  // A report not changed since main is a line.
+  const g = (...a) => assert.equal(spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...a], { cwd: dir }).status, 0, a.join(' '));
+  g('init', '-q', '-b', 'main'); g('add', '-A'); g('commit', '-qm', 'base'); g('switch', '-qc', 'feat');
+  const one = join(dir, 'qa', 'bugs', 'BUG-1-empty-phone.md');
+  writeFileSync(one, readFileSync(one, 'utf8').replace('3. Press Book.', '3. Press Book twice.'));
+  g('commit', '-qam', 'BUG-1 steps');
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-102-naïve café.md'), report.replace('id: BUG-1', 'id: BUG-102'));
+  writeFileSync(notes, `- ${'y'.repeat(70_000)}\n`);
+  const shown = cli(dir, 'report').json.body;
+  assert.match(shown, /\*\*BUG-102 \(high\)\*\* .* · `qa\/bugs\/BUG-102-naïve café\.md`\n\n<details>/);
+  assert.match(shown, /\*\*BUG-1 \(high\)\*\* .* · `qa\/bugs\/BUG-1-empty-phone\.md`\n\n<details>/);
+  assert.match(shown, /^- \*\*BUG-101 \(high\)\*\* /m);
+
+  // expected-fail and tagged say what each needs instead.
+  for (const [mode, want] of [['expected-fail', /runs in the repo's own suite, and the repo's Playwright config does not pick this file up/], ['tagged', /only tests with @qa-bug in their title/]]) {
+    writeFileSync(req, readFileSync(req, 'utf8').replace(/^(bug-tests: \S+\n)?test:/m, `bug-tests: ${mode}\ntest:`));
+    assert.match(cli(dir, 'run').json.run.notRun[0].why, want, mode);
+  }
+});

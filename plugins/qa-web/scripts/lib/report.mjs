@@ -152,9 +152,43 @@ function answered(run) {
 // snapshots: the OSes with baselines (platforms()); bugs: [{ file, meta, sections }]; review and explore: the
 // reviewer's and the explorer's notes, markdown or ''; history: the lines of .qa-web/history.jsonl, this run last;
 // proposed: the explorer's proposed acceptance criteria (.qa-web/proposed.md), markdown or ''.
-// Returns { body, attach, missing }: attach lists the image files the body references, for `gh pr comment --attach`;
-// missing, the ones named that are not on disk (left out of the body).
-export function compose({ run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true, history = [], proposed = '' }) {
+// changed: the bug report files changed on this branch or in the working tree (absolute paths); blob: the address a
+// repo path is linked under (https://github.com/<owner>/<repo>/blob/<sha>/), or null.
+// Returns { body, attach, missing, full?, warnings }: attach lists the image files the body references, for `gh pr
+// comment --attach`; missing, the ones named that are not on disk (left out of the body). GitHub refuses a comment
+// over 65,536 characters (#539): over it, the open bugs neither new this run nor changed are one line each, and if it
+// is still over, the body is cut with a note; full is then the whole report, and warnings say what was shortened.
+export function compose(args) {
+  const { limit = COMMENT_LIMIT } = args;
+  const whole = build(args, false);
+  const { older, ...plain } = whole;
+  if (fits(whole, limit)) return { ...plain, warnings: [] };
+  const brief = build(args, true);
+  const over = `the full comment is ${whole.body.length} characters, more than one GitHub comment holds (${COMMENT_LIMIT}, less room for the attached files' addresses)`;
+  // No older bug (every open one new or changed): nothing was made a line, so only the cut is said.
+  const warnings = brief.older ? [`${over}: ${plural(brief.older, 'older open bug')} ${brief.older === 1 ? 'is' : 'are'} one line each`] : [];
+  if (fits(brief, limit)) return { body: brief.body, attach: brief.attach, missing: brief.missing, full: whole.body, warnings };
+  // Still over: cut at a line, and keep only the files the kept part still names. A cut inside a bug's <details> is
+  // closed first, so the note is shown and not folded away with the steps.
+  const note = `\n\n⚠️ **Truncated**: this report is ${whole.body.length} characters, more than one comment holds. The whole report is \`.qa-web/report.md\` in the QA run.\n`;
+  const room = limit - note.length - CLOSE.length - ATTACH_LINK * brief.attach.length;
+  let kept = brief.body.slice(0, brief.body.lastIndexOf('\n', room));
+  if (kept.split('<details>').length > kept.split('</details>').length) kept += CLOSE;
+  const attach = brief.attach.filter((f) => kept.includes(`./${f}`) || kept.includes(`\`${f.split(/[/\\]/).pop()}\``));
+  warnings.push(`${brief.older ? `still ${brief.body.length} characters with those one-liners` : over}: cut at ${kept.length}, the rest is only in .qa-web/report.md`);
+  return { body: kept + note, attach, missing: brief.missing, full: whole.body, warnings };
+}
+
+// GitHub's limit for one issue or pull request comment. gh's --attach turns each `./file` link into an uploaded file's
+// address, longer than the path: ATTACH_LINK characters are kept free for each.
+export const COMMENT_LIMIT = 65536;
+const ATTACH_LINK = 120;
+const CLOSE = '\n\n</details>';
+const fits = (r, limit) => r.body.length + ATTACH_LINK * r.attach.length <= limit;
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+// The comment's text. brief: the open bugs neither new this run nor changed are one line each, with no pictures.
+function build({ run, tests, criteria, bugs, review, explore, root, snapshots = [], maxImages = 10, exists = () => true, history = [], proposed = '', changed = [], blob = null }, brief) {
   const attach = [];
   const missing = []; // named, but not on disk: gh would refuse the whole comment over one missing --attach file
   const img = (path, alt) => {
@@ -174,7 +208,6 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
   const gaps = untested(criteria, tests);
   // Bugs and failing checks are counted apart: a bug's own regression test fails until it is fixed, so one sum would
   // count that bug twice.
-  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   // A test marked expected-to-fail is its criterion's known bug: not a pass. One that is an open report's test (its
   // `test:` file, as openBugFailure reads it, or its BUG-<n> in the title) is that bug, already counted.
   const known = tests.filter((t) => t.status === 'known-bug');
@@ -191,14 +224,20 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
     const parts = Object.entries(STATUS_WORD).filter(([s]) => n[s]).map(([s, w]) => `${n[s]} ${w}`);
     return `| ${LAYER_NAME[l]} | ${parts.length ? parts.join(', ') : 'not run'} |`;
   });
-  const fresh = open.filter((b) => (run.pr && String(b.meta.pr) === String(run.pr)) || (run.date && b.meta.found === run.date)).length;
+  const isFresh = (b) => (run.pr && String(b.meta.pr) === String(run.pr)) || (run.date && b.meta.found === run.date);
+  const fresh = open.filter(isFresh).length;
   rows.push(`| Exploratory QA | ${explore?.trim() ? `${fresh} new bug${fresh === 1 ? '' : 's'}` : 'not run'} |`);
 
+  let older = [];
   const out = [head, '', where, '', '| Layer | Result |', '|---|---|', ...rows];
 
   if (open.length) {
     out.push('', '### Bugs');
-    for (const b of [...open].sort((x, y) => SEVERITY.indexOf(x.meta.severity) - SEVERITY.indexOf(y.meta.severity))) {
+    const sorted = [...open].sort((x, y) => SEVERITY.indexOf(x.meta.severity) - SEVERITY.indexOf(y.meta.severity));
+    // brief: a bug new this run or whose report changed is in full; the others, already reported, one line each.
+    const inFull = brief ? sorted.filter((b) => isFresh(b) || changed.includes(b.file)) : sorted;
+    older = sorted.filter((b) => !inFull.includes(b));
+    for (const b of inFull) {
       const crit = [].concat(b.meta.criteria ?? []).join(', ');
       out.push('', `**${b.meta.id} (${b.meta.severity})** ${b.meta.title}${crit ? ` · breaks ${crit}` : ''}${b.meta.viewport ? ` · ${b.meta.viewport}` : ''} · \`${relative(root, b.file)}\``);
       out.push('', `<details><summary>Steps, expected, actual</summary>`, '', b.sections.steps, '', `**Expected:** ${b.sections.expected}`, '', `**Actual:** ${b.sections.actual}`, '', '</details>');
@@ -207,6 +246,13 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
       // A video (formats.md, video:) shows a flow a still cannot. gh rewrites only the links in the body; an attached
       // file the body does not link goes at the end of the comment, where GitHub shows a video as a player.
       if (typeof b.meta.video === 'string' && attachOnly(`${root}/${b.meta.video}`)) out.push('', `Video: \`${b.meta.video.split(/[/\\]/).pop()}\`, at the end of this comment.`);
+    }
+    if (older.length) {
+      out.push('', `**Older open bugs** (${older.length}), one line each to keep this comment within GitHub's size limit; each report has the steps:`, '');
+      for (const b of older) {
+        const path = relative(root, b.file).split(/[/\\]/).join('/');
+        out.push(`- **${b.meta.id} (${b.meta.severity})** ${b.meta.title} · ${blob ? `[\`${path}\`](${blob}${path})` : `\`${path}\``}`);
+      }
     }
   }
 
@@ -230,6 +276,8 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
   }
 
   if (run.serverErrors) out.push('', `${plural(run.serverErrors, 'check')} failed on a server error (5xx). That is a site bug or a setup fault (a missing \`env:\` or \`env-file:\` in the requirements); a setup fault is fixed before these are read as bugs.`);
+  // An open bug whose test ran in neither run guards nothing (#534: a spec no project of the qa-web config matches).
+  for (const n of run.notRun ?? []) out.push('', `⚠️ ${n.id}'s test (\`${n.test}\`) did not run: ${n.why}`);
   for (const o of run.odd ?? []) out.push('', `${o.id}'s test (\`${o.test}\`) ${o.full} in the full bug run and ${o.alone} alone${o.alone === 'fails at its check' ? ': it depends on data the other bug tests change' : ''}.`);
 
   const shots = tests.filter((t) => t.layer === 'screenshot');
@@ -248,5 +296,5 @@ export function compose({ run, tests, criteria, bugs, review, explore, root, sna
   if (explore?.trim()) out.push('', '<details><summary>What exploratory QA covered</summary>', '', explore.trim(), '', '</details>');
   if (review?.trim()) out.push('', '### Review against the requirements', '', review.trim());
   out.push('', '<sub>qa-web reads the requirements and tests the running site; it does not read the code or the diff.</sub>');
-  return { body: out.join('\n') + '\n', attach, missing };
+  return { body: out.join('\n') + '\n', attach, missing, older: older.length };
 }

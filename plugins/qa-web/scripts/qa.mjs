@@ -8,7 +8,8 @@
 //   qa.mjs run [--pr N | --preview URL] [--accept-ui | --rebaseline]
 //                                                    run the repo's Playwright suite plus the UI checks, then the bug tests
 //   qa.mjs bug-test <file>… [--repeat-each N]        run bug regression tests alone (an explorer's check); N times each
-//   qa.mjs report [--pr N]                           write .qa-web/comment.md; print it and the images to attach
+//   qa.mjs report [--pr N]                           write .qa-web/comment.md (always within GitHub's comment limit;
+//                                                    the whole report in .qa-web/report.md when cut); print it and the images to attach
 // Every command prints JSON on stdout. A failing check is a finding, never an error: run exits 0 when Playwright ran.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -127,7 +128,12 @@ function init() {
     appendFileSync(ignore, `${cur && !cur.endsWith('\n') ? '\n' : ''}.qa-web/\n`);
     written.push(ignore);
   }
-  return { written, ...(replaced && { replaced }), baseConfig: repoConfig(root) };
+  // A refresh to bug-tests' places (config 3) leaves an open bug's test kept elsewhere, such as e2e/bug-<n>-*.spec.ts
+  // marked test.fail(), to the repo's own suite: said here, and by the run when it then runs nowhere (#534).
+  const mode = replaced?.length && existsSync(reqFile) ? parseRequirements(readFileSync(reqFile, 'utf8')).data.meta?.['bug-tests'] ?? 'own' : null;
+  const elsewhere = mode === 'own' ? bugs().filter((b) => b.meta.status === 'open' && typeof b.meta.test === 'string' && !ownPlace(b.meta.test)).map((b) => b.meta.test) : [];
+  const notes = elsewhere.length ? [`${elsewhere.length} open bug test${elsewhere.length === 1 ? ' is' : 's are'} outside qa/bugs/ (${elsewhere.slice(0, 3).join(', ')}${elsewhere.length > 3 ? ', …' : ''}). With \`bug-tests: own\` (the default) the bug run takes only qa/bugs/*.qa.ts, so ${elsewhere.length === 1 ? 'it runs' : 'they run'} only where the repo's own suite picks ${elsewhere.length === 1 ? 'it' : 'them'} up. For specs marked test.fail() in the repo's e2e folder, set \`bug-tests: expected-fail\` in the requirements front matter; or for each, ${MOVE}. \`qa.mjs run\` names any open bug whose test ran nowhere (run.notRun).`] : [];
+  return { written, ...(replaced && { replaced }), baseConfig: repoConfig(root), ...(notes.length && { notes }) };
 }
 
 function target(meta) {
@@ -177,7 +183,7 @@ function prepare() {
   const stale = older();
   if (stale.length) {
     const { file, version } = stale[0];
-    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT[file]}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests:; environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
+    fail(1, `${file} was written by an older qa-web (version ${version}; this one writes ${CURRENT[file]}). Run \`qa.mjs init --refresh\`: it writes the current files and keeps the old ones under .qa-web/old/. Then move each hand edit of the old file into the requirements front matter (formats.md, "How QA runs"): a sign-in setup project or storageState → auth: and storage-state:; a project or folder for bug tests → bug-tests: (e2e/bug-<n>-*.spec.ts marked test.fail() → bug-tests: expected-fail); environment or webServer env → env: or env-file:; a wrapper command → test:; covered or frozen content → mask: and clock:. Commit the new files with the QA changes: they are QA's files.`, { older: stale });
   }
   const where = target(req.meta);
   if (where.kind === 'local' && !where.start && !repoConfig(root)) fail(1, 'no way to start the dev server: add "start:" to the requirements front matter or a "dev" script to package.json');
@@ -269,6 +275,10 @@ function run() {
   }
 
   const all = [...main.tests, ...(bugRun?.tests ?? []).filter((t) => t.layer === 'bugs')];
+  // An open bug whose test ran in neither run guards nothing: named in the run and the report, never dropped unseen
+  // (#534). A run that only rewrites baselines runs no test of the suite.
+  const ran = new Set(all.map((t) => t.file));
+  const notRun = update ? [] : known.filter((b) => b.meta.status === 'open' && b.meta.test && !ran.has(b.meta.test)).map((b) => ({ id: b.meta.id, test: b.meta.test, why: notRunWhy(b.meta.test, qa.bugTests) }));
   const serverError = (t) => t.status === 'failed' && SERVER_ERROR.test(t.error);
   const serverErrors = all.filter(serverError).length;
   const written = main.tests.filter((t) => t.status === 'baseline').length;
@@ -283,7 +293,7 @@ function run() {
   const record = {
     ...where, date: today(), platform: process.platform, server, exitCode: main.exitCode, results: main.results,
     ...(bugRun && { bugResults: bugRun.results, bugExitCode: bugRun.exitCode }),
-    bugTests: qa.bugTests, layers: ctx.layers, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd,
+    bugTests: qa.bugTests, layers: ctx.layers, serverErrors, provisional: existsSync(provisional) ? JSON.parse(readFileSync(provisional, 'utf8')) : null, odd, notRun,
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify(record, null, 2));
   // The trend across runs (report): one line per commit and PR, never for a run that only rewrote baselines.
@@ -295,6 +305,16 @@ function run() {
   // that bug, already reported).
   const traces = all.filter((t) => t.status === 'failed' && t.trace && !openBugFailure(t, known)).map(({ title, project, trace }) => ({ title, project, trace }));
   return { ok: true, run: record, summary: count(all), ...(!update && { replayed: replayed(ctx.req.checks, main.tests) }), ...(traces.length && { traces }), ...(hint && { notes: [hint] }) };
+}
+
+// Why an open bug's test ran in no project, by where bug-tests: says bug tests live.
+const ownPlace = (f) => /^qa[/\\]bugs[/\\]/.test(f) && OWN_BUG.test(f);
+const MOVE = 'move it to qa/bugs/BUG-<n>-<slug>.qa.ts with no test.fail() and its assertion in `test.step(\'check\', …)`, and point the report\'s `test:` at it (formats.md)';
+function notRunWhy(file, mode) {
+  if (mode === 'expected-fail') return "with `bug-tests: expected-fail` it runs in the repo's own suite, and the repo's Playwright config does not pick this file up (its testDir, testMatch or testIgnore).";
+  if (mode === 'tagged') return 'with `bug-tests: tagged` the bug run takes only tests with @qa-bug in their title: add it to this one\'s title.';
+  if (ownPlace(file)) return 'it is in qa/bugs/ but no test in it ran: check that the file holds a test.';
+  return `with \`bug-tests: own\` (the default) the bug run takes only qa/bugs/*.qa.ts, and the repo's suite does not pick this file up. For a spec kept in the repo's e2e folder and marked test.fail() (an older qa-web layout), set \`bug-tests: expected-fail\` and let the repo's config run it, or ${MOVE}.`;
 }
 
 // An explorer's check of the tests it wrote, alone: each test's status and whether it failed at its check step. A
@@ -314,7 +334,7 @@ function bugTest() {
   // tagged: a file whose text names @qa-bug (the bug project greps titles; a file is one kind or the other).
   const isBug = (f) => (ctx.qa.bugTests === 'tagged'
     ? existsSync(join(root, f)) && /@qa-bug\b/.test(readFileSync(join(root, f), 'utf8'))
-    : /^qa[/\\]bugs[/\\]/.test(f) && OWN_BUG.test(f));
+    : ownPlace(f));
   const bugFiles = ctx.qa.bugTests === 'expected-fail' ? 0 : files.filter(isBug).length;
   if (bugFiles && bugFiles < files.length) fail(1, 'pass bug tests and kept checks in separate calls: they run in different Playwright runs');
   const phase = bugFiles ? 'bugs' : 'main';
@@ -349,10 +369,33 @@ function report() {
   const tests = [...read1(record.results), ...read1(record.bugResults).filter((t) => t.layer === 'bugs')];
   const read = (f) => (existsSync(join(out, f)) ? readFileSync(join(out, f), 'utf8') : '');
   const all = bugs();
-  const { body, attach, missing } = compose({ run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync });
+  const { body, attach, missing, full, warnings } = compose({ run: record, tests, criteria: requirements().checks, bugs: all.filter((b) => !b.problems.length), review: read('review.md'), explore: read('explore.md'), proposed: read('proposed.md'), history: history(), root, snapshots: platforms(join(root, `${UI_SPEC}-snapshots`)), exists: existsSync, changed: changedReports(), blob: blobBase(record.sha) });
   const file = join(out, 'comment.md');
   writeFileSync(file, body);
-  return { ok: true, comment: file, attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };
+  // Over GitHub's limit the comment is shortened (#539); the whole report stays beside it, and an older one goes.
+  const whole = join(out, 'report.md');
+  if (full) writeFileSync(whole, full);
+  else rmSync(whole, { force: true });
+  return { ok: true, comment: file, chars: body.length, ...(full && { fullReport: whole }), ...(warnings.length && { warnings }), attach, missingImages: missing, invalidBugs: all.filter((b) => b.problems.length).map((b) => ({ file: b.file, problems: b.problems })), summary: count(tests), body };
+}
+
+const git = (...a) => spawnSync('git', a, { cwd: root, encoding: 'utf8' });
+// The bug reports changed since this branch left the default branch, committed or not: shown in full in a comment
+// too long for all of them. Best effort: none when git cannot tell.
+function changedReports() {
+  const dir = resolve(root, opt.dir ?? 'qa/bugs');
+  // The default branch: origin/HEAD is unset in many clones (CI, a clone made before the remote's default was set).
+  const ref = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'].find((r) => git('rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
+  const base = ref && git('merge-base', 'HEAD', ref).stdout?.trim();
+  // -z: a name with a space or a non-ASCII letter is printed as is, not quoted.
+  const names = `${base ? git('diff', '-z', '--name-only', '--relative', base, '--', dir).stdout ?? '' : ''}${git('ls-files', '-z', '--others', '--exclude-standard', '--', dir).stdout ?? ''}`.split('\0');
+  return [...new Set(names.filter(Boolean).map((n) => resolve(root, n)))];
+}
+// Where a repo path is read on GitHub at this commit, for the one-line older bugs; null off GitHub or without a commit.
+function blobBase(sha) {
+  const repo = /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(git('remote', 'get-url', 'origin').stdout?.trim() ?? '')?.[1];
+  const prefix = git('rev-parse', '--show-prefix').stdout?.trim() ?? '';
+  return repo && /^[0-9a-f]{40}$/.test(sha ?? '') ? `https://github.com/${repo}/blob/${sha}/${prefix}` : null;
 }
 
 const SELF = fileURLToPath(import.meta.url);

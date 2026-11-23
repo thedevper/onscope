@@ -241,6 +241,58 @@ test('compose: headline, layer table, bugs by severity, failing checks with pict
   assert.doesNotMatch(gone.body, /BUG-2-1\.png/);
 });
 
+// #539: with many open bugs the comment went over GitHub's 65,536 characters (309,173 for 120 bugs) and gh could not
+// post it. Over the limit, the open bugs new this run or changed are in full and the older ones one line each; if the
+// rest is still too long, it is cut with a note; either way the whole report is kept and a warning says so.
+test('compose: a comment over GitHub\'s limit keeps new and changed bugs in full, older ones one line each, and fits', () => {
+  const long = 'x'.repeat(600);
+  const bug = (n, extra = {}) => ({ file: `/repo/qa/bugs/BUG-${n}-thing.md`, meta: { id: `BUG-${n}`, title: `Thing ${n} breaks`, severity: n % 2 ? 'high' : 'low', status: 'open', found: '2026-01-01', screenshots: [`qa/bugs/BUG-${n}-1.png`], ...extra }, sections: { steps: `1. ${long}\n2. ${long}`, expected: long, actual: long } });
+  const many = Array.from({ length: 120 }, (_, i) => bug(i + 1, i === 4 ? { pr: '7' } : {}));
+  const args = { run: { kind: 'local', pr: '7', date: '2026-11-23' }, tests: [], criteria: [], bugs: many, root: '/repo', changed: ['/repo/qa/bugs/BUG-9-thing.md'], blob: 'https://github.com/o/r/blob/abc/' };
+  const r = compose(args);
+  assert.ok(r.body.length + 120 * r.attach.length <= 65536, `${r.body.length} characters`);
+  assert.match(r.body, /^## qa-web: ❌ 120 open bugs/, 'every open bug is still counted');
+  // BUG-5 was found on this PR and BUG-9's report changed: in full, with their screenshots.
+  for (const id of ['BUG-5', 'BUG-9']) assert.match(r.body, new RegExp(`\\*\\*${id} \\(high\\)\\*\\* Thing \\d+ breaks · \`qa/bugs/${id}-thing\\.md\`\\n\\n<details>`));
+  assert.deepEqual(r.attach, ['qa/bugs/BUG-5-1.png', 'qa/bugs/BUG-9-1.png']);
+  assert.match(r.body, /\*\*Older open bugs\*\* \(118\)/);
+  assert.match(r.body, /^- \*\*BUG-2 \(low\)\*\* Thing 2 breaks · \[`qa\/bugs\/BUG-2-thing\.md`\]\(https:\/\/github\.com\/o\/r\/blob\/abc\/qa\/bugs\/BUG-2-thing\.md\)$/m);
+  assert.doesNotMatch(r.body, /BUG-2-1\.png/);
+  assert.equal(r.full, compose({ ...args, limit: Infinity }).body, 'the whole report is kept');
+  assert.match(r.warnings[0], /^the full comment is \d+ characters, more than one GitHub comment holds .*118 older open bugs are one line each$/);
+  assert.doesNotMatch(r.body, /Truncated/);
+  // Without a GitHub address the one-liners name the file.
+  assert.match(compose({ ...args, blob: null }).body, /^- \*\*BUG-2 \(low\)\*\* Thing 2 breaks · `qa\/bugs\/BUG-2-thing\.md`$/m);
+
+  // Still over with the one-liners (here a long review): cut at a line, with a note, and only the kept part's files.
+  const cut = compose({ ...args, review: 'y'.repeat(70_000) });
+  assert.ok(cut.body.length + 120 * cut.attach.length <= 65536, `${cut.body.length} characters`);
+  assert.match(cut.body, /\n\n⚠️ \*\*Truncated\*\*: this report is \d+ characters, more than one comment holds\. The whole report is `\.qa-web\/report\.md` in the QA run\.\n$/);
+  assert.match(cut.warnings[1], /^still \d+ characters with those one-liners: cut at \d+, the rest is only in \.qa-web\/report\.md$/);
+  assert.match(cut.full, /y{70000}/);
+  // Long sections of new bugs alone: the screenshots of the bugs cut off are not attached.
+  const fresh = Array.from({ length: 60 }, (_, i) => bug(i + 1, { pr: '7' }));
+  const shortened = compose({ ...args, bugs: fresh });
+  assert.ok(shortened.attach.length < 60 && shortened.attach.every((f) => shortened.body.includes(`./${f}`)), shortened.attach.join());
+  assert.ok(shortened.body.length + 120 * shortened.attach.length <= 65536, `${shortened.body.length} characters`);
+  // The cut lands inside a bug's <details>: it is closed before the note, so the note is not folded away.
+  const beforeNote = shortened.body.slice(0, shortened.body.indexOf('⚠️ **Truncated**'));
+  assert.equal(beforeNote.split('<details>').length, beforeNote.split('</details>').length, 'every <details> before the note is closed');
+  // No bug was made a line (all new): the warning says only the cut, never "0 older open bugs".
+  assert.equal(shortened.warnings.length, 1);
+  assert.match(shortened.warnings[0], /^the full comment is \d+ characters, more than one GitHub comment holds .*: cut at \d+, the rest is only in \.qa-web\/report\.md$/);
+
+  // Under the limit nothing changes: every bug in full, no warning, no second copy.
+  const small = compose({ ...args, bugs: many.slice(0, 3) });
+  assert.deepEqual([small.warnings, small.full, /Older open bugs/.test(small.body)], [[], undefined, false]);
+});
+
+// #534: an open bug whose test ran in neither run is named, with why, never dropped unseen.
+test('compose: an open bug whose test did not run is named with the reason', () => {
+  const body = compose({ run: { kind: 'local', notRun: [{ id: 'BUG-101', test: 'e2e/bug-101-x.spec.ts', why: 'the reason.' }] }, tests: [], criteria: [], bugs: [], root: '/repo' }).body;
+  assert.match(body, /\n\n⚠️ BUG-101's test \(`e2e\/bug-101-x\.spec\.ts`\) did not run: the reason\.\n/);
+});
+
 test('count: every status present, zero when none', () => {
   assert.deepEqual(count(flatten(RESULTS)), { passed: 1, failed: 2, flaky: 1, baseline: 1, skipped: 1, 'known-bug': 0 });
   assert.deepEqual(count([]), { passed: 0, failed: 0, flaky: 0, baseline: 0, skipped: 0, 'known-bug': 0 });
