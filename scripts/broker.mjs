@@ -1,6 +1,7 @@
 // PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the data dir
-// and waits for queue/<id>.decision, which only the master writes on the owner's yes. Its one allow of its own is a
-// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush).
+// and waits for queue/<id>.decision, which only the master writes on the owner's yes. Its two allows of its own are a
+// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush), and, in
+// bypassPermissions, a push line whose every push the push switch lets run at its folder (#561, pushRunsBySwitch).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
@@ -18,7 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
-import { dataDir } from './lib/paths.mjs';
+import { dataDir, settingsPath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
 
 let cleanup = () => {};
@@ -134,6 +135,35 @@ export function pushOf(command, cwd = '') {
   if ([cd?.[1], m?.[1]].some((d) => d !== undefined && /(?:^|\/)\.\.(?:\/|$)/.test(unquote(d)))) return undefined;
   return m ? { branch: m.groups.b, cwd: m[1] ? resolve(at, unquote(m[1])) : at } : undefined;
 }
+// #561: a worker's settings ask before every git push (worker.mjs PUSH_ASKS), since in bypassPermissions the secret
+// scan never asks and the machine-wide Bash(git push *) rule is gone once any narrower push switch is set (#404): a
+// worker's push in a repo whose switch asks ran unasked. So the request reaches here for every push, and a line whose
+// pushes the switch all lets run (push = auto in each one's folder, read as the secret scan reads the line and the
+// switch) is allowed at once, as before. Its allow answers the whole call, so every step of the line must be one of
+// the plain shapes a push line takes (cd; git add, commit, push, status, fetch, pull, rebase,
+// reset, switch, merge, log, diff, rev-parse or branch with no option that runs a program; tail), in fixed words: anything else (a
+// `claude plugin install` or `git clone` another ask rule guards, a redirect, an expansion, sh -c), a git step the
+// scan cannot read, and a switch or line that cannot be read go to the pane.
+const STEP = /^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push|status|fetch|pull|rebase|reset|switch|merge|log|diff|rev-parse|branch)(?!.* (?:-x|--exec|--receive-pack|--upload-pack)(?:[= ]|$))(?: .*)?|tail -(?:n )?\d{1,4})$/s;
+export async function pushRunsBySwitch(input) {
+  if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return false;
+  try {
+    const command = String(input.tool_input?.command ?? '');
+    const { shellWords } = await import('./shell-words.mjs');
+    const steps = shellWords(command);
+    if (!steps.length || steps.some((s) => s.depth || s.here || s.out?.length || s.w.some((w) => w.dyn) || !STEP.test(s.w.map((w) => w.t).join(' ')))) return false;
+    const { gitActions } = await import('./secret-scan.mjs');
+    const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
+    const actions = gitActions(command, String(input.cwd || process.cwd()));
+    const pushes = actions.filter((a) => a.kind === 'push');
+    if (!pushes.length || actions.some((a) => a.kind === 'any' || a.blind || a.gone)) return false;
+    const state = readSafety();
+    const defs = defaults(readJson(settingsPath()) ?? {});
+    return pushes.every((a) => effective(state, 'push', scopesFor(a.ctx.dir, a.ctx.env, state), defs).value !== 'ask');
+  } catch {
+    return false;
+  }
+}
 // The branch a plain push in the worker's own worktree sends, or undefined: never main, master, HEAD or a ref path
 // (heads/main is main), and git must know it as a local branch there and not as a tag (v1.2.3 pushes a tag), so the
 // name pushes only that branch.
@@ -183,6 +213,7 @@ export function carriedPush(lib, D, name, branch, now = Date.now(), worktree = '
 
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
+  if (await pushRunsBySwitch(input)) answer('allow');
   const branch = pushedBranch(input, worker.worktree);
   // A carry that fails (a library or the lock) falls through to the owner's prompt, as before #403.
   if (branch) try {

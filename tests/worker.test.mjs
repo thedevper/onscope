@@ -1573,7 +1573,7 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
   // A real start writes the same, so Claude Code holds a prompting session's message (its schema; not run here).
   assert.equal(runUnder(s, ['--permission-mode', 'bypassPermissions'], ['--repo', s.repo, '--name', 'refund', ...BASE]).code, 0);
   const written = JSON.parse(readFileSync(settings, 'utf8'));
-  assert.deepEqual(Object.keys(written), ['hooks']);
+  assert.deepEqual(Object.keys(written), ['permissions', 'hooks']);
   // The hook that keeps a peer's message from the worker, as Claude Code runs a settings hook: one shell line.
   const [hook] = written.hooks.UserPromptSubmit[0].hooks;
   assert.equal(hook.type, 'command');
@@ -1613,13 +1613,17 @@ test('with no sandbox switch set a worker starts unsandboxed, from its own setti
   const { settings, open } = JSON.parse(dry.stdout);
   // No sandbox key at all: the owner's own sandbox settings, if any, still apply.
   assert.equal(settings.sandbox, undefined);
-  assert.equal(settings.permissions, undefined);
-  assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit'], 'the peer guard stays, no denial log');
+  // #561: every git push asks, so the broker gets it (it allows one the push switch lets run).
+  assert.deepEqual(settings.permissions, { ask: ['Bash(git push *)', 'Bash(git -C * push *)'] });
+  assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit', 'Stop'], 'the peer guard and the ask guard, no denial log');
+  // #562: the Stop hook runs D's copy of the ask guard, by bare node.
+  assert.equal(settings.hooks.Stop[0].hooks[0].command.endsWith(`onscope-ask-guard '${join(D, 'ask-guard.mjs')}'`), true, settings.hooks.Stop[0].hooks[0].command);
   assert.match(open.command, /worker-settings-unsandboxed\.json/);
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
   const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
   assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings-unsandboxed.json'));
+  assert.equal(readFileSync(join(D, 'ask-guard.mjs'), 'utf8'), readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'ask-guard.mjs'), 'utf8'));
   assert.match(res.stdout, /Not sandboxed: no confirmed sandbox switch is set \(the owner turns it on with "sandbox ask" for a repo, project or globally\)\./);
 });
 
@@ -1638,7 +1642,7 @@ test('the owner\'s sandbox switch on (repo or global) sandboxes the worker: the 
     assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains')]);
     assert.deepEqual(settings.sandbox.network.allowUnixSockets, [...new Set([join(s.home, 'agent.sock'), join(realpathSync(s.home), 'agent.sock')])]);
     assert.equal(settings.sandbox.network.strictAllowlist, true);
-    assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true });
+    assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true, ask: ['Bash(git push *)', 'Bash(git -C * push *)'] });
     assert.deepEqual(settings.hooks.PostToolUse[0].hooks[0].args, [join(D, 'sandbox-log.mjs')]);
     assert.ok(settings.hooks.UserPromptSubmit, 'the peer guard stays');
     // Nothing under D but its domains folder is writable: not the queue, safety.json or the marks.

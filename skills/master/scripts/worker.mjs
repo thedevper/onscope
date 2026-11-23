@@ -92,6 +92,7 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 mkdirSync(dataDir(), { recursive: true });
 const D = realpathSync.native(dataDir());
 const peerGuard = join(D, 'peer-guard.mjs'); // the copy every worker's hook runs, and an adopted worker's own check
+const askGuard = join(D, 'ask-guard.mjs'); // the copy every started worker's Stop hook runs (#562)
 const masterCheckFile = join(D, 'master-check.mjs'); // an adopted worker's sender check; it imports peerGuard beside it
 const CFG = realpathSync.native(configDir());
 const ROOT = realpathSync.native(pluginRoot());
@@ -1367,10 +1368,20 @@ const sandboxLine = sandboxed
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
 const GUARD_SH = `if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; case $(cat) in *cross-session-message*) printf '%s\\n' '{"decision":"block","reason":"onscope: no node on this session PATH (or no peer guard), so a cross-session message was kept from this worker; typed prompts still reach it"}' ;; esac; exit 0`;
 const INBOUND_HOOK = { UserPromptSubmit: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(GUARD_SH)} onscope-peer-guard ${quote(peerGuard)}`, timeout: 10, onFailure: 'block' }] }] };
+// #562: a worker that ends its turn on a question to the owner in its own session is told, once, to put it where the
+// pane draws it (lib/ask-guard.mjs, copied to D like the peer guard). With no node it lets the stop through.
+const ASK_GUARD_SH = 'if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; exit 0';
+const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(ASK_GUARD_SH)} onscope-ask-guard ${quote(askGuard)}`, timeout: 10 }] }] };
+// #561: every git push asks, so the broker gets its request: in bypassPermissions the secret scan never asks, and the
+// machine-wide Bash(git push *) rule is dropped once any narrower push switch is set (#404), so a push in a repo whose
+// switch asks ran unasked. The broker allows at once a push the switch lets run (broker.mjs pushRunsBySwitch).
+const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)'];
+const sandboxSettings = sandboxed ? workerSandbox({ data: D, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {};
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
-  ...(sandboxed ? workerSandbox({ data: D, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {}),
-  hooks: { ...INBOUND_HOOK, ...(sandboxed ? denialHooks(D) : {}) },
+  ...sandboxSettings,
+  permissions: { ...sandboxSettings.permissions, ask: PUSH_ASKS },
+  hooks: { ...INBOUND_HOOK, ...STOP_HOOK, ...(sandboxed ? denialHooks(D) : {}) },
 };
 const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
@@ -1415,6 +1426,7 @@ function installGuards() {
 function startBackground() {
   installGuards();
   install(join(ROOT, 'skills', 'master', 'scripts', 'lib', LOG_SCRIPT), join(D, LOG_SCRIPT));
+  install(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'ask-guard.mjs'), askGuard);
   writeJsonAtomic(workerSettings, WORKER_SETTINGS);
   const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env: workerEnv(), encoding: 'utf8', timeout: 60000 });
   const job = /backgrounded\s+\S+\s+([0-9a-f]{8,})\b/.exec(r.stdout ?? '')?.[1];
