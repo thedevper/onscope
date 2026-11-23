@@ -391,6 +391,80 @@ test('empty state: nothing waiting and no workers still draws the header, quota 
   }
 })
 
+// #545: the owner's open decisions live in one place the owner finds again, so the master's chat names one only when it
+// is added or answered. The master writes D/owner-decisions.md; the pane draws its `- ` lines, read only.
+const DECISIONS = `${DATA}/owner-decisions.md`
+test('the owner\'s open decisions the master keeps are drawn in their own box, under รอคุณ', async ($, on) => {
+  world(on, { ...workers(), ...threads(), [DECISIONS]: { text: '# Open decisions\r\n- merge PR #12 now or after golden?\r\n\n*\trelease 0.5.0 today?\nnot a list line\n-   \n- hidden\u202e text\n- line\u2028separated\n', mtimeMs: NOW } })
+  await $.session.start(START)
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount(pane(surface))
+    const t = await texts(ui)
+    expect(t).toMatch(/รอคุณตัดสิน 4/)
+    expect(t).toMatch(/1\. merge PR #12 now or after golden\?/)
+    expect(t).toMatch(/2\. release 0\.5\.0 today\?/)
+    expect(t).toMatch(/3\. hidden text/)
+    expect(t).toMatch(/4\. lineseparated/)
+    expect(t).not.toContain('\u202e')
+    expect(t).not.toMatch(/Open decisions|not a list line/)
+    // Nothing for the owner to press, but not nothing at all: the empty line does not say nothing waits.
+    expect(before(t, 'ไม่มีคำขอหรือคำถามรอคุณ', 'รอคุณตัดสิน 4')).toBe(true)
+    expect(t).not.toMatch(/ไม่มีอะไรรอคุณ/)
+    // Read only: no button of its own, so nothing the owner presses here decides one.
+    expect((await ui.findAll({ type: 'Button' })).filter(b => /decision/.test(b.key ?? ''))).toEqual([])
+    await ui.unmount()
+  }
+})
+
+test('a decision the master writes shows within a poll, and a cut never splits an emoji', async ($, on) => {
+  const w = world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await w.clock.advance(1_000)
+  const base = w.invalidates()
+  w.files[DECISIONS] = { text: `- ${'y'.repeat(298)}😀 tail\n`, mtimeMs: NOW + 5_000 }
+  await w.clock.advance(6_000)
+  expect(w.invalidates()).toBeGreaterThan(base)
+  const t = await texts(ui)
+  expect(t).toMatch(/รอคุณตัดสิน 1/)
+  expect(t).toContain(`${'y'.repeat(298)}😀…`)
+  expect(t).not.toContain('\ud83d…')
+  await ui.unmount()
+})
+
+test('no decisions file draws no decisions box', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toMatch(/รอคุณตัดสิน|owner-decisions/)
+  await ui.unmount()
+})
+
+test('a decisions file that cannot be read is a problem line, never an empty list', async ($, on) => {
+  world(on, { ...workers(), ...threads(), [DECISIONS]: { unreadable: true, mtimeMs: NOW } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const t = await texts(ui)
+  expect(t).toMatch(/อ่าน owner-decisions\.md ไม่ได้/)
+  expect(t).not.toMatch(/รอคุณตัดสิน/)
+  await ui.unmount()
+})
+
+test('a long decision is cut and past 20 the rest are counted', async ($, on) => {
+  const lines = Array.from({ length: 22 }, (_, i) => `- decision ${i + 1} ${i === 0 ? 'x'.repeat(400) : ''}`).join('\n')
+  world(on, { [DECISIONS]: { text: lines, mtimeMs: NOW } }, { agents: [] })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const t = await texts(ui)
+  expect(t).toMatch(/รอคุณตัดสิน 22/)
+  expect(t).toMatch(/x…/)
+  expect(t).not.toMatch(/x{300}/)
+  expect(t).toMatch(/20\. decision 20/)
+  expect(t).not.toMatch(/21\. decision 21/)
+  expect(t).toMatch(/อีก 2 เรื่องในไฟล์ owner-decisions\.md/)
+  await ui.unmount()
+})
+
 test('nothing waiting with workers running: the empty line, then the rows', async ($, on) => {
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)

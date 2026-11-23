@@ -229,7 +229,6 @@ test('a carry that cannot take the approvals lock (another live holder) asks the
 test('--watch prints each waiting request once, at once, with the id the master approves', async () => {
   const s = setup();
   const w = run(['--watch', '--for', '20'], s.env);
-  await waitFor(() => w.out().includes('watching'));
   const b = run([], s.env, push('git push origin fix/demo'));
   const line = await waitFor(() => w.out().split('\n').find((l) => l.startsWith('worker-1 ')), 3000);
   const id = readdirSync(s.queue).find((f) => f.endsWith('.json')).slice(0, -5);
@@ -237,6 +236,8 @@ test('--watch prints each waiting request once, at once, with the id the master 
   assert.match(line, new RegExp(`--approve worker-1 ${id} allow`));
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(w.out().split('\n').filter((l) => l.startsWith('worker-1 ')).length, 1, 'printed once');
+  // #545: every line wakes the master; the request is the only line, no start line before it.
+  assert.deepEqual(w.out().split('\n').filter(Boolean), [line], 'only the request is printed');
   b.child.kill('SIGTERM');
   w.child.kill('SIGTERM');
   await Promise.all([b.done, w.done]);
@@ -246,6 +247,6 @@ test('--watch ends by itself after --for seconds, saying so', async () => {
   const s = setup();
   const o = await run(['--watch', '--for', '1'], s.env).done;
   assert.equal(o.code, 0, o.stderr);
-  assert.match(o.stdout, /stopped after 1 s/);
+  assert.equal(o.stdout, 'onscope broker: watch stopped after 1 s; start it again to keep watching\n', 'the stop line alone (#545)');
   assert.notEqual((await run(['--watch', '--for', '0'], s.env).done).code, 0);
 });

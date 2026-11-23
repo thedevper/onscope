@@ -45,3 +45,20 @@ test('the master reads a repo\'s deploy triggers or its map fact before saying a
   assert.match(line, /says plainly that merging deploys to live/);
   assert.match(line, /or that a merge does not deploy/);
 });
+
+// #545: the master chat moved too fast to read: a reply to each watch re-arm and each routine worker message, and the
+// same open decisions repeated in each. Routine events get at most one line, the open decisions live in the pane, and a
+// worker's report is short, its detail in the thread.
+test('the master keeps routine events to one line, its open decisions in the pane, and a worker reports in short', () => {
+  const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
+  assert.match(rules, /A Monitor event or a worker message with nothing for the owner gets at most that one line, and a re-armed watch none\./);
+  assert.match(rules, /name one in chat only when it is added or answered, never the open ones again/);
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  const keep = skill.split('\n').find((l) => l.startsWith("- **The owner's open decisions, in one place (#545):**"));
+  assert.ok(keep, 'the master skill says where the open decisions live');
+  assert.match(keep, /`<onscope data>\/owner-decisions\.md`/);
+  const pane = readFileSync(join(ROOT, 'mods', 'lib', 'decisions.ts'), 'utf8');
+  assert.match(pane, /export const DECISIONS_FILE = 'owner-decisions\.md'/, 'the file the skill names is the one the pane reads');
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  assert.match(brief, /send the master one short report[^\n]*what the master must do[^\n]*whether a merge deploys\. Only these[^\n]*goes in your thread \(its decisions/);
+});

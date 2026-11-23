@@ -252,8 +252,11 @@ async function serve(input, worker, D) {
 // prints it, within a second of its queueing, so it reaches the master chat long before it denies itself. It only
 // reads the queue. It stops after --for seconds, saying so. The default, 1790, ends just inside Monitor's longest
 // timeout_ms (1800000; its default is 5 minutes, #489), so this `watch stopped` line ends the stream, not Monitor's kill.
+// #545: no start line. Each stdout line wakes the master, and a start line at each re-arm cost a turn and a reply with
+// nothing for the owner; only requests and the stop line (the master's cue to re-arm) are printed.
+const WATCH_SECONDS = 1790;
 async function watch(args) {
-  const secs = args.length === 1 ? 1790 : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
+  const secs = args.length === 1 ? WATCH_SECONDS : args[1] === '--for' && args.length === 3 && /^\d{1,5}$/.test(args[2]) ? Number(args[2]) : NaN;
   if (!(secs > 0 && secs <= 86400)) {
     process.stderr.write('usage: broker.mjs --watch [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
@@ -263,7 +266,6 @@ async function watch(args) {
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
   const seen = new Set();
   const end = Date.now() + secs * 1000;
-  process.stdout.write(`onscope broker: watching ${join(D, 'queue')} for worker requests for ${secs} s\n`);
   while (Date.now() < end) {
     for (const r of queued(D)) {
       if (seen.has(r.id)) continue;

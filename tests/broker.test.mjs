@@ -382,17 +382,20 @@ test('a registry with non-object entries: deny for a marked session, no output f
 // the stream (one wake) rather than racing Monitor's expiry notice.
 test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs it with that cap (#489)", async () => {
   const s = setup();
+  // #545: the watch prints no start line; the run shows it starts quietly.
   const child = spawn(process.execPath, [BROKER, '--watch'], { env: s.env });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
-  const closed = new Promise((r) => child.on('close', r));
-  try {
-    await waitFor(() => /for \d+ s\n/.test(out));
-  } finally {
-    child.kill('SIGTERM');
-    await closed;
-  }
-  const secs = Number(out.match(/for (\d+) s\n/)[1]);
+  const closed = new Promise((r) => child.on('close', (code) => r(code)));
+  await new Promise((r) => setTimeout(r, 1500));
+  child.kill('SIGTERM');
+  assert.notEqual(await closed, 2, 'the default --watch is no usage error');
+  assert.equal(out, '', 'a watch with an empty queue prints nothing until it stops');
+  // Importing broker.mjs would run its hook on this process's stdin, so the constant is read from the source, with
+  // the line that makes it the default when no --for is given.
+  const src = readFileSync(BROKER, 'utf8');
+  const secs = Number(src.match(/\bconst WATCH_SECONDS = ([\d_]+)/)?.[1].replaceAll('_', ''));
+  assert.match(src, /args\.length === 1 \? WATCH_SECONDS :/, 'a --watch with no --for runs WATCH_SECONDS');
   assert.ok(secs < 1800 && secs >= 1700, `default watch ${secs} s, Monitor caps at 1800 s`);
   const step5 = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8').split('\n').find((l) => l.startsWith('5. **Watch the broker**'));
   assert.match(step5, /`timeout_ms: 1800000`/, "step 5 names Monitor's timeout_ms at its cap");

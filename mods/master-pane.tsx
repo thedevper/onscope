@@ -22,6 +22,7 @@ import { quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
 import { deliveryLine, PANE_DELIVERIES } from './lib/pane-delivery.mjs'
+import { DECISIONS_FILE, decisionsOf, MAX_DECISIONS } from './lib/decisions'
 import { isGate, isReview, MARKS } from './lib/marks.mjs'
 import { absDir, configDir, dataDir, keepAt } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
@@ -676,14 +677,24 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
   return { questions, loose: found, hidden }
 }
 
-type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number }
+type Snapshot = { cards: Card[]; questions: Question[]; rows: Row[]; scopes: Scope[]; problems: string[]; working: number; decisions: string[] }
+
+// #545: the owner's open decisions the master keeps (lib/decisions.ts). A missing file is none; one that is there but
+// cannot be read is a problem line, never an empty list.
+async function readDecisions($: EngineInterface, D: string): Promise<string[] | string> {
+  const path = `${D}/${DECISIONS_FILE}`
+  const text = await $.fs.read(path).catch(async () => ((await $.fs.exists(path).catch(() => true)) ? null : undefined))
+  if (text === undefined) return []
+  if (text === null) return `อ่าน ${DECISIONS_FILE} ไม่ได้`
+  return decisionsOf(text)
+}
 
 async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const now = await $.clock.now()
   const reg = await readWorkers($, D)
   const list = typeof reg === 'string' ? [] : reg
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
-  const [cards, live, threads] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[])])
+  const [cards, live, threads, decided] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
@@ -732,8 +743,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     }
   })
   const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, scopeGlobs(w), absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
-  const problems = [typeof reg === 'string' ? reg : '', live.error ?? ''].filter(Boolean)
-  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length }
+  const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof decided === 'string' ? decided : ''].filter(Boolean)
+  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof decided === 'string' ? [] : decided }
 }
 
 // Minutes a worker's thread has been done without the master marking the report received (worker.mjs
@@ -2724,7 +2735,9 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const gone = await markGone($, qs)
   const stale = await markStale($, qs, now)
   current()
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}`
+  // #545: the master writing owner-decisions.md redraws too, so a decision it adds shows within a poll.
+  const owned = top?.find(x => x.name === DECISIONS_FILE)
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -2949,7 +2962,8 @@ export const register: Register = on => {
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
     const waiting = cards.length + gates.length
-    const empty = <Text color={P.dim}>ไม่มีอะไรรอคุณ ✨ {snap.working} sessions กำลังทำงาน</Text>
+    // #545: with open decisions below, nothing waiting here is only no request or question, not nothing at all.
+    const empty = <Text color={P.dim}>{snap.decisions.length > 0 ? 'ไม่มีคำขอหรือคำถามรอคุณ' : 'ไม่มีอะไรรอคุณ ✨'} {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
 
     // The Mix design (owner's pick, design artifact KHENe64VkK44QC7Brme2VS): a cockpit header (quota,
@@ -3269,6 +3283,16 @@ export const register: Register = on => {
       <Box key="waiting" borderStyle="round" borderColor={P.line} paddingX={1} flexDirection="row" justifyContent="space-between">{empty}{restore}</Box>
     )
 
+    // #545: the owner's open decisions, as the master keeps them in D/owner-decisions.md: one place the owner finds them
+    // again, so the master's chat names one only when it is added or answered. Read only: the owner answers in the chat.
+    const decisionsBox = snap.decisions.length > 0 && (
+      <Box key="decisions" borderStyle="round" borderColor={P.accent} flexDirection="column" paddingX={1}>
+        <Text bold color={P.accent}>รอคุณตัดสิน {snap.decisions.length} <Text color={P.dim}>master จดไว้ ตอบใน chat ของ master</Text></Text>
+        {snap.decisions.slice(0, MAX_DECISIONS).map((d, i) => <Text key={`decision-${i}`} wrap="wrap" color={P.text}>{i + 1}. {d}</Text>)}
+        {snap.decisions.length > MAX_DECISIONS && <Text key="more-decisions" dimColor>อีก {snap.decisions.length - MAX_DECISIONS} เรื่องในไฟล์ {DECISIONS_FILE}</Text>}
+      </Box>
+    )
+
     // Review items: already acted on (each a ตัดสินเอง), answered whenever the owner likes; an answer can still change one.
     const reviewBox = reviews.length > 0 && (
       <Box key="reviews" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
@@ -3473,6 +3497,7 @@ export const register: Register = on => {
         {cockpit}
         {parkedBox}
         {waitBox}
+        {decisionsBox}
         {oldBox}
         {reviewBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
