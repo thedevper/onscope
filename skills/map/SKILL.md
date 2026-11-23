@@ -14,7 +14,7 @@ Run every step with `node "<onscope data>/bin/map.mjs" <command>`, where `<onsco
 ## Which domain
 - A domain the user names is the domain: use it, no lookup. A folder bound to a domain is known at once. Otherwise infer it from the user's words; ask once per session when unsure (`domains` lists them).
 - New domain: `init <domain> [--kind non-tech] [--folder <path>]`. Binding a folder is local and reversible: decide it yourself and say in one line how to undo it (on the user's word, Claude runs `unbind <domain> --folder <path>`).
-- Once known, run `bind <domain> --session ${CLAUDE_SESSION_ID}` so this session's autosave journal moves out of `_unsorted` and keeps landing in the domain.
+- Once known, run `bind <domain> --session ${CLAUDE_SESSION_ID}` so this session's autosave journal moves out of `_unsorted` and keeps landing in the domain. Run it as a plain command on its own (no redirect, pipe, `&&`, `;` or `$(…)`): Claude Code's worktree guard reads the word `bind` in such a line as the shell builtin and refuses it in a worktree session (#547).
 
 - A failed map.mjs call never ends the turn silently: show its error in one line and carry on with the next step; at the end of a task, still run `propose` and still ask the list.
 

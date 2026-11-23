@@ -109,6 +109,11 @@ const MAP_CMD = join(SHIMS, 'map.mjs');
 // The check a worker runs on an approval the master relays (brief.md): named in its brief, never taken from a message.
 const approvedLine = (name) => `node ${WORKER_CMD} --approved ${name}`;
 const PENDING_LINE = `node ${WORKER_CMD} --pending`;
+// What Claude Code's worktree guard refuses a worktree-isolated worker, probed in one (#544, #547; Claude Code 2.1.330):
+// git aimed at the main clone (git -C <main>, cd <main> && git), a heredoc line with a quote inside {…}, and a
+// command line holding the word bind once it has a redirect, a pipe, &&, ; or $(…) (read as the shell builtin). Each brief
+// says how to do the same work from the worktree, so a worker does not find it by trial and error.
+const WORKTREE_GUARD = (repo) => `Claude Code's worktree guard refuses git aimed at the main clone ${repo} (\`git -C\` it, \`cd\` into it and run git): do git work the destination names in the main clone from your worktree instead (commit the same change on your branch, push it, open the PR; the master fast-forwards or checks the main clone itself; a merge's fast-forward from here is \`git push origin <branch>:<default branch>\`, since \`git switch\` to the default branch fails while the main clone has it checked out). A done-check you cannot run here is reported \`unchecked: the master runs <the exact command> in the main clone\`, never run by a way around the guard. The guard also refuses a heredoc with a line that holds a quote between \`{\` and \`}\` (a JSON object, such as review log.mjs add's findings, or a Python dict in a python3 - script), and any command line with the word bind in it once it has a redirect, a pipe, \`&&\`, \`;\` or \`$(…)\`: write that text with the Write tool to a file under tmp/ in your worktree and pass the file (\`python3 tmp/x.py\`, \`… < tmp/review-findings.json\`; never stage tmp/, and move its files to the Trash before the done-check, since a check that reads the whole tree reads them too), and run map.mjs bind as a plain command on its own`;
 const startLine = () => masterStartLine(settingsFile);
 const noGlob = (paths) => {
   for (const p of paths) if (/[*?[\]{}]/.test(p)) throw new Error(`${p} has a glob character (* ? [ ] { }); it would widen a permission rule, so rename the folder`);
@@ -1324,7 +1329,7 @@ if (o.trust !== undefined) {
 // A new worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it (an adopted one returned above, its folder found clean).
 // A Node repo's node_modules: cloned there from the main clone before the first install (#476), as --deps says.
-const startIn = `your own git worktree of ${repo} (Claude Code made it for this session)${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}`;
+const startIn = `your own git worktree of ${repo} (Claude Code made it for this session)${existsSync(join(repo, 'node_modules')) ? `. Before the first install there, run \`node ${WORKER_CMD} --deps\` in it: it clones the main clone's node_modules (copy-on-write) when the lockfiles match, else says why not` : ''}. ${WORKTREE_GUARD(repo)}`;
 let { fill, peers, brief, briefFile, fitted } = briefFor(startIn);
 const prompt = promptFor(briefFile);
 // A background session (claude --bg), with the worker settings below. broker.json "workerTerminal" (0.3.6 to 0.3.10)
@@ -1707,7 +1712,7 @@ async function adopt(s) {
   // Where claude --worktree puts one, so the session can enter it (EnterWorktree takes a path under .claude/worktrees/).
   const tree = join(repo, '.claude', 'worktrees', o.name);
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
-  const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${masterCheck(recordedMaster())}`;
+  const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}. ${masterCheck(recordedMaster())}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
   const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role };
   const to = sendTo(s);
