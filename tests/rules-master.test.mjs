@@ -62,3 +62,15 @@ test('the master keeps routine events to one line, its open decisions in the pan
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
   assert.match(brief, /send the master one short report[^\n]*what the master must do[^\n]*whether a merge deploys\. Only these[^\n]*goes in your thread \(its decisions/);
 });
+
+// #548: with two or more workers the owner scrolled to find which worker said what. The master's one line per worker
+// message starts with the worker's name in brackets, and the master skill says which chat lines no plugin can hide.
+test('the master starts its one line per worker message with [worker-name] and names the chat lines it cannot hide', () => {
+  const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
+  assert.match(rules, /That line starts with the worker's name in brackets, `\[api-refunds\] PR merged; 1 still waiting`/);
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  const line = skill.split('\n').find((l) => l.startsWith('- **After each worker message, one line:**'));
+  assert.match(line, /The line starts with `\[<worker>\]`/);
+  assert.match(line, /no plugin can hide them/);
+  assert.match(line, /`Skills restored`/);
+});

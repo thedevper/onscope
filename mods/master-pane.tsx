@@ -28,6 +28,7 @@ import { absDir, configDir, dataDir, keepAt } from './lib/paths'
 import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
+import { addToFeed, feedItems, loadFeed, nameColor, seeFeed, seeWorker } from './lib/feed'
 import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { movedIn, ringOf } from './lib/focus'
@@ -94,8 +95,8 @@ type Theme = 'default' | 'amber'
 // amber accent on a near-black warm ground, green working, purple done, warm hairlines.
 // Amber (V5 in master-pane.md): one warm hue on every surface, picked with /master-pane theme amber.
 const PALETTES = {
-  default: { accent: '#FFB547', ok: '#9BE07A', warn: '#FFC857', bad: '#FF8A5C', dim: '#8A8A93', done: '#D9B8FF', idle: '#5A5A63', text: '#E8E6E3', line: '#3A2C17', hot: '#5A4626', track: '#2A2A31', backdrop: '#0F0D0A', hotBg: '#17120B', svg: ['#9BE07A', '#FFC857', '#FF8A5C', '#8A8A93'] },
-  amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', text: '#FFD27F', line: '#4A3300', hot: '#7A5400', track: '#2A1E00', backdrop: '#1A1200', hotBg: '#221800', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'] },
+  default: { accent: '#FFB547', ok: '#9BE07A', warn: '#FFC857', bad: '#FF8A5C', dim: '#8A8A93', done: '#D9B8FF', idle: '#5A5A63', text: '#E8E6E3', line: '#3A2C17', hot: '#5A4626', track: '#2A2A31', backdrop: '#0F0D0A', hotBg: '#17120B', svg: ['#9BE07A', '#FFC857', '#FF8A5C', '#8A8A93'], names: ['#FFB547', '#9BE07A', '#7CC8FF', '#D9B8FF', '#FF8A5C', '#5FD4C4', '#F2E38B', '#FF9FC8'] },
+  amber: { accent: '#FFB000', ok: '#FFB000', warn: '#FF8C00', bad: '#FF5F1F', dim: '#9C6B00', done: '#FFD27F', idle: '#7A5400', text: '#FFD27F', line: '#4A3300', hot: '#7A5400', track: '#2A1E00', backdrop: '#1A1200', hotBg: '#221800', svg: ['#FFB000', '#FF8C00', '#FF5F1F', '#7A5400'], names: ['#FFB000', '#FFD27F', '#FF8C00', '#FFC94D', '#FF5F1F', '#E6A000', '#FFE3A8', '#CC7A00'] },
 } as const
 const DOCK_SHARE = 0.4 // the pane's share of the terminal when docked (owner's design: ~40%, right side)
 const DOCK_FRAME = 2 // the dock's frame and separator, in columns
@@ -197,6 +198,7 @@ let shownQueue = ''
 let shownAgents = ''
 const lastMessages = new Map<string, string>() // worker -> its last message, while อ่านล่าสุด is open
 let showParked = false // the พักไว้ list, opened from its counter
+const openFeed = new Set<string>() // ข้อความ rows opened in full, by `${worker}\n${at}`
 const openReports = new Set<string>() // workers whose report is opened in the รายงาน tab
 const doneToasted = new Set<string>() // workers whose finish was toasted (a load seeds it silently)
 let doneSeeded = false
@@ -1307,6 +1309,8 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   }
   const batch = unsent.length > 1 || partial ? picked : [q]
   if (!batch.length) return
+  // The owner answers this worker: its ข้อความ rows are seen (here, not in sendAnswer, which a limit wake uses too).
+  await seeWorker($, q.worker)
   // ส่งเท่าที่ตอบ: the owner chose to send part of a set; the message says so, and that the rest is still open.
   // Pressed with every one picked (the worker took the rest out), it is the whole set.
   if (picked.length === unsent.length) partial = false
@@ -1959,6 +1963,8 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
   const D = await masterData($)
   const reg = D ? await readWorkers($, D) : []
   if (typeof reg === 'string' || !reg.some(w => w.name === worker)) return next(e)
+  // The owner answered this worker: its messages are no longer new, however the reply goes on (#548).
+  await seeWorker($, worker)
   const { where: at, old, agent, adopted } = await findWorker($, worker)
   const body = text.trim()
   const outcome = at ? await targetAt($, at)!.send(body) : 'unreached'
@@ -2838,7 +2844,9 @@ async function adoptedBy($: EngineInterface, reg: Worker[] | undefined, pid: unk
 async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: string, pid: unknown, report: boolean) {
   if (typeof pid !== 'number' || !w.session) return
   if (liveAgents(reg, (await readAgents($, await $.clock.now())).list).get(w.name)?.pid !== pid) return
-  await takeReport($, w.name, w.session, text, await $.clock.now(), report)
+  const at = await $.clock.now()
+  await takeReport($, w.name, w.session, text, at, report)
+  await addToFeed($, w.name, text, at)
   $.ui.invalidate('ui.render')
 }
 
@@ -2915,6 +2923,7 @@ export const register: Register = on => {
     await loadQuota($)
     await loadAnswers($)
     await loadReports($)
+    await loadFeed($)
     const snap = await snapshot($, D)
     const P = PALETTES[await currentTheme($)]
     lastSurface = e.surface
@@ -3301,6 +3310,37 @@ export const register: Register = on => {
       </Box>
     )
 
+    // A message's whole text, opened from its row (ข้อความ, รายงาน).
+    const textBox = (key: string, text: string) => (
+      <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
+        {text.split('\n').map((l, k) => <Text key={`${key}-${k}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
+      </Box>
+    )
+    // ข้อความ (#548): the last worker messages, newest first; the worker's name in its own colour (nameColor, as on
+    // every tab), its time, the first line, and ● until the owner pressed the row or answered that worker. A press
+    // opens the whole text. Drawn after the review box, so it never moves the review items' number keys.
+    const fed = feedItems()
+    const fresh = fed.filter(f => !f.seen).length
+    const feedBox = fed.length > 0 && (
+      <Box key="feed" borderStyle="round" borderColor={fresh ? P.accent : P.line} flexDirection="column" paddingX={1}>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text bold color={fresh ? P.accent : P.text}>ข้อความ{fresh ? ` ${fresh} ใหม่` : ''} <Text color={P.dim}>จาก worker ใหม่สุดก่อน</Text></Text>
+          {fresh > 0 && chip('feed-seen', 'อ่านแล้วทั้งหมด', onPress($, async () => { await seeFeed($); $.ui.invalidate('ui.render') }), 'quiet')}
+        </Box>
+        {fed.map(f => {
+          const k = `${f.worker}\n${f.at}`
+          return (
+            <Box key={`feed-${f.worker}-${f.at}`} flexDirection="column">
+              <Button key={`feed-open-${f.worker}-${f.at}`} plain onPress={onPress($, async () => { if (!openFeed.delete(k)) openFeed.add(k); await seeFeed($, x => x.worker === f.worker && x.at === f.at); $.ui.invalidate('ui.render') })}>
+                <Text wrap="truncate-end">{f.seen ? ' ' : <Text color={P.accent}>●</Text>} <Text bold color={nameColor(f.worker, P.names)}>{f.worker}</Text> <Text color={P.dim}>{clockOn(f.at, now)}</Text>  <Text color={f.seen ? P.dim : P.text}>{clean(f.text.split('\n').find(l => l.trim()) ?? '')}</Text></Text>
+              </Button>
+              {openFeed.has(k) && textBox(`feed-text-${f.worker}-${f.at}`, f.text)}
+            </Box>
+          )
+        })}
+      </Box>
+    )
+
     // Drawn after the review box, so opening it never moves the review items' number keys.
     const oldBox = olds.length > 0 && (
       <Box key="old-questions-box" borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} gap={1}>
@@ -3359,7 +3399,7 @@ export const register: Register = on => {
       const ok = WORKER_NAME.test(r.name)
       return (
         <Box key={`row-${r.name}`} flexDirection="column">
-          <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={P.text}>{r.name}</Text>  <Text color={P.dim}>ขยับ {ago(now - r.lastAt)}</Text></Text>
+          <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={nameColor(r.name, P.names)}>{r.name}</Text>  <Text color={P.dim}>ขยับ {ago(now - r.lastAt)}</Text></Text>
           {r.destination ? <Text wrap="truncate-end" color={P.text}>🎯 {r.destination}</Text> : null}
           {r.next ? <Text wrap="wrap" color={P.dim}>ถัดไป: {cut(r.next, 160)}</Text> : null}
           <Text wrap="wrap">{statusOf(r)}{r.check === '⏳' ? '' : ` ${r.check}`}</Text>
@@ -3399,11 +3439,6 @@ export const register: Register = on => {
       // the whole text; อ่านแล้ว marks it read; อ่านล่าสุด opens the last message of its transcript, as before. A worker
       // with nothing to show keeps its row, so อ่านล่าสุด stays in reach.
       const listed = [...snap.rows].sort((a, b) => (b.report?.at || 0) - (a.report?.at || 0))
-      const textBox = (key: string, text: string) => (
-        <Box flexDirection="column" borderStyle="single" borderColor={P.line} paddingX={1}>
-          {text.split('\n').map((l, k) => <Text key={`${key}-${k}`} wrap="wrap" color={P.text}>{clean(l) || ' '}</Text>)}
-        </Box>
-      )
       body = (
         <Box flexDirection="column" gap={1}>
           {listed.flatMap((r, i) => {
@@ -3414,7 +3449,7 @@ export const register: Register = on => {
             const row = (
               <Box key={`report-${r.name}`} flexDirection="column">
                 <Button key={`report-open-${r.name}`} plain onPress={() => { if (!openReports.delete(r.name)) openReports.add(r.name); $.ui.invalidate('ui.render') }}>
-                  <Text wrap="truncate-end">{rep.read ? ' ' : <Text color={P.accent}>●</Text>} <Text bold color={P.text}>{r.name}</Text>  <Text color={P.dim}>{rep.text ? `${clock(rep.at)} · ${ago(now - rep.at)}${rep.sent ? '' : ' · จาก thread'}` : 'ยังไม่มีรายงาน'}</Text>  {clean(rep.text.split('\n')[0] ?? '')}</Text>
+                  <Text wrap="truncate-end">{rep.read ? ' ' : <Text color={P.accent}>●</Text>} <Text bold color={nameColor(r.name, P.names)}>{r.name}</Text>  <Text color={P.dim}>{rep.text ? `${clock(rep.at)} · ${ago(now - rep.at)}${rep.sent ? '' : ' · จาก thread'}` : 'ยังไม่มีรายงาน'}</Text>  {clean(rep.text.split('\n')[0] ?? '')}</Text>
                 </Button>
                 {pr ? <Text color={P.accent} wrap="wrap">  {pr}</Text> : null}
                 {note && note.at > (rep.at || 0) ? <Text color={P.dim} wrap="truncate-end">  ล่าสุด {clock(note.at)}: {clean(note.text.split('\n')[0] ?? '')}</Text> : null}
@@ -3450,7 +3485,7 @@ export const register: Register = on => {
             const item = (
               <Box key={`recent-${r.name}`} flexDirection="column">
                 <Box flexDirection="row" justifyContent="space-between">
-                  <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={P.text}>{r.name}</Text>  {statusOf(r)}</Text>
+                  <Text wrap="truncate-end"><Text color={c}>{g}</Text> <Text bold color={nameColor(r.name, P.names)}>{r.name}</Text>  {statusOf(r)}</Text>
                   <Text color={P.dim}>{ago(now - r.lastAt)}</Text>
                 </Box>
                 <Box flexDirection="column" paddingLeft={2}>
@@ -3500,6 +3535,7 @@ export const register: Register = on => {
         {decisionsBox}
         {oldBox}
         {reviewBox}
+        {feedBox}
         {snap.problems.map(p => <Text key={`problem-${p}`} color={P.warn}>⚠ {p}</Text>)}
         <Box flexDirection="column">
           <Box flexDirection="row" gap={2}>

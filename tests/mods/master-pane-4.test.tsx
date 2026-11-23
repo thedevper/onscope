@@ -992,6 +992,8 @@ test('a worker stopped at the usage limit shows so with its reset, is woken once
   const choices = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^ans-worker-3-/.test(k ?? ''))
   expect(await choices()).toEqual([])
   await ui.unmount()
+  // A message worker-3 sent after the answer: the limit wake is the pane's, not the owner's answer, so it stays new (#548).
+  await $.session.receive(peer('worker-3', 'ติด usage limit ก่อนเสร็จ'))
   // Before the reset and its grace (a minute): nothing, 2 s short of it.
   await w.clock.advance(reset + 58_000 - (await w.clock.now()))
   expect(w.sends).toEqual([])
@@ -999,6 +1001,7 @@ test('a worker stopped at the usage limit shows so with its reset, is woken once
   for (let i = 0; i < 10; i++) await w.clock.advance(1_000)
   expect(w.sends.map(s => s.text)).toEqual([LIMIT_WAKE])
   expect(woke(w)).toEqual(['คลิปเดิม'])
+  expect((w.store.get('masterPaneFeed') as { text: string; seen: boolean }[]).map(f => [f.text, f.seen])).toEqual([['ติด usage limit ก่อนเสร็จ', false]])
   expect(w.toasts).toContain('onscope: usage limit รีเซ็ตแล้ว ปลุก worker-3 ให้ทำต่อแล้ว')
   // Its next turn hits the limit again with the same reset: never woken again for it, past the longest retry back-off
   // and stall hold (the reset, its grace and 10 minutes).

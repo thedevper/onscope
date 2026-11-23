@@ -446,7 +446,10 @@ test('a newer report replaces the older one; the row shows its time and PR link,
   const all = await texts(ui)
   expect(all).toContain('10:16')
   expect(all).toContain('https://github.com/acme/shop/pull/55')
-  expect(all).not.toContain('เสร็จครึ่งแรก')
+  // The ข้อความ box keeps the older message as one that was sent; the report row holds only the newer one.
+  const row = await ui.findAll({ key: 'report-worker-3' })
+  expect(row).toHaveLength(1)
+  expect(row[0]!.text).not.toContain('เสร็จครึ่งแรก')
   expect(all).not.toContain('coverage: ทุกข้อ') // only the first line until it is opened
   await ui.press({ key: 'report-open-worker-3' })
   expect(await texts(ui)).toContain('coverage: ทุกข้อ')
@@ -598,7 +601,10 @@ test('a new worker under a just-closed worker\'s name does not inherit its repor
   const ui = await $.ui.mount(pane('terminal'))
   expect(await label(ui, 'view-m')).not.toMatch(/รายงาน \d/)
   await ui.press({ key: 'view-m' })
-  expect(await texts(ui)).not.toContain('pull/55')
+  // The report tab only: the ข้อความ box keeps the closed worker's message as one that was sent.
+  const row = await ui.findAll({ key: 'report-worker-3' })
+  expect(row).toHaveLength(1)
+  expect(row[0]!.text).not.toContain('pull/55')
   await ui.press({ key: 'view-b' })
   await ui.unmount()
   // The next poll forgets the old session's entry.

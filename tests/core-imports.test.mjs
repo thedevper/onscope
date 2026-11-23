@@ -8,7 +8,7 @@ import { ROOT } from './helpers.mjs';
 // files; only they may import one another. The core reads the master's data by the contract in docs/formats.md.
 // scripts/lib/{master,caller,install,tools}.mjs are the master's script libs (design 1.1): /setup imported
 // master.mjs for the start line until step 1, so they are held to the same rule.
-const isMaster = (f) => f.startsWith('skills/master/') || f === 'mods/master-pane.tsx' || f === 'scripts/broker.mjs' || /^mods\/lib\/(events|reports|requests|scope|wake|live|tools|decisions)\.ts$/.test(f) || /^scripts\/lib\/(master|caller|install|tools|wake|live)\.mjs$/.test(f);
+const isMaster = (f) => f.startsWith('skills/master/') || f === 'mods/master-pane.tsx' || f === 'scripts/broker.mjs' || /^mods\/lib\/(events|reports|feed|requests|scope|wake|live|tools|decisions)\.ts$/.test(f) || /^scripts\/lib\/(master|caller|install|tools|wake|live)\.mjs$/.test(f);
 // Tests are not plugin code; the master's tests import the master.
 const ALLOWED = (f) => f.startsWith('tests/');
 // The one import allowed until step 2 splits the plugins: a plugin's hooks.json names one hooks module, so
