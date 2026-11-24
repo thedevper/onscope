@@ -43,6 +43,9 @@ const runner = (name) => name === 'find' || (Object.hasOwn(WRAPPERS, name) && !!
 // This machine: curl and the system resolver send *.localhost to loopback too (#558).
 const LOOPBACK = /^(([\w-]+\.)*localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0)$/i;
 const expandHome = (p) => p.replace(/^~(?=\/|$)/, home());
+// The path a word names from dir. Only a word whose text starts with an unquoted ~/ (or is ~) has its ~ expanded: bash
+// keeps ~"/x" and ~\/x literal where zsh expands them, and never "~/x" or a=@~/x, so any other form stays literal.
+const pathOf = (dir, x) => resolve(dir, /^~(\/|$)/.test(x.src ?? '') ? expandHome(x.t) : x.t);
 // owner/repo from `owner/repo` or a github.com URL, lowercased.
 const repoName = (s) => s.replace(/^(https?:\/\/)?github\.com\//, '').replace(/\.git$/, '').toLowerCase();
 
@@ -344,6 +347,8 @@ export function sends(command, cwd, depth = 0, outer = false, wrapped = false) {
   let dir = cwd;
   let dirLost = false;
   let gitBefore = false;
+  // Files the line writes before a send (> and >> targets, tee's files), which do not exist yet when the hook reads (#592).
+  const written = new Set();
   // Names this line sets from a substitution, or from such a name (x=$(printf g%sh); $x gist), or by for or read, as
   // the secret scan's built set does for git (#334, #335, #338).
   const names = new Set();
@@ -352,6 +357,8 @@ export function sends(command, cwd, depth = 0, outer = false, wrapped = false) {
     for (const n of boundNames(seg.w, runsName)) names.add(n);
     const env = {};
     const w = unwrap(seg.w, env);
+    const tee = w && basename(w[0]?.t ?? '') === 'tee' ? w.slice(1).filter((x) => !x.t.startsWith('-')) : [];
+    for (const x of [...seg.out, ...tee]) if (!x.dyn) written.add(pathOf(dir, x));
     const uncertain = (why) => out.push({ what: `this command (${why})`, target: 'an unknown target', own: false, files: [], uncertain: true, cwd: dir });
     if (!w) {
       if (EGRESS_WORD.test(seg.raw) || seg.w.some(built)) uncertain('a wrapper flag it cannot read');
@@ -361,7 +368,7 @@ export function sends(command, cwd, depth = 0, outer = false, wrapped = false) {
     if (!prog) continue;
     const name = basename(prog.t);
     if (name === 'cd' && w[1] && !w[1].dyn && !w[1].t.startsWith('-')) {
-      dir = resolve(dir, expandHome(w[1].t));
+      dir = pathOf(dir, w[1]);
       continue;
     }
     // A folder change it cannot follow (cd "$D", cd -, pushd, popd): the repo a later push reads is unknown.
@@ -403,7 +410,7 @@ export function sends(command, cwd, depth = 0, outer = false, wrapped = false) {
       send.target = hosts.length ? [...new Set(hosts)].join(', ') : 'an unknown host';
       send.own = false;
     }
-    out.push({ ...send, cwd: dir, ...(env.GH_REPO !== undefined && { ghRepo: env.GH_REPO }), ...((dirLost || env.gitDir) && { dirLost: true }), ...(gitBefore && { gitBefore }) });
+    out.push({ ...send, cwd: dir, written: new Set(written), ...(env.GH_REPO !== undefined && { ghRepo: env.GH_REPO }), ...((dirLost || env.gitDir) && { dirLost: true }), ...(gitBefore && { gitBefore }) });
   }
   return out;
 }
@@ -564,11 +571,21 @@ async function main(input) {
     if (sw.value !== 'off') {
       const found = [...inLine];
       const unscannable = [];
+      let fromLine = false;
       for (const f of send.files) {
-        if (f.dyn) unscannable.push(`a file named by an expansion (${f.t || '$…'})`);
-        else scanFile(resolve(send.cwd, f.t), f.t, found, unscannable);
+        if (f.dyn) {
+          unscannable.push(`a file named by an expansion (${f.t || '$…'})`);
+          continue;
+        }
+        const p = pathOf(send.cwd, f);
+        // What the line writes into it is not on disk yet (#592); text already there is still scanned, since >> and tee -a
+        // keep it. What it writes may come from any file the line names (cat .env > n.md), so those are scanned too.
+        const later = send.written.has(p);
+        if (later) unscannable.push(`${f.t} (this same command writes it before the send, so what it writes there was not scanned: write it in an earlier Bash call, then send it in the next one, so the scan reads it first)`);
+        if (!later || existsSync(p)) scanFile(p, f.t, found, unscannable);
+        fromLine ||= later;
       }
-      if (send.uncertain || send.stdin || send.dynData) for (const f of lineFiles(command, send.cwd)) scanFile(resolve(send.cwd, f), f, found, unscannable);
+      if (send.uncertain || send.stdin || send.dynData || fromLine) for (const f of lineFiles(command, send.cwd)) scanFile(resolve(send.cwd, f), f, found, unscannable);
       if (send.push) {
         if (unknown) unscannable.push('the commits it pushes (the repo it runs in is not known: a cd it cannot follow, pushd, popd, GIT_DIR or a folder not made yet)');
         else if (send.dynSource) unscannable.push('a source folder named by an expansion');
