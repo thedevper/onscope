@@ -27,10 +27,11 @@ import { readRegistry } from '../registry.mjs';
 
 let GIT;
 let GIT_ENV;
-// git's own folder and node's, then the system folders; no system config, no hooks, no fsmonitor (as worker.mjs runs it).
+// git's own folder and node's, then the system folders; no system config, no hooks, no fsmonitor (as worker.mjs runs it),
+// and no signature check, whose gpg.program a worker's repo config names (#572: the broker's watch reads worker trees).
 const gitEnv = () => (GIT_ENV ??= { PATH: [...new Set([dirname(GIT ??= which('git')), dirname(real(process.execPath)), '/usr/bin', '/bin'])].join(':'), HOME: quiet(() => real(home()), process.env.HOME ?? ''), GIT_CONFIG_NOSYSTEM: '1', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) });
 export function git(args, raw = false, timeout = undefined, env = gitEnv(), input = undefined) {
-  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { encoding: 'utf8', env, timeout, input, maxBuffer: 256 * 1024 * 1024 });
+  const res = spawnSync((GIT ??= which('git')), ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', ...args], { encoding: 'utf8', env, timeout, input, maxBuffer: 256 * 1024 * 1024 });
   if (res.status !== 0) {
     let i = 0;
     while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;

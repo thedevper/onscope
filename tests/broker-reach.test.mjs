@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { PUSH_ALLOW } from '../scripts/safety.mjs';
+import { MASTER_BOX, send, take } from '../scripts/lib/inbox.mjs';
 
 // #403: a worker's push under the ask switch timed out after 600 s in its own session, unseen by the master, right
 // after the owner had approved the worker's [อนุมัติ] push question in the master chat.
@@ -324,6 +325,18 @@ test('--watch --once marks a deferred request, and names --rerun once for one th
   writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'worker-1', id: id2, kind: 'request', what: 'Bash: npm publish', decision: 'allow', by: 'owner', via: 'master' })}\n`);
   const told = await run(['--watch', '--once', '--fresh', '--for', '1'], s.env).done;
   assert.doesNotMatch(told.stdout, new RegExp(id2), told.stdout);
+});
+
+// #572: a report waiting in the master's inbox wakes the master once, by its id; a re-armed --once does not wake on it.
+test('--watch --once names a report waiting in the master inbox once, and nothing after it is read', async () => {
+  const s = setup();
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ ...FAST, inboxGraceSeconds: 0, inboxPollMs: 100 }));
+  const m = send(s.data, MASTER_BOX, { from: 'worker-1', text: 'PR open' });
+  const o = await run(['--watch', '--once', '--for', '20'], s.env).done;
+  assert.equal(o.stdout, `report ${m.id} from worker-1 waits in the master's inbox (sent ${new Date(m.at).toTimeString().slice(0, 5)}): read it now with worker.mjs --inbox master\n`, o.stderr);
+  assert.match((await run(['--watch', '--once', '--for', '1'], s.env).done).stdout, /^onscope broker: watch stopped after 1 s/, 'shown once');
+  take(s.data, MASTER_BOX);
+  assert.equal((await run(['--watch', '--for', '1'], s.env).done).stdout, MOVE, 'read: no line');
 });
 
 // #584: a master on the Monitor form (one started before 0.4.10) re-armed it every 30 minutes for days while every

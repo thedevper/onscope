@@ -17,7 +17,7 @@ test('the sandbox block: no unsandboxed retry, strict hosts, gh and claude outsi
       excludedCommands: ['gh', 'gh *', 'claude', 'claude *'],
       // Only npm's hash-checked store and its logs: never <cache>/_npx, whose installed trees npx runs again unchecked
       // (outside the sandbox too, for the owner's own npx calls and MCP servers).
-      filesystem: { allowWrite: ['/tmp', '/private/tmp', '/v/npm/_cacache', '/v/npm/_logs', '/c/onscope/domains'] },
+      filesystem: { allowWrite: ['/tmp', '/private/tmp', '/v/npm/_cacache', '/v/npm/_logs', '/c/onscope/domains', '/c/onscope/inbox'] },
       network: { allowedDomains: ['github.com', 'api.github.com', 'registry.npmjs.org'], strictAllowlist: true, allowUnixSockets: ['/h/.gnupg/S.gpg-agent.ssh'] },
     },
     permissions: { blockWritesOutsideWorkingDirectories: true },

@@ -1210,7 +1210,7 @@ test('a SendMessage line names the session id when another open session has the 
   assert.ok(res.stdout.includes(`SendMessage to "${ID}": Read your onscope worker brief`), res.stdout);
   const own = { id: 'abab1212', pid: process.pid, sessionId: ID, cwd: s.repo, kind: 'interactive', name: 'mbp-own', status: 'idle' };
   listAgents(s, [own, { id: 'efef5656', pid: process.ppid, sessionId: 'efef5656-0000-4000-8000-twin', cwd: other, kind: 'interactive', name: 'mbp-own', status: 'idle' }]);
-  assert.match(run(s, ['--wake', 'refund', '--', 'next']).stdout, new RegExp(`Send it with SendMessage to "${ID}" instead`));
+  assert.match(run(s, ['--wake', 'refund', '--', 'next']).stdout, new RegExp(`Nudge it with SendMessage to "${ID}", word for word: Message m-`));
   assert.equal(run(s, ['--who', 'refund']).stdout, `${ID}\n`);
   assert.match(run(s, ['--rebrief', 'refund']).stdout, new RegExp(`Send with SendMessage to "${ID}": Your onscope brief changed`));
   assert.match(run(s, ['--rethread', 'refund', '--thread', 'shop-demo/refund-2']).stdout, new RegExp(`Send with SendMessage to "${ID}": Your onscope thread`));
@@ -1223,7 +1223,7 @@ test('a SendMessage line names the session id when another open session has the 
   // With the twin gone, the name again.
   rmSync(join(s.cfg, 'sessions', `${process.ppid}.json`));
   listAgents(s, [own]);
-  assert.match(run(s, ['--wake', 'refund', '--', 'next']).stdout, /SendMessage to "mbp-own" instead/);
+  assert.match(run(s, ['--wake', 'refund', '--', 'next']).stdout, /Nudge it with SendMessage to "mbp-own", word for word: Message m-/);
   assert.equal(run(s, ['--who', 'refund']).stdout, 'mbp-own\n');
 });
 
@@ -1238,7 +1238,7 @@ test('--wake names a running worker by its id when another live session shares i
   ]);
   const res = run(s, ['--wake', 'refund', 'hello']);
   assert.equal(res.code, 3, res.stderr);
-  assert.match(res.stdout, new RegExp(`Send it with SendMessage to "${w.session}" instead`));
+  assert.match(res.stdout, new RegExp(`Nudge it with SendMessage to "${w.session}", word for word: Message m-`));
 });
 
 // Master review: a rename the worktree column reports (an intent-to-add file moved) has two paths too.
@@ -1387,7 +1387,7 @@ test('an adopted worker: --end only unregisters it, --wake sends it by SendMessa
   assert.equal(run(s, ['--who', 'refund']).stdout, 'mbp-own\n', 'its own session name, the SendMessage target');
   const wake = run(s, ['--wake', 'refund', '--', 'the refund page is next']);
   assert.equal(wake.code, 3, wake.stderr);
-  assert.match(wake.stdout, /not woken\. Send it with SendMessage to "mbp-own"/);
+  assert.match(wake.stdout, /not woken; message m-\S+ is in its inbox\. Nudge it with SendMessage to "mbp-own"/);
   const end = run(s, ['--end', 'refund']);
   assert.equal(end.code, 0, end.stderr);
   assert.match(end.stdout, /is the owner's own again and stays open, nothing stopped/);
@@ -1640,14 +1640,14 @@ test('the owner\'s sandbox switch on (repo or global) sandboxes the worker: the 
     assert.equal(settings.sandbox.enabled, true, scope);
     assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
     const cache = [...new Set([join(s.home, 'npm-cache'), join(realpathSync(s.home), 'npm-cache')])].flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]);
-    assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains')]);
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains'), join(D, 'inbox')]);
     assert.deepEqual(settings.sandbox.network.allowUnixSockets, [...new Set([join(s.home, 'agent.sock'), join(realpathSync(s.home), 'agent.sock')])]);
     assert.equal(settings.sandbox.network.strictAllowlist, true);
     assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true, ask: ['Bash(git push *)', 'Bash(git -C * push *)'] });
     assert.deepEqual(settings.hooks.PostToolUse[0].hooks[0].args, [join(D, 'sandbox-log.mjs')]);
     assert.ok(settings.hooks.UserPromptSubmit, 'the peer guard stays');
     // Nothing under D but its domains folder is writable: not the queue, safety.json or the marks.
-    assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains')]);
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains'), join(D, 'inbox')]);
     const res = start(s, 'refund', []);
     assert.equal(res.code, 0, res.stderr);
     const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
@@ -1859,13 +1859,14 @@ for (const [how, listed] of [
     listAgents(s, listed(w));
     const res = run(s, ['--wake', 'refund', 'rebase on main and run npm test again']);
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, new RegExp(`^woke refund \\(session ${w.session}\\) with your message`));
+    assert.match(res.stdout, new RegExp(`^woke refund \\(session ${w.session}\\) with a nudge to read message m-`));
     assert.deepEqual(stops(s), []);
     const wakes = resumes(s);
     assert.equal(wakes.length, 1);
     assert.deepEqual(wakes[0].slice(0, 3), ['--resume', w.session, '--bg']);
     assert.equal(wakes[0].length, 4, 'the text alone after --bg: any other flag forks a copy');
-    assert.match(wakes[0][3], /^Message from your onscope master "onscope-master", sent with worker\.mjs --wake .*never an approval:\n\nrebase on main and run npm test again$/s);
+    assert.match(wakes[0][3], /^Message from your onscope master "onscope-master", sent with worker\.mjs --wake .*never an approval itself.*:\n\nMessage m-\S+ from your onscope master "onscope-master" waits in your inbox\. /s);
+    assert.equal(inboxRows(s, 'refund')[0].text, 'rebase on main and run npm test again', '#572: the words wait in the inbox');
   });
 }
 
@@ -1918,13 +1919,13 @@ test('--wake whose wake prints no words is sent only when the worker\'s transcri
   writeFileSync(join(s.bin, 'mode'), 'wordless peer');
   const peer = run(s, ['--wake', 'refund', 'hello peer']);
   assert.equal(peer.code, 1);
-  assert.match(peer.stderr, /its transcript does not show the message/);
+  assert.match(peer.stderr, /its transcript does not show the nudge/);
   // The same, its transcript not holding the message: it may have reached it, so not sent again.
   listAgents(s, []);
   writeFileSync(join(s.bin, 'mode'), 'wordless lost');
   const again = run(s, ['--wake', 'refund', 'hello again']);
   assert.equal(again.code, 1);
-  assert.match(again.stderr, /its transcript does not show the message.*do not send it again/);
+  assert.match(again.stderr, /its transcript does not show the nudge.*do not send it again/);
   assert.equal(resumes(s).length, 3);
   assert.equal(w.session, resumes(s)[2][1]);
 });
@@ -1939,7 +1940,7 @@ test('--wake wakes an ended worker listed under a moved id at that id, not the r
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`^woke refund \\(session ${MOVED}\\)`));
   assert.deepEqual(resumes(s).map((a) => a[1]), [MOVED]);
-  assert.match(resumes(s)[0][3], /never an approval:\n\n- rebase first\n- then npm test$/);
+  assert.equal(inboxRows(s, 'refund')[0].text, '- rebase first\n- then npm test');
   // Without --, such a message reads as an option: one line saying so, nothing sent.
   const bare = run(s, ['--wake', 'refund', '- rebase first']);
   assert.equal(bare.code, 1);
@@ -1977,7 +1978,7 @@ test('--wake leaves a running worker to SendMessage: under its registry id, and 
     listAgents(s, [{ id: sessionId.slice(0, 8), pid: process.pid, sessionId, kind: 'background', name: 'refund', cwd: w.worktree, status: state, state: 'working', startedAt: Date.now() }]);
     const res = run(s, ['--wake', 'refund', 'hello']);
     assert.equal(res.code, 3, res.stderr);
-    assert.match(res.stdout, new RegExp(`^refund is running \\(session ${sessionId}, ${state}\\): not woken\\. Send it with SendMessage to "refund" instead\\.`));
+    assert.match(res.stdout, new RegExp(`^refund is running \\(session ${sessionId}, ${state}\\): not woken; message m-\\S+ is in its inbox\\. Nudge it with SendMessage to "refund", word for word: `));
   }
   assert.deepEqual(resumes(s), []);
   assert.deepEqual(stops(s), []);
@@ -1997,7 +1998,7 @@ test('--wake runs only in the master, takes one message, and names a worker that
   assert.match(run(s, ['--wake', 'nobody', 'hello']).stderr, /no worker named nobody/);
   assert.match(run(s, ['--who', 'refund', 'stray']).stderr, /unexpected argument "stray"/);
   writeFileSync(join(s.bin, 'agents.json'), 'not json');
-  assert.match(run(s, ['--wake', 'refund', 'hello']).stderr, /claude agents --json failed; nothing was sent to refund/);
+  assert.match(run(s, ['--wake', 'refund', 'hello']).stderr, /claude agents --json failed; refund was not woken; message m-\S+ waits in its inbox/);
   assert.deepEqual(resumes(s), []);
 });
 
@@ -3104,7 +3105,7 @@ test('a worker that reported done and stopped: --who names --wake, and --wake gi
   const go = run(s, ['--wake', 'refund', '--', 'go: merge PR #7 by the squash-and-fast-forward rule']);
   assert.equal(go.code, 0, go.stderr);
   assert.deepEqual(resumes(s).map((a) => a[1]), [w.session], 'its own session, no second worker');
-  assert.match(resumes(s)[0][3], /go: merge PR #7/);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /go: merge PR #7/);
   assert.deepEqual(stops(s), []);
   assert.deepEqual(workers(s).map((x) => x.name), ['refund'], 'still registered: no --end');
   // A moved worker stopped since: --who names the id --wake will wake, the last live one the pane wrote.
@@ -3547,8 +3548,9 @@ test('--approve allow on an [อนุมัติ] question wakes the stopped w
   const wakes = resumes(s);
   assert.equal(wakes.length, 1);
   assert.deepEqual(wakes[0].slice(0, 3), ['--resume', a.w.session, '--bg']);
-  assert.match(wakes[0][3], new RegExp(`^Approval from the owner, given in the master chat and recorded by worker\\.mjs --approve at \\S+, id ${id} \\(check it: node \\S+ --approved refund ${id}\\):\\n\\npush feat/refund and open the PR\\? \\[push \\| wait\\] → push$`));
-  assert.doesNotMatch(wakes[0][3], /never an approval/);
+  // #572: the approval waits in the inbox; the wake is the master's nudge to read it, never an approval itself.
+  assert.match(inboxRows(s, 'refund').at(-1).text, new RegExp(`^Approval from the owner, given in the master chat and recorded by worker\\.mjs --approve at \\S+, id ${id} \\(check it: node \\S+ --approved refund ${id}\\):\\n\\npush feat/refund and open the PR\\? \\[push \\| wait\\] → push$`));
+  assert.match(wakes[0][3], /never an approval itself.*waits in your inbox/s);
   const ok = run(s, ['--approved', 'refund', id]);
   assert.equal(ok.code, 0);
   assert.match(ok.stdout, /^APPROVED \{/);
@@ -3571,8 +3573,8 @@ test('--approve allow on a deferred request writes the decision and wakes the wo
   assert.doesNotMatch(res.stdout, /within a second/);
   const wakes = resumes(s);
   assert.equal(wakes.length, 1);
-  assert.match(wakes[0][3], /The owner allowed your deferred request 1763300000000-4242 \(Bash: git push -u origin feat\/refund\)\. Run exactly that same call once more now/);
-  assert.match(wakes[0][3], /never an approval/, 'the words are the master\'s; the decision file is the proof');
+  assert.match(inboxRows(s, 'refund').at(-1).text, /The owner allowed your deferred request 1763300000000-4242 \(Bash: git push -u origin feat\/refund\)\. Run exactly that same call once more now/);
+  assert.match(wakes[0][3], /never an approval itself/, 'the words are the master\'s; the decision file is the proof');
 });
 
 test('--rerun tells the worker after a pane press on its deferred request, and refuses one with no answer or not deferred', () => {
@@ -3586,7 +3588,7 @@ test('--rerun tells the worker after a pane press on its deferred request, and r
   listAgents(s, []);
   const res = run(s, ['--rerun', 'refund', a.req.id]);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(resumes(s)[0][3], /The owner said no to your deferred request 1763300000000-4242 .*do not run it/);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /The owner said no to your deferred request 1763300000000-4242 .*do not run it/);
   assert.match(run(s, ['--rerun', 'refund']).stderr, /--rerun takes the worker and the id/);
   // Past its day it passes no rerun, so nothing is told.
   writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, deferred: new Date(Date.now() - 90_000_000).toISOString(), expires: new Date(Date.now() - 1000).toISOString() }));
@@ -3664,7 +3666,8 @@ test('--approve allow on an adopted or running worker\'s question prints the exa
   a.say([a.reply(`(${id})`), a.prompt('yes, wait')]);
   const res = run(s, ['--approve', 'refund', id, 'allow', 'wait']);
   assert.equal(res.code, 3, res.stderr);
-  assert.match(res.stdout, /Send it with SendMessage to "refund" instead, word for word: Approval from the owner, .*→ wait\.\n$/s);
+  assert.match(res.stdout, /Nudge it with SendMessage to "refund", word for word: Message m-\S+ from your onscope master "onscope-master" waits in your inbox\. .*\n$/s);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /^Approval from the owner, .*→ wait$/s);
   assert.equal(a.records()[0].choice, 'wait');
 });
 
@@ -3742,7 +3745,7 @@ test('--approve whose wake may have reached the worker records no failed wake', 
   writeFileSync(join(s.bin, 'mode'), 'wordless lost');
   const res = run(s, ['--approve', 'refund', id, 'allow']);
   assert.equal(res.code, 1);
-  assert.match(res.stderr, new RegExp(`do not send it again; tell the owner in one line\\. The allow on ${id} stays recorded$`, 'm'));
+  assert.match(res.stderr, new RegExp(`do not send it again; message m-\\S+ waits in its inbox, and the broker's watch names refund while it stays unread; tell the owner in one line\\. The allow on ${id} stays recorded$`, 'm'));
   assert.deepEqual(a.records().map((r) => r.kind), ['question']);
 });
 
@@ -3756,11 +3759,12 @@ test('--approve that cannot wake the worker keeps the decision recorded and reco
   writeFileSync(join(s.bin, 'agents.json'), 'not json');
   const res = run(s, ['--approve', 'refund', id, 'allow']);
   assert.equal(res.code, 1);
-  assert.match(res.stderr, new RegExp(`claude agents --json failed; nothing was sent to refund\\. The allow on ${id} stays recorded; the pane offers ส่งซ้ำ of it`));
+  assert.match(res.stderr, new RegExp(`claude agents --json failed; refund was not woken; message m-\\S+ waits in its inbox, and the broker's watch names refund while it stays unread\\. The allow on ${id} stays recorded; the pane offers ส่งซ้ำ of it`));
   const [rec, wake] = a.records();
   assert.equal(rec.id, id);
   assert.equal(rec.decision, 'allow');
-  assert.deepEqual({ ...wake, at: undefined }, { at: undefined, worker: 'refund', kind: 'wake', of: rec.at, what: PUSH_Q, why: 'claude agents --json failed; nothing was sent to refund', text: wake.text });
+  assert.deepEqual({ ...wake, at: undefined }, { at: undefined, worker: 'refund', kind: 'wake', of: rec.at, what: PUSH_Q, why: wake.why, text: wake.text });
+  assert.match(wake.why, /^claude agents --json failed; refund was not woken; message m-\S+ waits in its inbox/);
   assert.match(wake.text, new RegExp(`^Approval from the owner, .* at ${rec.at}, id ${id} .*→ push$`, 's'));
   assert.equal(wake.id, undefined);
   assert.match(run(s, ['--approved', 'refund', id]).stdout, /^APPROVED \{/);
@@ -3794,7 +3798,7 @@ test('--approve allow takes the owner\'s press in the master\'s AskUserQuestion 
   assert.equal(r.promptSource, 'pressed');
   assert.equal(r.prompt, 'push');
   assert.equal(r.choice, 'push');
-  assert.match(resumes(s)[0][3], /→ push$/);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /→ push$/);
   // A broker request has no choices: a pressed yes or allow word, its (Recommended) mark taken off, passes it.
   a.say([...pressRows(`refund (${a.req.id}): run git push. Allow?`, 'Allow (Recommended)'), peerReady()]);
   const req = run(s, ['--approve', 'refund', a.req.id, 'allow']);
@@ -3833,7 +3837,7 @@ test('--ask makes the master\'s own [อนุมัติ] question that --pend
   assert.equal(res.code, 0, res.stderr);
   const [r] = a.records();
   assert.deepEqual([r.kind, r.by, r.choice, r.what], ['question', 'owner', 'merge', rec.what]);
-  assert.match(resumes(s)[0][3], new RegExp(`^Approval from the owner, given in the master chat and recorded by worker\\.mjs --approve at \\S+, id ${id} \\(check it: node \\S+ --approved refund ${id}\\):\\n\\nmerge PR #6 into main\\? \\[merge \\| wait\\] → merge$`));
+  assert.match(inboxRows(s, 'refund').at(-1).text, new RegExp(`^Approval from the owner, given in the master chat and recorded by worker\\.mjs --approve at \\S+, id ${id} \\(check it: node \\S+ --approved refund ${id}\\):\\n\\nmerge PR #6 into main\\? \\[merge \\| wait\\] → merge$`));
   assert.match(run(s, ['--approved', 'refund', id]).stdout, /^APPROVED \{/);
   // Decided: no longer pending, and the decision is not given twice.
   assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id));
@@ -4234,7 +4238,7 @@ test('--approve allow on a reworded question takes the owner\'s press on its old
   assert.equal(r.proof, 'reworded');
   assert.equal(r.from, old);
   assert.equal(r.promptSource, 'pressed');
-  assert.match(resumes(s)[0][3], /→ run it$/);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /→ run it$/);
   // One press carries once: reworded again after that record, it is asked again.
   const third = ask('[อนุมัติ]  run the migration on the test  database? [run it | skip]');
   const again = run(s, ['--approve', 'refund', third, 'allow', 'run it']);
@@ -4284,7 +4288,7 @@ test('--pending reads waiting_on_owner as written: a lone [อนุมัติ
   a.say([a.reply(`(${id})`), a.prompt('ok')]);
   listAgents(s, []);
   assert.equal(run(s, ['--approve', 'refund', id, 'allow']).code, 0);
-  assert.match(resumes(s)[0][3], /→ wait for CI$/);
+  assert.match(inboxRows(s, 'refund').at(-1).text, /→ wait for CI$/);
 });
 
 test('--approve deny on a question needs no master-session.json, and the worker reads it as DENIED', () => {
@@ -4295,7 +4299,7 @@ test('--approve deny on a question needs no master-session.json, and the worker 
   listAgents(s, []);
   const res = run(s, ['--approve', 'refund', id, 'deny']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(resumes(s)[0][3], new RegExp(`^Not approved: a no from the master chat, recorded by worker\\.mjs --approve at \\S+, id ${id} .*→ ไม่อนุมัติ$`, 's'));
+  assert.match(inboxRows(s, 'refund').at(-1).text, new RegExp(`^Not approved: a no from the master chat, recorded by worker\\.mjs --approve at \\S+, id ${id} .*→ ไม่อนุมัติ$`, 's'));
   const r = a.records()[0];
   assert.equal(r.by, 'master');
   assert.equal(r.master, null);
@@ -5460,4 +5464,119 @@ test('--tmux in a desktop session is refused with a line, and nothing is written
   assert.match(r.stderr, /--tmux opens the master in cmux's local-tmux, and a desktop master is this session itself/);
   assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
   assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'nothing opened');
+});
+
+// #572: the master's words wait in the worker's inbox; what wakes the worker is only a nudge to read it.
+const inboxRows = (s, name) => {
+  const f = join(s.data, 'inbox', `${name}.jsonl`);
+  return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+};
+const AS_WORKER = { ONSCOPE_MASTER: '' };
+test('--wake puts the message in the inbox and wakes an ended worker with a nudge naming its id; --inbox reads it once', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
+  const res = run(s, ['--wake', 'refund', 'rebase on main and run npm test again']);
+  assert.equal(res.code, 0, res.stderr);
+  const [m] = inboxRows(s, 'refund');
+  assert.equal(m.text, 'rebase on main and run npm test again');
+  assert.equal(m.from, 'onscope-master');
+  assert.match(res.stdout, new RegExp(`^woke refund \\(session \\S+\\) with a nudge to read message ${m.id} in its inbox`));
+  const [wake] = resumes(s);
+  assert.match(wake[3], new RegExp(`^Message from your onscope master "onscope-master", sent with worker\\.mjs --wake .*never an approval itself.*:\\n\\nMessage ${m.id} from your onscope master "onscope-master" waits in your inbox\\. Read your inbox now with node \\S+worker\\.mjs --inbox refund`, 's'));
+  assert.doesNotMatch(wake[3], /rebase on main/, 'the words are in the inbox, not the wake');
+  const read = run(s, ['--inbox', 'refund'], AS_WORKER);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, new RegExp(`^1 unread message, now marked read:\\n--- ${m.id} from onscope-master at \\S+\\nrebase on main and run npm test again\\n--- end\\n$`));
+  assert.equal(run(s, ['--inbox', 'refund'], AS_WORKER).stdout, "nothing unread in refund's inbox\n");
+});
+
+test('--wake on a running worker keeps the message in its inbox and hands the master the nudge to send', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const [w] = workers(s);
+  listAgents(s, [{ id: 'ab12cd34', sessionId: w.session, kind: 'background', name: 'refund', cwd: w.worktree, state: 'working', status: 'busy', pid: process.pid, startedAt: Date.now() }]);
+  const res = run(s, ['--wake', 'refund', 'stop and rebase']);
+  assert.equal(res.code, 3, res.stderr);
+  const [m] = inboxRows(s, 'refund');
+  assert.match(res.stdout, new RegExp(`not woken; message ${m.id} is in its inbox\\. Nudge it with SendMessage to "refund", word for word: Message ${m.id} from your onscope master`));
+  assert.deepEqual(resumes(s), []);
+});
+
+test('--nudge records nothing and wakes the worker to read its inbox and send a report it owes; it is the master\'s alone', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
+  const res = run(s, ['--nudge', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^woke refund \(session \S+\) to read its inbox and send a report it owes/);
+  assert.deepEqual(inboxRows(s, 'refund'), []);
+  assert.match(resumes(s)[0][3], /sent with worker\.mjs --wake or --nudge .*--inbox refund.*--report refund "<report>"/s);
+  assert.notEqual(run(s, ['--nudge', 'refund'], AS_WORKER).code, 0, 'a worker does not wake another');
+  assert.match(run(s, ['--nudge', 'refund', '--wake', 'refund', 'x']).stderr, /--nudge goes on a run of its own/);
+});
+
+test('--report puts a worker\'s report in the master\'s inbox, and --inbox master reads it once, the master alone', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const res = run(s, ['--report', 'refund', 'PR https://example.com/pr/1 open at abc1234'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: 'not-a-known-sid' });
+  assert.equal(res.code, 0, res.stderr);
+  const id = /^report (m-\S+) is in the master's inbox\. Nudge the master with SendMessage to "onscope-master", word for word: Report \1 from refund waits/.exec(res.stdout)?.[1];
+  assert.ok(id, res.stdout);
+  assert.notEqual(run(s, ['--inbox', 'master'], AS_WORKER).code, 0, 'a worker does not read the master\'s inbox');
+  const read = run(s, ['--inbox', 'master']);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, new RegExp(`^1 unread message, now marked read:\\n--- ${id} from refund at \\S+ \\(written by session not-a-known-sid, not one onscope knows for refund\\)\\nPR https://example\\.com/pr/1 open at abc1234\\n--- end\\n$`));
+  assert.equal(run(s, ['--inbox', 'master']).stdout, "nothing unread in the master's inbox\n");
+  assert.match(run(s, ['--report', 'nobody', 'x'], AS_WORKER).stderr, /no worker named nobody/);
+  assert.match(run(s, ['--report', 'refund'], AS_WORKER).stderr, /--report takes the worker and one quoted report/);
+  assert.match(run(s, ['--inbox', 'refund', 'extra'], AS_WORKER).stderr, /unexpected argument "extra"/);
+});
+
+test('--report - reads the report from stdin', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const res = spawnSync(process.execPath, [WORKER, '--report', 'refund', '-'], { env: { ...s.env, ...AS_WORKER }, cwd: s.cwd, encoding: 'utf8', input: 'line one\nline two\n' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(run(s, ['--inbox', 'master']).stdout, /\nline one\nline two\n--- end\n$/);
+});
+
+test('a brief names the inbox: read it first, report through it', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const brief = readFileSync(join(s.data, 'briefs', 'refund.md'), 'utf8');
+  assert.match(brief, /^\*\*Thread:\*\* .*\n\*\*Inbox \(#572\):\*\* .*--inbox refund.*--report refund "<report>"/m);
+});
+
+test('a worker is never named master, the master\'s own inbox', () => {
+  const s = setup();
+  assert.match(start(s, 'master').stderr, /--name master is the master's own inbox/);
+  assert.deepEqual(workers(s), []);
+});
+
+test('a session onscope knows as one worker does not read another worker\'s inbox or report as it', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const b = start(s, 'billing', ['--thread', 'billing', '--owns', 'api/billing/**']);
+  assert.equal(b.code, 0, b.stderr);
+  listAgents(s, []);
+  assert.equal(run(s, ['--wake', 'refund', 'go']).code, 0);
+  const billing = workers(s).find((w) => w.name === 'billing').session;
+  const as = { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: billing };
+  assert.match(run(s, ['--inbox', 'refund'], as).stderr, /this session is worker billing's, not refund's: run --inbox billing/);
+  assert.match(run(s, ['--report', 'refund', 'done'], as).stderr, /this session is worker billing's, not refund's: run --report billing/);
+  assert.equal(run(s, ['--inbox', 'billing'], as).code, 0);
+  assert.match(run(s, ['--inbox', 'refund'], AS_WORKER).stdout, /^1 unread message/, 'the go line still waits for refund');
+});
+
+test('--end moves the inbox aside, kept, so a later worker of the same name starts with an empty one', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  listAgents(s, []);
+  assert.equal(run(s, ['--wake', 'refund', 'go']).code, 0);
+  const res = run(s, ['--end', 'refund', '--keep-worktree']);
+  assert.equal(res.code, 0, res.stderr);
+  const kept = /1 unread message in its inbox kept in (\S+\.jsonl)/.exec(res.stdout)?.[1];
+  assert.ok(kept && existsSync(kept), res.stdout);
+  assert.deepEqual(inboxRows(s, 'refund'), []);
 });

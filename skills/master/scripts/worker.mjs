@@ -65,7 +65,7 @@
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -93,6 +93,7 @@ import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } fr
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
+import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
@@ -341,7 +342,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun', 'inbox', 'report', 'nudge'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
     ),
   });
@@ -373,9 +374,15 @@ if (o.sweep || o.deps) {
   }
   process.exit(0);
 }
-// Only --wake, --ask, --approve, --approved, --rerun and --go take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --rerun <worker> <id> and --go <worker> <reviewed head> take one`);
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+// Only --wake, --ask, --approve, --approved, --rerun, --go and --report take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --rerun <worker> <id>, --go <worker> <reviewed head> and --report <worker> "<report>" take one`);
+// #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
+const boxCmds = ['inbox', 'report', 'nudge'].filter((k) => o[k] !== undefined);
+if (boxCmds.length) {
+  const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
+  if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
+}
+const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -439,9 +446,11 @@ async function tellPeers(peers, name) {
 // The brief from brief.md. A "**Done-check:** {{check}}." or "**Out of scope:** {{outOfScope}}." part
 // whose value is not given is left out, and so is the line when nothing else is on it: each is printed
 // only when known.
+// #572: brief.md's {{inbox}} line.
+const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
 // Workers reached only for the skills the brief made them think of, so the brief names the installed skills
@@ -575,7 +584,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.ask !== undefined || o.approve !== undefined || o.rerun !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.nudge !== undefined || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.rerun !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -678,48 +687,65 @@ const sendTo = (s, live = liveSessions(CFG)) => (s.name && !live.some((x) => x.s
 // An adopted session the owner cleared (/clear) or resumed runs under a new id: bound again by hand.
 const rebindHint = (name) => `If the owner's session runs on under a new id (after /clear), bind it: --bind ${name} --adopt <its new session id>`;
 
-// --wake <name> "<message>": the master's message to a background worker whose process has ended, which a
-// SendMessage cannot reach (it reached nothing 4 times on 2026-11-11, and the master may not resume a worker itself).
-// The pane's own wake rules (scripts/lib/wake.mjs, one copy): stop-then-wake, never a second process on a running
-// session, a forked copy found by its words or its transcript and stopped. A worker that runs, under its registry id
-// or a moved one (scripts/lib/live.mjs), is not woken: the master sends it the message with SendMessage, as before
-// (exit 3). The text goes in as a user message, so it is wrapped to say it is the master's, never the owner's
-// approval. Exit 0: woken; 1: not woken, or it may have reached the worker (forked, unconfirmed: never sent again).
-const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake because your session had stopped. It is the master's message, not the owner's, and never an approval:\n\n`;
-// relay: the master passes the owner's approval (--approve): no WAKE_FROM head, and a SendMessage carries the same words.
-async function wakeWorker(name, words, { relay = false } = {}) {
+// --wake <name> "<message>": the master's message to a worker. #572: the words go into the worker's inbox first
+// (scripts/lib/inbox.mjs), so they survive a session that dies before it reads them; what reaches the session is only
+// a nudge to read its inbox. A background worker whose process has ended, which a SendMessage cannot reach (it reached
+// nothing 4 times on 2026-11-11, and the master may not resume a worker itself), is woken with that nudge by the pane's
+// own wake rules (scripts/lib/wake.mjs, one copy): stop-then-wake, never a second process on a running session, a
+// forked copy found by its words or its transcript and stopped. A worker that runs, under its registry id or a moved
+// one (scripts/lib/live.mjs), is not woken: the master sends it the nudge with SendMessage (exit 3). The nudge goes in
+// as a user message, so it says it is the master's, never the owner's approval. Exit 0: woken; 1: not woken, or it may
+// have reached the worker (forked, unconfirmed: never sent again). Either way a recorded message stays in the inbox,
+// and the broker's watch names a worker whose session ended with it unread. --nudge <name> (record: false) records
+// nothing: it wakes a worker the watch named, to read its inbox and send a report it owes.
+const inboxLine = (name) => `node ${WORKER_CMD} --inbox ${name}`;
+const reportLine = (name) => `node ${WORKER_CMD} --report ${name} "<report>"`;
+const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake or --nudge because your session had stopped. This wake is the master's, not the owner's, and never an approval itself: an approval in your inbox counts only after the check it names:\n\n`;
+const nudgeText = (name, id) => (id
+  ? `Message ${id} from your onscope master "${MASTER_NAME}" waits in your inbox. Read your inbox now with ${inboxLine(name)} and act on what it holds.`
+  : `Your onscope master "${MASTER_NAME}" asks you to read your inbox first, with ${inboxLine(name)}, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with ${reportLine(name)}.`);
+async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
-  const head = relay ? '' : WAKE_FROM;
-  const sendWords = relay ? `, word for word: ${said}` : '';
-  if (!said || words.length > 1) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
+  if (record && (!said || words.length > 1)) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
   const reg = readRegistry().workers ?? [];
   const w = reg.find((x) => x.name === name);
   if (!w) throw new Error(`no worker named ${name}`);
+  let m;
+  if (record) {
+    try {
+      m = sendInbox(D, name, { from: MASTER_NAME, text: said });
+    } catch (err) {
+      throw new Error(`could not put the message in ${name}'s inbox (${String(err.message).split('\n')[0].slice(0, 200)}); nothing was sent`);
+    }
+  }
+  const nudge = nudgeText(name, m?.id);
+  const kept = m ? `; message ${m.id} waits in its inbox, and the broker's watch names ${name} while it stays unread` : '';
+  const inBox = m ? `; message ${m.id} is in its inbox` : '';
   // An adopted worker is the owner's own open session: nothing stops or wakes it. Open, it takes a SendMessage.
   if (w.kind === 'adopted') {
     const s = liveSessions(CFG).find((x) => x.sessionId === w.session);
-    if (!s) throw new Error(`${name} is an open session the master adopted, and session ${w.session} is no longer open: nothing wakes it. Tell the owner in one line; they reopen it, or close it with --end ${name}. ${rebindHint(name)}`);
-    process.stdout.write(`${name} is an open session the master adopted: not woken. Send it with SendMessage to "${sendTo(s)}" instead${sendWords}.\n`);
+    if (!s) throw new Error(`${name} is an open session the master adopted, and session ${w.session} is no longer open: nothing wakes it${kept}. Tell the owner in one line; they reopen it, or close it with --end ${name}. ${rebindHint(name)}`);
+    process.stdout.write(`${name} is an open session the master adopted: not woken${inBox}. Nudge it with SendMessage to "${sendTo(s)}", word for word: ${nudge}\n`);
     process.exit(3);
   }
-  if (w.kind !== 'bg') throw new Error(`${name} is a terminal worker from onscope 0.3.10 or before: nothing can wake it; the owner answers in its tab`);
-  if (!w.session) throw new Error(`${name} has no session bound; bind it with --bind ${name}`);
+  if (w.kind !== 'bg') throw new Error(`${name} is a terminal worker from onscope 0.3.10 or before: nothing can wake it; the owner answers in its tab${kept}`);
+  if (!w.session) throw new Error(`${name} has no session bound; bind it with --bind ${name}${kept}`);
   const claude = need('claude');
   const list = await listAgents(runFor, claude);
-  if (!list) throw new Error(`claude agents --json failed; nothing was sent to ${name}`);
+  if (!list) throw new Error(`claude agents --json failed; ${name} was not woken${kept}`);
   const found = liveAgents(reg, list);
   const live = found.get(name);
   const moved = lastLiveIds();
   // Running: left for SendMessage, to the name it is listed under (a resume without --name renames it).
   const notWoken = (why) => {
-    process.stdout.write(`${name} is ${why}: not woken. Send it with SendMessage to "${live ? sendTo(live, list.filter((x) => !ended(x))) : name}" instead${sendWords}.\n`);
+    process.stdout.write(`${name} is ${why}: not woken${inBox}. Nudge it with SendMessage to "${live ? sendTo(live, list.filter((x) => !ended(x))) : name}", word for word: ${nudge}\n`);
     process.exit(3);
   };
   if (live && !ended(live)) notWoken(`running (session ${live.sessionId}, ${stateOf(live)})`);
   // Ended, still listed: its own id. Not listed: the last live id the pane listed for it while the registry still
   // names the same id (a moved worker stopped since), else the registry's.
   const session = live?.sessionId ?? lastLive(moved, w) ?? w.session;
-  const text = `${head}${said}`;
+  const text = `${WAKE_FROM}${nudge}`;
   const has = userMessageIn(runFor, configDir(), text);
   const r = await stopAndWake(runFor, claude, session, text, {
     pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -733,12 +759,78 @@ async function wakeWorker(name, words, { relay = false } = {}) {
   });
   const detail = r.detail ? ` (${r.detail})` : '';
   if (r.outcome === 'sent') {
-    process.stdout.write(`woke ${name} (session ${session}) with your message${detail}\n`);
+    process.stdout.write(`woke ${name} (session ${session}) ${m ? `with a nudge to read message ${m.id} in its inbox` : 'to read its inbox and send a report it owes'}${detail}\n`);
     process.exit(0);
   }
   if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
-  if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}; nothing was sent. Try once more later, then tell the owner`);
-  throw Object.assign(new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the message'}${detail}. It may have reached ${name}: do not send it again; tell the owner in one line`), { mayHaveReached: true });
+  if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}${m ? kept : '; nothing was sent'}. Try once more later with --nudge ${name}, then tell the owner`);
+  throw Object.assign(new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the nudge'}${detail}. It may have reached ${name}: do not send it again${kept}; tell the owner in one line`), { mayHaveReached: true });
+}
+
+// --inbox <name>: run by a worker on its own name (its brief says when), or by the master on `master`: every unread
+// message as one batch, marked read as it is printed. A report in the master's inbox is noted when the session that
+// wrote it is not one onscope knows for that worker (its registry id, or the last live id the pane listed).
+// #572: a session onscope knows as one worker's never reads another's inbox (marking it read) or reports as it.
+function notAnothers(reg, name, cmd) {
+  const me = ownSession().sid;
+  const moved = lastLiveIds();
+  const w = me && reg.find((x) => x.name !== name && [x.session, lastLive(moved, x)].includes(me));
+  if (w) fail(`this session is worker ${w.name}'s, not ${name}'s: run --${cmd} ${w.name}`);
+}
+// All of `text` on stdout before returning, or a throw: a pipe stdout may be non-blocking, so EAGAIN is tried again.
+function writeAll(text) {
+  const buf = Buffer.from(text);
+  for (let at = 0; at < buf.length;) {
+    try {
+      at += writeSync(1, buf, at);
+    } catch (err) {
+      if (err.code !== 'EAGAIN') throw err;
+    }
+  }
+}
+function readInbox(name) {
+  const reg = readRegistry().workers ?? [];
+  if (name !== MASTER_BOX && !reg.some((x) => x.name === name)) fail(`no worker named ${name}`);
+  if (name !== MASTER_BOX) notAnothers(reg, name, 'inbox');
+  const moved = name === MASTER_BOX ? lastLiveIds() : null;
+  // The batch is written to stdout before it is marked read, under the inbox lock, so a session killed between the two
+  // reads it again on its next --inbox rather than losing it.
+  const deliver = (batch) => {
+    if (moved) for (const x of batch) {
+      const w = reg.find((y) => y.name === x.from);
+      if (!w) x.note = 'no registered worker has this name now';
+      else if (x.session && ![w.session, lastLive(moved, w)].includes(x.session)) x.note = `written by session ${x.session}, not one onscope knows for ${w.name}`;
+    }
+    writeAll(batchText(batch, name));
+  };
+  try {
+    takeInbox(D, name, { session: ownSession().sid || undefined, deliver });
+  } catch (err) {
+    fail(`could not read ${name === MASTER_BOX ? "the master's" : `${name}'s`} inbox: ${String(err.message).split('\n')[0].slice(0, 200)}; nothing was marked read, run it again`);
+  }
+  process.exit(0);
+}
+// --report <worker> "<report>", or - to read it from stdin: a worker's report into the master's inbox, where it waits
+// until the master reads it; the SendMessage the worker sends after it is only a nudge.
+async function report(name, words) {
+  const reg = readRegistry().workers ?? [];
+  if (!reg.some((x) => x.name === name)) fail(`no worker named ${name}`);
+  notAnothers(reg, name, 'report');
+  let text = words.join(' ');
+  if (words.length === 1 && words[0] === '-') {
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    text = Buffer.concat(chunks).toString('utf8');
+  }
+  if (words.length !== 1 || !text.trim()) fail('--report takes the worker and one quoted report, or - to read it from stdin: --report <worker> "<report>"');
+  let m;
+  try {
+    m = sendInbox(D, MASTER_BOX, { from: name, text, session: ownSession().sid || undefined });
+  } catch (err) {
+    fail(`could not put the report in the master's inbox (${String(err.message).split('\n')[0].slice(0, 200)}); send it with SendMessage to "${MASTER_NAME}" instead`);
+  }
+  process.stdout.write(`report ${m.id} is in the master's inbox. Nudge the master with SendMessage to "${MASTER_NAME}", word for word: Report ${m.id} from ${name} waits in your inbox: read it with worker.mjs --inbox ${MASTER_BOX}\n`);
+  process.exit(0);
 }
 
 // --pending, --approve, --approved (lib/approve.mjs): the owner approves from the master chat (owner 2026-11-16).
@@ -858,7 +950,7 @@ function go(name, [rev, ...more]) {
   const nonce = randomBytes(16).toString('hex');
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${nonce.slice(0, 8)}`, kind: GO, head, nonce, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> whose tree is that head's passes without a prompt, within the hour. Send ${name} the go line now.\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> whose tree is that head's passes without a prompt, within the hour. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
   process.exit(0);
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
@@ -988,7 +1080,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const pick = choice ?? (allow ? choices[0] || 'อนุมัติ' : 'ไม่อนุมัติ');
   const text = `${allow ? APPROVAL_FROM : DENIAL_FROM} at ${at}, id ${id} (check it: ${approvedLine(name)} ${id}):\n\n${asked} → ${pick}`;
   try {
-    await wakeWorker(name, [text], { relay: true });
+    await wakeWorker(name, [text]);
   } catch (err) {
     // Recorded, not delivered: the record stands, and the pane offers ส่งซ้ำ of these same words (#425), never a new answer.
     // A wake that may have reached the worker (a copy started, the transcript unconfirmed) gets no line: never twice.
@@ -1222,10 +1314,27 @@ try {
         if (existsSync(ownSettings)) process.stderr.write(`onscope worker: ${ownSettings} could not go to the Trash (${!r ? 'no trash command on PATH' : (r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0]}); each later start rewrites it until it goes.\n`);
       });
     }
+    // #572: its inbox goes aside, kept, so a later worker of the same name starts with an empty one.
+    let boxNote = '';
+    const box = ended ? inboxFile(D, o.end) : '';
+    if (box && existsSync(box)) {
+      const aside = join(D, 'inbox', 'ended', `${o.end}-${Date.now()}.jsonl`);
+      try {
+        const left = withLock(box, () => {
+          const n = unreadInbox(D, o.end).length;
+          mkdirSync(dirname(aside), { recursive: true, mode: 0o700 });
+          renameSync(box, aside);
+          return n;
+        });
+        if (left) boxNote = `; ${left} unread message${left > 1 ? 's' : ''} in its inbox kept in ${aside}`;
+      } catch (err) {
+        boxNote = `; its inbox could not be moved aside (${String(err.message).split('\n')[0].slice(0, 160)}): a later worker named ${o.end} would read it, so move ${box} by hand`;
+      }
+    }
     const unsure = live && !live.read ? { keep: 'its session could not be shown as stopped (claude agents --json unreadable)' } : undefined;
     const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
-    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}\n` : `no worker named ${o.end}\n`);
+    process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
     process.exit(0);
@@ -1278,6 +1387,9 @@ try {
     process.exit(0);
   }
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
+  if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
+  if (o.inbox !== undefined) readInbox(o.inbox);
+  if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
   if (o.pending) pendingList();
   if (o.ask !== undefined) askOwner(o.ask, positionals);
@@ -1317,7 +1429,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -1436,6 +1548,7 @@ try {
     if (o.adopt !== undefined && o.repo !== undefined) fail("--adopt finds the repo from the session's own folder: leave out --repo");
     for (const k of [o.adopt === undefined ? 'repo' : 'adopt', 'name', 'domain', 'destination']) if (!o[k]?.trim()) fail(`--${k} is required`);
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(o.name)) fail('--name must be lowercase letters, digits and dashes, at most 40');
+    if (o.name === MASTER_BOX) fail(`--name ${MASTER_BOX} is the master's own inbox (--inbox ${MASTER_BOX}): pick another name`);
     if (o.type !== undefined && !/^(feat|fix|hotfix|release|chore)$/.test(o.type)) fail('--type must be feat, fix, hotfix, release or chore (skills/git)');
     // The branch follows the git skill's rule. The name is also the worker's, which holds no dot (docs/formats.md).
     o.branch = `${o.type ?? 'feat'}/${o.name}`; // the git standard: <type>/<short-kebab> (skills/git)
@@ -1603,6 +1716,8 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 // machine-wide Bash(git push *) rule is dropped once any narrower push switch is set (#404), so a push in a repo whose
 // switch asks ran unasked. The broker allows at once a push the switch lets run (broker.mjs pushRunsBySwitch).
 const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)'];
+// A sandboxed worker may write D/inbox, but not make it: made here, 0700 (#572).
+if (sandboxed) mkdirSync(join(D, 'inbox'), { recursive: true, mode: 0o700 });
 const sandboxSettings = sandboxed ? workerSandbox({ data: D, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {};
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
@@ -1846,7 +1961,7 @@ function briefFor(where, kind, refuse = fail) {
   const held = heldFor(kind);
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo);
-  const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { held, name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };

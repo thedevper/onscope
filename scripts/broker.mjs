@@ -16,7 +16,7 @@
 //   output. It moves to the master plugin's hooks.json in card D2 step 2.
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
@@ -427,23 +427,65 @@ async function watch(args) {
     ...queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`, !once && !!r.deferred]),
     ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`, false]),
   ];
-  const openIds = () => new Set(lines().map(([k]) => k));
+  // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.
+  let cfg = {};
+  try {
+    cfg = readJson(join(D, 'broker.json')) ?? {};
+  } catch {} // a damaged broker.json: the defaults
+  const boxEvery = Math.min(Math.max(Number(cfg.inboxPollMs) || 30_000, 50), 600_000);
+  const g = Number(cfg.inboxGraceSeconds ?? 90);
+  const grace = Math.min(Math.max(Number.isFinite(g) ? g : 90, 0), 86_400) * 1000;
+  const { inboxWatch } = await import('../skills/master/scripts/lib/inbox-watch.mjs');
+  const { which } = await import('./lib/tools.mjs');
+  let claude = null;
+  try {
+    claude = which('claude');
+  } catch {} // no claude on PATH: the inbox lines say they cannot tell who ended
+  // claude agents and gh run async, so a slow one never holds up the queue's lines; without the master's variables
+  // (wake.mjs MASTER_VAR), as worker.mjs runs claude, so a background service it starts never takes them (#401).
+  const { MASTER_VAR } = await import('./lib/wake.mjs');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !MASTER_VAR.test(k)));
+  const run = (argv, timeout, cwd) =>
+    new Promise((res) =>
+      execFile(argv[0], argv.slice(1), { encoding: 'utf8', timeout, maxBuffer: 8_000_000, env, cwd }, (err, stdout, stderr) =>
+        res(err && typeof err.code !== 'number' ? undefined : { exitCode: err ? err.code : 0, stdout: stdout ?? '', stderr: stderr ?? '' }),
+      ),
+    );
+  const inboxLines = inboxWatch({ D, claude, run, graceMs: grace });
+  let box = [];
+  let boxAt = 0;
+  let reading = null; // one read at a time; the loop goes on with the queue while it runs
+  const readBoxes = () => {
+    if (reading || Date.now() < boxAt) return reading;
+    boxAt = Date.now() + boxEvery;
+    reading = inboxLines()
+      .then((l) => (box = l.map(([k, line]) => [k, line, false])))
+      .catch((err) => (box = [['inbox-watch-failed', `the watch could not read the inboxes (${String(err.message).split('\n')[0].slice(0, 160)}): reports and unread messages may wait unseen`, false]]))
+      .finally(() => (reading = null));
+    return reading;
+  };
+  const allLines = () => [...lines(), ...box];
+  const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
+  // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
+  const late = new Set();
+  readBoxes();
   if (once && !fresh) {
     let old;
     try {
       old = readJson(seenFile);
     } catch {} // a damaged seen file only means a request may be shown twice
     const open = openIds();
-    for (const id of Array.isArray(old) ? old : []) if (open.has(id)) seen.add(id);
+    for (const id of Array.isArray(old) ? old : []) (open.has(id) ? seen : late).add(id);
   }
   const end = Date.now() + secs * 1000;
   let doneAt = Infinity; // --once: a second after its first request
   while (Date.now() < end && Date.now() < doneAt) {
-    for (const [key, line, held] of lines()) {
+    readBoxes();
+    for (const [key, line, held] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
-      if (held) continue;
+      if (held || late.has(key)) continue;
       if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
       process.stdout.write(`${line}\n`);
     }

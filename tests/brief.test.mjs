@@ -136,3 +136,13 @@ console.log(JSON.stringify(lines));`;
     rmSync(config, { recursive: true, force: true });
   }
 });
+
+// #572: the master's messages and the worker's report wait in inboxes, so the brief reads the inbox first on a start or
+// a wake, and sends the report with --report (a SendMessage alone is lost when either session dies).
+test('the brief reads the inbox first and sends the report into the master\'s inbox with --report', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  assert.match(brief, /^\*\*Thread:\*\* .*\n\{\{inbox\}\}\n/m);
+  assert.match(brief, /\*\*Bearings on wake:\*\* at the start and after any stop, read your inbox first/);
+  assert.match(brief, /send the master one short report into its inbox with the Inbox line's `--report`/);
+  assert.doesNotMatch(brief, /send the master one short report with SendMessage/);
+});

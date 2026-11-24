@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { tempDir } from './helpers.mjs';
+import { inboxFile, MASTER_BOX, send, take } from '../scripts/lib/inbox.mjs';
+import { githubRepo, inboxWatch } from '../skills/master/scripts/lib/inbox-watch.mjs';
+
+const HOUR = 3_600_000;
+const later = () => Date.now() + HOUR; // every message is past the grace
+// `claude agents --json` as stopAndWake's runner returns it; null: the listing fails.
+const runner = (list, calls = []) => async (argv) => {
+  calls.push(argv);
+  return list ? { exitCode: 0, stdout: JSON.stringify(list), stderr: '' } : { exitCode: 1, stdout: '', stderr: 'boom' };
+};
+const registry = (D, workers) => writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers }));
+const bg = (name, extra = {}) => ({ name, kind: 'bg', session: `sid-${name}`, ...extra });
+const running = (name) => ({ sessionId: `sid-${name}`, kind: 'background', name, state: 'working', status: 'busy', pid: 42 });
+const keys = (pairs) => pairs.map(([k]) => k);
+
+test('a report unread past the grace is named once by its id, and a read one is not', async () => {
+  const D = tempDir();
+  const a = send(D, MASTER_BOX, { from: 'refund', text: 'PR open' });
+  const lines = inboxWatch({ D, claude: null, run: runner(null), now: later });
+  const [[key, line]] = await lines();
+  assert.equal(key, `inbox:${a.id}`);
+  assert.match(line, new RegExp(`^report ${a.id} from refund waits in the master's inbox .*worker\\.mjs --inbox master$`));
+  assert.deepEqual(await inboxWatch({ D, claude: null, run: runner(null) })(), [], 'inside the grace: nothing yet');
+  take(D, MASTER_BOX);
+  assert.deepEqual(await lines(), []);
+});
+
+test('a worker whose session ended with an unread message is named for --nudge; a running one is not', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund'), bg('search'), { name: 'mine', kind: 'adopted', session: 'sid-mine' }]);
+  const m = send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  send(D, 'search', { from: 'onscope-master', text: 'go' });
+  send(D, 'mine', { from: 'onscope-master', text: 'go' });
+  const calls = [];
+  const lines = inboxWatch({ D, claude: '/bin/claude', run: runner([running('search')], calls), now: later });
+  const out = await lines();
+  assert.deepEqual(keys(out), [`ended:refund:${m.id}`]);
+  assert.match(out[0][1], /^refund's session is listed no more with 1 unread message in its inbox .*worker\.mjs --nudge refund$/);
+  assert.equal(calls.length, 1);
+});
+
+test('nothing unread and nothing pushed: no listing runs', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const calls = [];
+  assert.deepEqual(await inboxWatch({ D, claude: '/bin/claude', run: runner([], calls), now: later })(), []);
+  assert.equal(calls.length, 0);
+});
+
+test('a listing that fails is said, never read as no worker ended', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  const [[key, line]] = await inboxWatch({ D, claude: '/bin/claude', run: runner(null), now: later })();
+  assert.equal(key, 'inbox-list-failed');
+  assert.match(line, /claude agents --json failed/);
+});
+
+// A worktree on branch feat/x pushed to a bare remote: the shape of a worker whose PR may be open. `url`, when given,
+// is set as origin's URL after the push, as a GitHub clone has it.
+function pushedTree(url) {
+  const dir = tempDir();
+  const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const remote = join(dir, 'remote.git');
+  const tree = join(dir, 'tree');
+  execFileSync('git', ['init', '--quiet', '--bare', remote]);
+  execFileSync('git', ['init', '--quiet', '-b', 'feat/x', tree]);
+  g(tree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--quiet', '--allow-empty', '-m', 'x');
+  g(tree, 'remote', 'add', 'origin', remote);
+  g(tree, 'push', '--quiet', '-u', 'origin', 'feat/x');
+  if (url) g(tree, 'remote', 'set-url', 'origin', url);
+  return { tree, head: g(tree, 'rev-parse', 'HEAD') };
+}
+
+test('an ended worker with its PR open and no report since its last commit is named, gh read once per head', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree();
+  registry(D, [bg('refund', { worktree: tree })]);
+  const gh = [];
+  const lines = inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: later, gh: (repo, branch) => (gh.push([repo, branch]), { url: 'https://example.com/pr/1' }) });
+  const out = await lines();
+  assert.deepEqual(keys(out), [`noreport:refund:${head}`]);
+  assert.match(out[0][1], /PR open \(https:\/\/example\.com\/pr\/1\) and no report .*--nudge refund$/);
+  await lines();
+  assert.deepEqual(gh, [[null, 'feat/x']], 'a local remote names no GitHub repo');
+  send(D, MASTER_BOX, { from: 'refund', text: 'done' });
+  take(D, MASTER_BOX);
+  assert.deepEqual(await lines(), [], 'a report after the last commit, read or not, is the report');
+});
+
+test('a PR gh cannot read is said as unread, and read again next pass; no PR open says nothing', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree();
+  registry(D, [bg('refund', { worktree: tree })]);
+  let pr = { error: 'not signed in' };
+  const lines = inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: later, gh: () => pr });
+  const out = await lines();
+  assert.deepEqual(keys(out), [`noreport-unread:refund:${head}`]);
+  assert.match(out[0][1], /gh could not read its PR \(not signed in\)/);
+  pr = { none: true };
+  assert.deepEqual(await lines(), []);
+});
+
+test('a "no PR" is asked again after 10 minutes on the same head; an unreadable master inbox names no worker as unreported', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree();
+  registry(D, [bg('refund', { worktree: tree })]);
+  let t = later();
+  let pr = { none: true };
+  const lines = inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: () => t, gh: () => pr });
+  assert.deepEqual(await lines(), []);
+  pr = { url: 'https://example.com/pr/2' };
+  assert.deepEqual(await lines(), [], 'inside 10 minutes the cached answer stands');
+  t += 600_000;
+  assert.deepEqual(keys(await lines()), [`noreport:refund:${head}`]);
+  mkdirSync(inboxFile(D, MASTER_BOX), { recursive: true }); // a folder where the file goes: the read fails
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: runner([]), now: later, gh: () => pr })();
+  assert.deepEqual(keys(out), ['inbox-unread:EISDIR']);
+});
+
+// stopAndWake's runner as the watch calls it: `claude agents --json` lists `list`, and gh answers with `pr`.
+const ghRunner = (list, pr, calls) => async (argv, timeout, cwd) => {
+  calls.push({ argv, cwd });
+  return argv[0] === 'gh' ? pr : { exitCode: 0, stdout: JSON.stringify(list), stderr: '' };
+};
+
+test('gh reads the PR with -R from the upstream URL, in the data folder, never in the worker\'s tree', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree('https://github.com/example/app.git');
+  registry(D, [bg('refund', { worktree: tree })]);
+  const calls = [];
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: ghRunner([], { exitCode: 0, stdout: '[{"url":"https://github.com/example/app/pull/7"}]', stderr: '' }, calls), now: later })();
+  assert.deepEqual(keys(out), [`noreport:refund:${head}`]);
+  const gh = calls.filter((c) => c.argv[0] === 'gh');
+  assert.equal(gh.length, 1);
+  assert.deepEqual(gh[0].argv.slice(0, 7), ['gh', 'pr', 'list', '-R', 'example/app', '--head', 'feat/x']);
+  assert.equal(gh[0].cwd, D);
+  assert.notEqual(gh[0].cwd, tree);
+});
+
+test('gh that exits non-zero is a failed read even when it prints an empty list, never "no PR"', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree('git@github.com:example/app.git');
+  registry(D, [bg('refund', { worktree: tree })]);
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: ghRunner([], { exitCode: 1, stdout: '[]', stderr: 'HTTP 502' }, []), now: later })();
+  assert.deepEqual(keys(out), [`noreport-unread:refund:${head}`]);
+  assert.match(out[0][1], /gh could not read its PR \(HTTP 502\)/);
+});
+
+test('an upstream that is not on GitHub is said as unread, and gh is not asked', async () => {
+  const D = tempDir();
+  const { tree, head } = pushedTree();
+  registry(D, [bg('refund', { worktree: tree })]);
+  const calls = [];
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: ghRunner([], null, calls), now: later })();
+  assert.deepEqual(keys(out), [`noreport-unread:refund:${head}`]);
+  assert.match(out[0][1], /not a GitHub repo onscope can name, so gh was not asked/);
+  assert.deepEqual(calls.filter((c) => c.argv[0] === 'gh'), []);
+});
+
+test('a session still listed but ended counts as gone: its unread inbox is named for --nudge', async () => {
+  const D = tempDir();
+  registry(D, [bg('refund')]);
+  const m = send(D, 'refund', { from: 'onscope-master', text: 'go' });
+  const done = { ...running('refund'), state: 'done', status: null, pid: null };
+  const out = await inboxWatch({ D, claude: '/bin/claude', run: runner([done]), now: later })();
+  assert.deepEqual(keys(out), [`ended:refund:${m.id}`]);
+  assert.match(out[0][1], /^refund's session ended with 1 unread message/);
+});
+
+test('githubRepo reads owner/repo from https, ssh and scp URLs, and nothing else', () => {
+  assert.equal(githubRepo('https://github.com/example/app.git'), 'example/app');
+  assert.equal(githubRepo('https://github.com/example/app'), 'example/app');
+  assert.equal(githubRepo('git@github.com:example/my.app.git\n'), 'example/my.app');
+  assert.equal(githubRepo('ssh://git@github.com/example/app.git'), 'example/app');
+  for (const bad of ['/tmp/remote.git', 'https://gitlab.com/example/app.git', 'https://github.com.evil.example/a/b', 'https://github.com/a/b/c', '']) assert.equal(githubRepo(bad), null, bad);
+});

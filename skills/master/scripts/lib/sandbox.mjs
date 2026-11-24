@@ -54,7 +54,7 @@ export function workerSandbox({ data, npmCache = [], agentSocket = [] }) {
       enabled: true,
       allowUnsandboxedCommands: false,
       excludedCommands: SANDBOX_EXCLUDED,
-      filesystem: { allowWrite: ['/tmp', '/private/tmp', ...npmCache.flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]), ...both(join(data, 'domains'))] },
+      filesystem: { allowWrite: ['/tmp', '/private/tmp', ...npmCache.flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]), ...both(join(data, 'domains')), ...both(join(data, 'inbox'))] },
       network: { allowedDomains: SANDBOX_DOMAINS, strictAllowlist: true, ...(agentSocket.length ? { allowUnixSockets: agentSocket } : {}) },
     },
     permissions: { blockWritesOutsideWorkingDirectories: true },
