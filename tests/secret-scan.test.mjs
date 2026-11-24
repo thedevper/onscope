@@ -1129,3 +1129,76 @@ test('a reference list followed by a literal after its closing quote is still a 
   // A value of only commas or blanks holds no reference, so it is read as a value as before.
   assert.deepEqual(findInDiff(diffOf([PW + '=",,,,,,,,"'], 'deploy/run.sh')), ['deploy/run.sh:1']);
 });
+
+// #606: a credential given as a CLI flag's value, a token-shaped word in a # comment, and a literal joined right after a
+// $-led quoted value all passed, though each is caught as NAME="…". Values are built at run time (no finding in this file).
+test('a token as a flag value, in a # comment, or joined after a $-led quoted value is a finding; ordinary flags and comments pass (#606)', () => {
+  const at = (line) => findInDiff(diffOf([line], 'deploy/run.sh'));
+  const [T, A, PW, S] = ['--to' + 'ken', '--api' + '-key', '--pass' + 'word', '--sec' + 'ret'];
+  const L = 'Xk9mQ2vL7pR4' + 'zT8wQ3nB';
+  const P = 'PASS' + 'WORD';
+  for (const line of [`deploy ${T} ${L}`, `deploy ${A} "${L}"`, `deploy ${PW}=${L}`, `deploy ${S} ${L}`, `deploy ${A} '${L}'`,
+    `deploy ${T}  ${L}`, `deploy --client-${S.slice(2)} ${L}`, `deploy ${S}-key ${L}`, `deploy ${S}_key=${L}`,
+    `deploy ${PW} "Summer2024!x"`, `cd x && deploy ${T} ${L}`, `sh -c 'deploy ${T} ${L}'`, `  ${T} ${L} \\`, `deploy --AUTH-TO` + `KEN ${L}`,
+    `echo hi # ${L}`, `echo hi # ${L}\r`, `# ${L}`,`  # old key ${L} (rotated)`, `key: value # ${L}`,
+    `${P}="$A_SECRET:latest"'${L}'`, `${P}="\${A}"'${L}'`, `${P}='$A'"${L}"`, 'API_TO' + `KEN="$A"${L}`, `deploy ${PW} "$A"'${L}'`]) {
+    assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
+  }
+  for (const line of [`deploy ${T}-file /run/s/Ab12Cd34Ef56Gh78`, `deploy ${T} "$GH_TOKEN"`, `deploy ${T} \${GH_TOKEN}`, 'gh auth login --with-to' + 'ken < f',
+    `deploy ${PW}-stdin`, `deploy ${S}-name prod-db-pass`, `deploy ${T} --next`, `deploy ${T} example-token-placeholder`, `deploy ${A} 'abcdefghijklmnop1234'`,
+    `deploy ${T}-ttl 3600`, `use ${T} to pass it`, '# getUserById2V2' + 'CacheHelper', `# see https://x.io/${L}`, `curl https://x.io/#${L}`,
+    '# commit 3f2a9c1e8b7d6a5f' + '4e3d2c1b0a9f8e7d6c5b4a39', '# sha384-oqVuAfXRKap7' + 'fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQ',
+    '# abcdefghijklmn' + 'opQR12', '# Deploy the API2 service to europe-west1', `${P}="$A_SECRET:latest"`, `${P}="$A"`, `${P}="$A"'example-password-1'`,
+    // review: a path joined after a $-led piece, a flag value that names a file, a resource or a key=value list, and
+    // a hyphen-joined model, version or timestamp name in a comment are not credentials.
+    'GOOGLE_APPLICATION_CREDENTI' + 'ALS="$PWD"/keys/sa-2024.json', 'PRIVATE_K' + 'EY_PATH="${DIR}"/keys/id_ed25519',
+    'SECRET_F' + 'ILE="$HOME"/.config/app/secret2.json', `${P}_FILE="$DIR"'/secrets/db.txt'`,
+    `gcloud secrets versions access latest ${S} prod-db-password-2024`, `docker build ${S} id=npm_token_2024_ci,src=$HOME/.npmrc .`,
+    `deploy ${T} /run/secrets/api_token_2024`, '# model: claude-3-5-Sonnet-20241022', '# 2024-11-24T10-30-00Z-Release-Build-v2-Final',
+    'image: nginx:1.25 # see ISSUE-123-NginxTLS-2024']) {
+    assert.deepEqual(at(line), [], `caught ${line}`);
+  }
+  // A token at the end of a sentence in a comment is still one; a password flag's kebab value is still read.
+  for (const line of [`# rotated ${L}.`, `deploy ${PW} correct-horse-battery-staple-9`]) assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
+  // # is no comment in Markdown or CSS: a heading or a selector passes there.
+  assert.deepEqual(findInDiff(diffOf(['## Benchmarks for Qwen2-72B-Instruct-AWQ', `# ${L}`, 'div #NavBar2Item3' + 'Ctr4Wrap5 {'], 'docs/notes.md')), []);
+  // A %-led quoted piece is still read as the value, not skipped for a stand-in joined after it (security review).
+  assert.deepEqual(at('TO' + `KEN="%${L}"'dummy-test-token-1234'`), ['deploy/run.sh:1']);
+});
+
+// #606 master review, round 1: each line pins one piece of the flag and comment rules.
+test('#606 review: base64, a lone key=value and camelCase flags are read; ssh keys, fragments, code-file # and hyphen-joined names pass', () => {
+  const at = (line, file = 'deploy/run.sh') => findInDiff(diffOf([line], file));
+  const T = '--to' + 'ken';
+  const L = 'Xk9mQ2vL7pR4' + 'zT8wQ3nB';
+  const B64 = 'q7Zk/9mQ2vL7pR4zT8wQ' + '3nB+xY5hJ0cA==';
+  for (const line of [
+    `deploy ${T} ${B64}`, `deploy ${T} /${B64}`, `deploy ${T} a=${L}`, `deploy ${T} A_B=${L}`, // a value that only looks named
+    `deploy --accessTo` + `ken ${L}`, `deploy --access-to` + `ken-value ${L}`, `deploy --client-sec` + `ret-value ${L}`, // flag names
+    `deploy -to` + `ken ${L}`, `deploy ${T}\t${L}`, // a single dash; a tab
+    'PASS' + `WORD="$A"'Summer2024!x'`, // a short quoted password after a $-led piece: only PW_QUOTED reads it
+    `deploy --sec` + `rets ${L}`, // a plural flag name
+    `deploy ${T} 123e4567-e89b-12d3` + '-a456-426614174000', `deploy ${T} a1b2c3d4-e5f6a7b8` + '-c9d0e1f2', // a UUID, a hex-kebab token
+    '# qwrtXY12zmvn' + 'ZQ9K', // 16 characters, exactly half of them in lowercase runs
+  ]) assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
+  for (const line of [
+    `deploy ${T} --next-release-2024-build`, // a flag after the flag is no value
+    `deploy release-to` + `ken ${L}`, // a hyphenated word is no flag
+    '# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5' + 'AAAAIOq7Zk9mQ2vL7pR4zT8wQ3nBxY5hJ0cA user@host',
+    '# PROJ-1234-FixAuth2' + 'Flow3Thing', `# see https://a.b/#${L}`, // a URL fragment
+    '# XkqmQwvLzpRrzTbw' + 'Q3nB', // one digit
+    '# ABCDEFGHIJKL' + 'mnop12', // typed in order
+    `# file ${L}.json`, // a file name
+  ]) assert.deepEqual(at(line), [], `caught ${line}`);
+  for (const file of ['src/App.vue', 'src/a.ts', 'src/a.tsx']) {
+    for (const line of ['  #RefName2Long3' + 'IdentifierX = 1', `  # ${L}`]) assert.deepEqual(at(line, file), [], `caught ${line} in ${file}`);
+  }
+});
+
+test('a flag-value token stops a commit on the same ask path as an assignment (#606)', () => {
+  const { stage, scan } = sandbox();
+  stage('deploy/run.sh', 'deploy --to' + 'ken Xk9mQ2vL7pR4' + 'zT8wQ3nB\n');
+  const res = scan('git commit -m x');
+  asks(res, 'flag value');
+  assert.match(res.reason, /deploy\/run\.sh:1/);
+});
