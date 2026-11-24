@@ -7,7 +7,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { readStdin, writeJsonAtomic } from './lib/io.mjs';
+import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
@@ -108,7 +108,25 @@ function remoteTags(url) {
   try { writeJsonAtomic(file, { url, at: Date.now(), tags }); } catch {}
   return tags ?? [];
 }
-function versionLine() {
+// The master itself, for the restart wording (#614), by master-start.mjs's rule: ONSCOPE_MASTER and ONSCOPE_CWD are
+// inherited by anything the master starts, so a background session is not the master, nor one where both signals
+// agree: master-session.json names another id and it runs outside the master folder (ONSCOPE_CWD, or below it). Both,
+// since master-start.mjs, a hook run at the same time, rewrites the record on a fresh start.
+function isMaster(sid, cwd) {
+  const D = process.env.ONSCOPE_MASTER;
+  if (!D || process.env.CLAUDE_JOB_DIR) return false;
+  const read = (name) => {
+    try {
+      return readJson(join(D, name));
+    } catch {}
+  };
+  const rec = read('master-session.json')?.sessionId;
+  const home = process.env.ONSCOPE_CWD || read('master-settings.json')?.env?.ONSCOPE_CWD;
+  if (typeof rec !== 'string' || !rec || rec === sid || typeof home !== 'string' || !home) return true;
+  const at = real(typeof cwd === 'string' ? cwd : process.cwd());
+  return at === real(home) || at.startsWith(`${real(home)}/`);
+}
+function versionLine(master) {
   const root = pluginRoot();
   const plugins = join(configDir(), 'plugins');
   if (real(dirname(dirname(dirname(root)))) !== real(join(plugins, 'cache'))) return '';
@@ -122,7 +140,7 @@ function versionLine() {
   const behind = remoteTags(url).map(semver).filter((v) => v && cmp(v, have) > 0).sort(cmp);
   if (!behind.length) return '';
   const n = behind.length;
-  return `onscope ${have.join('.')} is installed; its marketplace has ${behind.at(-1).join('.')} (${n} release${n === 1 ? '' : 's'} behind). Tell the user in one line, once, in their language: say "update onscope" and Claude runs \`claude plugin marketplace update ${market} && claude plugin update ${name}@${market}\`, then the user types /reload-plugins to load it (it works on every plan, unlike /restart; if it reports a load error, ${process.env.ONSCOPE_MASTER ? 'the user asks Claude to restart the master: /exit and a plain claude --continue drop the master\'s settings and name' : 'the user says "restart" and Claude restarts this session on the same conversation'}).`;
+  return `onscope ${have.join('.')} is installed; its marketplace has ${behind.at(-1).join('.')} (${n} release${n === 1 ? '' : 's'} behind). Tell the user in one line, once, in their language: say "update onscope" and Claude runs \`claude plugin marketplace update ${market} && claude plugin update ${name}@${market}\`, then the user types /reload-plugins to load it (it works on every plan, unlike /restart; if it reports a load error, ${master ? 'the user asks Claude to restart the master: /exit and a plain claude --continue drop the master\'s settings and name' : 'the user says "restart" and Claude restarts this session on the same conversation'}).`;
 }
 
 const input = await readStdin();
@@ -135,7 +153,7 @@ try {
 // After the memory part, so a slow remote never eats its deadline. Once per session: a resumed or compacted session
 // already saw it; a worker (ONSCOPE_CLAIM) leaves it to its master.
 try {
-  const line = ['resume', 'compact'].includes(input.source) || process.env.ONSCOPE_CLAIM ? '' : versionLine();
+  const line = ['resume', 'compact'].includes(input.source) || process.env.ONSCOPE_CLAIM ? '' : versionLine(isMaster(input.session_id, input.cwd));
   if (line) context += `\n\n${line}`;
 } catch {}
 // The code importer runs detached and silent, only for a folder bound to a domain; it never delays the hook.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
@@ -146,6 +146,27 @@ test('a newer tag on the remote adds one line with the releases behind and what 
   const master = start('startup', { env: { ONSCOPE_MASTER: '/x' } });
   assert.match(master, /asks Claude to restart the master/, 'the master is never told to /exit and claude --continue');
   assert.doesNotMatch(master, /restarts this session/, 'the master restarts with --self');
+  // #614: a session the master's environment leaked into is told the normal restart: a background one, or one where the
+  // record names another id and it runs outside the master folder (the hook runs in this process's folder, as s1).
+  const D = join(tempDir(), 'onscope');
+  mkdirSync(D);
+  const record = (sessionId) => writeFileSync(join(D, 'master-session.json'), JSON.stringify({ sessionId }));
+  const here = process.cwd();
+  const plain = /the user says "restart" and Claude restarts this session/;
+  const asMaster = /asks Claude to restart the master/;
+  record('the-master-id');
+  const look = join(dirname(here), basename(here).slice(0, -1)); // a sibling-like prefix of this folder, outside it
+  for (const env of [{ ONSCOPE_MASTER: D, ONSCOPE_CWD: tempDir() }, { ONSCOPE_MASTER: D, ONSCOPE_CWD: look }, { ONSCOPE_MASTER: '/x', CLAUDE_JOB_DIR: '/x/jobs/1' }]) {
+    assert.match(start('startup', { env }), plain, JSON.stringify(env));
+  }
+  // One signal alone keeps the master: inside its folder or below it (a fresh start before master-start rewrote the
+  // record), or its own id recorded at any folder.
+  for (const home of [here, dirname(here)]) assert.match(start('startup', { env: { ONSCOPE_MASTER: D, ONSCOPE_CWD: home } }), asMaster, home);
+  // No ONSCOPE_CWD: the folder comes from the master settings, as master-start.mjs reads it.
+  writeFileSync(join(D, 'master-settings.json'), JSON.stringify({ env: { ONSCOPE_CWD: tempDir() } }));
+  assert.match(start('startup', { env: { ONSCOPE_MASTER: D } }), plain, 'folder from the master settings');
+  record('s1');
+  assert.match(start('startup', { env: { ONSCOPE_MASTER: D, ONSCOPE_CWD: tempDir() } }), asMaster, 'the recorded id outside its folder');
   assert.doesNotMatch(start('startup', { pluginRoot: ROOT }), /is installed;/, 'a dev copy outside the plugin cache');
 });
 

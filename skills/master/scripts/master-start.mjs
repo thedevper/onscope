@@ -2,7 +2,7 @@
 // the worker claim, the master page and the master settings notes. It prints nothing when it has nothing to say,
 // so a session with no master set up gets no context from it. Every part fails alone, never the hook.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
@@ -122,6 +122,7 @@ const input = await readStdin();
 // them. A background session's hooks get CLAUDE_JOB_DIR (its job folder); the master, a foreground session, has none
 // (both read on Claude Code 2.1.329). The session's own variable, not its command line: a hook run by a test under a
 // background worker would read the worker's.
+const INHERITED = process.env.ONSCOPE_MASTER;
 if (process.env.CLAUDE_JOB_DIR) delete process.env.ONSCOPE_MASTER;
 // A worker started by the master claims its registry entry before its first turn. Only a session with a claim
 // token loads the registry (and the map store under it): 40 ms to 30 ms for every other session start.
@@ -157,6 +158,40 @@ try {
   }
 } catch (err) {
   process.stderr.write(`onscope master-session: ${err.message}\n`);
+}
+// #614: anything the master's Bash starts inherits its environment, and a long-lived one (another app's daemon) opened
+// a plain session in another repo later that had ONSCOPE_MASTER and got the master page. A session that carries the
+// master's variables is not the master when two signals agree: master-session.json names another id, and it runs outside
+// the master folder (ONSCOPE_CWD, else the master settings; a folder below it is inside). Either alone can fail for the
+// real master (ps or the record write above fails under load and leaves the old id; a hook run outside its folder), so
+// it needs both to lose its status; #614's leak, in another repo with the master's id recorded, meets both. A background
+// session (CLAUDE_JOB_DIR) is never the master. Known limit: a leak inside the master folder keeps the page, as before.
+// Its variables are dropped here and, through CLAUDE_ENV_FILE, from its Bash. Claude Code gives a session's hooks and
+// Bash its own session id, messaging socket and token (a claude -p started under fake inherited ones, 2.1.331), so those
+// go only when the hook still sees another session's id.
+function notMaster(M) {
+  const rec = readSettings(join(M, 'master-session.json'))?.sessionId;
+  if (typeof rec !== 'string' || !rec || rec === input.session_id) return false;
+  const home = process.env.ONSCOPE_CWD || readSettings(join(M, 'master-settings.json'))?.env?.ONSCOPE_CWD;
+  if (typeof home !== 'string' || home === '') return false;
+  // A folder below it too: the master's /cd or a worktree under it, then a /clear or a compaction (as master-pane.tsx).
+  const at = real(typeof input.cwd === 'string' ? input.cwd : process.cwd()); // the hook runs in the session's folder
+  return at !== real(home) && !at.startsWith(`${real(home)}${sep}`);
+}
+try {
+  if (INHERITED && (!process.env.ONSCOPE_MASTER || notMaster(process.env.ONSCOPE_MASTER))) {
+    const drop = ['ONSCOPE_MASTER', 'ONSCOPE_CWD'];
+    // Only the master's recorded id: a session's own stale id (CLAUDE_CODE_SESSION_ID may not follow a /clear) keeps
+    // its own socket and token.
+    const own = process.env.CLAUDE_CODE_SESSION_ID;
+    const rec = readSettings(join(INHERITED, 'master-session.json'))?.sessionId;
+    if (own && own !== input.session_id && own === rec) drop.push('CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN');
+    for (const n of drop) delete process.env[n];
+    if (process.env.CLAUDE_ENV_FILE) appendFileSync(process.env.CLAUDE_ENV_FILE, `unset ${drop.join(' ')}\n`);
+  }
+} catch (err) {
+  // Failed while deciding: the session stays as it was (the real master must not lose its status on an error).
+  process.stderr.write(`onscope master env: ${err.message}\n`);
 }
 // A master under a new id (a fresh restart, /clear, a master opened again) is the same master: the workers the last
 // one started (workers.json `master`) are moved to it, so the map's --take still sees it as their master. Fails alone.
