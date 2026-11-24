@@ -1,6 +1,6 @@
 {
   "name": "qa-web",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "QA for a web app's pull request: whole-site Playwright regression, screenshot, screen-size and accessibility checks, and exploratory QA, judged against the requirements, never the code. Findings go to the PR as a comment.",
   "author": {
     "name": "thedevper"
