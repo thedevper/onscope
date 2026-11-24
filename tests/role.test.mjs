@@ -75,6 +75,14 @@ test('a recommend point that cannot be read is skipped with a note, never fatal,
   assert.deepEqual(read({ v: 1, catalog: 'ok.json' }).recommend, { catalog: realpathSync(join(dir, 'ok.json')), items: 0 });
 });
 
+test('brief.plugins: the plugin names a role\'s skills call are read; anything but a list of names stops the start (#580)', () => {
+  const dir = tempDir();
+  const read = (plugins) => readRole({ id: 'x@test', dir, version: '', file: { role: 'x', brief: { v: 1, plugins } } });
+  assert.deepEqual(read(undefined).brief.plugins, []);
+  assert.deepEqual(read(['financial-analysis', 'equity-research']).brief.plugins, ['financial-analysis', 'equity-research']);
+  for (const bad of ['financial-analysis', ['Fin Analysis'], [3], ['a@b']]) assert.throws(() => read(bad), /brief\.plugins must be a list of plugin names/, JSON.stringify(bad));
+});
+
 test("qa-web's done-check: not applicable in a repo with none of its markers, kept in one with any, and kept when the repo folder is gone (#311)", () => {
   const read = (repo) => readRole({ id: 'qa-web@onscope', dir: QA_WEB, version: '', file }, repo).doneCheck;
   const lib = tempDir();

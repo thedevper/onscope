@@ -125,7 +125,9 @@ function briefPoint(p, dir, plugin, where, notes) {
     if (statSync(file).size > RULES_MAX) throw new Error(`${where}.rules: ${p.rules} is over ${RULES_MAX} bytes`);
     rules = readFileSync(file, 'utf8').trim();
   }
-  return { skills, rules };
+  // Other plugins the role's skills call (a domain role's finance plugins): a worker of this role keeps them on (#580).
+  if (p.plugins !== undefined && (!Array.isArray(p.plugins) || p.plugins.some((n) => typeof n !== 'string' || !NAME.test(n)))) throw new Error(`${where}.plugins must be a list of plugin names`);
+  return { skills, rules, plugins: p.plugins ?? [] };
 }
 
 function donePoint(p, dir, where) {

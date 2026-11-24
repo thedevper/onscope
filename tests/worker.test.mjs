@@ -1468,7 +1468,7 @@ test('starts a background session by default: claude --bg in the repo, bypass, t
   assert.equal(bg.length, 1);
   const [{ argv, cwd, env }] = bg;
   assert.equal(realpathSync(cwd), s.repo);
-  const settings = join(realpathSync(s.data), 'worker-settings-unsandboxed.json');
+  const settings = join(realpathSync(s.data), 'worker-settings', 'refund.json');
   assert.deepEqual(argv.slice(0, -1), ['--bg', '--permission-mode', 'bypassPermissions', '--settings', settings, '--name', 'refund', '--worktree', 'refund']);
   assert.match(argv.at(-1), /^Read your onscope worker brief at .*briefs\/refund\.md and start\.$/);
   // The master's own variables never reach the worker: it must not read as a master.
@@ -1563,8 +1563,8 @@ const runUnder = (s, mode, args) => {
 
 test('a master in bypass leaves crossSessionInbound unset (mode parity); one in another mode accepts', () => {
   const s = setup();
-  // No sandbox switch set: a start writes the unsandboxed settings file (the sandbox is opt-in, owner 2026-11-15).
-  const settings = join(realpathSync(s.data), 'worker-settings-unsandboxed.json');
+  // A start writes the worker's own settings file (#580), unsandboxed with no switch set (opt-in, owner 2026-11-15).
+  const settings = join(realpathSync(s.data), 'worker-settings', 'refund.json');
   for (const mode of [['--permission-mode', 'bypassPermissions'], ['--dangerously-skip-permissions'], []]) {
     const dry = runUnder(s, mode, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run']);
     assert.equal(dry.code, 0, dry.stderr);
@@ -1618,11 +1618,12 @@ test('with no sandbox switch set a worker starts unsandboxed, from its own setti
   assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit', 'Stop'], 'the peer guard and the ask guard, no denial log');
   // #562: the Stop hook runs D's copy of the ask guard, by bare node.
   assert.equal(settings.hooks.Stop[0].hooks[0].command.endsWith(`onscope-ask-guard '${join(D, 'ask-guard.mjs')}'`), true, settings.hooks.Stop[0].hooks[0].command);
-  assert.match(open.command, /worker-settings-unsandboxed\.json/);
+  assert.match(open.command, /worker-settings\/refund\.json/);
   const res = start(s, 'refund');
   assert.equal(res.code, 0, res.stderr);
   const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
-  assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings-unsandboxed.json'));
+  assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings', 'refund.json'));
+  assert.equal(JSON.parse(readFileSync(join(D, 'worker-settings', 'refund.json'), 'utf8')).sandbox, undefined);
   assert.equal(readFileSync(join(D, 'ask-guard.mjs'), 'utf8'), readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'ask-guard.mjs'), 'utf8'));
   assert.match(res.stdout, /Not sandboxed: no confirmed sandbox switch is set \(the owner turns it on with "sandbox ask" for a repo, project or globally\)\./);
 });
@@ -1650,8 +1651,8 @@ test('the owner\'s sandbox switch on (repo or global) sandboxes the worker: the 
     const res = start(s, 'refund', []);
     assert.equal(res.code, 0, res.stderr);
     const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
-    assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings.json'));
-    assert.equal(JSON.parse(readFileSync(join(D, 'worker-settings.json'), 'utf8')).sandbox.enabled, true);
+    assert.equal(bg.argv[bg.argv.indexOf('--settings') + 1], join(D, 'worker-settings', 'refund.json'));
+    assert.equal(JSON.parse(readFileSync(join(D, 'worker-settings', 'refund.json'), 'utf8')).sandbox.enabled, true);
     assert.equal(readFileSync(join(D, 'sandbox-log.mjs'), 'utf8'), readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'sandbox-log.mjs'), 'utf8'));
     assert.match(res.stdout, new RegExp(`Sandboxed \\(the sandbox switch is ask, ${scope === 'global' ? 'global' : 'repo:'}.*\\): denials are logged to .*sandbox-denials\\.jsonl`));
   }
@@ -4840,6 +4841,163 @@ test('no --role: the start line and the dry run name the role that fits, and how
   const none = start(t, 'plain-fit', []);
   assert.equal(none.code, 0, none.stderr);
   assert.doesNotMatch(none.stdout, /Role that fits/);
+});
+
+// #580: a worker loaded every plugin the user enabled; its own settings now turn off the ones its work does not need.
+test('a worker\'s own settings turn off other roles and plugins no role or repo fit names; onscope, its tools and the LSPs stay on', () => {
+  const s = setup();
+  plugins(s, {
+    'onscope@onscope': [], 'rodu@onscope': [], 'exa@claude-plugins-official': [], 'typescript-lsp@claude-plugins-official': [],
+    'frontend-design@claude-plugins-official': ['frontend-design'], 'financial-analysis@claude-for-financial-services': ['dcf-model'], 'obsidian@obsidian-skills': [],
+    'deal-desk@example-market': ['deal-desk'], 'leak-guard@example-market': [],
+    'context7@context7-marketplace': [], 'vercel@claude-plugins-official': [],
+  });
+  // A plugin with a hook stays on whatever its work (its guard would stop); an empty hooks file is no hook.
+  const hooks = (id, h) => { mkdirSync(join(s.home, 'plugin-cache', id, 'hooks'), { recursive: true }); writeFileSync(join(s.home, 'plugin-cache', id, 'hooks', 'hooks.json'), JSON.stringify({ hooks: h })); };
+  hooks('leak-guard@example-market', { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'true' }] }] });
+  hooks('financial-analysis@claude-for-financial-services', {});
+  // A domain role whose skills call the finance plugin names it in brief.plugins.
+  writeFileSync(join(s.home, 'plugin-cache', 'deal-desk@example-market', 'onscope-role.json'), JSON.stringify({ role: 'deal-desk', brief: { v: 1, skills: ['deal-desk'], plugins: ['financial-analysis'] } }));
+  roles(s, 'dev-web', 'dev-backend');
+  const ownSettings = join(s.cfg, 'settings.json');
+  const before = existsSync(ownSettings) ? readFileSync(ownSettings, 'utf8') : null;
+  const offOf = (name, extra = []) => {
+    const res = start(s, name, ['--dry-run', ...extra]);
+    assert.equal(res.code, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.deepEqual(out.settings.enabledPlugins ?? {}, Object.fromEntries(out.pluginsOff.map((id) => [id, false])));
+    return out.pluginsOff;
+  };
+  const always = ['onscope@onscope', 'rodu@onscope', 'exa@claude-plugins-official', 'typescript-lsp@claude-plugins-official', 'leak-guard@example-market'];
+  // A Go server, no --role: dev-backend fits and stays; the web role, the domain role, finance, the vault and
+  // frontend-design (no React here) are off.
+  // context7 (onscope's catalog, go.mod) and vercel (dev-web's catalog, vercel.json) stay on where the repo fits them.
+  writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
+  writeFileSync(join(s.repo, 'vercel.json'), '{}\n');
+  const go = offOf('plug-go');
+  assert.deepEqual(go, ['deal-desk@example-market', 'dev-web@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
+  for (const id of [...always, 'dev-backend@onscope', 'context7@context7-marketplace', 'vercel@claude-plugins-official']) assert.ok(!go.includes(id), id);
+  // --role dev-web: the other role is off, the plugin its catalog names (frontend-design) stays.
+  const web = offOf('plug-web', ['--role', 'dev-web']);
+  assert.deepEqual(web, ['deal-desk@example-market', 'dev-backend@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
+  // The domain role keeps the finance plugin it names; both onscope roles are off.
+  const deal = offOf('plug-deal', ['--role', 'deal-desk']);
+  assert.deepEqual(deal, ['dev-backend@onscope', 'dev-web@onscope', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills', 'vercel@claude-plugins-official']);
+  // A repo no role fits: every role plugin is off.
+  rmSync(join(s.repo, 'go.mod'));
+  assert.deepEqual(offOf('plug-none'), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-backend@onscope', 'dev-web@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
+  // --role dev-web with no go.mod: onscope's context7 no longer fits; dev-web's own catalog keeps vercel and frontend-design.
+  assert.deepEqual(offOf('plug-web2', ['--role', 'dev-web']), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-backend@onscope', 'financial-analysis@claude-for-financial-services', 'obsidian@obsidian-skills']);
+  // A real start writes them into the worker's own settings file and names them; the owner's settings are untouched.
+  writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
+  // Another worker's file of the same kind (unsandboxed) takes this start's hooks and keeps its own plugins off; one
+  // of the other kind is left alone.
+  const dir = join(realpathSync(s.data), 'worker-settings');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'older.json'), JSON.stringify({ hooks: {}, enabledPlugins: { 'obsidian@obsidian-skills': false } }));
+  writeFileSync(join(dir, 'boxed.json'), JSON.stringify({ sandbox: { enabled: true }, hooks: {} }));
+  const res = start(s, 'plug-real');
+  assert.equal(res.code, 0, res.stderr);
+  const older = JSON.parse(readFileSync(join(dir, 'older.json'), 'utf8'));
+  assert.ok(older.hooks.UserPromptSubmit, 'refreshed with the peer guard');
+  assert.deepEqual(older.enabledPlugins, { 'obsidian@obsidian-skills': false });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'boxed.json'), 'utf8')), { sandbox: { enabled: true }, hooks: {} });
+  const written = JSON.parse(readFileSync(join(dir, 'plug-real.json'), 'utf8'));
+  assert.equal(written.enabledPlugins['obsidian@obsidian-skills'], false);
+  assert.equal(written.enabledPlugins['onscope@onscope'], undefined);
+  assert.match(res.stdout, / Plugins off for it: deal-desk@example-market, dev-web@onscope, financial-analysis@claude-for-financial-services, frontend-design@claude-plugins-official, obsidian@obsidian-skills\./);
+  assert.equal(existsSync(ownSettings) ? readFileSync(ownSettings, 'utf8') : null, before);
+  // --rebrief reads the fit again, and the worker's own file follows it: no role fits now, so dev-backend is off too.
+  rmSync(join(s.repo, 'go.mod'));
+  const re = run(s, ['--rebrief', 'plug-real']);
+  assert.equal(re.code, 0, re.stderr);
+  const after = JSON.parse(readFileSync(join(dir, 'plug-real.json'), 'utf8'));
+  assert.equal(after.enabledPlugins['dev-backend@onscope'], false);
+  assert.deepEqual(after.hooks, written.hooks);
+});
+
+// #580 review: a plugin.json hook (a path or the hooks themselves), a hooks.json with no `hooks` wrapper and an MCP server
+// each keep a plugin on; an empty one does not.
+test('a plugin with a hook in any declared form, or an MCP server, stays on', () => {
+  const s = setup();
+  const ids = ['path-hook@x', 'inline-hook@x', 'bare-hooks@x', 'mcp-file@x', 'mcp-manifest@x', 'empty-manifest@x', 'plain@x'];
+  plugins(s, Object.fromEntries(ids.map((id) => [id, []])));
+  const at = (id, ...p) => join(s.home, 'plugin-cache', id, ...p);
+  const manifest = (id, m) => { mkdirSync(at(id, '.claude-plugin'), { recursive: true }); writeFileSync(at(id, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: id.split('@')[0], ...m })); };
+  manifest('path-hook@x', { hooks: './config/hooks.json' });
+  manifest('inline-hook@x', { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'true' }] }] } });
+  mkdirSync(at('bare-hooks@x', 'hooks'), { recursive: true });
+  writeFileSync(at('bare-hooks@x', 'hooks', 'hooks.json'), JSON.stringify({ description: 'a guard', SessionStart: [{ hooks: [{ type: 'command', command: 'true' }] }] }));
+  writeFileSync(at('mcp-file@x', '.mcp.json'), JSON.stringify({ mcpServers: { db: { command: 'true' } } }));
+  manifest('mcp-manifest@x', { mcpServers: { browser: { command: 'true' } } });
+  manifest('empty-manifest@x', { hooks: [], mcpServers: {} });
+  const res = start(s, 'plug-forms', ['--dry-run']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout).pluginsOff, ['empty-manifest@x', 'plain@x']);
+});
+
+// #580 review: workers started before #580 keep the shared file of their kind; --end takes a worker's own file away;
+// a settings file that cannot be read is named.
+test('a start keeps rewriting the old shared file while a pre-#580 worker is registered; --end trashes its own file', () => {
+  const s = setup();
+  fakeTrash(s);
+  const dir = join(realpathSync(s.data), 'worker-settings');
+  const legacy = join(realpathSync(s.data), 'worker-settings-unsandboxed.json');
+  assert.equal(start(s, 'pre').code, 0);
+  // pre is a worker from before #580: no file of its own, its job on the shared unsandboxed file.
+  rmSync(join(dir, 'pre.json'));
+  writeFileSync(legacy, JSON.stringify({ hooks: {} }));
+  writeFileSync(join(dir, 'broken.json'), '{ not json');
+  let res = start(s, 'next', ['--thread', 'shop-demo/next']);
+  assert.equal(res.code, 0, res.stderr);
+  const shared = JSON.parse(readFileSync(legacy, 'utf8'));
+  assert.ok(shared.hooks.UserPromptSubmit, 'the old shared file got the new hooks');
+  assert.equal(shared.enabledPlugins, undefined, 'and no worker\'s plugins');
+  assert.match(res.stderr, /worker-settings\/broken\.json was not rewritten \(.+\); a worker woken on it keeps its old settings\./);
+  // A worker with no file of its own ends as before. No pre-#580 worker left (next has its own file): the shared file
+  // is no longer written.
+  assert.equal(run(s, ['--end', 'pre']).code, 0);
+  writeFileSync(legacy, JSON.stringify({ hooks: {} }));
+  rmSync(join(dir, 'broken.json'));
+  res = start(s, 'last', ['--thread', 'shop-demo/last']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(legacy, 'utf8')), { hooks: {} });
+  assert.equal(res.stderr, '');
+  // --end: its own file goes to the Trash.
+  assert.equal(run(s, ['--end', 'next']).code, 0);
+  assert.ok(!existsSync(join(dir, 'next.json')));
+  assert.ok(existsSync(join(s.home, '.Trash', 'next.json')));
+  // A trash that fails is named, and the end still happens.
+  fakeTrash(s, 'exit 3');
+  res = run(s, ['--end', 'last']);
+  assert.equal(res.code, 0);
+  assert.match(res.stderr, /worker-settings\/last\.json could not go to the Trash \(exit 3\); each later start rewrites it until it goes\./);
+});
+
+// #580 review: --rebrief of a --role worker reads its role, not the fit, and none of the other roles' catalogs; one whose
+// role cannot be read leaves its file as it was.
+test('--rebrief of a role worker keeps the role\'s plugins; an unreadable role leaves the file be', () => {
+  const s = setup();
+  plugins(s, { 'vercel@claude-plugins-official': [] });
+  roles(s, 'dev-web', 'dev-backend');
+  writeFileSync(join(s.repo, 'go.mod'), 'module example.test/api\n');
+  writeFileSync(join(s.repo, 'vercel.json'), '{}\n');
+  assert.equal(start(s, 'be', ['--role', 'dev-backend']).code, 0);
+  const file = join(realpathSync(s.data), 'worker-settings', 'be.json');
+  const want = { 'dev-web@onscope': false, 'vercel@claude-plugins-official': false };
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).enabledPlugins, want);
+  // go.mod gone: the fit would turn dev-backend off; its --role keeps it. vercel stays off (dev-web's catalog is not read).
+  rmSync(join(s.repo, 'go.mod'));
+  let re = run(s, ['--rebrief', 'be']);
+  assert.equal(re.code, 0, re.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).enabledPlugins, want);
+  // The role plugin uninstalled: the role cannot be read, the file stays as it was.
+  writeFileSync(file, JSON.stringify({ hooks: {}, enabledPlugins: { 'kept@x': false } }));
+  const record = JSON.parse(readFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), 'utf8'));
+  delete record.plugins['dev-backend@onscope'];
+  writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify(record));
+  re = run(s, ['--rebrief', 'be']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { hooks: {}, enabledPlugins: { 'kept@x': false } });
 });
 
 test('--role: the brief says to invoke the role\'s skill before the first edit', () => {

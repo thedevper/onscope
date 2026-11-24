@@ -91,7 +91,7 @@ import { defaults, effective, readSafety, scopesFor } from '../../../scripts/saf
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 
 const fail = (msg) => {
@@ -129,6 +129,8 @@ const FIELD_OPTS = { destination: '--destination', check: '--check', outOfScope:
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 mkdirSync(dataDir(), { recursive: true });
 const D = realpathSync.native(dataDir());
+// The lock on the per-worker settings files (#580), taken by a start and by --rebrief.
+const SETTINGS_LOCK = join(D, 'worker-settings', 'files');
 const peerGuard = join(D, 'peer-guard.mjs'); // the copy every worker's hook runs, and an adopted worker's own check
 const askGuard = join(D, 'ask-guard.mjs'); // the copy every started worker's Stop hook runs (#562)
 const masterCheckFile = join(D, 'master-check.mjs'); // an adopted worker's sender check; it imports peerGuard beside it
@@ -525,6 +527,8 @@ function fitRoles(repoDir) {
   // Only a role whose plugin is installed and on here, with a skill to invoke; one that cannot be read is left out.
   return want.flatMap(([name, why]) => quiet(() => [{ ...roleFor(name, repoDir), why }], [])).filter((r) => r.brief?.skills.length);
 }
+// A catalog item whose triggers match what the repo holds (a root file, a package.json dependency).
+const fitsRepo = (it, { files, deps }) => (it.triggers?.files ?? []).some((f) => files.has(f.toLowerCase())) || (it.triggers?.packages ?? []).some((p) => deps.has(p));
 function fitSkills(repoDir, roleId) {
   if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
   const { stacks, files, deps } = repoFacts(repoDir);
@@ -537,8 +541,7 @@ function fitSkills(repoDir, roleId) {
   // onscope's catalog plus the catalogs of role plugins that load here, as the recommend skill reads them.
   const items = quiet(() => catalogItems(ROOT, plugins, pluginOn).items, []);
   for (const it of items) {
-    const t = it.triggers ?? {};
-    if (!(t.files ?? []).some((f) => files.has(f.toLowerCase())) && !(t.packages ?? []).some((p) => deps.has(p))) continue;
+    if (!fitsRepo(it, { files, deps })) continue;
     if (it.install?.plugin) {
       const e = pluginOn(it.install.plugin);
       if (!e) continue;
@@ -1210,6 +1213,15 @@ try {
     // The session goes back to being the owner's own: its marker goes, so the broker leaves its prompts alone.
     const marker = markerPath(ended?.session);
     if (marker) rmSync(marker, { force: true });
+    // Its own settings file (#580) goes to the Trash, so no later start rewrites a dead file; one that cannot is named.
+    const ownSettings = join(D, 'worker-settings', `${o.end}.json`);
+    if (ended && existsSync(ownSettings)) {
+      withLock(SETTINGS_LOCK, () => {
+        const bin = quiet(() => which('trash'), '');
+        const r = bin ? spawnSync(bin, [ownSettings], { encoding: 'utf8', timeout: 60e3 }) : undefined;
+        if (existsSync(ownSettings)) process.stderr.write(`onscope worker: ${ownSettings} could not go to the Trash (${!r ? 'no trash command on PATH' : (r.stderr || r.error?.message || `exit ${r.status}`).trim().split('\n')[0]}); each later start rewrites it until it goes.\n`);
+      });
+    }
     const unsure = live && !live.read ? { keep: 'its session could not be shown as stopped (claude agents --json unreadable)' } : undefined;
     const late = first?.gone && existsSync(ended?.worktree ?? '') ? { keep: 'it appeared after the first check' } : undefined;
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
@@ -1289,11 +1301,13 @@ try {
       let roleText = '';
       let roleNote = '';
       let roleId;
+      let roleObj;
       if (typeof w.role === 'string') {
         roleId = '';
         try {
           const r = roleFor(w.role, w.repoPath);
           roleId = r.id;
+          roleObj = r;
           roleText = roleBrief(r);
           roleNote = roleLine(r);
         } catch (err) {
@@ -1318,6 +1332,23 @@ try {
       }
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       writeFileSync(file, render(template, fill), { mode: 0o600 });
+      // Its own settings file (#580) turns off the plugins of the roles read again here, so the skills the new brief
+      // names load at its next wake; a role that could not be read leaves the file as it was.
+      const own = join(D, 'worker-settings', `${w.name}.json`);
+      if (roleId !== '' && existsSync(own)) {
+        const roles = roleObj ? [roleObj] : fitRoles(w.repoPath);
+        const off = quiet(() => pluginsOff(w.repoPath, roles, typeof w.role === 'string'), null);
+        if (off) {
+          try {
+            withLock(SETTINGS_LOCK, () => {
+              const { enabledPlugins: _was, ...rest } = readJson(own);
+              writeJsonAtomic(own, { ...rest, ...(off.length ? { enabledPlugins: Object.fromEntries(off.map((id) => [id, false])) } : {}) });
+            });
+          } catch (err) {
+            process.stderr.write(`onscope worker: ${own} was not rewritten (${String(err.message).split('\n')[0].slice(0, 160)}); ${w.name} keeps its old plugins off.\n`);
+          }
+        }
+      }
       const s = of(w);
       process.stdout.write(s
         ? `${w.name}: brief rewritten.${roleNote} Send with SendMessage to "${sendTo(s, running)}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
@@ -1477,6 +1508,49 @@ if (o.trust !== undefined) {
   process.exit(0);
 }
 
+// #580: the plugins a worker's settings turn off (enabledPlugins id: false), of those that load in its repo, sorted. A
+// worker loaded every plugin the user enabled, and their skill listings rode in every call's prompt. Kept on: onscope's
+// own marketplace's plugins that are no role (onscope, rodu, the map skill's cards), exa (the research skill's tool), the
+// LSPs; the worker's role (`roles`, as read: the --role one, else the roles that fit the repo), with the plugins its catalog
+// and its brief.plugins name; and a plugin a catalog item the brief's skills line reads (fitSkills: onscope's and, with
+// no role, every role's) fits the repo by. A plugin that declares a hook stays on too, role or not: off, its guard
+// (a PreToolUse block) would stop running in a worker that bypasses permissions; so does one with an MCP server. Every
+// other plugin is off.
+function pluginsOff(repoDir, roles, given) {
+  const KEEP_TOOLS = new Set(['exa']);
+  const roleIds = roles.map((r) => r.id);
+  const { plugins } = pluginsFor(repoDir);
+  const on = loadsIn(plugins, CFG, repoDir);
+  const loaded = Object.keys(plugins).filter((id) => on(id));
+  const roleFile = (id) => quiet(() => readJson(join(on(id).installPath, ROLE_FILE)), undefined);
+  const roleOf = (id) => roleFile(id)?.role;
+  const isLsp = (id, dir) => /-lsp$/.test(id.split('@')[0]) || (typeof dir === 'string' && (existsSync(join(dir, '.lsp.json')) || quiet(() => readJson(join(dir, '.claude-plugin', 'plugin.json'))?.lspServers, undefined) !== undefined));
+  // A hook is declared by hooks/hooks.json (with its `hooks` wrapper or without) or plugin.json `hooks` (a path, a list of
+  // paths or the hooks themselves); an empty one is none. An MCP server (.mcp.json, plugin.json `mcpServers`) stays on as
+  // exa does: its tools are deferred, so little rides in the prompt, and a database or browser tool off is a regression.
+  const declared = (h) => (typeof h === 'string' || Array.isArray(h) ? h.length > 0 : !!h && typeof h === 'object' && Object.keys(h).length > 0);
+  const manifest = (dir) => quiet(() => readJson(join(dir, '.claude-plugin', 'plugin.json')), {}) ?? {};
+  const hooksFile = (dir) => {
+    const j = quiet(() => readJson(join(dir, 'hooks', 'hooks.json')), undefined);
+    if (!j || typeof j !== 'object') return undefined;
+    const { description: _d, ...rest } = j;
+    return 'hooks' in j ? j.hooks : rest;
+  };
+  const hasHooks = (dir) => typeof dir === 'string' && (declared(hooksFile(dir)) || declared(manifest(dir).hooks));
+  const hasMcp = (dir) => typeof dir === 'string' && (existsSync(join(dir, '.mcp.json')) || declared(manifest(dir).mcpServers));
+  const keep = new Set(loaded.filter((id) => {
+    const [name, market] = id.split('@');
+    return roleIds.includes(id) || (market === 'onscope' && typeof roleOf(id) !== 'string') || KEEP_TOOLS.has(name) || isLsp(id, on(id).installPath) || hasHooks(on(id).installPath) || hasMcp(on(id).installPath);
+  }));
+  const ours = Object.fromEntries(roleIds.filter((id) => plugins[id]).map((id) => [id, plugins[id]]));
+  const facts = repoFacts(repoDir);
+  // The kept roles' catalogs: every plugin they name. onscope's, and without --role every role's: those that fit the repo.
+  for (const it of quiet(() => catalogItems(ROOT, ours, on).items, [])) if (it.install?.plugin && (it.from !== 'onscope' || fitsRepo(it, facts))) keep.add(it.install.plugin);
+  if (!given) for (const it of quiet(() => catalogItems(ROOT, plugins, on).items, [])) if (it.install?.plugin && fitsRepo(it, facts)) keep.add(it.install.plugin);
+  const uses = roles.flatMap((r) => r.brief?.plugins ?? []);
+  for (const id of loaded) if (uses.includes(id.split('@')[0])) keep.add(id);
+  return loaded.filter((id) => !keep.has(id)).sort();
+}
 // A new worker is a new session in its own worktree (owner 2026-11-04), so the owner's uncommitted work
 // in the folder is never under it (an adopted one returned above, its folder found clean).
 // A Node repo's node_modules: cloned there from the main clone before the first install (#476), as --deps says.
@@ -1496,9 +1570,10 @@ const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? 
 // Sandboxed only when the owner turned the sandbox switch on (ask or auto) for this repo, its project or globally
 // (owner 2026-11-15: opt-in; no switch set, or off, starts the worker unsandboxed; the settings are in
 // lib/sandbox.mjs). The switch is read as safety.mjs reads it, so an off without the owner's yes mark is skipped
-// and the next scope decides; one that cannot be read keeps the sandbox on. Each kind has its own file, shared by
-// every worker of that kind (nothing in it names a repo), so a start never changes the file a running worker of the
-// other kind reads at a wake. A switch change applies from the next start.
+// and the next scope decides; one that cannot be read keeps the sandbox on. Each worker has its own file,
+// D/worker-settings/<name>.json (#580: the plugins it turns off are its own), and a start rewrites the other workers' files
+// of its kind keeping each one's plugins off (startBackground); a switch change applies from the next start. A worker started before #580 keeps
+// the shared file of its kind its job names (worker-settings.json, worker-settings-unsandboxed.json), rewritten while it is registered.
 const sandboxSwitch = (() => {
   try {
     const state = readSafety();
@@ -1508,7 +1583,9 @@ const sandboxSwitch = (() => {
   }
 })();
 const sandboxed = sandboxSwitch.value !== 'off';
-const workerSettings = join(D, sandboxed ? 'worker-settings.json' : 'worker-settings-unsandboxed.json');
+const workerSettings = join(D, 'worker-settings', `${o.name}.json`);
+const offPlugins = pluginsOff(repo, role ? [role] : fitted, Boolean(role));
+const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(', ')}.` : '';
 const sandboxLine = sandboxed
   ? ` Sandboxed (the sandbox switch is ${sandboxSwitch.value}, ${sandboxSwitch.scope}): denials are logged to ${join(D, DENIALS_FILE)}.`
   : sandboxSwitch.scope === 'default'
@@ -1532,6 +1609,7 @@ const WORKER_SETTINGS = {
   ...sandboxSettings,
   permissions: { ...sandboxSettings.permissions, ask: PUSH_ASKS },
   hooks: { ...INBOUND_HOOK, ...STOP_HOOK, ...(sandboxed ? denialHooks(D) : {}) },
+  ...(offPlugins.length ? { enabledPlugins: Object.fromEntries(offPlugins.map((id) => [id, false])) } : {}),
 };
 const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
@@ -1551,7 +1629,7 @@ if (!trusted) {
 recordedMaster();
 
 if (o['dry-run']) {
-  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ dryRun: true, open: { cwd: repo, command: line }, settings: WORKER_SETTINGS, pluginsOff: offPlugins, brief, entry, role: roleSummary(role), fitted: fitted.map((r) => r.role), unownedTests: unownedTests(repo, scopeGlobs(o)), peers: peers.map((w) => w.name) }, null, 2) + '\n');
   process.exit(0);
 }
 
@@ -1577,7 +1655,47 @@ function startBackground() {
   installGuards();
   install(join(ROOT, 'skills', 'master', 'scripts', 'lib', LOG_SCRIPT), join(D, LOG_SCRIPT));
   install(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'ask-guard.mjs'), askGuard);
-  writeJsonAtomic(workerSettings, WORKER_SETTINGS);
+  // As the shared file of a kind did, the other workers' files of this kind take this start's settings, so a woken
+  // worker gets the newest hooks and sandbox; each keeps its own plugins off (nothing else in them is a worker's own).
+  // Under the folder's lock, so two starts at once never write a file's old read over the other's new one.
+  // A worker started before #580 runs on the shared file of its kind its job names (worker-settings.json, sandboxed, or
+  // worker-settings-unsandboxed.json): while one is registered with no file of its own, that file is rewritten as before.
+  // A file that cannot be read or written is named, never skipped without a word.
+  const { enabledPlugins: _own, ...shared } = WORKER_SETTINGS;
+  const notRewritten = (file, why) => process.stderr.write(`onscope worker: ${file} was not rewritten (${String(why?.message ?? why).split('\n')[0].slice(0, 160)}); a worker woken on it keeps its old settings.\n`);
+  withLock(SETTINGS_LOCK, () => {
+    writeJsonAtomic(workerSettings, WORKER_SETTINGS);
+    for (const f of quiet(() => readdirSync(dirname(workerSettings)), [])) {
+      const file = join(dirname(workerSettings), f);
+      if (!f.endsWith('.json') || file === workerSettings) continue;
+      let old;
+      try {
+        old = readJson(file);
+      } catch (err) {
+        notRewritten(file, err);
+        continue;
+      }
+      if (!old || typeof old !== 'object' || Array.isArray(old)) {
+        notRewritten(file, 'not a JSON object');
+        continue;
+      }
+      if ((old.sandbox !== undefined) !== sandboxed) continue;
+      try {
+        writeJsonAtomic(file, { ...shared, ...(old.enabledPlugins ? { enabledPlugins: old.enabledPlugins } : {}) });
+      } catch (err) {
+        notRewritten(file, err);
+      }
+    }
+    const legacy = join(D, sandboxed ? 'worker-settings.json' : 'worker-settings-unsandboxed.json');
+    const older = (readRegistry().workers ?? []).some((w) => w.kind === 'bg' && w.name !== o.name && !existsSync(join(dirname(workerSettings), `${w.name}.json`)));
+    if (older && existsSync(legacy)) {
+      try {
+        writeJsonAtomic(legacy, shared);
+      } catch (err) {
+        notRewritten(legacy, err);
+      }
+    }
+  });
   const r = spawnSync(which('claude'), bgArgs, { cwd: repo, env: workerEnv(), encoding: 'utf8', timeout: 60000 });
   const job = /backgrounded\s+\S+\s+([0-9a-f]{8,})\b/.exec(r.stdout ?? '')?.[1];
   if (r.status === 0 && job) return { where: `a background session (job ${job})`, job };
@@ -2075,7 +2193,7 @@ try {
     writeJsonAtomic(marker, { worker: o.name });
   }
   const linked = o.parent ? linkParent() : '';
-  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${sandboxLine}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)}${linked}${oldTerminal}\n`);
+  process.stdout.write(`started ${o.name} in ${where}, session ${found.sessionId}, in its own worktree ${found.cwd}. It reads its brief and starts on its own. The master pane sends it the owner's answers; the pane's เปิด session opens it (claude attach) for the owner to watch.${sandboxLine}${pluginsLine}${roleLine(role)}${fittedLine(fitted)}${testsLine(repo, scopeGlobs(o))}${await tellPeers(peers, o.name)}${linked}${oldTerminal}\n`);
 } catch (err) {
   try {
     drop();
