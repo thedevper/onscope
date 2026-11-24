@@ -207,7 +207,7 @@ test('an empty assignment in prose is kept; a real value after = is still droppe
     // a lower-case word alone is a value: it ends the line, sits after a blank line or before a comment
     J('pass', 'word= letmein'), J('DB_PASS', 'WORD= hunter.'), J('PASS', 'WORD= hunter # prod'),
     // more prose after it does not exempt a value with no space before it, or a capitalised one
-    J('GH_', 'TOKEN=sunshine gh api user'), J('PASS', 'WORD= Letmein then run'), J('PASS', 'WORD= hunter (prod)'),
+    J('GH_', 'TOKEN=sunshine gh api user'), J('PASS', 'WORD= Letmein then run'), J('PASS', 'WORD= hunter (prod)'), J('GH_', 'TOKEN= sunshine 123'),
   ];
   for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
   // split by a blank line, only the whole text reads as a credential, so nothing is kept
