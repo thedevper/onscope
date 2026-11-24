@@ -492,3 +492,16 @@ test('from HOME itself or a folder above it, the repo is named "unknown" (fix-re
   for (const cwd of [home, join(home, '..')]) assert.equal(addIn(cwd).status, 0);
   assert.deepEqual(lines(file).map((r) => r.repo), ['unknown', 'unknown']);
 });
+
+test('the second reviewer logs under its own check, its model in the kind (#577)', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '2'], [
+    { check: 'second-reviewer', kind: 'fable: race', finding: 'two pushes read the same lock file', outcome: 'reported' },
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stderr, '', 'a fixed name: no warning');
+  const [row] = lines(file);
+  assert.equal(row.check, 'second-reviewer');
+  assert.equal(row.kind, 'fable: race');
+  assert.equal(summarize(env).checks['second-reviewer'].real, 1);
+});

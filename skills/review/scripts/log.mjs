@@ -15,10 +15,12 @@ import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
 const REAL = ['fixed', 'reported', 'carded'];
-// The fixed check names: the lens's 11 lenses (role: a role plugin's own review questions), the bundled reviewers, and 'other'. A name outside
+// The fixed check names: the lens's 11 lenses (role: a role plugin's own review questions), the bundled reviewers,
+// second-reviewer (the master's lens agent on another model at depth 2, #577; its model starts the kind), and 'other'. A name outside
 // them and the aliases below (the free text older lines hold) counts as 'other', its text kept as the kind.
 const CHECKS = ['destination', 'test-hygiene', 'least-code', 'truthful-report', 'guards', 'ci-and-deploy', 'bugs-on-the-way',
-  'weakened-checks', 'real-data-assumption', 'standing-questions', 'role', 'simplify', 'code-review', 'security-review', 'other'];
+  'weakened-checks', 'real-data-assumption', 'standing-questions', 'role', 'simplify', 'code-review', 'security-review',
+  'second-reviewer', 'other'];
 // Old names that clearly mean one check, seen in real logs. Matched after lowercasing, with each run
 // of spaces, underscores, colons and dashes as one dash (none at either end), and a lens- prefix dropped.
 // KIND_CHECKS: kind-like names read as one check, the name kept as the kind: /simplify's own categories
