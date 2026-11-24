@@ -190,3 +190,26 @@ test('"password is X" keeps describing words: -ed words and common adjectives (v
   ];
   for (const line of lines) assert.equal(clean(line), line, line);
 });
+
+test('an empty assignment in prose is kept; a real value after = is still dropped (#607)', () => {
+  const J = (...p) => p.join('');
+  // NAME= then a space, an ordinary lower-case word and more prose: the shell's empty assignment, written about
+  const kept = [
+    J('the check keeps GH_', 'TOKEN= before a command'), J('run with API_', 'KEY= unset, then retry'), J('PGPASS', 'WORD= before psql runs.'),
+    J('a SECRET_', 'TOKEN= prefix empties it'), J('`GH_', 'TOKEN=` before a command'), J('"GH_', 'TOKEN"= before a command'),
+    J('the check keeps GH_', 'TOKEN=\nbefore a command'), J('the check keeps GH_', 'TOKEN=\r\nbefore a command'),
+  ];
+  for (const line of kept) assert.equal(clean(line), line, line);
+  const secrets = [
+    J('GH_', 'TOKEN= abc123def456'), J('GH_', 'TOKEN= Sunshine'), J('GH_', 'TOKEN= "sunshine"'), J('GH_', 'TOKEN= hunter2x'),
+    J('GH_', 'TOKEN=sunshine'), J('tok', 'en = sunshine'), J('API_', 'KEY = abcdefgh'), J('GH_', 'TOKEN= abc-def_ghi'),
+    J('GH_', 'TOKEN= sunshine!x'), J('GH_', 'TOKEN=\nabc123def456'),
+    // a lower-case word alone is a value: it ends the line, sits after a blank line or before a comment
+    J('pass', 'word= letmein'), J('DB_PASS', 'WORD= hunter.'), J('PASS', 'WORD= hunter # prod'),
+    // more prose after it does not exempt a value with no space before it, or a capitalised one
+    J('GH_', 'TOKEN=sunshine gh api user'), J('PASS', 'WORD= Letmein then run'), J('PASS', 'WORD= hunter (prod)'), J('GH_', 'TOKEN= sunshine 123'),
+  ];
+  for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+  // split by a blank line, only the whole text reads as a credential, so nothing is kept
+  assert.equal(clean(J('X_TO', 'KEN=\n\nsunshine is here')), '');
+});
