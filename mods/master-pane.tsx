@@ -113,8 +113,8 @@ const inFlight = new Set<string>() // stems whose press is still being handled
 const queued = new Map<string, () => Promise<unknown>>() // a Deny pressed while its card's press was in flight
 const deciding = new Set<string>() // stems decide() is writing, marked before its first await
 // `${worker}\n${question}` -> the choice sent to that worker, until its question changes. An answered question
-// leaves the รอคุณ box. bg: the background worker's session, woken with the answer (seen at once: the wake is the
-// delivery). seen: true delivered, false not yet (a peer message not yet read, or a kept one).
+// leaves the รอคุณ box. bg: the background worker's session, woken with the answer. seen: true
+// delivered, false not yet (a peer message not yet read, a woken answer not in its transcript, or a kept one).
 // landed: the time it was delivered, or the transcript time of the entry that held it.
 // from: the transcript's size just before the send, where it is looked for (transcriptTail).
 // queued: not delivered at the press; the answer waits here, shown as ยังไม่ถึง, and the poll sends it once the worker
@@ -127,8 +127,9 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // others: a kept answer's question's other choices; a message naming one that reaches the worker meanwhile is a newer
 // answer, and the kept one is then never sent (#420, lib/wake.ts newerAnswer). choice: the option pressed for that question (the
 // sent text can hold a whole set's answers); only a press of one of the question's own options keeps either.
-// said: a kept answer's words with its press time, as first tried (deliverQueued).
-type Sent = { text: string; at: number; bg?: string; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string }
+// said: a kept answer's words with its press time, as first tried (deliverQueued). woken: sent by a wake, looked for in
+// its transcript as a message is (#596: a wake says sent before its prompt is written, and one stopped then never ran it).
+type Sent = { text: string; at: number; bg?: string; woken?: boolean; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string }
 const keptApproval = (s: Sent | undefined) => s?.approval !== false
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
@@ -1077,6 +1078,15 @@ async function sessionPid($: EngineInterface, session: string): Promise<{ pid: n
 // A background worker whose wake failed (unreached) is tried again after 1, 2, 4 … good listings, at most 32 (about
 // 2.5 minutes): worker -> the listing it may be tried at, and the misses so far. A sent wake clears it.
 const wakeBackoff = new Map<string, { at: number; misses: number }>()
+// #596, #597: `claude --resume --bg` says "woke session" before the prompt is in the transcript, and for about a second
+// after it the listing reads the session idle, so a second stop-then-wake right then stopped it and its first answer
+// never ran (probed on Claude Code 2.1.331). The next wake of a session says busy while its last woken answer (in
+// answered, kept in the store, so a pane reload keeps the hold) is not in its transcript, for at most WOKEN_HOLD_MS
+// (lost: its item says it never arrived, and ส่งซ้ำ, the owner's word that it was lost, keeps it again, which lifts the
+// hold, and sends it). Busy keeps an approval; any other answer goes as a message to the running session, which stops
+// nothing (sendAnswer). A session whose transcript cannot be named (no worktree known) is not held: its wake goes as
+// before #596.
+const WOKEN_HOLD_MS = 120_000
 // A claude the pane runs to stop or wake a worker runs without the master's variables (withoutMaster): with no
 // background service running, that `claude --resume --bg` starts one, and every background session it starts after
 // would inherit them (#465; worker.mjs's own runs drop them the same way, #401).
@@ -1097,6 +1107,12 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         // When the wake's own words are missing: sent only if its transcript shows the answer since the wake, and a
         // background session new since the wake is a copy only if its own transcript (in its own folder) does.
         const D = await masterData($)
+        const at = await $.clock.now()
+        const woke = [...answered.values()].filter(v => v.bg === session && v.woken && !v.seen && at - v.at < WOKEN_HOLD_MS).sort((a, b) => b.at - a.at)[0]
+        if (woke && transcriptFile(D, session, cwd) && !(await userMessageIn(run, D ? configDir(D) : null, woke.text)(session, cwd, woke.at))) {
+          await note($, 'wake', { session, outcome: 'held', detail: 'last woken answer not in its transcript yet' })
+          return 'busy'
+        }
         const reg = D ? await readWorkers($, D) : []
         const hasAnswer = userMessageIn(run, D ? configDir(D) : null, text)
         const r = await stopAndWake(run, claude, session, text, {
@@ -1162,7 +1178,9 @@ function pruneAnswers(questions: Question[]): boolean {
     // owner is told (#420). Only by the question's own stamp: waiting_at moves whenever the worker rewrites its line.
     // The set's other questions go with it: the set's one text holds this question's old answer.
     const reasked = q && s.queued && q.stamped && (q.askedAt ?? 0) > s.at
-    if (q && !(s.seen && s.landed !== undefined && (q.askedAt ?? 0) > s.landed) && !reasked) continue
+    // A woken answer not found in its transcript lands at its wake, as every woken answer did before #596.
+    const landed = s.seen ? s.landed : s.woken ? s.at : undefined
+    if (q && !(landed !== undefined && (q.askedAt ?? 0) > landed) && !reasked) continue
     if (reasked) {
       reaskedKept.push({ worker: q.worker, text: s.text })
       for (const [o, t] of answered) if (o !== k && t.queued && t.text === s.text && workerOf(o) === q.worker) forget(ANSWERS, o)
@@ -1374,6 +1392,13 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   const { outcome, text, peer, peerFailed, older, handed, plain } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval, false, looseAt)
   if ((at || peer) && outcome === 'sent') {
     for (const k of keys) drafts.delete(k)
+    // A woken answer may be sent again (ส่งซ้ำ): its question's other choices go with it, as a kept answer's do (#420).
+    if (!peer) for (const x of batch) {
+      const s = answered.get(keyOf(x))
+      const choice = answerOf(x)
+      const others = x.options.includes(choice) ? x.options.filter(o => o !== choice) : []
+      if (s?.woken && others.length) answered.set(keyOf(x), { ...s, others, choice })
+    }
     await keepAnswers($)
     $.ui.invalidate('ui.render')
     toast($, handed ? `onscope: ส่งคำตอบถึง ${q.worker} แล้ว เข้าเป็นข้อความของคุณใน session นั้น (${adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (${plain ? `${OLDER(q.worker)} จึงส่งเป็นข้อความธรรมดา` : adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
@@ -1449,6 +1474,8 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
     return { outcome: 'dropped' as const, text }
   }
   sentOwn(worker, text)
+  // Where a woken answer is looked for from (lookNow): its transcript's size before the wake.
+  let from = at?.bg ? await transcriptSize($, worker, agent) : undefined
   let outcome: WakeOutcome = target ? await target.send(text, stopShell) : 'unreached'
   // Not while this pane stops and wakes that session itself (waking): the message would reach a process being stopped.
   const to = outcome === 'busy' && at && !waking.has(at.bg) ? at.bg : outcome === 'unreached' && !at ? loose : undefined
@@ -1460,9 +1487,8 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   let peerFailed = false
   let older = false
   let handed = false
-  let from: number | undefined
   if (to && byPeer) {
-    from = await transcriptSize($, worker, agent)
+    from ??= await transcriptSize($, worker, agent)
     let r: PeerSent = hand ? await handOver($, to, text) : await peerSend($, to, text)
     const taken = !hand || r.taken === true
     handed = hand && taken && r.isDelivered
@@ -1478,10 +1504,15 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
       peer = true
     } else if (!older || !approval) peerFailed = true
   }
-  // A peer message is queued at the worker, not yet read: looked for in its transcript.
-  const state: Partial<Sent> = peer ? { peer } : { seen: true, landed: await $.clock.now() }
+  // A peer message is queued at the worker, not yet read; a woken answer may not have run (#596): both are looked for
+  // in its transcript.
+  const state: Partial<Sent> = peer ? { peer } : { woken: true }
   const bg = peer ? to : at?.bg
-  if (bg && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) answered.set(k, { text, at: now, from, bg, ...state, approval })
+  // A kept answer's others and choice stay with it, for a ส่งซ้ำ's newer-answer check (#420).
+  if (bg && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) {
+    const was = answered.get(k)
+    answered.set(k, { text, at: now, from, bg, ...state, approval, ...(was?.others ? { others: was.others, choice: was.choice } : {}) })
+  }
   return { outcome, text, peer, peerFailed, older: older && approval, handed, plain: older && peer }
 }
 
@@ -1598,7 +1629,7 @@ async function lookNow($: EngineInterface): Promise<boolean> {
   const read = await Promise.all(workers.map(w => transcriptTail($, w, fromOf(w))))
   for (const { k, s, last, worker } of due) {
     const tail = read[tails.get(worker)!]
-    const landed = delivered(tail, s, s.approval !== true) // an approval only as a user message
+    const landed = delivered(tail, s, s.approval !== true && !s.woken) // an approval or a woken answer only as a user message
     const seen = landed !== undefined
     await note($, 'transcript.check', { what: 'answer', worker, text: s.text, found: seen, transcript: tail === null ? 'no running session' : tail === undefined ? 'unreadable' : 'read', misses: seen ? 0 : (last?.misses ?? 0) + 1 })
     t.looks.set(k, { at: now, misses: seen ? 0 : (last?.misses ?? 0) + 1 })
@@ -1742,6 +1773,18 @@ async function resendRecorded($: EngineInterface, q: Question, chat: ChatDecisio
   await deliverQueued($, q.worker, 'resend')
 }
 
+// ส่งซ้ำ on a woken answer not seen in its transcript: it and the questions it answered are kept again and go now. The
+// owner's press says that wake was lost: kept, not woken, it no longer holds the session's next wake.
+async function requeue($: EngineInterface, key: string) {
+  const s = answered.get(key)
+  if (!s?.woken || s.seen !== false) return
+  const worker = workerOf(key)
+  for (const [k, v] of [...answered]) if (v.woken && v.seen === false && v.text === s.text && workerOf(k) === worker) answered.set(k, { ...v, woken: undefined, queued: true })
+  await note($, 'answer.resend-woken', { worker, text: s.text })
+  await keepAnswers($)
+  $.ui.invalidate('ui.render')
+  await deliverQueued($, worker, 'resend')
+}
 // ทิ้ง on a queued answer: it is not sent, and its question can be answered again.
 async function dropQueued($: EngineInterface, key: string) {
   const s = answered.get(key)
@@ -3220,6 +3263,7 @@ export const register: Register = on => {
       const live = WORKER_NAME.test(q.worker) && !q.loose
       const queued = answered.get(key)?.queued === true
       const peered = answered.get(key)?.peer === true
+      const woken = answered.get(key)?.woken === true
       const shelled = queued && answered.get(key)?.held === true && !answered.get(key)?.open && shellHeld.has(q.worker)
       const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : queued ? 'answer-queued' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
@@ -3246,7 +3290,7 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : woken ? '(ปลุก worker ด้วยคำตอบนี้แล้ว แต่ยังไม่เห็นใน transcript ของมัน)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
             {/* One ทิ้ง per item (the question's, below): a kept answer's own discard is ยกเลิกคำตอบ, which drops the
                 answer and lets the question be answered again (owner 2026-11-06: two ทิ้ง read as the same). */}
             {queued
@@ -3264,6 +3308,10 @@ export const register: Register = on => {
                 // already sent cannot be taken back, so the label says so and the worker may get both.
                 // A loose session is no background worker: เปิด session has nothing to open, so it gets ตอบใหม่ only.
                 ? [...(q.loose ? [] : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]), chip(`unqueue-${id}`, 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
+                // Woken and not found in its transcript: kept again and sent as a kept answer is (one already there is
+                // not sent twice, deliverQueued).
+                : woken
+                ? [chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => requeue($, key)), 'normal', nextKey()), chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]
                 // Typed into a terminal by a pane before 0.3.11 and not found since.
                 : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]}
           </Box>

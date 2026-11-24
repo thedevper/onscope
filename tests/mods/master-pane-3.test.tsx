@@ -7,7 +7,7 @@ import {
   CONFIG, DATA, QUEUE, NOW, CLONE, MASTER_ENV, test, request, workers, oldWorkers, thread, threads, AGENTS, world,
   woke, pane, START, texts, label, asking, CHECKOUT, inSet, SET, sends, closedSession, OLD, stale, rowOf, stallToasts,
   withStatus, said, peer, stored, DONE, none, doneAsking, eventsOf, asks, before, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN,
-  IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3, eventsOfKind, peerEntry,
+  IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3, eventsOfKind, peerEntry, REAL_ANSWER, iso,
 } from './helpers/master-pane-world'
 import type { Ui, W, Act } from './helpers/master-pane-world'
 
@@ -73,6 +73,8 @@ test('a worker with one gate answered and another still open stays counted in �
   expect(sends(w)).toHaveLength(1)
   await w.clock.advance(1_000)
   expect(w.statuses.at(-1)).toMatch(/🔔 1 รอคุณ/)
+  // The first wake is in its transcript: the second may stop the session (#596).
+  w.live.transcript = `${JSON.stringify({ ...REAL_ANSWER, timestamp: iso(NOW + 1_500), message: { role: 'user', content: sends(w)[0] } })}\n`
   await ui.press({ key: 'ans-worker-3-1-0' })
   await w.clock.advance(1_000)
   expect(w.statuses.at(-1) ?? '').not.toContain('รอคุณ')
@@ -1243,7 +1245,8 @@ test('a question asked again after its answer landed comes in below, as a new on
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
-  await w.clock.advance(3_000)
+  // Long enough for the pane to look for it in the transcript (a woken answer lands there, #596).
+  await w.clock.advance(6_000)
   await ui.unmount()
   w.files[refund] = { text: thread('thread:refund-flow', 'admin approves a refund in one click', 'refund ทั้งก้อนไหม? [ทั้งก้อน | บางส่วน]').replace('waiting_on_owner:', `waiting_at: ${new Date(NOW + 5_000).toISOString()}\nwaiting_on_owner:`), mtimeMs: NOW + 5_000 }
   w.files[checkout] = { text: thread('thread:checkout', 'new checkout page', x).replace('waiting_on_owner:', `waiting_at: ${new Date(NOW + 20_000).toISOString()}\nwaiting_on_owner:`), mtimeMs: NOW + 20_000 }
@@ -1383,7 +1386,7 @@ test('stopAndWake: busy (a turn or a background job) does nothing; still listed 
   expect((await stopAndWake(async () => undefined, 'c', 's', 'x')).outcome).toBe('unreached')
 })
 
-test('a press answers an idle background worker by stop then wake, never by cmux or a terminal, and reads no transcript', async ($, on) => {
+test('a press answers an idle background worker by stop then wake, never by cmux or a terminal, and looks for it in its transcript', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { idle: true, cmux: true, agents: [AGENTS[0], IDLE_W3] })
   w.live.stopLag = 2
   w.live.woken = IDLE_W3
@@ -1399,10 +1402,12 @@ test('a press answers an idle background worker by stop then wake, never by cmux
   expect(w.runs.filter(r => r[0] === 'cmux' || (r[0] === 'node' && r[1]?.endsWith('/terminal.mjs')))).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
   await ui.unmount()
+  // A wake says sent before its prompt is written (#596): the answer counts once its transcript holds it.
+  w.live.transcript = `${JSON.stringify({ ...REAL_ANSWER, timestamp: iso(NOW + 1_000), message: { role: 'user', content: 'ถ่ายใหม่' } })}\n`
   await w.clock.advance(70_000)
   const again = await $.ui.mount(pane('terminal'))
   expect(await texts(again)).not.toContain('ยังไม่ถึง')
-  expect(w.runs.filter(r => r[0] === '/bin/dd' || r[0] === '/usr/bin/tail')).toEqual([])
+  expect(eventsOfKind(w, 'transcript.check').at(-1)).toMatchObject({ worker: 'worker-3', found: true })
   await again.unmount()
 })
 const realOf = (kind: string) => REAL_EVENTS.find((e: { kind: string }) => e.kind === kind)

@@ -3,7 +3,7 @@ import { destructive, parseRequest } from '../../mods/lib/requests'
 import {
   CONFIG, DATA, QUEUE, NOW, NONCE, CLONE, MASTER_ENV, MOCKED_BUDGET_MS, running, registered, test, request, workers,
   oldWorkers, thread, threads, AGENTS, bytes, world, woke, pane, SURFACES, START, MASTER_CMD, texts, buttons, label,
-  asking, CHECKOUT, inSet, SET, sends, closedSession, missPolls, DAY, flat, journal, rowOf, before, iso,
+  asking, CHECKOUT, inSet, SET, sends, closedSession, missPolls, DAY, flat, journal, rowOf, before, iso, REAL_ANSWER,
 } from './helpers/master-pane-world'
 import type { Ui } from './helpers/master-pane-world'
 
@@ -662,7 +662,9 @@ test('a worker question is a card; a choice wakes the worker with it, as a user 
   // In the background: the owner stays in the master.
   expect(woke(w)).toEqual(['ถ่ายใหม่'])
   expect(w.toasts.at(-1)).toMatch(/ตอบ worker-3 แล้ว: ถ่ายใหม่/)
-  // Answered: gone from the master at once, and still gone later (the wake is the delivery).
+  // Answered: gone from the master at once, and still gone after the pane looked for it in its transcript and found
+  // the woken prompt there (#596).
+  w.live.transcript = `${JSON.stringify({ ...REAL_ANSWER, timestamp: iso(NOW + 1_000), message: { role: 'user', content: 'ถ่ายใหม่' } })}\n`
   const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
   expect(await shown()).toEqual([])
   expect(await texts(ui)).toContain('ไม่มีอะไรรอคุณ')
@@ -989,6 +991,8 @@ test('an open approval is no part of the set: the design answers go once their s
   expect(await texts(ui)).toContain('ตอบแล้ว 1/2')
   await ui.press({ key: 'ans-worker-3-2-1' })
   expect(sends(w)).toEqual(['คำตอบทุกข้อ (2): 1. ใช้คลิปเดิม? → คลิปเดิม ;; 2. ปุ่มสีไหน? → ฟ้า'])
+  // The set's wake is in its transcript: the approval's wake may stop the session (#596).
+  w.live.transcript = `${JSON.stringify({ ...REAL_ANSWER, timestamp: iso(NOW + 1_000), message: { role: 'user', content: sends(w)[0] } })}\n`
   await ui.press({ key: 'ans-worker-3-0' })
   expect(sends(w).at(-1)).toBe('merge PR #3 เมื่อ CI เขียว? → merge')
   await ui.unmount()
