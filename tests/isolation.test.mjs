@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { alive, readStarts } from '../scripts/lib/sessions.mjs';
-import { endChild, ROOT, tempDir } from './helpers.mjs';
+import { endChild, ROOT, run, tempDir } from './helpers.mjs';
 
 // One test file run the way npm run test:node runs one: node --import preload --test <file>, from a caller that looks
 // like a master (its own HOME, config dir and ONSCOPE_*). The file reports the env it saw and may write a data folder.
@@ -105,6 +105,7 @@ test('slow', async () => {
     const { code, signal } = await exited;
     // The signal itself stopped node --test, not the 5 s SIGKILL fallback.
     assert.doesNotMatch(out, /ended by SIGKILL/, 'node --test ended on the forwarded signal');
+    assert.doesNotMatch(out, /stopped from outside/, 'the runner stopped it itself, and says so');
     for (let end = Date.now() + 3000; pids.some(alive) && Date.now() < end; ) await wait(50);
     const left = pids.filter(alive);
     const ps = spawnSync('ps', ['-A', '-ww', '-E', '-o', 'pid=,command='], { encoding: 'utf8' });
@@ -122,7 +123,7 @@ test('slow', async () => {
     assert.equal(signal, null, 'the runner exits by itself, not killed by the signal');
     if (detached) {
       assert.ok(code !== 0, `non-zero exit, got ${code}:\n${out}`);
-      assert.match(out, /still running after it ended \(now ended\)/, 'finish() ran its leftover check');
+      assert.match(out, /still running after it ended \(now ended; the run had already failed: exit 143\)/, 'finish() ran its leftover check');
     } else {
       assert.equal(code, 130, `128 + SIGINT, got ${code}:\n${out}`);
       assert.doesNotMatch(out, /still running after it ended/);
@@ -130,6 +131,79 @@ test('slow', async () => {
     assert.ok(!existsSync(home), 'finish() removed the run HOME');
   });
 }
+
+// #613: a node --test step stopped from outside (a SIGTERM to it alone, not to the runner) exits 1 with no summary, and
+// its slow test's detached child is left for finish() to find. The log then ended on the isolation line alone and read
+// like a passed run. The runner must say the step was cut, and the isolation line that the run had already failed.
+test('a node --test step stopped from outside before its summary is named, and the isolation line says the run had already failed', { timeout: 60_000 }, async (t) => {
+  let runner;
+  t.after(() => runner && endChild(runner, { signal: 'SIGTERM' })); // before tempDir()'s hook: the runner's HOME is that dir
+  const dir = tempDir();
+  const ready = join(dir, 'ready.json');
+  const file = join(dir, 'cut.test.mjs');
+  writeFileSync(file, `import { test } from 'node:test';
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+test('slow', async () => {
+  const kid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', process.env.HOME], { detached: true, stdio: 'ignore' });
+  writeFileSync(${JSON.stringify(ready)}, JSON.stringify({ step: process.ppid, kid: kid.pid }));
+  await new Promise((r) => setTimeout(r, 120000));
+});
+`);
+  const env = { PATH: process.env.PATH, HOME: dir, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) };
+  runner = spawn(process.execPath, [join(ROOT, 'tests/lib/isolated.mjs'), file], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  runner.stdout.on('data', (d) => (out += d));
+  runner.stderr.on('data', (d) => (out += d));
+  const exited = once(runner, 'exit');
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let end = Date.now() + 30000; !existsSync(ready) && Date.now() < end; ) await wait(50);
+  assert.ok(existsSync(ready), `the slow test never started:\n${out}`);
+  await wait(100); // the file is whole once its writer returned
+  const { step, kid } = JSON.parse(readFileSync(ready, 'utf8'));
+  process.kill(step, 'SIGTERM'); // node --test alone
+  const [code] = await exited;
+  if (alive(kid)) process.kill(kid, 'SIGKILL');
+  assert.equal(code, 1, out);
+  assert.match(out, /\nnpm test: node --test exited 1 before its summary \(stopped from outside\?\)\n/);
+  assert.match(out, /still running after it ended \(now ended; the run had already failed: exit 1\):\n/);
+});
+
+// #613: a passing run prints no step line and no "already failed"; a failing run that reached its summary names the
+// step and its exit code, without "before its summary".
+test('a passing run prints no step line; a failed run with its summary names the step and exit code only', () => {
+  const dir = tempDir();
+  for (const [name, body, status, line] of [
+    ['pass', '', 0, null],
+    ['fail', "throw new Error('no');", 1, /\nnpm test: node --test exited 1\n/],
+  ]) {
+    const file = join(dir, `${name}.test.mjs`);
+    writeFileSync(file, `import { test } from 'node:test';\ntest('${name}', () => { ${body} });\n`);
+    const r = run('tests/lib/isolated.mjs', { args: [file], cwd: ROOT, env: { HOME: dir, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) } });
+    const out = r.stdout + r.stderr;
+    assert.equal(r.code, status, out);
+    if (line) assert.match(r.stderr, line);
+    else assert.doesNotMatch(out, /npm test: node/);
+    assert.doesNotMatch(out, /before its summary|already failed/);
+  }
+});
+
+// #613: a failed run whose test also wrote the data folder it was given says, on that isolation line, that the run had
+// already failed.
+test('a failed run that also wrote the data folder says on that line that the run had already failed', () => {
+  const dir = tempDir();
+  const file = join(dir, 'writes.test.mjs');
+  writeFileSync(file, `import { test } from 'node:test';
+import { writeFileSync } from 'node:fs';
+test('writes', () => {
+  writeFileSync(process.env.CLAUDE_CONFIG_DIR + '/onscope/stray.json', '{}');
+  throw new Error('no');
+});
+`);
+  const r = run('tests/lib/isolated.mjs', { args: [file], cwd: ROOT, env: { HOME: dir, ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }) } });
+  assert.equal(r.code, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /the suite wrote the onscope data folder it was given \([^)]*\): new stray\.json \(the run had already failed: exit 1\)\n/);
+});
 
 // #488: a test file whose process never ends (its test passed, but a child it started still runs on its pipes) once held
 // two runs, and their heavy-check slots, for 40+ minutes. Past the run limit the runner stops it as on a SIGTERM.

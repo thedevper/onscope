@@ -4,8 +4,9 @@
 // Test files named as arguments run alone, in place of the suite (node tests/lib/isolated.mjs tests/x.test.mjs).
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { takeSlot } from '../../scripts/lib/heavy-slot.mjs';
 import { isolate } from './isolation.mjs';
@@ -19,12 +20,20 @@ const files = process.argv.slice(2).filter((a) => !a.startsWith('-')).map((f) =>
 // and before the stop handlers below, so a signal while it waits ends this runner at once, holding nothing.
 if (!files.length) process.on('exit', await takeSlot({ label: 'npm test', cwd: ROOT }));
 const { env, finish } = isolate();
+// #613: a node --test step stopped from outside (a SIGTERM to it alone) exits 1, like a failed run, but prints no summary,
+// so a cut push log read as a passed one. A second reporter writes TAP to a file in the throwaway HOME; its summary's
+// last two lines (# todo N, # duration_ms N; a coverage report may follow) show whether node --test reached its summary.
+// A run given its own reporter flags keeps them as before (node wants one destination per reporter), without the check.
+const tap = flags.some((f) => f.startsWith('--test-reporter')) ? null : join(env.HOME, 'node-test.tap');
+const node = ['--test', '--test-reporter=spec', ...(tap ? ['--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tap}`] : [])];
+const summed = () => !tap || (existsSync(tap) && /^# todo \d+\n# duration_ms [\d.]+$/m.test(readFileSync(tap, 'utf8')));
 
-// spec, not TAP (node's default when piped): it lists each failing test by name and file:line after the totals, so a
-// cut log (`| tail`) still names it. A TAP run once lost the name of its one failure that way (2026-11-08).
+// spec, not TAP (node's default when piped), on stdout: it lists each failing test by name and file:line after the totals, so a
+// cut log (`| tail`) still names it (the TAP above goes to its file only). A TAP run once lost the name of its one failure that way (2026-11-08).
 const steps = files.length
   ? [[process.execPath, ['--test', '--test-reporter=spec', ...flags, ...files]]]
   : [[process.execPath, ['--test', '--test-reporter=spec', ...flags, 'tests/*.test.mjs', 'tests/qa-web/*.test.mjs', 'tests/qa-app/*.test.mjs', 'tests/dev-web/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/dev-backend/*.test.mjs', 'tests/dev-app/*.test.mjs', 'tests/po-pm/*.test.mjs', 'tests/ux-ui/*.test.mjs', 'tests/qa-backend/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/mods/helpers/*.test.mjs']], [process.execPath, ['tests/mods/helpers/roots.mjs']]];
+steps[0][1].splice(0, 2, ...node); // #613: the two literal flags above become node's reporter flags (spec, and TAP to its file)
 
 // #472: stopping the run stops all of it. Each step runs in its own process group, so a SIGINT, SIGTERM, SIGHUP or SIGQUIT
 // to this runner (npm passes its own on) goes to the whole group: node --test and every test file it started. A step that
@@ -80,6 +89,12 @@ for (const [cmd, args] of steps) {
   child = undefined;
   code = stopped || (status ?? 1);
   if (signal) process.stderr.write(`${cmd}: ended by ${signal}\n`);
+  // #613: a node --test step that exited non-zero says so, and whether it got to its summary, so the last lines of a cut
+  // log name the real failure.
+  else if (status && args[0] === '--test') {
+    const cut = summed() ? '' : ` before its summary${stopped ? '' : ' (stopped from outside?)'}`;
+    process.stderr.write(`\nnpm test: node --test exited ${status}${cut}\n`);
+  }
   if (code !== 0) break;
 }
 process.exit(finish(stopped || code));

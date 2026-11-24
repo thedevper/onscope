@@ -52,14 +52,17 @@ export function isolate() {
   // Checks the sentinels and the leftover processes, removes the throwaway HOME and returns the run's exit code (1 when
   // a test wrote a data folder or left a process running).
   function finish(code) {
-    const left = leftoverCheck(home);
+    // #613: a run that had already failed says so on each isolation line, so the last line of a cut log is not read as
+    // the only failure of a run that passed.
+    const failed = code ? `the run had already failed: exit ${code}` : '';
+    const left = leftoverCheck(home, failed);
     code = code || left; // the first failure's own exit code is kept
     for (const { data, text } of sentinels) {
       const file = join(data, 'master-settings.json');
       const problems = existsSync(data) ? readdirSync(data, { recursive: true }).filter((f) => f !== 'master-settings.json').map((f) => `new ${f}`) : ['the folder was removed'];
       if (!existsSync(file) || readFileSync(file, 'utf8') !== text) problems.unshift('master-settings.json changed');
       if (problems.length) {
-        process.stderr.write(`\nonscope test isolation: the suite wrote the onscope data folder it was given (${data}): ${problems.join('; ')}\nA test must give every script it runs its own temp HOME and CLAUDE_CONFIG_DIR.\n`);
+        process.stderr.write(`\nonscope test isolation: the suite wrote the onscope data folder it was given (${data}): ${problems.join('; ')}${failed && ` (${failed})`}\nA test must give every script it runs its own temp HOME and CLAUDE_CONFIG_DIR.\n`);
         code = code || 1;
       }
     }
@@ -106,7 +109,7 @@ function leftovers(root) {
 
 // 1 (after naming and ending each) when a process the run started is still alive, else 0. Only a process seen twice,
 // 1 s apart, counts: one that was already exiting at the end is no leftover.
-function leftoverCheck(root) {
+function leftoverCheck(root, failed) {
   let left;
   try {
     const first = leftovers(root);
@@ -128,6 +131,6 @@ function leftoverCheck(root) {
     }
   }
   const list = left.map((p) => `  pid ${p.pid}: ${p.command.length > 300 ? `${p.command.slice(0, 300)}…` : p.command}`).join('\n');
-  process.stderr.write(`\nonscope test isolation: ${left.length} process(es) the suite started were still running after it ended (now ended):\n${list}\nA test must end every process it starts, detached ones too (#468).\n`);
+  process.stderr.write(`\nonscope test isolation: ${left.length} process(es) the suite started were still running after it ended (now ended${failed && `; ${failed}`}):\n${list}\nA test must end every process it starts, detached ones too (#468).\n`);
   return 1;
 }
