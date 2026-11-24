@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "onscope-master-panel",
+  "name": "onscope master",
+  "version": "0.1.0",
+  "description": "What the onscope master pane shows, beside your Orca terminals: workers, permission requests (answered in the master pane), decisions and worker messages. Read-only.",
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "onscope-master",
+        "title": "onscope master",
+        "icon": "agent",
+        "entry": "panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": []
+}

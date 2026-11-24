@@ -72,6 +72,28 @@ With no pane key, Orca's hook prints `{}` and decides nothing (measured: 13 ms).
 background sessions, which Orca's hook skips as well. So a worker's request is decided only by the owner's press in
 onscope's pane.
 
+## The panel
+
+`panel/` is an Orca plugin (`onscope-master-panel`) with one sidebar panel, `onscope master`. It shows what the
+master pane shows, read from onscope's files every 2 s. It only shows (the owner's choice, 2026-11-25): it has no
+button and writes no file, and every request and question is answered in the master pane or the master chat.
+
+- **รอคุณตัดสิน**: each open permission request, marked "ตอบใน master pane", the workers' `[อนุมัติ]` and plain
+  questions, and the owner's decisions from `owner-decisions.md`;
+- **Workers**: each registered worker, its state from `claude agents` and its thread's check and next step;
+- **รีวิวทีหลัง**: the workers' `[รีวิว]` items;
+- **ข้อความจาก worker**: the last five messages in the master's inbox.
+
+The panel never gets a request's nonce or queue name, only what its card draws. A request answered in the pane stays
+on the panel until the broker takes it: within a second or two, or, for a deferred request (marked deferred), until
+its rerun, since the panel reads no decision file.
+
+The terminal pane keeps working beside it; the panel is optional.
+
+Installing it runs code in Orca, so Orca asks once. Say "install the onscope panel in Orca": the skill runs
+`orca plugin install <this plugin>/panel`, which writes nothing and prints what the plugin would be granted. After you
+say yes to that list, it installs with the fingerprint Orca printed.
+
 ## What to switch off
 
 - **Orca's `orchestration` skill.** Orca installs it in `~/.agents/skills`, beside `orca-cli` and `orca-computer-use`.
@@ -129,4 +151,17 @@ instead. Measured in a made-up repo:
   master and open it again.
 - **The asking session's permission mode.** The master starts in the mode its settings give (bypass permissions), not
   the asking session's.
+- **The panel with a custom `CLAUDE_CONFIG_DIR`.** Orca starts the panel's worker without the asking session's
+  variables, so it reads `~/.claude/onscope`. A master on another config folder is not shown.
+- **The panel's live install in the real Orca.** Its tests ran with Orca's own `plugin check` and `plugin test` on
+  made-up data. Nothing was installed in Orca.
+- **Answering anything in the panel.** No allow, deny or answer button, by the owner's choice: use the pane or the
+  master chat.
+- **Why a request is risky.** The pane names a reason (`rm`, a force push, a write outside the worker's clone); the
+  panel does not, since that needs the pane's shell parser.
+- **A question answered in the master chat.** The pane closes an `[อนุมัติ]` row as soon as the master records the
+  owner's chat answer (`approvals.jsonl`); the panel lists it until the worker's thread drops it. Check the pane
+  before answering again.
+- **Threads the pane finds by session.** The panel shows a worker's own registered thread (matched by id, as the pane
+  matches it), not a thread a worker opened under its session without registering it.
 - **Other platforms.** This was measured on macOS only.
