@@ -18,7 +18,7 @@ function entry(input) {
     case 'SessionEnd':
       return ['end', null];
     case 'PostToolUse': {
-      if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(input.tool_name)) return ['edit', tool.file_path || tool.notebook_path, 300];
+      if (/^(Edit|Write|NotebookEdit)$/.test(input.tool_name)) return ['edit', tool.file_path || tool.notebook_path, 300];
       if (input.tool_name !== 'Bash' || !/\bgit\b[^|;&]*\bcommit\b/.test(tool.command || '')) return null;
       const r = input.tool_response;
       const out = typeof r === 'string' ? r : `${r?.stdout ?? ''}\n${r?.output ?? ''}`;

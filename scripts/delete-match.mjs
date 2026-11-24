@@ -100,6 +100,9 @@ const RUNS_AS_WRITTEN = (found) => found === COMPOSED || found === BUILT_DOLLAR 
 // of them, or a name the same line sets to one; a built program given -r on such a word (master review of #393); and
 // the tripwire below for any line it cannot read exactly (review of 8bc5f4a).
 const CATASTROPHIC_WHY = 'it names /, ~, $HOME or the repo root'
+// A plain rm's glob over the top-level entries of / or the home folder is refused, never moved (#586): moved, it is out of
+// sight of Claude Code's own dangerous-rm check, which asks before rm -rf / or ~.
+const TOP_GLOB_WHY = 'its glob covers the top-level entries of / or the home folder; name the entries one by one'
 // Quotes and backslashes are cut first (\/ is /); a tail of /, /. or /.. stays as far up (review: $HOME/.. and \/ ran).
 // A glob or brace word counts by its fixed part before the first *, ?, [ or { (security review: /?*, ~/?*, /[!.]* and
 // /{a,b} ran), and ~name is another user's home.
@@ -121,10 +124,11 @@ const rootVars = (text, top) => {
 // The folder a command runs in, everything in it, or its parent: counted only after a cd on the line to /, ~ or the root
 // (master review: cd ~ && $X -rf * ran; review of 8bc5f4a: alone it refused $GREP -r foo . and $X -R .).
 const CWDISH = /^(\.{1,2}(\/+\.{0,2})*(\/+\*)?|\*|\.\*)$/
+// Where a word's first glob or brace list starts; a ${…} or $( ) is no glob or brace list, whatever it holds (${HOME:?}).
+const globAt = s => s.replace(/\$\{[^}]*\}|\$\([^)]*\)/g, m => '_'.repeat(m.length)).search(/[*?[{]/)
 const rootish = (w, vars = {}, top) => {
   const s = w.src.replace(/["'\\]/g, '').replace(/\$(?:\{(\w+)\}|(\w+))/g, (m, a, b) => vars[a ?? b] ?? m)
-  // A ${…} or $( ) is no glob or brace list, whatever it holds (${HOME:?}).
-  const g = s.replace(/\$\{[^}]*\}|\$\([^)]*\)/g, m => '_'.repeat(m.length)).search(/[*?[{]/)
+  const g = globAt(s)
   return rootLike(s, top) || ((w.glob || w.br) && g > 0 && rootLike(s.slice(0, g), top))
 }
 // The words of a segment's top command as bare() reads them, less keywords, assignments and wrappers: inside a loop, if
@@ -1022,15 +1026,17 @@ function rewrite(seg, trashDir, stamp, top, whole = seg) {
     force ? 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi' : 'if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: No such file or directory" >&2; rc=1; continue; fi',
     recursive || dir ? '' : 'if [ -d "$f" ] && [ ! -L "$f" ]; then echo "rm: $f: is a directory" >&2; rc=1; continue; fi',
   ].filter(Boolean)
-  const trash = `${checks.join('; ')}; i=$((i+1)); if mv -n -- "$f" "$D/$i-$(basename -- "$f")" && [ ! -e "$f" ] && [ ! -L "$f" ]; then true; else echo "rm: $f: could not be moved to the Trash" >&2; rc=1; fi`
+  const trash = `${checks.join('; ')}; i=$((i+1)); if e=$(mv -n -- "$f" "$D/$i-$(basename -- "$f")" 2>&1) && [ ! -e "$f" ] && [ ! -L "$f" ]; then n=$((n+1)); else echo "rm: $f: could not be moved to the Trash (\${e:-it is still there}); it was not deleted; anything already moved is in $D" >&2; rc=1; fi`
   const parts = [
     `T=${quoted(trashDir)}`,
     `mkdir -p "$T" && D=$(mktemp -d "$T/onscope-${stamp}-XXXXXX") || exit 1`,
-    'rc=0; i=0',
+    'rc=0; i=0; n=0',
   ]
   parts.push(`TOP=${quoted(top ?? '')}`)
   const userPaths = []
   const built = []
+  const globs = []
+  let topGlob = false
   for (const p of paths) {
     // A path built from $ or `...` is read when it runs, never really removed, and never moved when it is /, a
     // repo root, or the home folder or the session's repo or a folder holding either (far, below).
@@ -1047,10 +1053,19 @@ function rewrite(seg, trashDir, stamp, top, whole = seg) {
       built.push(nogit(p.src))
       continue
     }
+    if (p.glob) {
+      const s = p.src.replace(/["'\\]/g, '')
+      const g = globAt(s)
+      // Only a glob in the last part of the path covers the top-level entries (~/*/node_modules does not: code review).
+      // Refused after the loop, so a $-built path's own refusal beside it still answers first.
+      topGlob ||= g > 0 && !/\/[^/]/.test(s.slice(g)) && ROOTISH.test(s.slice(0, g))
+      globs.push(nogit(p.src))
+    }
     const ex = top ? exempt(p.t) : undefined
     if (!ex) userPaths.push(nogit(p.src))
     else parts.push(`for f in ${quoted(p.t)}; do if ${inside(ex)}; then rm ${flags.join(' ')} -- "$f" || rc=1; else ${trash}; fi; done`)
   }
+  if (topGlob) return denied(TOP_GLOB_WHY)
   if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do ${trash}; done`)
   if (built.length) {
     parts.push(
@@ -1060,10 +1075,19 @@ function rewrite(seg, trashDir, stamp, top, whole = seg) {
       `for f in "$@"; do far=0; if [ ! -L "$f" ] && [ -e "$f" ]; then if rp=${real('"$f"')}; then if [ "$rp" = / ] || [ -e "$rp/.g""it" ]; then far=1; fi; for k in "$H" "$TOP"; do [ -n "$k" ] && case "$k/" in "$rp"/*) far=1;; esac; done; else far=1; fi; fi; if [ "$far" = 1 ]; then echo "rm: $f: onscope rm-trash does not move /, a repo root or a folder holding the home folder or this repo; nothing was moved" >&2; rc=1; else ${trash}; fi; done`,
     )
   }
+  // A glob that lands in / or the home folder when it runs (a literal home path, after a cd, through a link) stops the
+  // whole rm before anything is moved (#586). A home folder that is empty or cannot be read counts as / (cd "" stays put).
+  if (globs.length) {
+    parts.unshift(
+      'G=/; if [ -n "$HOME" ]; then G=$(cd -P -- "$HOME" 2>/dev/null && pwd -P) || G=/; fi',
+      // Each match's folder is resolved once, with no dirname process per match (code review: +56% on 2000 files).
+      `l=; for f in ${globs.join(' ')}; do if [ -e "$f" ] || [ -L "$f" ]; then case "$f" in */) d=$(dirname -- "$f");; */*) d=\${f%/*}; d=\${d:-/};; *) d=.;; esac; if [ "$d" != "$l" ]; then l=$d; p=$(cd -P -- "$d" 2>/dev/null && pwd -P); fi; case "$p" in /|"$G") echo "rm: $f: onscope rm-trash does not move the top-level entries of / or the home folder; nothing was moved or deleted" >&2; exit 1;; esac; fi; done`,
+    )
+  }
   // The built paths are read first, before any name above is set (code review: i=1; rm "keep$i.txt" read i as the
   // helper's count), with globbing off, into "$@".
   if (built.length) parts.unshift(`set -o noglob; set -- ${built.join(' ')}; set +o noglob`)
-  parts.push('[ "$i" -gt 0 ] && echo "onscope: moved $i item(s) to $D instead of deleting them" >&2', 'rmdir "$D" 2>/dev/null', 'exit $rc')
+  parts.push('[ "$n" -gt 0 ] && echo "onscope: moved $n item(s) to $D instead of deleting them" >&2', 'rmdir "$D" 2>/dev/null', 'exit $rc')
   return { command: `( ${parts.join('; ')} )` }
 }
 

@@ -6,7 +6,8 @@
 // a -c string, a pipe or a here-document that deletes; find -delete/-exec/-ok; rsync --delete;
 // git clean other than a dry run; unlink, shred; interpreter code that reads from a pipe; shell
 // here-documents that delete, and an unquoted here-document's $( ) or `…` that deletes; osascript `do shell script`
-// with rm. A $NAME assigned literally earlier in the line goes to the Trash; one below $TMPDIR, $CLAUDE_JOB_DIR/tmp,
+// with rm; a plain rm whose glob covers the top-level entries of / or home (rm -rf ~/*), by its spelling or where it
+// lands when it runs (#586). A $NAME assigned literally earlier in the line goes to the Trash; one below $TMPDIR, $CLAUDE_JOB_DIR/tmp,
 // or /tmp when TMPDIR is empty, is removed after a run-time check.
 // Passes on as written, for Claude Code's own dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each
 // naming the root, a top-level folder, home, or a folder holding the project and the shell's folder (nativeGuarded).

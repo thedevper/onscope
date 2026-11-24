@@ -4,7 +4,7 @@
 // in tests/mods/rm-trash.test.tsx.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
@@ -1055,6 +1055,68 @@ test('an mv that says it moved a file it left in place is an error (master revie
   writeFileSync(join(root, 'bin/mv'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const r = runRewrite('rm a.txt', { cwd: work, env: { PATH: `${join(root, 'bin')}:${process.env.PATH}` } });
   assert.notEqual(r.code, 0);
-  assert.match(r.stderr, /a\.txt: could not be moved to the Trash/);
+  assert.match(r.stderr, /rm: a\.txt: could not be moved to the Trash \(it is still there\); it was not deleted; anything already moved is in \//);
+  assert.doesNotMatch(r.stderr, /moved \d+ item/, 'a file left in place is not counted (#585)');
   assert.equal(existsSync(join(work, 'a.txt')), true);
+});
+
+// #585: a failed move was counted as moved ("moved 1 item(s)"), and the session took the delete as done.
+test('a move that fails is not counted, names the path and the reason, and exits non-zero (#585)', { skip: process.getuid?.() === 0 && 'root moves out of a locked folder' }, () => {
+  const { work, rm, inTrash } = place({ 'ok.txt': 'o', 'locked/f.txt': 'f' });
+  chmodSync(join(work, 'locked'), 0o555);
+  let one, both;
+  try {
+    one = rm('rm -f locked/f.txt');
+    both = rm('rm -f ok.txt locked/f.txt');
+  } finally {
+    chmodSync(join(work, 'locked'), 0o755);
+  }
+  assert.notEqual(one.code, 0);
+  assert.match(one.stderr, /rm: locked\/f\.txt: could not be moved to the Trash \(.*Permission denied.*\); it was not deleted/);
+  assert.doesNotMatch(one.stderr, /moved \d+ item/);
+  assert.equal(existsSync(join(work, 'locked/f.txt')), true);
+  assert.notEqual(both.code, 0);
+  assert.match(both.stderr, /onscope: moved 1 item\(s\) to /);
+  assert.ok(inTrash('ok.txt'), 'the movable file is in the Trash');
+});
+
+// #586: a glob over the top-level entries of / or the home folder was moved to the Trash, out of sight of Claude Code's
+// own dangerous-rm check. Its spellings are refused up front; a literal home path, a cd or a link when it runs.
+test('an rm whose glob covers the top-level entries of / or the home folder is refused (#586)', () => {
+  for (const c of ['rm -rf /*', 'rm -rf /.*', 'rm -rf //*', 'rm -rf /./*', 'rm -rf /[a-z]*', 'rm -rf /?*', 'rm -f -- /*', 'rm -rf ~/*', 'rm -rf ~/.*', 'rm -rf ~/?*', 'rm -rf ~/*.log', 'rm -rf ~other/*', 'rm -rf "/"*', 'rm -rf /x /*', 'echo hi; rm -rf ~/*', 'rm -rf /tmp/x && rm -rf /*', 'rm -rf ~/* 2>/dev/null', 'rm -rf /{a,b}*', 'rm -rf ~/{.,}*', 'rm -rf ~/*/']) {
+    const out = trashCommand(c, '/T', 'S', '/w/repo');
+    assert.match(out.deny ?? '', /glob covers the top-level entries of \/ or the home folder/, c);
+  }
+  // After a backslash-newline the line is no plain rm; it is refused as naming / already.
+  assert.match(trashCommand('rm -rf \\\n  /*', '/T', 'S', '/w/repo').deny ?? '', /cannot be moved to the Trash/);
+  // Look-alikes: a folder below / or home (a glob in a middle part too), the work folder, a brace list of named entries,
+  // and no glob stay rewrites.
+  for (const c of ['rm -rf ~/x/*', 'rm -rf /tmp/x/*', 'rm -rf ~/*/node_modules', 'rm -rf /*/tmp/cache', 'rm -rf ~/[w]ork/x/old', 'rm -rf ./*', 'rm -rf *', 'rm -rf ~/{a,b}', 'rm -rf ~/a.txt', 'rm -rf /x']) {
+    const out = trashCommand(c, '/T', 'S', '/w/repo');
+    assert.equal(out.deny, undefined, c);
+    assert.ok(out.command, c);
+  }
+});
+
+test('a glob that reaches the home folder when it runs is refused with nothing moved (#586)', () => {
+  const root = realpathSync.native(tempDir('onscope-rm-'));
+  const home = join(root, 'home');
+  const work = join(root, 'work');
+  mkdirSync(join(home, 'docs'), { recursive: true });
+  mkdirSync(work);
+  writeFileSync(join(home, 'a.txt'), 'a');
+  writeFileSync(join(home, 'docs/d.txt'), 'd');
+  symlinkSync(home, join(root, 'link'));
+  // A second glob in another folder is checked too, and a match ending in / is checked by its own parent.
+  for (const c of [`rm -rf ${home}/*`, `rm -rf ${home}/a* x`, `cd ${home} && rm -rf *`, `rm -rf ${join(root, 'link')}/*`, `rm -rf ${home}/docs/* ${home}/*`, `rm -rf ${home}/*/`]) {
+    const r = runRewrite(c, { cwd: work, env: { HOME: home } });
+    assert.notEqual(r.code, 0, c);
+    assert.match(r.stderr, /onscope rm-trash does not move the top-level entries of \/ or the home folder; nothing was moved/, c);
+    assert.deepEqual(readdirSync(home).sort(), ['a.txt', 'docs'], c);
+    assert.equal(existsSync(join(root, 'Trash')) ? readdirSync(join(root, 'Trash')).length : 0, 0, c);
+  }
+  // One level below the home folder is moved as before, a glob in a middle part included.
+  const r = runRewrite(`rm -rf ${home}/*/d.txt`, { cwd: work, env: { HOME: home } });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(readdirSync(join(home, 'docs')), []);
 });

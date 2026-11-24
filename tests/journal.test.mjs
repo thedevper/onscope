@@ -46,6 +46,8 @@ test('a bound folder journals into its domain: edit, commit, stop, compact, end'
   bindDomain(data, 'shop-demo', repo);
   const base = { session_id: 'sess-c', cwd: join(repo, 'web') };
   hook(env, { ...base, hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: join(repo, 'web/page.tsx') } });
+  // Claude Code has no MultiEdit tool any more (#587): a call named so is not journalled.
+  hook(env, { ...base, hook_event_name: 'PostToolUse', tool_name: 'MultiEdit', tool_input: { file_path: join(repo, 'web/old.tsx') } });
   hook(env, { ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'git commit -m "add approve button"' }, tool_response: { stdout: '[main a1b2c3d] add approve button\n 1 file changed', stderr: '' } });
   hook(env, { ...base, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'ls -la' }, tool_response: { stdout: 'x' } });
   hook(env, { ...base, hook_event_name: 'Stop', last_assistant_message: 'x'.repeat(800) });
