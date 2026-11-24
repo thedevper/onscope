@@ -80,7 +80,7 @@ export const CREDENTIAL_SHAPES = [
   // check keeps GH_TOKEN= before a command"); a value with a capital, digit, symbol or quote, one that ends the
   // line (password= letmein), one after a blank line, or `NAME = word`, is still read as a value.
   // No 'i' flag, so [a-z] stays lower case: the names are spelled in both cases instead.
-  re(`${KEY_NAME.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)}[A-Za-z0-9_-]*(?!["']?=(?=\\s)[ \\t]*(?:\\n[ \\t]*)?[a-z]+[.,;:!?)]*[ \\t]+[A-Za-z(])["']?\\s*=\\s*["']?[^\\s"']{6,}`),
+  re(`${KEY_NAME.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)}[A-Za-z0-9_-]*(?!["']?=(?=\\s)[ \\t\\r]*(?:\\n[ \\t]*)?[a-z]+[.,;:!?)]*[ \\t]+[A-Za-z])["']?\\s*=\\s*["']?[^\\s"']{6,}`),
   re(`${KEY_NAME}[A-Za-z0-9_-]*?([A-Za-z0-9_-]*)["']?\\s*:\\s*(?:["'][^\\s"']{6,}|(?=[^\\s"']*[A-Za-z])(?=[^\\s"']*[0-9])(?![^\\s"'@]*://)[^\\s"'/]{8,}(?![^\\s"'])|(?<!(?:name|ref|url|uri|type|ttl)["']?\\s*:\\s*)(?![^\\s"'@]*://[^\\s"'@]*\\s*$)(?!\\d+\\s*(?:#.*)?$)(?!(?:${KW}|${PLACEHOLDER})\\s*(?:#.*)?$)[^\\s"']{6,}\\s*(?:#.*)?$)`, 'i'),
   // Authorization = a token, or a scheme then a token of 12+ characters
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:[A-Za-z]+\\s+)?[A-Za-z0-9._~+/=-]{12,}', 'i'),
