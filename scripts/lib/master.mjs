@@ -72,3 +72,18 @@ export const clearNames = (names) => [...new Set(['CLAUDE_CODE_SESSION_ID', 'CLA
 // process's and tmux's, read from show-environment's lines (NAME=value, or -NAME for one removed) by envNames.
 export const envPrefix = (names, path) => `env ${clearNames(names).map((n) => `-u ${n}`).join(' ')} PATH=${quote(path)}`;
 export const envNames = (text) => String(text ?? '').split('\n').map((l) => /^-?([A-Za-z_][A-Za-z0-9_]*)/.exec(l)?.[1]).filter(Boolean);
+
+// A master in a Claude Code desktop session (#591). The desktop app starts claude itself, with no --settings the owner
+// can give, so it never has ONSCOPE_MASTER. worker.mjs --master-settings --open, run in that session, records it in
+// D/master-session.json instead: `desktop: true`, its session id and its folder (docs/formats.md). `record` is that
+// file's JSON, `sid` the asking session's id (CLAUDE_CODE_SESSION_ID, or a hook's session_id), `cwd` its folder as a
+// real path. Weaker than ONSCOPE_MASTER: any process of the owner's can write the file (docs/formats.md says so).
+// The app's CLAUDE_CODE_ENTRYPOINT: `claude-desktop`, or `claude-desktop-3p` on a third-party API (Claude Code 2.1.331).
+export const desktopEntry = (v) => v === 'claude-desktop' || v === 'claude-desktop-3p';
+export const SESSION_ID = /^[A-Za-z0-9-]{8,64}$/;
+// The recorded folder when the record is a desktop master's and names session `sid`, else undefined.
+export const desktopCwd = (record, sid) => (record?.desktop === true && SESSION_ID.test(sid ?? '') && record.sessionId === sid && typeof record.cwd === 'string' ? record.cwd : undefined);
+export const desktopMaster = (record, sid, cwd) => typeof cwd === 'string' && desktopCwd(record, sid) === cwd;
+// The permission mode a transcript last records (a permission-mode entry, or the mode on a prompt), or undefined.
+// Quotes inside a message's text are escaped in JSONL, so only a key matches.
+export const lastPermissionMode = (text) => [...String(text ?? '').matchAll(/"permissionMode":"([A-Za-z]+)"/g)].at(-1)?.[1];

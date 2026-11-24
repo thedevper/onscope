@@ -39,6 +39,31 @@ test('a normal session gets no master page', () => {
   assert.doesNotMatch(ctx, /onscope master/);
 });
 
+// #591: a desktop master has no ONSCOPE_MASTER; worker.mjs records its id and folder in master-session.json.
+const DSID = '9f8e7d6c-0000-4000-8000-000000000001';
+test('a desktop session recorded as the master gets the page, not the "not the master" note; another id gets the note', () => {
+  const ctxFor = (rec, sid = DSID) => {
+    const home = tempDir();
+    const data = join(home, 'config', 'onscope');
+    const m = join(home, 'm');
+    mkdirSync(data, { recursive: true });
+    mkdirSync(m);
+    writeFileSync(join(data, 'master-settings.json'), JSON.stringify({ env: { ONSCOPE_MASTER: data, ONSCOPE_CWD: realpathSync(m) } }));
+    writeFileSync(join(data, 'master-session.json'), JSON.stringify({ at: '2026-11-24T00:00:00.000Z', cwd: realpathSync(m), ...rec }));
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config'), CLAUDE_PLUGIN_ROOT: ROOT, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' };
+    const res = run('skills/master/scripts/master-start.mjs', { env, input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sid, cwd: m }) });
+    assert.equal(res.code, 0, res.stderr);
+    return contextOf(res.stdout);
+  };
+  const ctx = ctxFor({ sessionId: DSID, desktop: true });
+  assert.match(ctx, /# You are the onscope master/);
+  assert.doesNotMatch(ctx, /this session is not the master/);
+  for (const other of [ctxFor({ sessionId: '9f8e7d6c-0000-4000-8000-000000000002', desktop: true }), ctxFor({ sessionId: DSID })]) {
+    assert.doesNotMatch(other, /# You are the onscope master/);
+    assert.match(other, /this session is not the master/);
+  }
+});
+
 test('a master with no readable broker.json still gets the page', () => {
   const ctx = start(() => ({ ONSCOPE_MASTER: '/nonexistent' }));
   assert.match(ctx, /# You are the onscope master/);

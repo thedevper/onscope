@@ -18,7 +18,7 @@
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
 import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
-import { quote } from '../scripts/lib/master.mjs'
+import { desktopCwd, desktopEntry, quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
 import { deliveryLine, PANE_DELIVERIES } from './lib/pane-delivery.mjs'
@@ -248,18 +248,52 @@ const drawnSig = new Map<string, string>() // item id -> its last logged look, s
 // background service started with it, #465) inherits both variables, but runs in its own worktree.
 // It rests only on the env, fixed for the session, so it is worked out once per module copy and again after a
 // session.start: each env read is an engine call, and a poll tick used to make 7 of them (#411).
+// A desktop master (#591) has no ONSCOPE_MASTER: D/master-session.json records its session id and folder, written
+// after the session started and ended by another record. So in a desktop session the record is read again once per
+// poll tick, turn and /master-pane (recheckDesktop), never per call, and the answer is worked out again when its text
+// changed.
 let masterAt: Promise<string | undefined> | undefined
-function masterData($: EngineInterface): Promise<string | undefined> {
-  return (masterAt ??= masterDataNow($).catch(err => ((masterAt = undefined), Promise.reject(err))))
+let desktopAt: Promise<boolean> | undefined
+let recordSeen: string | undefined
+let recordDir: string | undefined // the data dir whose record desktopHome last read, the master's or not
+let recheck = false
+const recheckDesktop = () => void (recheck = true)
+async function masterData($: EngineInterface): Promise<string | undefined> {
+  const D = await (masterAt ??= masterDataNow($).catch(err => ((masterAt = undefined), Promise.reject(err))))
+  if (!recheck) return D
+  recheck = false
+  if (!(await isDesktop($))) return D
+  if ((await recordText($, recordDir)) === recordSeen) return D
+  masterAt = undefined
+  return masterData($)
+}
+const recordText = async ($: EngineInterface, D: string | undefined) => {
+  const text = D ? await $.fs.read(`${D}/master-session.json`).catch(() => undefined) : undefined
+  return typeof text === 'string' ? text : undefined
+}
+const isDesktop = ($: EngineInterface) => (desktopAt ??= $.env.get('CLAUDE_CODE_ENTRYPOINT').then(desktopEntry, () => false))
+async function desktopHome($: EngineInterface, D: string): Promise<string | undefined> {
+  if (!(await isDesktop($))) return undefined
+  recordDir = D
+  const text = await recordText($, D)
+  recordSeen = text
+  let r: unknown
+  try {
+    r = text === undefined ? undefined : JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  return absDir(desktopCwd(r, await $.session.id().catch(() => undefined)))
 }
 async function masterDataNow($: EngineInterface): Promise<string | undefined> {
   const D = await dataDir($)
   const master = absDir(await $.env.get('ONSCOPE_MASTER'))
   const claim = await $.env.get('ONSCOPE_CLAIM')
-  if (!D || master !== D || claim) return undefined
+  if (!D || claim || (master !== D && master)) return undefined
   // ONSCOPE_CWD is the real folder (master-start.mjs compares realpath(cwd) to it); a root reached through a link
-  // is resolved once. A root below it is the master after a /cd or a worktree move (the root follows both).
-  const home = absDir(await $.env.get('ONSCOPE_CWD'))
+  // is resolved once. A root below it is the master after a /cd or a worktree move (the root follows both). A desktop
+  // master's folder is its record's (worker.mjs writes the real folder too).
+  const home = master === D ? absDir(await $.env.get('ONSCOPE_CWD')) : await desktopHome($, D)
   const root = absDir(await $.session.root())
   if (!home || !root) return undefined
   const inside = (p: string | undefined) => !!p && (p === home || p.startsWith(`${home}/`))
@@ -1960,6 +1994,7 @@ async function toggleLast($: EngineInterface, worker: string) {
 // with a toast: the master's message cannot carry that approval.
 const REPLY = /^@([a-z0-9][a-z0-9-]{0,39})\s+([\s\S]+)$/
 async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next<'prompt.submit'>) {
+  recheckDesktop()
   const m = REPLY.exec(e.text.trim())
   // The engine stamps every origin; one left unstamped (the test kit) is read as the owner's own.
   const origin = (e.origin as { kind?: string } | undefined)?.kind
@@ -2516,6 +2551,7 @@ async function limitWake($: EngineInterface, D: string, w: Worker, stop: LimitSt
 // no longer wedges every later one: past TICK_STUCK_MS the next runs, and the stuck one, should it resume, stops at its
 // next `current()` and leaves `ticking` alone.
 async function tick($: EngineInterface) {
+  recheckDesktop()
   if (ticking) {
     const now = await $.clock.now()
     if (!ticking || now - tickAt < TICK_STUCK_MS) return // one at a time: a slow listing never stacks up ticks
@@ -2860,6 +2896,7 @@ export const register: Register = on => {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     // Before the hooks next() runs, so none of them gets the last session's data dir or files.
     masterAt = undefined
+    desktopAt = recordSeen = recordDir = undefined
     parsedAt.clear()
     const started = await next(e)
     await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
@@ -2875,6 +2912,7 @@ export const register: Register = on => {
 
   // Opens the pane, or sets the theme. Nothing else: no argument decides a request.
   on('command.run', { command: 'master-pane' }, async ($, e) => {
+    recheckDesktop()
     if (!(await masterData($))) return { text: 'onscope: session นี้ไม่ใช่ master (เริ่มด้วยบรรทัดที่ /setup พิมพ์ให้)' }
     startPolling($, 'command')
     const words = e.args.trim().split(/\s+/)

@@ -44,8 +44,11 @@
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
 //   node worker.mjs --trust <folder>    open a session in a registered repo not trusted yet, for its trust dialog
 //   node worker.mjs --master-settings [--open [--tmux]]   write D/master-settings.json and print how to start a
-//                                                master; --open also starts it (a new cmux workspace or Terminal
-//                                                window); --tmux, and --open alone when cmux has a local-tmux session
+//                                                master; --open turns this session into it in place (#590: restart.mjs
+//                                                --into-master, in tmux, cmux, Terminal.app or iTerm), else starts it (a
+//                                                new cmux workspace or Terminal window) with the reason; in a desktop
+//                                                session (#591) it records this one as the master, only in bypass;
+//                                                --tmux, and --open alone when cmux has a local-tmux session
 //                                                onscope-master, in cmux's local-tmux, where restart.mjs --self works
 // Owner's model (2026-11-02): a worker is an ordinary Claude Code session in the repo's own folder, the
 // folder the map binds or broker.json registers. A start writes the brief to D/briefs/<name>.md, then
@@ -69,7 +72,7 @@ import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
-import { claudeLine, envNames, envPrefix, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote } from '../../../scripts/lib/master.mjs';
+import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
@@ -79,6 +82,7 @@ import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
+import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
@@ -546,9 +550,12 @@ try {
     // worktree, a worker looking up its question's id for --approved.
     const { file, stale } = withoutStale(readJson(settingsFile));
     const recorded = file?.env?.ONSCOPE_CWD;
-    if (process.env.ONSCOPE_MASTER !== D) throw new Error(`this is not an onscope master session. ${redo()}`);
+    // A desktop master (#591) has no ONSCOPE_MASTER: its record in D/master-session.json names this session and folder,
+    // read from the same source the open wrote them from.
+    const own = process.env.ONSCOPE_MASTER === D ? { home: CWD } : ownSession();
+    if (own.sid !== undefined && !desktopMaster(quiet(() => readJson(join(D, 'master-session.json'))), own.sid, own.home)) throw new Error(`this is not an onscope master session. ${redo()}`);
     if (typeof recorded !== 'string' || !isAbsolute(recorded) || JSON.stringify(file ?? null) !== JSON.stringify(masterSettings(recorded))) throw new Error(`${settingsFile} is missing or differs from what onscope generates. ${redo()}`);
-    if (CWD !== recorded) throw new Error(`the master runs in ${CWD}, not the folder recorded in ${settingsFile} (${recorded}). ${redo()}`);
+    if (own.home !== recorded) throw new Error(`the master runs in ${own.home}, not the folder recorded in ${settingsFile} (${recorded}). ${redo()}`);
     notInstalled();
     checkNode();
     if (stale.length) process.stderr.write(`onscope worker: note: ${settingsFile} still records ${stale.join(', ')}; onscope finds these tools on PATH now, so they were ignored. ${redo()}\n`);
@@ -1066,15 +1073,69 @@ async function liveOf(reg) {
     },
   };
 }
-
+// This claude's session as Claude Code records it, as restart.mjs finds it (#591): the record follows the conversation
+// after /clear (the variable may not), and its folder is the session's, not the Bash tool's after a cd. Without a
+// record, the variable and this folder.
+function ownSession() {
+  const proc = masterProcess();
+  const self = proc ? liveSessions(CFG).find((x) => x.pid === proc.pid) : undefined;
+  return {
+    sid: (SESSION_ID.test(self?.sessionId ?? '') ? self.sessionId : process.env.CLAUDE_CODE_SESSION_ID) ?? '',
+    home: (typeof self?.cwd === 'string' && quiet(() => real(self.cwd))) || CWD,
+  };
+}
 
 try {
   if (o['master-settings']) {
+    // In a Claude Code desktop session (#591) the master is this session, recorded: the app starts claude itself, so no
+    // settings can be given and nothing restarts it. Workers' messages are held there unless the modes match, so only in
+    // bypass, checked first.
+    const desktop = o.open && desktopEntry(process.env.CLAUDE_CODE_ENTRYPOINT);
+    if (desktop && o.tmux) fail("--tmux opens the master in cmux's local-tmux, and a desktop master is this session itself: ask again without --tmux, or from a terminal");
+    const { sid, home } = desktop ? ownSession() : { sid: process.env.CLAUDE_CODE_SESSION_ID ?? '', home: CWD };
+    // A master that already runs (its recorded id a live session, not this one) is reached as before, never replaced.
+    const running = o.open ? quiet(() => readJson(join(D, 'master-session.json'))?.sessionId) : undefined;
+    const live = typeof running === 'string' && running !== sid && liveSessions(CFG).some((x) => x.sessionId === running);
+    if (desktop) {
+      if (live) fail(`the master already runs (session ${running}), so this desktop session was not recorded in its place: nothing was written. Tell the owner in one line to use that master, or quit it and ask for the master here again`);
+      if (!SESSION_ID.test(sid)) fail("this desktop session's id (CLAUDE_CODE_SESSION_ID) is unknown, so it cannot be recorded as the master");
+      const file = transcriptOf(sid);
+      const tail = file ? spawnSync('/usr/bin/tail', ['-c', String(TAIL_BYTES), file], { encoding: 'utf8', maxBuffer: 2 * TAIL_BYTES, timeout: 10000 }) : undefined;
+      const mode = tail?.status === 0 ? lastPermissionMode(tail.stdout) : undefined;
+      if (mode !== 'bypassPermissions') fail(`a desktop master must run in bypass permissions mode, as workers do: Claude Code holds their messages to a session in another mode. This session ${mode ? `runs in ${mode}` : file ? `has a transcript that shows no permission mode (${tail?.status === 0 ? 'none recorded' : firstLine(tail)})` : `has no transcript under ${join(CFG, 'projects')}`}. Nothing was written. Tell the owner in one line: switch this session to bypass permissions, then ask for the master again`);
+    }
     writeShims(ROOT, SHIMS);
-    writeJsonAtomic(settingsFile, masterSettings(CWD));
+    // A desktop master's folder is its session's (home), not the Bash tool's after a cd: the check below reads it so.
+    writeJsonAtomic(settingsFile, masterSettings(home));
+    if (desktop) {
+      const recFile = join(D, 'master-session.json');
+      const before = quiet(() => readJson(recFile)?.sessionId);
+      writeJsonAtomic(recFile, { sessionId: sid, at: new Date().toISOString(), cwd: home, desktop: true });
+      // As master-start.mjs hands over at a new master id: the last master's workers are this one's.
+      if (typeof before === 'string' && before !== sid && (readRegistry().workers ?? []).some((w) => w?.master === before)) updateRegistry((ws) => ws.map((w) => (w.master === before ? { ...w, master: sid } : w)));
+      process.stdout.write(`wrote ${settingsFile}\nthis desktop session (${sid}) is now the onscope master of ${home}, recorded in ${recFile}: worker.mjs, the SessionStart master rules and the master pane take it as the master (the pane shows at the next turn, or with /master-pane). Read ${join(ROOT, 'rules', 'master.md')} now and work by it for the rest of this session. Workers report with SendMessage to "${MASTER_NAME}"; if this session has another name, tell the owner in one line to rename it (/rename ${MASTER_NAME}). A /clear, or a master opened elsewhere, ends the record: ask for the master again.\nin the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+      process.exit(0);
+    }
+    // #590: the session asking becomes the master in place (restart.mjs --into-master: tmux, cmux, Terminal.app, iTerm),
+    // on the same conversation. --tmux keeps cmux's local-tmux; anywhere else the master opens as before, with the reason.
+    let notInPlace = '';
+    if (o.open && !o.tmux && live) notInPlace = `the master already runs (session ${running})`;
+    else if (o.open && !o.tmux) {
+      const r = spawnSync(process.execPath, [join(ROOT, 'skills', 'master', 'scripts', 'restart.mjs'), '--into-master'], { encoding: 'utf8', timeout: 30000 });
+      if (r.status === 0) {
+        process.stdout.write(`wrote ${settingsFile}\n${r.stdout}this session should come back as the master in a few seconds, on the same conversation; if it does not, do what the restart line above says, or ask for the master again. This turn ends here.\n`);
+        process.exit(0);
+      }
+      const failed = intoMasterFailure(r.stdout || r.stderr || r.error?.message);
+      if (failed.sent) {
+        process.stdout.write(`wrote ${settingsFile}\n${r.stdout}no other master was opened: the restart in place was handed over and may still bring this session back as the master. Tell the owner in one line; if it does not come back, ask for the master again.\n`);
+        process.exit(1);
+      }
+      notInPlace = failed.why;
+    }
     const tm = o.open ? openTmux(o.tmux) : undefined;
     const opened = (tm ?? (o.open && openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()))))?.where ?? '';
-    const note = tm?.note ? `note: ${tm.note}\n` : '';
+    const note = [tm?.note, notInPlace && `not in place: ${notInPlace}`].filter(Boolean).map((n) => `note: ${n}\n`).join('');
     process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one` : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }

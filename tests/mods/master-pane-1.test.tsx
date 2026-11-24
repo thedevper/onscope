@@ -486,6 +486,45 @@ test('outside a master session the pane reads no queue and offers no button', as
   await ui.unmount()
 })
 
+// #591: a desktop master has no ONSCOPE_MASTER; worker.mjs records its session id and folder in master-session.json.
+const DESKTOP_ENV = { CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', PATH: '/usr/local/bin' }
+const desktopRecord = (r: Record<string, unknown>) => ({ text: JSON.stringify({ at: iso(NOW), ...r }), mtimeMs: NOW })
+test('a desktop session is the master when the record names its id and folder, once it is written, and not for another id', async ($, on) => {
+  const files = { ...request(), ...workers() } as Parameters<typeof world>[1]
+  world(on, files, { env: DESKTOP_ENV, idle: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/ไม่ใช่ master/)
+  await ui.unmount()
+  // Recorded after the session started (worker.mjs --master-settings --open): the next /master-pane shows the pane.
+  files[`${DATA}/master-session.json`] = desktopRecord({ sessionId: 'sess-master', cwd: '/work/master', desktop: true })
+  await $.command.run(MASTER_CMD)
+  const on2 = await $.ui.mount(pane('terminal'))
+  expect(await texts(on2)).toMatch(/รอคุณ/)
+  await on2.unmount()
+  // Another session recorded (a /clear, a master opened elsewhere): no longer the master.
+  files[`${DATA}/master-session.json`] = desktopRecord({ sessionId: 'sess-other', cwd: '/work/master', desktop: true })
+  await $.command.run(MASTER_CMD)
+  const off = await $.ui.mount(pane('terminal'))
+  expect(await texts(off)).toMatch(/ไม่ใช่ master/)
+  await off.unmount()
+})
+
+for (const [why, rec, env] of [
+  ['a terminal master\'s record (no desktop mark)', { sessionId: 'sess-master', cwd: '/work/master' }, DESKTOP_ENV],
+  ['a record of another folder', { sessionId: 'sess-master', cwd: '/work/else', desktop: true }, DESKTOP_ENV],
+  ['a session outside the desktop app', { sessionId: 'sess-master', cwd: '/work/master', desktop: true }, { ...DESKTOP_ENV, CLAUDE_CODE_ENTRYPOINT: 'cli' }],
+] as const) {
+  test(`${why} makes no desktop master`, async ($, on) => {
+    const w = world(on, { ...request(), ...workers(), [`${DATA}/master-session.json`]: desktopRecord(rec) }, { env: { ...env }, idle: true })
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    expect(await texts(ui)).toMatch(/ไม่ใช่ master/)
+    expect(w.listed.filter(p => p.startsWith(QUEUE))).toEqual([])
+    await ui.unmount()
+  })
+}
+
 test('a worker session (ONSCOPE_CLAIM set) is never a master, even with ONSCOPE_MASTER', async ($, on) => {
   const w = world(on, { ...request(), ...workers() }, { env: { ...MASTER_ENV, ONSCOPE_CLAIM: 'token' } })
   await $.session.start(START)

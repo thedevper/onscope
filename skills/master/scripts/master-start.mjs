@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
-import { quote } from '../../../scripts/lib/master.mjs';
+import { desktopEntry, desktopMaster, quote } from '../../../scripts/lib/master.mjs';
 import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
@@ -60,6 +60,7 @@ function masterNotes(cwd) {
   const shim = join(D, 'bin', 'worker.mjs');
   const home = m.env?.ONSCOPE_CWD;
   if (!process.env.ONSCOPE_MASTER) {
+    if (DESKTOP) return '';
     if (!home || !cwd || real(cwd) !== home) return '';
     return `This folder is the onscope master's folder, but this session is not the master. When the owner asks for the master ("open the master", "เปิด master"), run \`node ${worker} --master-settings --open\` at once and say where it opened; never start a plain session for it.`;
   }
@@ -312,11 +313,17 @@ try {
 } catch (err) {
   process.stderr.write(`onscope shims: ${err.message}\n`);
 }
+// A desktop master (#591): no ONSCOPE_MASTER, its record in D/master-session.json names this session and folder.
+let DESKTOP = false;
+if (!process.env.ONSCOPE_MASTER && desktopEntry(process.env.CLAUDE_CODE_ENTRYPOINT)) try {
+  DESKTOP = desktopMaster(JSON.parse(readFileSync(join(dataDir(), 'master-session.json'), 'utf8')), input.session_id, real(input.cwd));
+} catch {}
 const parts = [];
 // A master session (ONSCOPE_MASTER, set only by the master settings) gets the master page and the repos
 // registered for workers, so it hands repo work to workers instead of doing it itself.
 try {
   if (process.env.ONSCOPE_MASTER) parts.push(masterPage(process.env.ONSCOPE_MASTER));
+  else if (DESKTOP) parts.push(masterPage(dataDir()));
 } catch {}
 if (handoff) parts.push(handoff);
 if (nameNote) parts.push(nameNote);

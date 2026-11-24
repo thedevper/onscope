@@ -5142,14 +5142,19 @@ test('--open without --tmux reuses a local-tmux master: a stale entry is closed 
   assert.equal(r.code, 0, r.stderr);
   assert.deepEqual(stale.calls().map((c) => c.slice(0, 3)), [['local-tmux', 'list', '--json'], ['local-tmux', 'close', 'onscope-master'], ['local-tmux', 'start', 'onscope-master'], ['local-tmux', 'attach', 'onscope-master']]);
   assert.match(r.stdout, /, after closing its stale entry/);
+  // #590: not in place first (this test's runner is no claude), said in one line with the reason.
+  assert.match(r.stdout, /^note: not in place: \S.*$/m);
+  assert.doesNotMatch(r.stdout, /type \/exit/);
   // Live, with the master in it (its session file names the tmux pane): only attached, never a second master.
   const live = setup();
   tmuxEntry(live, { live: true, cwd: live.cwd });
   live.session(process.pid, { sessionId: 'live-master', name: 'onscope-master', tmux: 'onscope-master:@0.%0' });
+  writeFileSync(join(live.data, 'master-session.json'), JSON.stringify({ sessionId: 'live-master', at: '2026-11-08T00:00:00.000Z' }));
   const l = openMaster(live);
   assert.equal(l.code, 0, l.stderr);
   assert.deepEqual(live.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'attach']], 'never a second master');
   assert.match(l.stdout, /attached \(the master runs in it; nothing new was started\)/);
+  assert.match(l.stdout, /^note: not in place: the master already runs \(session live-master\)$/m, 'a live master is never replaced in place');
   // Live, with the master in it although its session file names no tmux pane (Claude Code writes the field only when
   // tmux answers it within a second at its start): its process runs under the pane's, so only attached.
   const untagged = setup();
@@ -5212,4 +5217,89 @@ test('--tmux that cmux cannot carry out opens nothing else and says why; --tmux 
     assert.equal(bad.code, 1);
     assert.match(bad.stderr, /--tmux goes with --master-settings --open/);
   }
+});
+
+// #591: in a Claude Code desktop session the master is this session, recorded, and only in bypass permissions mode.
+const DESK_SID = '7a1b2c3d-0000-4000-8000-00000000d351';
+const deskEnv = (sid = DESK_SID) => ({ ONSCOPE_MASTER: '', ONSCOPE_CWD: '', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_SESSION_ID: sid });
+const deskTranscript = (s, modes) => {
+  mkdirSync(join(s.cfg, 'projects', 'desk'), { recursive: true });
+  writeFileSync(join(s.cfg, 'projects', 'desk', `${DESK_SID}.jsonl`), modes.map((m) => JSON.stringify({ type: 'permission-mode', permissionMode: m, sessionId: DESK_SID })).join('\n') + '\n');
+};
+
+test('a desktop session outside bypass is refused as the master with its mode named, and nothing is written', () => {
+  const s = setup();
+  const before = readFileSync(join(s.data, 'master-session.json'), 'utf8');
+  const none = run(s, ['--master-settings', '--open'], deskEnv());
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /must run in bypass permissions mode.*has no transcript under/);
+  deskTranscript(s, ['bypassPermissions', 'default']);
+  const r = run(s, ['--master-settings', '--open'], deskEnv());
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /This session runs in default\. Nothing was written\. Tell the owner in one line: switch this session to bypass permissions/);
+  assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
+  assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'nothing opened');
+  assert.match(run(s, ['--master-settings', '--open'], deskEnv('$(x)')).stderr, /id \(CLAUDE_CODE_SESSION_ID\) is unknown/);
+  // In bypass, but the recorded master runs: it is never taken over.
+  deskTranscript(s, ['bypassPermissions']);
+  s.session(process.pid, { sessionId: 'master-sid', name: 'onscope-master', kind: 'interactive', pid: process.pid, cwd: s.cwd });
+  const taken = run(s, ['--master-settings', '--open'], deskEnv());
+  assert.equal(taken.code, 1);
+  assert.match(taken.stderr, /the master already runs \(session master-sid\), so this desktop session was not recorded in its place: nothing was written/);
+  assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
+});
+
+test('a desktop session in bypass is recorded as the master, takes the last master\'s workers, and its master commands run by that record', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  deskTranscript(s, ['default', 'bypassPermissions']);
+  const r = run(s, ['--master-settings', '--open'], deskEnv());
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`this desktop session \\(${DESK_SID}\\) is now the onscope master of .*Read .*rules/master\\.md now.*/rename onscope-master`));
+  const rec = JSON.parse(readFileSync(join(s.data, 'master-session.json'), 'utf8'));
+  assert.deepEqual({ ...rec, at: undefined }, { sessionId: DESK_SID, at: undefined, cwd: realpathSync(s.cwd), desktop: true });
+  assert.equal(workers(s)[0].master, DESK_SID, 'the workers are this master\'s now');
+  assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'no window opened');
+  // A master command: taken from this session, refused from another id or another folder.
+  listAgents(s, []);
+  const wake = run(s, ['--wake', 'refund', 'hello'], deskEnv());
+  assert.doesNotMatch(wake.stderr, /not an onscope master session/);
+  assert.match(run(s, ['--wake', 'refund', 'hello'], deskEnv('8b2c3d4e-0000-4000-8000-00000000d351')).stderr, /this is not an onscope master session/);
+  const elsewhere = spawnSync(process.execPath, [WORKER, '--wake', 'refund', 'hello'], { env: { ...s.env, ...deskEnv() }, cwd: s.repo, encoding: 'utf8' });
+  assert.match(elsewhere.stderr, /this is not an onscope master session/);
+  assert.match(run(s, ['--wake', 'refund', 'hello'], { ...deskEnv(), CLAUDE_CODE_ENTRYPOINT: 'cli' }).stderr, /^(?![\s\S]*not an onscope master session)/, 'the record, not the app, names the master');
+});
+
+test('a desktop master is recorded by Claude Code\'s record of its claude: its id after /clear, its folder after a cd', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  deskTranscript(s, ['bypassPermissions']);
+  const sub = join(s.cwd, 'sub');
+  mkdirSync(sub);
+  // Run under a process named claude whose session file names DESK_SID and the session's folder; the variable is stale.
+  const file = join(s.cfg, 'sessions', 'self.json');
+  mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
+  const body = `printf '{"pid":%s,"sessionId":"${DESK_SID}","kind":"interactive","cwd":"${s.cwd}"}' $$ > '${file}'; "$@"`;
+  const asClaude = (args, cwd) => spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '${body.replace(/'/g, "'\\''")}' sh "$@"`, 'bash', process.execPath, WORKER, ...args], { env: { ...s.env, ...deskEnv('8b2c3d4e-0000-4000-8000-00000000d351') }, cwd, encoding: 'utf8' });
+  const r = asClaude(['--master-settings', '--open'], sub);
+  assert.equal(r.status, 0, r.stderr);
+  const rec = JSON.parse(readFileSync(join(s.data, 'master-session.json'), 'utf8'));
+  assert.deepEqual([rec.sessionId, rec.cwd], [DESK_SID, realpathSync(s.cwd)]);
+  // Its master commands then run by the same record, from the session's folder and from the Bash tool's after a cd.
+  listAgents(s, []);
+  for (const cwd of [sub, s.cwd]) {
+    const wake = asClaude(['--wake', 'refund', 'hello'], cwd);
+    assert.doesNotMatch(wake.stderr, /not an onscope master session|the master runs in/, cwd);
+  }
+});
+
+test('--tmux in a desktop session is refused with a line, and nothing is written', () => {
+  const s = setup();
+  deskTranscript(s, ['bypassPermissions']);
+  const before = readFileSync(join(s.data, 'master-session.json'), 'utf8');
+  const r = run(s, ['--master-settings', '--open', '--tmux'], deskEnv());
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /--tmux opens the master in cmux's local-tmux, and a desktop master is this session itself/);
+  assert.equal(readFileSync(join(s.data, 'master-session.json'), 'utf8'), before);
+  assert.deepEqual([s.calls(), s.osaCalls()], [[], []], 'nothing opened');
 });

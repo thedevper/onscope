@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { carriedFlags, endOld, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf } from '../skills/master/scripts/restart.mjs';
+import { carriedFlags, endOld, intoMasterFailure, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf, terminalArgs } from '../skills/master/scripts/restart.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -467,6 +467,10 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   const dry = inShell(['--self', '--resume-same', '--dry-run']);
   assert.equal(dry.code, 0, dry.stdout);
   assert.match(dry.stdout, /^onscope-master: would run \/bin\/sh '-c' /);
+  // A shell's -c that runs claude (a profile's command) ends with it, and its surface closes: nothing is sent.
+  const byC = spawnSync('/bin/sh', ['-c', `/bin/bash -c 'exec -a claude /bin/sh -c "$0" sh "$@"' "$BODY" "$@"\nexit $?`, 'sh', process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), '--self', '--resume-same', '--dry-run'], { env: { ...env, BODY: '"$@"; exit $?' }, encoding: 'utf8', timeout: 20000 });
+  assert.equal(byC.status, 1, byC.stdout);
+  assert.match(byC.stdout, /no shell runs this master's claude/);
   // No CMUX ids in the master's env (#566): its surface is found from cmux top --all by its claude's pid.
   const found = inShell(['--self', '--resume-same', '--dry-run'], { CMUX_SURFACE_ID: '', CMUX_WORKSPACE_ID: '', CMUX_SOCKET_PATH: '/tmp/cmux-test.sock' });
   assert.equal(found.code, 0, found.stdout);
@@ -513,4 +517,101 @@ test('the cmux helper types nothing while the old claude still lives, so the lin
   } finally {
     live.kill('SIGKILL');
   }
+});
+
+// #590: a session in the master folder becomes the master in place, on the same conversation (--into-master).
+const MASTER_FILE = '/d/onscope/master-settings.json';
+const masterLine = (claude) => masterStartLine(MASTER_FILE, ['--dangerously-skip-permissions', '--model', "'opus[1m]'"], { claude, resume: SID });
+const TERM_ENV = { TMUX: '', TMUX_PANE: '', TERM_PROGRAM: 'Apple_Terminal' };
+
+test('into the master: tmux respawns the pane and cmux types the line, each with the master start line resuming its id', () => {
+  const t = sessionRestart(sessionEnv(), PROC, { ...SEEN, cwd: '/work/m', master: MASTER_FILE });
+  assert.equal(t.error, undefined);
+  assert.equal(t.tmux[6], `${endOld(PROC)}; env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_SESSION_ID PATH='${CLAUDE_DIR}:/usr/bin:/bin' ${masterLine(join(CLAUDE_DIR, 'claude'))}; exec '/opt/homebrew/bin/fish' -l`);
+  assert.match(t.tmux[6], /--settings '\/d\/onscope\/master-settings\.json' --resume '6f1c2d3e-[^']+' --name onscope-master;/);
+  assert.doesNotMatch(t.tmux[6], /x\.json|my work/, 'not its own settings or name');
+  const c = sessionRestart(sessionEnv(CMUX_ENV), PROC, { ...SEEN, cwd: '/work/m', shellParent: true, cmux: '/opt/cmux', master: MASTER_FILE });
+  assert.equal(c.cmux.text, `cd '/work/m' && ${masterLine('claude')}\\n`);
+  assert.equal(c.manual, `type /exit, then in '/work/m': ${masterLine('claude')}`);
+  // Already the master: --self, as before.
+  assert.match(sessionRestart(sessionEnv({ ONSCOPE_MASTER: '/d' }), PROC, { ...SEEN, cwd: '/w', master: MASTER_FILE }).error, /this is the master/);
+});
+
+test('into the master in Terminal and iTerm: the app types the start line into the tab on its tty, after the old claude ends', () => {
+  const r = sessionRestart(sessionEnv(TERM_ENV), PROC, { ...SEEN, cwd: '/work/m', shellParent: true, master: MASTER_FILE, tty: '/dev/ttys004' });
+  assert.equal(r.error, undefined);
+  assert.deepEqual([r.terminal.app, r.terminal.tty, r.terminal.text], ['Terminal', '/dev/ttys004', `cd '/work/m' && ${masterLine('claude')}`]);
+  assert.ok(r.terminal.lines.includes('tell application id "com.apple.Terminal"') && r.terminal.lines.includes('if (count of argv) > 1 then do script (item 2 of argv) in s'));
+  const i = sessionRestart(sessionEnv({ ...TERM_ENV, TERM_PROGRAM: 'iTerm.app' }), PROC, { ...SEEN, cwd: '/work/m', shellParent: true, master: MASTER_FILE, tty: '/dev/ttys004' });
+  assert.equal(i.terminal.app, 'iTerm');
+  assert.ok(i.terminal.lines.includes('tell application id "com.googlecode.iterm2"') && i.terminal.lines.includes('if (count of argv) > 1 then tell s to write text (item 2 of argv)'));
+  for (const [opts, env, why] of [
+    [{ shellParent: false }, TERM_ENV, /no shell runs this claude, so its Terminal tab would close/],
+    [{ tty: '/dev/??' }, TERM_ENV, /terminal \(tty\) was not found; type \/exit/],
+    [{}, { ...TERM_ENV, TERM_PROGRAM: 'vscode' }, /neither tmux nor cmux nor Terminal\.app or iTerm; type \/exit, then in '\/w': claude /],
+    [{ master: undefined }, TERM_ENV, /^this session is in neither tmux nor cmux; /],
+  ]) assert.match(sessionRestart(sessionEnv(env), PROC, { ...SEEN, cwd: '/w', shellParent: true, master: MASTER_FILE, tty: '/dev/ttys004', ...opts }).error ?? '', why);
+  // The helper run for real: a live "claude" of that start time is ended, then the fake osascript gets the lines, tty and text.
+  const dir = tempDir();
+  const fake = join(dir, 'osascript');
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  chmodSync(fake, 0o755);
+  const pid = Number(spawnSync('/bin/sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim());
+  const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC0' } }).stdout;
+  const live = sessionRestart(sessionEnv(TERM_ENV), { pid, start, argv: ['claude'] }, { cwd: '/w', shellParent: true, master: MASTER_FILE, tty: '/dev/ttys004' }).terminal;
+  assert.equal(spawnSync('/bin/sh', ['-c', live.script, 'sh', ...terminalArgs(live, fake, live.text)]).status, 0);
+  assert.equal(spawnSync('kill', ['-0', String(pid)]).status, 1, 'the old claude was ended');
+  const args = readFileSync(join(dir, 'args'), 'utf8').split('\n');
+  assert.deepEqual(args.slice(-3), ['/dev/ttys004', `cd '/w' && ${masterStartLine(MASTER_FILE, [], { resume: SID })}`, '']);
+  assert.equal(args.filter((a) => a === '-e').length, live.lines.length);
+  // While the old claude lives on (its start time differs, so it is not ended), nothing is typed.
+  const other = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+  try {
+    rmSync(join(dir, 'args'));
+    const held = sessionRestart(sessionEnv(TERM_ENV), { pid: other.pid, start: 'Mon Jan  1 00:00:00 2001', argv: ['claude'] }, { cwd: '/w', shellParent: true, master: MASTER_FILE, tty: '/dev/ttys004' }).terminal;
+    assert.equal(spawnSync('/bin/sh', ['-c', held.script, 'sh', ...terminalArgs(held, fake, held.text)], { timeout: 10000 }).status, 1);
+    assert.ok(!existsSync(join(dir, 'args')), 'nothing was typed');
+  } finally {
+    other.kill('SIGKILL');
+  }
+});
+
+// restart.mjs --into-master run as worker.mjs runs it: under a claude whose folder is `cwd`, the data folder under `home`.
+function intoMaster(args, { home, cwd, env = {}, settings }) {
+  const D = join(home, '.claude', 'onscope');
+  mkdirSync(D, { recursive: true });
+  if (settings !== null) writeFileSync(join(D, 'master-settings.json'), JSON.stringify(settings ?? { env: { ONSCOPE_MASTER: D, ONSCOPE_CWD: cwd } }));
+  const r = spawnSync('/bin/bash', ['-c', `exec -a claude /bin/sh -c '"$@"; exit $?' sh "$@"`, 'bash', process.execPath, join(ROOT, 'skills/master/scripts/restart.mjs'), ...args], { cwd, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, encoding: 'utf8', timeout: 20000 });
+  return { code: r.status, stdout: r.stdout };
+}
+
+test('restart.mjs --into-master turns a session in the master folder into the master by tmux, and refuses any other folder', () => {
+  const home = tempDir();
+  const cwd = realpathSync(tempDir());
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  writeFileSync(fake, `#!/bin/sh\n[ "$1" = show-environment ] && exit 0\n[ "$1" = display-message ] && { echo "$PPID"; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...sessionEnv(), ONSCOPE_TMUX: fake };
+  const dry = intoMaster(['--into-master', '--dry-run'], { home, cwd, env });
+  assert.equal(dry.code, 0, dry.stdout);
+  assert.match(dry.stdout, /^restart: would run tmux 'respawn-pane' '-k' '-t' '%4' '-c' '[^']+' '[^\n]*--settings '\\''[^']+\/onscope\/master-settings\.json'\\'' --resume '\\''6f1c2d3e[^\n]*--name onscope-master; exec /);
+  assert.ok(!existsSync(join(dir, 'args')), 'a dry run respawns nothing');
+  const elsewhere = intoMaster(['--into-master', '--dry-run'], { home, cwd, env, settings: { env: { ONSCOPE_MASTER: join(home, '.claude', 'onscope'), ONSCOPE_CWD: '/work/other' } } });
+  assert.equal(elsewhere.code, 1);
+  assert.match(elsewhere.stdout, /^restart: skipped: this session runs in .*, not the master folder \/work\/other/);
+  const none = intoMaster(['--into-master', '--dry-run'], { home: tempDir(), cwd, env, settings: null });
+  assert.match(none.stdout, /^restart: skipped: .*master-settings\.json is missing or names another data folder/);
+  const another = intoMaster(['--into-master', '--dry-run'], { home, cwd, env, settings: { env: { ONSCOPE_MASTER: '/elsewhere', ONSCOPE_CWD: cwd } } });
+  assert.match(another.stdout, /names another data folder/);
+  // In Terminal with no tty (this test's claude has none): skipped with the line to type, nothing ended.
+  const term = intoMaster(['--into-master'], { home, cwd, env: { ...env, ...TERM_ENV } });
+  assert.equal(term.code, 1);
+  assert.match(term.stdout, /^restart: skipped: (no shell runs this claude|this claude's terminal \(tty\) was not found)/);
+});
+
+test('a failed --into-master says why from its own skipped or failed line, and whether tmux already took the respawn', () => {
+  assert.deepEqual(intoMasterFailure("restart: skipped: no shell runs this claude, so its Terminal tab would close; type /exit, then in this tab: x\n"), { sent: false, why: 'no shell runs this claude, so its Terminal tab would close' });
+  assert.deepEqual(intoMasterFailure("restart: restarting; this turn ends here: tmux 'respawn-pane'\nrestart: failed: tmux did not end this session; type /exit, then x\n"), { sent: true, why: 'tmux did not end this session' });
+  assert.deepEqual(intoMasterFailure('spawnSync node ETIMEDOUT'), { sent: false, why: 'spawnSync node ETIMEDOUT' });
 });

@@ -78,7 +78,7 @@ deleted on uninstall [D5]), a split or rename moves no data.
 **Core → master** (each must go or change for the core to stand alone):
 
 1. `scripts/session-start.mjs` dynamically imports `skills/master/scripts/registry.mjs` (`claimWorker`) on every session start.
-2. `scripts/session-start.mjs` reads `rules/master.md` when `ONSCOPE_MASTER` is set, and reads `master-settings.json`, may spawn `skills/master/scripts/worker.mjs --master-settings`, and imports `lib/caller.mjs` and `lib/install.mjs` for that (`masterNotes`).
+2. `scripts/session-start.mjs` reads `rules/master.md` when `ONSCOPE_MASTER` is set (or, for a desktop master since #591, when `master-session.json` records this session with `desktop: true`), and reads `master-settings.json`, may spawn `skills/master/scripts/worker.mjs --master-settings`, and imports `lib/caller.mjs` and `lib/install.mjs` for that (`masterNotes`).
 3. `scripts/setup.mjs` imports `scripts/lib/master.mjs` (`masterStartLine`) and prints the master start line. Since `secret-scan.mjs` loads `safety.mjs`, which loads `setup.mjs`, the blocking Bash hook loads this master module too (kept import-free on purpose).
 4. `scripts/safety-confirm.mjs` reads `workers.json` and `sessions/<id>` (the marker name rule of `registry.mjs`) so that a yes typed in a master or worker session never confirms a switch. This is a **safety rule**, not plumbing: it has to stay in the core as long as a master can exist.
 5. `mods/rm-trash.tsx` treats `workers.json` as a protected switch file, for the same reason.

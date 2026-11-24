@@ -9,7 +9,7 @@
     ],
     "UserPromptSubmit": [
       { "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] },
-      { "hooks": [ { "type": "command", "command": "sh", "args": ["-c", "[ -n \"$ONSCOPE_MASTER\" ] || exit 0; exec node \"$1\"", "onscope-pane-watch", "${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/pane-watch.mjs"], "timeout": 5 } ] }
+      { "hooks": [ { "type": "command", "command": "sh", "args": ["-c", "[ -n \"$ONSCOPE_MASTER\" ] || { case \"$CLAUDE_CODE_ENTRYPOINT\" in claude-desktop|claude-desktop-3p) ;; *) false ;; esac && c=\"$CLAUDE_CONFIG_DIR\" && { [ -n \"$c\" ] || c=\"$HOME/.claude\"; } && grep -qs '\"desktop\": true' \"$c/onscope/master-session.json\"; } || exit 0; exec node \"$1\"", "onscope-pane-watch", "${CLAUDE_PLUGIN_ROOT}/skills/master/scripts/pane-watch.mjs"], "timeout": 5 } ] }
     ],
     "PostToolUse": [
       { "matcher": "Edit|Write|NotebookEdit|Bash", "hooks": [ { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/journal.mjs"], "async": true } ] },

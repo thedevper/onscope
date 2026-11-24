@@ -5,7 +5,9 @@
 // context tells the master to tell the owner the way back. Silent in any other session, and when the pane is alive.
 // Any line counts, not only poll.alive and poll.start: each proves the mod ran then, and a pane from before the
 // heartbeat (0.4.5, which logs no poll lines) still counts while it logs anything.
-// Cheap: hooks.json runs node only when ONSCOPE_MASTER is set, and only each file's last TAIL bytes are read.
+// Cheap: hooks.json runs node only when ONSCOPE_MASTER is set or in a desktop session on a machine whose
+// master-session.json is a desktop master's (#591: it has no ONSCOPE_MASTER; masterSince tells it apart by id), and
+// only each file's last TAIL bytes are read.
 // Two live masters write the one log (#457), so the pane stamps its heartbeat with its session id (`master`): once the
 // log carries stamps, only this master's own newest stamped line counts, and another master's fresh lines never hide
 // this one's lost pane. A log with no stamp (a pane from before them) is judged by its newest line, as before.
@@ -76,7 +78,7 @@ function tailLines(path) {
   }
 }
 
-export const NOTICE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods may be unloaded (for one, after Claude Code updated in the background). Unless the pane is on screen, tell the owner in one line, before the rest of your reply: type /master-pane to bring it back; if that answers "Unknown command", type /restart to start the master again with its mods.`;
+export const NOTICE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods may be unloaded (for one, after Claude Code updated in the background). Unless the pane is on screen, tell the owner in one line, before the rest of your reply: type /master-pane to bring it back; if that answers "Unknown command", type /restart to start the master again with its mods (a desktop master, which nothing restarts: quit the session and open it again in the app).`;
 
 // When this session became the master, or undefined when it is not the master. The master by its verified key: the
 // session id master-start.mjs records in D/master-session.json with the time, only from the foreground claude a

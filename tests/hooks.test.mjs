@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BINDERS } from '../scripts/shell-words.mjs';
@@ -61,7 +61,7 @@ const SH_GATED = ['scripts/egress-scan.mjs', 'scripts/secret-scan.mjs', 'skills/
 
 // Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
 // (ONSCOPE_MASTER set), so every other session's prompt pays no node start.
-test('the pane watch runs node only when ONSCOPE_MASTER is set', () => {
+test('the pane watch runs node only when ONSCOPE_MASTER is set or in a desktop session (#591)', () => {
   const h = handlers.find((x) => script(x) === 'skills/master/scripts/pane-watch.mjs');
   assert.equal(h.async, undefined);
   assert.equal(h.timeout, 5);
@@ -75,6 +75,19 @@ test('the pane watch runs node only when ONSCOPE_MASTER is set', () => {
   const on = spawnSync('sh', args, { env: { PATH, HOME: tempDir(), ONSCOPE_MASTER: '/x' }, input: '{}', encoding: 'utf8' });
   assert.equal(on.status, 0, on.stderr);
   assert.equal(on.stdout.trim(), `ran ${join(ROOT, 'skills/master/scripts/pane-watch.mjs')}`);
+  // A desktop session starts node only on a machine whose master record is a desktop one (pane-watch checks the id).
+  const cfg = tempDir();
+  const desk = () => spawnSync('sh', args, { env: { PATH, HOME: tempDir(), CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' }, input: '{}', encoding: 'utf8' });
+  assert.equal(desk().stdout, '', 'no record');
+  mkdirSync(join(cfg, 'onscope'));
+  writeFileSync(join(cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: 'terminal-master' }, null, 2));
+  assert.equal(desk().stdout, '', "a terminal master's record");
+  writeFileSync(join(cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: 'desk-master', desktop: true }, null, 2));
+  assert.equal(desk().stdout.trim(), `ran ${join(ROOT, 'skills/master/scripts/pane-watch.mjs')}`);
+  const thirdParty = spawnSync('sh', args, { env: { PATH, HOME: tempDir(), CLAUDE_CONFIG_DIR: cfg, CLAUDE_CODE_ENTRYPOINT: 'claude-desktop-3p' }, input: '{}', encoding: 'utf8' });
+  assert.equal(thirdParty.stdout.trim(), `ran ${join(ROOT, 'skills/master/scripts/pane-watch.mjs')}`);
+  const cli = spawnSync('sh', args, { env: { PATH, HOME: tempDir(), CLAUDE_CODE_ENTRYPOINT: 'cli' }, input: '{}', encoding: 'utf8' });
+  assert.equal(cli.stdout, '');
 });
 
 test('the mods load from one hooks module that exists', () => {
