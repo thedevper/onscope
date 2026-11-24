@@ -221,3 +221,29 @@ test('bypassPermissions: the owner\'s allow at commit also lets the push of the 
   git(s.repo, 'commit', '-q', '-m', 'z');
   assert.equal(hook('git push origin main').hookSpecificOutput?.permissionDecision, 'deny', 'the same value at another line');
 });
+
+// #600: a worker put the deny's question on a second thread it had opened, with more words inside the parentheses
+// ("(scan <id>, replaces <old id>)"), so worker.mjs --pending never listed it and the owner's yes counted for nothing.
+// The deny names the thread the worker is registered on and the exact ending the approval needs.
+test('bypassPermissions: a worker\'s deny names its registered thread and the exact (scan <id>) ending (#600)', () => {
+  const s = sandbox();
+  const data = join(s.env.CLAUDE_CONFIG_DIR, 'onscope');
+  s.stage('config.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  const reason = (workers) => {
+    writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers }));
+    const res = runEntry({ env: s.env, input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd: s.repo, session_id: 's-1', tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command: 'git commit -m x' } }) });
+    return JSON.parse(res.stdout).hookSpecificOutput?.permissionDecisionReason ?? '';
+  };
+  const named = reason([{ name: 'w1', session: 's-1', kind: 'bg', thread: 'thread:example-a' }, { name: 'w2', session: 's-2', kind: 'bg', thread: 'thread:example-b' }]);
+  const id = named.match(/\(scan ([0-9a-f]{8})\)/)?.[1];
+  assert.ok(id, named);
+  assert.match(named, /waiting_on_owner of thread example-a \(map\.mjs thread <domain> example-a --waiting\), the one worker\.mjs --pending reads/);
+  assert.doesNotMatch(named, /example-b/, 'another worker\'s thread is not named');
+  assert.ok(named.includes(`It must end exactly "(scan ${id}) [อนุมัติ | ไม่อนุมัติ]", with no other words inside those parentheses, no [ or ] in your own words`), named);
+  // A registry entry without a usable thread still says which thread, in words, and the exact ending.
+  for (const thread of [undefined, 'thread:../x', 42]) {
+    const text = reason([{ name: 'w1', session: 's-1', kind: 'bg', thread }]);
+    assert.match(text, /waiting_on_owner of the thread you are registered on/, String(thread));
+    assert.match(text, /It must end exactly "\(scan [0-9a-f]{8}\) \[อนุมัติ \| ไม่อนุมัติ\]"/);
+  }
+});

@@ -1088,3 +1088,44 @@ test('a git add of the whole tree joined by && judges the working tree; an add t
   assert.doesNotMatch(after, /has not run yet/, 'an add after the commit gets no note (code review)');
   assert.doesNotMatch(scan('git commit -m x').reason, /has not run yet/, 'no add on the line, no note');
 });
+
+// #594: a deploy line that only names secrets (Cloud Run's --set-secrets list built in a shell variable) stopped a
+// commit when its entry sat right after the opening quote: the quoted-password rule read the list variable's quoted
+// value as a password, and only a value starting with $ was spared. Every entry a reference passes wherever it sits; a
+// literal still stops. The key names and values are built at run time, so this file itself never holds a finding.
+test('a quoted list of secret references passes in any position; a literal entry in it is still a finding (#594)', () => {
+  const at = (line) => findInDiff(diffOf([line], 'deploy/run.sh'));
+  // V is under 16 characters, so the keyed rule cannot catch it on its own: each stop below rests on the list check.
+  const [S, S1, PW, V] = ['SECRET' + 'S', 'SECRE' + 'T', 'DB_PASS' + 'WORD', 'Xk9mQ2' + 'vL7p'];
+  for (const line of [S + '=",DB_TOKEN=$DB_SECRET_NAME:latest"', S + '="DB_TOKEN=$DB_SECRET_NAME:latest"', S + "=',DB_TOKEN=$DB_SECRET_NAME:latest'",
+    S + '=",DB_TOKEN=${DB_SECRET_NAME}:latest"', S + '=",DB_TOKEN=$DB_SECRET_NAME:12"', S + '="$SECRETS,API_TOKEN=$API_TOKEN_SECRET:latest"',
+    S + '="$SECRETS,API_TOKEN=${TOKEN_NAME}:latest"', S + '="$SECRETS,API_TOKEN=$SLACK_SECRET:3"',
+    S + '="API_TOKEN=$A_SECRET:latest,DB_TOKEN=$DB_SECRET_NAME:latest,$SECRETS"', '  export ' + S + '="${SECRETS},DB_TOKEN=$DB_SECRET_NAME:latest" && gcloud run deploy x',
+    PW + '=",DB_PASSWORD=$DB_PASSWORD_SECRET:latest"', 'gcloud run deploy x --set-' + S.toLowerCase() + '="DB_TOKEN=$DB_SECRET_NAME:latest" --region x',
+    "sh -c '" + S + '=",DB_TOKEN=$DB_SECRET_NAME:latest"' + "'"]) {
+    assert.deepEqual(at(line), [], `caught ${line}`);
+  }
+  for (const line of [S + '=",DB_TOKEN=' + V + ':latest"', S + '=",DB_TOKEN=$DB_SECRET_NAME:latest,API_KEY=' + V + '"',
+    S + '="DB_TOKEN=$DB_SECRET_NAME:latestXk9mQ2"', S + '="A_TOKEN=$A_SECRET:1,Xk9m$Q2vL7pR4:1"', S1 + '="hunter2$Xk9mQ:latest"', PW + '="Xk9mQ2vL,$DB_SECRET:latest"', S + '=",' + V + '=$DB_SECRET_NAME:latest"',
+    PW + '=",DB=$A_SECRET:latest" + "hunter2' + V + '"']) {
+    assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
+  }
+});
+
+// #594 (master review): a reference list is spared only when its closing quote ends the value. A literal right after it
+// (an adjacent quote, $, + or a bare word) was stopped on main and must still be, in any file type.
+test('a reference list followed by a literal after its closing quote is still a finding; a quote that ends the value passes (#594)', () => {
+  const [S, PW, L] = ['SECRET' + 'S', 'DB_PASS' + 'WORD', 'Xk9mQ2vL7pR4' + 'zT8wQ3nB'];
+  const R = '",DB_TOKEN=$X_NAME:latest"';
+  for (const file of ['deploy/run.sh', 'deploy/.env', 'deploy/app.yaml', 'deploy/app.json']) {
+    const at = (line) => findInDiff(diffOf([line], file));
+    for (const tail of ["'" + L + "'", L, '"' + L + '"', '$' + L, " or '" + L + "'", ' + ' + L, ' ' + L + 'aB3x', '"" + "' + L + '"']) {
+      assert.deepEqual(at(S + '=' + R + tail), [file + ':1'], `missed ${file}: ${S}=${R}${tail}`);
+    }
+    for (const tail of ['', ' ', ',', ' ;', ' && gcloud run deploy x', ' # the list', ' \\', ' --region x', ' OTHER=1', ')']) {
+      assert.deepEqual(at(S + '=' + R + tail), [], `caught ${file}: ${S}=${R}${tail}`);
+    }
+  }
+  // A value of only commas or blanks holds no reference, so it is read as a value as before.
+  assert.deepEqual(findInDiff(diffOf([PW + '=",,,,,,,,"'], 'deploy/run.sh')), ['deploy/run.sh:1']);
+});

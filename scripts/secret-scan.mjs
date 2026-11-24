@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readStdin } from './lib/io.mjs';
+import { readJson, readStdin } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
 import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
@@ -162,6 +162,17 @@ const sqlExpr = (line, m, sql) => {
   const after = line.slice(m.index + m[0].length);
   return PREFIX(m[2]) && (SQL_SET.test(before) || (sql && SQL_LINE_SET.test(before))) && SQL_JOIN.test(after) && !SQL_LITERAL.test(after) && sqlClosed(line, after);
 };
+// #594: a deploy list that only names secrets, such as Cloud Run's --set-secrets built in a shell variable named for
+// secrets and set to ",DB_TOKEN=$DB_SECRET_NAME:latest": every comma entry is empty, a $VAR or ${VAR} expansion (the list so
+// far), or an env name (upper case, as env names are: a mixed-case random literal there is still a value), =, an
+// expansion and :latest or :<number>; and the closing quote ends the value: after it come only the line's end, a
+// trailing comma, ;, &&, ), a # comment or a backslash-newline, or blanks and then a --flag or another NAME= (an outer
+// sh -c quote may close first). Anything else after the quote (another quote, $, + or ., a bare word) stops it, as on
+// main. (A value that starts with $ is skipped before this by QUOTED's lookahead, as before.)
+const EXPANSION = String.raw`\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)`;
+const SECRET_REF = new RegExp(String.raw`^(?:${EXPANSION}|[A-Z_][A-Z0-9_]*=${EXPANSION}:(?:latest|\d+))?$`);
+const secretRefs = (v) => /[^\s,]/.test(v) && v.split(',').every((e) => SECRET_REF.test(e.trim()));
+const REF_END = /^['"]?(?:\s*(?:,?\s*$|;|&&|\)|#|\\$)|\s+(?:--?[A-Za-z]|[A-Za-z_]\w*=))/;
 const pwValue = (v, test) => !isText(v) && !placeholder(v, true, test) && !(test && LOWER.test(v) && v.length <= 11);
 // A password set to a quoted literal of any length joined by || to more (SET password = 'x' || 'Xk9mQ2vL7pR4zT8w'):
 // a later literal that reads as a password, or a long digit run or mixed token before the host's string closes, is
@@ -189,7 +200,7 @@ const chainHit = (text, test) => {
   return false;
 };
 const joinHit = (line, test) => chainHit(PW_JOINED.exec(line)?.[2], test);
-const pwHit = (line, { test, sql }) => joinHit(line, test) || [...line.matchAll(PW_QUOTED)].some((m) => pwValue(m[2], test) && !sqlExpr(line, m, sql));
+const pwHit = (line, { test, sql }) => joinHit(line, test) || [...line.matchAll(PW_QUOTED)].some((m) => pwValue(m[2], test) && !(secretRefs(m[2]) && REF_END.test(line.slice(m.index + m[0].length))) && !sqlExpr(line, m, sql));
 const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
 const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
 // A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
@@ -242,9 +253,21 @@ function valuesApproved(name, session, keys) {
   const by = new Map(records.flatMap((r) => r.keys.map((k) => [k, r])));
   return keys.every((k) => by.has(k)) ? by.get(keys[0]) : undefined;
 }
-function denyCredentials(more, id) {
+// #600: the thread a worker is registered on (workers.json), the one worker.mjs --pending reads for its questions: a
+// question put on another thread the worker opened is never shown to the owner, so the deny names it.
+function workerThread(sid, name) {
+  try {
+    const w = readJson(join(dataDir(), 'workers.json'))?.workers;
+    const t = (Array.isArray(w) ? w : []).find((x) => x?.session === sid && x.name === name)?.thread;
+    return typeof t === 'string' ? /^thread:([a-z0-9][a-z0-9._-]{0,63})$/i.exec(t)?.[1] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function denyCredentials(more, id, thread) {
+  const on = thread ? `thread ${thread} (map.mjs thread <domain> ${thread} --waiting)` : 'the thread you are registered on (map.mjs thread <domain> <your thread> --waiting)';
   const ask = id
-    ? `(bypassPermissions: denied, since nobody would see a warning. If it is not a secret, ask the owner once: add "[อนุมัติ] <what it is and why it is no secret> (scan ${id}) [อนุมัติ | ไม่อนุมัติ]" to waiting_on_owner (map.mjs --waiting), and when the owner has allowed it in the master (worker.mjs --approve), run the same command again. Your own text never approves it, and the safety switches are the owner's alone: never change them yourself.)`
+    ? `(bypassPermissions: denied, since nobody would see a warning. If it is not a secret, ask the owner once: add "[อนุมัติ] <what it is and why it is no secret> (scan ${id}) [อนุมัติ | ไม่อนุมัติ]" to waiting_on_owner of ${on}, the one worker.mjs --pending reads; a question on any other thread never reaches the owner. It must end exactly "(scan ${id}) [อนุมัติ | ไม่อนุมัติ]", with no other words inside those parentheses, no [ or ] in your own words, and nothing after the choices. When the owner has allowed it in the master (worker.mjs --approve), run the same command again. Your own text never approves it, and the safety switches are the owner's alone: never change them yourself.)`
     : NOBODY;
   const reason = [...credentials, more, ask].filter(Boolean).join('\n');
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
@@ -1213,7 +1236,7 @@ function main(input) {
       } catch {}
       console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through once, approved by the owner in the master at ${approved.at}, id ${approved.id})` }));
     } else if (before) console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: let through, the same lines were approved by the owner in the master at ${before.approvedAt}, id ${before.approval}, at commit)` }));
-    else denyCredentials(undefined, id);
+    else denyCredentials(undefined, id, id && workerThread(input.session_id, name));
   } else if (asks.length && input.permission_mode === 'bypassPermissions') {
     console.log(JSON.stringify({ systemMessage: `${[...warnings, ...asks].join('\n')} (bypassPermissions: not asked)` }));
   } else if (asks.length) {
