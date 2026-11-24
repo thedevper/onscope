@@ -16,6 +16,7 @@ export type Request = {
   worker: string
   createdMs: number
   expiresMs: number
+  deferred?: boolean // #571: its wait ended unanswered; it stays open for a day
 }
 
 export const NONCE = /^[0-9a-f]{32}$/
@@ -59,6 +60,7 @@ export function parseRequest(stem: string, text: string): Request | string {
     worker: str('worker') as string,
     createdMs,
     expiresMs,
+    ...(typeof r.deferred === 'string' ? { deferred: true } : {}),
   }
 }
 

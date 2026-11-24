@@ -114,8 +114,8 @@ const PUSH = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstr
 const unquote = (w) => (/^["']/.test(w) ? w.slice(1, -1) : w);
 // Folder `at` is the worktree or inside it, by real paths: bash's cd and git -C follow a link, so
 // <worktree>/link-to-another-repo is not inside it.
+const real = (d) => { try { return realpathSync.native(d); } catch { return undefined; } };
 function inside(at, worktree) {
-  const real = (d) => { try { return realpathSync.native(d); } catch { return undefined; } };
   const wt = typeof worktree === 'string' && worktree ? real(resolve(worktree)) : undefined;
   const a = at ? real(at) : undefined;
   return Boolean(wt && a && (a === wt || a.startsWith(`${wt}${sep}`)));
@@ -123,14 +123,14 @@ function inside(at, worktree) {
 // The branch a plain push sends and the folder it runs in, from `cwd`, or undefined. Words split by one ASCII space
 // only: bash keeps a tab, two spaces or a non-ASCII space (U+00A0) inside a quoted folder and does not split on a
 // non-ASCII one, so the command is read as bash reads it, never collapsed (a line break runs two commands).
-export function pushOf(command, cwd = '') {
+export function pushOf(command, cwd = '', re = PUSH) {
   let c = command.replace(/^ +| +$/g, '');
   if (/[^\S ]| {2}/.test(c)) return undefined;
   let at = resolve(cwd);
   const cd = CD.exec(c);
   if (cd && !isAbsolute(unquote(cd[1]))) return undefined; // bash looks a relative cd up in CDPATH first
   if (cd) [at, c] = [resolve(at, unquote(cd[1])), cd[2]];
-  const m = PUSH.exec(c);
+  const m = re.exec(c);
   // A .. after a link climbs from the link's target, not from where resolve() puts it.
   if ([cd?.[1], m?.[1]].some((d) => d !== undefined && /(?:^|\/)\.\.(?:\/|$)/.test(unquote(d)))) return undefined;
   return m ? { branch: m.groups.b, cwd: m[1] ? resolve(at, unquote(m[1])) : at } : undefined;
@@ -167,9 +167,9 @@ export async function pushRunsBySwitch(input) {
 // The branch a plain push in the worker's own worktree sends, or undefined: never main, master, HEAD or a ref path
 // (heads/main is main), and git must know it as a local branch there and not as a tag (v1.2.3 pushes a tag), so the
 // name pushes only that branch.
-export function pushedBranch(input, worktree) {
+export function pushedBranch(input, worktree, re = PUSH) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return undefined;
-  const { cwd, branch } = pushOf(String(input.tool_input?.command ?? ''), String(input.cwd ?? '')) ?? {};
+  const { cwd, branch } = pushOf(String(input.tool_input?.command ?? ''), String(input.cwd ?? ''), re) ?? {};
   if (!branch || /^(?:main|master|HEAD)$|^(?:refs|heads|tags|remotes)\//.test(branch)) return undefined;
   if (!inside(cwd, worktree)) return undefined;
   const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
@@ -211,9 +211,115 @@ export function carriedPush(lib, D, name, branch, now = Date.now(), worktree = '
   });
 }
 
+const DENIED = 'Denied by the owner in the onscope master pane. Do not retry; record it in your thread and carry on.';
+// #571: a request no one answered within the hook's limit (600 s, Claude Code's own cap) died there, and the owner's
+// later yes found nothing to apply to. Claude Code's native defer (permissionDecision "defer") is PreToolUse-only and
+// works only in claude -p, and workers are interactive --bg sessions, so the broker keeps the request itself: deferred
+// for a day, its nonce unchanged, pressable in the pane and decided by --approve as before.
+export const DEFER_MS = 24 * 60 * 60 * 1000;
+const deferredText = (id, secs) => `No answer from the owner within ${secs} s, so this call did not run. The request stays open as deferred ${id}: the owner can still allow it in the master pane or the master chat, and then the master tells you to run exactly this same call once more, which passes without a new prompt. Do not ask it again in your thread: note "waiting for approval: deferred ${id}" there (waiting_on_owner) and carry on with other work.`;
+// The input a rerun must repeat: every field but Bash's description and timeout, which Claude picks anew each time.
+const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
+const callOf = (tool, input) => {
+  const { description, timeout, ...rest } = input && typeof input === 'object' ? input : {};
+  return `${tool}\n${canon(tool === 'Bash' ? rest : input)}`;
+};
+// The deferred requests of this worker for this very call (tool, input, folder), oldest first. The owner's allow on one
+// (`allow <nonce>`, as the pane and --approve write it) passes this call at once, once: both files are removed and the
+// carry recorded under the approvals lock, so two reruns cannot both ride on it. A deny on one denies it. One with no
+// decision is removed: this call's own request, queued next, is the one open now.
+async function rerunOf(input, worker, D, queue) {
+  if (!existsSync(queue)) return undefined;
+  const call = callOf(input.tool_name, input.tool_input);
+  const mine = [];
+  for (const f of readdirSync(queue)) {
+    if (!/^\d+-\d+\.json$/.test(f)) continue;
+    let r;
+    try {
+      r = JSON.parse(readText(join(queue, f)));
+    } catch {
+      continue;
+    }
+    if (r?.deferred && Date.parse(r.expires) > Date.now() && r.id === f.slice(0, -5) && r.worker === worker.name && r.cwd === input.cwd && /^[0-9a-f]{32}$/.test(r.nonce) && callOf(r.tool, r.input) === call) mine.push(r);
+  }
+  if (!mine.length) return undefined;
+  try {
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    return withLock(join(D, lib.APPROVALS_FILE), () => {
+      let out;
+      for (const r of mine.sort((a, b) => (a.id < b.id ? -1 : 1))) {
+        const [req, dec] = [join(queue, `${r.id}.json`), join(queue, `${r.id}.decision`)];
+        if (!existsSync(req)) continue; // spent by another rerun meanwhile
+        const text = readText(dec);
+        if (!out && lib.allows(text, r.nonce)) {
+          lib.record(D, {
+            at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine(r),
+            decision: 'allow', by: 'owner', via: 'broker', proof: 'deferred', carried: r.id, session: input.session_id,
+          });
+          out = 'allow';
+        } else if (!out && text) out = 'deny';
+        for (const f of [req, dec]) rmSync(f, { force: true });
+      }
+      return out;
+    });
+  } catch {
+    return undefined; // a library or the lock that fails: this call is queued for the owner, as any other
+  }
+}
+// #573: the master's merge go (worker.mjs --go <worker> <reviewed head>, a `go` line in approvals.jsonl with a nonce)
+// carries one `git push --force-with-lease origin <branch>` of the worker's own branch, from its own worktree, whose tree
+// is the reviewed head's: the squash onto main that the merge rule pushes to the PR branch first. Only the worker's
+// latest go counts, within the hour, once (a later record carries its id). Every other force push asks, as before.
+const LEASE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* --force-with-lease(?: (?:-u|--set-upstream|-q|--quiet))* origin (?<b>(?!-)[\w./-]+)(?::\k<b>)?(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+const treeOf = (dir, rev) => {
+  const r = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 ? r.stdout.trim() : undefined;
+};
+async function goPush(input, worker, D) {
+  const branch = pushedBranch(input, worker.worktree, LEASE);
+  if (!branch) return false;
+  const run = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 5000 });
+  // Its own branch: the one checked out in its worktree. Worktrees share one clone's refs, so another worker's branch
+  // is a local branch here too.
+  const own = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+  if (own.status !== 0 || own.stdout.trim() !== branch) return false;
+  // The push runs in the worktree's own repo, not one made inside it (git init sub), and sends the branch to itself: a
+  // remote.origin.push mapping would send it to another ref (main) with no :<dst> on the line.
+  const top = run(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), LEASE).cwd, 'rev-parse', '--show-toplevel');
+  if (top.status !== 0 || real(top.stdout.trim()) !== real(worker.worktree)) return false;
+  if (run(worker.worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return false;
+  try {
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    return withLock(join(D, lib.APPROVALS_FILE), () => {
+      const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
+      const go = recs.findLast((r) => r.kind === 'go');
+      if (!go || !/^[0-9a-f]{32}$/.test(go.nonce ?? '') || !/^[0-9a-f]{40}$/.test(go.head ?? '') || recs.some((r) => r.carried === go.id)) return false;
+      if (!(Date.now() - Date.parse(go.at) < lib.RELAY_MS)) return false;
+      const tree = treeOf(worker.worktree, `refs/heads/${branch}`);
+      if (!tree || tree !== treeOf(worker.worktree, go.head)) return false;
+      lib.record(D, {
+        at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
+        decision: 'allow', by: 'master', via: 'broker', proof: 'go', carried: go.id, head: go.head, session: input.session_id,
+      });
+      return true;
+    });
+  } catch {
+    return false; // a library or the lock that fails: the owner's prompt, as before
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   if (await pushRunsBySwitch(input)) answer('allow');
+  const queue = join(D, 'queue');
+  // #571: the rerun of a deferred request the owner answered since; an unanswered one is superseded by this request.
+  const back = await rerunOf(input, worker, D, queue);
+  if (back === 'allow') answer('allow');
+  if (back === 'deny') answer('deny', DENIED);
+  // #573: the merge's force push of the worker's own branch, on the master's recorded go.
+  if (await goPush(input, worker, D)) answer('allow');
   const branch = pushedBranch(input, worker.worktree);
   // A carry that fails (a library or the lock) falls through to the owner's prompt, as before #403.
   if (branch) try {
@@ -238,7 +344,6 @@ async function serve(input, worker, D) {
   if (!(timeoutSeconds > 0 && timeoutSeconds <= 600)) throw new Error('broker.json timeoutSeconds must be above 0 and at most 600');
   if (!(pollMs >= 10 && pollMs <= 5000)) throw new Error('broker.json pollMs must be 10 to 5000');
 
-  const queue = join(D, 'queue');
   mkdirSync(queue, { recursive: true, mode: 0o700 });
   chmodSync(queue, 0o700);
   const now = Date.now();
@@ -259,20 +364,28 @@ async function serve(input, worker, D) {
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => (cleanup(), process.exit(1)));
 
   const expires = now + timeoutSeconds * 1000;
-  writeJsonAtomic(requestPath, {
+  const request = {
     id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
     worker: worker.name, created: isoLocal(now), expires: isoLocal(expires),
-  });
+  };
+  // The one writer of the request file: the request, and its deferred rewrite below.
+  const put = (r) => writeJsonAtomic(requestPath, r);
+  put(request);
 
   for (;;) {
     // An empty file may be a pane write still in progress: wait for the next poll.
     const text = readText(decisionPath);
     if (text) {
       if (text === `allow ${nonce}` || text === `allow ${nonce}\n`) answer('allow');
-      answer('deny', 'Denied by the owner in the onscope master pane. Do not retry; record it in your thread and carry on.');
+      answer('deny', DENIED);
     }
     if (Date.now() >= expires) {
-      answer('deny', `No approval within ${timeoutSeconds} s. Record "waiting for approval" with this request in your thread (waiting_on_owner) and carry on with other work.`);
+      // #571: the request stays in the queue, deferred for a day with its nonce, so the owner's later yes (a press in
+      // the pane, or --approve) still applies to it; the rerun of this same call then passes at once (rerunOf).
+      const at = Date.now();
+      put({ ...request, deferred: isoLocal(at), expires: isoLocal(at + DEFER_MS) });
+      cleanup = () => {};
+      answer('deny', deferredText(id, timeoutSeconds));
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }
@@ -301,11 +414,18 @@ async function watch(args) {
     process.stderr.write('usage: broker.mjs --watch [--once [--fresh]] [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
   }
-  const { queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+  const { deferredDecided, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const D = dataDir();
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
-  const openIds = () => new Set(queued(D).map((r) => r.id));
+  // #571: a deferred request the owner answered in the pane wakes no worker by itself: the master tells it (--rerun).
+  const lines = () => [
+    // A plain --watch re-armed every 30 minutes would print a deferred one again each time: it was shown while it
+    // waited, and --pending lists it.
+    ...queued(D).filter((r) => once || !r.deferred).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]),
+    ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`]),
+  ];
+  const openIds = () => new Set(lines().map(([k]) => k));
   const seen = new Set();
   if (once && !fresh) {
     let old;
@@ -318,11 +438,11 @@ async function watch(args) {
   const end = Date.now() + secs * 1000;
   let doneAt = Infinity; // --once: a second after its first request
   while (Date.now() < end && Date.now() < doneAt) {
-    for (const r of queued(D)) {
-      if (seen.has(r.id)) continue;
-      seen.add(r.id);
+    for (const [key, line] of lines()) {
+      if (seen.has(key)) continue;
+      seen.add(key);
       if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
-      process.stdout.write(`${r.worker} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow\n`);
+      process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }

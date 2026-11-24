@@ -36,6 +36,9 @@
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
+//   node worker.mjs --rerun <worker> <id>   tell a worker its deferred request was decided in the pane (#571)
+//   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's one
+//                                       force-with-lease push of its branch at that tree, within the hour
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>]   set the files an existing worker owns or shares
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -58,6 +61,7 @@
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,8 +82,9 @@ import { installedRoot, writeShims } from './shim.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
+import { withLock } from '../../../scripts/lib/lock.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, WAKE_FAILED, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, carriedProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
@@ -301,7 +306,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
     ),
   });
@@ -333,9 +338,9 @@ if (o.sweep || o.deps) {
   }
   process.exit(0);
 }
-// Only --wake, --ask, --approve and --approved take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny and --approved <worker> <id> take one`);
-const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+// Only --wake, --ask, --approve, --approved, --rerun and --go take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --rerun <worker> <id> and --go <worker> <reviewed head> take one`);
+const master = o.trust === undefined && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -534,7 +539,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.ask !== undefined || o.approve !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.ask !== undefined || o.approve !== undefined || o.rerun !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -748,7 +753,7 @@ function pendingList() {
   const reg = readRegistry().workers ?? [];
   const all = queued(D);
   const lines = reg.flatMap((w) => [
-    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (denied by itself at ${hhmm(r.expires)})`),
+    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}, open until ${hhmm(r.expires)}` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`})`),
     ...questionsOf(w).map((q) => `${w.name} ${questionId(q)} question ${q}`),
   ]);
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
@@ -767,15 +772,55 @@ function transcriptOf(sid) {
   }
   return null;
 }
-// Why an id is not open: decided already (its record here), or a request whose wait ended (#294: the broker clears an
-// expired one, so nothing it asked ran and the worker was told), else unknown.
+// Why an id is not open: decided already (its record here), or a request whose wait ended (#571: the broker keeps an
+// unanswered one deferred for a day, so one gone is a day old, or its worker ran it again, which re-asked it), else unknown.
 function goneWhy(name, id) {
   const done = lastDecision(D, name, id);
   if (done) return `${name}'s ${id} was decided already (${done.decision} by ${done.by} at ${done.at}): nothing changed`;
+  const ran = transcriptEntries(join(D, APPROVALS_FILE)).findLast((r) => r?.worker === name && r.carried === id && r.proof === 'deferred');
+  if (ran) return `${name}'s deferred request ${id} ran already: its rerun passed at ${ran.at} on the owner's yes. Nothing changed`;
   const asked = /^\d{13}-\d+$/.test(id) ? Number(id.split('-')[0]) : 0;
   const wait = Number(quiet(() => readJson(join(D, 'broker.json'))?.timeoutSeconds, null) ?? 600) * 1000;
-  if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} expired at ${hhmm(asked + wait)} with no answer recorded here: unless it was pressed in its pane before then, nothing it asked ran. Tell the owner which in one line; the broker told ${name}, which asks again in its thread with the exact command, and the owner's yes to that question here also passes the rerun's request. Run --pending for the ids now`;
+  if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: it was deferred at ${hhmm(asked + wait)}, and since then ${name} ran it again (a new request, its own id) or a day passed. Run --pending for the ids now; nothing it asked ran on this id, unless it was pressed in its pane`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
+}
+// #571: tell a worker the owner's answer to its deferred request is in the queue, so it runs the call again (the broker
+// passes the rerun on the decision file alone) or drops it. A running worker takes the words by SendMessage (exit 3).
+async function tellRerun(name, r, verdict) {
+  const text = rerunText(r, verdict);
+  process.stdout.write(`${name}'s ${r.id} was deferred: telling ${name}: ${text}\n`);
+  try {
+    await wakeWorker(name, [text]);
+  } catch (err) {
+    // The answer stands in the queue either way; one that may have reached the worker is never sent twice.
+    throw new Error(err.mayHaveReached ? err.message : `${err.message}. The answer stands in the queue: tell ${name} later with --rerun ${name} ${r.id}`);
+  }
+}
+// --rerun <worker> <id>: after the watch says the owner answered a deferred request in the pane.
+async function rerun(name, [id, ...more]) {
+  if (!id || more.length || !STEM.test(id)) fail('--rerun takes the worker and the id of its deferred request: --rerun <worker> <id>');
+  const r = quiet(() => readJson(join(D, 'queue', `${id}.json`)), null);
+  if (!r?.deferred || r.worker !== name || !(Date.parse(r.expires) > Date.now())) fail(`${name} has no deferred request ${id} in the queue (ran again already, or a day old): run --pending for the ids now`);
+  const text = decisionOf(D, id);
+  if (!text) fail(`${name}'s deferred request ${id} has no answer yet: it waits in the pane, or for --approve ${name} ${id} on the owner's yes`);
+  await tellRerun(name, r, allows(text, r.nonce) ? 'allow' : 'deny');
+}
+// #573: --go <worker> <reviewed head>: the master's merge go, after its review, as the go line is sent. It records a
+// mark the broker spends on the worker's one `git push --force-with-lease origin <its branch>` whose tree is that
+// head's (the squash onto main, pushed to the PR branch before main), within the hour. Nothing else passes on it.
+function go(name, [rev, ...more]) {
+  if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
+  const w = (readRegistry().workers ?? []).find((x) => x.name === name);
+  if (!w) fail(`no worker named ${name}`);
+  if (!w.worktree || !existsSync(w.worktree)) fail(`${name} has no worktree to read ${rev} in`);
+  const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
+  const head = r.status === 0 ? r.stdout.trim() : '';
+  if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  const nonce = randomBytes(16).toString('hex');
+  const rec = { at: new Date().toISOString(), worker: name, id: `go-${nonce.slice(0, 8)}`, kind: GO, head, nonce, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  recordApproval(D, rec);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> whose tree is that head's passes without a prompt, within the hour. Send ${name} the go line now.\n`);
+  process.exit(0);
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
 // holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a
@@ -847,10 +892,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const reworded = q ? { text: q, choices, since: lastDecision(D, name)?.at, asks, worker } : undefined;
   const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at, reworded }) : null;
   if (pressed && !proof.ok) proof = pressed.ok ? pressed : { ok: false, why: `${proof.why}; nor did the owner press it: ${pressed.why}` };
-  // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299), or
-  // the owner's recorded yes to the question that asked again for this exact command (#294).
-  const command = req?.input?.command;
-  let carried;
+  // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299).
   if (allow && !proof.ok && file) {
     const chosen = choice ?? choices[0];
     const mergeQ = q !== undefined && isMerge(unTagged(q));
@@ -859,13 +901,8 @@ async function approve(name, [id, verdict, choice, ...more]) {
       proof = o.ok ? { ...o, via: 'order' } : { ok: false, why: `${proof.why}; nor is there an earlier order: ${o.why}` };
     } else if (mergeQ) proof.why += `; an earlier merge order passes only a plain merge choice, and "${chosen}" is none`;
   }
-  // The carried yes reads only approvals.jsonl, so it needs no transcript.
-  if (allow && !proof.ok && req) {
-    carried = carriedProof(D, name, command);
-    if (carried) proof = { ok: true, entry: { timestamp: carried.promptAt, promptSource: carried.promptSource }, text: carried.prompt ?? '', via: 'carried' };
-  }
   // The owner's own no about the id (another choice pressed, or a stop or no typed after the press) undoes every yes
-  // older than it: a typed yes, an earlier merge order, a carried yes.
+  // older than it: a typed yes, an earlier merge order.
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
   if (allow && !proof.ok && asksOf(w).some((r) => r.what === q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
@@ -875,18 +912,25 @@ async function approve(name, [id, verdict, choice, ...more]) {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
     by: proof.ok ? 'owner' : 'master', via: 'master', master: sid,
     ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource } : {}),
-    ...(proof.via ? { proof: proof.via } : {}), ...(proof.from ? { from: proof.from } : {}), ...(carried ? { carried: carried.id } : {}),
+    ...(proof.via ? { proof: proof.via } : {}), ...(proof.from ? { from: proof.from } : {}),
   };
   if (req) {
     // As the pane writes it: a temp file linked into place, so the broker never reads a half-written decision and
     // link(2) refuses one already there (the pane's press, another run).
     const target = join(D, 'queue', `${id}.decision`);
     const tmp = join(D, 'queue', `.${id}.${process.pid}-${Date.now().toString(36)}.tmp`);
-    try {
+    // A deferred one under the approvals lock, as the broker's rerun takes it: a rerun that removed it unanswered
+    // meanwhile (its own request is the open one now) leaves no decision behind for nothing.
+    const put = () => {
+      if (req.deferred && !existsSync(join(D, 'queue', `${id}.json`))) throw Object.assign(new Error(goneWhy(name, id)), { gone: true });
       writeFileSync(tmp, allow ? `allow ${req.nonce}` : 'deny', { mode: 0o600 });
       linkSync(tmp, target);
+    };
+    try {
+      if (req.deferred) withLock(join(D, APPROVALS_FILE), put);
+      else put();
     } catch (err) {
-      throw new Error(err.code === 'EEXIST' ? `${id} was decided meanwhile (the pane, or another run): nothing changed` : `could not write the decision: ${err.message}`);
+      throw new Error(err.gone ? err.message : err.code === 'EEXIST' ? `${id} was decided meanwhile (the pane, or another run): nothing changed` : `could not write the decision: ${err.message}`);
     } finally {
       quiet(() => rmSync(tmp, { force: true }));
     }
@@ -895,7 +939,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
     } catch (err) {
       throw new Error(`${id} is ${allow ? 'allowed' : 'denied'} (its decision is written), but ${join(D, APPROVALS_FILE)} could not record it: ${err.message}. Tell the owner in one line`);
     }
-    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} ${name}'s ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}. The broker answers the worker within a second.\n`);
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} ${name}'s ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}.${req.deferred ? '' : ' The broker answers the worker within a second.'}\n`);
+    // #571: no broker waits on a deferred request: the worker is told, and its rerun passes on the decision file.
+    if (req.deferred) await tellRerun(name, req, verdict);
     process.exit(0);
   }
   recordApproval(D, rec);
@@ -1134,6 +1180,8 @@ try {
   if (o.pending) pendingList();
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
+  if (o.rerun !== undefined) await rerun(o.rerun, positionals);
+  if (o.go !== undefined) go(o.go, positionals);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it
     // (owner 2026-11-03). Rewrite each brief from the current template, keeping what the old one said

@@ -284,6 +284,7 @@ const keepParsed = (path: string, e: Listed | undefined, value: unknown) => {
 async function readCards($: EngineInterface, D: string, clones: Map<string, string | undefined>, now: number): Promise<Card[]> {
   const entries = await $.fs.list(`${D}/queue`).catch(() => [])
   const cards: Card[] = []
+  const names = new Set(entries.map(e => e.name))
   for (const e of entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.')).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const stem = e.name.slice(0, -5)
     if (e.kind !== 'file') {
@@ -302,6 +303,10 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
       keepParsed(path, e, (req = parseRequest(stem, text)))
     }
     if (typeof req === 'string') cards.push({ stem, error: `แสดงคำขอไม่ได้: ${req}` })
+    // #571: a deferred request stays queued after its answer until its worker runs that call again; one whose .decision
+    // is listed beside it (answered in the master chat, or pressed before a reload) is no open card, as approve.mjs
+    // queued() reads it. A request still waiting has both only for the moment its broker takes to read and remove them.
+    else if (!decided.has(stem) && req.deferred && names.has(`${stem}.decision`)) continue
     else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`)), expired: req.expiresMs <= now })
   }
   return cards

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, ROOT, run as runScript, tempDir } from './helpers.mjs';
@@ -3445,7 +3445,7 @@ test('--pending lists each worker\'s broker request and [อนุมัติ] 
   const a = approvals(s);
   const res = run(s, ['--pending']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(denied by itself at \d\d:\d\d\)$/m);
+  assert.match(res.stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(its wait ends at \d\d:\d\d, then it stays open as deferred\)$/m);
   assert.match(res.stdout, a.qid);
   assert.doesNotMatch(res.stdout, /which region/);
   assert.equal(res.stdout.trim().split('\n').length, 2);
@@ -3553,6 +3553,97 @@ test('--approve allow on an [อนุมัติ] question wakes the stopped w
   assert.match(ok.stdout, /^APPROVED \{/);
   // Another worker's id, or a deny, is no approval.
   assert.equal(run(s, ['--approved', 'other', id]).code, 1);
+});
+
+// #571: a request whose 600 s wait ended stays in the queue, deferred; no broker waits on it, so the worker is told.
+const defer = (s, a) => writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, deferred: new Date(Date.now() - 60_000).toISOString(), expires: new Date(Date.now() + 86_400_000).toISOString() }));
+test('--approve allow on a deferred request writes the decision and wakes the worker to run that same call again', () => {
+  const s = setup();
+  const a = approvals(s);
+  defer(s, a);
+  assert.match(run(s, ['--pending']).stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(deferred since \d\d:\d\d, open until \d\d:\d\d\)$/m);
+  a.say([a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?'), a.prompt('อนุมัติ')]);
+  listAgents(s, []);
+  const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(a.decision(), `allow ${a.req.nonce}`);
+  assert.doesNotMatch(res.stdout, /within a second/);
+  const wakes = resumes(s);
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0][3], /The owner allowed your deferred request 1763300000000-4242 \(Bash: git push -u origin feat\/refund\)\. Run exactly that same call once more now/);
+  assert.match(wakes[0][3], /never an approval/, 'the words are the master\'s; the decision file is the proof');
+});
+
+test('--rerun tells the worker after a pane press on its deferred request, and refuses one with no answer or not deferred', () => {
+  const s = setup();
+  const a = approvals(s);
+  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /no deferred request 1763300000000-4242/);
+  defer(s, a);
+  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /has no answer yet/);
+  assert.match(run(s, ['--rerun', 'other', a.req.id]).stderr, /other has no deferred request/);
+  writeFileSync(join(s.data, 'queue', `${a.req.id}.decision`), 'deny');
+  listAgents(s, []);
+  const res = run(s, ['--rerun', 'refund', a.req.id]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(resumes(s)[0][3], /The owner said no to your deferred request 1763300000000-4242 .*do not run it/);
+  assert.match(run(s, ['--rerun', 'refund']).stderr, /--rerun takes the worker and the id/);
+  // Past its day it passes no rerun, so nothing is told.
+  writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, deferred: new Date(Date.now() - 90_000_000).toISOString(), expires: new Date(Date.now() - 1000).toISOString() }));
+  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /no deferred request 1763300000000-4242/);
+  // Gone because its rerun ran: --approve says so, not "nothing ran".
+  rmSync(join(s.data, 'queue', `${a.req.id}.json`));
+  rmSync(join(s.data, 'queue', `${a.req.id}.decision`));
+  appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ kind: 'request', worker: 'refund', id: '1763300099999-1', decision: 'allow', by: 'owner', via: 'broker', proof: 'deferred', carried: a.req.id, at: '2026-11-20T10:00:00+07:00' })}\n`);
+  assert.match(run(s, ['--approve', 'refund', a.req.id, 'allow']).stderr, /deferred request 1763300000000-4242 ran already: its rerun passed at 2026-11-20T10:00:00\+07:00/);
+});
+
+// A rerun removes an unanswered deferred request under the approvals lock; --approve links its decision under the same
+// lock, so it never leaves a decision for a request already gone.
+test('--approve on a deferred request waits for the approvals lock and writes nothing when a rerun removed it meanwhile', async () => {
+  const s = setup();
+  const a = approvals(s);
+  defer(s, a);
+  a.say([a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?'), a.prompt('อนุมัติ')]);
+  listAgents(s, []);
+  const lock = join(s.data, 'approvals.jsonl.lock');
+  writeFileSync(lock, `${process.pid} held-by-the-test`);
+  const child = spawn(process.execPath, [WORKER, '--approve', 'refund', a.req.id, 'allow'], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: s.cwd });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const code = new Promise((r) => child.on('exit', r));
+  await new Promise((r) => setTimeout(r, 1500));
+  rmSync(join(s.data, 'queue', `${a.req.id}.json`));
+  rmSync(lock);
+  assert.notEqual(await code, 0);
+  assert.match(err, /1763300000000-4242/);
+  assert.equal(existsSync(join(s.data, 'queue', `${a.req.id}.decision`)), false, 'no decision left behind');
+});
+
+// #573: the master's merge go, a mark the broker spends on one force-with-lease push of the worker's own branch.
+test('--go records a go for the worker at the reviewed head, with a nonce; only in the master, only a commit in its worktree', () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  const res = run(s, ['--go', 'refund', head.slice(0, 10)]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, new RegExp(`^go recorded for refund at ${head.slice(0, 12)} \\(go-[0-9a-f]{8}\\)`));
+  const [g] = a.records();
+  assert.equal(g.kind, 'go');
+  assert.equal(g.head, head);
+  assert.match(g.nonce, /^[0-9a-f]{32}$/);
+  assert.equal(g.id, `go-${g.nonce.slice(0, 8)}`);
+  assert.equal(g.by, 'master');
+  // A go is no decision on any request or question.
+  assert.match(run(s, ['--approved', 'refund', g.id]).stdout, /^NOT APPROVED/);
+  assert.match(run(s, ['--go', 'refund', 'no-such-ref']).stderr, /no-such-ref is no commit in refund's worktree/);
+  assert.match(run(s, ['--go', 'nobody', head]).stderr, /no worker named nobody/);
+  assert.match(run(s, ['--go', 'refund']).stderr, /--go takes the worker and the reviewed head/);
+  assert.match(run(s, ['--go', 'refund', head], { ONSCOPE_MASTER: '' }).stderr, /not an onscope master session/);
+  assert.equal(a.records().length, 1);
 });
 
 test('--approve allow on an adopted or running worker\'s question prints the exact message for SendMessage', () => {
@@ -4132,9 +4223,11 @@ test('--approve allow on a reworded question takes the owner\'s press on its old
   assert.deepEqual(a.records(), []);
   const id = ask('[อนุมัติ] run the  migration on the test database?  [run it | skip]');
   assert.notEqual(id, old);
+  // A merge go the master marked after the press is no decision on this question: it does not make the press older.
+  writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date(Date.now() + 60_000).toISOString(), worker: 'refund', id: 'go-12345678', kind: 'go', head: 'a'.repeat(40), nonce: 'b'.repeat(32), by: 'master', via: 'master' })}\n`);
   const res = run(s, ['--approve', 'refund', id, 'allow', 'run it']);
   assert.equal(res.code, 0, res.stderr);
-  const [r] = a.records();
+  const [r] = a.records().filter((x) => x.kind !== 'go');
   assert.equal(r.id, id);
   assert.equal(r.by, 'owner');
   assert.equal(r.proof, 'reworded');
@@ -4146,7 +4239,7 @@ test('--approve allow on a reworded question takes the owner\'s press on its old
   const again = run(s, ['--approve', 'refund', third, 'allow', 'run it']);
   assert.equal(again.code, 1);
   assert.match(again.stderr, /older than refund's last recorded decision/);
-  assert.equal(a.records().length, 1);
+  assert.equal(a.records().filter((x) => x.kind !== 'go').length, 1);
 });
 
 test('--approve allow on a reworded question never takes a press about another worker (#371)', async () => {
@@ -4486,44 +4579,6 @@ test('an earlier merge order counts only for the worker it names, while the owne
   assert.equal(run(b, ['--approve', 'refund', p.req.id, 'allow']).code, 0);
 });
 
-// The security review of #294's carried yes: it carries only the re-ask's plain yes on the owner's own words, never a
-// question the owner answered with another choice, one an order passed unread, or one that names other commands too.
-test('a carried yes passes only the re-ask the owner said yes to, for its one command', () => {
-  const cmd = 'git push origin feat/refund';
-  for (const [why, question, choice, rows] of [
-    ['the owner picked the other choice', `[อนุมัติ] run \`${cmd}\` again? Its request expired at 10:05 unanswered; nothing ran [not now | run it again]`, 'not now', undefined],
-    ['the question names a second command', `[อนุมัติ] run \`${cmd}\` again, then \`npm publish\`? Its request expired at 10:05 unanswered; nothing ran [run it again | not now]`, undefined, undefined],
-    ['the question is no re-ask', `[อนุมัติ] run \`${cmd}\` again now? [run it again | not now]`, undefined, undefined],
-    ['the re-ask named another command', `[อนุมัติ] run \`git push origin feat/other\` again? Its request expired at 10:05 unanswered; nothing ran [run it again | not now]`, undefined, undefined],
-    ['a merge order passed it unread', `[อนุมัติ] squash-merge PR #3, running \`${cmd}\` again? Its request expired [merge it again | not now]`, undefined, 'order'],
-  ]) {
-    const s = setup();
-    const a = approvals(s, { question });
-    const qid = a.qid.exec(run(s, ['--pending']).stdout)[1];
-    listAgents(s, []);
-    a.say(rows === 'order' ? [a.reply('refund is green.'), a.prompt('merge refund'), peerSays('x')] : [a.reply(`refund: ${question} (${qid})`), a.prompt(choice ? `อนุมัติ ${choice}` : 'ok')]);
-    const yes = run(s, ['--approve', 'refund', qid, 'allow', ...(choice ? [choice] : [])]);
-    assert.equal(yes.code, 0, `${why}: ${yes.stderr}`);
-    const again = { ...a.req, id: `${Date.now()}-4343`, input: { command: cmd } };
-    writeFileSync(join(s.data, 'queue', `${again.id}.json`), JSON.stringify(again));
-    a.say([a.reply('refund pushes now'), peerSays('refund: pushing')]);
-    const res = run(s, ['--approve', 'refund', again.id, 'allow']);
-    assert.equal(res.code, 1, why);
-    assert.equal(a.records().length, 1, why);
-  }
-  // Nor a record the master made, or one over an hour old: only the owner's yes within the hour carries.
-  const reask = `[อนุมัติ] run \`${cmd}\` again? Its request expired at 10:05 unanswered; nothing ran [run it again | not now]`;
-  for (const [why, over] of [['the master decided it', { by: 'master' }], ['over an hour old', { at: new Date(Date.now() - 61 * 60_000).toISOString() }]]) {
-    const s = setup();
-    const a = approvals(s);
-    listAgents(s, []);
-    writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', id: 'a-12345678', kind: 'question', what: reask, decision: 'allow', by: 'owner', via: 'master', ...over })}\n`);
-    writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, input: { command: cmd } }));
-    a.say([a.reply('refund pushes now'), peerSays('refund: pushing')]);
-    assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 1, why);
-  }
-});
-
 test('a refused allow on an accepted suggestion tells the master to have the owner type the yes in full', () => {
   const s = setup();
   const a = approvals(s);
@@ -4533,9 +4588,9 @@ test('a refused allow on an accepted suggestion tells the master to have the own
   assert.match(res.stderr, /accepted suggestion.*type the yes in full/);
 });
 
-// #294: a request the broker let expire is gone with nothing run; the master is told so, and the owner's yes to the
-// worker's question that asks again passes the rerun's request, so no third ask.
-test('--approve on an expired request says it expired and nothing ran; the owner\'s yes to the re-ask passes the rerun', () => {
+// #294, #571: a request gone from the queue ran nothing on its id, and the master is told so. The old re-ask's yes
+// carries nothing any more: an unanswered request stays deferred instead of expiring.
+test('--approve on a request gone from the queue says nothing ran on it; a yes to the old re-ask carries nothing', () => {
   const s = setup();
   const cmd = 'git push origin feat/refund';
   const a = approvals(s, { question: `[อนุมัติ] run \`${cmd}\` again? Its request expired at 10:05 unanswered; nothing ran [run it again | not now]` });
@@ -4543,9 +4598,9 @@ test('--approve on an expired request says it expired and nothing ran; the owner
   a.say([a.reply(`(${a.req.id})`), a.prompt(`อนุมัติ ${a.req.id}`)]);
   const gone = run(s, ['--approve', 'refund', a.req.id, 'allow']);
   assert.equal(gone.code, 1);
-  assert.match(gone.stderr, /1763300000000-4242 expired at \d\d:\d\d with no answer recorded here: unless it was pressed in its pane before then, nothing it asked ran/);
-  assert.match(gone.stderr, /asks again in its thread/);
-  // The owner approves the re-ask in the master chat; the worker reruns the push; its new request passes on that record.
+  // #571: one gone from the queue was deferred, then run again (its own id) or a day old.
+  assert.match(gone.stderr, /1763300000000-4242 is no longer in the queue: it was deferred at \d\d:\d\d, and since then refund ran it again \(a new request, its own id\) or a day passed\. .*nothing it asked ran on this id/);
+  // The old re-ask (#294) passes nothing: the worker's rerun opens a new request, which waits for the owner.
   const qid = a.qid.exec(run(s, ['--pending']).stdout)[1];
   a.say([a.reply(`refund: run \`${cmd}\` again? (${qid})`), a.prompt('ok')]);
   listAgents(s, []);
@@ -4553,19 +4608,8 @@ test('--approve on an expired request says it expired and nothing ran; the owner
   const again = { ...a.req, id: `${Date.now()}-4343`, input: { command: cmd } };
   writeFileSync(join(s.data, 'queue', `${again.id}.json`), JSON.stringify(again));
   a.say([a.reply('refund pushes now'), peerSays('refund: pushing')]);
-  const res = run(s, ['--approve', 'refund', again.id, 'allow']);
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(readFileSync(join(s.data, 'queue', `${again.id}.decision`), 'utf8'), `allow ${again.nonce}`);
-  const r = a.records().at(-1);
-  assert.equal(r.by, 'owner');
-  assert.equal(r.carried, qid);
-  // Once only, and only for the command the question named.
-  const third = { ...again, id: `${Date.now() + 1}-4444` };
-  writeFileSync(join(s.data, 'queue', `${third.id}.json`), JSON.stringify(third));
-  assert.equal(run(s, ['--approve', 'refund', third.id, 'allow']).code, 1);
-  const other = { ...again, id: `${Date.now() + 2}-4545`, input: { command: 'git push origin main' } };
-  writeFileSync(join(s.data, 'queue', `${other.id}.json`), JSON.stringify(other));
-  assert.equal(run(s, ['--approve', 'refund', other.id, 'allow']).code, 1);
+  assert.equal(run(s, ['--approve', 'refund', again.id, 'allow']).code, 1);
+  assert.ok(!existsSync(join(s.data, 'queue', `${again.id}.decision`)));
 });
 
 // The owner's 2026-11-16 words: a worker never sends the owner to its own session to approve, and the master relays

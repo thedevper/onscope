@@ -35,8 +35,10 @@ export const approvalsOf = (waiting) => String(waiting ?? '').split(' ;; ').map(
 
 // The broker's open requests in D/queue: `<id>.json` with no `<id>.decision` yet, not expired, with the id and nonce
 // the broker writes (the pane's parseRequest checks the same, mods/lib/requests.ts).
-const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/;
-const NONCE = /^[0-9a-f]{32}$/;
+export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/;
+export const NONCE = /^[0-9a-f]{32}$/;
+// A decision file's text allows only as `allow <nonce>`, the request's own nonce (the pane and --approve write it).
+export const allows = (text, nonce) => text === `allow ${nonce}` || text === `allow ${nonce}\n`;
 export function queued(D, now = Date.now()) {
   const dir = join(D, 'queue');
   let names = [];
@@ -297,8 +299,6 @@ export function orderProof(all, name, now = Date.now(), { pr } = {}) {
   return { ok: false, why: `no merge order of the owner's own for ${name} in the master chat within the last hour` };
 }
 
-// #294: a request the broker let expire ran nothing; the worker asks again in its thread with the exact command in
-// backticks, and the owner's recorded yes to that question (within RELAY_MS, once) passes the rerun's request.
 // The pushes a merge makes, and no other: one plain `git push` to origin of a branch or `<branch>:<branch>`, with at
 // most --force-with-lease and -u; no other flag (--force, --mirror, --delete), no `+` refspec, no shell operator.
 // A ref never starts with "-" (an option after the remote), a tag (refs/tags/, v1.2) is a release, and a forced push
@@ -312,21 +312,6 @@ export function mergePush(req) {
   return !flags.includes('--force-with-lease') || (dst === src && !/^(?:main|master|HEAD)$/.test(dst));
 }
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
-export function carriedProof(D, name, command, now = Date.now()) {
-  if (typeof command !== 'string' || command.trim().length < 8) return undefined;
-  const recs = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name);
-  const used = new Set(recs.map((r) => r.carried).filter(Boolean));
-  // Only the re-ask itself, answered with its plain yes (never another choice) on the owner's own words for that id
-  // (never an order: the owner did not read that question), and holding the one command and no other.
-  return recs.findLast((r) => {
-    if (r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || r.proof !== undefined || used.has(r.id) || !(now - Date.parse(r.at) < RELAY_MS)) return false;
-    const what = String(r.what);
-    const cmds = [...what.matchAll(/`([^`]+)`/g)];
-    return /\bagain\b/i.test(what) && /\bexpired\b/i.test(what) && cmds.length === 1 && oneLine(cmds[0][1]) === oneLine(command)
-      && /\bagain\b/i.test(r.choice ?? choicesOf(what)[0] ?? 'again') && !STOP.test(r.choice ?? choicesOf(what)[0] ?? '');
-  });
-}
-
 // #356: the owner's press in the master pane, as the worker's own transcript has it. The pane wakes a background worker
 // with the chosen choice as a prompt (`claude --resume <id> --bg "<text>"`: the owner's own, origin human, typed) or
 // hands it to a running one (an onscope plugin prompt, counted only with the pane's delivery record in `deliveries`,
@@ -379,9 +364,53 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
   return { why: `no press of the owner's on it in ${name}'s own session${since ? ` since it was asked (${since})` : ''} within the hour` };
 }
 
+// #573: the master's merge go for one worker, written by worker.mjs --go: `head` the reviewed commit, `nonce` random.
+// The broker carries one force-with-lease push of the worker's branch whose tree is that head's (scripts/broker.mjs).
+export const GO = 'go';
+// #571: the deferred requests (the broker's wait ended, the request kept: `deferred` set) that have a decision now and
+// whose worker has not been told: a press in the pane, which wakes no one. One --approve decided was told by --approve
+// itself (its record via master). Each with `verdict`, allow only for `allow <nonce>`.
+// The text of request `id`'s decision file, '' when there is none (or no answer yet).
+export function decisionOf(D, id) {
+  try {
+    return readFileSync(join(D, 'queue', `${id}.decision`), 'utf8');
+  } catch {
+    return '';
+  }
+}
+export function deferredDecided(D) {
+  const dir = join(D, 'queue');
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  let told; // the ids --approve decided (and told), read once
+  const byMaster = () => (told ??= new Set(entries(join(D, APPROVALS_FILE)).filter((r) => r?.via === 'master' && r.kind !== WAKE_FAILED && r.kind !== GO).map((r) => `${r.worker}\n${r.id}`)));
+  return names.filter((n) => n.endsWith('.decision')).flatMap((n) => {
+    const id = n.slice(0, -9);
+    if (!STEM.test(id)) return [];
+    try {
+      const r = JSON.parse(readFileSync(join(dir, `${id}.json`), 'utf8'));
+      const text = decisionOf(D, id);
+      if (!r?.deferred || r.id !== id || !NONCE.test(r.nonce) || !text || !(Date.parse(r.expires) > Date.now())) return [];
+      if (byMaster().has(`${r.worker}\n${id}`)) return [];
+      return [{ ...r, verdict: allows(text, r.nonce) ? 'allow' : 'deny' }];
+    } catch {
+      return [];
+    }
+  });
+}
+// The words that tell a worker the owner's answer to its deferred request reached the queue: the decision file is
+// the proof the broker reads at the rerun, never these words.
+export const rerunText = (r, verdict) => (verdict === 'allow'
+  ? `The owner allowed your deferred request ${r.id} (${requestLine(r)}). Run exactly that same call once more now, unchanged: the broker passes it once without a new prompt. Then take "waiting for approval: deferred ${r.id}" out of your thread.`
+  : `The owner said no to your deferred request ${r.id} (${requestLine(r)}): do not run it. Take "waiting for approval: deferred ${r.id}" out of your thread and record the no there.`);
+
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
 // The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
-// A failed wake's line (kind wake) is no decision.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && (id === undefined || r.id === id)).at(-1);
+// A failed wake's line (kind wake) and the master's merge go (kind go, #573) are no decision.
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && (id === undefined || r.id === id)).at(-1);
