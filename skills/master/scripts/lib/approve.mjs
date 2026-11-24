@@ -75,10 +75,14 @@ export const requestLine = (r) => {
 const isPrompt = (e) => e?.type === 'user' && !isResult(e) && !(e.isMeta === true && e.origin == null) && e.origin?.kind !== 'task-notification';
 // Approval-shaped: a yes, or one of these, once every id, the worker's name and the choice are taken out.
 const APPROVE_WORDS = new Set(['อนุมัติ', 'อนุมัติเลย', 'อนุมัติทั้งหมด', 'อนุญาต', 'approve', 'approved', 'approve all', 'allow', 'ทั้งหมด', 'all']);
+const ANY_ID = /\b(?:[0-9]{1,16}-[0-9]{1,10}|a-[0-9a-f]{8})\b/g;
 const approves = (text, drop) => {
   let t = String(text);
   for (const d of drop.filter((x) => String(x).length >= 3)) t = t.split(d).join(' ');
-  t = t.replace(/\b(?:[0-9]{1,16}-[0-9]{1,10}|a-[0-9a-f]{8})\b/g, ' ').replace(/[\s,]+/g, ' '); // any id, decided or not
+  t = t.replace(ANY_ID, ' ').replace(/[\s,]+/g, ' '); // any id, decided or not
+  // #601: "อนุมัติ <id> อนุมัติ <id>" leaves the same word once per id: one word said again and again is that word.
+  const words = [...new Set(t.split(' ').map(plainAnswer).filter(Boolean))];
+  if (words.length === 1) t = words[0];
   return isYes(t) || APPROVE_WORDS.has(plainAnswer(t));
 };
 
@@ -100,10 +104,13 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (!(now - Date.parse(e.timestamp) < WINDOW_MS)) return { ok: false, why: 'the owner\'s latest prompt is older than 15 minutes' };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
   if (!approves(text, [name, ...(choice === undefined ? [] : [choice])])) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes` };
-  if (text.includes(id)) return { ok: true, entry: e, text };
+  if (holdsWord(text, id)) return { ok: true, entry: e, text }; // whole: a longer id that holds it is another id
+  // Any id the prompt names, waiting or not (decided, mistyped): a yes that names ids but not this one is not its yes.
+  const named = text.match(ANY_ID) ?? [];
+  if (named.length) return { ok: false, why: `the owner's yes names ${named.join(', ')}, not ${id}` };
   const reply = lastReplyBefore(all, at);
   const also = others.filter((x) => reply.includes(x));
-  if (reply.includes(id) && !also.length) return { ok: true, entry: e, text };
+  if (holdsWord(reply, id) && !also.length) return { ok: true, entry: e, text };
   if (also.length) return { ok: false, why: `the master's reply showed ${id} with ${also.join(', ')}, and the owner's yes names none: ask again with the id, or have the owner name it` };
   return { ok: false, why: `neither the owner's latest prompt nor the master's reply just before it shows ${id}` };
 }
