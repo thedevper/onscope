@@ -18,8 +18,10 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
 import { dataDir, settingsPath } from './lib/paths.mjs';
+import { quote } from './lib/quote.mjs';
 import { isoLocal } from './lib/time.mjs';
 
 let cleanup = () => {};
@@ -397,7 +399,7 @@ async function serve(input, worker, D) {
 // reads the queue. It stops after --for seconds, saying so. The default, 1790, ends just inside Monitor's longest
 // timeout_ms (1800000; its default is 5 minutes, #489), so this `watch stopped` line ends the stream, not Monitor's kill.
 // #545: no start line. Each stdout line wakes the master, and a start line at each re-arm cost a turn and a reply with
-// nothing for the owner; only requests and the stop line (the master's cue to re-arm) are printed.
+// nothing for the owner; only requests and the stop line (the master's cue to re-arm; a plain watch's names the --once to start instead, #584) are printed.
 // #550: `--watch --once` is for Bash run_in_background, which has no 30-minute cap: it waits up to --for seconds
 // (default a day) for a request this master has not been shown, prints it (with any others within a second) and
 // exits, so the master wakes once per request, not every 30 minutes. A re-armed --once skips the ids an earlier --once
@@ -419,11 +421,11 @@ async function watch(args) {
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
   // #571: a deferred request the owner answered in the pane wakes no worker by itself: the master tells it (--rerun).
+  // [key, line, held]: a plain --watch re-armed every 30 minutes would print a deferred one again each time (it was
+  // shown while it waited, and --pending lists it), so it marks it seen without printing it.
   const lines = () => [
-    // A plain --watch re-armed every 30 minutes would print a deferred one again each time: it was shown while it
-    // waited, and --pending lists it.
-    ...queued(D).filter((r) => once || !r.deferred).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]),
-    ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`]),
+    ...queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`, !once && !!r.deferred]),
+    ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`, false]),
   ];
   const openIds = () => new Set(lines().map(([k]) => k));
   const seen = new Set();
@@ -438,24 +440,27 @@ async function watch(args) {
   const end = Date.now() + secs * 1000;
   let doneAt = Infinity; // --once: a second after its first request
   while (Date.now() < end && Date.now() < doneAt) {
-    for (const [key, line] of lines()) {
+    for (const [key, line, held] of lines()) {
       if (seen.has(key)) continue;
       seen.add(key);
+      if (held) continue;
       if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
       process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }
-  if (once) {
-    try {
-      const open = openIds();
-      writeJsonAtomic(seenFile, [...seen].filter((id) => open.has(id)));
-    } catch (err) {
-      process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
-    }
+  // #584: a plain watch saves its seen ids too (shown, or held back), so the --once its stop line hands over does not ping
+  // the owner again; only ids a pass saw, so a request queued after the last pass is still new to that --once.
+  try {
+    const open = openIds();
+    writeJsonAtomic(seenFile, [...seen].filter((id) => open.has(id)));
+  } catch (err) {
+    process.stderr.write(`onscope broker: could not save ${seenFile} (${err.message}); the next --once may show these again\n`);
   }
-  // A --once that printed a request ends there; the stop line is only for a watch that saw none.
-  if (doneAt === Infinity) process.stdout.write(`onscope broker: watch stopped after ${secs} s; start it again to keep watching\n`);
+  // A --once that printed a request ends there; the stop line is only for a watch that saw none. #584: the plain watch's
+  // stop line moves a master still on the Monitor form to --once.
+  const again = once ? 'start it again to keep watching' : `start \`node ${quote(fileURLToPath(import.meta.url))} --watch --once\` with the Bash tool and run_in_background: true in its place (no 30-minute restarts; Monitor only where a background Bash cannot run)`;
+  if (doneAt === Infinity) process.stdout.write(`onscope broker: watch stopped after ${secs} s; ${again}\n`);
   process.exit(0);
 }
 if (process.argv[2] === '--watch') await watch(process.argv.slice(2));

@@ -311,10 +311,10 @@ test('--watch --once marks a deferred request, and names --rerun once for one th
   const open = await run(['--watch', '--once', '--fresh', '--for', '5'], s.env).done;
   assert.match(open.stdout, new RegExp(`^worker-1 ${id} request Bash: npm publish \\(deferred since \\d\\d:\\d\\d: its worker carries on, and on a yes runs it again\\): show it`));
   // A plain --watch, re-armed every 30 minutes, does not print an unanswered deferred one each time; an answered one it does.
-  assert.equal((await run(['--watch', '--for', '1'], s.env).done).stdout, 'onscope broker: watch stopped after 1 s; start it again to keep watching\n');
+  assert.equal((await run(['--watch', '--for', '1'], s.env).done).stdout, MOVE);
   writeFileSync(join(s.queue, `${id}.decision`), `allow ${nonce}`);
   assert.match((await run(['--watch', '--for', '1'], s.env).done).stdout, new RegExp(`^worker-1 ${id} deferred request Bash: npm publish was allowed in the pane`));
-  const o = await run(['--watch', '--once', '--for', '5'], s.env).done;
+  const o = await run(['--watch', '--once', '--fresh', '--for', '5'], s.env).done; // the plain watch above saved it as shown (#584)
   assert.equal(o.stdout, `worker-1 ${id} deferred request Bash: npm publish was allowed in the pane: tell worker-1 now with worker.mjs --rerun worker-1 ${id}\n`, o.stderr);
   assert.match((await run(['--watch', '--once', '--for', '1'], s.env).done).stdout, /^onscope broker: watch stopped/, 'once only');
   // One decided through --approve was told by the master already: the watch never names --rerun for it.
@@ -326,12 +326,54 @@ test('--watch --once marks a deferred request, and names --rerun once for one th
   assert.doesNotMatch(told.stdout, new RegExp(id2), told.stdout);
 });
 
+// #584: a master on the Monitor form (one started before 0.4.10) re-armed it every 30 minutes for days while every
+// worker waited on the owner, since the stop line only said to start it again. The plain watch's stop line names the
+// background --once form, the one text such a master reads at each wake; --once's own stop line still says re-arm it.
+const MOVE = `onscope broker: watch stopped after 1 s; start \`node '${BROKER}' --watch --once\` with the Bash tool and run_in_background: true in its place (no 30-minute restarts; Monitor only where a background Bash cannot run)\n`;
 test('--watch ends by itself after --for seconds, saying so', async () => {
   const s = setup();
   const o = await run(['--watch', '--for', '1'], s.env).done;
   assert.equal(o.code, 0, o.stderr);
-  assert.equal(o.stdout, 'onscope broker: watch stopped after 1 s; start it again to keep watching\n', 'the stop line alone (#545)');
+  assert.equal(o.stdout, MOVE, 'the stop line alone (#545), naming the --once form (#584)');
+  // It names the broker that ran, not CLAUDE_PLUGIN_ROOT, which a Bash call may carry from another plugin or version.
+  assert.equal((await run(['--watch', '--for', '1'], { ...s.env, CLAUDE_PLUGIN_ROOT: '/elsewhere/onscope/0.0.1' }).done).stdout, MOVE);
+  assert.equal((await run(['--watch', '--once', '--for', '1'], s.env).done).stdout, 'onscope broker: watch stopped after 1 s; start it again to keep watching\n');
   assert.notEqual((await run(['--watch', '--for', '0'], s.env).done).code, 0);
+});
+
+test('the first --once after a plain --watch shows no request that watch showed or held back (#584)', async () => {
+  const s = setup();
+  mkdirSync(s.queue, { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const base = { nonce: 'd'.repeat(32), tool: 'Bash', cwd: '/x', session: 's', worker: 'worker-1', created: new Date(now - 60_000).toISOString() };
+  const a = `${now - 60_000}-81`;
+  const b = `${now - 700_000}-82`;
+  writeFileSync(join(s.queue, `${a}.json`), JSON.stringify({ ...base, id: a, input: { command: 'npm run lint' }, expires: new Date(now + 500_000).toISOString() }));
+  writeFileSync(join(s.queue, `${b}.json`), JSON.stringify({ ...base, id: b, input: { command: 'npm publish' }, deferred: new Date(now - 100_000).toISOString(), expires: new Date(now + 86_000_000).toISOString() }));
+  const plain = await run(['--watch', '--for', '1'], s.env).done;
+  assert.match(plain.stdout, new RegExp(`^worker-1 ${a} request Bash: npm run lint`), plain.stderr);
+  assert.equal((await run(['--watch', '--once', '--for', '1'], s.env).done).stdout, 'onscope broker: watch stopped after 1 s; start it again to keep watching\n', 'no second ping to the owner at the switch');
+  const c = `${now - 1000}-83`;
+  writeFileSync(join(s.queue, `${c}.json`), JSON.stringify({ ...base, id: c, input: { command: 'npm run build' }, expires: new Date(now + 500_000).toISOString() }));
+  assert.match((await run(['--watch', '--once', '--for', '5'], s.env).done).stdout, new RegExp(`^worker-1 ${c} request Bash: npm run build[^\\n]*\\n$`), 'a new one still wakes it');
+});
+test('a request queued after a plain --watch\'s last pass is not saved as seen: the next --once shows it (#584)', async () => {
+  const s = setup();
+  mkdirSync(s.queue, { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const base = { nonce: 'e'.repeat(32), tool: 'Bash', cwd: '/x', session: 's', worker: 'worker-1', created: new Date(now - 60_000).toISOString(), expires: new Date(now + 500_000).toISOString() };
+  const a = `${now - 60_000}-84`;
+  writeFileSync(join(s.queue, `${a}.json`), JSON.stringify({ ...base, id: a, input: { command: 'npm run lint' } }));
+  const w = run(['--watch', '--for', '1'], s.env);
+  await waitFor(() => w.out().includes(a));
+  // Hold the watch past its end, so its first pass was its last; then queue c, which it never printed.
+  w.child.kill('SIGSTOP');
+  await new Promise((r) => setTimeout(r, 1500));
+  const c = `${now - 1000}-85`;
+  writeFileSync(join(s.queue, `${c}.json`), JSON.stringify({ ...base, id: c, input: { command: 'npm run build' } }));
+  w.child.kill('SIGCONT');
+  assert.doesNotMatch((await w.done).stdout, new RegExp(c));
+  assert.match((await run(['--watch', '--once', '--for', '5'], s.env).done).stdout, new RegExp(`^worker-1 ${c} request Bash: npm run build[^\\n]*\\n$`), 'the owner still hears of c');
 });
 
 // #561: a worker's settings ask before every git push, so the broker gets every push's request. A line whose pushes
