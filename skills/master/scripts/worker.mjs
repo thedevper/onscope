@@ -92,11 +92,40 @@ import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allo
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, roleBrief } from './lib/role.mjs';
+import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
 
 const fail = (msg) => {
   process.stderr.write(`onscope worker: ${msg}\n`);
   process.exit(1);
 };
+// #602: a brief is a plain file the worker reads into its transcript, so it never holds a live token. A master that
+// wrote a gh hint through a double-quoted shell string handed over `t="<the token>" && GH_TOKEN="" gh …`: the shell
+// ran $(gh auth token …) and emptied $t. A hint emptied that way runs as no account, so it is refused as well: an empty
+// value (nothing, "" or '') ended by a blank, ;, &, |, ) or the line's end, whatever comes next (an export, a command on
+// the next line, any command word). Prose that names the variable without its = passes.
+const EXPANDED_GH_HINT = /(?<![A-Za-z0-9_])(?:GH|GITHUB)_TOKEN=(?:""|'')?(?=[ \t;&|)]|$)/m;
+// A key = value shape whose value is a $VAR, ${VAR} or $(…) reference or a plain number holds no token
+// (NPM_TOKEN=$NPM_TOKEN npm publish, max_tokens=200000). Read only right after the key's first = or :, so a later
+// :2024 or =$X inside a real value exempts nothing; a number is short, so an all-digit secret is still one.
+const NO_SECRET_VALUE = /^[^=:]*[=:]\s*["']?(?:\$[{(A-Za-z_]|\d{1,9}["']?$)/;
+// What a match is called, from its first characters only: never the value.
+const SHAPE_NAMES = [
+  [/^github_pat_/, 'a GitHub fine-grained token (github_pat_…)'],
+  [/^gh[pousr]_/, 'a GitHub token (ghp_, gho_, ghu_, ghs_ or ghr_…)'],
+  [/^AKIA/, 'an AWS access key id (AKIA…)'],
+  [/^xox/, 'a Slack token (xox…)'],
+  [/^(?:sk|rk|pk)_(?:live|test)_/, 'a Stripe key (sk_/rk_/pk_live_ or _test_…)'],
+  [/^sk-/, 'a secret API key (sk-…)'],
+  [/^eyJ/, 'a JWT (eyJ…)'],
+  [/^-----BEGIN/, 'a PEM private key'],
+  [/^Bearer/i, 'a bearer token'],
+  [/^https:\/\/hooks\.slack\.com\//, 'a Slack webhook URL'],
+  [/^[a-z][a-z0-9+.-]*:\/\//i, 'a URL with user:password@'],
+];
+// What a master does about text it passed on a command line.
+const PASS_QUOTED = `Pass that text in single quotes ('…'), or write it with the Write tool, so the shell keeps $(...) and $t literal, e.g. 't="$(gh auth token -u <account>)" && GH_TOKEN="$t" gh …'; a real token there goes out of the text, and one that reached a brief is rotated by its owner`;
+// The option each fill field comes from, for the refusal; a field not listed is named by its key.
+const FIELD_OPTS = { destination: '--destination', check: '--check', outOfScope: '--out-of-scope', owns: '--owns', shares: '--shares', domain: '--domain', thread: '--thread', branch: 'the branch', repo: '--repo', where: 'the Where part', role: 'the role part', brief: 'existing brief' };
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 mkdirSync(dataDir(), { recursive: true });
 const D = realpathSync.native(dataDir());
@@ -1252,6 +1281,7 @@ try {
     if (!ws.length) fail(`no worker named ${o.rebrief}`);
     const template = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
     const { of, blind, running } = await liveOf(all);
+    let refused = false;
     for (const w of ws) {
       const file = w.brief || join(D, 'briefs', `${w.name}.md`);
       const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
@@ -1279,6 +1309,13 @@ try {
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
         branch: field(/Work on branch (\S+?)[,. ]/) ?? 'your current branch',
       };
+      // Refused alone: the other workers' briefs are still rewritten, and the run exits 1 at the end.
+      const secret = briefSecret(fill, w.name, rebriefHow(w, file));
+      if (secret) {
+        process.stderr.write(`onscope worker: ${secret}.\n`);
+        refused = true;
+        continue;
+      }
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       writeFileSync(file, render(template, fill), { mode: 0o600 });
       const s = of(w);
@@ -1286,7 +1323,7 @@ try {
         ? `${w.name}: brief rewritten.${roleNote} Send with SendMessage to "${sendTo(s, running)}": Your onscope brief changed. Read ${file} again and follow it from now on; your work and destination stay as they are.\n`
         : `${w.name}: brief rewritten;${roleNote} no live session${blind}, it reads the new one when it resumes.\n`);
     }
-    process.exit(0);
+    process.exit(refused ? 1 : 0);
   }
   if (o.rethread) {
     // A worker started on a thread another worker holds (2026-11-05): it moves to its own, in the registry
@@ -1299,16 +1336,20 @@ try {
     if (was === thread) fail(`${w.name} is on ${thread} already`);
     const h = holderOf(thread, w.name);
     if (h) fail(held(thread, h, moveWay(thread, w.name)));
+    const file = w.brief || join(D, 'briefs', `${w.name}.md`);
+    const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    // Only the thread id changes: a brief may say more on that line (a parent thread to read too).
+    const brief = w.thread ? old.replace(`**Thread:** ${w.thread}`, () => `**Thread:** ${thread}`) : old;
+    // The brief's other text is the old one's: one that holds a token is not written again (#602), and the worker
+    // stays on its thread, so the same --rethread runs once the token is out.
+    const secret = brief !== old && briefSecret({ thread, brief }, w.name, `Nothing moved: take the token out of ${file} by hand, then --rethread ${w.name} again. A real token there is rotated by its owner`);
+    if (secret) fail(secret);
     updateRegistry((ws) => {
       const again = holderOf(thread, w.name, ws); // under the lock, as a start checks again
       if (again) throw new Error(held(thread, again, moveWay(thread, w.name)));
       if (!ws.some((x) => x.name === w.name)) throw new Error(`no worker named ${w.name}`);
       return ws.map((x) => (x.name === w.name ? { ...x, thread } : x));
     });
-    const file = w.brief || join(D, 'briefs', `${w.name}.md`);
-    const old = existsSync(file) ? readFileSync(file, 'utf8') : '';
-    // Only the thread id changes: a brief may say more on that line (a parent thread to read too).
-    const brief = w.thread ? old.replace(`**Thread:** ${w.thread}`, () => `**Thread:** ${thread}`) : old;
     if (brief !== old) writeFileSync(file, brief, { mode: 0o600 });
     const { of, blind, running } = await liveOf(readRegistry().workers ?? []);
     const s = of(w);
@@ -1639,12 +1680,57 @@ function heldFor(kind) {
   return kind === 'adopted' ? "you have no hook: the sender check under **Where** alone says which message is your master's" : 'your peer-guard hook should hold it';
 }
 
-// Worker o.name's brief from brief.md, working in `where`: one fill for a new worker and an adopted one.
-function briefFor(where, kind) {
+function shapeOf(text) {
+  // Per line, as redact.mjs clean() reads a note: a whole text lets a key = value shape's \s* cross a line break.
+  // A token is named before an emptied hint, which is read on the whole text (it may run on past a backslash-newline).
+  for (const line of text.split('\n')) {
+    for (const [i, r] of CREDENTIAL_SHAPES.entries()) {
+      // Every match on the line: a reference first (TOKEN=$TOKEN) does not hide a real value after it.
+      const m = [...line.matchAll(new RegExp(r.source, `${r.flags}g`))].find((h) => !NO_SECRET_VALUE.test(h[0]));
+      if (!m) continue;
+      const named = SHAPE_NAMES.find(([s]) => s.test(m[0]))?.[1];
+      // A key = value shape: its key's whole name (GITHUB_TOKEN, api_key) says what it is and is no secret.
+      const key = /[A-Za-z0-9_-]*$/.exec(line.slice(0, m.index))[0] + (/^[A-Za-z0-9_-]{0,40}(?=["']?\s*[:=])/.exec(m[0])?.[0] ?? '');
+      return `${named || (/^[A-Za-z_]/.test(key) ? `a credential after ${key}` : 'a credential')} (scripts/lib/redact.mjs CREDENTIAL_SHAPES[${i}])`;
+    }
+  }
+  return EXPANDED_GH_HINT.test(text) ? 'an emptied gh token (GH_TOKEN or GITHUB_TOKEN set to nothing)' : null;
+}
+// Why a brief from `fill` must not be written, or null: the first field holding a credential shape or an expanded gh hint,
+// with the field and the shape named and never the value, then `how` it is fixed (a function of the field, or a text).
+function briefSecret(fill, who = o.name, how = PASS_QUOTED) {
+  for (const [k, v] of Object.entries(fill)) {
+    const shape = typeof v === 'string' && shapeOf(v);
+    if (shape) return `${who}'s brief not written: its ${FIELD_OPTS[k] ?? k} text holds ${shape}. A brief never holds a live token (#602). ${typeof how === 'function' ? how(k) : how}`;
+  }
+  return null;
+}
+// Where --rebrief reads each field, so its refusal says what to take the token out of.
+function rebriefHow(w, file) {
+  return (k) => {
+    const fix = ['destination', 'domain', 'where', 'branch'].includes(k)
+      ? `it comes from the old brief ${file}: take the token out of it by hand`
+      : ['owns', 'shares'].includes(k)
+        ? `it comes from ${w.name}'s workers.json entry: set it again with --scope ${w.name}`
+        : k === 'role'
+          ? `it comes from ${w.name}'s role plugin: take the token out of that role`
+          : `it comes from ${w.name}'s entry in ${join(D, 'workers.json')}: take the token out of it by hand`;
+    return `Its old brief is left as it is; ${fix}, then --rebrief ${w.name} again. A real token there is rotated by its owner`;
+  };
+}
+
+// Worker o.name's brief from brief.md, working in `where`: one fill for a new worker and an adopted one. A later call,
+// once the name is reserved, passes `refuse` so its cleanup runs before the refusal. That later call differs from the
+// first only in the peer names, read again under the reservation: it refuses only when a worker whose name holds a
+// shape (a name such as sk- and 20 more letters) registered in this repo between the two calls. No test reaches that
+// window; the cleanup is kept so such a race leaves no reservation behind.
+function briefFor(where, kind, refuse = fail) {
   const held = heldFor(kind);
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo);
   const fill = { held, name: o.name, master: MASTER_NAME, approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const secret = briefSecret(fill);
+  if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
 }
 
@@ -1907,7 +1993,7 @@ async function adopt(s) {
   // A Node repo's node_modules, cloned from the main clone (#476); a clone that cannot be made is said, never a stop.
   const deps = existsSync(join(repo, 'node_modules')) ? depsText(quiet(() => cloneDeps(tree), { skip: 'the clone failed' })) : '';
   try {
-    ({ peers, brief, fitted } = briefFor(adoptIn, 'adopted')); // peers again, now the name is reserved (as a start)
+    ({ peers, brief, fitted } = briefFor(adoptIn, 'adopted', (m) => { throw new Error(m); })); // peers again, now the name is reserved (as a start)
     mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
     writeFileSync(briefFile, brief, { mode: 0o600 });
   } catch (err) {
@@ -1962,7 +2048,7 @@ try {
   });
   reserved = true;
   // Peers read again under the reservation: of two starts in one repo at once, the later one names the earlier.
-  ({ peers, brief, fitted } = briefFor(startIn));
+  ({ peers, brief, fitted } = briefFor(startIn, undefined, (m) => { drop(); fail(`${m}; nothing started`); }));
   // Written only once the name is reserved, so a clashing start never overwrites a running worker's brief.
   mkdirSync(dirname(briefFile), { recursive: true, mode: 0o700 });
   writeFileSync(briefFile, brief, { mode: 0o600 });
