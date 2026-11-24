@@ -1,0 +1,132 @@
+# orca-bridge
+
+An optional plugin for [onscope](../../README.md). It opens onscope's master in a tab of
+[Orca](https://github.com/stablyai/orca), a desktop app that holds projects, worktrees and agent terminals in tabs. The
+master runs there as it does in cmux: the master page, the pane with its approval buttons and the broker watch.
+Measured with Orca 1.4.273 on macOS.
+
+onscope does not depend on this plugin. When it is not installed, or is turned off, onscope behaves exactly as without
+it. The plugin adds no hooks and edits none of onscope's files. Its one write is through onscope itself: `open`,
+`--dry-run` too, runs onscope's `worker.mjs --master-settings` in the master folder, which writes
+`<config>/onscope/master-settings.json` and onscope's `bin/` copies again, just as onscope does when it sets up the
+master (step 2 of "Opening the master").
+
+## What to install
+
+- The Orca app in `/Applications`. Its CLI is at `/Applications/Orca.app/Contents/Resources/bin/orca`, and nothing
+  needs to be on PATH.
+- onscope, with its master set up once in the master folder (onscope's master skill does this when it first opens the
+  master; it writes `<config>/onscope/master-settings.json`).
+- This plugin, from the onscope marketplace (`orca-bridge`).
+
+The master folder does not have to be in Orca yet. When it is missing, it is added as a folder project.
+
+## Opening the master
+
+From a normal Claude Code session (not the master itself), say "open the master in Orca". The `orca-bridge` skill runs
+`scripts/orca.mjs open`, and `--dry-run` prints the tab's command and opens nothing. It does the following:
+
+1. It reads the master folder from onscope's master settings.
+2. It gets onscope's own start line for that folder from `<config>/onscope/bin/worker.mjs --master-settings`, which also
+   writes the settings again (with `--dry-run` too).
+3. It checks that Orca's runtime is ready.
+4. It finds Orca's project for the master folder, and adds the folder as a folder project if there is none.
+5. It opens a tab named `onscope master` there and starts the master in it.
+
+It refuses, and opens nothing, in these cases:
+
+- a master already runs;
+- the asking session is the master;
+- there are no master settings, or onscope prints no start line.
+
+Every call it makes to Orca's CLI runs with a clean environment of its own (`HOME`, `USER`, `PATH=/usr/bin:/bin`).
+
+## Who decides a permission request
+
+Orca writes its own Claude Code hooks into `~/.claude/settings.json`, and every terminal it opens gets variables that
+switch those hooks on. One is a PermissionRequest hook, and with those variables it decides the request itself: it
+waits up to 126 s for Orca's answer and passes Orca's allow or deny on, while onscope's broker waits for the owner's
+press in the pane. Orca's PreToolUse hook can likewise answer before a tool runs.
+
+These are the variables, as an Orca terminal had them:
+
+- `ORCA_PANE_KEY` and `ORCA_AGENT_PANE`;
+- the hook's `ORCA_AGENT_HOOK_PORT`, `ORCA_AGENT_HOOK_TOKEN` and `ORCA_AGENT_HOOK_ENDPOINT`;
+- about twenty more `ORCA_*` names;
+- `CLAUDE_CODE_PLUGIN_DIRS`, which loads Orca's own Claude Code plugin (`orca-agent-view`) into every `claude` started
+  there.
+
+So the master's tab runs a POSIX shell that takes Orca's additions out before claude starts:
+
+- it drops every `ORCA_*` name, read from the tab's environment, so a name a later Orca adds goes too;
+- it drops `CLAUDE_CODE_PLUGIN_DIRS`;
+- it takes Orca's CLI folders (inside `Orca.app`, or `ORCA_CLI_BIN_DIR`) out of `PATH`;
+- when Orca itself was started from a cmux window, it drops what that window passed on: every `CMUX_*` name, and the
+  shim folder in `PATH`. Otherwise onscope would take the tab for that cmux surface, and a restart would type into it.
+
+Everything else in the tab's login environment stays, as in any terminal the owner opens: the owner's own exports, such
+as an API key, a proxy or `CLAUDE_EFFORT`. One value comes from the asking session: its `CLAUDE_CONFIG_DIR`, when it has
+one, is set in the tab too, so the master runs on the config folder its settings are in.
+
+With no pane key, Orca's hook prints `{}` and decides nothing (measured: 13 ms). The workers the master starts run as
+background sessions, which Orca's hook skips as well. So a worker's request is decided only by the owner's press in
+onscope's pane.
+
+## What to switch off
+
+- **Orca's `orchestration` skill.** Orca installs it in `~/.agents/skills`, beside `orca-cli` and `orca-computer-use`.
+  Keep it out of `~/.claude/skills`. It teaches Claude to hand work to Orca's own agents and tasks, which would compete
+  with onscope's workers. `orca-cli` may stay linked.
+- **Orca's agent hooks**, only if you run onscope workers or other sessions in Orca tabs yourself (see Not covered).
+  `orca agent hooks off` takes Orca's entries out of `settings.json`, and `orca agent hooks status` shows them. The
+  cost is that Orca's sidebar no longer shows each Claude tab's state.
+
+## Dependencies in a new Orca worktree
+
+A worktree Orca makes has no `node_modules` (measured). Give the repo a setup script that runs onscope's `--deps`,
+which clones the main clone's `node_modules` copy-on-write, `.bin` links included. You can do this in either of two
+places:
+
+- An `orca.yaml` committed at the repo root, which Orca reads from the base branch. It may ask once to trust a setup
+  script that comes from the repo:
+
+  ```yaml
+  scripts:
+    setup: |
+      node "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/onscope/bin/worker.mjs" --deps || true
+      [ -d node_modules ] || npm ci
+  ```
+
+- The same lines in the repo's setup script in Orca's project settings, when the repo should not carry an Orca file.
+
+`--deps` clones only when its conditions hold (lockfiles that match, macOS, the same APFS volume; the full rule is in
+onscope's [formats.md](../../docs/formats.md)). Otherwise it says why and clones nothing, so the `npm ci` line installs
+instead. Measured in a made-up repo:
+
+- with `--setup skip`, there was no `node_modules`;
+- with an `orca.yaml` whose setup was the `--deps` line, `node_modules` and its `.bin` were there when the Setup
+  pane ended.
+
+## Not covered
+
+- **A live permission popup in an Orca tab was not tested.** Nothing was approved in an Orca tab. The measurement ran
+  Orca's hook command with made-up requests and environments, and read the variables of Orca terminals. Opening a tab
+  with `terminal create` in a folder project was run against the real Orca with a made-up folder and a stand-in for
+  `claude`, never the real master.
+- **A worker or session you start yourself in an Orca tab.** This includes an adopted worker, a `claude` typed in an
+  Orca terminal, and one started with `orca agent launch`. It has Orca's variables, so Orca's hook and onscope's broker
+  could both decide its requests. Start it outside Orca, or switch Orca's hooks off.
+- **Claude Code's background service started from an Orca tab.** Workers take that service's environment. When it was
+  first started from an Orca tab, they carry Orca's variables, and only Orca's skip of background sessions keeps their
+  requests from Orca.
+- **Orca's own status for the master tab.** Orca's hooks never run for the master, so Orca shows no working or waiting
+  state, notifications or subagent view for it. onscope's pane shows them.
+- **onscope's own "open the master".** onscope's master skill opens cmux or Terminal, not Orca. Ask for Orca by name.
+- **`claude` that only an interactive shell finds.** The tab runs the start line in its login environment, so a
+  `claude` that only an interactive rc file puts on `PATH` is not found there. The tab then ends at once, while the
+  plugin has already said the tab opened.
+- **Restarting the master in place** (onscope's restart, a resume in the same tab) was not tried in Orca. Quit the
+  master and open it again.
+- **The asking session's permission mode.** The master starts in the mode its settings give (bypass permissions), not
+  the asking session's.
+- **Other platforms.** This was measured on macOS only.

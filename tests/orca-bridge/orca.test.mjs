@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { cleanLine, startLineIn } from '../../plugins/orca-bridge/scripts/orca.mjs';
+import { ROOT, run, tempDir } from '../helpers.mjs';
+
+const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
+
+// What an Orca terminal had when read with Orca 1.4.273 (names real, values made up).
+const ORCA_TAB = {
+  ORCA_AGENT_HOOK_PORT: '50123', ORCA_AGENT_HOOK_TOKEN: 'made-up', ORCA_PANE_KEY: 'tab:pane', ORCA_AGENT_PANE: '1',
+  ORCA_AGENT_HOOK_ENDPOINT: '/x/endpoint.env', ORCA_CLI_BIN_DIR: '/x/orca-cli', ORCA_WORKTREE_ID: 'w', ORCA_CLAUDE_CONFIG_DIR: '/h/.claude',
+  CLAUDE_CODE_PLUGIN_DIRS: '/x/orca-agent-view', CLAUDE_CODE_SESSION_ID: 'asking-session',
+};
+
+test('the clean line, run in an Orca tab, takes out every Orca name, Orca\'s plugin and Orca\'s and cmux\'s PATH folders, and keeps the rest', () => {
+  const tab = {
+    ...ORCA_TAB, HOME: '/h', ANTHROPIC_BASE_URL: 'https://proxy.example', LANG: "it's $HOME", NOTE: 'a\nORCA_LOOKALIKE=1', ORCA_LOOKALIKE: 'kept? no',
+    CMUX_SURFACE_ID: 'made-up-surface', CMUX_SOCKET_PATH: '/x/cmux.sock', CLAUDE_CONFIG_DIR: '/tab/cfg',
+    PATH: '/x/orca-cli:/Applications/Orca.app/Contents/Resources/bin:/h/.cmuxterm/cmux-cli-shims/W1:/opt/*:/usr/bin:/bin',
+  };
+  const envIn = (cfg) => {
+    const r = spawnSync('/bin/sh', ['-c', cleanLine('/usr/bin/env -0', cfg)], { env: tab, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return Object.fromEntries(r.stdout.split('\0').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+  };
+  const got = envIn();
+  assert.deepEqual(Object.keys(got).filter((n) => n.startsWith('ORCA_') || n.startsWith('CMUX_') || n === 'CLAUDE_CODE_PLUGIN_DIRS'), []);
+  assert.equal(got.CLAUDE_CONFIG_DIR, '/tab/cfg', 'with no config folder of its own to pass, the tab keeps its own');
+  assert.equal(envIn("/a b/it's $HOME").CLAUDE_CONFIG_DIR, "/a b/it's $HOME", 'the asking session\'s config folder wins, as text');
+  assert.equal(got.PATH, '/opt/*:/usr/bin:/bin');
+  assert.equal(got.ANTHROPIC_BASE_URL, 'https://proxy.example', 'the owner\'s exports stay');
+  assert.equal(got.CLAUDE_CODE_SESSION_ID, 'asking-session', 'only Orca\'s additions go');
+  assert.equal(got.LANG, "it's $HOME", 'a value is passed as text');
+  assert.equal(got.NOTE, 'a\nORCA_LOOKALIKE=1');
+  // ORCA_CLI_BIN_DIR and a PATH folder match with their trailing slashes taken off, on either side; / stays.
+  for (const [dir, path] of [['/o/cli/', '/o/cli:/usr/bin:/'], ['/o/cli', '/o/cli//:/usr/bin:/'], ['/o/cli//', '/o/cli/:/usr/bin:/']]) {
+    const r = spawnSync('/bin/sh', ['-c', cleanLine('/usr/bin/printenv PATH')], { env: { ...tab, ORCA_CLI_BIN_DIR: dir, PATH: path }, encoding: 'utf8' });
+    assert.equal(r.stdout.trim(), '/usr/bin:/', `${dir} in ${path}`);
+  }
+  const r = spawnSync('/bin/sh', ['-c', cleanLine('/usr/bin/printenv PATH')], { env: { ...tab, ORCA_CLI_BIN_DIR: '/', PATH: '/o/cli:/' }, encoding: 'utf8' });
+  assert.equal(r.stdout.trim(), '/o/cli', 'an ORCA_CLI_BIN_DIR of / takes out / only');
+});
+
+// A home with master settings for the folder `desk`, a fake copy of onscope's worker.mjs that prints a start line
+// as --master-settings does (and logs its folder), and a fake orca that logs each call's arguments
+// and answers from `answers` (a command's first two words → its JSON result; none: ok false), or answers(desk).
+function setup(answers) {
+  const home = realpathSync(tempDir());
+  const bin = join(home, 'bin');
+  const cfg = join(home, 'cfg');
+  const desk = join(home, 'desk');
+  for (const d of [bin, join(cfg, 'onscope'), desk]) mkdirSync(d, { recursive: true });
+  mkdirSync(join(cfg, 'onscope', 'bin'));
+  const settings = join(cfg, 'onscope', 'master-settings.json');
+  writeFileSync(join(cfg, 'onscope', 'bin', 'worker.mjs'), `process.getBuiltinModule('node:fs').writeFileSync(${JSON.stringify(join(home, 'shim-cwd'))}, process.cwd());\nconsole.log('wrote ${settings}\\nstart the master in ' + process.cwd() + " with: claude --strict-mcp-config --mcp-config '{}' --setting-sources user --settings '${settings}' --name onscope-master\\nin the master, run worker.mjs");\n`);
+  writeFileSync(settings, JSON.stringify({ env: { ONSCOPE_MASTER: join(cfg, 'onscope'), ONSCOPE_CWD: desk } }));
+  const log = join(home, 'orca.log');
+  writeFileSync(join(home, 'answers.json'), JSON.stringify(typeof answers === 'function' ? answers(desk) : answers));
+  const orca = join(bin, 'orca');
+  writeFileSync(orca, `#!${process.execPath}\nconst fs = require('node:fs');\nconst a = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ a, env: Object.keys(process.env), path: process.env.PATH }) + '\\n');\nconst r = JSON.parse(fs.readFileSync(${JSON.stringify(join(home, 'answers.json'))}, 'utf8'))[a.filter((w) => !w.startsWith('-')).slice(0, 2).join(' ')];\nprocess.stdout.write(JSON.stringify(r ? { ok: true, result: r } : { ok: false, error: { message: 'made-up failure' } }));\n`);
+  chmodSync(orca, 0o755);
+  const env = { HOME: home, CLAUDE_CONFIG_DIR: cfg, PATH: `${bin}:${process.env.PATH}`, ONSCOPE_ORCA: orca, ...ORCA_TAB };
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  return { home, cfg, desk, env, calls, open: (extra = {}, args = ['open']) => run(SCRIPT, { args, env: { ...env, ...extra }, cwd: desk }) };
+}
+const READY = { status: { runtime: { state: 'ready', reachable: true } } };
+const TERMINAL = { 'terminal create': { terminal: { handle: 'term_1' } } };
+
+test('open adds the master folder to Orca as a folder project when it has none, then opens the tab with the clean line', () => {
+  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  const r = s.open();
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /opened the master in Orca: tab "onscope master" in project desk \(added it to Orca as a folder project\), terminal term_1/);
+  const calls = s.calls();
+  assert.deepEqual(calls.map((c) => c.a.slice(0, 2).join(' ')), ['status --json', 'repo list', 'repo add', 'terminal create']);
+  assert.deepEqual(calls[2].a, ['repo', 'add', '--path', s.desk, '--kind', 'folder', '--json']);
+  for (const c of calls) assert.deepEqual(c.env.filter((n) => !['__CF_USER_TEXT_ENCODING', 'PWD', 'SHLVL', '_'].includes(n)).sort(), ['HOME', 'PATH', 'USER'], 'the Orca CLI itself runs with a clean env');
+  assert.ok(calls.every((c) => c.path === '/usr/bin:/bin'));
+  const t = calls[3].a;
+  assert.equal(t[t.indexOf('--worktree') + 1], `path:${s.desk}`);
+  assert.equal(t[t.indexOf('--title') + 1], 'onscope master');
+  assert.ok(t.includes('--focus'));
+  const line = t[t.indexOf('--command') + 1];
+  assert.ok(line.includes(`; CLAUDE_CONFIG_DIR='\\''${s.cfg}'\\''; export CLAUDE_CONFIG_DIR; exec claude `), line);
+  assert.match(line, /^\/bin\/sh -c 'set -f; .*; exec claude --strict-mcp-config .*--settings '\\''[^']+master-settings\.json'\\'' --name onscope-master'$/);
+  assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk, 'the start line is onscope\'s own, for the master folder');
+});
+
+test('open uses the Orca project the master folder already has', () => {
+  const s = setup((desk) => ({ ...READY, 'repo list': { repos: [{ path: `${desk}/`, displayName: 'Master', hiddenAt: 1 }] }, ...TERMINAL }));
+  const r = s.open();
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /in project Master \(the project is hidden in Orca's sidebar: show it there\), terminal term_1/);
+  assert.ok(!s.calls().some((c) => c.a[1] === 'add'));
+});
+
+test('open finds the master settings through a config folder reached by a symlink', () => {
+  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  const link = join(s.home, 'link');
+  symlinkSync(s.cfg, link);
+  const r = s.open({ CLAUDE_CONFIG_DIR: link });
+  assert.equal(r.code, 0, r.stderr);
+});
+
+test('open refuses, opening nothing, when Orca is not ready, a master runs, this is the master, or there are no master settings', () => {
+  const notReady = setup({ status: { runtime: { state: 'starting', reachable: false } } });
+  let r = notReady.open();
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /Orca is not ready \(runtime starting\)/);
+  assert.deepEqual(notReady.calls().map((c) => c.a[0]), ['status']);
+  for (const runtime of [{ state: 'ready', reachable: false }, { state: 'starting', reachable: true }]) assert.match(setup({ status: { runtime } }).open().stderr, /Orca is not ready/);
+
+  const s = setup({});
+  for (const c of ['cfg', './cfg', '/']) assert.match(s.open({ CLAUDE_CONFIG_DIR: c }).stderr, /CLAUDE_CONFIG_DIR must be an absolute path, not the filesystem root/, c);
+  r = s.open({ ONSCOPE_MASTER: join(s.cfg, 'onscope') });
+  assert.match(r.stderr, /this is the master/);
+  mkdirSync(join(s.cfg, 'sessions'));
+  writeFileSync(join(s.cfg, 'sessions', 'm.json'), JSON.stringify({ sessionId: 'live-master', kind: 'interactive', pid: process.pid }));
+  writeFileSync(join(s.cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: 'live-master' }));
+  r = s.open();
+  assert.match(r.stderr, /the master already runs \(session live-master\)/);
+  // A pid another user owns (launchd's 1: kill(1, 0) is EPERM) still runs; pid 0 is no process (kill(0) would signal
+  // our own group), so that master is not running and open goes on to ask Orca.
+  writeFileSync(join(s.cfg, 'sessions', 'm.json'), JSON.stringify({ sessionId: 'live-master', kind: 'bg', pid: 1 }));
+  assert.match(s.open().stderr, /the master already runs/);
+  // Claude Code writes procStart as ps prints it in UTC (here with one space, ps pads a day < 10): the same start runs.
+  const procStart = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(process.pid)], { env: { TZ: 'UTC0', LC_ALL: 'C' }, encoding: 'utf8' }).stdout.trim().split(/\s+/).join(' ');
+  writeFileSync(join(s.cfg, 'sessions', 'm.json'), JSON.stringify({ sessionId: 'live-master', kind: 'interactive', pid: process.pid, procStart }));
+  assert.match(s.open({ TZ: 'Asia/Bangkok' }).stderr, /the master already runs/, procStart);
+  // Not running: pid 0; a file of no session kind; our own pid with another start time (the pid given out again).
+  for (const m of [{ kind: 'interactive', pid: 0 }, { kind: 'print', pid: process.pid }, { kind: 'interactive', pid: process.pid, procStart: 'Mon Jan  1 00:00:00 2001' }]) {
+    writeFileSync(join(s.cfg, 'sessions', 'm.json'), JSON.stringify({ sessionId: 'live-master', ...m }));
+    assert.match(s.open().stderr, /orca status failed: made-up failure/, JSON.stringify(m));
+  }
+  for (const env of [{}, { ONSCOPE_MASTER: '/another/data', ONSCOPE_CWD: s.desk }, { ONSCOPE_MASTER: join(s.cfg, 'onscope'), ONSCOPE_CWD: join(s.home, 'gone') }]) {
+    writeFileSync(join(s.cfg, 'onscope', 'master-settings.json'), JSON.stringify({ env }));
+    assert.match(s.open().stderr, /run onscope's worker\.mjs --master-settings in the master folder first/, JSON.stringify(env));
+  }
+  assert.deepEqual(s.calls().map((c) => c.a[0]), ['status', 'status', 'status'], 'only the cases with no master running reached Orca');
+});
+
+test('a failing Orca call is said with Orca\'s message, and --dry-run calls nothing', () => {
+  const s = setup({ ...READY, 'repo list': { repos: [] } });
+  let r = s.open();
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /orca repo add failed: made-up failure/);
+  const d = setup({});
+  r = d.open({}, ['open', '--dry-run']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^would open the master in Orca, in .*desk, with: \/bin\/sh -c /);
+  assert.deepEqual(d.calls(), []);
+  assert.equal(d.open({}, ['open', '--now']).code, 1);
+});
+
+test('open refuses when onscope gives no start line', () => {
+  const s = setup({});
+  writeFileSync(join(s.cfg, 'onscope', 'bin', 'worker.mjs'), "console.error('made-up refusal'); process.exit(1);\n");
+  assert.match(s.open().stderr, /worker\.mjs --master-settings gave no start line \(exit 1\): made-up refusal/);
+  writeFileSync(join(s.cfg, 'onscope', 'bin', 'worker.mjs'), "console.log('wrote x');\n");
+  assert.match(s.open().stderr, /gave no start line \(exit 0\)/);
+  // A start line from a run that failed is not used.
+  writeFileSync(join(s.cfg, 'onscope', 'bin', 'worker.mjs'), "console.log(\"start the master in /d with: claude --settings 's' --name onscope-master\"); process.exit(3);\n");
+  assert.match(s.open().stderr, /gave no start line \(exit 3\)/);
+  unlinkSync(join(s.cfg, 'onscope', 'bin', 'worker.mjs'));
+  assert.match(s.open().stderr, /bin\/worker\.mjs is missing/);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("onscope's own worker.mjs --master-settings prints a start line this plugin reads", () => {
+  const home = realpathSync(tempDir());
+  const desk = join(home, 'desk');
+  mkdirSync(desk);
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, 'cfg') };
+  delete env.ONSCOPE_MASTER;
+  const r = spawnSync(process.execPath, [join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs'), '--master-settings'], { cwd: desk, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const start = startLineIn(r.stdout);
+  assert.ok(start?.startsWith('claude '), r.stdout);
+  assert.ok(start.includes(join(home, 'cfg', 'onscope', 'master-settings.json')), start);
+});

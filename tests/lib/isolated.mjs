@@ -34,6 +34,8 @@ const steps = files.length
   ? [[process.execPath, ['--test', '--test-reporter=spec', ...flags, ...files]]]
   : [[process.execPath, ['--test', '--test-reporter=spec', ...flags, 'tests/*.test.mjs', 'tests/qa-web/*.test.mjs', 'tests/qa-app/*.test.mjs', 'tests/dev-web/*.test.mjs', 'tests/dev-ops/*.test.mjs', 'tests/dev-backend/*.test.mjs', 'tests/dev-app/*.test.mjs', 'tests/po-pm/*.test.mjs', 'tests/ux-ui/*.test.mjs', 'tests/qa-backend/*.test.mjs', 'tests/invest/*.test.mjs', 'tests/mods/helpers/*.test.mjs']], [process.execPath, ['tests/mods/helpers/roots.mjs']]];
 steps[0][1].splice(0, 2, ...node); // #613: the two literal flags above become node's reporter flags (spec, and TAP to its file)
+// The opt-in orca-bridge plugin's tests, in the whole run's first step (#616).
+if (!files.length) steps[0][1].push('tests/orca-bridge/*.test.mjs');
 
 // #472: stopping the run stops all of it. Each step runs in its own process group, so a SIGINT, SIGTERM, SIGHUP or SIGQUIT
 // to this runner (npm passes its own on) goes to the whole group: node --test and every test file it started. A step that

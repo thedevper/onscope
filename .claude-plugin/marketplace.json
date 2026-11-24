@@ -59,6 +59,11 @@
       "description": "Optional personal investing analysis that never trades: your notes and free public data, numbers from code, facts apart from views, a bear case every time; scored calls (Brier and Brier skill score, a weekly review) and your return after fees, tax and FX against buy-and-hold. Hooks keep private words out of searches and stop broker API hosts."
     },
     {
+      "name": "orca-bridge",
+      "source": "./plugins/orca-bridge",
+      "description": "Optional: opens the onscope master in a tab of the Orca desktop app, with Orca's agent variables taken out so only the owner's press in onscope's pane decides a permission request. onscope runs as before without it."
+    },
+    {
       "name": "rodu",
       "source": { "source": "github", "repo": "thedevper/rodu" },
       "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."

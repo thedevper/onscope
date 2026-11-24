@@ -1,0 +1,16 @@
+{
+  "name": "orca-bridge",
+  "version": "0.1.0",
+  "description": "Optional bridge from onscope to the Orca desktop app: opens the onscope master in a tab of Orca's project for the master folder, with Orca's agent variables taken out so only the owner's press in onscope's pane decides a permission request. Without it onscope runs as before.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "onscope",
+    "orca",
+    "terminal",
+    "master"
+  ]
+}
