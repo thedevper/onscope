@@ -73,7 +73,10 @@ export const CREDENTIAL_SHAPES = [
   // under a key ending in Name/Ref/Url/Uri/Type/Ttl, nor as a URL without user:password@, a
   // describing word (string, bearer, required…) or a placeholder (***, <redacted>, ${VAR}, {{ x }},
   // xxx); a mixed letters-and-digits or quoted value is dropped under any key.
-  re('(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*["\']?\\s*=\\s*["\']?[^\\s"\']{6,}', 'i'),
+  // NAME= then a space and a plain lower-case word is an empty assignment in prose (#607: "the check keeps
+  // GH_TOKEN= before a command"); a value with a capital, digit, symbol or quote, or `NAME = word`, is still read.
+  // No 'i' flag, so [a-z] stays lower case: the names are spelled in both cases instead.
+  re(`${'(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)'.replace(/[a-z](?![^[]*\])/g, (c) => `[${c}${c.toUpperCase()}]`)}[A-Za-z0-9_-]*(?!=\\s+[a-z]+[.,;:!?)]*(?:\\s|$))["']?\\s*=\\s*["']?[^\\s"']{6,}`),
   re(`(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)[A-Za-z0-9_-]*?([A-Za-z0-9_-]*)["']?\\s*:\\s*(?:["'][^\\s"']{6,}|(?=[^\\s"']*[A-Za-z])(?=[^\\s"']*[0-9])(?![^\\s"'@]*://)[^\\s"'/]{8,}(?![^\\s"'])|(?<!(?:name|ref|url|uri|type|ttl)["']?\\s*:\\s*)(?![^\\s"'@]*://[^\\s"'@]*\\s*$)(?!\\d+\\s*(?:#.*)?$)(?!(?:${KW}|${PLACEHOLDER})\\s*(?:#.*)?$)[^\\s"']{6,}\\s*(?:#.*)?$)`, 'i'),
   // Authorization = a token, or a scheme then a token of 12+ characters
   re('authorization["\']?\\s*[:=]\\s*["\']?(?:[A-Za-z]+\\s+)?[A-Za-z0-9._~+/=-]{12,}', 'i'),

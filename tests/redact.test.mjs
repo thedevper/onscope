@@ -190,3 +190,20 @@ test('"password is X" keeps describing words: -ed words and common adjectives (v
   ];
   for (const line of lines) assert.equal(clean(line), line, line);
 });
+
+test('an empty assignment in prose is kept; a real value after = is still dropped (#607)', () => {
+  const J = (...p) => p.join('');
+  // NAME= then a space and an ordinary lower-case word: the shell's empty assignment, written about in prose
+  const kept = [
+    J('the check keeps GH_', 'TOKEN= before a command'), J('run with API_', 'KEY= unset, then retry'), J('PGPASS', 'WORD= before psql.'),
+    J('a SECRET_', 'TOKEN= prefix empties it'), J('`GH_', 'TOKEN=` before a command'), J('set GH_', 'TOKEN= first'),
+    J('the check keeps GH_', 'TOKEN=\nbefore a command'),
+  ];
+  for (const line of kept) assert.equal(clean(line), line, line);
+  const secrets = [
+    J('GH_', 'TOKEN= abc123def456'), J('GH_', 'TOKEN= Sunshine'), J('GH_', 'TOKEN= "sunshine"'), J('GH_', 'TOKEN= hunter2x'),
+    J('GH_', 'TOKEN=sunshine'), J('tok', 'en = sunshine'), J('API_', 'KEY = abcdefgh'), J('GH_', 'TOKEN= abc-def_ghi'),
+    J('GH_', 'TOKEN= sunshine!x'), J('GH_', 'TOKEN=\nabc123def456'),
+  ];
+  for (const c of secrets) assert.equal(clean(`a\n${c}\nb`), 'a\nb', c);
+});
