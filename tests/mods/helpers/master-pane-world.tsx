@@ -267,8 +267,8 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     runs.push([...e.argv])
     if (live.missing.has(e.argv[0] ?? '')) throw new Error(`spawn ${e.argv[0]} ENOENT`)
     // Orca's CLI, run through `/usr/bin/env -i HOME USER PATH <cli> … --json` (lib/orca.ts), as Orca answered when
-    // probed (2026-11-25): live.orca.repos its projects, a tab opening in a project's own folder or, once its non-Orca
-    // worktrees are shown, in one under .claude/worktrees; tabs: each tab it opened, true while connected. refuse: every
+    // probed (2026-11-25): live.orca.repos its projects, a tab opening only in a project's own folder (`orca worktree
+    // list` named no .claude/worktrees folder as a card, shown or not); tabs: each tab it opened, true while connected. refuse: every
     // call fails with that message; hangs: terminal create is cut off by its timeout; noSwitch: terminal switch fails.
     if (e.argv[0] === '/usr/bin/env' && e.argv[5] === ORCA_CLI) {
       const a = e.argv.slice(6, -1)
@@ -281,7 +281,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
       if (a[0] === 'terminal' && a[1] === 'create') {
         if (O.hangs) throw new Error('timed out')
         const dir = at('--worktree').slice('path:'.length)
-        if (!O.repos.some(r => r.path === dir || (r.externalWorktreeVisibility === 'show' && dir.startsWith(`${r.path}/.claude/worktrees/`)))) return fail('selector_not_found', `No worktree matches path:${dir}`)
+        if (!O.repos.some(r => r.path === dir)) return fail('selector_not_found', `No worktree matches path:${dir}`)
         const handle = `term_${++O.n}`
         O.tabs.set(handle, true)
         return ok({ terminal: { handle, title: at('--title') } })

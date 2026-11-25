@@ -1,8 +1,11 @@
 // The master pane's views in Orca (เปิด session, เปิดกลับมา): a master that runs in an Orca tab opens them as a new
-// Orca terminal tab under the session folder's own project in Orca's sidebar, never as a cmux workspace in the
-// background. Only on the press: nothing is opened or kept running beforehand. The calls and their argv are shared
-// with worker.mjs (skills/master/scripts/lib/orca.mjs); here they run through the engine.
+// Orca terminal tab under the master's own card in Orca's sidebar (its folder, ONSCOPE_CWD, where orca-bridge opened
+// it), next to the master, whatever repo the session is in; the tab's command goes into the session's folder (why:
+// lib/orca.mjs's head). Never as a cmux workspace in the background. Only on the press: nothing is opened or kept
+// running beforehand. The calls and their argv are shared with worker.mjs (skills/master/scripts/lib/orca.mjs); here they run
+// through the engine.
 import type { EngineInterface } from 'claude-code'
+import { absDir } from './paths'
 import { answerOf, closeArgs, gitCommonDirArgs, inOrca as orcaTerm, isOpen, openInOrca as open, orcaArgv, showArgs, switchArgs } from '../../skills/master/scripts/lib/orca.mjs'
 
 type Engine = Pick<EngineInterface, 'env' | 'process'>
@@ -21,14 +24,16 @@ async function orca($: Engine, args: string[], timeoutMs = 15_000): Promise<Answ
 // handle: the new tab's terminal; why: Orca's refusal; cut: a call that did not answer in time, which may have
 // opened the tab all the same (so nothing else is opened).
 export async function openInOrca($: Engine, dir: string, line: string, close: boolean, title: string): Promise<{ handle?: string; why: string; cut?: true }> {
-  const cfg = await $.env.get('CLAUDE_CONFIG_DIR')
+  const [cfg, master] = await Promise.all([$.env.get('CLAUDE_CONFIG_DIR'), $.env.get('ONSCOPE_CWD')])
+  // A master without its folder set (a desktop master is never in Orca): the session's own folder, as before.
+  const at = absDir(master) ?? dir
   return open({
     call: (args: string[]) => orca($, args, args[0] === 'terminal' ? 20_000 : 15_000),
     commonDir: async (d: string) => {
       const r = await $.process.run(['git', ...gitCommonDirArgs(d)], { timeoutMs: 5_000 }).catch(() => undefined)
       return r?.exitCode === 0 ? r.stdout : ''
     },
-    dir, line, cfg, close, title,
+    dir, at, line, cfg, close, title,
   })
 }
 

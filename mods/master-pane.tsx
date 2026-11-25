@@ -991,8 +991,8 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
 }
 
 // Runs `line` in `dir` where the owner sees it (เปิด session, เปิดกลับมา): from a master in Orca (TERM_PROGRAM Orca), a
-// new Orca tab under the folder's project in Orca's sidebar, titled `title` (lib/orca.ts; cmux, running unseen behind
-// Orca, took the press and the owner saw nothing, 2026-11-25). Orca refusing: what follows, with `orca` its reason;
+// new Orca tab under the master's own card in Orca's sidebar, going into `dir`, titled `title` (lib/orca.ts; cmux,
+// running unseen behind Orca, took the press and the owner saw nothing, 2026-11-25). Orca refusing: what follows, with `orca` its reason;
 // an Orca call cut off by its timeout opens nothing else (`cut`), as with cmux. Else a new cmux workspace, else a new
 // Terminal.app window (skills/master/scripts/terminal.mjs open). cmux takes commands only from processes it started, so a master
 // in cmux's local-tmux is refused. The window opens only when cmux answered and refused: a run cut off by its

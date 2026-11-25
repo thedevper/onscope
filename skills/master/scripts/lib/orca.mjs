@@ -1,5 +1,7 @@
-// A view the owner asked for, opened in Orca when the session asking runs in Orca: a new Orca terminal tab under the
-// folder's own project in Orca's sidebar, where the owner sees it and can click it later. Used by the master pane
+// A view the owner asked for, opened in Orca when the session asking runs in Orca: a new Orca terminal tab under a card
+// (project) in Orca's sidebar, where the owner sees it and can click it later: the folder's own, or for a worker's view
+// the master's (the master pane passes `at`; Orca lists no .claude/worktrees folder as a card, and a tab asked for there
+// came out orphaned, stuck at "Attaching…", 2026-11-25). Used by the master pane
 // (mods/lib/orca.ts: เปิด session, เปิดกลับมา) and by worker.mjs's openTerminal (the --trust session, the master's
 // open), each with its own way to run a program; nothing here runs one itself, so the pane can load it too.
 // Found 2026-11-25: cmux, running unseen behind Orca, took a press and the owner in Orca saw nothing.
@@ -24,10 +26,12 @@ export const CLEAN = [
 ].join('; ');
 
 // The tab's command, typed into the owner's login shell: a POSIX shell that cleans, sets the asking session's
-// CLAUDE_CONFIG_DIR when it has one (the session lives in that config folder), then becomes `line`. close: the tab's
-// shell exits when `line` ends, as a cmux workspace's does.
-export const tabLine = (line, cfg, close = false) =>
-  `/bin/sh -c ${quote(`${CLEAN}; ${cfg ? `CLAUDE_CONFIG_DIR=${quote(cfg)}; export CLAUDE_CONFIG_DIR; ` : ''}exec ${line}`)}${close ? '; exit' : ''}`;
+// CLAUDE_CONFIG_DIR when it has one (the session lives in that config folder), goes into `cd` when given (a tab under
+// another folder's card), then becomes `line`. close: the tab's shell exits when `line` ends, as a cmux workspace's does.
+// The folder goes to sh as $1, quoted once for the login shell: a quote nested in the single-quoted script reads as
+// an escape in fish, whose quotes then never balance (code-review, 2026-11-25).
+export const tabLine = (line, cfg, close = false, cd = '') =>
+  `/bin/sh -c ${quote(`${CLEAN}; ${cfg ? `CLAUDE_CONFIG_DIR=${quote(cfg)}; export CLAUDE_CONFIG_DIR; ` : ''}${cd ? 'cd "$1" && ' : ''}exec ${line}`)}${cd ? ` sh ${quote(cd)}` : ''}${close ? '; exit' : ''}`;
 
 // One Orca CLI call's argv, with a clean environment of its own (HOME, USER and a bare PATH, as orca.mjs runs it):
 // with a tab's ORCA_* names it would act as that tab's agent.
@@ -58,18 +62,22 @@ export const projectOf = (commonDir, dir) => {
 };
 export const gitCommonDirArgs = (dir) => ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'];
 
-// Opens `line` in a new Orca tab in `dir`, focused. A folder Orca does not know yet: its project is added (orca repo
-// add) and, for a git one, its non-Orca worktrees are shown (orca repo set --external-worktree-visibility show), then the
-// tab is asked for once more. call(args) runs the CLI (orcaArgv) and returns answerOf's answer; commonDir(dir) returns
-// git's common dir for `dir`, or '' (either may return a promise). Returns { handle } or { why, cut? }.
+// Opens `line` in a new Orca tab in `dir`, focused, under the card of `at` (default `dir`; another folder: the tab's
+// command goes into `dir` first; a `dir` of / is refused, and an unknown card is added as a folder project, as
+// orca-bridge adds the master's). A card Orca does not know yet: its project is added (orca repo add) and, for a git
+// one, its non-Orca worktrees are shown (orca repo set --external-worktree-visibility show), then the tab is asked for
+// once more (the --trust session opens in a repo the master names, which Orca may not know). call(args) runs the CLI
+// (orcaArgv) and returns answerOf's answer; commonDir(dir) returns git's common dir for `dir`, or '' (either may
+// return a promise). Returns { handle } or { why, cut? }.
 // A repo call refused or cut off asked for no tab, so it is a refusal (the fallback opens), never a cut.
 const refusal = ({ cut, ...r }) => r;
 
-export async function openInOrca({ call, commonDir, dir, line, cfg, close = false, title }) {
-  const create = () => call(['terminal', 'create', '--worktree', `path:${dir}`, '--title', title, '--command', tabLine(line, cfg, close), '--focus']);
+export async function openInOrca({ call, commonDir, dir, at = dir, line, cfg, close = false, title }) {
+  if (at !== dir && dir === '/') return { ok: false, why: 'no folder to open the tab in' };
+  const create = () => call(['terminal', 'create', '--worktree', `path:${at}`, '--title', title, '--command', tabLine(line, cfg, close, at === dir ? '' : dir), '--focus']);
   let r = await create();
   if (!r.ok && r.code === 'selector_not_found') {
-    const project = projectOf(await commonDir(dir), dir);
+    const project = at === dir ? projectOf(await commonDir(at), at) : { path: at, kind: 'folder' };
     // A session whose folder is unknown runs at /: never a project of Orca's sidebar.
     if (project.path === '/') return { ok: false, why: 'no folder to open the tab in' };
     const list = await call(['repo', 'list']);

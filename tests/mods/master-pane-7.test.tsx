@@ -1,6 +1,8 @@
 // เปิด session and เปิดกลับมา from a master in Orca (2026-11-25): cmux, running unseen behind Orca, took the press and
-// the owner in Orca saw nothing. In Orca the view is a new Orca tab under the worker's own repo in Orca's sidebar, opened
-// only on the press; a second press switches to it. cmux and Terminal.app stay as they were outside Orca.
+// the owner in Orca saw nothing. In Orca the view is a new Orca tab under the master's own card (its folder) in Orca's
+// sidebar, whatever repo the worker is in, its command going into the worker's folder; opened only on the press; a
+// second press switches to it. cmux and Terminal.app stay as they were outside Orca. 0.4.13 opened it under the
+// worker's worktree, which Orca lists as no card (orca worktree list, 2026-11-25): the tab came out orphaned.
 import { expect } from 'claude-code/testing'
 import { CLEAN } from '../../skills/master/scripts/lib/orca.mjs'
 import { AGENTS, BG_WORKERS, CLAUDE_BIN, MASTER_ENV, START, closedSession, missPolls, pane, test, threads, withStatus, world } from './helpers/master-pane-world'
@@ -13,9 +15,12 @@ const W3 = { ...AGENTS[1]!, cwd: TREE, status: 'idle', state: 'done' }
 const orcaRuns = (w: { runs: string[][] }) => w.runs.filter(r => r[0] === '/usr/bin/env')
 const creates = (w: { live: { orca: { calls: string[][] } } }) => w.live.orca.calls.filter(c => c[0] === 'terminal' && c[1] === 'create')
 const at = (c: string[] | undefined, flag: string) => c?.[c.indexOf(flag) + 1]
+// The master's folder (MASTER_ENV's ONSCOPE_CWD): its card in Orca, where orca-bridge opened the master.
+const MASTER = '/work/master'
 
-test('in Orca, เปิด session adds the worker\'s repo to Orca, shows its worktrees and opens a focused tab there; no cmux', async ($, on) => {
+test('in Orca, เปิด session opens a focused tab under the master\'s card that goes into the worker\'s folder; no cmux', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], W3], cmux: true, env: ORCA_ENV })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' }, { path: REPO, externalWorktreeVisibility: 'show' })
   w.live.gitCommon = `${REPO}/.git`
   await $.session.start(START)
   expect(orcaRuns(w)).toEqual([]) // nothing before the press
@@ -27,24 +32,34 @@ test('in Orca, เปิด session adds the worker\'s repo to Orca, shows its w
   // Each call with a clean environment of its own, from Orca.app's CLI, answering in JSON.
   expect(orcaRuns(w)[0]!.slice(0, 6)).toEqual(['/usr/bin/env', '-i', 'HOME=/Users/owner', 'USER=owner', 'PATH=/usr/bin:/bin', '/Applications/Orca.app/Contents/Resources/bin/orca'])
   expect(orcaRuns(w).every(r => r.at(-1) === '--json')).toBe(true)
-  expect(w.live.orca.calls.map(c => c.slice(0, 2).join(' '))).toEqual(['terminal create', 'repo list', 'repo add', 'repo set', 'terminal create'])
-  expect(w.live.orca.calls[2]).toEqual(['repo', 'add', '--path', REPO, '--kind', 'git'])
-  expect(w.live.orca.calls[3]).toEqual(['repo', 'set', '--repo', `path:${REPO}`, '--external-worktree-visibility', 'show'])
+  // One call: the master's card, never the worker's worktree or its repo's card.
+  expect(w.live.orca.calls.map(c => c.slice(0, 2).join(' '))).toEqual(['terminal create'])
   const create = creates(w).at(-1)
-  expect(at(create, '--worktree')).toBe(`path:${TREE}`)
+  expect(at(create, '--worktree')).toBe(`path:${MASTER}`)
   expect(at(create, '--title')).toBe('worker-3')
   expect(create?.at(-1)).toBe('--focus')
   // Orca's variables out, the master's config folder in, then attach; the tab goes when attach ends.
   const command = at(create, '--command') ?? ''
   expect(command.startsWith("/bin/sh -c '")).toBe(true)
   expect(command).toContain(CLEAN.replaceAll("'", `'\\''`))
-  expect(command).toContain("CLAUDE_CONFIG_DIR='\\''/fake-config'\\''; export CLAUDE_CONFIG_DIR; exec '\\''/usr/local/bin/claude'\\'' attach '\\''a2'\\'''; exit")
+  expect(command).toContain(`CLAUDE_CONFIG_DIR='\\''/fake-config'\\''; export CLAUDE_CONFIG_DIR; cd "$1" && exec '\\''/usr/local/bin/claude'\\'' attach '\\''a2'\\''' sh '${TREE}'; exit`)
   expect(w.toasts).toEqual([])
+})
+
+test('in Orca, a master card Orca does not know yet is added as a folder project, then the tab opens there', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], W3], env: ORCA_ENV })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.orca.calls.map(c => c.slice(0, 2).join(' '))).toEqual(['terminal create', 'repo list', 'repo add', 'terminal create'])
+  expect(w.live.orca.calls[2]).toEqual(['repo', 'add', '--path', MASTER, '--kind', 'folder'])
+  expect(at(creates(w).at(-1), '--worktree')).toBe(`path:${MASTER}`)
 })
 
 test('in Orca, a second เปิด session switches to the tab while it runs; once it has ended, a new one opens', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], W3], env: ORCA_ENV })
-  w.live.orca.repos.push({ path: REPO, externalWorktreeVisibility: 'show' })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'open-worker-3' })
@@ -62,7 +77,7 @@ test('in Orca, a second เปิด session switches to the tab while it runs; 
 
 test('in Orca, ปิด worker closes the tab เปิด session opened, and no cmux workspace', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...withStatus('checkout', 'done') }, { agents: [AGENTS[0], W3], env: ORCA_ENV })
-  w.live.orca.repos.push({ path: REPO, externalWorktreeVisibility: 'show' })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'open-worker-3' })
@@ -111,22 +126,22 @@ test('outside Orca, เปิด session runs no Orca call; a second press just 
 
 test('in Orca, เปิดกลับมา opens the session in a new Orca tab that stays when it ends, and says so', async ($, on) => {
   const w = world(on, { ...closedSession('/work/old') }, { cmux: true, env: ORCA_ENV })
-  w.live.orca.repos.push({ path: '/work/old', externalWorktreeVisibility: 'hide' })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'reopen-thread:old' })
   await ui.unmount()
   const create = creates(w).at(-1)
-  expect(at(create, '--worktree')).toBe('path:/work/old')
-  expect(at(create, '--command')).toMatch(/exec '\\''\/usr\/local\/bin\/claude'\\'' --permission-mode bypassPermissions --resume '\\''sess-gone'\\'''$/)
+  expect(at(create, '--worktree')).toBe(`path:${MASTER}`)
+  expect(at(create, '--command')).toMatch(/cd "\$1" && exec '\\''\/usr\/local\/bin\/claude'\\'' --permission-mode bypassPermissions --resume '\\''sess-gone'\\''' sh '\/work\/old'$/)
   expect(w.runs.some(r => r[0] === 'cmux')).toBe(false)
   expect(w.toasts.at(-1)).toBe('onscope: เปิด session sess-gon กลับมาแล้วในแท็บ Orca ใหม่ (/work/old)')
 })
 
 test('in Orca, a tab still running that Orca will not switch to is not opened a second time: the toast says where it is', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], W3], env: ORCA_ENV })
-  w.live.orca.repos.push({ path: REPO, externalWorktreeVisibility: 'show' })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'open-worker-3' })
