@@ -218,6 +218,13 @@ process.stdout.write((process.env.FAKE_MODE === 'newwords' ? 'Started job ' : 'b
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
   return { bin, calls };
 }
+// The C1 line's "N s" is the measured window's wall time, rounded: a loaded runner's sleep can overrun the 300 ms
+// window past 0.5 s and print 1 s or more, so the tests check it stays far below the 30 s default window, not 0 s.
+function assertC1(stdout, mark) {
+  const c1 = new RegExp(`^C1 +idle CPU: bg session \\+ master pane +≤ 3% of a core +\\d+\\.\\d% \\(no pane \\d+\\.\\d%, (\\d+) s\\) +${mark}`, 'm').exec(stdout);
+  assert.ok(c1, stdout);
+  assert.ok(Number(c1[1]) < 30, `C1 measured ${c1[1]} s: the test's ONSCOPE_CPU_WINDOW_MS was not used`);
+}
 const fastCpu = { ONSCOPE_CPU_SETTLE_MS: '1', ONSCOPE_CPU_WINDOW_MS: '300', ONSCOPE_CPU_START_MS: '3000' };
 
 test('C1 is listed but not measured without --cpu, and starts nothing', () => {
@@ -232,14 +239,14 @@ test('--cpu warns when the pane session is over 3% of a core, and still exits 0'
   const fake = fakeBgClaude();
   const res = run('scripts/budget-check.mjs', { args: ['--cpu'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, FAKE_MODE: 'busy', ...fastCpu } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^C1 +idle CPU: bg session \+ master pane +≤ 3% of a core +\d+\.\d% \(no pane \d+\.\d%, 0 s\) +⚠️/m);
+  assertC1(res.stdout, '⚠️');
 });
 
 test('--cpu measures an idle bg session with the master pane and one without, then stops and removes both', () => {
   const fake = fakeBgClaude();
   const res = run('scripts/budget-check.mjs', { args: ['--cpu'], env: { HOME: tempDir(), ONSCOPE_CLAUDE_BIN: fake.bin, ...fastCpu } });
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^C1 +idle CPU: bg session \+ master pane +≤ 3% of a core +\d+\.\d% \(no pane \d+\.\d%, 0 s\) +✅/m);
+  assertC1(res.stdout, '✅');
   const calls = fake.calls();
   const bg = calls.filter((c) => c.args[0] === '--bg');
   assert.equal(bg.length, 2);

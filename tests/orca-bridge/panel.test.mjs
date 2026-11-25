@@ -117,8 +117,10 @@ test('with no onscope master set up, the panel says so and lists nothing', () =>
 
 test('a failed claude agents read is said as failed, never as no sessions', async () => {
   resetAgents();
-  liveAgents(Date.now(), (_cmd, _args, _opts, cb) => setImmediate(() => cb(new Error('spawn claude ENOENT'), '')));
-  await new Promise((r) => setTimeout(r, 10));
+  // Wait for the read itself to settle (the stub's callback has run), never a fixed time: a loaded machine runs it late.
+  const { promise: read, resolve: settled } = Promise.withResolvers();
+  liveAgents(Date.now(), (_cmd, _args, _opts, cb) => setImmediate(() => (cb(new Error('spawn claude ENOENT'), ''), settled())));
+  await read;
   const a = liveAgents(Date.now());
   assert.equal(a.list, undefined);
   assert.match(a.error, /ENOENT/);
@@ -131,15 +133,16 @@ test('claude agents runs without the variables no worker may inherit, as the pan
   const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
   for (const n of names) process.env[n] = 'x';
   let env;
+  const { promise: read, resolve: settled } = Promise.withResolvers();
   try {
     liveAgents(Date.now(), (_cmd, _args, opts, cb) => {
       env = opts.env;
-      setImmediate(() => cb(null, '[]'));
+      setImmediate(() => (cb(null, '[]'), settled()));
     });
   } finally {
     for (const n of names) if (saved[n] === undefined) delete process.env[n]; else process.env[n] = saved[n];
   }
-  await new Promise((r) => setTimeout(r, 10));
+  await read;
   assert.deepEqual(names.filter((n) => n in env), []);
   assert.equal(env.PATH, process.env.PATH, 'the rest of the environment is kept');
   resetAgents();
