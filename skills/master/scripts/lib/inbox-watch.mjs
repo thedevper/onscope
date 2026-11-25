@@ -21,7 +21,7 @@ export const githubRepo = (url) => /^(?:https:\/\/|ssh:\/\/git@|git@)github\.com
 // The branch, head, head's commit time and the upstream's GitHub owner/repo (or null) of a worktree whose branch has an
 // upstream, or null (detached, no upstream, gone). worktrees.mjs's git: no hooks, no fsmonitor, no system config, as
 // every master read of a worker's tree.
-function pushed(dir) {
+export function pushed(dir) {
   try {
     const [ref] = git(['-C', dir, 'rev-parse', '--symbolic-full-name', 'HEAD', '@{u}'], false, 10_000).split('\n');
     const [head, ct] = git(['-C', dir, 'log', '-1', '--format=%H %ct'], false, 10_000).split(' ');

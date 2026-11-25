@@ -415,7 +415,8 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // dynamic import runs only inside a function (never at load), and serve's is inside the try that answers deny.
   // #561: a worker's push the push switch lets run reads the line through secret-scan.mjs and the switch through safety.mjs, inside a try that queues it.
   // #572: --watch reads the inboxes through the master's inbox-watch.mjs, imported inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words)\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch)\.mjs)$/, s);
+  // PR care: --watch reads workers' PRs and serve reads the watch's state through pr-watch.mjs, inside functions only.
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words)\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');

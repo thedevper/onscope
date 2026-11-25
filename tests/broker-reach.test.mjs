@@ -15,7 +15,8 @@ const FAST = { version: 1, timeoutSeconds: 30, pollMs: 50 };
 const Q = '[อนุมัติ] push fix/demo and open the PR? [push and open the PR (แนะนำ) | not now]';
 
 // The worker's worktree, and another clone: local branches and tags the pushes name.
-const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, stdio: 'ignore' });
+// Without the machine's git config: a global tag.gpgSign turns `git tag <name>` into a signed tag that needs a message.
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
 function repo(branches, tags = []) {
   const dir = tempDir();
   git(dir, 'init', '-q', '-b', 'main');
@@ -502,4 +503,47 @@ test('no go carry for any other push, another worker, a spent, old or replaced g
   git(LG, 'config', '--unset-all', 'remote.origin.push');
   assert.equal(await outcome(leaseSetup([goMark()]), lease(), undefined, LG), 'allow', 'the same go once the mapping is gone');
   assert.equal(await outcome(leaseSetup([goMark()]), lease(), 'default', LG), 'queued', 'another mode');
+});
+
+// PR care (owner's yes, 2026-11-25): a worker rebasing its open PR pushes its own branch with a lease without asking,
+// while the PR watch holds that branch's PR open for it; never main, never another branch.
+function careSetup(state) {
+  const s = leaseSetup([]);
+  writeFileSync(join(s.data, 'pr-watch.json'), JSON.stringify(state));
+  return s;
+}
+const open = (o = {}) => ({ 'worker-1': { branch: 'fix/demo', number: 7, base: 'main', url: 'https://github.com/acme/demo/pull/7', head: REVIEWED, until: Date.now() + 3_600_000, ...o } });
+
+test('PR care allows a lease push of the worker\'s own branch while its PR is open, and records it', async () => {
+  const s = careSetup(open());
+  assert.equal(await outcome(s, lease(), undefined, LG), 'allow');
+  const rec = recs(s).at(-1);
+  assert.deepEqual([rec.kind, rec.decision, rec.by, rec.via, rec.proof, rec.pr, rec.worker], ['request', 'allow', 'owner', 'broker', 'pr-care', 'https://github.com/acme/demo/pull/7', 'worker-1']);
+  assert.equal(await outcome(s, lease(), undefined, LG), 'allow', 'not spent: each rebase of the open PR');
+});
+
+test('PR care refuses main, another branch, another worker\'s PR, a closed PR, no PR, and any other push', async () => {
+  const cases = [
+    ['no PR watched', {}, lease()],
+    ['another worker\'s PR', { 'worker-2': open()['worker-1'] }, lease()],
+    ['a merged PR', open({ done: 'MERGED' }), lease()],
+    ['a PR no watch read lately', open({ until: Date.now() - 1 }), lease()],
+    ['an issue past its cap', open({ issues: { conflict: { pushes: 3, capped: true } } }), lease()],
+    ['a PR of another branch', open({ branch: 'fix/changed' }), lease()],
+    ['a PR based on its own branch', open({ base: 'fix/demo' }), lease()],
+    ['no PR number', open({ number: null }), lease()],
+    ['main', open({ branch: 'main' }), lease('main')],
+    ['another branch, not checked out', open({ branch: 'fix/twin' }), lease('fix/twin')],
+    ['a plain --force', open(), 'git push --force origin fix/demo'],
+    ['another destination', open(), 'git push --force-with-lease origin fix/demo:main'],
+    ['a chained push', open(), `${lease()} && git push origin main`],
+  ];
+  for (const [why, state, command] of cases) assert.equal(await outcome(careSetup(state), command, undefined, LG), 'queued', why);
+  assert.equal(await outcome(careSetup(open()), lease(), 'default', LG), 'queued', 'another mode');
+  assert.equal(await outcome(careSetup(open()), lease(), undefined, OTHER), 'queued', 'another clone');
+  // The clone's own default branch is never pushed, whatever the state says.
+  git(LG, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/fix/demo');
+  assert.equal(await outcome(careSetup(open()), lease(), undefined, LG), 'queued', 'the default branch by origin/HEAD');
+  git(LG, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
+  assert.equal(await outcome(careSetup(open()), lease(), undefined, LG), 'allow', 'once origin/HEAD names main again');
 });

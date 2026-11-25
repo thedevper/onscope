@@ -278,19 +278,26 @@ const treeOf = (dir, rev) => {
   const r = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { encoding: 'utf8', timeout: 5000 });
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
-async function goPush(input, worker, D) {
+// The worker's own branch a lease push sends, or undefined: the branch checked out in its worktree (worktrees share
+// one clone's refs, so another worker's branch is a local branch here too), pushed from the worktree's own repo (not
+// one made inside it, git init sub) to itself (a remote.origin.push mapping would send it to another ref, main, with no
+// :<dst> on the line), and never the default branch by the clone's own origin/HEAD.
+function ownLease(input, worker) {
   const branch = pushedBranch(input, worker.worktree, LEASE);
-  if (!branch) return false;
+  if (!branch) return undefined;
   const run = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 5000 });
-  // Its own branch: the one checked out in its worktree. Worktrees share one clone's refs, so another worker's branch
-  // is a local branch here too.
   const own = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD');
-  if (own.status !== 0 || own.stdout.trim() !== branch) return false;
-  // The push runs in the worktree's own repo, not one made inside it (git init sub), and sends the branch to itself: a
-  // remote.origin.push mapping would send it to another ref (main) with no :<dst> on the line.
+  if (own.status !== 0 || own.stdout.trim() !== branch) return undefined;
   const top = run(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), LEASE).cwd, 'rev-parse', '--show-toplevel');
-  if (top.status !== 0 || real(top.stdout.trim()) !== real(worker.worktree)) return false;
-  if (run(worker.worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return false;
+  if (top.status !== 0 || real(top.stdout.trim()) !== real(worker.worktree)) return undefined;
+  if (run(worker.worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return undefined;
+  const def = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD');
+  if (def.status === 0 && def.stdout.trim() === `origin/${branch}`) return undefined;
+  return branch;
+}
+async function goPush(input, worker, D) {
+  const branch = ownLease(input, worker);
+  if (!branch) return false;
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
@@ -312,6 +319,29 @@ async function goPush(input, worker, D) {
   }
 }
 
+// PR care (owner's yes, 2026-11-25: own branch only, with a lease; never main, never another branch): a worker rebasing
+// its open PR onto the default branch pushes its own branch with --force-with-lease without asking, while the PR watch
+// (skills/master/scripts/lib/pr-watch.mjs) holds that branch's PR open for this worker and its base is another branch.
+// The merge still waits on the master's go: this pushes only the PR's own branch.
+async function carePush(input, worker, D) {
+  const branch = ownLease(input, worker);
+  if (!branch) return false;
+  try {
+    const { openPr } = await import('../skills/master/scripts/lib/pr-watch.mjs');
+    const st = openPr(D, worker.name, branch);
+    if (!st) return false;
+    const lib = await import('../skills/master/scripts/lib/approve.mjs');
+    const { withLock } = await import('./lib/lock.mjs');
+    withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, {
+      at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
+      decision: 'allow', by: 'owner', via: 'broker', proof: 'pr-care', pr: String(st.url ?? ''), session: input.session_id,
+    }));
+    return true;
+  } catch {
+    return false; // a library, the state file or the lock that fails: the owner's prompt, as before
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   if (await pushRunsBySwitch(input)) answer('allow');
@@ -322,6 +352,7 @@ async function serve(input, worker, D) {
   if (back === 'deny') answer('deny', DENIED);
   // #573: the merge's force push of the worker's own branch, on the master's recorded go.
   if (await goPush(input, worker, D)) answer('allow');
+  if (await carePush(input, worker, D)) answer('allow');
   const branch = pushedBranch(input, worker.worktree);
   // A carry that fails (a library or the lock) falls through to the owner's prompt, as before #403.
   if (branch) try {
@@ -452,6 +483,40 @@ async function watch(args) {
       ),
     );
   const inboxLines = inboxWatch({ D, claude, run, graceMs: grace });
+  // PR care: each background worker's open PR, read with gh every prPollMs (default 3 minutes, 30 s to an hour); an
+  // event goes to the worker's inbox and wakes it (worker.mjs --nudge, with the master's own environment, which --nudge
+  // checks), and only a failed read or a wake that did not land is a line here. prWatch: false in broker.json turns it off.
+  const { prWatch, QUERY } = await import('../skills/master/scripts/lib/pr-watch.mjs');
+  const prEvery = Math.min(Math.max(Number(cfg.prPollMs) || 180_000, 30_000), 3_600_000);
+  const gh = async (repo, branch) => {
+    const [owner, name] = repo.split('/');
+    const r = await run(['gh', 'api', 'graphql', '-f', `query=${QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-f', `branch=${branch}`], 30_000, D);
+    if (!r || r.exitCode !== 0) throw new Error(r ? String(r.stderr).trim().split('\n')[0] || `gh exited ${r.exitCode}` : 'gh did not run or ran past 30 s');
+    return JSON.parse(r.stdout);
+  };
+  const workerJs = fileURLToPath(new URL('../skills/master/scripts/worker.mjs', import.meta.url));
+  const wake = (name) =>
+    new Promise((res) =>
+      execFile(process.execPath, [workerJs, '--nudge', name], { encoding: 'utf8', timeout: 180_000, maxBuffer: 1_000_000 }, (err, stdout, stderr) =>
+        res({ code: err ? (err.killed ? 'killed' : typeof err.code === 'number' ? err.code : 1) : 0, out: `${stdout ?? ''}${stderr ?? ''}` }),
+      ),
+    );
+  const owners = async () => {
+    const list = Array.isArray(cfg.prOwners) ? cfg.prOwners.map(String) : [];
+    const r = await run(['gh', 'api', 'user', '--jq', '.login'], 20_000, D);
+    if (!r || r.exitCode !== 0 || !r.stdout.trim()) throw new Error(r ? String(r.stderr).trim().split('\n')[0] || `gh exited ${r.exitCode}` : 'gh did not run or ran past 20 s');
+    return [...list, r.stdout.trim()];
+  };
+  const prLines = cfg.prWatch === false ? async () => [] : prWatch({ D, gh, wake, owners, bots: Array.isArray(cfg.prBots) ? cfg.prBots.map(String) : [], everyMs: prEvery });
+  let pr = [];
+  let prReading = null;
+  const readPrs = () => {
+    if (prReading) return;
+    prReading = prLines()
+      .then((l) => { if (l) pr = l.map(([k, line]) => [k, line, false]); })
+      .catch((err) => (pr = [['pr-watch-failed', `the PR watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): workers' PRs are not looked after until it runs again`, false]]))
+      .finally(() => (prReading = null));
+  };
   let box = [];
   let boxAt = 0;
   let reading = null; // one read at a time; the loop goes on with the queue while it runs
@@ -464,7 +529,7 @@ async function watch(args) {
       .finally(() => (reading = null));
     return reading;
   };
-  const allLines = () => [...lines(), ...box];
+  const allLines = () => [...lines(), ...box, ...pr];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -482,6 +547,7 @@ async function watch(args) {
   let doneAt = Infinity; // --once: a second after its first request
   while (Date.now() < end && Date.now() < doneAt) {
     readBoxes();
+    readPrs();
     for (const [key, line, held] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
