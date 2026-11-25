@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 import { readStarts } from '../scripts/lib/sessions.mjs';
-import { cloneDeps, lockHeld, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
+import { cloneDeps, ignoredLost, lockHeld, readLive, removeTree, sessionLock, sweep, worktreeList } from '../skills/master/scripts/lib/worktrees.mjs';
 
 const LIB = join(ROOT, 'skills/master/scripts/lib/worktrees.mjs');
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', '-c', 'core.hooksPath=/dev/null'];
@@ -514,4 +514,71 @@ test('deps with no node_modules in the main clone or no lockfile leaves the inst
   const out = spawnSync(process.execPath, [LIB, 'deps', p], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
   assert.match(out.stdout, /^no clone: no lockfile.*run the repo's install as usual/);
+});
+
+// #652: Python's caches come back when the code or its tests run, with no package.json anywhere.
+test('ignored Python caches are no work lost, a look-alike file still is', () => {
+  const r = repo();
+  const p = add(r, 'py');
+  writeFileSync(join(p, '.gitignore'), '__pycache__/\n*.py[co]\n.pytest_cache/\n.mypy_cache\n.ruff_cache/\n.env\nnotes.pyc.txt\n*~\nnotpyc\nmy__pycache__/\n__pycache__.bak/\n');
+  for (const d of ['__pycache__', 'agents/__pycache__', '.pytest_cache/v/cache', 'sub/.mypy_cache/3.12', '.ruff_cache/0.6']) {
+    mkdirSync(join(p, d), { recursive: true });
+    writeFileSync(join(p, d, 'x.pyc'), 'c');
+  }
+  // Look-alikes of the cache folders are kept as lost work.
+  for (const d of ['my__pycache__', '__pycache__.bak']) {
+    mkdirSync(join(p, d));
+    writeFileSync(join(p, d, 'notes.txt'), 'mine\n');
+  }
+  writeFileSync(join(p, '.mypy_cache'), 'a file, not the cache folder\n');
+  commit(p, 'old.py', 'x = 1\n');
+  writeFileSync(join(p, 'old.pyc'), 'c');
+  writeFileSync(join(p, 'old.pyo'), 'c');
+  writeFileSync(join(p, 'old.pyc~'), 'mine\n'); // ends past .pyc, and its name less one letter (old.pyc) exists
+  commit(p, 'notpy', 'x\n');
+  writeFileSync(join(p, 'notpyc'), 'mine\n'); // pyc with no dot before it, beside a notpy
+  writeFileSync(join(p, 'blob.pyc'), 'c'); // no blob.py: it may be the only copy
+  mkdirSync(join(p, 'dirsrc.py'));
+  commit(p, 'dirsrc.py/a', 'x\n');
+  writeFileSync(join(p, 'dirsrc.pyc'), 'c'); // its "source" is a folder, so it may be the only copy
+  writeFileSync(join(p, '.env'), 'TOKEN=1\n');
+  writeFileSync(join(p, 'notes.pyc.txt'), 'mine\n');
+  assert.deepEqual(ignoredLost(p, '').sort(), ['.env', '.mypy_cache', '__pycache__.bak/', 'blob.pyc', 'dirsrc.pyc', 'my__pycache__/', 'notes.pyc.txt', 'notpyc', 'old.pyc~']);
+});
+
+// #623: a release bump changes only the root package's own version in package-lock.json.
+test('deps counts package-lock.json files that differ only in the root version as equal', () => {
+  const lock = (v, dep = '1.0.0') => `${JSON.stringify({ name: 'app', version: v, lockfileVersion: 3, requires: true, packages: { '': { name: 'app', version: v }, 'node_modules/dep': { version: dep } } }, null, 2)}\n`;
+  const r = repo();
+  writeFileSync(join(r, '.gitignore'), 'node_modules/\n');
+  git(r, 'add', '.gitignore');
+  commit(r, 'package-lock.json', lock('1.0.0'));
+  mkdirSync(join(r, 'node_modules', 'dep'), { recursive: true });
+  writeFileSync(join(r, 'node_modules', 'dep', 'index.js'), '1\n');
+  const bump = add(r, 'bump');
+  writeFileSync(join(bump, 'package-lock.json'), lock('1.0.3'));
+  assert.match(cloneDeps(bump, { platform: 'linux' }).skip, /macOS \(APFS\) only/, 'the lockfile check passed');
+  const dep = add(r, 'dep');
+  writeFileSync(join(dep, 'package-lock.json'), lock('1.0.3', '2.0.0'));
+  assert.match(cloneDeps(dep, { platform: 'linux' }).skip, /package-lock\.json differs/);
+  const bad = add(r, 'bad');
+  writeFileSync(join(bad, 'package-lock.json'), '{"version":');
+  assert.match(cloneDeps(bad, { platform: 'linux' }).skip, /package-lock\.json differs/);
+
+  // Each lockfile alone in a main clone with node_modules; the worktree's copy is rewritten when `text` is given.
+  const verdict = (f, text) => {
+    const m = repo();
+    writeFileSync(join(m, '.gitignore'), 'node_modules/\n');
+    git(m, 'add', '.gitignore');
+    commit(m, f, lock('1.0.0'));
+    mkdirSync(join(m, 'node_modules'));
+    const w = add(m, 'w');
+    if (text !== undefined) writeFileSync(join(w, f), text);
+    return cloneDeps(w, { platform: 'linux' }).skip;
+  };
+  assert.match(verdict('npm-shrinkwrap.json', lock('1.0.3')), /macOS \(APFS\) only/, 'npm-shrinkwrap.json is npm\'s too');
+  for (const f of ['yarn.lock', 'pnpm-lock.yaml', 'bun.lock']) {
+    assert.match(verdict(f), /macOS \(APFS\) only/, `the same ${f} bytes clone`);
+    assert.match(verdict(f, lock('1.0.3')), new RegExp(`${f.replace('.', '\\.')} differs`), `only npm's lockfiles drop the root version (${f})`);
+  }
 });

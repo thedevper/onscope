@@ -92,9 +92,10 @@ export function uncommitted(top, { all = false } = {}) {
   }
   return out;
 }
-// Folders an install or a build makes again: an ignored path under one is no work lost with the worktree.
 // Folders an install or build makes again, when a package.json sits beside them (no .cache: tokens live there).
 const REMADE = new Set(['node_modules', '.next', '.nuxt', '.svelte-kit', '.turbo', 'dist', 'build', 'out', 'coverage', '.parcel-cache']);
+// Python's caches, which running the code or its tools makes again wherever they sit (no package.json beside them; #652).
+const PY_CACHE = new Set(['__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache']);
 // Same bytes (or the same link) at `a` and `b`: a .worktreeinclude copy of the main clone's file.
 function sameFile(a, b) {
   const [x, y] = [a, b].map((f) => quiet(() => lstatSync(f), null));
@@ -104,7 +105,8 @@ function sameFile(a, b) {
 }
 // The ignored paths of checkout `top` that git worktree remove would delete for good (a .env, a local database,
 // settings.local.json; master review of #485): all but those under a REMADE folder whose parent folder holds a package.json
-// (the top or a workspace package, so an install or build makes it again; master review 2 of #485) and files
+// (the top or a workspace package, so an install or build makes it again; master review 2 of #485), Python's caches
+// (PY_CACHE folders anywhere, and a .pyc/.pyo beside its .py; #652) and files
 // byte-equal to the main clone's at the same path. A wholly ignored folder is one entry ending in /, and counts when
 // it holds a file.
 // Whether folder `d` holds anything but folders, at any depth; an unreadable one counts as holding.
@@ -126,6 +128,8 @@ export function ignoredLost(top, main = quiet(() => mainTree(top), '')) {
     const dirs = p.split('/').filter(Boolean);
     if (!p.endsWith('/')) dirs.pop();
     if (dirs.some((d, i) => REMADE.has(d) && existsSync(join(top, ...dirs.slice(0, i), 'package.json')))) continue;
+    // A loose .pyc beside its .py comes back too; a sourceless one may be the only copy.
+    if (dirs.some((d) => PY_CACHE.has(d)) || (/\.py[co]$/.test(p) && quiet(() => lstatSync(join(top, p.slice(0, -1))).isFile(), false))) continue;
     if (main && main !== top && !p.endsWith('/') && sameFile(join(top, p), join(main, p))) continue;
     if (p.endsWith('/') && !holdsFile(join(top, p))) continue; // an empty folder loses nothing
     out.push(p);
@@ -452,8 +456,24 @@ export function sweep(repos, { dryRun = false, read = readLive, live = read(), w
   return rows;
 }
 
-// The lockfiles that pin node_modules; a clone needs every one present in either tree present and equal in both.
+// The lockfiles that pin node_modules; a clone needs every one present in either tree present in both and the same
+// (sameLock).
 const LOCKS = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+// Lockfiles `a` and `b` (Buffers) pin the same tree: the same bytes, or for npm's two the same JSON once the root
+// package's own version (top level and packages[""]) is left out, all a single-package release bump changes (#623;
+// a workspace package's own version still counts as a difference).
+function sameLock(f, a, b) {
+  if (!a || !b) return false;
+  if (a.equals(b)) return true;
+  if (f !== 'package-lock.json' && f !== 'npm-shrinkwrap.json') return false;
+  const bare = (buf) => {
+    const j = JSON.parse(buf);
+    delete j.version;
+    if (j.packages?.['']) delete j.packages[''].version;
+    return JSON.stringify(j);
+  };
+  return quiet(() => bare(a) === bare(b), false);
+}
 // Mount type of the filesystem holding `p` (the longest mount point above it), from mount(8); '' when unknown.
 function fsType(p) {
   let best = '';
@@ -480,7 +500,7 @@ export function cloneDeps(tree, { platform = process.platform, devOf = (p) => st
   const read = (d, f) => quiet(() => readFileSync(join(d, f)), null);
   const locks = LOCKS.filter((f) => read(main, f) || read(at, f));
   if (!locks.length) return { skip: 'no lockfile, so the main clone\'s node_modules may not fit' };
-  const differs = locks.filter((f) => !read(main, f)?.equals(read(at, f) ?? Buffer.alloc(0)) || !read(at, f));
+  const differs = locks.filter((f) => !sameLock(f, read(main, f), read(at, f)));
   if (differs.length) return { skip: `${differs.join(', ')} differ${differs.length === 1 ? 's' : ''} from the main clone's` };
   // cp -c silently copies in full where it cannot clone (man cp), so it runs only within one APFS volume.
   if (platform !== 'darwin') return { skip: 'copy-on-write clone is set up for macOS (APFS) only' };
