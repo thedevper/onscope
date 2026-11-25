@@ -392,10 +392,12 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     if (e.argv[0] === '/usr/local/bin/claude' && e.argv[1] === '--resume') {
       live.wakes.push(e.argv.slice(1))
       const id = e.argv[2] ?? ''
-      const listed = (live.agents as { sessionId?: string }[]).some(x => x.sessionId === id) || (live.dying.get(id)?.left ?? 0) > 0
+      // An entry still listed whose process has ended (no pid, no status) wakes as the real claude does: no copy.
+      type Row = { sessionId?: string; pid?: number; status?: string }
+      const listed = (live.agents as Row[]).some(x => x.sessionId === id && (x.pid != null || x.status != null)) || (live.dying.get(id)?.left ?? 0) > 0
       const out = live.wakeOuts.shift() ?? live.wakeOut ?? (listed ? `note: session ${id.slice(0, 8)} is already running in the background, so this started a copy as 7af02a54.\n` : `note: woke session ${id.slice(0, 8)} with its saved options (--name, --effort, --permission-mode, --settings, --model).\nbackgrounded · ${id.slice(0, 8)} · x\n`)
       if (out.includes('woke session')) delivered.push(e.argv.at(-1) ?? '')
-      if (!listed && live.woken && !out.includes('started a copy')) live.agents = [...(live.agents as object[]), { ...live.woken, status: 'busy', state: 'working' }]
+      if (!listed && live.woken && !out.includes('started a copy')) live.agents = [...(live.agents as Row[]).filter(x => x.sessionId !== id), { ...live.woken, status: 'busy', state: 'working' }]
       return { value: { exitCode: 0, stdout: out, stderr: '' } } as never
     }
     if (e.argv.includes('agents')) {
@@ -444,13 +446,15 @@ export const inSet = (waiting: string, set: string, at: number, session = 'sess-
 export const SET = '2026-11-05T10:00:00.000Z'
 export const sends = (w: { delivered: string[] }) => w.delivered
 
-// A closed session whose transcript names its folder.
+// A closed session whose transcript names its folder, which still exists.
 export function closedSession(cwd: string) {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
   return { ...workers(list), ...threads(),
     [`${DATA}/domains/shop-demo/threads/old.md`]: { text: old, mtimeMs: NOW - 60_000 },
     [`${CONFIG}/projects/-work-old/sess-gone.jsonl`]: { text: `{"type":"user","cwd":"${cwd}"}\n`, mtimeMs: NOW - 60_000 },
+    // Its folder is still there (เปิดกลับมา checks it): a worktree's .git file.
+    [`${cwd}/.git`]: { text: 'gitdir: /work/repo/.git/worktrees/old', mtimeMs: NOW - 60_000 },
     '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW },
   }
 }

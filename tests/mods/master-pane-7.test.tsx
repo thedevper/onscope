@@ -5,7 +5,7 @@
 // worker's worktree, which Orca lists as no card (orca worktree list, 2026-11-25): the tab came out orphaned.
 import { expect } from 'claude-code/testing'
 import { CLEAN, loginQuote } from '../../skills/master/scripts/lib/orca.mjs'
-import { AGENTS, BG_WORKERS, CLAUDE_BIN, MASTER_ENV, START, closedSession, missPolls, pane, test, threads, withStatus, world } from './helpers/master-pane-world'
+import { AGENTS, BG_WORKERS, CLAUDE_BIN, MASTER_ENV, START, WAKE_FAILS, closedSession, missPolls, pane, test, threads, withStatus, world } from './helpers/master-pane-world'
 
 const ORCA_ENV = { ...MASTER_ENV, TERM_PROGRAM: 'Orca', HOME: '/Users/owner', USER: 'owner' }
 const REPO = '/work/shop-demo-web'
@@ -151,4 +151,108 @@ test('in Orca, a tab still running that Orca will not switch to is not opened a 
   await ui.unmount()
   expect(creates(w)).toHaveLength(1)
   expect(w.toasts.at(-1)).toBe('onscope: worker-3 เปิดอยู่ในแท็บ Orca แล้ว แต่ Orca ไม่ยอมสลับไปให้ ลองกดที่แท็บ worker-3 ใน Orca เอง')
+})
+
+// 2026-11-25: an idle background worker ended by itself (claude agents listed no process for it), and เปิด session
+// only toasted "อาจหยุดพักอยู่" and opened nothing. Now the press wakes it as an answer would (stop-then-wake, its saved
+// options kept) and attaches to the job it comes back as, in the same view path.
+test('เปิด session on a worker whose session has ended wakes it, then attaches to it in its folder', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]], cmux: true })
+  w.live.woken = { ...AGENTS[1]!, id: 'a9' }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.wakes).toHaveLength(1)
+  expect(w.live.wakes[0]!.slice(0, 3)).toEqual(['--resume', 'sess-w3', '--bg'])
+  const ws = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'new-workspace')
+  expect(ws).toHaveLength(1)
+  expect(at(ws[0], '--cwd')).toBe('/work/shop-demo-web-workers/worker-3')
+  expect(at(ws[0], '--command')).toBe("'/usr/local/bin/claude' attach 'a9'; exit")
+  expect(w.toasts.join('\n')).not.toMatch(/ให้ดูไม่ได้/)
+})
+
+// Still listed, its process gone (no pid, no status): its old job has nothing to attach to, so it is woken too.
+test('เปิด session on a worker listed as ended wakes it, then attaches to the job it comes back as', async ($, on) => {
+  const gone = { ...AGENTS[1]!, pid: undefined, status: undefined, state: 'done' }
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], gone], cmux: true })
+  w.live.woken = { ...AGENTS[1]!, id: 'a9' }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.wakes).toHaveLength(1)
+  expect(w.live.wakes[0]!.slice(0, 3)).toEqual(['--resume', 'sess-w3', '--bg'])
+  const ws = w.runs.filter(r => r[0] === 'cmux' && r[1] === 'new-workspace')
+  expect(ws).toHaveLength(1)
+  expect(at(ws[0], '--command')).toBe("'/usr/local/bin/claude' attach 'a9'; exit")
+})
+
+// The listing read just after the wake still holds the ended entry: its old job is never attached to.
+test('เปิด session never attaches to the ended job a listing read just after the wake still holds', async ($, on) => {
+  const gone = { ...AGENTS[1]!, pid: undefined, status: undefined, state: 'done' }
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], gone], cmux: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.wakes).toHaveLength(1)
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'new-workspace')).toEqual([])
+  expect(w.toasts.at(-1)).toBe('onscope: ปลุก worker-3 แล้วแต่เปิดให้ดูไม่ได้ (claude attach) กด เปิด session อีกครั้ง')
+})
+
+// A listing that cannot be read says nothing about what runs: the worker may be running, so it is not woken.
+test('เปิด session with the session listing failing wakes nothing and says the listing could not be read', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]], cmux: true })
+  await $.session.start(START)
+  w.live.agents = 'not a list' as never
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.wakes).toEqual([])
+  expect(w.runs.filter(r => r[0] === 'cmux' && r[1] === 'new-workspace')).toEqual([])
+  expect(w.toasts.at(-1)).toBe('onscope: อ่านรายการ session ไม่ได้ เลยยังไม่ปลุก worker-3 ลองใหม่อีกครั้ง')
+})
+
+test('in Orca, เปิด session on an ended worker opens the woken session in a tab under the master\'s card', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]], env: ORCA_ENV })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
+  w.live.woken = { ...W3, id: 'a9' }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  await ui.unmount()
+  expect(w.live.wakes).toHaveLength(1)
+  const create = creates(w).at(-1)
+  expect(at(create, '--worktree')).toBe(`path:${MASTER}`)
+  expect(at(create, '--command')).toContain(`attach '\\''a9'\\''' sh '/fake-config' '${TREE}'; exit`)
+})
+
+test('เปิด session on an ended worker whose wake fails opens nothing and says why', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0]], cmux: true })
+  w.live.wakeOut = WAKE_FAILS
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'open-worker-3' })
+  for (let i = 0; i < 5; i++) await w.clock.advance(1_000) // a failed wake reads the listing again, a second apart
+  await ui.unmount()
+  expect(w.runs.some(r => r[0] === 'cmux' && r[1] === 'new-workspace')).toBe(false)
+  expect(w.toasts.at(-1)).toMatch(/^onscope: เปิด worker-3 ไม่ได้: ปลุก session ของ worker-3 ไม่สำเร็จ$/)
+})
+
+// 2026-11-25: เปิดกลับมา on a session whose worktree was removed opened a tab that died at once (its cd failed),
+// while the toast said it had opened.
+test('เปิดกลับมา on a session whose folder is gone opens nothing and says the folder is gone', async ($, on) => {
+  const files: Record<string, unknown> = { ...closedSession('/work/old') }
+  delete files['/work/old/.git']
+  const w = world(on, files as never, { cmux: true, env: ORCA_ENV })
+  w.live.orca.repos.push({ path: MASTER, externalWorktreeVisibility: 'hide' })
+  await $.session.start(START)
+  await missPolls(w)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'reopen-thread:old' })
+  await ui.unmount()
+  expect(creates(w)).toEqual([])
+  expect(w.runs.some(r => r[0] === 'cmux' || (r[0] === 'node' && r[2] === 'open'))).toBe(false)
+  expect(w.toasts.at(-1)).toBe('onscope: โฟลเดอร์ของ session sess-gon ไม่มีแล้ว (/work/old) อาจเป็น worktree ที่ลบไปแล้ว จึงไม่เปิดกลับมา')
 })

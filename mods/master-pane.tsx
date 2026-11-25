@@ -1047,7 +1047,7 @@ function whyNot(o: WakeOutcome, worker: string, at: Where | undefined, { old = f
 // A background worker: send is stop-then-wake (lib/wake.ts), with claude found on PATH, never cmux's shim (its
 // --session-id and --settings make every wake fork a copy, spike). One wake per session at a time: a second press
 // meanwhile is held as busy. focus opens `claude attach <job>` in a new cmux workspace, else a Terminal window, for
-// the owner to watch; a stopped worker has nothing to attach to.
+// the owner to watch; a stopped worker has nothing to attach to, so เปิด session wakes it first (wakeToOpen).
 type Target = { send: (text: string, stopShell?: boolean) => Promise<WakeOutcome>; focus: (worker: string) => Promise<boolean> }
 const targetAt = ($: EngineInterface, at: Where | undefined): Target | undefined => (at ? bgTarget($, at.bg, at.cwd, at.job) : undefined)
 const waking = new Set<string>()
@@ -1918,6 +1918,12 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
     return toast$(`onscope: session ${session.slice(0, 8)} อาจยังเปิดอยู่ เลยยังไม่เปิดซ้ำ`)
   }
   const cwd = await sessionCwd($, session)
+  // A folder that is gone (a removed worktree): the tab's cd would fail and the tab die at once (2026-11-25), so
+  // nothing opens. A check that cannot run says nothing: the open goes ahead.
+  if (cwd && !(await $.fs.exists(cwd).catch(() => true))) {
+    await note($, 'reopen.refused', { session, cwd, missing: true })
+    return toast$(`onscope: โฟลเดอร์ของ session ${session.slice(0, 8)} ไม่มีแล้ว (${cwd}) อาจเป็น worktree ที่ลบไปแล้ว จึงไม่เปิดกลับมา`)
+  }
   // Prompt suggestions as the owner has them: the pane no longer types into a reopened session (0.3.11). claude found on
   // PATH now, written absolute, not cmux's shim. None there: the owner is told what to install instead.
   const claude = await findTool($, 'claude')
@@ -1947,11 +1953,38 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
   return toast$(`onscope: เปิด session กลับมาเองไม่ได้${cwd ? '' : ' (หาโฟลเดอร์ของมันไม่เจอ)'}${copied.isCopied ? ` คัดลอกคำสั่ง${answer ? 'ที่มีคำตอบอยู่ด้วย' : ''}แล้ว` : ''}`)
 }
 
+// เปิด session on a background worker whose session has ended (no job listed, or listed as ended: an idle worker
+// ends by itself, 2026-11-25, and the press opened nothing): woken as an answer wakes it (stop-then-wake, its saved
+// options and settings kept, lib/wake.ts), then attached as a running one is, so the owner always gets a live session.
+const OPEN_WAKE = 'The owner opened your session from the master pane to watch it. Read your inbox, then carry on with your work; if you wait on nothing, say so in one line.'
+async function wakeToOpen($: EngineInterface, worker: string, at: Where) {
+  toast($, `onscope: ${worker} หยุดพักอยู่ กำลังปลุกแล้วเปิดให้ดู`)
+  const o = await targetAt($, at)!.send(OPEN_WAKE)
+  await note($, 'open.wake', { worker, session: at.bg, outcome: o })
+  if (o !== 'sent') return toast($, `onscope: เปิด ${worker} ไม่ได้: ${whyNot(o, worker, at)}`)
+  await readAgents($, await $.clock.now(), true) // the listing cached before the wake has no job for it
+  const { where: woke, agent } = await findWorker($, worker)
+  // A view opened before the session ended is attached to nothing: never switched to, nor held as just opened.
+  views.set(worker, (views.get(worker) ?? []).filter(r => !r.startsWith('orca:')))
+  focusedAt.delete(worker)
+  // Only a job that runs: a listing read just after the wake can still hold the ended entry.
+  if (woke?.job && !(agent && ended(agent)) && (await targetAt($, woke)!.focus(worker))) return
+  toast($, `onscope: ปลุก ${worker} แล้วแต่เปิดให้ดูไม่ได้ (claude attach) กด เปิด session อีกครั้ง`)
+}
+
 async function openSession($: EngineInterface, worker: string, surface: RenderSurface) {
   const { where: at, adopted, agent } = await findWorker($, worker)
   if (at) {
+    if (!at.job || (agent && ended(agent))) {
+      // No job in a list that could not be read says nothing about what runs: a running worker would be stopped.
+      const listing = await readAgents($, await $.clock.now(), true)
+      if (listing.error || listing.okAt !== listing.at) return void toast($, `onscope: อ่านรายการ session ไม่ได้ เลยยังไม่ปลุก ${worker} ลองใหม่อีกครั้ง`)
+      const fresh = await findWorker($, worker)
+      if (fresh.where?.job && !(fresh.agent && ended(fresh.agent))) return void ((await targetAt($, fresh.where)!.focus(worker)) || toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach)`))
+      return wakeToOpen($, worker, fresh.where ?? at)
+    }
     if (await targetAt($, at)!.focus(worker)) return
-    return void toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach) ${worker} อาจหยุดพักอยู่: จะตื่นเองเมื่อมีคำตอบ`)
+    return void toast($, `onscope: เปิด ${worker} ให้ดูไม่ได้ (claude attach)`)
   }
   // An adopted worker is the owner's own session, under its own name (or id): the pane never opens it.
   if (adopted) {

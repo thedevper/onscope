@@ -1355,7 +1355,7 @@ test('reopen resumes a session in the folder whose project holds its transcript,
   const base = closedSession('/work/old')
   delete base[`${CONFIG}/projects/-work-old/sess-gone.jsonl`]
   const lines = ['/work/old', tree, `${tree}/sub`].map(c => `{"type":"user","cwd":"${c}"}`).join('\n')
-  const w = world(on, { ...base, [`${CONFIG}/projects/-work-old--claude-worktrees-x/sess-gone.jsonl`]: { text: `${lines}\n`, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  const w = world(on, { ...base, [`${CONFIG}/projects/-work-old--claude-worktrees-x/sess-gone.jsonl`]: { text: `${lines}\n`, mtimeMs: NOW - 60_000 }, [`${tree}/.git`]: { text: 'gitdir: /work/old/.git/worktrees/x', mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
   await $.session.start(START)
   await missPolls(w)
   const ui = await $.ui.mount(pane('terminal'))

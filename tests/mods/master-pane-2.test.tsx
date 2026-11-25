@@ -276,6 +276,7 @@ const w3Closed = (on: On, waiting: string, olderTarget = false) => {
   const w = adoptedWorld(on, waiting, [AGENTS[0]], { olderTarget })
   Object.assign(w.files, {
     [`${CONFIG}/projects/-work-w3/sess-w3.jsonl`]: { text: '{"type":"user","cwd":"/work/w3"}\n', mtimeMs: NOW - 60_000 },
+    '/work/w3/.git': { text: 'gitdir: /work/repo/.git/worktrees/w3', mtimeMs: NOW - 60_000 }, // its folder is still there
     '/usr/local/bin/claude': { text: '#!/bin/sh', mtimeMs: NOW },
   })
   return w
