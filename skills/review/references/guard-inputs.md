@@ -2,6 +2,8 @@
 
 Read when the diff adds or changes a check, guard, matcher, regex, filter, allowlist or exception (lens 5, `guards`). Run every class that fits what it reads and list each input with its result in `Runs:`; a class not run is named `unchecked`.
 
+Mark each bypass `inside` or `outside` the destination's `Threat model:` line and judge it as lens 5's **Threat model** rule says (#658): outside is a documented limit, never a must-fix. Judge each input by how it would arise, not by its heading: a command defined at run time often needs a steered worker, while a name set earlier or indirection can come from a copied snippet too.
+
 ## Every guard
 - The plain bad case, and the read-only look-alike that must pass.
 - Multi-line: its own line after another command, a backslash-continued line, an expression left open at the line end, a string joined to the next line.
