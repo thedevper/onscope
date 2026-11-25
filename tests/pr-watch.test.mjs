@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { tempDir } from './helpers.mjs';
 import { unread } from '../scripts/lib/inbox.mjs';
-import { FROM, MARK, PR_LOG, PR_STATE, PUSH_CAP, prWatch, replyDirect, snapshot, step } from '../skills/master/scripts/lib/pr-watch.mjs';
+import { FROM, MARK, PR_LOG, PR_STATE, PUSH_CAP, prWatch, readAs, replyDirect, snapshot, step } from '../skills/master/scripts/lib/pr-watch.mjs';
 
 // gh's GraphQL answer for one PR, as `gh api graphql` prints it (shape read from a real run on 2026-11-25).
 const H1 = 'a'.repeat(40);
@@ -136,9 +136,9 @@ test('a merged PR ends with one metrics line and its watch', () => {
 function watcher(D, answers, wakeCode = 0, o = {}) {
   writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'refund', kind: 'bg', session: 's1', worktree: '/wt/refund' }, { name: 'mine', kind: 'adopted', session: 's2', worktree: '/wt/mine' }] }));
   const calls = { gh: [], wake: [] };
-  let t = 0;
+  let t = o.t0 ?? 0;
   const lines = prWatch({
-    D, everyMs: 1000, now: () => (t += 1000), owners: o.owners ?? (async () => ['acme']),
+    D, everyMs: 1000, now: () => (t += 1000), owners: o.owners ?? (async () => ['acme']), ghAs: o.ghAs,
     pushed: (dir) => ({ branch: 'feat/x', head: H1, time: 0, repo: dir === '/wt/refund' ? 'acme/app' : 'acme/mine' }),
     gh: async (repo, branch) => {
       calls.gh.push([repo, branch]);
@@ -174,8 +174,9 @@ test('a worker that runs gets the SendMessage line in the master\'s watch; a fai
   const E = tempDir();
   const failed = watcher(E, [new Error('HTTP 401: Bad credentials')]);
   const [[k2, l2]] = await failed.lines();
-  assert.equal(k2, `pr-read-failed:refund:${H1}`);
-  assert.match(l2, /could not read refund's PR on acme\/app feat\/x \(HTTP 401: Bad credentials\)/);
+  assert.match(k2, /^pr-read-failed:acme\/app feat\/x - auth:\d+$/);
+  assert.match(l2, /could not read refund's PR on acme\/app feat\/x, read with the active gh account \(HTTP 401: Bad credentials\)/);
+  assert.match(l2, /check gh auth status/, 'bad credentials are an auth problem');
   assert.equal(unread(E, 'refund').length, 0);
 });
 
@@ -237,4 +238,182 @@ test('a wake that may have reached is not sent twice; a failed owner read and a 
   const [[k3]] = await f.lines();
   assert.match(k3, /^pr-state-reset:/);
   assert.equal(JSON.parse(readFileSync(join(F, PR_STATE), 'utf8')).refund.number, 7, 'started again');
+});
+
+// #646: a repo only another logged-in gh account can see is read as that account (broker.json prAccounts).
+test('a repo whose owner is in broker.json prAccounts is read as that account, others with the active one', async () => {
+  const D = tempDir();
+  writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts: { Acme: 'work-account' } }));
+  const as = [];
+  const { lines, calls } = watcher(D, [], 0, { ghAs: async (account, repo, branch) => (as.push([account, repo, branch]), answer()) });
+  assert.deepEqual(await lines(), []);
+  assert.deepEqual(as, [['work-account', 'acme/app', 'feat/x']], 'the owner matched without case');
+  assert.deepEqual(calls.gh, [], 'the active account is not asked for a mapped owner');
+  const E = tempDir();
+  writeFileSync(join(E, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'bad name;rm' } }));
+  const bad = watcher(E, [answer()], 0, { ghAs: async () => assert.fail('an account name gh cannot have is never used') });
+  const [[key, line]] = await bad.lines();
+  assert.match(key, /^pr-accounts-bad:\d+$/);
+  assert.match(line, /prAccounts.*acme/);
+  assert.equal(bad.calls.gh.length, 1, 'read with the active account instead');
+  assert.deepEqual(await watcher(E, [answer()], 0, { t0: 3_600_000 }).lines(), [], 'a bad map too is said once a day');
+  writeFileSync(join(E, 'broker.json'), JSON.stringify({ prAccounts: {} }));
+  await watcher(E, [answer()], 0, { t0: 7_200_000 }).lines();
+  writeFileSync(join(E, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'bad name;rm' } }));
+  assert.equal((await watcher(E, [answer()], 0, { t0: 10_800_000 }).lines())[0]?.[0]?.split(':')[0], 'pr-accounts-bad', 'fixed, then broken again: news at once');
+});
+
+const UNSEEN_SAMPLES = ["GraphQL: Could not resolve to a Repository with the name 'acme/app'.", 'HTTP 404: Not Found', 'HTTP 403: Resource protected by organization SAML enforcement', 'gh: Resource not accessible by integration (HTTP 403)'];
+// gh's own form puts the code after the words (read from gh's api output).
+const RATE_SAMPLES = ['gh: API rate limit exceeded for user ID 1234. (HTTP 403)', 'HTTP 403: API rate limit exceeded for user', 'gh: You have exceeded a secondary rate limit. (HTTP 403)'];
+const OTHER_SAMPLES = ['exec: "gh": executable file not found in $PATH', 'gh: command not found', 'HTTP 502: Bad Gateway', 'ran past 30 s', 'dial tcp: connect: connection refused'];
+
+test('only a repo the account cannot see gets the prAccounts hint; a rate limit, an auth or another failure gets its own line', async () => {
+  const hint = async (msg, D = tempDir()) => (await watcher(D, [new Error(msg)]).lines())[0][1];
+  for (const s of UNSEEN_SAMPLES) assert.match(await hint(s), /map it in broker\.json prAccounts/, s);
+  for (const s of RATE_SAMPLES) {
+    const l = await hint(s);
+    assert.match(l, /rate limit: it passes on its own/, s);
+    assert.doesNotMatch(l, /prAccounts, as/, s);
+  }
+  for (const s of OTHER_SAMPLES) assert.match(await hint(s), /gh could not finish the read/, s);
+  assert.match(await hint('HTTP 401: Bad credentials'), /check gh auth status/);
+});
+
+test('with a mapped account, "can see" is said only when it cannot see the repo', async () => {
+  const mapped = async (err) => {
+    const D = tempDir();
+    writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'work-account' } }));
+    return (await watcher(D, [], 0, { ghAs: async () => { throw err; } }).lines())[0][1];
+  };
+  for (const s of UNSEEN_SAMPLES) assert.match(await mapped(new Error(s)), /check that work-account can see acme\/app/, s);
+  for (const s of [...RATE_SAMPLES, ...OTHER_SAMPLES]) assert.doesNotMatch(await mapped(new Error(s)), /can see/, s);
+  const tokenRead = Object.assign(new Error("could not read gh's token for work-account (not logged in here, or a gh older than 2.40: exit 1)"), { tokenRead: true });
+  const l = await mapped(tokenRead);
+  assert.match(l, /check gh auth status for work-account/);
+  assert.doesNotMatch(l, /can see/);
+});
+
+test('the once-a-day mark is per repo, branch, account and class: a new cause or a changed mapping is said at once', async () => {
+  const D = tempDir();
+  const said = async (err, t0, ghAs) => (await watcher(D, [err], 0, { t0, ghAs }).lines()).filter(([k]) => k.startsWith('pr-read-failed:')).length;
+  assert.equal(await said(new Error(UNSEEN_SAMPLES[0]), 0), 1);
+  assert.equal(await said(new Error(UNSEEN_SAMPLES[1]), 1_000_000), 0, 'the same class within the day: quiet');
+  assert.equal(await said(new Error(RATE_SAMPLES[0]), 2_000_000), 1, 'a new cause: said at once');
+  writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'work-account' } }));
+  assert.equal(await said(null, 3_000_000, async () => { throw new Error(UNSEEN_SAMPLES[0]); }), 1, 'a new mapping: said at once');
+  assert.equal(await said(null, 4_000_000, async () => { throw new Error(UNSEEN_SAMPLES[0]); }), 0);
+  // A read that works clears every mark of that repo and branch.
+  assert.equal(await said(null, 5_000_000, async () => answer()), 0);
+  writeFileSync(join(D, 'broker.json'), JSON.stringify({}));
+  assert.equal(await said(new Error(UNSEEN_SAMPLES[0]), 6_000_000), 1, 'cleared by the read that worked');
+  assert.equal(await said(new Error(RATE_SAMPLES[0]), 7_000_000), 1);
+});
+
+test('an owner named like an Object property maps to nothing unless broker.json names it', async () => {
+  const run = async (prAccounts) => {
+    const D = tempDir();
+    if (prAccounts) writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts }));
+    writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'c', kind: 'bg', session: 's1', worktree: '/wt/c' }] }));
+    const calls = { gh: 0, as: [] };
+    let t = 0;
+    const lines = await prWatch({
+      D, everyMs: 1000, now: () => (t += 1000), owners: async () => ['constructor'], wake: async () => ({ code: 0, out: '' }),
+      pushed: () => ({ branch: 'feat/x', head: H1, time: 0, repo: 'constructor/app' }),
+      gh: async () => (calls.gh++, answer({ from: 'constructor/app' })),
+      ghAs: async (a) => (calls.as.push(a), answer({ from: 'constructor/app' })),
+    })();
+    return { lines, calls };
+  };
+  for (const m of [null, { acme: 'work-account' }]) {
+    const { lines, calls } = await run(m);
+    assert.deepEqual(calls, { gh: 1, as: [] }, 'read with the active account');
+    assert.deepEqual(lines.filter(([k]) => k.startsWith('pr-read-failed:')), []);
+  }
+  assert.deepEqual((await run({ constructor: 'work-account' })).calls, { gh: 0, as: ['work-account'] });
+});
+
+test('prAccounts entries gh cannot use are said: a non-string account, an owner or account name gh cannot have', async () => {
+  for (const prAccounts of [{ acme: 42 }, { 'bad owner;': 'work-account' }, { acme: '-dash' }, ['acme']]) {
+    const D = tempDir();
+    writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts }));
+    const w = watcher(D, [answer()], 0, { ghAs: async () => assert.fail('never read as a bad entry') });
+    const [[key]] = await w.lines();
+    assert.match(key, /^pr-accounts-bad:/, JSON.stringify(prAccounts));
+    assert.equal(w.calls.gh.length, 1);
+  }
+});
+
+test('a failed read says which account read it and how to map another, and wakes the master once a day per repo, branch and account', async () => {
+  const D = tempDir();
+  const fail = () => new Error("gh: Could not resolve to a Repository with the name 'acme/app'.");
+  // Each --once start is a new watch on the same data folder.
+  const [[key, line]] = await watcher(D, [fail()]).lines();
+  assert.match(key, /^pr-read-failed:acme\/app feat\/x - unseen:\d+$/, 'a new key each time it is said: broker.mjs drops a key it has seen');
+  assert.match(line, /read with the active gh account/);
+  assert.match(line, /broker\.json prAccounts, as \{"acme": "<account>"\}/);
+  assert.doesNotMatch(line, /check gh auth status/, 'auth is fine: the account is the wrong one');
+  assert.deepEqual(await watcher(D, [fail()], 0, { t0: 3_600_000 }).lines(), [], 'a second start within the day: quiet');
+  assert.equal((await watcher(D, [fail()], 0, { t0: 86_400_000 }).lines()).length, 1, 'said again a day later');
+  // A read that works clears it: a later failure is news at once.
+  await watcher(D, [answer()], 0, { t0: 90_000_000 }).lines();
+  assert.equal((await watcher(D, [fail()], 0, { t0: 90_100_000 }).lines()).length, 1);
+  const E = tempDir();
+  writeFileSync(join(E, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'work-account' } }));
+  const [[, mapped]] = await watcher(E, [], 0, { ghAs: async () => { throw fail(); } }).lines();
+  assert.match(mapped, /read as work-account \(broker\.json prAccounts\)/);
+  const F = tempDir();
+  writeFileSync(join(F, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'alice_acme' } }));
+  const emu = [];
+  assert.deepEqual(await watcher(F, [], 0, { ghAs: async (a) => (emu.push(a), answer()) }).lines(), []);
+  assert.deepEqual(emu, ['alice_acme'], 'an Enterprise Managed User login has an underscore');
+});
+
+test('one worker\'s read that works does not clear another\'s failure on the same repo (per repo and branch)', async () => {
+  const D = tempDir();
+  writeFileSync(join(D, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'a', kind: 'bg', session: 's1', worktree: '/wt/a' }, { name: 'b', kind: 'bg', session: 's2', worktree: '/wt/b' }] }));
+  const start = (t0) => {
+    let t = t0;
+    return prWatch({
+      D, everyMs: 1000, now: () => (t += 1000), owners: async () => ['acme'], wake: async () => ({ code: 0, out: '' }),
+      pushed: (dir) => ({ branch: dir === '/wt/a' ? 'feat/a' : 'feat/b', head: H1, time: 0, repo: 'acme/app' }),
+      gh: async (repo, branch) => { if (branch === 'feat/b') throw new Error('HTTP 502: Bad Gateway'); return answer(); },
+    })();
+  };
+  assert.equal((await start(0)).filter(([k]) => k.startsWith('pr-read-failed:')).length, 1);
+  assert.deepEqual((await start(3_600_000)).filter(([k]) => k.startsWith('pr-read-failed:')), [], 'b is still said once a day');
+});
+
+test('readAs reads with GH_TOKEN from gh auth token -u and never prints the token', async () => {
+  const bin = tempDir();
+  const log = join(bin, 'log');
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+echo "$1 $2 $3 $4 token=$GH_TOKEN gt=$GITHUB_TOKEN ov=$ONSCOPE_PROBE" >> "${log}"
+if [ "$1 $2" = "auth token" ]; then [ "$4" = work-account ] && { echo gho_SECRET123; exit 0; }; echo "no oauth token found for $4" >&2; exit 1; fi
+[ "$GH_TOKEN" = gho_SECRET123 ] && { echo '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}'; exit 0; }
+echo "HTTP 401 for token $GH_TOKEN" >&2; exit 1
+`, { mode: 0o755 });
+  // A token or a master variable of the master's own environment would win over the stored account, or tell gh it
+  // runs in the master.
+  const keep = Object.fromEntries(['PATH', 'GH_TOKEN', 'GITHUB_TOKEN', 'ONSCOPE_PROBE'].map((k) => [k, process.env[k]]));
+  process.env.PATH = `${bin}:${keep.PATH}`;
+  Object.assign(process.env, { GH_TOKEN: 'gho_PARENT', GITHUB_TOKEN: 'ghp_PARENT', ONSCOPE_PROBE: 'master' });
+  try {
+    assert.deepEqual(await readAs('work-account', 'acme/app', 'feat/x', bin), { data: { repository: { pullRequests: { nodes: [] } } } });
+    const seen = readFileSync(log, 'utf8');
+    assert.match(seen, /^auth token -u work-account token= gt= ov=\napi graphql /, 'the token read runs without a token or master variable');
+    assert.match(seen, / token=gho_SECRET123 gt= ov=\n$/, 'the read gets only the stored token');
+    await assert.rejects(readAs('nobody', 'acme/app', 'feat/x', bin), (err) => /could not read gh's token for nobody \(not logged in here/.test(err.message) && err.tokenRead === true && !/SECRET/.test(err.message));
+    const n = readFileSync(log, 'utf8').length;
+    await assert.rejects(readAs('bad;name', 'acme/app', 'feat/x', bin), /is not a gh account name/);
+    assert.equal(readFileSync(log, 'utf8').length, n, 'a name gh cannot have never reaches gh');
+    // gh auth token that fails but prints a token-looking line: no read, and the line is not in the error.
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho "$1" >> "${log}"\n[ "$1" = auth ] && { echo gho_SECRET123; exit 1; }; echo '{}'\n`, { mode: 0o755 });
+    await assert.rejects(readAs('work-account', 'acme/app', 'feat/x', bin), (err) => err.tokenRead === true && !/SECRET/.test(err.message));
+    assert.doesNotMatch(readFileSync(log, 'utf8').slice(n), /^api$/m, 'no read after a failed token read');
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\n[ "$1" = auth ] && { echo gho_SECRET123; exit 0; }; echo "HTTP 401 for token $GH_TOKEN" >&2; exit 1\n', { mode: 0o755 });
+    await assert.rejects(readAs('work-account', 'acme/app', 'feat/x', bin), (err) => /HTTP 401/.test(err.message) && !/SECRET/.test(err.message));
+  } finally {
+    for (const [k, v] of Object.entries(keep)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
 });

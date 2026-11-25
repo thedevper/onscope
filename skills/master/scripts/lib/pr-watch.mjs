@@ -7,12 +7,14 @@
 // worker is D/pr-watch.json, so a re-armed watch sends no event twice; a merged or closed PR is polled no more and
 // leaves one line in D/pr-care.jsonl (time from red to green, pushes, reruns, escalations, threads), for rule 7.
 // Ideas borrowed, no code: Claude Code's /ship and /pr-steward (https://code.claude.com/docs/en/ship-command).
+import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import { readJson, writeJsonAtomic } from '../../../../scripts/lib/io.mjs';
 import { send, unread } from '../../../../scripts/lib/inbox.mjs';
 import { withLock } from '../../../../scripts/lib/lock.mjs';
 import { clean } from '../../../../scripts/lib/redact.mjs';
+import { MASTER_VAR } from '../../../../scripts/lib/wake.mjs';
 import { pushed as pushedTree } from './inbox-watch.mjs';
 
 export const PR_STATE = 'pr-watch.json';
@@ -24,6 +26,22 @@ export const MARK = '<!-- onscope:pr-care -->';
 // At most this many pushes per issue (one failing check, one thread, a conflict); then the worker stops and asks.
 export const PUSH_CAP = 3;
 const WRITE_ASSOC = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+// #646: the state file's entry for failed reads, { "<owner/name> <branch> <account or -> <class>": time said }; no
+// worker name holds a #.
+const FAILED = '#readFailed';
+const DAY = 86_400_000;
+// What a failed read was, from gh's first line (a token that could not be read is `auth`): a rate limit, wherever its
+// words sit (gh prints "API rate limit exceeded for user ID 1. (HTTP 403)"); a repo the account cannot see; bad
+// credentials; anything else (a timeout, a connection error, gh itself).
+const failClass = (why, err) =>
+  err?.tokenRead ? 'auth'
+    : /rate limit/i.test(why) ? 'rate'
+      : /could not resolve to a repository|\bHTTP 40[34]\b|SAML|not accessible/i.test(why) ? 'unseen'
+        : /\bHTTP 401\b|bad credentials/i.test(why) ? 'auth' : 'other';
+// The FAILED entry for a broker.json prAccounts with bad entries (no repo is named so).
+const MAP = 'broker.json prAccounts';
+// A GitHub login: what gh auth token -u can name (letters, digits, inner dashes or underscores, as an Enterprise Managed User has, at most 39).
+const ACCOUNT = /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$/;
 
 export const QUERY = `query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name){pullRequests(headRefName:$branch,first:10,orderBy:{field:CREATED_AT,direction:DESC}){nodes{
 number url state headRefOid baseRefName headRepository{nameWithOwner} mergeable mergeStateStatus
@@ -48,6 +66,45 @@ export const replyDirect = (repo, owners = []) => {
   const o = String(repo ?? '').split('/')[0].toLowerCase();
   return Boolean(o) && owners.some((x) => String(x).toLowerCase() === o);
 };
+
+// #646: gh reads as the active account, which may not see a repo another logged-in account can. broker.json
+// prAccounts ({"<repo owner>": "<gh account>"}) names the account per owner: an explicit map, not a try of each
+// logged-in account, so no repo is ever read as an account the owner did not pick. Entries gh cannot use are said
+// and skipped (that owner is read with the active account): [map, the line that says the bad ones, or null].
+function accountsOf(D) {
+  let m;
+  try {
+    m = readJson(join(D, 'broker.json'))?.prAccounts;
+  } catch {
+    return [Object.create(null), null]; // a damaged broker.json: broker.mjs reads its defaults too
+  }
+  if (m == null) return [Object.create(null), null];
+  const ok = Object.create(null); // an owner named constructor finds nothing of Object's
+  const bad = [];
+  if (typeof m !== 'object' || Array.isArray(m)) bad.push('it is not an object');
+  else for (const [o, a] of Object.entries(m)) if (ACCOUNT.test(o) && typeof a === 'string' && ACCOUNT.test(a)) ok[o.toLowerCase()] = a; else bad.push(o);
+  return [ok, bad.length ? `broker.json prAccounts has entries gh cannot use (${quoteText(bad.join(', '), 160)}): each is "<repo owner>": "<gh account>"; those repos are read with the active gh account; said once a day` : null];
+}
+
+const ghRun = (args, env, cwd) =>
+  new Promise((res) => execFile('gh', args, { encoding: 'utf8', timeout: 30_000, maxBuffer: 8_000_000, env, cwd }, (err, stdout, stderr) => res({ err, stdout: stdout ?? '', stderr: stderr ?? '' })));
+const firstLine = (r) => String(r.stderr).trim().split('\n')[0] || (r.err?.killed ? 'ran past 30 s' : `exit ${r.err?.code}`);
+
+// gh's GraphQL answer for the PRs on `branch` of `repo`, read as `account`: its token from gh's own store
+// (gh auth token -u), passed to that one gh call as GH_TOKEN. The token is never in an error, a line or a log.
+// Without the master's variables, as broker.mjs runs gh; without a GH_TOKEN or GITHUB_TOKEN of its own, which gh
+// would put before the stored account.
+export async function readAs(account, repo, branch, cwd) {
+  if (!ACCOUNT.test(account)) throw new Error(`"${quoteText(account, 40)}" is not a gh account name`);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !MASTER_VAR.test(k) && k !== 'GH_TOKEN' && k !== 'GITHUB_TOKEN'));
+  const t = await ghRun(['auth', 'token', '-u', account], env, cwd);
+  const token = t.err ? '' : t.stdout.trim();
+  if (!token) throw Object.assign(new Error(`could not read gh's token for ${account} (not logged in here, or a gh older than 2.40: ${quoteText(firstLine(t), 120)})`), { tokenRead: true });
+  const [owner, name] = repo.split('/');
+  const r = await ghRun(['api', 'graphql', '-f', `query=${QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-f', `branch=${branch}`], { ...env, GH_TOKEN: token }, cwd);
+  if (r.err) throw new Error(firstLine(r).replaceAll(token, '<token>'));
+  return JSON.parse(r.stdout);
+}
 
 // The PR as the watch compares it, from gh's GraphQL answer; null when the branch has no PR. Throws on a shape it
 // cannot read, which the watch reports as a failed read, never as "no PR". `head` (owner/name): only a PR from that repo
@@ -188,8 +245,9 @@ function load(file, out, t) {
 
 // The watcher: `prLines()` runs one pass when its time has come and returns [key, line] pairs for the master (only a
 // failed read or a wake that did not land: an event that reached its worker costs the master nothing). `gh(repo,
-// branch)` returns gh's GraphQL answer or throws; `wake(name)` returns { code, out } from worker.mjs --nudge.
-export function prWatch({ D, gh, wake, owners = async () => [], bots = [], now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
+// branch)` returns gh's GraphQL answer or throws; `ghAs(account, repo, branch, D)` the same read as a broker.json
+// prAccounts account; `wake(name)` returns { code, out } from worker.mjs --nudge.
+export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], bots = [], now = Date.now, everyMs = 180_000, pushed = pushedTree }) {
   let at = 0;
   let mine; // the owners, read once per watch
   const file = join(D, PR_STATE);
@@ -203,6 +261,10 @@ export function prWatch({ D, gh, wake, owners = async () => [], bots = [], now =
       workers = (readJson(join(D, 'workers.json'))?.workers ?? []).filter((w) => w && w.kind === 'bg' && typeof w.name === 'string' && typeof w.worktree === 'string');
     } catch {} // a registry being rewritten: the next pass reads it
     const before = withLock(file, () => load(file, out, t));
+    const [accounts, badMap] = workers.length ? accountsOf(D) : [Object.create(null), null];
+    if (badMap) {
+      if (!failed(MAP, true, out, t)) out.push([`pr-accounts-bad:${t}`, badMap]);
+    } else if (before[FAILED]?.[MAP] !== undefined) failed(MAP, false, out, t);
     for (const w of workers) {
       const p = pushed(w.worktree);
       if (!p || !p.repo) continue;
@@ -212,12 +274,32 @@ export function prWatch({ D, gh, wake, owners = async () => [], bots = [], now =
       // Merged or closed: read only every tenth pass (reopened, or a new PR), until the branch moves on (`local`, the
       // pushed head when it ended).
       if (saved?.done && saved.branch === p.branch && saved.local === p.head && t - (saved.readAt ?? 0) < 10 * everyMs) continue;
+      const owner = p.repo.split('/')[0];
+      const as = accounts[owner.toLowerCase()];
+      // The mark is per repo, branch, account and class: one worker's read that works never clears another's on the
+      // same repo, and a changed mapping or a new cause is said at once.
+      const base = `${p.repo} ${p.branch}`;
       let snap;
       try {
-        snap = snapshot(await gh(p.repo, p.branch), bots, p.repo);
+        snap = snapshot(await (as ? ghAs(as, p.repo, p.branch, D) : gh(p.repo, p.branch)), bots, p.repo);
       } catch (err) {
-        out.push([`pr-read-failed:${w.name}:${p.head}`, `the PR watch could not read ${w.name}'s PR on ${p.repo} ${p.branch} (${String(err.message).split('\n')[0].slice(0, 160)}): it tries again each pass; check gh auth status if this stays`]);
+        const why = String(err.message).split('\n')[0].slice(0, 160);
+        const cls = failClass(why, err);
+        const mark = `${base} ${as ?? '-'} ${cls}`;
+        if (failed(mark, true, out, t)) continue;
+        const hint = {
+          unseen: as ? `check that ${as} can see ${p.repo} (gh auth status lists the logged-in accounts)` : `if another logged-in account can see ${owner}, map it in broker.json prAccounts, as {"${owner}": "<account>"}`,
+          auth: as ? `check gh auth status for ${as}` : 'check gh auth status',
+          rate: "GitHub's rate limit: it passes on its own",
+          other: 'gh could not finish the read (a timeout, a connection error or gh itself): look again if this stays',
+        }[cls];
+        // The key holds the time it was said: broker.mjs drops a key it has seen, which would hide the next failure.
+        out.push([`pr-read-failed:${mark}:${t}`, `the PR watch could not read ${w.name}'s PR on ${p.repo} ${p.branch}, ${as ? `read as ${as} (broker.json prAccounts)` : 'read with the active gh account'} (${why}): ${hint}; it tries again each pass and says this once a day`]);
         continue;
+      }
+      if (Object.keys(before[FAILED] ?? {}).some((k) => k.startsWith(`${base} `))) {
+        failed(base, false, out, t);
+        for (const k of Object.keys(before[FAILED])) if (k.startsWith(`${base} `)) delete before[FAILED][k];
       }
       if (!snap) continue;
       // The owners: read once per watch; a failed read is said and counts as none (replies wait for the owner) this pass.
@@ -251,6 +333,22 @@ export function prWatch({ D, gh, wake, owners = async () => [], bots = [], now =
     }
     return out;
   };
+
+  // #646: a failed read is said once a day per repo, branch, account and class, kept in the state file: each --once
+  // start is a new watch, and broker.mjs's seen file forgets a line a --once ended before (a card asks it to keep
+  // them). `failing`: true marks `mark` and returns true when it was said within the day; false clears `mark` and
+  // every mark under it (`<repo> <branch>` clears all of that branch's), so the next failure is said at once.
+  function failed(mark, failing, out, t) {
+    return withLock(file, () => {
+      const all = load(file, out, t);
+      const f = (all[FAILED] ??= {});
+      if (failing && t - (Object.hasOwn(f, mark) ? f[mark] : -Infinity) < DAY) return true;
+      if (failing) f[mark] = t;
+      else for (const k of Object.keys(f)) if (k === mark || k.startsWith(`${mark} `)) delete f[k];
+      writeJsonAtomic(file, all);
+      return false;
+    });
+  }
 
   // Wakes the worker for event `id`; the pending wake is cleared once worker.mjs answered, whatever it said.
   async function wakeUp(name, id, out) {
