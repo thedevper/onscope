@@ -2896,6 +2896,70 @@ test('cmux cut off by its timeout opens no Terminal window too: it may still ope
   assert.match(res.stdout, /could not open a terminal \(cmux did not answer within 1 s and may still open "onscope-trust"; no Terminal window was opened, so it is not opened twice\)/);
 });
 
+// From a master in Orca (TERM_PROGRAM Orca, 2026-11-25): the trust session opens in a new Orca tab under the repo in
+// Orca's sidebar, the repo added to Orca first when Orca does not know it. The fake CLI runs as worker.mjs runs Orca's
+// (env -i, PATH /usr/bin:/bin), so it is a /bin/sh script: it logs each call's argv (one per line, fields split by
+// \x1f), knows the repo once `repo add` ran, and with `refuse` in bin/orca-mode fails every call as a stopped Orca does
+// (`hang`: a terminal call outlasts a 1 s timeout).
+const FAKE_ORCA = `#!/bin/sh
+d=$(dirname "$0")
+for a; do printf '%s\\037' "$a"; done >> "$d/orca-calls.log"
+printf '\\n' >> "$d/orca-calls.log"
+if [ -f "$d/orca-mode" ] && grep -q hang "$d/orca-mode" && [ "$1" = terminal ]; then sleep 3; fi
+if [ -f "$d/orca-mode" ] && grep -q refuse "$d/orca-mode"; then printf '{"ok":false,"error":{"code":"runtime_unavailable","message":"Orca is not running"}}\\n'; exit 1; fi
+case "$1 $2" in
+  "terminal create") if [ -f "$d/orca-known" ]; then printf '{"ok":true,"result":{"terminal":{"handle":"term_1"}}}\\n'; else printf '{"ok":false,"error":{"code":"selector_not_found","message":"No worktree matches"}}\\n'; exit 1; fi ;;
+  "repo list") printf '{"ok":true,"result":{"repos":[]}}\\n' ;;
+  "repo add") : > "$d/orca-known"; printf '{"ok":true,"result":{}}\\n' ;;
+  *) printf '{"ok":true,"result":{}}\\n' ;;
+esac
+`;
+const withOrca = (s) => {
+  writeFileSync(join(s.bin, 'orca'), FAKE_ORCA);
+  chmodSync(join(s.bin, 'orca'), 0o755);
+  return { ONSCOPE_ORCA_CLI: join(s.bin, 'orca'), TERM_PROGRAM: 'Orca', __CFBundleIdentifier: 'com.stablyai.orca' };
+};
+const orcaCalls = (s) => (existsSync(join(s.bin, 'orca-calls.log')) ? readFileSync(join(s.bin, 'orca-calls.log'), 'utf8').trim().split('\n').filter(Boolean).map((l) => l.split('\x1f').slice(0, -1)) : []);
+
+test('in Orca, --trust adds the repo to Orca and opens the trust session in a focused Orca tab there; no cmux, no Terminal', () => {
+  const s = setup({ trust: false });
+  const res = run(s, ['--trust', s.repo], withOrca(s));
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /opened a Claude Code session in .* in a new Orca tab, "onscope-trust"/);
+  const calls = orcaCalls(s);
+  assert.deepEqual(calls.map((c) => c.slice(0, 2).join(' ')), ['terminal create', 'repo list', 'repo add', 'repo set', 'terminal create']);
+  assert.deepEqual(calls[2], ['repo', 'add', '--path', s.repo, '--kind', 'git', '--json']);
+  assert.deepEqual(calls[3], ['repo', 'set', '--repo', `path:${s.repo}`, '--external-worktree-visibility', 'show', '--json']);
+  const create = calls[4];
+  assert.equal(create[create.indexOf('--worktree') + 1], `path:${s.repo}`);
+  assert.equal(create[create.indexOf('--title') + 1], 'onscope-trust');
+  assert.ok(create.includes('--focus'));
+  const command = create[create.indexOf('--command') + 1];
+  assert.match(command, /^\/bin\/sh -c '.*unset CLAUDE_CODE_PLUGIN_DIRS .*CLAUDE_CONFIG_DIR=.*; export CLAUDE_CONFIG_DIR; exec env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .* --name onscope-trust'$/);
+  assert.doesNotMatch(command, /; exit$/, 'the tab stays for the owner to answer the dialog');
+  assert.deepEqual(s.calls(), [], 'no cmux');
+  assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
+});
+
+test('Orca refusing opens the trust session in a Terminal window as before and says Orca refused', () => {
+  const s = setup({ trust: false });
+  const env = withOrca(s);
+  writeFileSync(join(s.bin, 'orca-mode'), 'refuse');
+  const res = run(s, ['--trust', s.repo], env);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.osaCalls().length, 1);
+  assert.match(res.stdout, /in a new Terminal window .*Orca refused to open a tab \(orca terminal create failed: Orca is not running\)\./);
+});
+
+test('outside Orca, --trust makes no Orca call: cmux in cmux\'s own terminal, as before', () => {
+  const s = setup({ trust: false });
+  const { ONSCOPE_ORCA_CLI } = withOrca(s);
+  const res = run(s, ['--trust', s.repo], { ONSCOPE_ORCA_CLI });
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(s.calls()[0][0], 'new-workspace');
+  assert.deepEqual(orcaCalls(s), []);
+});
+
 test('a trust session already open in the repo is not opened twice; --trust takes no worker flags', () => {
   const s = setup({ trust: false });
   s.session(process.pid, { sessionId: 'trust-sid', cwd: s.repo, name: 'onscope-trust', status: 'idle' });
@@ -5278,6 +5342,26 @@ const tmuxPanes = (s, panes) => {
   writeFileSync(join(s.bin, 'tmux'), `#!/bin/sh\ncase " $* " in *" list-panes "*) ${panes === null ? 'exit 1' : `printf '%s\\n' ${panes.join(' ')}`};; esac\nexit 0\n`);
   chmodSync(join(s.bin, 'tmux'), 0o755);
 };
+
+// The master open from a session in Orca (owner 2026-11-25): a new Orca tab, as --trust's; cut off, no start line, so no
+// second master is started by hand beside one Orca may still open.
+test('--open in Orca opens the master in a new Orca tab; an Orca cut off by its timeout prints no start line', () => {
+  const s = setup();
+  const env = { ...withOrca(s), ONSCOPE_LOOKUP_TRIES: '1' };
+  writeFileSync(join(s.bin, 'orca-known'), '');
+  const res = openMaster(s, [], env);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /opened the master in a new Orca tab, "onscope master"/);
+  assert.equal(orcaCalls(s).filter((c) => c[1] === 'create').length, 1);
+  writeFileSync(join(s.bin, 'orca-mode'), 'hang');
+  const cut = openMaster(s, [], { ...env, ONSCOPE_CMUX_TIMEOUT_MS: '1000' });
+  assert.equal(cut.code, 0, cut.stderr);
+  assert.match(cut.stdout, /started no master: the terminal opening it did not answer in time/);
+  assert.match(cut.stdout, /note: orca terminal create did not answer in time and may still open "onscope master"/);
+  assert.doesNotMatch(cut.stdout, /start the master in /);
+  assert.deepEqual(s.calls().filter((c) => c[1] !== 'list'), [], 'no cmux workspace or session started');
+  assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
+});
 
 test('--open --tmux starts the master detached in cmux local-tmux, in its folder, with the start line, then attaches it', () => {
   const s = setup();

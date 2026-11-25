@@ -6,6 +6,7 @@ import type { TestBody, TestOptions } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { WALL_BASE_MS } from './wall'
 import { MASTER_VAR, WITHOUT_MASTER } from '../../../scripts/lib/wake.mjs'
+import { ORCA_CLI } from '../../../skills/master/scripts/lib/orca.mjs'
 import realEvents from '../../fixtures/real/pane-events'
 import realPeer from '../../fixtures/real/peer-message'
 import realLimit from '../../fixtures/real/usage-limit'
@@ -122,7 +123,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string> }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -265,6 +266,38 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     if (/(^|\/)claude$/.test(e.argv[0] ?? '')) claudeEnvs.push({ argv: [...e.argv], env: Object.fromEntries(Object.entries(env).filter(([k]) => !bare || !MASTER_VAR.test(k))) })
     runs.push([...e.argv])
     if (live.missing.has(e.argv[0] ?? '')) throw new Error(`spawn ${e.argv[0]} ENOENT`)
+    // Orca's CLI, run through `/usr/bin/env -i HOME USER PATH <cli> … --json` (lib/orca.ts), as Orca answered when
+    // probed (2026-11-25): live.orca.repos its projects, a tab opening in a project's own folder or, once its non-Orca
+    // worktrees are shown, in one under .claude/worktrees; tabs: each tab it opened, true while connected. refuse: every
+    // call fails with that message; hangs: terminal create is cut off by its timeout; noSwitch: terminal switch fails.
+    if (e.argv[0] === '/usr/bin/env' && e.argv[5] === ORCA_CLI) {
+      const a = e.argv.slice(6, -1)
+      const O = live.orca
+      O.calls.push(a)
+      const ok = (result: unknown) => ({ value: { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' } }) as never
+      const fail = (code: string, message: string) => ({ value: { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code, message } }), stderr: '' } }) as never
+      if (O.refuse) return fail('runtime_unavailable', O.refuse)
+      const at = (flag: string) => a[a.indexOf(flag) + 1] ?? ''
+      if (a[0] === 'terminal' && a[1] === 'create') {
+        if (O.hangs) throw new Error('timed out')
+        const dir = at('--worktree').slice('path:'.length)
+        if (!O.repos.some(r => r.path === dir || (r.externalWorktreeVisibility === 'show' && dir.startsWith(`${r.path}/.claude/worktrees/`)))) return fail('selector_not_found', `No worktree matches path:${dir}`)
+        const handle = `term_${++O.n}`
+        O.tabs.set(handle, true)
+        return ok({ terminal: { handle, title: at('--title') } })
+      }
+      const handle = at('--terminal')
+      if (a[0] === 'terminal' && !O.tabs.has(handle)) return fail('terminal_handle_stale', `Terminal handle ${handle} is stale`)
+      if (a[0] === 'terminal' && a[1] === 'show') return ok({ terminal: { handle, connected: O.tabs.get(handle) } })
+      if (a[0] === 'terminal' && a[1] === 'switch' && O.noSwitch) return fail('runtime_error', 'switch failed')
+      if (a[0] === 'terminal' && a[1] === 'close') O.tabs.delete(handle)
+      if (a[0] === 'repo' && a[1] === 'list') return ok({ repos: O.repos })
+      if (a[0] === 'repo' && a[1] === 'add') O.repos.push({ path: at('--path'), externalWorktreeVisibility: 'hide' })
+      if (a[0] === 'repo' && a[1] === 'set') for (const r of O.repos) if (`path:${r.path}` === at('--repo')) r.externalWorktreeVisibility = at('--external-worktree-visibility')
+      return ok({})
+    }
+    // `git -C <dir> rev-parse --git-common-dir`: live.gitCommon, or not a repository.
+    if (e.argv[0] === 'git' && e.argv[3] === 'rev-parse') return { value: live.gitCommon ? { exitCode: 0, stdout: `${live.gitCommon}\n`, stderr: '' } : { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository' } } as never
     if (e.argv[0] === '/bin/link') {
       // link(2): refuses any existing target, a file or a directory, so a decision is never
       // overwritten or dropped inside a folder (ln would put the link inside a directory, exit 0).

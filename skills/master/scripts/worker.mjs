@@ -75,6 +75,7 @@ import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText,
 import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
 import { openWindow } from './terminal.mjs';
+import { answerOf, gitCommonDirArgs, inOrca, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
@@ -229,10 +230,31 @@ const callerMode = () => modeFlags(claudeArgv());
 // TERM_PROGRAM tmux, and so would another terminal opened from cmux; cmux refuses both (it takes commands only from
 // processes it started). A refusal from inside is said (owner 2026-11-04: a window opened unannounced).
 const inCmux = () => !!process.env.CMUX_SOCKET_PATH && process.env.__CFBundleIdentifier === 'com.cmuxterm.app' && process.env.TERM_PROGRAM === 'ghostty';
-function openTerminal(name, cwd, line) {
+// In Orca (TERM_PROGRAM Orca, owner 2026-11-25): a new Orca tab under the folder's project in Orca's sidebar, focused,
+// its project added to Orca first when Orca does not know it (lib/orca.mjs). A refusal falls back to the paths below,
+// said in the note; a call cut off by its timeout opens nothing else, as with cmux.
+// ONSCOPE_ORCA_CLI is a test-only seam (a fake CLI); nothing else sets it.
+function orcaCall(args, wait) {
+  const [cmd, ...rest] = orcaArgv(args, { cli: process.env.ONSCOPE_ORCA_CLI || ORCA_CLI, home: home(), user: process.env.USER ?? '' });
+  const r = spawnSync(cmd, rest, { encoding: 'utf8', timeout: wait });
+  if (r.error?.code === 'ETIMEDOUT') return answerOf(args, undefined);
+  return answerOf(args, { exitCode: r.status, stdout: r.stdout ?? '', stderr: r.stderr || r.error?.message || '' });
+}
+async function openTerminal(name, cwd, line) {
   // ONSCOPE_CMUX_TIMEOUT_MS is a test-only seam (the cut-off test); nothing else sets it.
   const wait = Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) >= 1000 ? Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) : 15000;
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: wait });
+  let orca = '';
+  if (inOrca(process.env.TERM_PROGRAM)) {
+    const commonDir = (d) => {
+      const r = spawnSync('git', gitCommonDirArgs(d), { encoding: 'utf8', timeout: 5000 });
+      return r.status === 0 ? r.stdout : '';
+    };
+    const t = await openInOrca({ call: (args) => orcaCall(args, args[0] === 'terminal' && wait === 15000 ? 20000 : wait), commonDir, dir: cwd, line, cfg: process.env.CLAUDE_CONFIG_DIR, title: name });
+    if (t.handle !== undefined) return { where: `a new Orca tab, "${name}" (${cwd})`, note: '' };
+    if (t.cut) return { where: '', cut: true, note: `${t.why} and may still open "${name}"; nothing else was opened, so it is not opened twice` };
+    orca = `Orca refused to open a tab (${t.why}).`;
+  }
   let cmux = '';
   try {
     if (inCmux()) cmux = which('cmux');
@@ -241,18 +263,18 @@ function openTerminal(name, cwd, line) {
   let refusedByTimeout = false;
   if (cmux) {
     const r = go(cmux, ['new-workspace', '--name', name, '--cwd', cwd, '--command', line, '--focus', 'true']);
-    if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: '' };
+    if (r.status === 0) return { where: `a new cmux workspace, "${name}" (${cwd})`, note: orca };
     refusedByTimeout = r.error?.code === 'ETIMEDOUT';
     refused = firstLine(r);
   }
   // Not after a cmux run cut off by its timeout: it may still open the workspace, and a window would run the line twice.
-  if (refusedByTimeout) return { where: '', note: `cmux did not answer within ${Math.round(wait / 1000)} s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
+  if (refusedByTimeout) return { where: '', cut: true, note: `${orca ? `${orca} ` : ''}cmux did not answer within ${Math.round(wait / 1000)} s and may still open "${name}"; no Terminal window was opened, so it is not opened twice` };
   if (openWindow(cwd, line)) {
     const outside = process.env.CMUX_SOCKET_PATH && !cmux ? `Not in cmux's own terminal (TERM_PROGRAM ${process.env.TERM_PROGRAM || 'unset'}), so no cmux workspace.` : '';
     const why = cmux ? `cmux refused to open a workspace${refused ? ` (${refused})` : ''}.` : outside;
-    return { where: `a new Terminal window (${cwd})`, note: why };
+    return { where: `a new Terminal window (${cwd})`, note: [orca, why].filter(Boolean).join(' ') };
   }
-  return { where: '', note: refused ? `cmux refused: ${refused}; Terminal did not open either` : '' };
+  return { where: '', note: [orca, refused ? `cmux refused: ${refused}; Terminal did not open either` : ''].filter(Boolean).join(' ') };
 }
 
 // The master in cmux's local-tmux (#444), where restart.mjs --self can respawn it: with --tmux, and by default when
@@ -1258,9 +1280,10 @@ try {
       notInPlace = failed.why;
     }
     const tm = o.open ? openTmux(o.tmux) : undefined;
-    const opened = (tm ?? (o.open && openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode()))))?.where ?? '';
-    const note = [tm?.note, notInPlace && `not in place: ${notInPlace}`].filter(Boolean).map((n) => `note: ${n}\n`).join('');
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one` : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+    const ot = !tm && o.open ? await openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())) : undefined;
+    const opened = (tm ?? ot)?.where ?? '';
+    const note = [tm?.note, ot?.note, notInPlace && `not in place: ${notInPlace}`].filter(Boolean).map((n) => `note: ${n}\n`).join('');
+    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one` : ot?.cut ? 'started no master: the terminal opening it did not answer in time (see the note); look there before starting one' : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
@@ -1607,17 +1630,17 @@ const trusted = Object.entries(readJson(trustFile)?.projects ?? {}).some(([p, v]
 // --trust: a plain session in the repo, in front, where the owner accepts the dialog and then quits it; done
 // once, when the owner registers the repo (skills/master), so no worker start meets the dialog.
 const TRUST_NAME = 'onscope-trust';
-function openTrust() {
+async function openTrust() {
   // One is open already (a second start, or --trust again before the owner answered it): no second window.
   const open = liveSessions(CFG).find((x) => x.name === TRUST_NAME && sameDir(x.cwd, repo));
   if (open) return `a Claude Code session is open in ${repo} already (${TRUST_NAME}, pid ${open.pid}): the owner accepts its trust dialog there, then quits it (/exit).`;
-  const { where, note } = openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]));
+  const { where, note } = await openTerminal(TRUST_NAME, repo, claudeLine(need('claude'), ['--name', TRUST_NAME]));
   return where
     ? `opened a Claude Code session in ${repo} in ${where}: the owner accepts its trust dialog there, then quits it (/exit).${note ? ` ${note}` : ''}`
     : `could not open a terminal (${note || 'no cmux, no Terminal'}). The owner opens Claude Code in ${repo} once and accepts its trust dialog.`;
 }
 if (o.trust !== undefined) {
-  process.stdout.write(trusted ? `${repo} is trusted already; workers can start there\n` : `${openTrust()}\n`);
+  process.stdout.write(trusted ? `${repo} is trusted already; workers can start there\n` : `${await openTrust()}\n`);
   process.exit(0);
 }
 
@@ -1734,7 +1757,7 @@ const entry = { name: o.name, kind: 'bg', session: null, master: o.master || nul
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
-  const next = o['dry-run'] ? `The owner opens Claude Code in ${repo} once and accepts it.` : openTrust();
+  const next = o['dry-run'] ? `The owner opens Claude Code in ${repo} once and accepts it.` : await openTrust();
   fail(`${repo} is not trusted yet, so a new session there would stop at Claude Code's trust dialog. ${next} Then start the worker again`);
 }
 

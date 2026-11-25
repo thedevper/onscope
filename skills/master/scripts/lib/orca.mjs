@@ -1,0 +1,98 @@
+// A view the owner asked for, opened in Orca when the session asking runs in Orca: a new Orca terminal tab under the
+// folder's own project in Orca's sidebar, where the owner sees it and can click it later. Used by the master pane
+// (mods/lib/orca.ts: เปิด session, เปิดกลับมา) and by worker.mjs's openTerminal (the --trust session, the master's
+// open), each with its own way to run a program; nothing here runs one itself, so the pane can load it too.
+// Found 2026-11-25: cmux, running unseen behind Orca, took a press and the owner in Orca saw nothing.
+// The Orca calls are the ones plugins/orca-bridge/scripts/orca.mjs makes (onscope #616).
+import { quote } from '../../../../scripts/lib/quote.mjs';
+
+// Orca's CLI at its fixed place in Orca.app: a master opened by orca-bridge has Orca's CLI folder taken off its PATH.
+export const ORCA_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca';
+// Orca sets TERM_PROGRAM=Orca in every terminal it opens; orca-bridge's clean line keeps it (only ORCA_* and CMUX_* go).
+export const inOrca = (termProgram) => termProgram === 'Orca';
+
+// The same shell text as CLEAN in plugins/orca-bridge/scripts/orca.mjs (tests/orca-tab.test.mjs keeps the two equal):
+// run in an Orca tab, it takes Orca's additions out of the tab's environment (every ORCA_* name, CLAUDE_CODE_PLUGIN_DIRS,
+// Orca's CLI folders on PATH) and what a cmux window that started Orca passed on (CMUX_* and cmux's shim folder). A
+// session started with ORCA_* set would have Orca's PermissionRequest hook decide its requests beside onscope's broker.
+export const CLEAN = [
+  'set -f; p=; IFS=:; o=${ORCA_CLI_BIN_DIR:-}',
+  'while [ "${o%/}" != "$o" ] && [ -n "${o%/}" ]; do o=${o%/}; done',
+  'for d in $PATH; do case "$d" in ""|*/Orca.app/*|cmux-cli-shims|cmux-cli-shims/*|*/cmux-cli-shims|*/cmux-cli-shims/*) ;; *) e=$d; while [ "${e%/}" != "$e" ] && [ -n "${e%/}" ]; do e=${e%/}; done; [ "$e" = "$o" ] || p="${p:+$p:}$d" ;; esac; done',
+  'unset IFS; set +f; PATH=$p; export PATH',
+  "unset CLAUDE_CODE_PLUGIN_DIRS $(/usr/bin/env | /usr/bin/sed -En 's/^((ORCA|CMUX)_[A-Za-z0-9_]*)=.*/\\1/p')",
+].join('; ');
+
+// The tab's command, typed into the owner's login shell: a POSIX shell that cleans, sets the asking session's
+// CLAUDE_CONFIG_DIR when it has one (the session lives in that config folder), then becomes `line`. close: the tab's
+// shell exits when `line` ends, as a cmux workspace's does.
+export const tabLine = (line, cfg, close = false) =>
+  `/bin/sh -c ${quote(`${CLEAN}; ${cfg ? `CLAUDE_CONFIG_DIR=${quote(cfg)}; export CLAUDE_CONFIG_DIR; ` : ''}exec ${line}`)}${close ? '; exit' : ''}`;
+
+// One Orca CLI call's argv, with a clean environment of its own (HOME, USER and a bare PATH, as orca.mjs runs it):
+// with a tab's ORCA_* names it would act as that tab's agent.
+export const orcaArgv = (args, { cli = ORCA_CLI, home = '', user = '' } = {}) => ['/usr/bin/env', '-i', `HOME=${home}`, `USER=${user}`, 'PATH=/usr/bin:/bin', cli, ...args, '--json'];
+
+// What one call answered: { ok, result } or { ok: false, code, why }; `r` is { exitCode, stdout, stderr }, undefined
+// when the call did not answer in time (cut: it may still have acted). A CLI missing from Orca.app is env's exit 127.
+export function answerOf(args, r) {
+  const what = `orca ${args.slice(0, 2).join(' ')}`;
+  if (!r) return { ok: false, why: `${what} did not answer in time`, cut: true };
+  let d;
+  try {
+    d = JSON.parse(r.stdout);
+  } catch {
+    return { ok: false, why: `${what} failed (exit ${r.exitCode}): ${String(r.stderr || r.stdout || '').trim().split('\n')[0]?.slice(0, 120) || 'no output'}` };
+  }
+  if (d?.ok === true && d.result && typeof d.result === 'object') return { ok: true, result: d.result };
+  const code = typeof d?.error?.code === 'string' ? d.error.code : undefined;
+  return { ok: false, code, why: `${what} failed: ${typeof d?.error?.message === 'string' ? d.error.message.slice(0, 120) : code ?? 'no reason given'}` };
+}
+
+// The project Orca should list `dir` under, from `git -C dir rev-parse --path-format=absolute --git-common-dir`'s
+// output: a git worktree's main clone (its `.claude/worktrees/<name>` is listed under it once its non-Orca worktrees
+// are shown), else `dir` itself as a folder project.
+export const projectOf = (commonDir, dir) => {
+  const c = String(commonDir ?? '').trim();
+  return c.endsWith('/.git') ? { path: c.slice(0, -'/.git'.length) || '/', kind: 'git' } : { path: dir, kind: 'folder' };
+};
+export const gitCommonDirArgs = (dir) => ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'];
+
+// Opens `line` in a new Orca tab in `dir`, focused. A folder Orca does not know yet: its project is added (orca repo
+// add) and, for a git one, its non-Orca worktrees are shown (orca repo set --external-worktree-visibility show), then the
+// tab is asked for once more. call(args) runs the CLI (orcaArgv) and returns answerOf's answer; commonDir(dir) returns
+// git's common dir for `dir`, or '' (either may return a promise). Returns { handle } or { why, cut? }.
+// A repo call refused or cut off asked for no tab, so it is a refusal (the fallback opens), never a cut.
+const refusal = ({ cut, ...r }) => r;
+
+export async function openInOrca({ call, commonDir, dir, line, cfg, close = false, title }) {
+  const create = () => call(['terminal', 'create', '--worktree', `path:${dir}`, '--title', title, '--command', tabLine(line, cfg, close), '--focus']);
+  let r = await create();
+  if (!r.ok && r.code === 'selector_not_found') {
+    const project = projectOf(await commonDir(dir), dir);
+    // A session whose folder is unknown runs at /: never a project of Orca's sidebar.
+    if (project.path === '/') return { ok: false, why: 'no folder to open the tab in' };
+    const list = await call(['repo', 'list']);
+    if (!list.ok) return refusal(list);
+    const known = (Array.isArray(list.result.repos) ? list.result.repos : []).find((x) => typeof x?.path === 'string' && x.path === project.path);
+    if (!known) {
+      const add = await call(['repo', 'add', '--path', project.path, '--kind', project.kind]);
+      if (!add.ok) return refusal(add);
+    }
+    if (project.kind === 'git' && known?.externalWorktreeVisibility !== 'show') {
+      const shown = await call(['repo', 'set', '--repo', `path:${project.path}`, '--external-worktree-visibility', 'show']);
+      if (!shown.ok) return refusal(shown);
+    }
+    r = await create();
+  }
+  if (!r.ok) return r;
+  const handle = r.result.terminal?.handle;
+  return { handle: typeof handle === 'string' ? handle : '', why: '' };
+}
+
+// The argv of the calls that switch to a tab opened before (`terminal show`: connected while it runs; a tab whose
+// shell has exited is still shown, not connected) and that close one (ปิด worker: the whole tab goes).
+export const showArgs = (handle) => ['terminal', 'show', '--terminal', handle];
+export const isOpen = (answer) => answer.ok && answer.result.terminal?.connected === true;
+export const switchArgs = (handle) => ['terminal', 'switch', '--terminal', handle];
+export const closeArgs = (handle) => ['terminal', 'close', '--terminal', handle, '--tab'];

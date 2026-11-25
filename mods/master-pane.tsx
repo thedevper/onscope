@@ -39,6 +39,7 @@ import { scopeGlobs } from '../skills/master/scripts/lib/globs.mjs'
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/lib/approvals.mjs'
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
+import { closeTab, inOrca, openInOrca, switchToTab } from './lib/orca'
 import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
@@ -54,6 +55,11 @@ const AGENTS_STALE_MS = 60_000
 const REOPEN_HOLD_MS = 60_000 // a reopened session takes a few seconds to show in `claude agents`
 const reopened = new Map<string, number>() // session → when its reopen started
 const reopening = new Set<string>() // a reopen in flight: a second press waits for it
+// เปิด session: a press while one for that worker still runs opens nothing (two presses opened two views, 2026-11-25),
+// and so does one within FOCUS_HOLD_MS of an open (its attach takes a few seconds to show). Orca's tab is switched to.
+const FOCUS_HOLD_MS = 10_000
+const focusing = new Set<string>()
+const focusedAt = new Map<string, number>()
 // เปิดกลับมา only for a session really gone (owner 2026-11-05: "a reopen button appears at random"): absent from
 // GONE_POLLS good `claude agents` listings in a row (one each AGENTS_TTL_MS, about 30 s) and no process running it.
 // A failed listing is no poll: it says nothing about what runs. Counted from the pane's load.
@@ -984,21 +990,36 @@ async function liveAgent($: EngineInterface, worker: string, log = false): Promi
   return { session, agent, entry }
 }
 
-// Runs `line` in `dir` where the owner sees it (เปิด session, เปิดกลับมา): a new cmux workspace, else a new Terminal.app
-// window (skills/master/scripts/terminal.mjs open). cmux takes commands only from processes it started, so a master
+// Runs `line` in `dir` where the owner sees it (เปิด session, เปิดกลับมา): from a master in Orca (TERM_PROGRAM Orca), a
+// new Orca tab under the folder's project in Orca's sidebar, titled `title` (lib/orca.ts; cmux, running unseen behind
+// Orca, took the press and the owner saw nothing, 2026-11-25). Orca refusing: what follows, with `orca` its reason;
+// an Orca call cut off by its timeout opens nothing else (`cut`), as with cmux. Else a new cmux workspace, else a new
+// Terminal.app window (skills/master/scripts/terminal.mjs open). cmux takes commands only from processes it started, so a master
 // in cmux's local-tmux is refused. The window opens only when cmux answered and refused: a run cut off by its
 // timeout may still open the workspace, and a second one would run the same session twice. `why`: cmux's first line.
 // close (เปิด session): the view goes when `line` ends. cmux types the line into the login shell and closes the
 // workspace when that shell exits, so `; exit` is added; Terminal.app leaves the window open on its default profile
-// (shellExitAction unset, measured 2026-11-16), so terminal.mjs --close adds it and closes the window. `ref`: cmux's workspace:N.
-async function openView($: EngineInterface, dir: string, line: string, close = false): Promise<{ opened?: 'cmux' | 'terminal'; why: string; ref?: string }> {
+// (shellExitAction unset, measured 2026-11-16), so terminal.mjs --close adds it and closes the window. `ref`: cmux's workspace:N,
+// or orca:<the tab's terminal handle>.
+type Opened = { opened?: 'orca' | 'cmux' | 'terminal'; why: string; ref?: string; orca?: string; cut?: true }
+async function openView($: EngineInterface, dir: string, line: string, close: boolean, title: string): Promise<Opened> {
+  let orca: string | undefined
+  if (await inOrca($)) {
+    const t = await openInOrca($, dir, line, close, title)
+    if (t.handle !== undefined) return { opened: 'orca', why: '', ...(t.handle ? { ref: `orca:${t.handle}` } : {}) }
+    if (t.cut) return { why: t.why, cut: true }
+    orca = t.why
+  }
   const r = await $.process.run(['cmux', 'new-workspace', '--cwd', dir, '--command', close ? `${line}; exit` : line, '--focus', 'true'], { timeoutMs: 5_000 }).catch(() => undefined)
-  if (r?.exitCode === 0) return { opened: 'cmux', why: '', ref: r.stdout.match(/\bworkspace:\d+\b/)?.[0] }
+  if (r?.exitCode === 0) return { opened: 'cmux', why: '', ref: r.stdout.match(/\bworkspace:\d+\b/)?.[0], orca }
   const why = clean(r?.stderr || r?.stdout || '').trim().split('\n')[0]?.slice(0, 120) ?? ''
   const window = r !== undefined && (await runScript($, 'terminal.mjs', ['open', dir, line, ...(close ? ['--close'] : [])], 20_000))?.exitCode === 0
-  return { opened: window ? 'terminal' : undefined, why }
+  return { opened: window ? 'terminal' : undefined, why, orca }
 }
-// The cmux workspaces เปิด session opened, per worker: ปิด worker closes them (cmux close-workspace --force: cmux asks
+// Orca's refusal, said before where the view opened instead (or that it did not).
+const orcaRefused = (o: Opened) => (o.orca !== undefined ? `Orca ไม่ยอมเปิดแท็บ${o.orca ? ` (${o.orca})` : ''} ` : '')
+// The cmux workspaces and Orca tabs เปิด session opened, per worker: ปิด worker closes them (an Orca tab: orca terminal
+// close --tab) (cmux close-workspace --force: cmux asks
 // for --force while a process runs there, the attach the pane opened). One its attach already left has closed
 // itself; closing it again only fails. Kept for this load of the pane.
 const views = new Map<string, string[]>()
@@ -1134,11 +1155,28 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
       }
     },
     focus: async worker => {
-      const claude = await findTool($, 'claude')
-      if (!claude || !job) return false
-      const { opened, ref } = await openView($, absDir(cwd) ?? '/', `${quote(claude)} attach ${quote(job)}`, true)
-      if (ref) views.set(worker, [...(views.get(worker) ?? []), ref])
-      return Boolean(opened)
+      // A second press while the first still opens, or just after it opened: nothing more (an Orca tab still open
+      // is switched to first, at any time).
+      if (focusing.has(worker)) return toast($, `onscope: กำลังเปิด ${worker} อยู่ รอสักครู่`), true
+      focusing.add(worker)
+      try {
+        const tab = (views.get(worker) ?? []).filter(r => r.startsWith('orca:')).at(-1)
+        const switched = tab && (await inOrca($)) ? await switchToTab($, tab.slice('orca:'.length)) : 'gone'
+        if (switched === 'switched') return true
+        if (switched === 'refused') return toast($, `onscope: ${worker} เปิดอยู่ในแท็บ Orca แล้ว แต่ Orca ไม่ยอมสลับไปให้ ลองกดที่แท็บ ${worker} ใน Orca เอง`), true
+        const now = await $.clock.now()
+        if (now - (focusedAt.get(worker) ?? -Infinity) < FOCUS_HOLD_MS) return toast($, `onscope: เพิ่งเปิด ${worker} ไป รอสักครู่ให้มันขึ้นก่อน`), true
+        const claude = await findTool($, 'claude')
+        if (!claude || !job) return false
+        const o = await openView($, absDir(cwd) ?? '/', `${quote(claude)} attach ${quote(job)}`, true, worker)
+        if (o.ref) views.set(worker, [...(views.get(worker) ?? []), o.ref])
+        if (o.opened || o.cut) focusedAt.set(worker, now)
+        if (o.cut) return toast($, `onscope: ${o.why} อาจยังเปิด ${worker} อยู่ จึงไม่เปิดที่อื่นซ้ำ`), true
+        if (o.opened && o.opened !== 'orca' && o.orca !== undefined) toast($, `onscope: ${orcaRefused(o)}จึงเปิด ${worker} ${o.opened === 'cmux' ? 'ใน cmux' : 'ในหน้าต่าง Terminal ใหม่'} แทน`)
+        return Boolean(o.opened)
+      } finally {
+        focusing.delete(worker)
+      }
     },
   }
 }
@@ -1896,11 +1934,15 @@ async function reopenOnce($: EngineInterface, D: string, session: string, surfac
     }
   }
   const line = `${quote(claude)} --permission-mode bypassPermissions --resume ${quote(session)}${answer ? ` ${quote(answer.text)}` : ''}`
-  const { opened, why } = cwd ? await openView($, cwd, line) : { why: '' }
-  if (opened) reopened.set(session, now)
+  const o: Opened = cwd ? await openView($, cwd, line, false, session.slice(0, 8)) : { why: '' }
+  const { opened, why } = o
+  if (opened || o.cut) reopened.set(session, now)
   const withIt = answer ? ' พร้อมคำตอบของคุณ' : ''
-  if (opened === 'cmux') return toast$(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้ว${withIt}ใน ${cwd}`, true)
-  if (opened === 'terminal') return toast$(`onscope: cmux ไม่ยอมเปิด${why ? ` (${why})` : ''} จึงเปิด session ${session.slice(0, 8)} กลับมา${withIt}ในหน้าต่าง Terminal ใหม่ (${cwd})`, true)
+  // Cut off: Orca may still open it, so nothing is copied for the owner to run a second time.
+  if (o.cut) return toast$(`onscope: ${why} อาจยังเปิด session ${session.slice(0, 8)} อยู่ จึงไม่เปิดที่อื่นซ้ำ`)
+  if (opened === 'orca') return toast$(`onscope: เปิด session ${session.slice(0, 8)} กลับมาแล้ว${withIt}ในแท็บ Orca ใหม่ (${cwd})`, true)
+  if (opened === 'cmux') return toast$(`onscope: ${orcaRefused(o) ? `${orcaRefused(o)}จึง` : ''}เปิด session ${session.slice(0, 8)} กลับมาแล้ว${withIt}ใน ${o.orca !== undefined ? 'cmux ' : ''}${cwd}`, true)
+  if (opened === 'terminal') return toast$(`onscope: ${orcaRefused(o)}cmux ไม่ยอมเปิด${why ? ` (${why})` : ''} จึงเปิด session ${session.slice(0, 8)} กลับมา${withIt}ในหน้าต่าง Terminal ใหม่ (${cwd})`, true)
   const copied = await $.ui.copy({ text: cwd ? `cd ${quote(cwd)} && ${line}` : line, surface })
   return toast$(`onscope: เปิด session กลับมาเองไม่ได้${cwd ? '' : ' (หาโฟลเดอร์ของมันไม่เจอ)'}${copied.isCopied ? ` คัดลอกคำสั่ง${answer ? 'ที่มีคำตอบอยู่ด้วย' : ''}แล้ว` : ''}`)
 }
@@ -2187,7 +2229,10 @@ async function endWorker($: EngineInterface, worker: string) {
     if (why === undefined) {
       const r = await runScript($, 'worker.mjs', ['--end', worker], 10_000)
       if (r?.exitCode !== 0) return toast($, `onscope: หยุด ${worker} แล้ว แต่เอาออกจากรายการไม่สำเร็จ${r?.stderr ? `: ${clean(r.stderr).slice(0, 160)}` : ''}`)
-      for (const ref of views.get(worker) ?? []) await $.process.run(['cmux', 'close-workspace', '--workspace', ref, '--force'], { timeoutMs: 5_000 }).catch(() => undefined)
+      for (const ref of views.get(worker) ?? []) {
+        if (ref.startsWith('orca:')) await closeTab($, ref.slice('orca:'.length))
+        else await $.process.run(['cmux', 'close-workspace', '--workspace', ref, '--force'], { timeoutMs: 5_000 }).catch(() => undefined)
+      }
       views.delete(worker)
     }
     lastMessages.delete(worker)
