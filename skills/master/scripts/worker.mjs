@@ -811,8 +811,9 @@ async function wakeWorker(name, words, { record = true } = {}) {
 }
 
 // --inbox <name>: run by a worker on its own name (its brief says when), or by the master on `master`: every unread
-// message as one batch, marked read as it is printed. A report in the master's inbox is noted when the session that
-// wrote it is not one onscope knows for that worker (its registry id, or the last live id the pane listed).
+// message as one batch, marked read as it is printed. A report in the master's inbox is marked unverified when the
+// session that wrote it is not one onscope knows for that worker (its registry id, or the last live id the pane
+// listed), or when no session wrote it (a plain shell, #628).
 // #572: a session onscope knows as one worker's never reads another's inbox (marking it read) or reports as it.
 function notAnothers(reg, name, cmd) {
   const me = ownSession().sid;
@@ -842,7 +843,8 @@ function readInbox(name) {
     if (moved) for (const x of batch) {
       const w = reg.find((y) => y.name === x.from);
       if (!w) x.note = 'no registered worker has this name now';
-      else if (x.session && ![w.session, lastLive(moved, w)].includes(x.session)) x.note = `written by session ${x.session}, not one onscope knows for ${w.name}`;
+      else if (!x.session) x.note = `unverified: written outside any Claude session, so not shown to be ${w.name}'s`;
+      else if (![w.session, lastLive(moved, w)].includes(x.session)) x.note = `unverified: written by session ${x.session}, not one onscope knows for ${w.name}`;
     }
     writeAll(batchText(batch, name));
   };
@@ -1052,7 +1054,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const others = reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]).filter((x) => x !== id);
   const file = allow ? transcriptOf(sid) : null;
   const rows = file ? transcriptEntries(file) : [];
-  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  const owners = Object.fromEntries(reg.flatMap((x) => [...requestsOf(x, all).map((r) => [r.id, x.name]), ...questionsOf(x).map((y) => [questionId(y), x.name])]));
+  const siblings = [...requestsOf(w, all).map((r) => r.id), ...questionsOf(w).map(questionId)].filter((x) => x !== id);
+  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
   // #371: a question the worker reworded (a new id) takes the owner's press on its old wording when its text differs
   // only in spacing, --pending listed the old id for this worker alone, no worker asked anything between that run and
@@ -1781,9 +1785,10 @@ const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${q
 // drops it once a narrower push switch is set, #404). The broker allows at once a push the switch lets run
 // (broker.mjs pushRunsBySwitch); the rest wait for the owner's press.
 const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)'];
-// A sandboxed worker may write D/inbox, but not make it: made here, 0700 (#572).
+// A sandboxed worker may write its own inbox and the master's in D/inbox (#628, lib/sandbox.mjs), but not make the
+// folder: made here, 0700 (#572).
 if (sandboxed) mkdirSync(join(D, 'inbox'), { recursive: true, mode: 0o700 });
-const sandboxSettings = sandboxed ? workerSandbox({ data: D, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {};
+const sandboxSettings = sandboxed ? workerSandbox({ data: D, worker: o.name, ...machinePaths({ home: HOME, npm: quiet(() => which('npm')) }) }) : {};
 const WORKER_SETTINGS = {
   ...(masterBypass ? {} : { crossSessionInbound: 'accept' }),
   ...sandboxSettings,

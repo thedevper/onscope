@@ -828,9 +828,11 @@ test('drawn destructive stays destructive at the press, even if the registry cha
 })
 
 test('a decision that appears meanwhile is never overwritten, and the temp file is removed', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), [`${QUEUE}/1793471160963-31327.decision`]: { text: 'deny', mtimeMs: NOW } }, { hideDecisions: true })
+  const w = world(on, { ...request(), ...workers() }, { hideDecisions: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
+  // It lands after the card is drawn: a .decision listed at a draw closes the card (#655).
+  w.files[`${QUEUE}/1793471160963-31327.decision`] = { text: 'deny', mtimeMs: NOW }
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(w.decisions()).toEqual({ '1793471160963-31327.decision': 'deny' })
   expect(Object.keys(w.files).filter(p => p.endsWith('.tmp'))).toEqual([])
@@ -925,9 +927,11 @@ test('requests already toasted before a reload are not toasted again (seen ids k
 })
 
 test('decide links with /bin/link: a directory at the decision path is refused, nothing lands in it', async ($, on) => {
-  const w = world(on, { ...request(), ...workers(), [`${QUEUE}/1793471160963-31327.decision/keep`]: { text: '', mtimeMs: NOW } }, { hideDecisions: true })
+  const w = world(on, { ...request(), ...workers() }, { hideDecisions: true })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
+  // It lands after the card is drawn: a .decision listed at a draw closes the card (#655).
+  w.files[`${QUEUE}/1793471160963-31327.decision/keep`] = { text: '', mtimeMs: NOW }
   await ui.press({ key: 'allow-1793471160963-31327' })
   expect(Object.keys(w.files).filter(p => p.startsWith(`${QUEUE}/1793471160963-31327.decision/`))).toEqual([`${QUEUE}/1793471160963-31327.decision/keep`])
   expect(w.runs.some(r => r[0] === '/bin/ln')).toBe(false)

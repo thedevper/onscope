@@ -15,14 +15,6 @@ test('a request is read as deferred only when the broker wrote its deferred time
   expect(parse({ deferred: true }).deferred).toBeUndefined()
 })
 
-test('a waiting request with a .decision beside it is still drawn: only a deferred one is left out', async ($, on) => {
-  world(on, { ...queue(), [`${QUEUE}/1793471170000-4242.decision`]: { text: `allow ${NONCE}`, mtimeMs: NOW } })
-  await $.session.start(START)
-  const ui = await $.ui.mount(pane('terminal'))
-  expect(await texts(ui)).toContain('npm run lint')
-  await ui.unmount()
-})
-
 test('the pane draws a deferred request the owner has not answered', async ($, on) => {
   world(on, queue())
   await $.session.start(START)
@@ -33,6 +25,7 @@ test('the pane draws a deferred request the owner has not answered', async ($, o
   await ui.unmount()
 })
 
+// #655: a .decision beside a request means decided, deferred or not (one not deferred: master-pane-8.test.tsx).
 test('the pane draws no card for a deferred request already decided, and still draws the open one', async ($, on) => {
   world(on, { ...queue(), [`${QUEUE}/1793471160963-31327.decision`]: { text: `allow ${NONCE}`, mtimeMs: NOW } })
   await $.session.start(START)

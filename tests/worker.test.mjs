@@ -1660,14 +1660,16 @@ test('the owner\'s sandbox switch on (repo or global) sandboxes the worker: the 
     assert.equal(settings.sandbox.enabled, true, scope);
     assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
     const cache = [...new Set([join(s.home, 'npm-cache'), join(realpathSync(s.home), 'npm-cache')])].flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]);
-    assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains'), join(D, 'inbox')]);
+    // Only its own inbox and the master's, with their lock files: never another worker's (#628).
+    const box = ['refund.jsonl', 'refund.jsonl.lock*', '.master.jsonl', '.master.jsonl.lock*'].map((f) => join(D, 'inbox', f));
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite, ['/tmp', '/private/tmp', ...cache, join(D, 'domains'), ...box]);
     assert.deepEqual(settings.sandbox.network.allowUnixSockets, [...new Set([join(s.home, 'agent.sock'), join(realpathSync(s.home), 'agent.sock')])]);
     assert.equal(settings.sandbox.network.strictAllowlist, true);
     assert.deepEqual(settings.permissions, { blockWritesOutsideWorkingDirectories: true, ask: ['Bash(git push *)', 'Bash(git -C * push *)'] });
     assert.deepEqual(settings.hooks.PostToolUse[0].hooks[0].args, [join(D, 'sandbox-log.mjs')]);
     assert.ok(settings.hooks.UserPromptSubmit, 'the peer guard stays');
-    // Nothing under D but its domains folder is writable: not the queue, safety.json or the marks.
-    assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains'), join(D, 'inbox')]);
+    // Nothing under D but its domains folder and those inboxes is writable: not the queue, safety.json or the marks.
+    assert.deepEqual(settings.sandbox.filesystem.allowWrite.filter((p) => p.startsWith(D)), [join(D, 'domains'), ...box]);
     const res = start(s, 'refund', []);
     assert.equal(res.code, 0, res.stderr);
     const [bg] = s.claudeCalls().filter((c) => c.argv[0] === '--bg');
@@ -3608,6 +3610,27 @@ test('--approve deny needs no yes from the owner, and is recorded as the master\
   assert.equal(a.records()[0].by, 'master');
   // Decided once: a second run changes nothing.
   assert.match(run(s, ['--approve', 'refund', a.req.id, 'deny']).stderr, /refund's 1763300000000-4242 was decided already \(deny by master at \S+\): nothing changed/);
+});
+
+// #611: --approve reads a named yes beside other orders with every worker's name, the worker's other items and each
+// waiting id's worker, as ownerProof needs them.
+test('--approve allow takes a named yes beside other orders, read with every worker, the worker\'s other items and each id\'s worker', () => {
+  const s = setup();
+  const a = approvals(s);
+  assert.equal(run(s, ['--repo', s.repo, '--name', 'other', ...NO_THREAD]).code, 0);
+  const other = workers(s).find((x) => x.name === 'other');
+  const theirs = { ...a.req, id: '1763300000001-4343', worker: 'other', session: other.session, cwd: other.worktree };
+  writeFileSync(join(s.data, 'queue', `${theirs.id}.json`), JSON.stringify(theirs));
+  // refund waits on its [อนุมัติ] question too: its name alone does not say which.
+  a.say([a.reply('two workers wait.'), a.prompt('push 12, refund อนุมัติ')]);
+  const two = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(two.code, 1);
+  assert.match(two.stderr, /refund waits on a-[0-9a-f]{8} too/);
+  // "other" is a worker's name and 1763300000001-4343 is other's: names, ids and one word.
+  a.say([a.reply('two workers wait.'), a.prompt(`push 12, refund and other: ${a.req.id} ${theirs.id} อนุมัติ`)]);
+  const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(a.decision(), `allow ${a.req.nonce}`);
 });
 
 test('--approve runs only in the master', () => {
@@ -5652,11 +5675,25 @@ test('--report puts a worker\'s report in the master\'s inbox, and --inbox maste
   assert.notEqual(run(s, ['--inbox', 'master'], AS_WORKER).code, 0, 'a worker does not read the master\'s inbox');
   const read = run(s, ['--inbox', 'master']);
   assert.equal(read.code, 0, read.stderr);
-  assert.match(read.stdout, new RegExp(`^1 unread message, now marked read:\\n--- ${id} from refund at \\S+ \\(written by session not-a-known-sid, not one onscope knows for refund\\)\\nPR https://example\\.com/pr/1 open at abc1234\\n--- end\\n$`));
+  assert.match(read.stdout, new RegExp(`^1 unread message, now marked read:\\n--- ${id} from refund at \\S+ \\(unverified: written by session not-a-known-sid, not one onscope knows for refund\\)\\nPR https://example\\.com/pr/1 open at abc1234\\n--- end\\n$`));
   assert.equal(run(s, ['--inbox', 'master']).stdout, "nothing unread in the master's inbox\n");
   assert.match(run(s, ['--report', 'nobody', 'x'], AS_WORKER).stderr, /no worker named nobody/);
   assert.match(run(s, ['--report', 'refund'], AS_WORKER).stderr, /--report takes the worker and one quoted report/);
   assert.match(run(s, ['--inbox', 'refund', 'extra'], AS_WORKER).stderr, /unexpected argument "extra"/);
+});
+
+// #628: a report from a plain shell, with no Claude session, was shown to the master as the worker's.
+test('a report written outside any Claude session reaches the master marked unverified; one from its own session is not', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const own = workers(s).find((w) => w.name === 'refund').session;
+  assert.ok(own);
+  assert.equal(run(s, ['--report', 'refund', 'from a shell'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: '' }).code, 0);
+  assert.equal(run(s, ['--report', 'refund', 'from its own session'], { ...AS_WORKER, CLAUDE_CODE_SESSION_ID: own }).code, 0);
+  const read = run(s, ['--inbox', 'master']);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, /--- m-\S+ from refund at \S+ \(unverified: written outside any Claude session, so not shown to be refund's\)\nfrom a shell\n/);
+  assert.match(read.stdout, /--- m-\S+ from refund at \S+\nfrom its own session\n/);
 });
 
 test('--report - reads the report from stdin', () => {

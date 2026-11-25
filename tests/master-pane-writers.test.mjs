@@ -97,7 +97,8 @@ test('master pane lint: the mod gives the model no tool, agent or model call, an
   assert.equal((SRC.match(/\bpeerSend\(/g) ?? []).length, 4); // its definition, two calls in sendAnswer, one in handOver
   const send = body(SRC, 'sendAnswer');
   assert.match(send, /const byPeer = hand \|\| Boolean\(to && !approval && /);
-  assert.match(send, /hand \? await handOver\(\$, to, text\) : await peerSend\(\$, to, text\)/);
+  // #628: with the answer in the worker's inbox, the plain message is only the nudge naming its id, never its words.
+  assert.match(send, /hand \? await handOver\(\$, to, text\) : await peerSend\(\$, to, box\?\.nudge \?\? text\)/);
   assert.match(send, /approval \? \{ isDelivered: false \} : await peerSend\(\$, to, text\)/);
   assert.match(body(SRC, 'handOver'), /peerSend\(\$, session, `ONSCOPE-ANSWER \$\{nonce\} /);
   for (const src of [LIB, SCOPE]) assert.doesNotMatch(src, /\$\.session\./);

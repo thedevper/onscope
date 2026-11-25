@@ -1,11 +1,15 @@
 // #572: the durable inbox between the master and its workers. A socket message (SendMessage) or a wake is only a
 // nudge: the words themselves wait here until a session of the addressee reads them, so nothing is lost when either
 // session dies (a worker whose session ended before its report, a master restarted mid-handoff).
-// - One append-only JSON-lines file per addressee, all in D/inbox (the one folder a sandboxed worker may write besides
-//   the map): <worker>.jsonl for a worker, .master.jsonl for the master (no worker name starts with a dot; worker.mjs
-//   refuses a worker named master, the master's box on the command line).
-// - A message line: {"id", "at", "from", "text", "session"?}; a read line: {"read": "<id>", "at", "session"?}. Nothing
-//   is rewritten: a message is unread while no read line names its id.
+// - One append-only JSON-lines file per addressee, all in D/inbox: <worker>.jsonl for a worker, .master.jsonl for the
+//   master (no worker name starts with a dot; worker.mjs refuses a worker named master, the master's box on the
+//   command line). Besides the map, a sandboxed worker may write only its own inbox and the master's, each with its
+//   lock files (#628, skills/master/scripts/lib/sandbox.mjs); the master pane appends its answers outside the lock (a
+//   mod has no node:fs; each line starts on a line of its own, so a torn line never eats it).
+// - A message line: {"id", "at", "from", "text", "session"?, "question"?}; a read line: {"read": "<id>", "at",
+//   "session"?}. Nothing is rewritten: a message is unread while no read line names its id.
+// - #628: an answer the master pane writes names the questions it answers (`question`, a list). A later message from
+//   the same sender naming every one of them supersedes it: unread, it is never handed to a reader; read, it stays read.
 // - Every append and every read-and-mark runs under the file's lock (lib/lock.mjs), so one reader at a time takes a
 //   batch and marks it, and two readers never both take the same message.
 // It imports nothing from skills/: a worker's --report and the master's tools share it.
@@ -42,16 +46,21 @@ function lines(file) {
   });
 }
 const isMessage = (x) => typeof x.id === 'string' && typeof x.text === 'string' && typeof x.from === 'string' && typeof x.at === 'string';
+const questions = (m) => (Array.isArray(m.question) && m.question.length && m.question.every((q) => typeof q === 'string') ? m.question : null);
+// Whether `newer` answers every question `older` answered, from the same sender.
+const covers = (newer, older) => newer.from === older.from && Boolean(questions(older) && questions(newer)?.length) && questions(older).every((q) => newer.question.includes(q));
 
-// The messages in an inbox, each with `read` (the time of its first read line, or null), oldest first.
+// The messages in an inbox, each with `read` (the time of its first read line, or null) and `supersededBy` (the id of
+// a later message that answers all its questions, or null), oldest first.
 export function messages(D, to) {
   const all = lines(inboxFile(D, to));
   const read = new Map();
   for (const x of all) if (typeof x.read === 'string' && !read.has(x.read)) read.set(x.read, x.at ?? '');
   const seen = new Set();
-  return all.filter((x) => isMessage(x) && !seen.has(x.id) && seen.add(x.id)).map((m) => ({ ...m, read: read.get(m.id) ?? null }));
+  const list = all.filter((x) => isMessage(x) && !seen.has(x.id) && seen.add(x.id));
+  return list.map((m, i) => ({ ...m, read: read.get(m.id) ?? null, supersededBy: list.slice(i + 1).findLast((n) => covers(n, m))?.id ?? null }));
 }
-export const unread = (D, to) => messages(D, to).filter((m) => m.read === null);
+export const unread = (D, to) => messages(D, to).filter((m) => m.read === null && m.supersededBy === null);
 
 // A torn last line (a crash mid-append) gets its own line ended first, so the next row is not glued onto it and lost.
 const append = (file, rows) => {

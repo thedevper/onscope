@@ -123,7 +123,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat / onRead: run at each git call / each fs.stat / each fs.read (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', ptree: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -181,6 +181,13 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     fillModes.push(e.mode)
     return { isFilled: true, text: e.text, cursor: e.text.length }
   })
+  // #628: a nudge to read the inbox reaches the worker as the words of the line it names, as its --inbox reads them.
+  const inboxWords = (text: string) => {
+    const m = / message (m-\d+-[0-9a-f]{6}) in your inbox: read it now with \S+ \S+ --inbox ([a-z0-9-]+) /.exec(text)
+    const box = m && files[`${DATA}/inbox/${m[2]}.jsonl`]
+    const line = box && 'text' in box ? box.text.split('\n').find(l => l.includes(`"id":"${m![1]}"`)) : undefined
+    return line ? (JSON.parse(line) as { text: string }).text : undefined
+  }
   on('session.send', (_, e) => {
     sends.push({ to: e.to, text: e.text })
     const nonce = /^ONSCOPE-ANSWER (\S+)/.exec(e.text)?.[1]
@@ -190,7 +197,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
       delete files[`${DATA}/deliveries/${nonce}.json`]
       handed.push({ to: r.to, text: r.text })
       delivered.push(r.text)
-    } else if (!o.undelivered) delivered.push(e.text)
+    } else if (!o.undelivered) delivered.push(inboxWords(e.text) ?? e.text)
     return o.undelivered ? { isDelivered: false, reason: 'gone' } : { isDelivered: true }
   })
   on('prompt.read', () => ({ value: { text: o.draft ?? '', cursor: (o.draft ?? '').length } }) as never)
@@ -345,6 +352,8 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     // `ps -axo pid=,ppid=,pgid=,command=`: the next of live.trees (none: ps fails); `kill`: recorded.
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-axo') return { value: live.trees.length ? { exitCode: 0, stdout: live.trees.shift()!, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
+    // `ps -A -o pid=,ppid=,comm=`: live.ptree, the process tree a worker's own background task is found in (#647).
+    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-o') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.ptree, stderr: '' } } as never
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-ww') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.procs, stderr: '' } } as never
     if (e.argv[0] === 'cmux' && e.argv[1] === 'new-workspace' && o.cmuxHangs) throw new Error('timed out')
     // viewLag: the mocked ms a cmux workspace takes to open. The hook waits on the clock the test moves; it never moves

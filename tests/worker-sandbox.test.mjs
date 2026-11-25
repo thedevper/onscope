@@ -26,6 +26,15 @@ test('the sandbox block: no unsandboxed retry, strict hosts, gh and claude outsi
   assert.equal('allowUnixSockets' in workerSandbox({ data: '/c/onscope' }).sandbox.network, false);
 });
 
+// #628: a worker named writes only its own inbox and the master's (and their lock files), so it can never mark another
+// worker's message read. A probe on a real sandbox (macOS, Claude Code 2.1.332) wrote a.jsonl and a.jsonl.lock.<x>.new
+// under the rules a.jsonl and a.jsonl.lock*, and was refused b.jsonl.
+test('a named worker may write only its own inbox and the master\'s, each with its lock files', () => {
+  const w = workerSandbox({ data: '/c/onscope', worker: 'api-x' }).sandbox.filesystem.allowWrite.filter((p) => p.startsWith('/c/onscope/inbox'));
+  assert.deepEqual(w, ['/c/onscope/inbox/api-x.jsonl', '/c/onscope/inbox/api-x.jsonl.lock*', '/c/onscope/inbox/.master.jsonl', '/c/onscope/inbox/.master.jsonl.lock*']);
+  assert.ok(!w.some((p) => p.includes('api-y') || p === '/c/onscope/inbox'), 'never another worker\'s inbox, never the folder');
+});
+
 test('machine paths: the npm cache from the environment, else npm, else ~/.npm; the agent socket; only absolute one-line values', () => {
   const home = tempDir();
   assert.deepEqual(machinePaths({ env: { npm_config_cache: '/v/npm', SSH_AUTH_SOCK: '/s/agent' }, home }), { npmCache: ['/v/npm'], agentSocket: ['/s/agent'] });

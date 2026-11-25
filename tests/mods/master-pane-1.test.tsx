@@ -776,6 +776,8 @@ test('an answer sent as a message comes back until it is in the worker transcrip
     line({ type: 'user', timestamp: at(1_000), message: { content: [{ type: 'tool_result', content: `waiting_on_owner: ${q} [${a} | …]` }] } }),
     line({ type: 'user', timestamp: at(2_000), message: { content: `ไม่ ${a}` } }),
   ].join('\n')
+  // Its inbox cannot be written: the answer goes as before, its words in the message, looked for in the transcript (#628).
+  w.live.failPaths.add(`${DATA}/inbox/worker-3.jsonl`)
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
   const shown = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => /^(ans|resend)-/.test(k ?? ''))
@@ -897,6 +899,8 @@ test('an answer is looked for from where the transcript ended at the send: one t
   const at = (ms: number) => new Date(NOW + ms).toISOString()
   w.live.transcript = `${line({ type: 'user', timestamp: at(-60_000), message: { content: 'x'.repeat(200_000) } })}\n`
   const size = bytes(w.live.transcript).length
+  // Its inbox cannot be written: the answer goes as before, its words in the message, looked for in the transcript (#628).
+  w.live.failPaths.add(`${DATA}/inbox/worker-3.jsonl`)
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
@@ -1203,6 +1207,8 @@ test('questions in a thread no worker holds are shown: handed to its session whi
   expect(w.sends).toEqual([{ to: 'sess-core', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
   expect(w.handed).toEqual([{ to: 'sess-core', text: 'push now' }])
   expect(w.copies).toEqual([])
+  // #628: a handover writes no inbox line; only a busy background worker's answer goes through its inbox.
+  expect(Object.keys(w.files).filter(f => f.includes('/inbox/'))).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบถึง core-mono แล้ว เข้าเป็นข้อความของคุณใน session นั้น .*: push now/)
   await ui.unmount()
 })

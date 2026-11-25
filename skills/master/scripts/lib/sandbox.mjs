@@ -47,14 +47,23 @@ export function machinePaths({ env = process.env, home, npm } = {}) {
   return { npmCache: both(cache), agentSocket: both(path(env.SSH_AUTH_SOCK)) };
 }
 
+// What a sandboxed worker may write in D/inbox (#628): its own inbox and the master's, each with the lock files
+// scripts/lib/lock.mjs makes beside it (`<file>.lock`, `.lock.guard`, their `.<uuid>.new` and `.break` names), never
+// another worker's inbox, so it cannot mark another's message read. A glob in allowWrite is matched as a pattern on
+// macOS (Seatbelt): our own probe on Claude Code 2.1.332, claude -p writing x.jsonl and x.jsonl.lock.<n>.new and
+// refused another .jsonl; Linux (bubblewrap) is unchecked, and a glob there may match nothing. A path rule cannot tell a message line from a read line, so a worker can still append a read line to
+// the master's inbox. Without a worker name, the whole folder, as before.
+const inboxWrites = (data, worker) =>
+  worker ? [`${worker}.jsonl`, '.master.jsonl'].flatMap((f) => [f, `${f}.lock*`]).flatMap((f) => both(join(data, 'inbox')).map((d) => join(d, f))) : both(join(data, 'inbox'));
+
 // The settings a sandboxed worker gets on top of its hooks. data: the real path of D.
-export function workerSandbox({ data, npmCache = [], agentSocket = [] }) {
+export function workerSandbox({ data, worker, npmCache = [], agentSocket = [] }) {
   return {
     sandbox: {
       enabled: true,
       allowUnsandboxedCommands: false,
       excludedCommands: SANDBOX_EXCLUDED,
-      filesystem: { allowWrite: ['/tmp', '/private/tmp', ...npmCache.flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]), ...both(join(data, 'domains')), ...both(join(data, 'inbox'))] },
+      filesystem: { allowWrite: ['/tmp', '/private/tmp', ...npmCache.flatMap((c) => [join(c, '_cacache'), join(c, '_logs')]), ...both(join(data, 'domains')), ...inboxWrites(data, worker)] },
       network: { allowedDomains: SANDBOX_DOMAINS, strictAllowlist: true, ...(agentSocket.length ? { allowUnixSockets: agentSocket } : {}) },
     },
     permissions: { blockWritesOutsideWorkingDirectories: true },

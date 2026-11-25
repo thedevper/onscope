@@ -187,3 +187,20 @@ export async function savedAt($: Fs, session: string, domainDir: string | undefi
   }
   return newest
 }
+
+// #647: a wait the worker's thread Next states until a clock time still ahead ("รอ script ถึง 19:37", "wait for CI
+// until 14:05"): the words from the wait word to the time, as written (the pane cleans them to draw), else undefined. The time is the local day's; one earlier
+// than the thread's last write is the next day's (written at 23:50, "until 00:30").
+// A wait word: รอ as its own word (Thai has no spaces, so: after a non-Thai letter, or after ต้อง, กำลัง or ยัง that
+// start a word; not followed by บ, ง, ด, ย or อ, as in รอบ, รอง, รอด, รอย, การออก), or wait/waits/waiting; neither
+// after a no (ไม่…, อย่า…, don't, do not, not, no, never, without, no need to). The time follows in the same clause.
+const TIMED_WAIT = /(?:(?:(?<![\u0E00-\u0E7F])|(?<=(?<![\u0E00-\u0E7F])(?:ต้อง|กำลัง|ยัง)))(?<!(?:ไม่|อย่า)[\u0E00-\u0E7F]*\s+)รอ(?![บงดยอ])|(?<!\b(?:don'?t|do\s+not|not|no|never|without|no\s+need\s+to)\s+)\bwait(?:s|ing)?\b)[^\n;,.:]{0,60}?\b([01]?\d|2[0-3]):([0-5]\d)\b/i
+export function timedWait(next: string, writtenMs: number, now: number): string | undefined {
+  const m = TIMED_WAIT.exec(next)
+  if (!m) return undefined
+  const d = new Date(writtenMs || now)
+  d.setHours(Number(m[1]), Number(m[2]), 0, 0)
+  const at = d.getTime() < (writtenMs || now) - 60_000 ? d.getTime() + 86_400_000 : d.getTime()
+  // A time up to 12 hours before the write is one gone by ("was waiting on CI, passed 10:15"), not tomorrow's.
+  return now < at && at - (writtenMs || now) < 12 * 3_600_000 ? m[0] : undefined
+}

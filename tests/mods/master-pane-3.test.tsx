@@ -1412,20 +1412,25 @@ test('a press answers an idle background worker by stop then wake, never by cmux
 })
 const realOf = (kind: string) => REAL_EVENTS.find((e: { kind: string }) => e.kind === kind)
 
-test('a busy background worker gets a non-approval answer at once, by a cross-session message, looked for in its transcript', async ($, on) => {
+test('a busy background worker gets a non-approval answer at once: a line in its inbox, then a cross-session nudge to read it', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
   await $.session.start(START)
   const ui = await $.ui.mount(pane('terminal'))
   await ui.press({ key: 'ans-worker-3-1' })
-  // Never stopped mid-job: the answer goes as a message to its session, now.
+  // Never stopped mid-job: the answer is a line in its inbox, and a message to its session, now, names that line.
   expect(w.live.stops).toEqual([])
   expect(w.live.wakes).toEqual([])
-  expect(w.sends.map(x => x.text)).toEqual(['ถ่ายใหม่'])
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  const line = JSON.parse((w.files[box] as { text: string }).text.trim()) as { id: string; text: string; from: string }
+  expect(line).toMatchObject({ text: 'ถ่ายใหม่', from: 'master-pane' })
+  expect(w.sends).toHaveLength(1)
+  expect(w.sends[0]!.text).toContain(`message ${line.id} in your inbox: read it now with node ${DATA}/bin/worker.mjs --inbox worker-3`)
+  expect(w.sends[0]!.text).not.toContain('ถ่ายใหม่')
   expect(JSON.stringify(w.sends[0]!.to)).toContain('sess-w3')
-  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว.*ถ่ายใหม่/)
+  expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานอยู่ คำตอบอยู่ใน inbox ของมันแล้ว.*ถ่ายใหม่/)
   expect(eventsOfKind(w, 'answer.queued')).toEqual([])
-  // In its transcript (the peer entry): delivered, the question stays away, nothing sent again.
-  w.live.transcript = `${peerEntry('ถ่ายใหม่', NOW + 1)}\n`
+  // The worker reads its inbox (a read line): delivered, the question stays away, nothing sent again.
+  ;(w.files[box] as { text: string }).text += `${JSON.stringify({ read: line.id, at: iso(NOW + 1_000) })}\n`
   for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
   await ui.unmount()
   const again = await $.ui.mount(pane('terminal'))
@@ -1444,14 +1449,122 @@ test('a peer-sent answer not yet read shows why and offers no ส่งซ้ำ
   for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
   await ui.unmount()
   const again = await $.ui.mount(pane('terminal'))
-  expect(await texts(again)).toContain('ส่งเป็นข้อความไปแล้ว รอ worker อ่าน')
+  expect(await texts(again)).toContain('อยู่ใน inbox ของมันแล้ว รอ worker อ่าน')
   expect(await again.findAll({ key: 'resend-worker-3' })).toHaveLength(0)
   for (let i = 0; i < 4; i++) await w.clock.advance(5_000)
   expect(w.sends).toHaveLength(1)
-  // Never read (the worker died, say): ยกเลิกคำตอบ drops it, and the question can be answered again.
+  // Never read (the worker died, say): ตอบใหม่ drops it, and the question can be answered again.
+  expect(await texts(again)).toContain('ตอบใหม่ (ใช้แทนคำตอบเดิมถ้ายังไม่อ่าน)')
   await again.press({ key: 'unqueue-worker-3' })
   expect(await again.findAll({ key: 'ans-worker-3-1' })).toHaveLength(1)
   await again.unmount()
+})
+
+// #628: a later answer to the same question is a new inbox line for the same question, which supersedes the unread
+// earlier one when the worker reads its inbox; one the worker already read is said plainly, with when.
+test('a second answer to an unread one goes as a new line for the same question; one already read is said so', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  // The kept answer's ตอบใหม่ is drawn on the pane's next draw.
+  const redraw = async () => {
+    await w.clock.advance(5_000)
+    await ui.unmount()
+    ui = await $.ui.mount(pane('terminal'))
+  }
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  const lines = () => (w.files[box] as { text: string }).text.split('\n').filter(Boolean).map(l => JSON.parse(l) as { id?: string; text?: string; question?: string[]; read?: string })
+  await ui.press({ key: 'ans-worker-3-1' })
+  await redraw()
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-0' })
+  const [first, second] = lines()
+  expect(first).toMatchObject({ text: 'ถ่ายใหม่' })
+  expect(second).toMatchObject({ text: 'คลิปเดิม', question: first!.question })
+  expect(second!.id).not.toBe(first!.id)
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringContaining(first!.id!), expect.stringContaining(second!.id!)])
+  expect(w.toasts.at(-1)).toContain('ถ้าตอบใหม่ก่อนมันอ่าน จะใช้คำตอบใหม่แทน')
+  expect(w.toasts.at(-1)).not.toContain('อ่านไปแล้ว')
+  // The worker read the second; a third answer cannot replace it, and the pane says so, with the time.
+  await redraw()
+  ;(w.files[box] as { text: string }).text += `${JSON.stringify({ read: second!.id, at: iso(NOW + 1_000) })}\n`
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(lines().filter(l => l.text)).toHaveLength(3)
+  expect(w.toasts.at(-1)).toMatch(/คำตอบเดิม "คลิปเดิม" worker-3 อ่านไปแล้วเมื่อ \S+ จึงอาจทำตามคำตอบเดิมไปแล้ว/)
+  await ui.unmount()
+})
+
+test('a resent answer never reuses a line a later answer superseded: the nudge names a line --inbox prints', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  const lines = () => (w.files[box] as { text: string }).text.split('\n').filter(Boolean).map(l => JSON.parse(l) as { id?: string; text?: string; question?: string[] })
+  await ui.press({ key: 'ans-worker-3-1' })
+  const [first] = lines()
+  // A later unread answer for this question and another one supersedes the first.
+  ;(w.files[box] as { text: string }).text += `${JSON.stringify({ id: 'm-2-bbbbbb', at: iso(NOW + 500), from: 'master-pane', text: 'ทั้งสองข้อ', question: [...first!.question!, 'k-other'] })}\n`
+  await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  expect(w.sends).toHaveLength(2)
+  expect(w.sends[1]!.text).not.toContain(first!.id!)
+  const third = lines().at(-1)!
+  expect(third).toMatchObject({ text: 'ถ่ายใหม่', question: first!.question })
+  expect(w.sends[1]!.text).toContain(third.id!)
+  await ui.unmount()
+})
+
+test('the same words sent again reuse their line while it is unread, and get a new line once the worker read it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const redraw = async () => {
+    await w.clock.advance(5_000)
+    await ui.unmount()
+    ui = await $.ui.mount(pane('terminal'))
+  }
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  const answers = () => (w.files[box] as { text: string }).text.split('\n').filter(Boolean).map(l => JSON.parse(l) as { id?: string; text?: string }).filter(l => l.text)
+  await ui.press({ key: 'ans-worker-3-1' })
+  await redraw()
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  const [first] = answers()
+  expect(answers()).toHaveLength(1)
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringContaining(first!.id!), expect.stringContaining(first!.id!)])
+  // Read by the worker: --inbox never prints it again, so the same words go as a new line the nudge names.
+  await redraw()
+  ;(w.files[box] as { text: string }).text += `${JSON.stringify({ read: first!.id, at: iso(NOW + 1_000) })}\n`
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-1' })
+  const later = answers().at(-1)!
+  expect(answers()).toHaveLength(2)
+  expect(later.id).not.toBe(first!.id)
+  expect(w.sends.at(-1)!.text).toContain(later.id!)
+  await ui.unmount()
+})
+
+test('an earlier answer the pane withdrew is not one the worker read: the next answer says nothing of it', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_CLIP) }, { agents: [AGENTS[0], BUSY_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  await ui.press({ key: 'ans-worker-3-1' })
+  const first = JSON.parse((w.files[box] as { text: string }).text.trim()) as { id: string }
+  // The pane's own read mark (its nudge did not go), not the worker's.
+  await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  ;(w.files[box] as { text: string }).text += `${JSON.stringify({ read: first.id, at: iso(NOW + 1_000), by: 'master-pane' })}\n`
+  await ui.press({ key: 'unqueue-worker-3' })
+  await ui.press({ key: 'ans-worker-3-0' })
+  expect(w.toasts.at(-1)).toContain('คลิปเดิม')
+  expect(w.toasts.at(-1)).not.toContain('อ่านไปแล้ว')
+  await ui.unmount()
 })
 
 test('a refused cross-session message keeps the answer held, to be tried again', async ($, on) => {
@@ -1461,6 +1574,10 @@ test('a refused cross-session message keeps the answer held, to be tried again',
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.sends).toHaveLength(1)
   expect(w.toasts.at(-1)).toMatch(/ส่งคำตอบเป็นข้อความถึง worker-3 ไม่สำเร็จ เก็บไว้แล้ว/)
+  // #628: the nudge did not go, so its inbox line is withdrawn: the kept answer never reaches the worker unasked.
+  const box = `${DATA}/inbox/worker-3.jsonl`
+  const [line, mark] = (w.files[box] as { text: string }).text.split('\n').filter(Boolean).map(l => JSON.parse(l) as { id?: string; read?: string; by?: string })
+  expect(mark).toMatchObject({ read: line!.id, by: 'master-pane' })
   await w.clock.advance(1_000) // the event log is written by the poll
   expect(eventsOfKind(w, 'delivery').find(e => e.method === 'peer')).toMatchObject({ outcome: 'unreached', reason: 'gone' })
   // Idle later: stop-then-wake sends it, once.

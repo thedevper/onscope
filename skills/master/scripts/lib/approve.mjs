@@ -92,10 +92,64 @@ const lastReplyBefore = (all, at) => {
   return shown ? textOf(shown.message.content) : '';
 };
 
+// #611: a prompt that carries other orders too ("push 12, worker-a and worker-b (a-1234abcd) อนุมัติ") is a yes for an
+// item it names, by its id or by its worker's name, beside one approval word, and holds no no. The worker's name alone is
+// no name while that worker waits on another id too (`siblings`): which one it means is then the owner's to say.
+// It fails closed: anything that holds, takes back, doubts or asks anywhere in the prompt makes it no yes.
+const APPROVAL_WORD = /^(?:อนุมัติ|approved?|yes)$/;
+export const ACCEPTED_FORM = (id, name) => `a plain yes, or a message naming ${id} or ${name} beside อนุมัติ, yes or approve ("${name} อนุมัติ", "yes ${id}")`;
+// A word that holds or puts off ("อนุมัติ a-1 อนุมัติ a-2 later"), takes the yes back ("worker-a อนุมัติ. ยกเลิก",
+// "worker-a yes, never mind"), doubts it ("maybe"), a question ("worker-a อนุมัติไหม", "is it approved?") or an exception
+// ("approve all except worker-a") makes it no yes at all, as a no does. Thai has no spaces between words: รอ, แต่ and ยัง
+// are not read inside รอบ/รอง/รอด/รอย (a round, second, ...), แต่ง (to edit) or ยังไง.
+const HOLD = /\?|(?<![\w-])(?:later|wait|hold|not|don'?t|stop|but|except|unless|if|cancel|revoke|decline|abort|never|nevermind|undo|maybe|perhaps|scratch)(?![\w-])|ทีหลัง|รอ(?![บงดย])|ไม่|ยัง(?!ไง)|อย่า|หยุด|ไหม|มั้ย|หรือ|เหรอ|ยกเว้น|แต่(?!ง)|ยกเลิก|เดี๋ยว|ก่อน|มั้ง|อาจ/i;
+// A name inside a path ("~/work/worker-a/log", "src/worker-a/x") names a folder, not the worker; "worker-a/worker-b" is
+// two names.
+const unpathed = (text) => text.replace(/(?<!\S)(?:[~./]\S*\/|\S*\/\S*\/)\S*/g, ' ');
+// The yes is tied to the item: clauses split at , ; . ! and new lines, and the clause that names it holds nothing but
+// workers' names, ids, connectors and one approval word, as a plain yes does ("worker-a and worker-b (a-1234abcd)
+// อนุมัติ"), or holds only names and ids and the next such clause holds the word ("worker-a, worker-b อนุมัติ").
+// "worker-a failed again, worker-b yes" is worker-b's yes only; "yes worker-a finished the refactor" and "worker-a ok"
+// are no yes. A clause that names a worker beside another worker's id ("worker-a (a-1234abcd) yes", a-1234abcd being
+// worker-b's) is no yes for either: which item it means is the owner's to say.
+// Returns true, or why not (null when it names no item beside the word).
+const CONNECTOR = /(?<![\w-])(?:and|&|และ|กับ|\+)(?![\w-])|[()[\]:/]/gi;
+const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
+  const no = text.match(NO);
+  if (no) return `it holds a no ("${no[0]}")`;
+  const hold = text.match(HOLD);
+  if (hold) return `it holds "${hold[0]}", which holds, takes back, doubts or asks`;
+  // An id that is neither this item's nor another waiting one's (an old wording, a decided id, a range such as 441-452)
+  // is no yes for this one.
+  const stray = (text.match(ANY_ID) ?? []).find((x) => x !== id && !others.includes(x));
+  if (stray) return `"${stray}" reads as an id (a-<8 hex>, or digits-digits as in a range) and nothing waits on it`;
+  const all = [...new Set([name, ...workers])];
+  const theirs = (x) => (x === id ? name : owners[x]);
+  const names = (c) => holdsWord(c, id) || (!siblings.length && holdsWord(c, name));
+  // What is left of a clause once every worker's name, every id and the connectors are taken out.
+  const rest = (c) => all.reduce((t, n) => t.replace(new RegExp(`(?<![\\w-])${escape(n)}(?![\\w-])`, 'g'), ' '), c).replace(ANY_ID, ' ').replace(CONNECTOR, ' ').trim();
+  const clauses = unpathed(text).split(/[,;.!\n]+/);
+  let yes = false;
+  for (let i = 0; i < clauses.length; i++) {
+    let k = i;
+    while (!rest(clauses[k]) && k + 1 < clauses.length) k++;
+    if (!APPROVAL_WORD.test(plainAnswer(rest(clauses[k])))) continue;
+    const group = clauses.slice(i, k + 1).join(' ');
+    const who = all.filter((n) => holdsWord(group, n));
+    const foreign = who.length ? (group.match(ANY_ID) ?? []).find((x) => !who.includes(theirs(x))) : undefined;
+    if (foreign) return `it names ${who.join(' and ')} beside ${foreign}, which is ${theirs(foreign) ? `${theirs(foreign)}'s` : 'no listed worker\'s'}: which item it means is the owner's to say`;
+    if (names(clauses[i])) yes = true;
+  }
+  return yes || null;
+};
+
 // The owner's allow for `id` (of worker `name`) in the master transcript `all`: { ok: true, entry, text } or { ok: false, why }.
 // A `choice` other than the one a plain yes picks must be in the owner's own words too. `others` are the other ids
 // waiting now: a prompt may name several, and one that names none approves only the one id the master's reply showed.
-export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [] } = {}) {
+// `siblings`: those of them this same worker waits on.
+// `workers`: every worker's name, so a clause that names two workers ("worker-a and worker-b อนุมัติ") is still a plain yes.
+// `owners`: the worker of each id waiting now ({ id: name }).
+export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {} } = {}) {
   const at = all.findLastIndex(isPrompt);
   if (at < 0) return { ok: false, why: 'the master transcript holds no prompt' };
   const e = all[at];
@@ -103,11 +157,24 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   if (!typedByOwner(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${e.promptSource ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves${e.promptSource === 'suggestion_accepted' ? '. It is an accepted suggestion, Claude\'s own text: say so in your reply and have the owner type the yes in full' : ''}` };
   if (!(now - Date.parse(e.timestamp) < WINDOW_MS)) return { ok: false, why: 'the owner\'s latest prompt is older than 15 minutes' };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
-  if (!approves(text, [name, ...(choice === undefined ? [] : [choice])])) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes` };
+  // A path is no word of the yes ("./worker-a yes" is a plain yes: the name there is a folder's).
+  if (!approves(unpathed(text), [name, ...(choice === undefined ? [] : [choice])])) {
+    const named = namedYes(text, id, name, { siblings, workers, others, owners });
+    if (named === true) return { ok: true, entry: e, text };
+    const two = !holdsWord(text, id) && holdsWord(text, name) && siblings.length ? `; ${name} waits on ${siblings.join(', ')} too, so its name alone does not say which` : '';
+    return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes, nor a yes that names ${id}${named ? `: ${named}` : ''}${two}. Accepted: ${ACCEPTED_FORM(id, name)}` };
+  }
   if (holdsWord(text, id)) return { ok: true, entry: e, text }; // whole: a longer id that holds it is another id
   // Any id the prompt names, waiting or not (decided, mistyped): a yes that names ids but not this one is not its yes.
   const named = text.match(ANY_ID) ?? [];
   if (named.length) return { ok: false, why: `the owner's yes names ${named.join(', ')}, not ${id}` };
+  // "worker-a อนุมัติ": the worker's name picks its one item, whatever else the master's reply showed. A plain yes that
+  // names the worker in another word ("ok worker-a", "worker-a yes yes") is read as before: by what the reply showed.
+  if (holdsWord(unpathed(text), name)) {
+    const named = namedYes(text, id, name, { siblings, workers, others, owners });
+    if (named === true) return { ok: true, entry: e, text };
+    if (named || siblings.length) return { ok: false, why: `the owner's yes names ${name}${named ? `, but ${named}` : `, which waits on ${siblings.join(', ')} too, so its name alone does not say which`}. Accepted: ${ACCEPTED_FORM(id, name)}` };
+  }
   const reply = lastReplyBefore(all, at);
   const also = others.filter((x) => reply.includes(x));
   if (holdsWord(reply, id) && !also.length) return { ok: true, entry: e, text };

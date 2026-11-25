@@ -360,7 +360,9 @@ test('a background worker waiting on a permission prompt is never stopped: a non
   await ui.press({ key: 'ans-worker-3-1' })
   expect(w.live.stops).toEqual([])
   expect(w.live.wakes).toEqual([])
-  expect(w.sends.map(x => x.text)).toEqual(['ถ่ายใหม่'])
+  // The message is the nudge to its inbox line, whose words are the answer (#628).
+  expect(w.sends.map(x => x.text)).toEqual([expect.stringContaining('--inbox worker-3')])
+  expect(sends(w)).toEqual(['ถ่ายใหม่'])
   await ui.unmount()
 })
 

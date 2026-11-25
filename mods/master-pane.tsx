@@ -21,7 +21,7 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 import { desktopCwd, desktopEntry, quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
-import { deliveryLine, PANE_DELIVERIES } from './lib/pane-delivery.mjs'
+import { answerLine, answerNudge, deliveryLine, PANE_DELIVERIES, PANE_FROM, paneAnswers, readLine } from './lib/pane-delivery.mjs'
 import { DECISIONS_FILE, decisionsOf, MAX_DECISIONS } from './lib/decisions'
 import { isGate, isReview, MARKS } from './lib/marks.mjs'
 import { absDir, configDir, dataDir, keepAt } from './lib/paths'
@@ -44,7 +44,7 @@ import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, s
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
 import type { LimitStop } from './lib/limit'
-import { checkMark, listThreads, listThreadsChecked, sessionSlug, waitingLines } from './lib/threads'
+import { checkMark, listThreads, listThreadsChecked, sessionSlug, timedWait, waitingLines } from './lib/threads'
 import type { Thread } from './lib/threads'
 
 const PANE = 'onscope-master'
@@ -93,7 +93,7 @@ type Worker = { name: string; kind?: string; session: string | null; repo?: stri
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
-type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake }
+type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; ownWait?: string; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -135,7 +135,7 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // sent text can hold a whole set's answers); only a press of one of the question's own options keeps either.
 // said: a kept answer's words with its press time, as first tried (deliverQueued). woken: sent by a wake, looked for in
 // its transcript as a message is (#596: a wake says sent before its prompt is written, and one stopped then never ran it).
-type Sent = { text: string; at: number; bg?: string; woken?: boolean; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string }
+type Sent = { text: string; at: number; bg?: string; woken?: boolean; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string; inbox?: string }
 const keptApproval = (s: Sent | undefined) => s?.approval !== false
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
@@ -173,6 +173,8 @@ const statuses = new Map<string, Status>()
 const seenStatus = new Set<string>()
 const toastedRequests = new Set<string>()
 const stalls = new Map<string, number>() // stalled worker -> its last change when the episode began (toasted once)
+// #647: a worker unchanged past the limit that waits on something of its own (ownWait) -> what, and when it was checked.
+const ownWaits = new Map<string, { label: string; checked: number }>()
 const slow = new Map<string, { at: number; checked: number }>() // newest slow-signal change per worker, and when it was read
 let pendingMemo: { sig: string; keys: Set<string> } | undefined // `${session} ${worker}` with a request, per queue listing
 let seenLoaded = false
@@ -344,10 +346,11 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
       keepParsed(path, e, (req = parseRequest(stem, text)))
     }
     if (typeof req === 'string') cards.push({ stem, error: `แสดงคำขอไม่ได้: ${req}` })
-    // #571: a deferred request stays queued after its answer until its worker runs that call again; one whose .decision
-    // is listed beside it (answered in the master chat, or pressed before a reload) is no open card, as approve.mjs
-    // queued() reads it. A request still waiting has both only for the moment its broker takes to read and remove them.
-    else if (!decided.has(stem) && req.deferred && names.has(`${stem}.decision`)) continue
+    // A request whose .decision is listed beside it is no open card, as approve.mjs queued() reads it: a deferred one
+    // (#571) stays queued after its answer until its worker runs that call again, and a decided call whose broker left
+    // both files behind once it ran (#655) is no wait either. A request still waiting has both only for the moment its
+    // broker takes to read and remove them. One decided in this pane keeps its card, drawn decided, until it is cleared.
+    else if (!decided.has(stem) && names.has(`${stem}.decision`)) continue
     else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`), jobTmp(configDir(D), req.session)), expired: req.expiresMs <= now })
   }
   return cards
@@ -742,7 +745,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const reg = await readWorkers($, D)
   const list = typeof reg === 'string' ? [] : reg
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
-  const [cards, live, threads, decided] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
+  const [cards, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
   const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
   loose = nextLoose
@@ -759,7 +762,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const rows = list.map((w, i): Row => {
     const agent = agents[i]
     const thread = threadOf(w)
-    const pending = cards.find(c => 'req' in c && sessions[i]!.includes(c.req.session) && c.req.worker === w.name)
+    // A request this pane decided is no wait (#655), though its card stays until the broker clears it.
+    const pending = cards.find(c => 'req' in c && !decided.has(c.stem) && sessions[i]!.includes(c.req.session) && c.req.worker === w.name)
     return {
       name: w.name,
       // A background worker not listed is stopped: its next answer wakes it (lib/wake.ts).
@@ -769,6 +773,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       waitingFor: agent && isWaiting(stateOf(agent)) && typeof agent.waitingFor === 'string' ? clean(agent.waitingFor).slice(0, 40) : undefined,
       threadMs: thread?.mtimeMs ?? 0,
       stalled: stalls.has(w.name) ? Math.floor((now - (stalls.get(w.name) ?? now)) / 60_000) : undefined,
+      ownWait: stalls.has(w.name) ? undefined : ownWaits.get(w.name)?.label,
       pending: pending && 'req' in pending ? pending.req.tool : '',
       asking: questions.some(q => q.worker === w.name),
       destination: clean(thread?.destination ?? ''),
@@ -791,8 +796,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
     }
   })
   const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, scopeGlobs(w), absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
-  const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof decided === 'string' ? decided : ''].filter(Boolean)
-  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof decided === 'string' ? [] : decided }
+  const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof ownerDecisions === 'string' ? ownerDecisions : ''].filter(Boolean)
+  return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions }
 }
 
 // Minutes a worker's thread has been done without the master marking the report received (worker.mjs
@@ -1438,7 +1443,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
   // session, never another live one that shares its name (found by name, the last such thread wins; two such
   // threads' questions can share a set, so every one in the message must be that session's).
   const looseAt = adopted ? agent?.sessionId : !at && !old && q.loose === 'live' && q.session && agent?.sessionId === q.session && batch.every(x => x.session === q.session) ? q.session : undefined
-  const { outcome, text, peer, peerFailed, older, handed, plain } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval, false, looseAt)
+  const { outcome, text, peer, peerFailed, older, handed, plain, replaced, boxed } = await sendAnswer($, q.worker, keys, said, at, target, agent, {}, undefined, approval, false, looseAt)
   if ((at || peer) && outcome === 'sent') {
     for (const k of keys) drafts.delete(k)
     // A woken answer may be sent again (ส่งซ้ำ): its question's other choices go with it, as a kept answer's do (#420).
@@ -1450,7 +1455,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     }
     await keepAnswers($)
     $.ui.invalidate('ui.render')
-    toast($, handed ? `onscope: ส่งคำตอบถึง ${q.worker} แล้ว เข้าเป็นข้อความของคุณใน session นั้น (${adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (${plain ? `${OLDER(q.worker)} จึงส่งเป็นข้อความธรรมดา` : adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (อ่านได้ระหว่างงาน): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`)
+    toast($, `${handed ? `onscope: ส่งคำตอบถึง ${q.worker} แล้ว เข้าเป็นข้อความของคุณใน session นั้น (${adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer && !at ? `onscope: ส่งคำตอบเป็นข้อความถึง ${q.worker} แล้ว (${plain ? `${OLDER(q.worker)} จึงส่งเป็นข้อความธรรมดา` : adopted ? 'session ของคุณที่ master รับเป็น worker' : 'session นั้นไม่ใช่ background worker'}): ${text}` : peer && boxed ? `onscope: ${q.worker} กำลังทำงานอยู่ คำตอบอยู่ใน inbox ของมันแล้ว และส่งข้อความบอกให้อ่าน (อ่านได้ระหว่างงาน ถ้าตอบใหม่ก่อนมันอ่าน จะใช้คำตอบใหม่แทน): ${text}` : peer ? `onscope: ${q.worker} กำลังทำงานอยู่ ส่งคำตอบเป็นข้อความถึงมันแล้ว (เขียน inbox ไม่ได้ จึงถอนหรือแทนไม่ได้): ${text}` : `onscope: ตอบ ${q.worker} แล้ว: ${text}`}${replacedNote(q.worker, replaced)}`)
     return
   }
   // No session found, or a background worker busy (or its wake failed and can be tried again): the answer is kept,
@@ -1523,6 +1528,7 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
     return { outcome: 'dropped' as const, text }
   }
   sentOwn(worker, text)
+  let box: Box | undefined
   // Where a woken answer is looked for from (lookNow): its transcript's size before the wake.
   let from = at?.bg ? await transcriptSize($, worker, agent) : undefined
   let outcome: WakeOutcome = target ? await target.send(text, stopShell) : 'unreached'
@@ -1538,7 +1544,18 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   let handed = false
   if (to && byPeer) {
     from ??= await transcriptSize($, worker, agent)
-    let r: PeerSent = hand ? await handOver($, to, text) : await peerSend($, to, text)
+    // #628: a busy background worker's answer is first a line in its inbox, and the message only the nudge naming it,
+    // never the words: a later answer then replaces this one unread. Written only here, where the nudge goes: an
+    // answer woken with its words, or kept for a later wake, leaves no line; a loose or adopted session's goes by
+    // handover (hand: a loose session has no `at`), as before.
+    if (!hand && keys.length) box = await inboxAnswer($, worker, keys, text)
+    let r: PeerSent = hand ? await handOver($, to, text) : await peerSend($, to, box?.nudge ?? text)
+    // A nudge that did not go: its new line is withdrawn (the pane's read line), so the kept answer, or the one the
+    // owner then cancels, never reaches the worker unasked.
+    if (box?.fresh && !hand && !r.isDelivered) {
+      await writePrivate($, box.file, readLine({ id: box.id, at: await $.clock.now() }), true).catch(() => undefined)
+      box = undefined
+    }
     const taken = !hand || r.taken === true
     handed = hand && taken && r.isDelivered
     await note($, 'delivery', { what: 'answer', ...logged, worker, method: hand ? 'handover' : 'peer', outcome: r.isDelivered && taken ? 'sent' : 'unreached', text, ...(r.reason ? { reason: r.reason } : {}), ...(r.isDelivered && !taken ? { older: true } : {}) })
@@ -1555,15 +1572,51 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   }
   // A peer message is queued at the worker, not yet read; a woken answer may not have run (#596): both are looked for
   // in its transcript.
-  const state: Partial<Sent> = peer ? { peer } : { woken: true }
+  const state: Partial<Sent> = peer ? { peer, ...(box && !handed ? { inbox: box.id } : {}) } : { woken: true }
   const bg = peer ? to : at?.bg
   // A kept answer's others and choice stay with it, for a ส่งซ้ำ's newer-answer check (#420).
   if (bg && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) {
     const was = answered.get(k)
     answered.set(k, { text, at: now, from, bg, ...state, approval, ...(was?.others ? { others: was.others, choice: was.choice } : {}) })
   }
-  return { outcome, text, peer, peerFailed, older: older && approval, handed, plain: older && peer }
+  return { outcome, text, peer, peerFailed, older: older && approval, handed, plain: older && peer, replaced: box?.replaced, boxed: Boolean(box) }
 }
+
+// #628: the inbox line of an answer (mods/lib/pane-delivery.mjs answerLine), before its nudge is sent. The same words
+// for the same questions, still unread and superseded by no later line (a ส่งซ้ำ), keep their line. replaced: an
+// earlier answer to these questions the worker already read (not one the pane withdrew), which this one cannot
+// replace. fresh: the line was written now. Undefined when the line cannot be written: the answer then goes as before,
+// its words in the message.
+type Box = { id: string; file: string; nudge: string; fresh?: boolean; replaced?: { text: string; read: string } }
+const inboxPath = (D: string, worker: string) => `${D}/inbox/${worker}.jsonl`
+async function inboxAnswer($: EngineInterface, worker: string, keys: string[], text: string): Promise<Box | undefined> {
+  const D = await dataDir($)
+  if (!D || !WORKER_NAME.test(worker)) return undefined
+  const file = inboxPath(D, worker)
+  const before = paneAnswers(await $.fs.read(file).catch(() => ''))
+  const nudge = (id: string) => answerNudge(`node ${D}/bin/worker.mjs`, worker, id)
+  const last = before.findLast(a => a.question.length === keys.length && keys.every(k => a.question.includes(k)))
+  const covered = last && before.slice(before.indexOf(last) + 1).some(a => last.question.every(k => a.question.includes(k)))
+  if (last && last.read === null && last.text === text && !covered) return { id: last.id, file, nudge: nudge(last.id) }
+  const old = before.findLast(a => a.text !== text && a.question.length > 0 && a.question.every(k => keys.includes(k)))
+  const now = await $.clock.now()
+  const id = `m-${now}-${crypto.randomUUID().slice(0, 6)}`
+  try {
+    await writePrivate($, file, answerLine({ id, at: now, text, question: keys }), true)
+  } catch {
+    return undefined
+  }
+  return { id, file, nudge: nudge(id), fresh: true, ...(old?.read && old.readBy !== PANE_FROM ? { replaced: { text: old.text, read: old.read } } : {}) }
+}
+// When the worker read a nudged answer's inbox line (epoch ms), from that worker's inbox text; undefined while unread.
+const readAt = (box: string | null | undefined, id: string) => {
+  const r = paneAnswers(box ?? '').find(a => a.id === id)?.read
+  const t = r ? Date.parse(r) : NaN
+  return Number.isFinite(t) ? t : undefined
+}
+// The pane's plain words for an earlier answer the worker read before a new one (#628).
+const replacedNote = (worker: string, r: { text: string; read: string } | undefined) =>
+  r ? ` · คำตอบเดิม "${clean(r.text).slice(0, 60)}" ${worker} อ่านไปแล้วเมื่อ ${clock(Date.parse(r.read))} จึงอาจทำตามคำตอบเดิมไปแล้ว` : ''
 
 // The answer as a cross-session message to a background session, from the pane (the master's own session).
 type PeerSent = { isDelivered: boolean; reason?: string; taken?: boolean }
@@ -1676,9 +1729,12 @@ async function lookNow($: EngineInterface): Promise<boolean> {
     return froms.every(f => f !== undefined) ? Math.min(...(froms as number[])) : undefined
   }
   const read = await Promise.all(workers.map(w => transcriptTail($, w, fromOf(w))))
+  // #628: a nudged answer is in the worker's inbox; it is seen once the worker marked its line read.
+  const D = due.some(d => d.s.inbox) ? await dataDir($) : undefined
+  const boxes = new Map(await Promise.all([...new Set(due.filter(d => d.s.inbox).map(d => d.worker))].map(async w => [w, D ? await $.fs.read(inboxPath(D, w)).catch(() => null) : null] as const)))
   for (const { k, s, last, worker } of due) {
     const tail = read[tails.get(worker)!]
-    const landed = delivered(tail, s, s.approval !== true && !s.woken) // an approval or a woken answer only as a user message
+    const landed = s.inbox ? readAt(boxes.get(worker), s.inbox) : delivered(tail, s, s.approval !== true && !s.woken) // an approval or a woken answer only as a user message
     const seen = landed !== undefined
     await note($, 'transcript.check', { what: 'answer', worker, text: s.text, found: seen, transcript: tail === null ? 'no running session' : tail === undefined ? 'unreadable' : 'read', misses: seen ? 0 : (last?.misses ?? 0) + 1 })
     t.looks.set(k, { at: now, misses: seen ? 0 : (last?.misses ?? 0) + 1 })
@@ -1841,7 +1897,11 @@ async function dropQueued($: EngineInterface, key: string) {
   const worker = workerOf(key)
   for (const [k, v] of [...answered]) if ((v.queued || v.peer) && !v.seen && v.text === s.text && workerOf(k) === worker) forget(ANSWERS, k)
   await note($, 'answer.unqueued', { worker, text: s.text, ...(s.peer ? { peer: true } : {}) })
-  if (s.peer) toast($, `onscope: ตอบข้อนี้ใหม่ได้แล้ว ข้อความเดิมส่งถึง ${worker} ไปแล้วและถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอกในคำตอบใหม่ว่าใช้แทนข้อเดิม`)
+  const D = s.peer && s.inbox ? await dataDir($) : undefined
+  const readMs = D && s.inbox ? readAt(await $.fs.read(inboxPath(D, worker)).catch(() => null), s.inbox) : undefined
+  if (s.peer && s.inbox && readMs === undefined) toast($, `onscope: ตอบข้อนี้ใหม่ได้แล้ว ${worker} ยังไม่ได้อ่านคำตอบเดิมใน inbox คำตอบใหม่ที่ตอบครบทุกข้อของคำตอบเดิมจะใช้แทน และมันจะอ่านแค่คำตอบใหม่`)
+  else if (s.peer && readMs !== undefined) toast($, `onscope: ตอบข้อนี้ใหม่ได้แล้ว แต่ ${worker} อ่านคำตอบเดิม "${clean(s.text).slice(0, 60)}" ไปแล้วเมื่อ ${clock(readMs)} ถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอกในคำตอบใหม่ว่าใช้แทนข้อเดิม`)
+  else if (s.peer) toast($, `onscope: ตอบข้อนี้ใหม่ได้แล้ว ข้อความเดิมส่งถึง ${worker} ไปแล้วและถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอกในคำตอบใหม่ว่าใช้แทนข้อเดิม`)
   await keepAnswers($)
   $.ui.invalidate('ui.render')
 }
@@ -2510,6 +2570,7 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
   let limitMs: number | undefined
   const limit = async () => (limitMs ??= await stallLimitMs($, D))
   let journals: Map<string, number> | undefined
+  let procs: Promise<ProcTable | undefined> | undefined
   const { keys: pending, complete } = await pendingOf($, D, stems)
   const config = configDir(D)
   const slowRead = async (w: Worker, session: string) => {
@@ -2524,6 +2585,10 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     return s
   }
   for (const w of list) {
+    // #647: a wait of its own holds for this pass only: set again below when it still holds, kept as it was only while
+    // its recheck is not due.
+    const waited = ownWaits.get(w.name)
+    ownWaits.delete(w.name)
     const thread = threads.find(t => w.thread && t.id === w.thread)
     // Its live session (lib/live.ts): the registry's, or the one found by its name or worktree after a restart.
     const agent = found.get(w.name)
@@ -2552,15 +2617,86 @@ async function stallPass($: EngineInterface, D: string, list: Worker[], threads:
     // A request that cannot be read may be any worker's, and a thread not found in a scan that was not
     // complete (a file or folder that could not be read) may be done, parked or asking: no new stall
     // starts while either holds. A thread missing from a complete scan does not exist yet.
-    if (!complete || (w.thread && !thread && !threadsComplete) || !(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    if (!complete || (w.thread && !thread && !threadsComplete)) continue
+    if (!(state === 'idle' || isBusy(state)) || now - last < (await limit())) continue
+    // #647: a wait of its own is looked at again at most every RECHECK_MS, as the slow signals are.
+    if (waited && now - waited.checked < RECHECK_MS) {
+      ownWaits.set(w.name, waited)
+      continue
+    }
     const s = slow.get(w.name)
     if (s && now - s.checked < RECHECK_MS && now - Math.max(last, s.at) < (await limit())) continue
     last = Math.max(last, (await slowRead(w, session)).at)
     if (now - last < (await limit())) continue
+    const until = timedWait(thread?.next ?? '', thread?.mtimeMs ?? 0, now)
+    const label = until ? clean(until).slice(0, 80) : ownTask(w, await (procs ??= procTable($)))
+    if (label) {
+      ownWaits.set(w.name, { label, checked: now })
+      continue
+    }
     stalls.set(w.name, last)
     toast($, `⚠ onscope: ${w.name} ค้าง ${Math.floor((now - last) / 60_000)} นาที ไม่มีอะไรเปลี่ยน (/master)`)
   }
-  for (const k of [...stalls.keys(), ...slow.keys()]) if (!list.some(w => w.name === k)) (stalls.delete(k), slow.delete(k))
+  for (const k of [...stalls.keys(), ...slow.keys(), ...ownWaits.keys()]) if (!list.some(w => w.name === k)) (stalls.delete(k), slow.delete(k), ownWaits.delete(k))
+}
+
+// #647: a task of the worker's own still running, as `รองานเบื้องหลัง: <program>`, else undefined: a process whose working
+// folder is in its worktree, other than a claude, a non-shell child of a claude (an MCP server, the caffeinate it
+// starts) and all under it, or the parent of a claude (the pane's shell it was started from). A background Bash call
+// is a shell under the worker's claude; a script started with nohup lives on under launchd. A ps or lsof that fails
+// finds none: the stall mark stays, as before. Any such process holds the wait for as long as it runs (a server left
+// up in the worktree too): a known limit; the stall pass looks again every RECHECK_MS.
+const SHELL = /^-?(sh|bash|zsh|dash|fish)$/
+// A claude process: a background session's shows as `claude bg-spare` (its host `claude bg-pty-host`).
+const CLAUDE = /^claude(\s|$)/
+type ProcTable = { procs: Map<number, { ppid: number; name: string }>; cwds: [number, string][]; parents: Set<number> }
+// Every process and its working folder, read once per stall pass however many workers it asks for; undefined when ps
+// fails.
+async function procTable($: EngineInterface): Promise<ProcTable | undefined> {
+  const [ps, r] = await Promise.all([
+    $.process.run(['/bin/ps', '-A', '-o', 'pid=,ppid=,comm='], { timeoutMs: 3_000 }).catch(() => undefined),
+    $.process.run(['/usr/sbin/lsof', '-a', '-d', 'cwd', '-Fn'], { timeoutMs: 5_000 }).catch(() => undefined),
+  ])
+  if (ps?.exitCode !== 0) return undefined
+  const procs = new Map<number, { ppid: number; name: string }>()
+  for (const line of ps.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line)
+    if (m) procs.set(Number(m[1]), { ppid: Number(m[2]), name: m[3]!.split('/').at(-1)! })
+  }
+  // lsof exits 1 when a process is gone while it reads; what it printed still holds.
+  const cwds: [number, string][] = []
+  let pid = 0
+  for (const line of r?.stdout.split('\n') ?? []) {
+    if (line.startsWith('p')) pid = Number(line.slice(1))
+    else if (line.startsWith('n') && pid) cwds.push([pid, line.slice(1)])
+  }
+  const parents = new Set([...procs.values()].filter(p => CLAUDE.test(p.name)).map(p => p.ppid))
+  return { procs, cwds, parents }
+}
+// The process is an MCP server, a non-shell child of a claude, or runs under one (npx's sh and node, uvx's python).
+function underServer(table: ProcTable, pid: number): boolean {
+  for (let q = pid, n = 0; q > 1 && n < 64; n++) {
+    const p = table.procs.get(q)
+    const parent = p && table.procs.get(p.ppid)
+    if (!p || !parent) return false
+    if (CLAUDE.test(parent.name)) return !SHELL.test(p.name)
+    q = p.ppid
+  }
+  return false
+}
+function ownTask(w: Worker, table: ProcTable | undefined): string | undefined {
+  const root = absDir(w.worktree)
+  if (!root || !table) return undefined
+  for (const [pid, cwd] of table.cwds) {
+    const dir = absDir(cwd)
+    const p = table.procs.get(pid)
+    if (!p || !dir || !(dir === root || dir.startsWith(`${root}/`)) || CLAUDE.test(p.name)) continue
+    if (underServer(table, pid)) continue
+    // The shell the worker's claude was started from (its pane's) waits on that claude, not on a task.
+    if (table.parents.has(pid)) continue
+    return `รองานเบื้องหลัง: ${clean(p.name).slice(0, 30)}`
+  }
+  return undefined
 }
 
 // Workers stopped at the usage limit (lib/limit.ts; incident 2026-11-08: six workers sat idle past the reset, listed
@@ -2761,6 +2897,10 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const inD = (name: string) => { const e = top?.find(x => x.name === name); return e?.kind === 'file' && !e.isLink ? e : undefined }
   const files = entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.'))
   const stems = new Set(files.map(e => e.name.slice(0, -5)))
+  // The requests still open (#655): not decided here, and no .decision beside them (answered in the chat, or a call the
+  // broker ran and left behind). Decided ones stay in stems, which only prunes what is gone.
+  const queuedNames = new Set(entries.map(e => e.name))
+  const waiting = (k: string) => !decided.has(k) && !queuedNames.has(`${k}.decision`)
   // A stem whose files are gone is forgotten: decided, armed and toasted hold only the live queue.
   // A listing that failed says nothing about what is gone, so it prunes nothing: a decided card
   // must not get its buttons back on the next good tick.
@@ -2811,7 +2951,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live, now, top && (top.some(e => e.name === 'last-live.json') ? inD('last-live.json') : null)) : liveAgents(list, live.list)
-  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5))), now, new Set(qs.filter(q => !q.review).map(q => q.worker)))
+  if (listed && typeof reg !== 'string') await stallPass($, D, reg, threads, threadsComplete, live, found, new Set(files.filter(e => e.kind === 'file').map(e => e.name.slice(0, -5)).filter(waiting)), now, new Set(qs.filter(q => !q.review).map(q => q.worker)))
   current()
   // Every second, not only at a draw: a question gone for one write and asked again is asked again. Only from
   // a full read (registry, threads, agents), which alone says what is gone.
@@ -2885,7 +3025,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   const asking = list.filter(w => shownQs.some(q => q.worker === w.name && !q.review && !seen(q))).length
   current()
   const unreported = (typeof reg === 'string' ? [] : reg).filter(w => unreportedFor(w, threads.find(t => w.thread && t.id === w.thread), now) !== undefined).length
-  const open = [...stems].filter(k => !decided.has(k) && !dropped(`req\n${k}`, 0)).length
+  const open = [...stems].filter(k => waiting(k) && !dropped(`req\n${k}`, 0)).length
   // A worker whose thread turns done or ✅ is toasted once; the workers already done at load are not.
   if (typeof reg !== 'string' && threadsComplete) {
     for (const w of reg) {
@@ -2902,7 +3042,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     for (const k of Array.isArray(raw) ? raw : []) if (typeof k === 'string' && stems.has(k)) toastedRequests.add(k)
     seenLoaded = true
   }
-  const fresh = [...stems].filter(k => !toastedRequests.has(k) && !decided.has(k))
+  const fresh = [...stems].filter(k => !toastedRequests.has(k) && waiting(k))
   if (fresh.length) {
     for (const k of fresh) toastedRequests.add(k)
     toast($, `🔔 onscope: มีคำขออนุมัติใหม่ ${fresh.length} (/master)`)
@@ -2916,7 +3056,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   current()
   // #545: the master writing owner-decisions.md redraws too, so a decision it adds shows within a poll.
   const owned = top?.find(x => x.name === DECISIONS_FILE)
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}`
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig
@@ -3379,7 +3519,7 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
-            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : woken ? '(ปลุก worker ด้วยคำตอบนี้แล้ว แต่ยังไม่เห็นใน transcript ของมัน)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
+            <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? (answered.get(key)?.inbox ? '(อยู่ใน inbox ของมันแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)') : woken ? '(ปลุก worker ด้วยคำตอบนี้แล้ว แต่ยังไม่เห็นใน transcript ของมัน)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
             {/* One ทิ้ง per item (the question's, below): a kept answer's own discard is ยกเลิกคำตอบ, which drops the
                 answer and lets the question be answered again (owner 2026-11-06: two ทิ้ง read as the same). */}
             {queued
@@ -3396,7 +3536,7 @@ export const register: Register = on => {
                 // Sent as a message, not read yet: no second send. ตอบใหม่ lets the question be answered again; the message
                 // already sent cannot be taken back, so the label says so and the worker may get both.
                 // A loose session is no background worker: เปิด session has nothing to open, so it gets ตอบใหม่ only.
-                ? [...(q.loose ? [] : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]), chip(`unqueue-${id}`, 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
+                ? [...(q.loose ? [] : [chip(`ans-${id}-other`, 'ไปดูที่ worker', onPress($, () => openSession($, q.worker, e.surface)), 'quiet')]), chip(`unqueue-${id}`, answered.get(key)?.inbox ? 'ตอบใหม่ (ใช้แทนคำตอบเดิมถ้ายังไม่อ่าน)' : 'ตอบใหม่ (ข้อความเดิมถอนไม่ได้)', onPress($, () => dropQueued($, key)), 'quiet')]
                 // Woken and not found in its transcript: kept again and sent as a kept answer is (one already there is
                 // not sent twice, deliverQueued).
                 : woken
@@ -3555,6 +3695,7 @@ export const register: Register = on => {
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
         : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name && !q.review).length)} ข้อ รอคำตอบ</Text>
         : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}</Text>
+        : r.ownWait ? <Text color={P.dim}>⏳ {r.ownWait} · {age(now - r.startedMs)}</Text>
         : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>
     // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,
     // what it waits on, and its actions right on it. Workers that wait on nothing used to sit in a
