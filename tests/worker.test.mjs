@@ -2935,7 +2935,7 @@ test('in Orca, --trust adds the repo to Orca and opens the trust session in a fo
   assert.equal(create[create.indexOf('--title') + 1], 'onscope-trust');
   assert.ok(create.includes('--focus'));
   const command = create[create.indexOf('--command') + 1];
-  assert.match(command, /^\/bin\/sh -c '.*unset CLAUDE_CODE_PLUGIN_DIRS .*CLAUDE_CONFIG_DIR=.*; export CLAUDE_CONFIG_DIR; exec env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .* --name onscope-trust'$/);
+  assert.match(command, /^\/bin\/sh -c '.*unset CLAUDE_CODE_PLUGIN_DIRS .*CLAUDE_CONFIG_DIR=\$1; export CLAUDE_CONFIG_DIR; exec env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false .* --name onscope-trust' sh '[^']+'$/, 'the config folder is sh\'s $1, quoted once at the top level (#636)');
   assert.doesNotMatch(command, /; exit$/, 'the tab stays for the owner to answer the dialog');
   assert.deepEqual(s.calls(), [], 'no cmux');
   assert.deepEqual(s.osaCalls(), [], 'no Terminal window');

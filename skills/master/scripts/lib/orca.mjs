@@ -6,7 +6,6 @@
 // open), each with its own way to run a program; nothing here runs one itself, so the pane can load it too.
 // Found 2026-11-25: cmux, running unseen behind Orca, took a press and the owner in Orca saw nothing.
 // The Orca calls are the ones plugins/orca-bridge/scripts/orca.mjs makes (onscope #616).
-import { quote } from '../../../../scripts/lib/quote.mjs';
 
 // Orca's CLI at its fixed place in Orca.app: a master opened by orca-bridge has Orca's CLI folder taken off its PATH.
 export const ORCA_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca';
@@ -28,10 +27,16 @@ export const CLEAN = [
 // The tab's command, typed into the owner's login shell: a POSIX shell that cleans, sets the asking session's
 // CLAUDE_CONFIG_DIR when it has one (the session lives in that config folder), goes into `cd` when given (a tab under
 // another folder's card), then becomes `line`. close: the tab's shell exits when `line` ends, as a cmux workspace's does.
-// The folder goes to sh as $1, quoted once for the login shell: a quote nested in the single-quoted script reads as
-// an escape in fish, whose quotes then never balance (code-review, 2026-11-25).
-export const tabLine = (line, cfg, close = false, cd = '') =>
-  `/bin/sh -c ${quote(`${CLEAN}; ${cfg ? `CLAUDE_CONFIG_DIR=${quote(cfg)}; export CLAUDE_CONFIG_DIR; ` : ''}${cd ? 'cd "$1" && ' : ''}exec ${line}`)}${cd ? ` sh ${quote(cd)}` : ''}${close ? '; exit' : ''}`;
+// cfg and the folder go to sh as positional words ($1, then the last), quoted once for the login shell, never nested
+// in the script. Each top-level word is loginQuote's: fish reads a backslash in single quotes as an escape (`\'`,
+// `\\`), so a quote nested in the script (`'\''`, as `line`'s quoted words are) broke its quotes (#636); loginQuote
+// writes ' and \ outside the quotes, escaped, which sh, bash, zsh and fish all read alike.
+export const loginQuote = (s) => `'${String(s).replace(/['\\]/g, (c) => `'\\${c}'`)}'`;
+export const tabLine = (line, cfg, close = false, cd = '') => {
+  const args = [...(cfg ? [cfg] : []), ...(cd ? [cd] : [])];
+  const script = `${CLEAN}; ${cfg ? 'CLAUDE_CONFIG_DIR=$1; export CLAUDE_CONFIG_DIR; ' : ''}${cd ? `cd "$${cfg ? 2 : 1}" && ` : ''}exec ${line}`;
+  return `/bin/sh -c ${loginQuote(script)}${args.length ? ` sh ${args.map(loginQuote).join(' ')}` : ''}${close ? '; exit' : ''}`;
+};
 
 // One Orca CLI call's argv, with a clean environment of its own (HOME, USER and a bare PATH, as orca.mjs runs it):
 // with a tab's ORCA_* names it would act as that tab's agent.

@@ -84,8 +84,10 @@ test('open adds the master folder to Orca as a folder project when it has none, 
   assert.equal(t[t.indexOf('--title') + 1], 'onscope master');
   assert.ok(t.includes('--focus'));
   const line = t[t.indexOf('--command') + 1];
-  assert.ok(line.includes(`; CLAUDE_CONFIG_DIR='\\''${s.cfg}'\\''; export CLAUDE_CONFIG_DIR; exec claude `), line);
-  assert.match(line, /^\/bin\/sh -c 'set -f; .*; exec claude --strict-mcp-config .*--settings '\\''[^']+master-settings\.json'\\'' --name onscope-master'$/);
+  // The config folder is sh's $1, quoted once at the top level (a quote nested in the script breaks fish, #636).
+  assert.ok(line.includes('; CLAUDE_CONFIG_DIR=$1; export CLAUDE_CONFIG_DIR; exec claude '), line);
+  assert.match(line, /^\/bin\/sh -c 'set -f; .*; exec claude --strict-mcp-config .*--settings '\\''[^']+master-settings\.json'\\'' --name onscope-master' sh '[^']+'$/);
+  assert.ok(line.endsWith(` sh '${s.cfg}'`), line);
   assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk, 'the start line is onscope\'s own, for the master folder');
 });
 

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { cleanLine } from '../plugins/orca-bridge/scripts/orca.mjs';
-import { answerOf, CLEAN, openInOrca, projectOf, tabLine } from '../skills/master/scripts/lib/orca.mjs';
+import { answerOf, CLEAN, loginQuote, openInOrca, projectOf, tabLine } from '../skills/master/scripts/lib/orca.mjs';
 import { quote } from '../scripts/lib/quote.mjs';
 
 test('a tab cleans its environment exactly as orca-bridge\'s master tab does, and close mode adds exit', () => {
@@ -61,7 +61,8 @@ test('a tab under another folder\'s card goes into its own folder first, the pat
   const line = tabLine('claude', undefined, true, dir);
   // The folder is quoted once, outside the script, so a login shell of any kind (fish reads a nested \\' as an escape)
   // hands it to sh word for word.
-  assert.equal(line, `/bin/sh -c ${quote(`${CLEAN}; cd "$1" && exec claude`)} sh ${quote(dir)}; exit`);
+  assert.equal(line, `/bin/sh -c ${loginQuote(`${CLEAN}; cd "$1" && exec claude`)} sh ${loginQuote(dir)}; exit`);
+  assert.ok(tabLine('claude', '/c', false, dir).includes(`CLAUDE_CONFIG_DIR=$1; export CLAUDE_CONFIG_DIR; cd "$2" && exec claude' sh '/c' ${loginQuote(dir)}`));
   // Run as the owner's shell would: it lands in such a folder, word for word.
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'orca-tab-')));
   try {
@@ -94,5 +95,35 @@ test('a tab under another folder\'s card goes into its own folder first, the pat
   const own = [];
   await openInOrca({ call: (a) => (own.push(a), { ok: true, result: { terminal: { handle: 'term_4' } } }), commonDir: () => '', dir: '/work/shop', line: 'claude', title: 't' });
   assert.equal(own[0][own[0].indexOf('--worktree') + 1], 'path:/work/shop');
-  assert.ok(!own[0][own[0].indexOf('--command') + 1].includes(' && exec'));
+  assert.ok(!own[0][own[0].indexOf('--command') + 1].includes('cd "$'));
 });
+
+// The owner's login shell types the tab's line: sh, bash, zsh and fish (which reads \' and \\ inside single quotes as
+// escapes, #636), each run when installed. A config folder, a folder and an argument of the line each hold a quote, a
+// backslash, a space and a $.
+const flags = { '/bin/sh': [], bash: ['--norc', '--noprofile'], zsh: ['-f'], fish: ['--no-config'] };
+for (const [shell, opts] of Object.entries(flags)) {
+  const probe = spawnSync(shell, [...opts, '-c', 'exit 0']);
+  const missing = probe.error || probe.status !== 0; // not installed, or too old for the flag
+  test(`a tab's line runs in ${shell} with quotes, backslashes, spaces and $ in every value`, { skip: missing && `${shell} is not installed or does not take ${opts.join(' ') || 'no flags'}` }, () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'orca-tab-')));
+    try {
+      const dir = join(tmp, "it's a \\ $dir");
+      mkdirSync(dir);
+      const cfg = join(tmp, "cfg it's \\' $HOME");
+      const arg = "an 'arg' \\\\ $x";
+      const line = `/bin/sh -c ${quote('printf "%s|%s|" "$CLAUDE_CONFIG_DIR" "$1"; /bin/pwd')} sh ${quote(arg)}`;
+      const run = (cmd) => spawnSync(shell, [...opts, '-c', cmd], { encoding: 'utf8', cwd: '/' });
+      for (const close of [false, true]) {
+        const r = run(tabLine(line, cfg, close, dir));
+        assert.equal(r.status, 0, r.stderr);
+        assert.equal(r.stdout.trim(), `${cfg}|${arg}|${dir}`);
+      }
+      const b = run(cleanLine(line, cfg));
+      assert.equal(b.status, 0, b.stderr);
+      assert.equal(b.stdout.trim(), `${cfg}|${arg}|/`, 'orca-bridge\'s master line too');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}

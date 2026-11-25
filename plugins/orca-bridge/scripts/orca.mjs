@@ -22,7 +22,6 @@ import { pathToFileURL } from 'node:url';
 const ORCA = process.env.ONSCOPE_ORCA || '/Applications/Orca.app/Contents/Resources/bin/orca';
 const TITLE = 'onscope master';
 
-export const quote = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
 const readJson = (f) => {
   try {
     return JSON.parse(readFileSync(f, 'utf8'));
@@ -77,8 +76,12 @@ const CLEAN = [
 ].join('; ');
 // The command for the tab: a POSIX shell, whatever the owner's shell is, that cleans and then becomes `start`. `cfg`,
 // the asking session's CLAUDE_CONFIG_DIR when it has one, is set in the tab too, so the master runs on the config
-// folder its settings are in, whatever the tab's login environment says.
-export const cleanLine = (start, cfg) => `/bin/sh -c ${quote(`${CLEAN}; ${cfg ? `CLAUDE_CONFIG_DIR=${quote(cfg)}; export CLAUDE_CONFIG_DIR; ` : ''}exec ${start}`)}`;
+// folder its settings are in, whatever the tab's login environment says. cfg goes to sh as $1, quoted once for the
+// login shell, never nested in the script; each top-level word is loginQuote's, since fish reads a backslash in single
+// quotes as an escape (`\'`, `\\`) and a nested `'\''` (start's quoted words) broke its quotes (onscope #636).
+const loginQuote = (s) => `'${String(s).replace(/['\\]/g, (c) => `'\\${c}'`)}'`;
+export const cleanLine = (start, cfg) =>
+  `/bin/sh -c ${loginQuote(`${CLEAN}; ${cfg ? 'CLAUDE_CONFIG_DIR=$1; export CLAUDE_CONFIG_DIR; ' : ''}exec ${start}`)}${cfg ? ` sh ${loginQuote(cfg)}` : ''}`;
 
 // The start line in worker.mjs --master-settings's output (`start the master in <folder> with: <line>`), or undefined.
 export const startLineIn = (out) => /^start the master in .+? with: (\S.*\S --name onscope-master)$/m.exec(String(out ?? ''))?.[1];

@@ -4,7 +4,7 @@
 // second press switches to it. cmux and Terminal.app stay as they were outside Orca. 0.4.13 opened it under the
 // worker's worktree, which Orca lists as no card (orca worktree list, 2026-11-25): the tab came out orphaned.
 import { expect } from 'claude-code/testing'
-import { CLEAN } from '../../skills/master/scripts/lib/orca.mjs'
+import { CLEAN, loginQuote } from '../../skills/master/scripts/lib/orca.mjs'
 import { AGENTS, BG_WORKERS, CLAUDE_BIN, MASTER_ENV, START, closedSession, missPolls, pane, test, threads, withStatus, world } from './helpers/master-pane-world'
 
 const ORCA_ENV = { ...MASTER_ENV, TERM_PROGRAM: 'Orca', HOME: '/Users/owner', USER: 'owner' }
@@ -41,8 +41,8 @@ test('in Orca, เปิด session opens a focused tab under the master\'s card
   // Orca's variables out, the master's config folder in, then attach; the tab goes when attach ends.
   const command = at(create, '--command') ?? ''
   expect(command.startsWith("/bin/sh -c '")).toBe(true)
-  expect(command).toContain(CLEAN.replaceAll("'", `'\\''`))
-  expect(command).toContain(`CLAUDE_CONFIG_DIR='\\''/fake-config'\\''; export CLAUDE_CONFIG_DIR; cd "$1" && exec '\\''/usr/local/bin/claude'\\'' attach '\\''a2'\\''' sh '${TREE}'; exit`)
+  expect(command).toContain(loginQuote(CLEAN).slice(1, -1))
+  expect(command).toContain(`CLAUDE_CONFIG_DIR=$1; export CLAUDE_CONFIG_DIR; cd "$2" && exec '\\''/usr/local/bin/claude'\\'' attach '\\''a2'\\''' sh '/fake-config' '${TREE}'; exit`)
   expect(w.toasts).toEqual([])
 })
 
@@ -134,7 +134,7 @@ test('in Orca, เปิดกลับมา opens the session in a new Orca ta
   await ui.unmount()
   const create = creates(w).at(-1)
   expect(at(create, '--worktree')).toBe(`path:${MASTER}`)
-  expect(at(create, '--command')).toMatch(/cd "\$1" && exec '\\''\/usr\/local\/bin\/claude'\\'' --permission-mode bypassPermissions --resume '\\''sess-gone'\\''' sh '\/work\/old'$/)
+  expect(at(create, '--command')).toMatch(/cd "\$2" && exec '\\''\/usr\/local\/bin\/claude'\\'' --permission-mode bypassPermissions --resume '\\''sess-gone'\\''' sh '\/fake-config' '\/work\/old'$/)
   expect(w.runs.some(r => r[0] === 'cmux')).toBe(false)
   expect(w.toasts.at(-1)).toBe('onscope: เปิด session sess-gon กลับมาแล้วในแท็บ Orca ใหม่ (/work/old)')
 })
