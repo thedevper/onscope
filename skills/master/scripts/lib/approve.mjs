@@ -372,7 +372,8 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
 }
 
 // #573: the master's merge go for one worker, written by worker.mjs --go: `head` the reviewed commit, `nonce` random.
-// The broker carries one force-with-lease push of the worker's branch whose tree is that head's (scripts/broker.mjs).
+// The broker carries one force-with-lease push of the worker's branch whose tree is that head's, and one fast-forward
+// push of that branch to main (`git push origin <branch>:main`), each once (scripts/broker.mjs, goPush).
 export const GO = 'go';
 // #571: the deferred requests (the broker's wait ended, the request kept: `deferred` set) that have a decision now and
 // whose worker has not been told: a press in the pane, which wakes no one. One --approve decided was told by --approve
@@ -419,5 +420,6 @@ export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
 }
 // The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
-// A failed wake's line (kind wake) and the master's merge go (kind go, #573) are no decision.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && (id === undefined || r.id === id)).at(-1);
+// A failed wake's line (kind wake), the master's merge go (kind go, #573) and the push switch's own allow (by switch,
+// #625) are no decision.
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.by !== 'switch' && (id === undefined || r.id === id)).at(-1);

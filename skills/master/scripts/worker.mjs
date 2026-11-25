@@ -38,7 +38,8 @@
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
 //   node worker.mjs --rerun <worker> <id>   tell a worker its deferred request was decided in the pane (#571)
 //   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's one
-//                                       force-with-lease push of its branch at that tree, within the hour
+//                                       force-with-lease push of its branch at that tree and one fast-forward
+//                                       <branch>:main push of it, within the hour
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>]   set the files an existing worker owns or shares
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -980,7 +981,8 @@ async function rerun(name, [id, ...more]) {
 }
 // #573: --go <worker> <reviewed head>: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's one `git push --force-with-lease origin <its branch>` whose tree is that
-// head's (the squash onto main, pushed to the PR branch before main), within the hour. Nothing else passes on it.
+// head's (the squash onto main, pushed to the PR branch before main) and on its one `git push origin <its branch>:main`
+// of that tree that fast-forwards origin/main, each once, within the hour. Nothing else passes on it.
 function go(name, [rev, ...more]) {
   if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
@@ -992,7 +994,7 @@ function go(name, [rev, ...more]) {
   const nonce = randomBytes(16).toString('hex');
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${nonce.slice(0, 8)}`, kind: GO, head, nonce, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> whose tree is that head's passes without a prompt, within the hour. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> and its one git push origin <its branch>:main (a fast-forward), whose tree is that head's, pass without a prompt, within the hour. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
   process.exit(0);
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that

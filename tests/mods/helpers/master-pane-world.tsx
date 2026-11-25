@@ -122,8 +122,8 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   // missing: programs that cannot start (not on PATH); the engine's run then rejects.
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
-  // onGit / onStat: run at each git call / each fs.stat (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
+  // onGit / onStat / onRead: run at each git call / each fs.stat / each fs.read (a change landing mid-way); cwds: lsof's pid -> cwd.
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -224,6 +224,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   })
   on('fs.read', (_, e) => {
     reads.push(e.path)
+    live.onRead?.(e.path)
     const f = files[e.path]
     if (!f || 'unreadable' in f) throw new Error(`EACCES ${e.path}`)
     return { value: f.text }

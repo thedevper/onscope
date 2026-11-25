@@ -1,7 +1,8 @@
 // PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the data dir
 // and waits for queue/<id>.decision, which only the master writes on the owner's yes. Its two allows of its own are a
-// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush), and, in
-// bypassPermissions, a push line whose every push the push switch lets run at its folder (#561, pushRunsBySwitch).
+// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush), in bypassPermissions
+// a push line whose every push the push switch lets run at its folder (#561, pushRunsBySwitch), and on the master's
+// recorded go one force-with-lease push of the worker's branch and one fast-forward <branch>:main push (#573, goPush).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
@@ -141,19 +142,37 @@ export function pushOf(command, cwd = '', re = PUSH) {
 // scan never asks and the machine-wide Bash(git push *) rule is gone once any narrower push switch is set (#404): a
 // worker's push in a repo whose switch asks ran unasked. So the request reaches here for every push, and a line whose
 // pushes the switch all lets run (push = auto in each one's folder, read as the secret scan reads the line and the
-// switch) is allowed at once, as before. Its allow answers the whole call, so every step of the line must be one of
-// the plain shapes a push line takes (cd; git add, commit, push, status, fetch, pull, rebase,
-// reset, switch, merge, log, diff, rev-parse or branch with no option that runs a program; tail), in fixed words: anything else (a
-// `claude plugin install` or `git clone` another ask rule guards, a redirect, an expansion, sh -c), a git step the
-// scan cannot read, and a switch or line that cannot be read go to the pane.
-const STEP = /^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push|status|fetch|pull|rebase|reset|switch|merge|log|diff|rev-parse|branch)(?!.* (?:-x|--exec|--receive-pack|--upload-pack)(?:[= ]|$))(?: .*)?|tail -(?:n )?\d{1,4})$/s;
-export async function pushRunsBySwitch(input) {
+// switch) is allowed at once, as before. Its allow answers the whole call, so under the owner's confirmed auto every
+// step of the line must be one of the plain shapes a push line takes (cd; git add, commit, push, status, fetch, pull,
+// rebase, reset, switch, merge, log, diff, rev-parse or branch with no option that runs a program or writes a file;
+// tail), with no expansion, glob, brace or redirect: anything else (a `claude plugin install` or `git clone` another
+// ask rule guards, sh -c), a git step the scan cannot read, and a switch or line that cannot be read go to the pane.
+// git takes a short option with its value stuck on, in a cluster (-xcmd, -ixcmd, -pofile), and any unique prefix of a
+// long one (--exe, --upload-pa=), so a short cluster holding x, or o on diff or log, and a long option that begins one
+// of the names that run a program or write a file, is no plain step.
+const RUNS = ['exec', 'receive-pack', 'upload-pack', 'output'].flatMap((n) => [...n].map((_, i) => n.slice(0, i + 1))).join('|');
+const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push|status|fetch|pull|rebase|reset|switch|merge|log|diff|rev-parse|branch)(?!.* -[^-\s=]*x)(?!.* --(?:${RUNS})(?:[= ]|$))(?!(?<=diff|log)(?: .*)? -[^-\s=]*o)(?: .*)?|tail -(?:n )?\d{1,4})$`, 's');
+// Owner 2026-11-25, master review 4 of #653: under the default push auto (not confirmed by the owner) a worker's own
+// push runs unasked only as a line that is that one command: PUSH's shapes (git [-C <dir>] push [-u|-q] origin <b>
+// [:<b>], output cut by `2>&1 | tail -N`), no cd, chain, redirect or second command, of the branch checked out in the
+// worker's worktree, from its own repo (ownRepoPush). Any other line goes to the pane: a chain's other steps can push
+// or change what the push sends, and no allowlist of them held.
+function ownPush(command, input, worker) {
+  if (!worker?.worktree || CD.test(command.replace(/^ +/, ''))) return false;
+  const head = spawnSync('git', ['-C', worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { encoding: 'utf8', timeout: 5000 });
+  const own = head.status === 0 ? head.stdout.trim() : '';
+  // A name that is also a tag, or an unborn branch beside a tag of its name, reads heads/<b> here, so never matches.
+  if (!own || /^(?:main|master|HEAD)$/.test(own)) return false;
+  const p = pushOf(command, String(input.cwd || process.cwd()));
+  return p?.branch === own && ownRepoPush(p.cwd, worker.worktree, own);
+}
+export async function pushRunsBySwitch(input, worker) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return false;
   try {
     const command = String(input.tool_input?.command ?? '');
     const { shellWords } = await import('./shell-words.mjs');
     const steps = shellWords(command);
-    if (!steps.length || steps.some((s) => s.depth || s.here || s.out?.length || s.w.some((w) => w.dyn) || !STEP.test(s.w.map((w) => w.t).join(' ')))) return false;
+    if (!steps.length || steps.some((s) => s.depth || s.here || s.out?.length || s.w.some((w) => w.dyn || w.glob || w.br) || !STEP.test(s.w.map((w) => w.t).join(' ')))) return false;
     const { gitActions } = await import('./secret-scan.mjs');
     const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
     const actions = gitActions(command, String(input.cwd || process.cwd()));
@@ -161,7 +180,11 @@ export async function pushRunsBySwitch(input) {
     if (!pushes.length || actions.some((a) => a.kind === 'any' || a.blind || a.gone)) return false;
     const state = readSafety();
     const defs = defaults(readJson(settingsPath()) ?? {});
-    return pushes.every((a) => effective(state, 'push', scopesFor(a.ctx.dir, a.ctx.env, state), defs).value !== 'ask');
+    const eff = pushes.map((a) => effective(state, 'push', scopesFor(a.ctx.dir, a.ctx.env, state), defs));
+    if (eff.some((e) => e.value === 'ask')) return false;
+    // A push auto the owner did not confirm (the default): a force push still needs the master's go (goPush), and main,
+    // a tag or another branch still asks.
+    return !eff.some((e) => e.scope === 'default') || ownPush(command, input, worker);
   } catch {
     return false;
   }
@@ -278,39 +301,75 @@ const treeOf = (dir, rev) => {
   const r = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { encoding: 'utf8', timeout: 5000 });
   return r.status === 0 ? r.stdout.trim() : undefined;
 };
-// The worker's own branch a lease push sends, or undefined: the branch checked out in its worktree (worktrees share
+// The clone's default branch: origin/HEAD, else the base worker.mjs branched the worker's branch from (git records it
+// as the branch's first reflog line, `branch: Created from origin/main`). undefined when neither can be read.
+function defaultOf(run, worktree, branch) {
+  const def = run(worktree, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD');
+  if (def.status === 0) return /^origin\/./.test(def.stdout.trim()) ? def.stdout.trim().slice(7) : '';
+  const log = run(worktree, 'reflog', 'show', '--format=%gs', `refs/heads/${branch}`);
+  const m = log.status === 0 && /^branch: Created from (?:refs\/remotes\/|remotes\/)?(?:origin\/)?((?!HEAD$)[\w./-]+)$/.exec(log.stdout.trimEnd().split('\n').at(-1));
+  return m && !/^(?:refs\/|[0-9a-f]{7,40}$)/.test(m[1]) ? m[1] : undefined;
+}
+// A push of `branch` from folder `dir` sends only the worker's own branch: `dir` is in the worktree's own repo (not one
+// made inside it, git init sub, nor a submodule), no push mapping, upstream of another name or push.followTags sends it
+// elsewhere or sends more, and it is not the clone's default branch. Other config written earlier (pushurl,
+// pushInsteadOf, submodule recursion, sshCommand, hooksPath, receivepack, mirror) is trusted: the guard is against a
+// worker's own wrong-ref push, not a steered one. A default that cannot be read refuses the own push; a lease (the go's or PR care's, as before #625)
+// still runs then, since it only rewrites the worker's own branch.
+function ownRepoPush(dir, worktree, branch, lease = false) {
+  const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
+  // The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
+  // elsewhere whose core.worktree names the worktree (its top folder is the worktree too) each have their own.
+  const gitDir = (d) => { const r = run(d, 'rev-parse', '--absolute-git-dir'); return r.status === 0 ? real(r.stdout.trim()) : undefined; };
+  const gd = gitDir(dir);
+  if (!gd || gd !== gitDir(worktree)) return false;
+  if (run(worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return false;
+  // push.default upstream (in any scope) sends `git push origin <b>` to the branch's upstream, so an upstream set to
+  // origin/main pushes it to main. Only none, or its own name, keeps the destination <b> whatever push.default says.
+  const up = run(worktree, 'config', '--get-all', `branch.${branch}.merge`);
+  if (!(up.status === 1 || (up.status === 0 && up.stdout === `refs/heads/${branch}\n`))) return false;
+  // push.followTags in any scope also sends the annotated tags the commits reach.
+  if (run(worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return false;
+  const def = defaultOf(run, worktree, branch);
+  return def === undefined ? lease : def !== '' && def !== branch;
+}
+// The worker's own branch a lease push (or with `re` MERGE, a merge push) sends, or undefined: the branch checked out in its worktree (worktrees share
 // one clone's refs, so another worker's branch is a local branch here too), pushed from the worktree's own repo (not
 // one made inside it, git init sub) to itself (a remote.origin.push mapping would send it to another ref, main, with no
-// :<dst> on the line), and never the default branch by the clone's own origin/HEAD.
-function ownLease(input, worker) {
-  const branch = pushedBranch(input, worker.worktree, LEASE);
+// :<dst> on the line), and never the clone's default branch.
+function ownLease(input, worker, re = LEASE) {
+  const branch = pushedBranch(input, worker.worktree, re);
   if (!branch) return undefined;
   const run = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 5000 });
   const own = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD');
   if (own.status !== 0 || own.stdout.trim() !== branch) return undefined;
-  const top = run(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), LEASE).cwd, 'rev-parse', '--show-toplevel');
-  if (top.status !== 0 || real(top.stdout.trim()) !== real(worker.worktree)) return undefined;
-  if (run(worker.worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return undefined;
-  const def = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD');
-  if (def.status === 0 && def.stdout.trim() === `origin/${branch}`) return undefined;
-  return branch;
+  return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, true) ? branch : undefined;
 }
+// #625: the merge rule's last push, `git push origin <branch>:main` after the squash, is the go's too: under the default
+// push auto it waited on the owner though the go is the merge yes. Only a plain push (no force, no +) of the worker's
+// own branch to main, whose tree is the go's and which is a fast-forward of the clone's origin/main; once per go.
+const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
 async function goPush(input, worker, D) {
-  const branch = ownLease(input, worker);
+  const lease = ownLease(input, worker);
+  const merge = lease ? undefined : ownLease(input, worker, MERGE);
+  const branch = lease ?? merge;
   if (!branch) return false;
+  // The lease push and the merge push each carry the go once.
+  const proof = merge ? 'go-merge' : 'go';
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
       const go = recs.findLast((r) => r.kind === 'go');
-      if (!go || !/^[0-9a-f]{32}$/.test(go.nonce ?? '') || !/^[0-9a-f]{40}$/.test(go.head ?? '') || recs.some((r) => r.carried === go.id)) return false;
+      if (!go || !/^[0-9a-f]{32}$/.test(go.nonce ?? '') || !/^[0-9a-f]{40}$/.test(go.head ?? '') || recs.some((r) => r.carried === go.id && (r.proof ?? 'go') === proof)) return false;
       if (!(Date.now() - Date.parse(go.at) < lib.RELAY_MS)) return false;
       const tree = treeOf(worker.worktree, `refs/heads/${branch}`);
       if (!tree || tree !== treeOf(worker.worktree, go.head)) return false;
+      if (merge && spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return false;
       lib.record(D, {
         at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
-        decision: 'allow', by: 'master', via: 'broker', proof: 'go', carried: go.id, head: go.head, session: input.session_id,
+        decision: 'allow', by: 'master', via: 'broker', proof, carried: go.id, head: go.head, session: input.session_id,
       });
       return true;
     });
@@ -330,21 +389,35 @@ async function carePush(input, worker, D) {
     const { openPr } = await import('../skills/master/scripts/lib/pr-watch.mjs');
     const st = openPr(D, worker.name, branch);
     if (!st) return false;
-    const lib = await import('../skills/master/scripts/lib/approve.mjs');
-    const { withLock } = await import('./lib/lock.mjs');
-    withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, {
-      at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
-      decision: 'allow', by: 'owner', via: 'broker', proof: 'pr-care', pr: String(st.url ?? ''), session: input.session_id,
-    }));
+    await recordAllow(input, worker, D, { by: 'owner', proof: 'pr-care', pr: String(st.url ?? '') });
     return true;
   } catch {
     return false; // a library, the state file or the lock that fails: the owner's prompt, as before
   }
 }
 
+// One approvals line for an allow the broker gives itself, under the approvals lock; throws when it cannot write.
+async function recordAllow(input, worker, D, fields) {
+  const lib = await import('../skills/master/scripts/lib/approve.mjs');
+  const { withLock } = await import('./lib/lock.mjs');
+  withLock(join(D, lib.APPROVALS_FILE), () => lib.record(D, {
+    at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
+    decision: 'allow', via: 'broker', session: input.session_id, ...fields,
+  }));
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
-  if (await pushRunsBySwitch(input)) answer('allow');
+  if (await pushRunsBySwitch(input, worker)) {
+    // #625: a push the switch let run left no trace, so it read as a push that raised no request. Recorded as the
+    // switch's, never the owner's; a record that fails is said on stderr and the allow stands, as the switch says.
+    try {
+      await recordAllow(input, worker, D, { by: 'switch', proof: 'push-auto' });
+    } catch (err) {
+      process.stderr.write(`onscope broker: the push switch's allow was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
+    }
+    answer('allow');
+  }
   const queue = join(D, 'queue');
   // #571: the rerun of a deferred request the owner answered since; an unanswered one is superseded by this request.
   const back = await rerunOf(input, worker, D, queue);

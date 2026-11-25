@@ -29,7 +29,7 @@ import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
 import { addToFeed, feedItems, loadFeed, nameColor, seeFeed, seeWorker } from './lib/feed'
-import { clean, destructive, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
+import { clean, destructive, jobTmp, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { movedIn, ringOf } from './lib/focus'
 import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/live'
@@ -348,7 +348,7 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
     // is listed beside it (answered in the master chat, or pressed before a reload) is no open card, as approve.mjs
     // queued() reads it. A request still waiting has both only for the moment its broker takes to read and remove them.
     else if (!decided.has(stem) && req.deferred && names.has(`${stem}.decision`)) continue
-    else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`)), expired: req.expiresMs <= now })
+    else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`), jobTmp(configDir(D), req.session)), expired: req.expiresMs <= now })
   }
   return cards
 }
@@ -868,6 +868,11 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
     const queue = `${D}/queue`
     const target = `${queue}/${stem}.decision`
     if (!(await $.fs.exists(`${queue}/${stem}.json`)) || (await $.fs.exists(target))) return false
+    // #625: read before the decision lands, since the broker removes the request once it answers. An allow whose nonce
+    // is not the request's is a deny to the broker, so it is recorded as one, with no request named; an allow on a
+    // request gone or unreadable meanwhile (the broker answered it, or it was rewritten) is recorded as unknown.
+    const parsed = parseRequest(stem, (await $.fs.read(`${queue}/${stem}.json`).catch(() => '')) ?? '')
+    const req = typeof parsed === 'string' || (text !== 'deny' && text !== `allow ${parsed.nonce}`) ? undefined : parsed
     const tmp = `${queue}/.${stem}.${(await $.clock.now()).toString(36)}${Math.random().toString(36).slice(2, 10)}.tmp`
     await $.fs.write(tmp, text)
     try {
@@ -879,8 +884,14 @@ async function decide($: EngineInterface, stem: string, text: string): Promise<b
     } finally {
       await $.process.run(['/bin/rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
     }
-    decided.set(stem, text === 'deny' ? 'ปฏิเสธแล้ว' : 'อนุมัติแล้ว')
+    const deny = text === 'deny'
+    decided.set(stem, deny ? 'ปฏิเสธแล้ว' : 'อนุมัติแล้ว')
     lastDecidedAt = await $.clock.now()
+    // #625: a press on a request left no record of who decided it or when (worker.mjs --approve records its own).
+    // Into this D's log, flushed at once; the decision is in place, so a log that fails never fails the press.
+    const decision = deny ? 'deny' : typeof parsed === 'string' ? 'unknown' : req ? 'allow' : 'deny'
+    await note($, 'request.decided', { id: stem, decision, by: 'owner', via: 'pane', worker: req?.worker ?? null, tool: req?.tool ?? null, what: req ? subject(req) : null })
+      .then(() => flush($, D)).catch(() => undefined)
     return true
   } finally {
     deciding.delete(stem)
@@ -906,7 +917,7 @@ async function pressAllow($: EngineInterface, stem: string, nonce: string, expir
   }
   const reg = await readWorkers($, D)
   const clone = typeof reg === 'string' ? undefined : reg.find(w => w.session === req.session && w.name === req.worker)?.worktree
-  if (drawnDanger || destructive(req, clone)) {
+  if (drawnDanger || destructive(req, clone, jobTmp(configDir(D), req.session))) {
     const at = armed.get(`${stem} ${nonce}`)
     if (at === undefined) {
       armed.set(`${stem} ${nonce}`, now) // the Button now reads ยืนยันอนุมัติ

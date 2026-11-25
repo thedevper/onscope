@@ -1,9 +1,9 @@
 import { expect } from 'claude-code/testing'
-import { destructive, parseRequest } from '../../mods/lib/requests'
+import { destructive, jobTmp, parseRequest } from '../../mods/lib/requests'
 import {
   CONFIG, DATA, QUEUE, NOW, NONCE, CLONE, MASTER_ENV, MOCKED_BUDGET_MS, running, registered, test, request, workers,
   oldWorkers, thread, threads, AGENTS, bytes, world, woke, pane, SURFACES, START, MASTER_CMD, texts, buttons, label,
-  asking, CHECKOUT, inSet, SET, sends, closedSession, missPolls, DAY, flat, journal, rowOf, before, iso, REAL_ANSWER,
+  asking, CHECKOUT, inSet, SET, sends, closedSession, missPolls, DAY, flat, journal, rowOf, before, iso, REAL_ANSWER, eventsOfKind,
 } from './helpers/master-pane-world'
 import type { Ui } from './helpers/master-pane-world'
 
@@ -119,6 +119,46 @@ test('Deny writes `deny`', async ($, on) => {
   await ui.unmount()
 })
 
+// #625: a press on a request left no record of who decided it or when (only item.undrawn when its card left).
+for (const decision of ['allow', 'deny'] as const) test(`a press of ${decision} on a request is written to pane-events.jsonl at once: its id, the decision, the owner by the pane, the worker and the command`, async ($, on) => {
+  const w = world(on, { ...request({ input: { command: 'git push origin fix/example 2>&1 | tail -5' } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: `${decision}-1793471160963-31327` })
+  const ev = eventsOfKind(w, 'request.decided')
+  expect(ev.map(({ at: _at, ...e }) => e)).toEqual([{ kind: 'request.decided', id: '1793471160963-31327', decision, by: 'owner', via: 'pane', worker: 'worker-2', tool: 'Bash', what: 'git push origin fix/example 2>&1 | tail -5' }])
+  expect(Number.isFinite(Date.parse(String(ev[0]?.at)))).toBe(true)
+  await ui.unmount()
+})
+test('a press on a request whose command holds a credential is still recorded, the command left out', async ($, on) => {
+  const token = ['ghp', 'x'.repeat(36)].join('_') // made up here, so no credential shape sits in the source
+  const w = world(on, { ...request({ input: { command: `curl -H "Authorization: Bearer ${token}" https://example.com` } }), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'deny-1793471160963-31327' })
+  expect(eventsOfKind(w, 'request.decided').map(({ at: _at, ...e }) => e)).toEqual([{ kind: 'request.decided', id: '1793471160963-31327', decision: 'deny', by: 'owner', via: 'pane', worker: 'worker-2', tool: 'Bash', what: '' }])
+  await ui.unmount()
+})
+
+// Master review of #653: what the broker reads in the decision is what is recorded. Between pressAllow's read and
+// decide's own, the request is rewritten with a new nonce (an allow the broker takes as deny) or is gone.
+for (const [change, decision] of [['rewritten with another nonce', 'deny'], ['gone', 'unknown']] as const) test(`an allow press on a request ${change} before decide reads it is recorded as ${decision}, not the owner's allow or deny`, async ($, on) => {
+  const w = world(on, { ...request(), ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const path = `${QUEUE}/1793471160963-31327.json`
+  let n = 0
+  w.live.onRead = (p) => {
+    if (p !== path || ++n !== 2) return // the first read is pressAllow's, the second decide's
+    if (change === 'gone') delete w.files[path]
+    else Object.assign(w.files, request({ nonce: 'ffffffffffffffffffffffffffffffff' }))
+  }
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(n).toBeGreaterThanOrEqual(2)
+  expect(eventsOfKind(w, 'request.decided').map(({ at: _at, ...e }) => e)).toEqual([{ kind: 'request.decided', id: '1793471160963-31327', decision, by: 'owner', via: 'pane', worker: null, tool: null, what: null }])
+  await ui.unmount()
+})
+
 const DESTRUCTIVE: [string, Record<string, unknown>][] = [
   ['rm', { input: { command: 'rm -rf node_modules' } }],
   ['force push', { input: { command: 'git push --force origin onscope/worker-2' } }],
@@ -200,6 +240,49 @@ test('the classifier leaves plain work inside the clone alone', () => {
   expect(destructive(req({ input: { command: `bash -c "rm -rf ~"` } }), CLONE)).toBe('ลบไฟล์')
   expect(destructive(req({ input: { command: 'git clean -fdx' } }), CLONE)).toBe('git clean')
   expect(destructive(req({ input: { command: 'cp a.txt ~/a.txt' } }), CLONE)).toBe('เขียนนอก clone ของ worker')
+})
+
+// Owner 2026-11-25: a worker's push with its log in its own job tmp folder was marked as a write outside its clone.
+const JOB = 'abcd1234-0000-4000-8000-000000000002'
+test('jobTmp names a session\'s own job tmp folder, and none without a config dir or a session id of that shape', () => {
+  expect(jobTmp(CONFIG, JOB)).toBe(`${CONFIG}/jobs/abcd1234/tmp`)
+  expect(jobTmp(CONFIG, 'sess-w2')).toBeUndefined()
+  expect(jobTmp(undefined, JOB)).toBeUndefined()
+})
+// Only a Bash redirect may write into the job tmp folder: an Edit or Write there is still outside the clone (the
+// worktree guard refuses one there too).
+test('an Edit or Write into the worker\'s own job tmp folder is a write outside its clone, and a redirect there is not', () => {
+  const tmp = jobTmp(CONFIG, JOB)
+  const req = (o: Record<string, unknown>) => {
+    const r = parseRequest('1-1', JSON.stringify({ id: '1-1', nonce: NONCE, tool: 'Bash', input: {}, cwd: CLONE, session: JOB, worker: 'w', created: '2026-11-01T10:00:00Z', expires: '2026-11-01T10:10:00Z', ...o }))
+    if (typeof r === 'string') throw new Error(r)
+    return r
+  }
+  for (const tool of ['Edit', 'Write']) expect(destructive(req({ tool, input: { file_path: `${tmp}/notes.md` } }), CLONE, tmp)).toBe('เขียนนอก clone ของ worker')
+  expect(destructive(req({ input: { command: `npm test > ${tmp}/test.log 2>&1` } }), CLONE, tmp)).toBeUndefined()
+})
+for (const [command, danger] of [
+  [`git push -u origin fix/example > ${CONFIG}/jobs/abcd1234/tmp/push.log 2>&1; echo "exit $?" >> ${CONFIG}/jobs/abcd1234/tmp/push.log`, false],
+  [`git push origin fix/example > ${CONFIG}/jobs/ffff0000/tmp/push.log`, true], // another session's job folder
+  [`git push origin fix/example > ${CONFIG}/jobs/abcd1234/push.log`, true], // the job folder, not its tmp
+] as const) test(`a write ${danger ? 'outside the worker\'s own job tmp folder is outside its clone' : 'into the worker\'s own job tmp folder is inside'}: ${command.slice(-40)}`, async ($, on) => {
+  const list = [{ name: 'worker-2', kind: 'bg', session: JOB, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]
+  world(on, { ...request({ session: JOB, input: { command } }), ...workers(list), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await texts(ui)).includes('เขียนนอก clone ของ worker')).toBe(danger)
+  await ui.unmount()
+})
+// The press checks the request again on its own (pressAllow): a write into the worker's own job tmp folder is allowed
+// by one press, with no confirm, even when the drawing knew nothing of it.
+test('one Allow press on a push whose log goes into the worker\'s own job tmp folder writes the allow', async ($, on) => {
+  const list = [{ name: 'worker-2', kind: 'bg', session: JOB, repo: 'shop-demo-api', worktree: CLONE, owns: null, thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]
+  const w = world(on, { ...request({ session: JOB, input: { command: `git push origin fix/example > ${CONFIG}/jobs/abcd1234/tmp/push.log 2>&1` } }), ...workers(list), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'allow-1793471160963-31327' })
+  expect(w.decisions()).toEqual({ '1793471160963-31327.decision': `allow ${NONCE}` })
+  await ui.unmount()
 })
 
 test('a malformed request shows an error card with Deny only, and Deny writes deny', async ($, on) => {

@@ -99,10 +99,17 @@ const RAW: [RegExp, string][] = [
   [/\b(kubectl\s+delete|terraform\s+destroy|helm\s+uninstall)\b/, 'ลบ infrastructure'],
 ]
 
+// The worker's own job tmp folder (<config>/jobs/<first 8 of its session id>/tmp), or undefined. A background worker
+// writes its logs there; its settings name it CLAUDE_JOB_DIR (owner 2026-11-25: a write there is no write outside).
+export const jobTmp = (config: string | undefined, session: string) => (config && /^[0-9a-f]{8}-/.test(session) ? `${config}/jobs/${session.slice(0, 8)}/tmp` : undefined)
+
 // Why the request is destructive, or undefined. Fails toward destructive: a command it cannot
-// read, an unknown tool, a write with no worker clone to compare against.
-export function destructive(req: Request, clone: string | undefined): string | undefined {
+// read, an unknown tool, a write with no worker clone to compare against. `tmp` is the worker's job tmp folder
+// (jobTmp), where a write is the worker's own too.
+export function destructive(req: Request, clone: string | undefined, tmp?: string): string | undefined {
   const root = absDir(clone)
+  const scratch = absDir(tmp)
+  const own = (path: string) => inside(path, root) || inside(path, scratch)
   const shown = subject(req)
   HIDDEN.lastIndex = 0
   if (HIDDEN.test(shown)) return 'มีอักขระควบคุมหรือ bidi ซ่อนอยู่'
@@ -147,7 +154,7 @@ export function destructive(req: Request, clone: string | undefined): string | u
     const targets = [...c.out.map(x => x.t), ...(WRITERS.test(name) ? args.filter(a => !a.startsWith('-') && !a.includes('://')) : [])]
     for (const t of targets) {
       if (/^\/dev\/(null|stdout|stderr)$/.test(t)) continue
-      if (/^[~$]/.test(t) || !inside(resolve(t, req.cwd), root)) return 'เขียนนอก clone ของ worker'
+      if (/^[~$]/.test(t) || !own(resolve(t, req.cwd))) return 'เขียนนอก clone ของ worker'
     }
   }
   return undefined
