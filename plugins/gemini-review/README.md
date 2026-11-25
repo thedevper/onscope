@@ -1,0 +1,196 @@
+# gemini-review
+
+An optional plugin for [onscope](../../README.md). It gets a second-opinion code review of a diff from Google Gemini
+through Google's official Antigravity CLI, `agy`, in headless mode (`agy -p`). The diff goes in the prompt. agy's own
+rules deny it every action: writes, commands, reads, URLs and MCP. The plugin checks afterwards that agy's empty temp
+workspace is still empty. agy keeps its own state in `~/.gemini`, and a write anywhere outside the workspace cannot be
+seen by the plugin (see below for what is enforced by whom, and what was measured). Findings come back as `file:line`
+plus a claim, for the calling session to verify. Measured with agy 1.5.17 on macOS.
+
+onscope does not depend on this plugin. When it is not installed, or is off for a repo, onscope behaves exactly as
+without it. It adds no hooks and edits none of onscope's files.
+
+## What is sent to Google, and when
+
+Nothing, until the user turns the plugin on for a repo. It is off in every repo by default. Saying "turn on Gemini
+review here" in a repo makes Claude run `scripts/gemini-review.mjs on`, which sets `onscope.geminiReview=true` in that
+clone's local git config (`git config --local`, never committed, shared by the clone's worktrees). `off` removes it, and
+`status` shows it.
+
+In a repo where it is on, each review sends:
+
+- the diff under review, whole, in the prompt between tags named afresh for each run (`<diff-` and 16 random hex
+  digits`>`), so no line of the diff can close them: a commit range (`base...head`), or the working tree against a
+  commit plus every untracked file that `.gitignore` does not ignore (an untracked nested repo is skipped and named in
+  the output; an untracked link, to a file or a folder, is sent as a link: its target path, not what it leads to).
+  Removed and context lines are part of a diff, so they are sent too. Renames are not detected, so a renamed file is
+  sent as a deletion and an addition, with its whole text, and both names are checked;
+- a fixed review prompt and the JSON schema of the answer;
+- whatever agy itself sends with a request (your account, the model and its own metadata).
+
+Before anything is sent, every line of the diff is scanned for what looks like a secret, and the run is refused (exit
+2, naming the file and the kind, never the value) on a hit:
+
+- by file name, as git lists the diff's files (a renamed file's old name too), in any case (`.ENV`, `key.PEM`) and
+  with a backup suffix taken off first (`.bak`, `.backup`, `.old`, `.orig`, `.save`, `.swp`, `~`), whatever the
+  file holds: `.env` and `.env.*` (not `.env.example`, `.env.sample` or `.env.template`), `.envrc`, `*.env`, an SSH
+  private key (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, each also with a `_…` suffix such as `id_rsa_work`, never
+  a `.pub`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `secrets.yml`, `secrets.yaml`, `.netrc`,
+  `.pgpass`, `.htpasswd`, `.git-credentials`, `.pypirc`, `.npmrc`, `credentials.json`, `service-account*.json`,
+  `kubeconfig` and `kubeconfig.*`, `.aws/credentials`, `.kube/config`, `.docker/config.json`, `*.env.local`,
+  `*.tfvars`, `*.tfvars.json` and `terraform.tfstate` (its `.backup` too);
+- by content: a private key block (PGP included), a GitHub (`ghp_`, `github_pat_`), `sk-` (with a digit in it),
+  Stripe (`sk_live_`, `rk_live_`), AWS (`AKIA`, `ASIA`, a line setting the secret access key), Slack (`xox…`) or
+  Google (`AIza…`) key or token, a JWT, an npm `_authToken=` value (not a `${NPM_TOKEN}` reference), an
+  `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`, not a
+  password that starts with `$`, `%`, `*`, `{` or `<`, such as a `${…}`, `<…>` or `***` placeholder), and a key that names a secret set to a value, after `=` or `:` (code, JSON, YAML,
+  `.env`, `export`). The key is split into parts at `_`, `.`, `-` and a case change. A quoted value of 8 or more
+  characters counts when any part is `password`, `passwd`, `pwd`, `secret`, `token`, `credential` or `apikey` (plural
+  or with digits, such as `password1`), or the key holds `private_key` or `api_key`, or the key ends in such a word:
+  `password_value`, `tokenString`, `SECRET_KEY_BASE`, `mytoken` count. An unquoted value counts only when the key
+  ends in the word or in `pass`, or in it and a last part `key` (`db_password`, `DB_PASS`, `MYSQL_PWD`, `SECRET_KEY`,
+  `--api-token`; not `token_url` or `password_min_length`), and the value is 8 or more characters, not all digits and holds a character no code name
+  has, such as a digit or a `-`, so code such as `token = readToken(cfg)` passes. Only a value that is wholly a
+  `${…}`, `$VAR`, `<…>`, `{{…}}` or `%…%` reference is skipped: one that merely starts with `$`, such as a bcrypt
+  hash, counts. Every repeat in these patterns is capped (a key of 81 characters, a value of 500), so one long line is
+  scanned in linear time; a longer key or value is not matched.
+
+The scan knows only these shapes: it is a net, not a guarantee. Known misses, so a review of such a diff is sent:
+an all-letter unquoted value (`DB_PASSWORD=changemeplease`); an unquoted value holding `#`, `(` or another stop
+character; a quoted value with a space, holding the other quote, in backticks or shorter than 8 characters; Go's `:=`,
+Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback literal after `||`, `or` or a getenv
+default; an XML element such as `<password>…</password>`; a command-line flag with a space before its value
+(`--password value`); a key word that is not the key (`const conn = "postgres-password-x1"`); a secret split across
+lines or built from parts; an unquoted value inside a quoted whole pair (compose's `"K=V"`,
+`curl -H "X-Api-Key: …"`); a URL with an empty user (`redis://:pass@host`); the token shapes of a Slack webhook URL,
+SendGrid `SG.`, the newer npm `npm_`, GitLab `glpat-` and Stripe `whsec_`; `Basic` auth, `curl -u` and `mysql -p`; the
+key names `passphrase` and `auth`, and an unquoted `*_ACCESS_KEY`, `ENCRYPTION_KEY` or `PRIVATE_KEY`; the file names
+`service_account.json`, `serviceAccountKey.json`, `secrets.json`, a bare `credentials`, `.dockercfg`, `wp-config.php`,
+`gcp-key.json` and `firebase-adminsdk-*.json`; an encoded one (base64 of a key); one in a file type or under a name not listed; and any
+key shape this list does not name. It also refuses some harmless lines: a made-up secret in a test fixture with a
+value that only looks real, and source text where a written `\n` follows a key such as `password =` and counts as a
+non-letter.
+
+agy gets only `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TERM` and its own
+`AGY_*` variables from the environment, never `GH_TOKEN` or another token of the calling session. The plugin never
+reads, copies or passes agy's sign-in token.
+
+**What keeps agy from acting, and who enforces it:**
+
+- agy's part: `--sandbox` (its terminal sandbox, which limits commands and their network), `--mode plan`, and
+  session-only settings (`--settings` as inline JSON, never saved to `~/.gemini`) that deny every action agy 1.5.17
+  names, each with an argument: `command(*)`, `write_file(*)`, `read_file(*)`, `read_url(*)` and `mcp(*)`. The diff is
+  in the prompt, so agy needs no tool to read it.
+- the plugin's part: agy's working folder is a fresh temp folder that the plugin leaves empty. After agy ends, the
+  plugin checks that it is still empty, with no file, folder or link; anything there fails the run ("agy wrote to its
+  workspace"), whatever agy reported. The reply's `reviewed_files` must name every file of the diff, or the run fails
+  naming the files left out. A name counts when it is the path as is, as the diff's header prints it (C-quoted for a
+  control character; with `core.quotePath=false`, so a Thai or other non-ASCII name is as is), or either with the
+  header's `a/` or `b/` in front. Nothing is stripped from a reply's name, so a top folder named `a/` is no header. This is a sanity check of the reply, not proof that the model read each file. agy keeps its own state (sign-in, history, plans) in `~/.gemini`, and
+  the plugin cannot see a write there or anywhere else outside the temp folder.
+- measured with agy 1.5.17, on a made-up prompt that asked for a file in an empty folder: a bare `write_file` rule is
+  ignored (agy wrote the file); `write_file(*)` stopped the write, and agy still exited 0 with status `SUCCESS`,
+  saying so only in its response. Under `--mode plan` agy wrote no file in the folder but did write its plan into
+  its own data folder under `~/.gemini`. A later real run with this plugin's exact flags, on a made-up diff, accepted
+  the inline `--settings` and `--json-schema`, answered with the schema and left the folder empty. That run's model
+  ignored a request in the diff to read a file, so the `read_file(*)`, `read_url(*)` and `mcp(*)` rules refusing a
+  real attempt are from `agy --help` and its rule format, not measured.
+- only a personal Google sign-in was measured. A business sign-in (`AGY_ADC_AUTH` with
+  `GOOGLE_APPLICATION_CREDENTIALS`) or a proxy set in the environment was not tried; `GOOGLE_APPLICATION_CREDENTIALS`
+  and the proxy variables are not passed to agy.
+
+**Terms.** On a consumer (personal Google account) plan, Google may use prompts, code and replies to improve its
+products unless telemetry is off: turn off `Enable Telemetry` in agy's `/config`. Business sign-ins (a Google Cloud
+project, `AGY_ADC_AUTH`) are not collected, as agy's own changelog says. Read Google's terms for your plan before you
+turn the plugin on for code that is not yours to share.
+
+## What to install
+
+- agy, from Google's [install page](https://antigravity.google/docs/cli/getting-started), signed in once
+  interactively. The plugin looks for an executable `agy` in the absolute folders on `PATH`, then in `~/.local/bin`,
+  and never runs one inside the repo under review.
+- This plugin, from the onscope marketplace (`gemini-review`).
+
+## How a review runs
+
+`node scripts/gemini-review.mjs run <base> [<head>] [--model <id>] [--timeout <seconds>]`, anywhere in the repo (it reads the whole change from the top folder):
+
+1. It refuses (exit 3) when the repo is not turned on, and (exit 2) on a bad ref, a failed `git diff`, an empty diff, a
+   diff over 120,000 bytes, a diff holding a NUL byte (a binary file diffed as text, such as through a `*.bin diff`
+   attribute), or what looks like a secret in it. The diff is one argument of agy's command line, and Linux takes at
+   most 128 KiB in one argument, so a bigger diff is refused rather than cut; review a narrower range. Every `git diff`
+   runs with `--no-ext-diff --no-textconv --submodule=short --ignore-submodules=none --no-renames` and its
+   prefixes pinned to `a/` and `b/`, so the repo's config cannot change what is sent: no external diff or textconv
+   driver (a git-crypt or sops one would put decrypted text in the diff), and a submodule only as its commit line,
+   never its files, and never left out by an ignore setting (`diff.ignoreSubmodules`, a `.gitmodules` `ignore`).
+2. It makes an empty temp folder and runs there
+   `agy -p <prompt with the diff> --model gemini-4-neon-high --output-format json --sandbox --mode plan
+   --settings <deny rules, inline> --json-schema <schema, inline> --print-timeout 300s` in its own process group, and
+   kills that group (agy and anything it started) 5 s after the timeout if agy has not ended, or as soon as agy
+   exits. A SIGTERM, SIGINT, SIGHUP or SIGQUIT to the script kills that group and removes the temp folder too.
+3. It prints one JSON line: `{"ok":true,"model":…,"findings":[{"file","line","claim"}]}` (exit 0), or
+   `{"ok":false,"why":…}` (exit 1). The temp folder is removed either way.
+
+A failed run is never a clean review. These all fail:
+
+- anything in the workspace;
+- empty stdout (seen in agy issues #76 and #318);
+- a soft-deny notice on stderr (any of the words denied, blocked, rejected, refused, requires approval, not permitted,
+  allow rule);
+- a key in the reply naming a refusal with a value, at any depth: one with a part `blocked`, `denied`, `disallowed`,
+  `denial(s)`, `rejected` or `refusal(s)`, or `permission` then `errors`, `violations`, `denied`, `denials` or
+  `requests`, split at `_`, `.`, `-` and a case change (`denied_actions`, `blocked_tools`, `deniedCount`,
+  `permissionDenials`, `permission_errors`); any other key, `permission_mode` among them, passes;
+- a reply nested more than 20 deep, which is not checked ("nested too deep");
+- agy's deny line (`Permission denied for write_file(...). Matches user-configured deny rule.`) in its response (a
+  headless run that was refused a tool exits 0 with status `SUCCESS`);
+- a response with prose beside the answer that says could not read, permission, not granted or disallowed (a response
+  that is only the JSON answer is not prose, so a finding about a permission check is no refusal);
+- a status other than `SUCCESS`, a non-zero exit, a signal, output over 16 MB or a timeout;
+- a reply that is not the findings JSON (a plan, a question, prose);
+- a `reviewed_files` list that leaves out a file of the diff.
+
+`--disable-slash-commands` is not passed: agy 1.5.17 warns that `--mode plan` has no effect with it, and the prompt
+starts with fixed text, never a slash, so there is nothing to expand.
+
+## With onscope's review
+
+onscope's `review` skill runs this plugin as one more reviewer at depth 2, when it is installed and on for the repo.
+Each Gemini finding is verified like any other before it is fixed, and its outcome is logged in the review log with
+check `other` and a kind that starts with `gemini:` (`gemini: off-by-one`), so a two-week trial can be judged from the
+log. A failed run is reported as skipped and never holds the review.
+
+## Tests
+
+`tests/gemini-review.test.mjs` runs the script against a fake `agy` on `PATH`, which reads its behaviour from its
+`HOME` since it gets no other variable; every folder of the caller's `PATH` that holds a real `agy` is left out, so no
+test calls Google. It covers:
+
+- a review with findings and a clean one, `structured_output` read over prose, and the whole of a 100 KB diff reaching
+  the prompt;
+- the per-run tag (a diff line `</diff>` closes nothing, a diff holding the tag is refused), a Thai file name in the
+  headers and in `reviewed_files`, a C-quoted name, a renamed file sent whole with both names checked, and untracked
+  links to a file and to a folder;
+- the five deny rules, the empty workspace and a file, folder or link left in it;
+- each failure above, `reviewed_files` leaving out one file of two included, and keys such as `permission_mode` that
+  are no refusal;
+- agy killed by a signal or unable to start, a timeout and each of the four signals to the script (with agy's helpers
+  killed and the temp folder removed), and helpers inside and outside agy's group;
+- a run from a subfolder (an `agy` at the repo top refused) or through a link to the script;
+- `base...head`, ignored and nested-repo untracked files, an unreadable one, each failing git step, an external diff
+  or textconv driver that is not used, `diff.submodule=diff`, `diff.ignoreSubmodules=all`, a `.gitmodules`
+  `ignore = all` and changed diff prefixes that change nothing, a bad or option-like ref, bad options, an empty diff, one holding a NUL byte, and the size cut at exactly 120,000 bytes;
+- each secret shape on added, removed and context lines with a near miss for each, the key names that count and
+  those that do not, the length cuts (a value of 8, a bearer token of 16, each against one character less), a 200 KB
+  line of several backtracking shapes scanned in under 1 s, and each refused file name (other case, backup suffix)
+  with the names that are not refused; a reply nested 20 deep checked and 21 deep failed.
+  A mutation probe (each new regex bound, list entry and check changed one at a time) is run before each push; it
+  checks these guards, not every line of the script;
+- the minimal env, how `agy` is found (another-case spelling, links into the repo, relative `PATH` folders and `HOME`
+  values, a folder named `agy`), and the opt-in.
+
+## Credits
+
+Ideas, not code, from [antigravity-plugin-cc](https://github.com/simplybychris/antigravity-plugin-cc) (MIT) and the
+Trail of Bits [second-opinion](https://github.com/trailofbits/skills/tree/main/plugins/second-opinion) skill
+(CC-BY-SA-4.0). See onscope's `CREDITS.md`.

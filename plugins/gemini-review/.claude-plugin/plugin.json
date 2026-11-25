@@ -1,0 +1,16 @@
+{
+  "name": "gemini-review",
+  "version": "0.1.0",
+  "description": "Optional second-opinion code review by Google Gemini through the official Antigravity CLI (agy -p), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, off for a repo until the user turns it on there. onscope's review skill runs it at depth 2 when it is on. onscope runs as before without it.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "onscope",
+    "review",
+    "gemini",
+    "antigravity"
+  ]
+}

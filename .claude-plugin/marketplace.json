@@ -64,6 +64,11 @@
       "description": "Optional: opens the onscope master in a tab of the Orca desktop app, with Orca's agent variables taken out so only the owner's press in onscope's pane decides a permission request. onscope runs as before without it."
     },
     {
+      "name": "gemini-review",
+      "source": "./plugins/gemini-review",
+      "description": "Optional: a second-opinion code review by Google Gemini through the official Antigravity CLI (agy -p), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, off for a repo until you turn it on there, since it sends the diff to Google. onscope runs as before without it."
+    },
+    {
       "name": "rodu",
       "source": { "source": "github", "repo": "thedevper/rodu" },
       "description": "Recommended companion: the rodu MCP server and skill. Optional; onscope never depends on it."
