@@ -1032,6 +1032,24 @@ test('--rebrief keeps the held line by kind: a started worker\'s hook, an adopte
   for (const n of ['pay', 'refund']) assert.doesNotMatch(brief(n), /\(\)/);
 });
 
+// --rebrief fills the Mods and hooks line from the registry's owns as a start does (owner 2026-11-25).
+test('--rebrief adds the plugin-authoring line once a worker\'s owns take in a plugin\'s hooks/', () => {
+  const s = setup();
+  mkdirSync(join(s.repo, '.claude-plugin'), { recursive: true });
+  writeFileSync(join(s.repo, '.claude-plugin', 'plugin.json'), '{}\n');
+  gitIn(s.repo, 'add', '.');
+  gitIn(s.repo, 'commit', '-qm', 'plugin');
+  assert.equal(start(s, 'pay').code, 0);
+  const brief = () => readFileSync(workers(s)[0].brief, 'utf8');
+  assert.doesNotMatch(brief(), /plugin-authoring/);
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers[0].owns = 'hooks/**';
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const res = run(s, ['--rebrief', 'pay']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(brief(), /^\*\*Mods and hooks:\*\* .*invoke the `plugin-authoring` skill/m);
+});
+
 // Master review 5: D/master-check.mjs was written only by --adopt, while a start rewrote the peer-guard.mjs it imports.
 test('a start writes master-check.mjs with peer-guard.mjs, both from this version, after an adoption too', () => {
   const s = setup();

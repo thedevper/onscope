@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { ROOT, tempDir } from './helpers.mjs';
 
 const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
@@ -53,4 +54,33 @@ test('a started and an adopted worker\'s brief say what the worktree guard refus
     assert.match(brief, /map\.mjs bind as a plain command on its own\. \S/, kind);
     assert.match(brief, /git push origin <branch>:<default branch>/, kind);
   }
+});
+
+// A worker whose files take in a plugin's mods/ or hooks/ folder is told to use the plugin-authoring skill for them;
+// others are not, and their brief has no blank line in its place. The briefs are built at once (about 1 s each).
+test('a brief names the plugin-authoring skill only when the worker\'s files take in a plugin\'s mods/ or hooks/', async () => {
+  const plugin = setup();
+  const files = ['.claude-plugin/plugin.json', 'mods/band.tsx', 'plugins/demo/.claude-plugin/plugin.json', 'plugins/demo/hooks/hooks.json', 'plugins/fresh/.claude-plugin/plugin.json', 'src/hooks/useCart.ts'];
+  for (const f of files) {
+    mkdirSync(join(plugin.repo, f, '..'), { recursive: true });
+    writeFileSync(join(plugin.repo, f), '{}\n');
+  }
+  gitIn(plugin.repo, 'add', '.');
+  gitIn(plugin.repo, 'commit', '-qm', 'plugin');
+  const plain = setup(); // a repo with no plugin in it
+  const brief = async (s, owns, ...more) => {
+    const args = [WORKER, '--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow', ...BASE.slice(0, -1), '--owns', owns, ...more, '--dry-run'];
+    const { stdout } = await promisify(execFile)(process.execPath, args, { env: s.env, cwd: s.cwd, encoding: 'utf8' });
+    return JSON.parse(stdout).brief;
+  };
+  const yes = [['mods/band.tsx'], ['mods/new-theme.tsx'], ['hooks/**'], [`${plugin.repo}/mods/**`], ['plugins/demo/**'], ['**'], ['src/**', '--shares', 'mods/band.tsx'],
+    ['plugins/fresh/**'], [`${plugin.repo}/mods/new-theme.tsx`], [`${plugin.repo}/**`]]; // a plugin with no hooks/ yet; absolute names
+  const no = [[plugin, 'src/hooks/**'], [plugin, 'src/**'], [plugin, 'docs/hooks.md'], [plain, '**'], [plain, 'hooks/**']];
+  const briefs = await Promise.all([...yes.map((a) => brief(plugin, ...a)), ...no.map(([s, ...a]) => brief(s, ...a))]);
+  yes.forEach((a, i) => assert.match(briefs[i], /^\*\*Mods and hooks:\*\* .*invoke the `plugin-authoring` skill/m, a.join(' ')));
+  no.forEach((a, i) => {
+    const b = briefs[yes.length + i];
+    assert.doesNotMatch(b, /plugin-authoring/, a[1]);
+    assert.match(b, /why none applied, in your report\.\n\nHow a worker works:/, a[1]);
+  });
 });

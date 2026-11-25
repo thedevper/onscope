@@ -472,9 +472,29 @@ async function tellPeers(peers, name) {
 const inboxBrief = (name) => `**Inbox (#572):** the master's messages, go lines and answers wait in your inbox until you read them, so a wake or a SendMessage from the master is only a nudge. Read it first, with ${inboxLine(name)}, when you start or are woken, and whenever a message says one waits; it prints each unread message once and marks it read. Send your report there too, with ${reportLine(name)} (or - to read it from stdin), then nudge the master with the SendMessage line it prints.`;
 const render = (template, fill) => template.split('\n').flatMap((l) => {
   const out = l.replace(/\*\*[^*\n]+:\*\* \{\{(check|outOfScope)\}\}\. ?/g, (m, k) => (fill[k] ? m : '')).replace(/\{\{(\w+)\}\}/g, (_, k) => fill[k] ?? '');
-  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
+  return /\{\{(check|outOfScope|skills|role|peers|shares|inbox|mods)\}\}/.test(l) && !out.trim() ? [] : [out.trimEnd()];
 }).join('\n');
 
+// A worker whose files take in a plugin's mods/ or hooks/ folder is told to use Claude Code's plugin-authoring skill for
+// them, a role or not (owner 2026-11-25). A plugin is a folder holding .claude-plugin/plugin.json, the root or a nested
+// one (plugins/<name>/), so a React app's src/hooks/ is none. Its files count when what the worker owns or shares
+// matches a tracked one there or a file a new mod or hook would be (`**`, `plugins/demo/**` before demo has hooks/), or
+// a glob names that folder (a new mods/theme.tsx), read relative or under repoDir as unownedTests reads it. owns with
+// no file in it is the whole clone, as ownsOf's default.
+const MANIFEST = /(?:^|\/)\.claude-plugin\/plugin\.json$/;
+const NEW_FILES = ['hooks.json', 'x.tsx', 'x.ts', 'x.mjs', 'x.js'];
+function modsLine(owns, shares, repoDir) {
+  if (typeof repoDir !== 'string') return ''; // an old registry entry without repoPath
+  const files = quiet(() => git(['-C', repoDir, 'ls-files', '-z'], true).split('\0').filter(Boolean), []);
+  const parts = files.filter((f) => MANIFEST.test(f)).flatMap((f) => ['mods/', 'hooks/'].map((d) => f.slice(0, -'.claude-plugin/plugin.json'.length) + d));
+  if (!parts.length) return '';
+  const globs = globsOf(owns) ? [globsOf(owns), globsOf(shares)].filter(Boolean).join(' ') : '**';
+  const match = ownsMatcher(globs);
+  const named = globs.split(' ').map((g) => (g.startsWith(`${repoDir}/`) ? g.slice(repoDir.length + 1) : g));
+  const inside = [...files.filter((f) => parts.some((d) => f.startsWith(d))), ...parts.flatMap((d) => NEW_FILES.map((n) => d + n))];
+  const touches = named.some((g) => parts.some((d) => g.startsWith(d))) || inside.some((f) => match(f) || match(join(repoDir, f)));
+  return touches ? "**Mods and hooks:** your files take in a plugin's `mods/` or `hooks/` folder. Before your first edit there, invoke the `plugin-authoring` skill with the Skill tool and follow it for those files, with a role or without; name it in your report." : '';
+}
 // Workers reached only for the skills the brief made them think of, so the brief names the installed skills
 // that fit the repo's stack, matched as the recommend catalog's triggers are (root files, package.json
 // dependencies), plus the stack names the catalog does not list. Only skills installed for this user or this
@@ -1471,7 +1491,7 @@ try {
       const field = (re) => re.exec(old)?.[1]?.trim();
       const was = field(/^\*\*Destination \(the owner's words\):\*\* (.*)$/m);
       const fill = {
-        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
+        held: heldFor(w.kind), name: w.name, master: MASTER_NAME, inbox: inboxBrief(w.name), approved: approvedLine(w.name), pending: PENDING_LINE, thread: threadLine(w.thread, w.parent), owns: w.owns, repo: w.repoPath, check: w.check, outOfScope: w.outOfScope, skills: fitSkills(w.repoPath, roleId), mods: modsLine(w.owns, w.shares, w.repoPath), role: roleText, shares: sharesLine(w.shares), peers: peersLine(peersOf(all, w.repoPath, w.name)),
         destination: `the latest Destination line in your thread${was ? ` (at your start: ${was})` : ''}`,
         domain: field(/^\*\*Domain:\*\* (.*)$/m) ?? 'as in your thread',
         where: field(/^\*\*Where:\*\* (.*?)\. Work on branch /m) ?? w.worktree ?? w.repoPath,
@@ -2003,7 +2023,7 @@ function briefFor(where, kind, refuse = fail) {
   const held = heldFor(kind);
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo);
-  const fill = { held, name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { held, name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
