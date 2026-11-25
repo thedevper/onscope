@@ -1,6 +1,6 @@
 ---
 name: orca-bridge
-description: Open the onscope master in a tab of the Orca desktop app, in Orca's project for the master folder, with Orca's agent variables taken out of its environment. Use when the owner asks to open, start or run the master in Orca, or to install its panel in Orca, such as open the master in Orca, เปิด master ใน Orca, รัน master ใน Orca, ติดตั้ง panel ใน Orca.
+description: Open the onscope master in a tab of the Orca desktop app, in Orca's project for the master folder, with Orca's agent variables taken out of its environment, or restart a master that runs in Orca on the same conversation. Use when the owner asks to open, start, run or restart the master in Orca, or to install its panel in Orca, such as open the master in Orca, เปิด master ใน Orca, รัน master ใน Orca, รีสตาร์ท master ใน Orca, ติดตั้ง panel ใน Orca.
 ---
 
 # orca-bridge
@@ -13,6 +13,10 @@ Opens onscope's master in an Orca tab. It changes nothing in onscope; everything
 4. The master then runs in that tab as in cmux: the master page, its pane and the broker. Permission requests are answered by the owner's press in onscope's pane, not by Orca.
 
 Never approve a permission request in an Orca tab for the owner, and never open a second master while one runs.
+
+## Restart the master in Orca
+
+In the master itself (ONSCOPE_MASTER is set), when it runs in an Orca tab and is to restart (the owner asks, or new settings or plugins must load): run `node "${CLAUDE_PLUGIN_ROOT}/scripts/orca.mjs" restart --dry-run` first and read the line, then say in one line that this turn ends and the master comes back on the same conversation in a new Orca tab, and run `node "${CLAUDE_PLUGIN_ROOT}/scripts/orca.mjs" restart` as the last step. It opens a tab named `onscope master` in the master folder's project whose command waits 2 s, ends this master (its claude pid, matched by start time), waits until it is gone, and then starts onscope's master start line with this claude's permission and model flags and `--resume <its session id>`, Orca's variables cleaned as for `open`. It refuses, opening nothing, outside the master, outside an Orca tab (restart with onscope's restart skill then), when its claude's running-session record or session id is unknown, or when another master is recorded and runs; relay its line to the owner then. The old tab stays at its shell: tell the owner to close it once the new one is up.
 
 ## The panel
 

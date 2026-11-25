@@ -58,6 +58,8 @@ if (name) {
   fs.mkdirSync(cfg.sessions, { recursive: true });
   fs.writeFileSync(cfg.sessions + '/' + process.ppid + '.json', JSON.stringify({ pid: process.ppid, sessionId: 'new-' + name, cwd: cwd0 + '/.claude/worktrees/' + name, kind: 'interactive', name, status: 'busy', startedAt: Date.now() }));
 }
+// osa-fail: Terminal ran the line, then osascript failed (#645: a window opened although it exited 1).
+if (fs.existsSync(__dirname + '/osa-fail')) process.exit(1);
 `;
 
 // A fake claude: logs its argv, cwd and the ONSCOPE_/CMUX_ variables it got, and for `--bg` does what Claude Code
@@ -5363,6 +5365,28 @@ test('--open in Orca opens the master in a new Orca tab; an Orca cut off by its 
   assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
 });
 
+// #645: outside tmux, cmux, Terminal.app and iTerm the master opens in a new Terminal window. osascript may fail after
+// Terminal ran the line: the master that started is said, and no start line is printed that would start a second one.
+test('--open outside any known terminal says where the master started, and prints a start line only when none did', () => {
+  const s = setup();
+  const away = { __CFBundleIdentifier: '', TERM_PROGRAM: '', CMUX_SOCKET_PATH: '' };
+  const ok = openMaster(s, [], away);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.match(ok.stdout, /^opened the master in a new Terminal window \(/m);
+  assert.match(ok.stdout, /^note: this session did not become the master in place: \S/m);
+  assert.doesNotMatch(ok.stdout, /start the master in /);
+  writeFileSync(join(s.bin, 'osa-fail'), '');
+  const late = openMaster(s, [], away);
+  assert.equal(late.code, 0, late.stderr);
+  assert.match(late.stdout, /^opened the master: Terminal reported a failure, but session new-onscope-master \(pid \d+\) named onscope-master started/m);
+  assert.doesNotMatch(late.stdout, /start the master in /, 'no start line beside a master that started (#645)');
+  // osascript failed and no master started: said, and only then the start line.
+  writeFileSync(join(s.bin, 'fake.json'), JSON.stringify({ ...JSON.parse(readFileSync(join(s.bin, 'fake.json'), 'utf8')), sessions: join(s.home, 'nowhere') }));
+  const none = openMaster(s, [], { ...away, ONSCOPE_MASTER_WAIT_MS: '1000' });
+  assert.equal(none.code, 0, none.stderr);
+  assert.match(none.stdout, /^started no master: Terminal reported a failure and no master session showed up in \d+ s; look in Terminal before starting one\.\nstart the master in \S+ with: \S/m);
+});
+
 test('--open --tmux starts the master detached in cmux local-tmux, in its folder, with the start line, then attaches it', () => {
   const s = setup();
   const res = openMaster(s, ['--tmux'], { CLAUDECODE: '1', CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/other.sock' });
@@ -5389,7 +5413,7 @@ test('--open without --tmux reuses a local-tmux master: a stale entry is closed 
   assert.deepEqual(stale.calls().map((c) => c.slice(0, 3)), [['local-tmux', 'list', '--json'], ['local-tmux', 'close', 'onscope-master'], ['local-tmux', 'start', 'onscope-master'], ['local-tmux', 'attach', 'onscope-master']]);
   assert.match(r.stdout, /, after closing its stale entry/);
   // #590: not in place first (this test's runner is no claude), said in one line with the reason.
-  assert.match(r.stdout, /^note: not in place: \S.*$/m);
+  assert.match(r.stdout, /^note: this session did not become the master in place: \S.*$/m);
   assert.doesNotMatch(r.stdout, /type \/exit/);
   // Live, with the master in it (its session file names the tmux pane): only attached, never a second master.
   const live = setup();
@@ -5400,7 +5424,7 @@ test('--open without --tmux reuses a local-tmux master: a stale entry is closed 
   assert.equal(l.code, 0, l.stderr);
   assert.deepEqual(live.calls().map((c) => c.slice(0, 2)), [['local-tmux', 'list'], ['local-tmux', 'attach']], 'never a second master');
   assert.match(l.stdout, /attached \(the master runs in it; nothing new was started\)/);
-  assert.match(l.stdout, /^note: not in place: the master already runs \(session live-master\)$/m, 'a live master is never replaced in place');
+  assert.match(l.stdout, /^note: this session did not become the master in place: the master already runs \(session live-master\)$/m, 'a live master is never replaced in place');
   // Live, with the master in it although its session file names no tmux pane (Claude Code writes the field only when
   // tmux answers it within a second at its start): its process runs under the pane's, so only attached.
   const untagged = setup();

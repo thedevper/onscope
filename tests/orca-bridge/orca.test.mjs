@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { cleanLine, startLineIn } from '../../plugins/orca-bridge/scripts/orca.mjs';
+import { cleanLine, keptFlags, startLineIn, waitOld } from '../../plugins/orca-bridge/scripts/orca.mjs';
 import { ROOT, run, tempDir } from '../helpers.mjs';
 
 const SCRIPT = 'plugins/orca-bridge/scripts/orca.mjs';
@@ -182,4 +182,95 @@ test("onscope's own worker.mjs --master-settings prints a start line this plugin
   const start = startLineIn(r.stdout);
   assert.ok(start?.startsWith('claude '), r.stdout);
   assert.ok(start.includes(join(home, 'cfg', 'onscope', 'master-settings.json')), start);
+});
+
+// onscope #644: the master restarts itself in Orca on the same conversation.
+const SID = '0a1b2c3d-0000-4000-8000-00000000abcd';
+const lstart = (pid) => spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { env: { TZ: 'UTC0', LC_ALL: 'C' }, encoding: 'utf8' }).stdout.trim().split(/\s+/).join(' ');
+// This test process stands in for the master's claude: orca.mjs, run by it, finds it as its nearest ancestor with a
+// running session record. The fake orca never runs the tab's line, so nothing signals it.
+function asMaster(s, record = {}) {
+  mkdirSync(join(s.cfg, 'sessions'), { recursive: true });
+  writeFileSync(join(s.cfg, 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId: SID, kind: 'interactive', pid: process.pid, procStart: lstart(process.pid), ...record }));
+  return { ONSCOPE_MASTER: join(s.cfg, 'onscope'), TERM_PROGRAM: 'Orca', CLAUDE_CODE_SESSION_ID: 'stale-after-a-clear' };
+}
+
+test("restart opens a tab that resumes this conversation as the master, with Orca's variables cleaned", () => {
+  const s = setup({ ...READY, 'repo list': { repos: [{ path: '/elsewhere' }] }, 'repo add': { repo: { displayName: 'desk' } }, ...TERMINAL });
+  const r = s.open(asMaster(s), ['restart']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^restarting the master in Orca: tab "onscope master" in project desk .*terminal term_1\\. In about 2 s it ends this master \\(pid ${process.pid}\\) and starts it there again with --resume ${SID}`));
+  const t = s.calls().at(-1).a;
+  assert.deepEqual(t.slice(0, 2), ['terminal', 'create']);
+  assert.equal(t[t.indexOf('--worktree') + 1], `path:${s.desk}`);
+  const line = t[t.indexOf('--command') + 1];
+  assert.ok(line.startsWith(`/bin/sh -c 'o() { set -- $(LC_ALL=C TZ=UTC0 /bin/ps -o lstart= -p ${process.pid} 2>/dev/null);`), line);
+  assert.ok(line.includes('; set -f; p=; IFS=:;'), "Orca's variables are cleaned");
+  assert.ok(line.includes('exec claude --strict-mcp-config '), line);
+  assert.ok(line.endsWith(`--settings '\\''${join(s.cfg, 'onscope', 'master-settings.json')}'\\'' --resume ${SID} --name onscope-master' sh '${s.cfg}'`), line);
+  assert.equal(readFileSync(join(s.home, 'shim-cwd'), 'utf8'), s.desk);
+});
+
+test('restart keeps the permission and model flags claude was started with, and only plain words of them', () => {
+  assert.deepEqual(keptFlags("claude --permission-mode auto --model opus[1m] --settings '/x y/s.json' --name onscope-master"), ['--permission-mode', 'auto', '--model', "'opus[1m]'"]);
+  assert.deepEqual(keptFlags('/usr/local/bin/claude --dangerously-skip-permissions --permission-mode=plan --model=claude-opus-5-5'), ['--dangerously-skip-permissions', '--permission-mode=plan', "'--model=claude-opus-5-5'"]);
+  assert.deepEqual(keptFlags("claude --permission-mode 'a;b' --model $(x) --resume id"), []);
+  assert.deepEqual(keptFlags('claude'), []);
+});
+
+test('restart refuses, opening nothing, outside the master or Orca, without its own record or id, or beside another master', () => {
+  const s = setup({});
+  const env = asMaster(s);
+  assert.match(s.open({ ...env, ONSCOPE_MASTER: '' }, ['restart']).stderr, /this is not the master/);
+  assert.match(s.open({ ...env, TERM_PROGRAM: 'tmux' }, ['restart']).stderr, /does not run in an Orca tab; restart it with onscope's restart\.mjs --self/);
+  assert.match(s.open({ ...env, ONSCOPE_MASTER: '/another/data' }, ['restart']).stderr, /this master's data folder \/another\/data is not /);
+  const other = '0a1b2c3d-0000-4000-8000-0000000000ff';
+  writeFileSync(join(s.cfg, 'sessions', 'other.json'), JSON.stringify({ sessionId: other, kind: 'bg', pid: 1 }));
+  writeFileSync(join(s.cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: other }));
+  assert.match(s.open(env, ['restart']).stderr, new RegExp(`another master runs \\(session ${other}\\)`));
+  writeFileSync(join(s.cfg, 'onscope', 'master-session.json'), JSON.stringify({ sessionId: SID }));
+  asMaster(s, { sessionId: 'not-an-id' });
+  assert.match(s.open(env, ['restart']).stderr, /names no session id, so it cannot be resumed/);
+  // A record that is not this process's (another start time): no record of its own, so nothing is ended.
+  asMaster(s, { procStart: 'Mon Jan 1 00:00:00 2001' });
+  assert.match(s.open(env, ['restart']).stderr, /no running session record .* names this master's claude process/);
+  assert.deepEqual(s.calls(), []);
+  const d = setup({});
+  const r = d.open(asMaster(d), ['restart', '--dry-run']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^would restart the master in Orca, in .*desk, on session ${SID}, with: /bin/sh -c `));
+  assert.deepEqual(d.calls(), []);
+});
+
+// Run a waitOld line, then `echo started`, without blocking this process: it must reap the old process for ps to stop
+// seeing it (a zombie keeps its start time).
+const runWait = (line) => new Promise((res) => {
+  const c = spawn('/bin/sh', ['-c', `${line}; /usr/bin/perl -MTime::HiRes=time -e 'printf "started %d", time*1000'`]);
+  let out = '';
+  c.stdout.on('data', (b) => (out += b));
+  c.on('exit', (code) => res({ code, out }));
+});
+const exited = (c) => new Promise((res) => c.on('exit', (code, sig) => res({ at: Date.now(), sig })));
+
+test('the restart tab starts the new master only once the old one has ended, and never signals a pid given out again', async () => {
+  const old = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+  const ended = exited(old);
+  const t0 = Date.now();
+  const r = await runWait(waitOld(old.pid, lstart(old.pid)));
+  assert.equal(r.code, 0);
+  const { at, sig } = await ended;
+  assert.equal(sig, 'SIGTERM');
+  assert.ok(at - t0 >= 1900, 'the old master has 2 s to finish its turn');
+  // `at` is when this process heard of the exit, which can trail the reap a little under load.
+  assert.ok(Number(r.out.split(' ')[1]) >= at - 1000, `the new one starts after the old one ended (${r.out} vs ${at})`);
+  // A master that does not end on TERM is killed 10 s later, and only then does the new one start.
+  const deaf = spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do /bin/sleep 0.2; done'], { stdio: 'ignore' });
+  const killed = exited(deaf);
+  await new Promise((res) => setTimeout(res, 300));
+  const k = await runWait(waitOld(deaf.pid, lstart(deaf.pid)));
+  assert.match(k.out, /^started /);
+  assert.equal((await killed).sig, 'SIGKILL');
+  // Our own pid with another start time: not the old master, so it is left alone and the new one starts.
+  const s = await runWait(waitOld(process.pid, 'Mon Jan 1 00:00:00 2001'));
+  assert.match(s.out, /^started /);
 });

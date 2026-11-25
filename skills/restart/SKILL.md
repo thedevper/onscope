@@ -5,7 +5,7 @@ description: Restart this Claude Code session in place - same pane, folder, conv
 
 # Restart this session
 
-1. **The master** (ONSCOPE_MASTER is set): restart it with the master skill's `restart.mjs --self`, not this; it works in a tmux pane or a cmux surface. Turning this session into the master is `worker.mjs --master-settings --open` (master skill), which runs `restart.mjs --into-master`: the same restart, with the master start line (`--settings <D>/master-settings.json --resume <id> --name onscope-master`), in tmux, cmux, Terminal.app or iTerm (there the app types the line into this tab once this claude has ended), and only in the master folder.
+1. **The master** (ONSCOPE_MASTER is set): restart it with the master skill's `restart.mjs --self`, not this; it works in a tmux pane or a cmux surface. A master in an Orca tab restarts with the orca-bridge plugin's `orca.mjs restart` (its skill, "Restart the master in Orca"): a new Orca tab on the same conversation. Turning this session into the master is `worker.mjs --master-settings --open` (master skill), which runs `restart.mjs --into-master`: the same restart, with the master start line (`--settings <D>/master-settings.json --resume <id> --name onscope-master`), in tmux, cmux, Terminal.app or iTerm (there the app types the line into this tab once this claude has ended), and only in the master folder.
 2. **Where `/restart` exists** (it is listed among the slash commands), name it first in one line: the user types `/restart`. Use the script below when the user asks you to do it, or `/restart` is not there.
 3. **Otherwise**, as the last step of the turn: write one line that the session comes back on the same conversation in a few seconds, then run
 

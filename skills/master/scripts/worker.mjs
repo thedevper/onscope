@@ -1280,10 +1280,29 @@ try {
       notInPlace = failed.why;
     }
     const tm = o.open ? openTmux(o.tmux) : undefined;
+    const since = Date.now() - 2000; // a session file's startedAt is Claude Code's clock, read in whole ms
     const ot = !tm && o.open ? await openTerminal('onscope master', CWD, masterStartLine(settingsFile, callerMode())) : undefined;
     const opened = (tm ?? ot)?.where ?? '';
-    const note = [tm?.note, ot?.note, notInPlace && `not in place: ${notInPlace}`].filter(Boolean).map((n) => `note: ${n}\n`).join('');
-    process.stdout.write(`wrote ${settingsFile}\n${opened ? `opened the master in ${opened}` : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one` : ot?.cut ? 'started no master: the terminal opening it did not answer in time (see the note); look there before starting one' : `start the master in ${CWD} with: ${startLine()}`}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
+    // #645: osascript can fail after Terminal already ran the line (a window opened, the master started, exit 1). A start
+    // line printed then started a second master. So before saying none started, look for one that did: a session named
+    // onscope-master started since this open, not this session. ONSCOPE_MASTER_WAIT_MS is a test-only seam.
+    let late;
+    const wait = Number(process.env.ONSCOPE_MASTER_WAIT_MS) >= 1000 ? Number(process.env.ONSCOPE_MASTER_WAIT_MS) : 15000;
+    if (ot && !opened && !ot.cut) {
+      const until = Date.now() + wait;
+      for (;;) {
+        late = liveSessions(CFG).find((x) => x.kind === 'interactive' && x.name === MASTER_NAME && x.sessionId !== sid && Number(x.startedAt) >= since);
+        if (late || Date.now() >= until) break;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    const note = [tm?.note, ot?.note, notInPlace && `this session did not become the master in place: ${notInPlace}`].filter(Boolean).map((n) => `note: ${n}\n`).join('');
+    const first = opened ? `opened the master in ${opened}`
+      : late ? `opened the master: Terminal reported a failure, but session ${late.sessionId} (pid ${late.pid}) named ${MASTER_NAME} started since; it is the master, so start no other`
+      : tm?.held ? `started no master: one may already run in cmux's local-tmux session ${MASTER_NAME}; look there before starting one`
+      : ot?.cut ? 'started no master: the terminal opening it did not answer in time (see the note); look there before starting one'
+      : `${ot ? `started no master: Terminal reported a failure and no master session showed up in ${wait / 1000} s; look in Terminal before starting one.\n` : ''}start the master in ${CWD} with: ${startLine()}`;
+    process.stdout.write(`wrote ${settingsFile}\n${first}\n${note}in the master, run worker.mjs with this exact command: node ${WORKER_CMD} --repo ...\n`);
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
