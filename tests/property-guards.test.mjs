@@ -4,8 +4,7 @@
 // change the verdict, safe input stays allowed, and a command named only inside prose is not that command. Every
 // property also runs the tricky inputs of earlier misses first (multi-line, wrapped, flag first, empty, quoted).
 // A failure prints its seed and shrunk input; rerun with `fc.assert(…, { seed, path })` to replay it.
-// The rm-trash mod's delete matcher (scripts/delete-match.mjs) has its own properties in tests/property-delete.test.mjs;
-// the words it and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
+// The words the rm-trash mod's rewrite (scripts/delete-match.mjs) and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
 // repo does not have.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';

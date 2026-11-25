@@ -73,7 +73,7 @@ glob) or `cd -` is not judged, so such a line counts as before.
   other); egress-scan only for a line naming gh, curl or wget (the same).
 - rm-trash and the safety checks run from the mod's own code (`mods/rm-trash.tsx`, types stripped by
   node), in the mod's order, the first deny answering: a nested claude that skips permissions, a
-  `safety.mjs` that is not an onscope plugin's own, then the delete matcher. The order is copied from the
+  `safety.mjs` that is not an onscope plugin's own, then the rm-trash rewrite. The order is copied from the
   mod's Bash handler; when that handler changes, change `modCheck()` with it. The mod accepts only its
   own plugin root's `safety.mjs`; the replay accepts any installed onscope plugin's, since a transcript
   names the version that session ran. A nested claude while a switch change waits for the owner's yes is left

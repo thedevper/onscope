@@ -4,7 +4,7 @@ import { WALL_BASE_MS } from './helpers/wall'
 
 // The other mod tests each load one mod alone (helpers/roots.mjs, #383); this one loads the plugin as it ships, its hooks
 // module mods/index.tsx registering every mod, so a mod that index.tsx no longer registers, or that no longer loads
-// beside the others, fails here: master-pane's command is registered and rm-trash stops a delete it cannot move.
+// beside the others, fails here: master-pane's command is registered and rm-trash denies an rm whose glob covers / (#586).
 // band shows beside master-pane in status-line.test.tsx, which also loads the plugin as it ships. A module that does
 // not load fails the first call on `$` with the engine's HooksError.
 test('the plugin as it ships loads every mod: master-pane registers its command, rm-trash guards Bash', { timeoutMs: WALL_BASE_MS }, async ($, on) => {
@@ -22,6 +22,6 @@ test('the plugin as it ships loads every mod: master-pane registers its command,
   on('tool.call', (_, e: any) => { ran.push(e.command); return { result: {} } })
   await $.session.start({ cwd: '/work/shop-demo-api', surface: 'terminal', isInteractive: true })
   expect(commands).toContain('master-pane')
-  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'sudo rm -rf src' }))).toContain('cannot be moved to the Trash')
+  expect(JSON.stringify(await $.tool.call({ tool: 'Bash', command: 'rm -rf /*' }))).toContain('glob covers the top-level entries')
   expect(ran).toEqual([])
 })

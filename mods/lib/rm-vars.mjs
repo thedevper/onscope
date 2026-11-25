@@ -1,6 +1,6 @@
 // The rm-trash mod's reading of rm paths built from $ (owner 2026-11-15: 161 denies of `paths built from $` in
 // nine days, none caught a wrong delete). Before scripts/delete-match.mjs reads a line, each top-level plain rm
-// whose $ words can be read is changed so it no longer needs a deny:
+// whose $ words can be read is changed so it can be moved or checked when it runs:
 // - a $NAME or ${NAME} assigned once in the line, by a plain NAME=value command (or export NAME=value) before the
 //   rm, with a value made only of literal text and such names, is replaced by that value, single-quoted: the rm
 //   then goes to the Trash like a typed path (S=/path; rm -rf $S/x).
@@ -9,8 +9,7 @@
 //   ($TMPDIR, $CLAUDE_JOB_DIR/tmp, macOS's per-user temp folder, /tmp only without a TMPDIR), never one of those
 //   folders itself or a folder above one; any other path in it is not deleted and the rm fails.
 // Anything else ($HOME, a loop variable, $(…) in the rm, ${X:-y}, a glob in a value, a name assigned twice or
-// in a group, an unquoted name whose value holds a blank) is left as it is for delete-match: since the owner's removal
-// (2026-11-19) an rm whose paths are all built so runs as written, unless a word names /, ~, $HOME or the repo root.
+// in a group, an unquoted name whose value holds a blank) is left as it is for delete-match.
 // Imports lib/quote.mjs, the shell reader and nogit from delete-match.mjs (none needs the mod environment),
 // so the mod environment loads it as it is.
 import { nogit } from '../../scripts/delete-match.mjs'
@@ -178,13 +177,12 @@ function tempScript(flags, words) {
   return `( set -- ${words.map(nogit).join(' ')}; rc=0; for f in "$@"; do ${missing}; ${dir}hit=1; if rp=${real}; then ${roots}; fi; if [ "$hit" = 0 ]; then rm ${flags.join(' ')} -- "$f" || rc=1; else echo "onscope rm-trash: $f is not inside a temp folder (\\$TMPDIR, \\$CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty), so it was not deleted" >&2; rc=1; fi; done; exit $rc )`
 }
 
-// The line with each readable $ rm changed: { command, probe, temps, restore }. `command` is for delete-match to
-// rewrite (literal values put in, each temp rm replaced by a no-op `:` marker), `probe` the same line with each
-// marker as a plain rm, for delete-match to judge the line as a whole (so a temp rm still counts as a delete for
-// its other denies), and restore(text) puts the temp scripts back in place of the markers. With nothing to change,
-// command and probe are the line itself and restore returns its input.
+// The line with each readable $ rm changed: { command, temps, restore }. `command` is for delete-match to
+// rewrite (literal values put in, each temp rm replaced by a no-op `:` marker), and restore(text) puts the temp
+// scripts back in place of the markers. With nothing to change, command is the line itself and restore returns its
+// input.
 export function readVars(command, stamp) {
-  const same = { command, probe: command, temps: 0, restore: t => t }
+  const same = { command, temps: 0, restore: t => t }
   // Most lines have no rm with a $: skip the parse. A line that already holds a marker's text is left as it is.
   if (!command.includes('$') || !/\brm\s/.test(command) || command.includes('onscope-temp-rm-')) return same
   let cs
@@ -225,7 +223,7 @@ export function readVars(command, stamp) {
       const parts = parseWord(w)
       return parts && resolve(parts, vals, runtimeOk, c.start, true)
     })
-    // A value that reads as a flag, is empty, or has a quote the delete matcher's word split cannot keep, stays.
+    // A value that reads as a flag, is empty, or has a quote the rewrite's word split cannot keep, stays.
     if (read.some(r => !r || r.text === '' || r.text.startsWith('-') || /[*?[\]{}~]/.test(r.text) || (!r.temp && r.text.includes("'")))) continue
     let text
     if (read.some(r => r.temp)) {
@@ -240,7 +238,6 @@ export function readVars(command, stamp) {
   const marked = out + command.slice(last)
   return {
     command: marked,
-    probe: scripts.reduce((s, x, i) => s.replace(`: onscope-temp-rm-${stamp}-${i}`, () => "rm -f -- '/tmp/onscope-temp-rm'"), marked),
     temps: scripts.length,
     restore: t => scripts.reduce((s, x, i) => s.replace(`: onscope-temp-rm-${stamp}-${i}`, () => x), t),
   }

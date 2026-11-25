@@ -1,29 +1,15 @@
 // rm → Trash: each plain `rm` in a command (alone or in an &&, || or ; chain) becomes a move into
 // its own new folder in the Trash, so a delete can always be undone. Build, temp and cache folders
 // are really removed, but only inside the session repo's top folder, when the path names one
-// plainly and its real path stays inside it. Anything else that deletes and cannot be rewritten is
-// denied with the way out: rm spelled with quotes, backslashes, a path or a wrapper; a shell fed
-// a -c string, a pipe or a here-document that deletes; find -delete/-exec/-ok; rsync --delete;
-// git clean other than a dry run; unlink, shred; interpreter code that reads from a pipe; shell
-// here-documents that delete, and an unquoted here-document's $( ) or `…` that deletes; osascript `do shell script`
-// with rm; a plain rm whose glob covers the top-level entries of / or home (rm -rf ~/*), by its spelling or where it
-// lands when it runs (#586). A $NAME assigned literally earlier in the line goes to the Trash; one below $TMPDIR, $CLAUDE_JOB_DIR/tmp,
-// or /tmp when TMPDIR is empty, is removed after a run-time check.
+// plainly and its real path stays inside it. A $NAME assigned literally earlier in the line goes to the Trash; one
+// below $TMPDIR, $CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty, is removed after a run-time check (lib/rm-vars).
+// A plain rm whose glob covers the top-level entries of / or home (rm -rf ~/*) is denied (#586).
 // Passes on as written, for Claude Code's own dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each
 // naming the root, a top-level folder, home, or a folder holding the project and the shell's folder (nativeGuarded).
-// Runs as written, nothing moved (owner 2026-11-19, about 300-430 refusals on a user Mac, none a real catch): an rm
-// whose paths are built from $ or `…` and cannot be read, interpreter code (a here-document or one-liner) that
-// deletes, and a program name built at run time ($(…), `…`, ${X}m, a bare $NAME in a line that deletes, a glob,
-// xargs or parallel {}). Such a run is still denied when one of its shell words is /, ~, $HOME or the repo root
-// ($PWD, $(pwd), git rev-parse --show-toplevel, the session's top folder), or everything in one, or its parent, or a
-// name the same line sets to one; a built program given -r on such a word, or on . or a glob after a cd to one; a bare $NAME the line sets to rm anywhere, read as rm; a shell named at run time ($SHELL, "$(which bash)")
-// whose script deletes, read as sh -c is: a -c string (after -- or options), a here-document or here-string, /dev/stdin,
-// <(…), < <(…) or a pipe that only echoes plain words, and one fed what it cannot read when the line names a delete;
-// and, for any line it cannot read exactly (a program built at run time, a shell fed a pipe, file, <(…) or $(…),
-// interpreter code that deletes, an rm with a $ glob), a tripwire: denied when its raw text holds both a delete word and
-// /, ~, $HOME, $PWD, $OLDPWD, pwd, dirname, realpath, the home folder (Path.home(), homedir()), the repo root or a
-// switch file; a harmless line holding both is denied too. A recursive line built from $ or `…`, or one naming a
-// delete, that the first probe lets run is probed again with the repo's top folder.
+// Every other delete runs as written, nothing moved (owner 2026-11-26, guard audit: 236 refusals in 30 days, none a
+// real catch): an rm it cannot move (quoted, wrapped, piped, a flag it does not know, a $ glob), sh -c and eval
+// strings, here-documents, interpreter code, find -delete, rsync --delete, git clean and the like. That is a known
+// limit, written in docs/formats.md ("rm-trash").
 // The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
 // for the session folder (that script owns the scopes and the owner's yes), turns the rewrite off;
 // if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset
@@ -46,13 +32,13 @@
 // every other call goes ahead, so a broken mod never locks the session out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
-import { bare, base, commands, holdsDeleteWord, SHELLS, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
+import { bare, base, commands, segments, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
 import { absDir } from '../scripts/lib/posix.mjs'
 import { dataDir } from './lib/paths'
 import { readVars } from './lib/rm-vars.mjs'
 
-// The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these two from here.
-export { bare, INTERP } from '../scripts/delete-match.mjs'
+// The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these from here.
+export { bare, INTERP, segments } from '../scripts/delete-match.mjs'
 
 // The files Edit and Write may not touch in the data folder: safety.json, its side files, the
 // worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
@@ -61,7 +47,6 @@ export { bare, INTERP } from '../scripts/delete-match.mjs'
 const SAFETY_NAME = /^(safety\.[\w.]*json|workers\.json|setup-state\.json)$/i
 
 type Word = { t: string; dyn: boolean; sub?: boolean; glob?: boolean; br?: boolean; rest?: string }
-type Cmd = { w: Word[]; out: Word[]; piped: boolean; here: boolean; raw: string; start: number; end: number; depth: number; body?: string }
 
 // Path checks for the safety.json guard. Compares fold case: on a case-insensitive volume a
 // stat may keep the spelling's case, and over-guarding a same-named file elsewhere costs nothing.
@@ -132,24 +117,6 @@ export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
     if (args.some(a => NESTED.test(a) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a))) found = 'nested'
   }
   return found
-}
-
-// The commands a line runs, with the strings of sh/bash -c, eval, and here-strings or here-documents
-// fed to a shell opened up as commands of their own (xargs and the other wrappers come off in
-// bare): the forms trashCommand reads as well.
-export function segments(command: string, depth = 0): Cmd[] {
-  const out: Cmd[] = []
-  for (const c of commands(command)) {
-    out.push(c)
-    if (depth > 4) continue
-    const { w } = bare(c.w)
-    const name = base(w[0]?.t ?? '')
-    const k = w.findIndex((x, j) => j > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(x.t))
-    if (SHELLS.test(name) && k > 0 && w[k + 1]) out.push(...segments(w[k + 1]?.t ?? '', depth + 1))
-    if (name === 'eval') out.push(...segments(w.slice(1).map(x => x.t).join(' '), depth + 1))
-    if (SHELLS.test(name) && c.here && c.body) out.push(...segments(c.body, depth + 1))
-  }
-  return out
 }
 
 // An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
@@ -262,26 +229,14 @@ export const register: Register = on => {
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
     // rm paths built from $ that can be read: literal values put in, temp ones checked when they run (lib/rm-vars).
-    // The probe judges the whole line with each temp rm as a plain rm, so the line's other denies still hold.
     const vars = readVars(e.command, stamp)
-    let probe = trashCommand(vars.probe, '/T', stamp)
-    // A recursive delete built from $ or backticks, or a line naming a delete the guard cannot read exactly, runs as
-    // written unless it names the repo root, which only the checkout's top tells (master review: $X -rf /w/repo/* ran;
-    // review of 8bc5f4a: python3 -c 'shutil.rmtree("/w/repo")' ran), so that line alone is probed again with the top; the
-    // top is an absolute path, so a line naming a delete and no /name (npm rm left-pad) starts no process.
-    const rootProbe = !probe.command && !probe.deny &&
-      ((/[$`]/.test(e.command) && /\s-\w*[rR]|\s--recursive\b/.test(e.command)) || (holdsDeleteWord(e.command) && /\/[\w.-]/.test(e.command)))
-    if (!probe.command && !probe.deny && !rootProbe) return next(e)
+    const probe = trashCommand(vars.command, '/T', stamp)
+    if (!probe.command && !probe.deny && !vars.temps) return next(e)
     const here = await shown($, await $.session.cwd())
-    if (rootProbe) {
-      probe = trashCommand(vars.probe, '/T', stamp, here.top ?? undefined)
-      if (!probe.command && !probe.deny) return next(e)
-    }
     if (here.off) return next(e)
     if (probe.deny) return { deny: probe.deny }
     if ((await hasNativeRmCheck($)) && nativeGuarded(e.command, await $.env.get('HOME'), [await $.session.root(), await $.session.cwd()])) return next(e)
-    // With no temp rm, command is the probe, whose rewrite was just read.
-    if (vars.temps && !trashCommand(vars.command, '/T', stamp).command) return next({ ...e, command: vars.restore(vars.command) })
+    if (!probe.command) return next({ ...e, command: vars.restore(vars.command) })
     const trash = await trashDir($)
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
     return next({ ...e, command: vars.restore(trashCommand(vars.command, trash, stamp, here.top).command as string) })
