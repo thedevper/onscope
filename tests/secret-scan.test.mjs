@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -416,8 +416,8 @@ test('a git add in one repo does not pull untracked files of another repo into i
   assert.equal(a.scan(`git -C ${a.repo} add . && git -C ${b.repo} commit -m x`).stdout, '');
 });
 
-function pushed() {
-  const s = sandbox();
+function pushed(opts) {
+  const s = sandbox(opts);
   const remote = join(s.home, 'remote.git');
   git(s.home, 'init', '-q', '--bare', remote);
   git(s.repo, 'remote', 'add', 'origin', remote);
@@ -532,24 +532,66 @@ test('a repo switch keyed by another folder of the same name does not apply', ()
 });
 
 test('push asks per scope; no second ask while the native ask rule matches', () => {
+  // Push is auto by default for every user since 2026-11-25.
   const plain = sandbox();
-  const res = plain.scan('git push');
+  assert.equal(plain.scan('git push').stdout, '', 'push defaults to auto');
+  const asks = () => ({ global: { push: 'ask' } });
+  const res = sandbox({ safety: asks }).scan('git push');
   assert.equal(res.decision, 'ask');
-  assert.match(res.reason, /push/);
-  assert.equal(sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } }).scan('git push').stdout, '');
-  assert.equal(sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } }).scan('git -C . push').decision, 'ask', 'the native rule does not match -C');
-  assert.equal(sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { push: 'auto' } }) }).scan('git push').stdout, '');
+  assert.match(res.reason, /push = ask in global/);
+  const native = { permissions: { ask: ['Bash(git push *)'] } };
+  assert.equal(sandbox({ safety: asks, settings: native }).scan('git push').stdout, '');
+  assert.equal(sandbox({ safety: asks, settings: native }).scan('git -C . push').decision, 'ask', 'the native rule does not match -C');
+  assert.equal(sandbox({ safety: (repo) => ({ global: { push: 'ask' }, [`repo:${repo}/.git`]: { push: 'auto' } }) }).scan('git push').stdout, '', 'the repo switch comes first');
   assert.equal(sandbox({ safety: () => ({ global: { push: 'off' } }) }).scan('git push').stdout, '');
   assert.equal(sandbox({ safety: () => ({ global: { commit: 'ask' } }) }).scan('git commit -m x').decision, 'ask');
   assert.equal(plain.scan('git commit -m x').stdout, '', 'commit defaults to auto');
 });
 
-test('the safety defaults, which read /setup\'s record, are computed once per run, not once per action', () => {
+test('a cut-off safety.json that held a repo push ask still asks before a push', () => {
+  const s = sandbox({ safety: (repo) => ({ [`repo:${repo}/.git`]: { push: 'ask' } }) });
+  const file = join(s.env.CLAUDE_CONFIG_DIR, 'onscope', 'safety.json');
+  assert.equal(s.scan('git push').decision, 'ask', 'the stored ask, while the file parses');
+  writeFileSync(file, readFileSync(file, 'utf8').slice(0, 40));
+  const res = s.scan('git push');
+  assert.equal(res.decision, 'ask', res.stderr);
+  assert.match(res.reason, /push = ask in safety\.json \(it does not parse\)/);
+  assert.equal(s.scan('git commit -q -m x --allow-empty').stdout, '', 'commit stays at its default');
+});
+
+// Review 2026-11-25: a stored push value that is not ask, auto or off read as no switch, so push ran at the
+// default auto with no word. It reads as ask, with a one-line warning.
+test('a push switch that holds no known value asks, with a one-line warning', () => {
+  for (const switches of [{ global: { push: 'Ask' } }, { global: { push: 'always' } }, { global: { push: null } }, { global: { push: 'xyz' } }, { global: 'ask' }]) {
+    const res = sandbox({ safety: () => switches, handWritten: true }).scan('git push');
+    assert.equal(res.decision, 'ask', JSON.stringify(switches));
+    assert.match(res.reason, /^onscope: .* in safety\.json holds .*, so (it|every line there) reads as ask until it is fixed\.$/m, JSON.stringify(switches));
+  }
+});
+
+// Rule 2: deleting a remote branch asks. Review 2026-11-25: with push auto by default, the hook let it run.
+test('a push that can delete a remote branch asks while push is auto, in every spelling', () => {
+  const plain = sandbox();
+  const DELETES = /^onscope: this git push can delete a branch or tag on the remote, which always asks, also while push = auto by default\.$/m;
+  for (const command of ['git push origin --delete old', 'git push -d origin old', 'git push --del origin old', 'git push -fd origin old', 'git push origin :old', 'git push origin +:old', 'git push --prune origin', 'git push --mirror origin']) {
+    const res = plain.scan(command);
+    assert.equal(res.decision, 'ask', command);
+    assert.match(res.reason, DELETES, command);
+  }
+  for (const command of ['git push origin main', 'git push origin :', 'git push -o d origin main', 'git push -od origin main', 'git push --dry-run origin main']) assert.doesNotMatch(plain.scan(command).stdout, /can delete a branch/, command);
+  const off = sandbox({ safety: () => ({ global: { push: 'off' } }) }).scan('git push origin :old');
+  assert.equal(off.decision, 'ask', 'push off too');
+  assert.match(off.reason, /also while push = off in global\.$/m);
+});
+
+// Since 2026-11-25 the defaults are the same for every /setup preset, so a run reads no /setup record for them.
+test('the safety defaults read no /setup record: commit and push pass under the default preset', () => {
   const { env, scan } = sandbox();
   writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added: {} }));
   const res = scan('git commit -q -m x --allow-empty && git push && git push', undefined, { COUNT_READS: 'setup-state.json', NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'count-reads.mjs')}` });
-  assert.equal(res.decision, 'ask', res.stderr);
-  assert.match(res.stderr, /reads=1\n/);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout, '', 'commit auto, push auto');
+  assert.match(res.stderr, /reads=0\n/);
 });
 
 test('untracked files: symlinks and folders are skipped; big or binary files ask by name', () => {
@@ -640,7 +682,7 @@ test('bypassPermissions: a credential found before the scan runs out of time is 
 });
 
 test('bypassPermissions: a switch ask or a scan that could not run stays a silent systemMessage; an auto credential stays a warning', () => {
-  const s = pushed();
+  const s = pushed({ safety: () => ({ global: { push: 'ask' } }) });
   const push = bypass(s, 'git push origin HEAD:main');
   assert.equal(push.decision, undefined, push.stdout);
   assert.match(push.out.systemMessage, /push asks first.*bypassPermissions: not asked/);

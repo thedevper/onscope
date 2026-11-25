@@ -166,7 +166,7 @@ test('bypassPermissions: the owner\'s allow from the master lets one denied comm
 // A push inside bash -c is read as a push: the push switch applies to it, and the native ask on
 // git push * does not stand in for it, since Claude Code's rule does not match the wrapped form.
 test('a push inside bash -c asks under push = ask even when git push * is a native ask', () => {
-  const s = sandbox({ settings: { permissions: { ask: ['Bash(git push *)'] } } });
+  const s = sandbox({ safety: () => ({ global: { push: 'ask' } }), settings: { permissions: { ask: ['Bash(git push *)'] } } });
   const r = run(s, 'bash -c "git push origin main"', s.repo, 'default');
   assert.match(r.out.hookSpecificOutput?.permissionDecisionReason ?? '', /git push asks first/, r.stdout);
 });

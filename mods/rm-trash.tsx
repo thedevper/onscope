@@ -42,8 +42,8 @@ export { bare, INTERP, segments } from '../scripts/delete-match.mjs'
 
 // The files Edit and Write may not touch in the data folder: safety.json, its side files, the
 // worker registry (a session listed there never confirms a switch; the contract in docs/formats.md,
-// "The master's data the core reads"), and /setup's record setup-state.json (/setup and safety
-// defaults() trust it to say which settings entries are onscope's to remove).
+// "The master's data the core reads"), and /setup's record setup-state.json (/setup and the session-start
+// push ask migration, safety migratePushAsk(), trust it to say which settings entries are onscope's to remove).
 const SAFETY_NAME = /^(safety\.[\w.]*json|workers\.json|setup-state\.json)$/i
 
 type Word = { t: string; dyn: boolean; sub?: boolean; glob?: boolean; br?: boolean; rest?: string }

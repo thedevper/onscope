@@ -3,13 +3,15 @@
 //
 //   node scripts/setup.mjs [--preset default|owner] [--yes]
 //
-// default: commits run without asking, git push asks.  owner: push runs without asking too.
+// Both presets: commits and plain git push run without asking (push for every user since 2026-11-25,
+// owner's order); `owner` is kept as a name older records hold.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withLock } from './lib/lock.mjs';
 import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
-import { settingsPath, setupStatePath } from './lib/paths.mjs';
+import { dataDir, settingsPath, setupStatePath } from './lib/paths.mjs';
+import { storedSwitch } from './safety-lines.mjs';
 
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 const PUSH_ALLOW = 'Plain git push of the current branch to its remote is allowed. Force push stays blocked.';
@@ -37,20 +39,40 @@ const MANAGED = {
   'autoMode.hard_deny': [
     'Never spend money: no purchases, no new paid services, plans or subscriptions, no paid upgrades.',
   ],
+  // PUSH_ASK stays managed, though no preset wants it, so a re-run removes the one an older default added.
   'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
 };
 
-// Each preset is MANAGED with one list narrowed (a spread keeps the key order).
-export const PRESETS = {
-  default: { ...MANAGED, 'autoMode.allow': [COMMIT_ALLOW] },
-  owner: { ...MANAGED, 'permissions.ask': [...INSTALL_ASK, SAFETY_ASK] },
-};
+// MANAGED without the push ask rule (a spread keeps the key order).
+const PUSH_AUTO = { ...MANAGED, 'permissions.ask': [...INSTALL_ASK, SAFETY_ASK] };
+export const PRESETS = { default: PUSH_AUTO, owner: PUSH_AUTO };
+
+// Whether the owner set push ask globally ("ask me again before push"). safety.json is read here, not
+// through safety.mjs, which imports this file. A global ask counts with no yes mark (ask never loosens);
+// a file that cannot be read, does not parse or has the wrong shape counts as ask, the safe side, and so does
+// a stored value that is not ask, auto or off (storedSwitch(), the reader safety.mjs uses too), whose warning
+// is returned for main() to print.
+export function globalPushAsks() {
+  let state;
+  try {
+    state = readJsonStrict(join(dataDir(), 'safety.json'));
+  } catch {
+    return { asks: true };
+  }
+  if (state === undefined) return { asks: false };
+  const switches = state?.switches;
+  if (!switches || typeof switches !== 'object' || Array.isArray(switches) || !Array.isArray(state.log)) return { asks: true };
+  const stored = storedSwitch(switches, 'global', 'push');
+  return { asks: stored?.value === 'ask', warning: stored?.warning };
+}
 
 // Apply a preset. added = { key: [entries onscope added earlier] } from the state file.
 // Returns the new settings, the new added map and notes on entries kept because the user
 // had them before onscope. The inputs are not changed.
 // Both presets turn auto mode on: the safety lines are auto-mode classifier rules.
-export function applyPreset(settings, presetName, added = {}) {
+// pushAsks: under a global push ask switch the push rules are the switch's (safety.mjs mirror()): this run
+// neither adds, removes nor notes them, and keeps the record of the ones onscope added.
+export function applyPreset(settings, presetName, added = {}, { pushAsks = false } = {}) {
   const preset = PRESETS[presetName];
   if (!preset) throw new Error(`unknown preset "${presetName}" (use default or owner)`);
   const out = structuredClone(settings);
@@ -60,9 +82,11 @@ export function applyPreset(settings, presetName, added = {}) {
   out.permissions = { ...permissions, defaultMode: permissions.defaultMode === 'bypassPermissions' ? 'bypassPermissions' : 'auto' };
   const addedNext = {};
   const notes = [];
-  for (const [key, managed] of Object.entries(MANAGED)) {
+  const switchOwned = pushAsks ? [PUSH_ALLOW, PUSH_ASK] : [];
+  for (const [key, all] of Object.entries(MANAGED)) {
+    const managed = all.filter((entry) => !switchOwned.includes(entry));
     const [section, list] = key.split('.');
-    const wanted = preset[key];
+    const wanted = preset[key].filter((entry) => !switchOwned.includes(entry));
     const parent = out[section] ?? {};
     if (typeof parent !== 'object' || Array.isArray(parent)) throw new Error(`"${section}" in settings must be an object`);
     const isAutoMode = section === 'autoMode';
@@ -71,13 +95,13 @@ export function applyPreset(settings, presetName, added = {}) {
     // A new autoMode list starts with "$defaults" so the built-in rules stay. An existing list
     // is kept as the user wrote it, "$defaults" or not.
     let next = current ? [...current] : isAutoMode && wanted.length ? ['$defaults'] : [];
-    const ours = added[key] ?? [];
+    const ours = (added[key] ?? []).filter((entry) => !switchOwned.includes(entry));
     // Note only an entry this preset does not want, which onscope would remove had it added it.
     for (const entry of next) {
       if (managed.includes(entry) && !wanted.includes(entry) && !ours.includes(entry)) notes.push(`kept ${key} entry "${entry}": it was there before onscope, so onscope leaves it alone`);
     }
     next = next.filter((entry) => !(ours.includes(entry) && !wanted.includes(entry)));
-    const nowOurs = ours.filter((entry) => wanted.includes(entry) && next.includes(entry));
+    const nowOurs = [...ours.filter((entry) => wanted.includes(entry) && next.includes(entry)), ...(added[key] ?? []).filter((entry) => switchOwned.includes(entry) && next.includes(entry))];
     for (const entry of wanted) {
       if (!next.includes(entry)) {
         next.push(entry);
@@ -155,14 +179,17 @@ function main() {
   const statePath = setupStatePath();
   if (isDanglingLink(statePath)) throw new Error(`${statePath} is a dangling symlink; fix or remove the link first`);
   const state = readJsonStrict(statePath) ?? { version: 1, added: {} };
-  const { settings: after, added, notes } = applyPreset(before, args.preset, state.added);
+  const { asks: pushAsks, warning } = globalPushAsks();
+  if (warning) console.log(warning);
+  const { settings: after, added, notes } = applyPreset(before, args.preset, state.added, { pushAsks });
+  if (pushAsks) notes.push('push asks before every push here (a global push = ask switch, as "ask me again before push" sets, a stored push value that is not ask, auto or off, or a safety.json that does not parse), so the push rules are left as that switch set them');
   const oldText = existsSync(path) ? JSON.stringify(before, null, 2) : '';
   const newText = JSON.stringify(after, null, 2);
   console.log(`onscope setup, preset "${args.preset}", file ${path}`);
   for (const note of notes) console.log(`Note: ${note}.`);
   const firstRun = !existsSync(statePath);
-  // safety.mjs reads its defaults from the preset the record names, so settings that already match still
-  // need a record naming this preset: none yet, one from before the preset name, or the other preset's.
+  // Settings that already match still get a record naming this preset (none yet, one from before the
+  // preset name, or the other preset's): the record keeps the backup state and the added list.
   const settingsChange = oldText !== newText;
   if (!settingsChange && state.preset === args.preset) {
     console.log('No changes: the settings already match this preset.');

@@ -1633,7 +1633,7 @@ test('with no sandbox switch set a worker starts unsandboxed, from its own setti
   const { settings, open } = JSON.parse(dry.stdout);
   // No sandbox key at all: the owner's own sandbox settings, if any, still apply.
   assert.equal(settings.sandbox, undefined);
-  // #561: every git push asks, so the broker gets it (it allows one the push switch lets run).
+  // #561: every git push raises a request, so the broker gets it (it allows one the push switch lets run).
   assert.deepEqual(settings.permissions, { ask: ['Bash(git push *)', 'Bash(git -C * push *)'] });
   assert.deepEqual(Object.keys(settings.hooks), ['UserPromptSubmit', 'Stop'], 'the peer guard and the ask guard, no denial log');
   // #562: the Stop hook runs D's copy of the ask guard, by bare node.

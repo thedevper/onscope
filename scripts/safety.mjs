@@ -21,7 +21,7 @@ import { isDanglingLink, readJsonStrict, writeJsonAtomic } from './lib/io.mjs';
 import { configDir, dataDir, pluginRoot, settingsPath, setupStatePath } from './lib/paths.mjs';
 import { isoLocal } from './lib/time.mjs';
 import { argsKey, bindMark, marked, marksPath, propose, readMarks, takeMark, worker } from './safety-confirm.mjs';
-import { GIT_SAFE, LINES, VALUES } from './safety-lines.mjs';
+import { GIT_SAFE, LINES, storedSwitch, VALUES } from './safety-lines.mjs';
 import { withLock } from './lib/lock.mjs';
 import { diffLines, PRESETS } from './setup.mjs';
 
@@ -48,17 +48,19 @@ export function readSafetyStrict() {
   return s;
 }
 
-// For readers (show, effective): a missing, unparseable or wrong-shape safety.json counts as empty, every
-// line at its default, which is the safe value. One that cannot be read (EACCES, EPERM) throws
-// "could not be read (<code>)": it never reads as empty.
+// For readers (show, effective): a missing safety.json counts as empty, every line at its default. An
+// unparseable or wrong-shape one counts as empty too, except push, which reads as ask (effective): push
+// defaults to auto, so a push ask stored in the broken file must not silently stop asking. One that cannot
+// be read (EACCES, EPERM) throws "could not be read (<code>)": it never reads as empty.
 export function readSafety() {
   try {
     return readSafetyStrict();
   } catch (err) {
     if (err.code !== 'EPARSE' && err.code !== 'ESHAPE') throw err;
   }
-  return EMPTY();
+  return { ...EMPTY(), broken: true };
 }
+const BROKEN = 'safety.json (it does not parse)';
 
 function readSettings() {
   const path = settingsPath();
@@ -69,22 +71,13 @@ function readSettings() {
   return { path, seen, settings };
 }
 
-// The value of each line with no switch, /setup's preset as its record names it: commit auto (both presets),
-// push auto in the owner preset, sandbox off (the worker sandbox is opt-in, owner 2026-11-15), every other line ask. New user (no record): commit auto, push ask. A record older than the preset name says push is the owner's when it lists the push allow rule
-// as added. Push is auto only while that rule is also still in settings: the rule alone may be one an
-// earlier switch wrote, and the fallback must not keep what it is fixing; the record alone is a file no
-// guard protects from Bash, while settings.json is. A record that cannot be read counts as none, and one
-// naming an unknown preset gives push ask (the safe value).
-export function defaults(settings = {}) {
-  let record;
-  try {
-    record = readJsonStrict(setupStatePath());
-  } catch {}
-  const has = (list) => Array.isArray(list) && list.includes(PUSH_ALLOW);
-  const named = record && typeof record === 'object' && Object.hasOwn(record, 'preset');
-  const wanted = named ? typeof record.preset === 'string' && Object.hasOwn(PRESETS, record.preset) && has(PRESETS[record.preset]['autoMode.allow']) : has(record?.added?.['autoMode.allow']);
-  const pushAuto = wanted && has(settings.autoMode?.allow);
-  return Object.fromEntries(LINES.map((l) => [l, l === 'commit' || (l === 'push' && pushAuto) ? 'auto' : l === 'sandbox' ? 'off' : 'ask']));
+// The value of each line with no switch: commit auto, push auto (for every user since 2026-11-25, owner's
+// order; "ask me again before push" sets push ask), sandbox off (the worker sandbox is opt-in, owner
+// 2026-11-15), every other line ask. The same for every /setup preset and with no /setup at all.
+export const DEFAULTS = Object.freeze(Object.fromEntries(LINES.map((l) => [l, l === 'commit' || l === 'push' ? 'auto' : l === 'sandbox' ? 'off' : 'ask'])));
+// Callers outside this file still pass settings; the defaults no longer read them.
+export function defaults() {
+  return { ...DEFAULTS };
 }
 
 const real = (p) => {
@@ -178,16 +171,20 @@ function marksRead() {
 // Whether the switch set for a line in a scope counts: a known value, confirmed. effective() and
 // mirror() both use this one test. marks: read when omitted.
 export function counts(state, scope, line, marks) {
-  const value = state.switches?.[scope]?.[line];
-  return VALUES.includes(value) && confirmed(state, scope, line, value, marks ?? readMarks());
+  const stored = storedSwitch(state.switches, scope, line);
+  return Boolean(stored && !stored.warning && confirmed(state, scope, line, stored.value, marks ?? readMarks()));
 }
 
-// The value of a line in the first scope that sets it (confirmed), else the default.
+// The value of a line in the first scope that sets it (confirmed), else the default. A stored value that is
+// not ask, auto or off reads as ask there, with storedSwitch()'s warning for the caller to pass on.
 // marks: read once by the caller (read lazily here, on the first switch that is set, when omitted).
-export function effective(state, line, scopes, defs = defaults(), marks) {
+export function effective(state, line, scopes, defs = DEFAULTS, marks) {
   for (const scope of scopes) {
-    if (state.switches?.[scope]?.[line] !== undefined && counts(state, scope, line, (marks ??= readMarks()))) return { value: state.switches[scope][line], scope };
+    const stored = storedSwitch(state.switches, scope, line);
+    if (stored?.warning) return { value: 'ask', scope, warning: stored.warning };
+    if (stored && counts(state, scope, line, (marks ??= readMarks()))) return { value: stored.value, scope };
   }
+  if (state.broken && line === 'push') return { value: 'ask', scope: BROKEN };
   return { value: defs[line], scope: 'default' };
 }
 
@@ -210,7 +207,7 @@ const PROSE = {
 // when confirmed() accepts it, the test show uses, so a hand-written or unconfirmed one never
 // becomes an allow rule. `trusted` is the scope a preview shows: no yes is taken yet, and the diff
 // shows what the yes would write. set passes the marks with its own taken one instead.
-export function mirror(settings, state, line, { marks, trusted } = {}) {
+export function mirror(settings, state, line, { marks, trusted, scope } = {}) {
   const { switches } = state;
   const ok = (scope) => (scope === trusted && VALUES.includes(switches[scope]?.[line])) || counts(state, scope, line, (marks ??= readMarks()));
   const out = structuredClone(settings);
@@ -228,12 +225,15 @@ export function mirror(settings, state, line, { marks, trusted } = {}) {
   const prefix = prefixOf(line);
   const allow = list('autoMode', 'allow').filter((r) => !r.startsWith(prefix));
   out.autoMode.allow = allow;
-  const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && v[line] !== 'ask' && ok(s));
+  const narrower = Object.entries(switches).filter(([s, v]) => s !== 'global' && v?.[line] !== 'ask' && ok(s));
   for (const [scope] of narrower) allow.push(`${prefix}${describe(scope, state)}: ${PROSE[line]}`);
-  const global = ok('global') ? switches.global[line] : defaults(settings)[line];
+  const global = ok('global') ? switches.global[line] : DEFAULTS[line];
   if (line === 'commit') toggle('autoMode', 'allow', COMMIT_ALLOW, global === 'auto');
   if (line === 'production') toggle('autoMode', 'soft_deny', PROD_SOFT_DENY, global === 'ask');
-  if (line === 'push') {
+  // Only a global push set changes the machine-wide push rules. A repo or project switch, ask or auto, leaves
+  // them as /setup or the user left them: it must not drop the user's own ask rule, nor allow push for every
+  // folder (review 2026-11-25). prune() passes no scope and keeps only the prose.
+  if (line === 'push' && scope === 'global') {
     toggle('autoMode', 'allow', PUSH_ALLOW, global === 'auto');
     // A Bash ask rule cannot be limited to one folder, so it stays only while push asks everywhere;
     // otherwise the git hook asks per scope.
@@ -290,6 +290,47 @@ function pruneSettings(state, settings, marks) {
   }));
 }
 
+// Push is auto by default for every user since 2026-11-25 (owner's order), but an older /setup default
+// preset wrote the native ask rule Bash(git push *), which asks before every push until /setup runs
+// again. The session-start hook runs this: when /setup's record says onscope added that rule and no
+// global push switch is set (a set one is mirror()'s to keep or drop), it removes the rule, allows plain
+// push as both presets now do, and moves both entries in the record. A rule the user had before onscope
+// is not in the record and stays. Returns a line for Claude to pass on when it removed the rule, else ''.
+// It changes nothing when safety.json, settings or the record cannot be read for sure (those throw), and
+// waits at most 1 s for each lock (it throws, and the next session start tries again), so the hook's other
+// context always prints within its deadline.
+const MIGRATE_LOCK_MS = 1000;
+export function migratePushAsk() {
+  const statePath = setupStatePath();
+  const ours = (rec) => Array.isArray(rec?.added?.['permissions.ask']) && rec.added['permissions.ask'].includes(PUSH_ASK);
+  if (!ours(readJsonStrict(statePath))) return '';
+  return withLock(safetyPath(), () => withLock(settingsPath(), () => {
+    const stored = storedSwitch(readSafetyStrict().switches, 'global', 'push'); // a bad value reads as ask
+    if (stored) return stored.warning ?? '';
+    const rec = readJsonStrict(statePath);
+    if (!ours(rec)) return '';
+    const { path, seen, settings } = readSettings();
+    const ask = settings.permissions?.ask;
+    const allow = settings.autoMode?.allow;
+    if (allow !== undefined && !Array.isArray(allow)) return '';
+    const had = Array.isArray(ask) && ask.includes(PUSH_ASK);
+    const addAllow = had && !(allow ?? []).includes(PUSH_ALLOW);
+    if (had) {
+      const after = { ...settings, permissions: { ...settings.permissions, ask: ask.filter((r) => r !== PUSH_ASK) } };
+      // A new autoMode list starts with "$defaults" so the built-in rules stay, as /setup and mirror() do.
+      if (addAllow) after.autoMode = { ...settings.autoMode, allow: [...(allow ?? ['$defaults']), PUSH_ALLOW] };
+      writeJsonAtomic(path, after, { unchangedSince: seen ?? null });
+    }
+    // The record after the settings, as /setup's own order cannot be kept here: a failed settings write
+    // leaves the record saying the rule is ours, so the next session tries again.
+    const added = { ...rec.added, 'permissions.ask': rec.added['permissions.ask'].filter((r) => r !== PUSH_ASK) };
+    if (!added['permissions.ask'].length) delete added['permissions.ask'];
+    if (addAllow) added['autoMode.allow'] = [...(Array.isArray(rec.added['autoMode.allow']) ? rec.added['autoMode.allow'] : []), PUSH_ALLOW];
+    writeJsonAtomic(statePath, { ...rec, added });
+    return had ? `onscope: what changed: plain git push now runs without asking (onscope's default for every user since 2026-11-25); this session removed the ${PUSH_ASK} ask rule an older /setup added to ${path} and allowed plain push. Force push stays blocked and deleting a remote branch still asks. Undo: the user says "ask me again before push". Tell the user both in one line, once, in their language.` : '';
+  }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
+}
+
 function parseArgs(argv) {
   const args = { _: [], scope: 'global', yes: false };
   for (let k = 0; k < argv.length; k++) {
@@ -307,12 +348,6 @@ function parseArgs(argv) {
 function show(args, tidy) {
   const state = readSafety();
   const cwd = args.cwd || process.cwd();
-  let defs = defaults();
-  let settings;
-  try {
-    ({ settings } = readSettings());
-    defs = defaults(settings);
-  } catch {}
   const scopes = scopesFor(cwd, {}, state);
   const read = marksRead(); // once for every line and scope below
   const { marks, error: marksError } = read;
@@ -320,10 +355,14 @@ function show(args, tidy) {
     // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
     // and for a repo at HOME), so the mod never resolves scopes itself.
     const toplevel = repoScope(cwd) && rev(cwd, ['--show-toplevel']);
-    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, defs, marks)]));
+    const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, DEFAULTS, marks)]));
     console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));
     return;
   }
+  let settings;
+  try {
+    ({ settings } = readSettings());
+  } catch {}
   try {
     if (settings && tidy) pruneSettings(readSafetyStrict(), settings, read);
   } catch (err) {
@@ -331,11 +370,22 @@ function show(args, tidy) {
   }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
-    const { value, scope } = effective(state, line, scopes, defs, marks);
+    const { value, scope } = effective(state, line, scopes, DEFAULTS, marks);
     console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
-  const set = Object.entries(state.switches).flatMap(([s, v]) => Object.entries(v).map(([l, x]) => `  ${s.padEnd(24)} ${l} ${x}${confirmed(state, s, l, x, marks) ? '' : why}`));
+  const warnings = [];
+  const set = Object.entries(state.switches).flatMap(([s, v]) => {
+    const bad = storedSwitch(state.switches, s, 'push')?.warning;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return (warnings.push(bad), [`  ${s.padEnd(24)} ${JSON.stringify(v)} (every line reads as ask here)`]);
+    return Object.entries(v).map(([l, x]) => {
+      const wrong = storedSwitch(state.switches, s, l)?.warning;
+      if (wrong) warnings.push(wrong);
+      return `  ${s.padEnd(24)} ${l} ${JSON.stringify(x).replace(/^"(.*)"$/, '$1')}${wrong ? ' (not a value: reads as ask)' : confirmed(state, s, l, x, marks) ? '' : why}`;
+    });
+  });
+  for (const w of warnings) console.log(w);
+  if (state.broken) console.log(`${safetyPath()} does not parse or has the wrong shape: its switches are not counted, every line is at its default except push, which asks. Fix or remove the file.`);
   if (marksError && set.length) console.log(`The owner's yes marks cannot be read: ${marksError}. Until that file is fixed, every auto or off switch counts as unconfirmed, so its line is at the next scope or its default; the switches themselves are kept.`);
   console.log(set.length ? `Set by the owner:\n${set.join('\n')}` : 'Nothing set by the owner: every line is at its default.');
   if (state.log.length) {
@@ -421,18 +471,19 @@ function setUnlocked(args, write, key) {
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const read = marksRead(); // once for every lookup below
   const { marks } = read;
-  const from = effective(state, line, [scope, 'global'], defaults(settings), marks).value;
-  if (!unset) next.switches[scope] = { ...next.switches[scope], [line]: value };
+  const from = effective(state, line, [scope, 'global'], DEFAULTS, marks).value;
+  const own = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}); // a broken entry is replaced, not spread
+  if (!unset) next.switches[scope] = { ...own(next.switches[scope]), [line]: value };
   else {
-    const { [line]: _, ...rest } = next.switches[scope];
+    const { [line]: _, ...rest } = own(next.switches[scope]);
     if (Object.keys(rest).length) next.switches[scope] = rest;
     else {
       delete next.switches[scope];
       if (scope.startsWith('domain:')) delete next.domains?.[scope.slice(7)];
     }
   }
-  // The undo goes back to what was in force. When that is already the new value (settings that allow push
-  // make its default auto), it removes this scope's switch: "back to ask" would be stricter than before.
+  // The undo goes back to what was in force. When that is already the new value (push auto with no switch),
+  // it removes this scope's switch: "back to ask" would be stricter than before.
   const back = !unset && from === value ? UNSET : from;
   const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
@@ -477,7 +528,7 @@ function setUnlocked(args, write, key) {
     // Writing, the taken yes is bound to this entry (bindMark above), so this scope passes confirmed()
     // like any other; a preview has no yes yet and shows what it would write.
     const base = prune(settings, state, read).settings; // the diff shows the prose prune() rewrites
-    const after = mirror(base, next, line, write ? { marks: taken ? [...marks, { ...taken, used: true, usedAt: at }] : marks } : { marks, trusted: scope });
+    const after = mirror(base, next, line, write ? { marks: taken ? [...marks, { ...taken, used: true, usedAt: at }] : marks, scope } : { marks, trusted: scope, scope });
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
@@ -485,10 +536,13 @@ function setUnlocked(args, write, key) {
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
-    // A Bash ask rule cannot name a folder, so a narrower push switch drops it for every repo (#404): say so.
+    // A Bash ask rule cannot name a folder (#404). Only a global set removes it; a narrower push that would run
+    // without asking leaves it, so Claude Code still asks there: say which.
     const asks = (s) => Array.isArray(s.permissions?.ask) && s.permissions.ask.includes(PUSH_ASK);
-    if (scope !== 'global' && asks(settings) && !asks(after)) {
-      console.log(`Note: this removes the machine-wide ${PUSH_ASK} ask rule (it cannot be limited to one folder); onscope's own hook still asks before a git push in every repo where push is ask.`);
+    if (line === 'push' && asks(settings) && !asks(after)) {
+      console.log(`Note: this removes the machine-wide ${PUSH_ASK} ask rule; onscope's own hook still asks before a git push in every repo where push is ask.`);
+    } else if (line === 'push' && scope !== 'global' && asks(after) && (unset ? effective(next, line, ['global'], DEFAULTS, marks).value : value) !== 'ask') {
+      console.log(`Note: the machine-wide ${PUSH_ASK} ask rule in ${path} stays (a repo or project switch never changes machine-wide rules, and that rule cannot be limited to one folder), so Claude Code still asks before a git push here too. To stop that, remove the rule or set push auto globally.`);
     }
     if (!write) {
       // A worker never takes a yes (safety-confirm.mjs), so a preview there only sets up a yes that is

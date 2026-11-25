@@ -151,7 +151,7 @@ test('Edit and Write of a switch file are still denied', async ($, on) => {
   expect([...ran]).toEqual([])
 })
 
-// /setup and safety defaults() trust setup-state.json to say which settings entries are onscope's
+// /setup and safety migratePushAsk() trust setup-state.json to say which settings entries are onscope's
 // to remove, so a forged record is guarded like a switch file; a same-named file elsewhere is not.
 test('Edit and Write of /setup\'s record are denied; an unrelated file goes through', async ($, on) => {
   const ran = world(on, { links: { '/work/alias': DATA, [`${DATA}/safety.json`]: '/home/test/dotfiles/safety.json' } })

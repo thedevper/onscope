@@ -139,8 +139,9 @@ export function pushOf(command, cwd = '', re = PUSH) {
   return m ? { branch: m.groups.b, cwd: m[1] ? resolve(at, unquote(m[1])) : at } : undefined;
 }
 // #561: a worker's settings ask before every git push (worker.mjs PUSH_ASKS), since in bypassPermissions the secret
-// scan never asks and the machine-wide Bash(git push *) rule is gone once any narrower push switch is set (#404): a
-// worker's push in a repo whose switch asks ran unasked. So the request reaches here for every push, and a line whose
+// scan never asks and the owner's settings may hold no Bash(git push *) rule (push is auto by default, and mirror()
+// drops it once a narrower push switch is set, #404): a worker's push in a repo whose switch asks ran unasked. So the
+// request reaches here for every push, and a line whose
 // pushes the switch all lets run (push = auto in each one's folder, read as the secret scan reads the line and the
 // switch) is allowed at once, as before. Its allow answers the whole call, so under the owner's confirmed auto every
 // step of the line must be one of the plain shapes a push line takes (cd; git add, commit, push, status, fetch, pull,

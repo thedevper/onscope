@@ -73,11 +73,12 @@ const removeIf = (lock, body) => guarded(lock, () => readOr(lock) === body && (r
 // Per-file lock: <file>.lock holds "<pid> <nonce>". A lock is stale when its holder process is gone,
 // or after 10 minutes (pid reuse, another machine); a stale one is removed under the guard and only
 // if it still holds what was judged stale. Release removes the lock only while it holds our nonce.
-export function withLock(file, fn) {
+// waitMs: how long to wait for a held lock before throwing (default ONSCOPE_LOCK_WAIT_MS, else 5 s).
+export function withLock(file, fn, waitMs = Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000)) {
   const lock = `${file}.lock`;
   mkdirSync(dirname(file), { recursive: true });
   const body = `${process.pid} ${randomUUID()}`;
-  const until = Date.now() + Number(process.env.ONSCOPE_LOCK_WAIT_MS || 5000);
+  const until = Date.now() + waitMs;
   while (!create(lock, body)) {
     const held = readOr(lock);
     const at = mtime(lock);

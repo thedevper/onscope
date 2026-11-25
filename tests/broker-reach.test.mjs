@@ -36,6 +36,8 @@ function setup(approvals = []) {
   writeFileSync(join(data, 'workers.json'), JSON.stringify(reg));
   writeFileSync(join(data, 'broker.json'), JSON.stringify(FAST));
   writeFileSync(join(data, 'approvals.jsonl'), approvals.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  // Push is auto by default since 2026-11-25; these pushes reach the pane, as under "ask me again before push".
+  writeFileSync(join(data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { push: 'ask' } }, log: [] }));
   return { data, queue: join(data, 'queue'), env: { PATH: process.env.PATH, HOME: cfg, CLAUDE_CONFIG_DIR: cfg } };
 }
 const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
@@ -391,15 +393,18 @@ test('a request queued after a plain --watch\'s last pass is not saved as seen: 
 });
 
 // #561: a worker's settings ask before every git push, so the broker gets every push's request. A line whose pushes
-// the push switch all lets run (here push = auto by /setup's owner preset, as on the owner's Mac) is allowed at once;
+// the push switch all lets run (here push = auto) is allowed at once;
 // a push whose switch asks, a git step the secret scan cannot read, and any other mode go to the pane.
 // `switches` the owner set, each confirmed by a taken yes mark as /safety writes it (a confirmed global push auto by
-// default); null leaves push auto to the default alone (the owner preset's, not confirmed).
+// default); null leaves push auto to the default alone (DEFAULTS, not confirmed).
 const OWNER_AUTO = { global: { push: 'auto' } };
 function autoPush(s, switches = OWNER_AUTO) {
   writeFileSync(join(s.data, 'setup-state.json'), JSON.stringify({ version: 1, preset: 'owner' }));
   writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ autoMode: { allow: [PUSH_ALLOW] } }));
-  if (!switches) return s;
+  if (!switches) {
+    rmSync(join(s.data, 'safety.json'), { force: true }); // setup()'s push ask; the default alone
+    return s;
+  }
   let n = 0;
   const log = Object.entries(switches).flatMap(([scope, v]) => Object.entries(v).map(([line, to]) => ({ at: '2026-11-01T10:00:00+07:00', scope, line, from: 'ask', to, by: 'owner yes', request: `0123456789abc${String(n++).padStart(3, '0')}` })));
   writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches, log }));
@@ -674,6 +679,16 @@ test('under the default push auto, a force push, main, a tag, another branch or 
   const g = autoPush(leaseSetup([goMark()]), null);
   assert.equal(await outcome(g, lease(), undefined, LG), 'allow', 'the go');
   assert.deepEqual([recs(g).at(-1).by, recs(g).at(-1).proof], ['master', 'go']);
+});
+// A fresh install: no /setup record, no settings.json, no switch file. Push auto is then the default alone (DEFAULTS in
+// safety.mjs), so the worker's own plain push runs, and a lease push or a push to main still waits for the owner.
+test('on a fresh install with no push switch, a worker\'s plain push of its own branch runs; force-with-lease and :main still queue', async () => {
+  const s = ownSetup(null);
+  rmSync(join(s.data, 'setup-state.json'));
+  rmSync(join(s.env.CLAUDE_CONFIG_DIR, 'settings.json'));
+  assert.equal(await ownOutcome(s, 'git push origin fix/demo'), 'allow');
+  for (const c of ['git push --force-with-lease origin fix/demo', 'git push origin fix/demo:main']) assert.equal(await ownOutcome(s, c), 'queued', c);
+  assert.deepEqual(recs(s).map((r) => r.proof), ['push-auto'], 'only the plain push');
 });
 async function ownOutcome(s, command, cwd = OWN) {
   const b = run([], s.env, JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: s.session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } }));

@@ -1215,6 +1215,20 @@ function scanAny(a) {
   return { found: [...new Set(parts.flatMap((p) => p.found))], sent: sent.found, unscannable: [...new Set(parts.flatMap((p) => p.unscannable))], stale: parts.some((p) => p.stale), tooLarge: parts.some((p) => p.tooLarge) };
 }
 
+// Whether a push's arguments can delete a ref on the remote: -d or --delete (or a prefix git takes, --del; a
+// short option group such as -fd, up to an -o whose value follows), --prune and --mirror (they delete what is
+// gone here), or a refspec with no source (:b, +:b; a lone ':' pushes the matching branches). An argument the
+// shell expands is not read.
+export function deletesRemote(args) {
+  const positional = [];
+  for (const a of args) {
+    if (a.dyn) continue;
+    if (/^--(de(l(e(te?)?)?)?|pru(ne?)?|mi(r(r(or?)?)?)?)$/.test(a.t) || /^-[^-o]*d/.test(a.t)) return true;
+    if (!a.t.startsWith('-')) positional.push(a.t);
+  }
+  return positional.slice(1).some((spec) => /^\+?:./.test(spec));
+}
+
 function main(input) {
   const command = input.tool_input?.command;
   if (typeof command !== 'string') return;
@@ -1226,7 +1240,7 @@ function main(input) {
     settings = JSON.parse(readFileSync(settingsPath(), 'utf8'));
   } catch {}
   const state = readSafety();
-  const defs = defaults(settings); // once per run: it reads /setup's record
+  const defs = defaults(settings); // once per run
   const asks = [];
   const warnings = [];
   const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
@@ -1262,7 +1276,10 @@ function main(input) {
     if (action.kind === 'any') continue;
     const line = effective(state, action.kind, scopes, defs);
     const nativeAsk = action.kind === 'push' && /^git\s+push(\s|$)/.test(action.raw.replace(/^(\w+=\S*\s+)*/, '')) && (settings.permissions?.ask ?? []).includes('Bash(git push *)');
+    if (line.warning && !nativeAsk) asks.push(line.warning);
     if (line.value === 'ask' && !nativeAsk) asks.push(`onscope: git ${action.kind} asks first (${action.kind} = ask ${where(line)}). The owner can say "don't ask about ${action.kind} in this repo" to switch it.`);
+    // Rule 2: deleting a remote branch asks, whatever the push switch says (push auto covers a plain push only).
+    else if (action.kind === 'push' && !nativeAsk && deletesRemote(action.args)) asks.push(`onscope: this git push can delete a branch or tag on the remote, which always asks, also while push = ${line.value} ${where(line)}.`);
   }
   // Owner decision (2026-11-02): bypassPermissions means no prompt from onscope either. What would be
   // asked is shown as a warning instead; other modes ask as before. Except a credential hit, which

@@ -36,6 +36,9 @@ function world({ safety, remote = 'https://github.com/me/shop-demo-api.git' } = 
   };
   return { ...s, hook };
 }
+// Push is auto by default since 2026-11-25; these tests see a gh command taken as a push by the push
+// switch's ask, so they set it as a user who said "ask me again before push".
+const PUSH_ASKS = () => ({ global: { push: 'ask' } });
 const silent = (r, what) => assert.equal(r.stdout, '', `${what}: ${r.stdout}`);
 
 test('the hook entry runs scripts/egress-scan.mjs for Bash, next to the secret scan', () => {
@@ -55,11 +58,13 @@ test('gh repo create --push is a push: committed credentials ask, a clean repo a
   const r = w.hook('gh repo create o/leak --public --source . --push');
   assert.equal(r.decision, 'ask');
   assert.match(r.reason, /credential at \.env:1/);
-  const clean = world({ remote: null });
+  const clean = world({ remote: null, safety: PUSH_ASKS });
   const c = clean.hook('gh repo create o/leak --private --source=. --push');
   assert.equal(c.decision, 'ask');
-  assert.match(c.reason, /push = ask/);
+  assert.match(c.reason, /push = ask in global/);
   assert.doesNotMatch(c.reason, /credential/);
+  // By default push is auto: a clean history passes.
+  silent(world({ remote: null }).hook('gh repo create o/leak --private --source=. --push'), 'push auto by default, clean');
   // Without --push nothing leaves the machine but the name.
   silent(clean.hook('gh repo create o/leak --private --source .'), 'no --push');
 });
@@ -195,7 +200,7 @@ test('a gh body from a quoted here-document or echo is the line\'s own text; a f
 });
 
 test('gh pr create on a branch not on the remote is a push: the commits it sends are scanned, the push switch asks', () => {
-  const w = world();
+  const w = world({ safety: PUSH_ASKS });
   pushed(w);
   git(w.repo, 'switch', '-q', '-c', 'feat/x');
   git(w.repo, 'add', '.env');
@@ -204,7 +209,7 @@ test('gh pr create on a branch not on the remote is a push: the commits it sends
     const r = w.hook(cmd);
     assert.equal(r.decision, 'ask', cmd);
     assert.match(r.reason, /credential at \.env:1/, cmd);
-    assert.match(r.reason, /gh pr create pushes branch feat\/x \(push = ask by default\)/, cmd);
+    assert.match(r.reason, /gh pr create pushes branch feat\/x \(push = ask in global\)/, cmd);
   }
   // In bypassPermissions a credential is a deny, as for gh repo create --push.
   assert.equal(w.hook('gh pr create --fill', { mode: 'bypassPermissions' }).decision, 'deny');
@@ -250,7 +255,7 @@ test('gh pr create on a branch not on the remote is a push: the commits it sends
 });
 
 test('gh pr create where the hook cannot know the branch it pushes is taken as a push', () => {
-  const w = world();
+  const w = world({ safety: PUSH_ASKS });
   pushed(w);
   silent(w.hook('gh pr create --fill'), 'main is on the remote');
   // The repo it runs in is not known: the commits cannot be scanned and the push switch asks.
@@ -595,7 +600,7 @@ registerHooks({ resolve(spec, ctx, next) { const r = next(spec, ctx); process.st
 });
 
 test('gh pr create scans the commits no GitHub remote has, even when a mirror already has them', () => {
-  const w = world();
+  const w = world({ safety: PUSH_ASKS });
   pushed(w);
   git(w.repo, 'switch', '-q', '-c', 'feat/m');
   git(w.repo, 'add', '.env');

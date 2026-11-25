@@ -193,3 +193,151 @@ test('the same tag, an older one, no tags, a missing or bad marketplace say noth
     { tags: ['v0.4.0'], source: './plugins/onscope' }, { tags: ['v0.4.0'], source: { source: 'github', repo: 'o/onscope' } }];
   for (const opts of cases) assert.doesNotMatch(installed(opts).start(), /is installed;/, JSON.stringify(opts));
 });
+
+// Push is auto by default since 2026-11-25: an older /setup default preset left the native push ask rule, which
+// the session start removes once, only when /setup's record says onscope added it.
+const PUSH_ASK = 'Bash(git push *)';
+const CLONE_ASK = 'Bash(git clone -q -- *)';
+const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
+// settings: what settings.json holds (default: the old default preset's rules); added: the record's.
+function oldDefault({ ours = true, extraAsk = [], switches, settings, added } = {}) {
+  const home = tempDir();
+  const cfg = join(home, '.claude');
+  mkdirSync(join(cfg, 'onscope'), { recursive: true });
+  settings ??= { permissions: { defaultMode: 'auto', ask: [PUSH_ASK, CLONE_ASK, ...extraAsk] }, autoMode: { allow: [COMMIT_ALLOW] } };
+  writeFileSync(join(cfg, 'settings.json'), JSON.stringify(settings, null, 2));
+  added ??= { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': ours ? [PUSH_ASK, CLONE_ASK] : [CLONE_ASK] };
+  writeFileSync(join(cfg, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added }, null, 2));
+  if (switches) writeFileSync(join(cfg, 'onscope', 'safety.json'), JSON.stringify({ version: 1, switches, log: [] }));
+  const read = (...p) => JSON.parse(readFileSync(join(cfg, ...p), 'utf8'));
+  const raw = ({ source = 'startup', env = {} } = {}) => run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_PLUGIN_ROOT: ROOT, ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's' }) });
+  const start = (opts) => {
+    const res = raw(opts);
+    check(res);
+    return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+  };
+  return { cfg, raw, start, settings: () => read('settings.json'), record: () => read('onscope', 'setup-state.json') };
+}
+
+test('an older default preset\'s push ask rule is removed at session start, plain push allowed, the record moved, once', () => {
+  const w = oldDefault();
+  const said = w.start();
+  assert.match(said, /removed the Bash\(git push \*\) ask rule/);
+  assert.match(said, /what changed: plain git push now runs without asking/);
+  assert.match(said, /deleting a remote branch still asks\. Undo: the user says "ask me again before push"\./);
+  const s = w.settings();
+  assert.deepEqual(s.permissions.ask, [CLONE_ASK], 'only the push ask rule goes');
+  assert.equal(s.permissions.defaultMode, 'auto');
+  assert.equal(s.autoMode.allow.length, 2);
+  assert.match(s.autoMode.allow[1], /^Plain git push of the current branch/);
+  assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW, s.autoMode.allow[1]], 'permissions.ask': [CLONE_ASK] });
+  assert.equal(w.record().preset, 'default');
+  // A second session changes nothing and says nothing.
+  assert.doesNotMatch(w.start(), /git push/);
+  assert.deepEqual(w.settings(), s);
+});
+
+test('the session start keeps a push ask rule the user had before onscope, or one a global push switch holds', () => {
+  const mine = oldDefault({ ours: false });
+  assert.doesNotMatch(mine.start(), /removed the/);
+  assert.ok(mine.settings().permissions.ask.includes(PUSH_ASK), 'not in the record: the user\'s own');
+  assert.equal(mine.settings().autoMode.allow.length, 1);
+  const asked = oldDefault({ switches: { global: { push: 'ask' } } });
+  assert.doesNotMatch(asked.start(), /removed the/);
+  assert.ok(asked.settings().permissions.ask.includes(PUSH_ASK), 'push = ask globally keeps it');
+  assert.ok(asked.record().added['permissions.ask'].includes(PUSH_ASK));
+});
+
+// Review 2026-11-25: one reader for a stored switch. A wrong global push value, or a global entry that is no
+// object, reads as ask: the rule stays, and the session start says why.
+test('a global push switch that holds no known value keeps the push ask rule at session start, and says why', () => {
+  for (const global of [{ push: 'Ask' }, { push: null }, { push: 'xyz' }, 'ask']) {
+    const w = oldDefault({ switches: { global } });
+    const said = w.start();
+    assert.doesNotMatch(said, /removed the/, JSON.stringify(global));
+    assert.match(said, /safety\.json holds .*, so (it|every line there) reads as ask until it is fixed\./, JSON.stringify(global));
+    assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), JSON.stringify(global));
+  }
+});
+
+test('a safety.json that does not parse leaves the push ask rule and the session still starts', () => {
+  const w = oldDefault();
+  writeFileSync(join(w.cfg, 'onscope', 'safety.json'), '{ not json');
+  assert.doesNotMatch(w.start(), /removed the/);
+  assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), 'a switch it cannot read may be push = ask');
+});
+
+test('the push ask migration waits for a worker or a compacted session to pass: its line would not reach the owner', () => {
+  const w = oldDefault();
+  const before = w.settings();
+  assert.doesNotMatch(w.start({ env: { ONSCOPE_CLAIM: 'demo-worker' } }), /removed the/, 'a worker');
+  assert.doesNotMatch(w.start({ source: 'compact' }), /removed the/, 'a compacted session');
+  assert.deepEqual(w.settings(), before);
+  assert.ok(w.record().added['permissions.ask'].includes(PUSH_ASK));
+  assert.match(w.start({ source: 'resume' }), /removed the/, 'the owner\'s next session does it');
+});
+
+test('the push ask migration starts a new autoMode allow list with $defaults, and never adds the push allow twice', () => {
+  const fresh = oldDefault({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  assert.match(fresh.start(), /removed the/);
+  const allow = fresh.settings().autoMode.allow;
+  assert.equal(allow[0], '$defaults', 'the built-in rules stay');
+  assert.equal(allow.length, 2);
+  const had = oldDefault({ settings: { permissions: { ask: [PUSH_ASK] }, autoMode: { allow: [COMMIT_ALLOW, allow[1]] } } });
+  assert.match(had.start(), /removed the/);
+  assert.deepEqual(had.settings().autoMode.allow, [COMMIT_ALLOW, allow[1]], 'already allowed');
+  assert.deepEqual(had.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] }, 'not ours to remove later');
+});
+
+test('a record that lists the push ask rule settings no longer hold: the record moves, settings stay, nothing is said', () => {
+  const settings = { permissions: { ask: [CLONE_ASK] }, autoMode: { allow: [COMMIT_ALLOW] } };
+  const w = oldDefault({ settings });
+  assert.doesNotMatch(w.start(), /git push|removed the/);
+  assert.deepEqual(w.settings(), settings);
+  assert.deepEqual(w.record().added, { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': [CLONE_ASK] });
+});
+
+test('the push ask migration leaves settings whose autoMode.allow is not a list, and a record naming the rule elsewhere', () => {
+  const odd = { permissions: { ask: [PUSH_ASK] }, autoMode: { allow: 'not a list' } };
+  const w = oldDefault({ settings: odd });
+  assert.doesNotMatch(w.start(), /removed the/);
+  assert.deepEqual(w.settings(), odd);
+  assert.ok(w.record().added['permissions.ask'].includes(PUSH_ASK), 'the record is kept for a later session');
+  const elsewhere = oldDefault({ added: { 'permissions.ask': [CLONE_ASK], 'permissions.allow': [PUSH_ASK] } });
+  assert.doesNotMatch(elsewhere.start(), /removed the/, 'only a permissions.ask entry is the old preset\'s');
+  assert.ok(elsewhere.settings().permissions.ask.includes(PUSH_ASK));
+});
+
+test('the push ask migration reads the record again under its locks: /setup run meanwhile wins', () => {
+  const w = oldDefault();
+  const rerun = JSON.stringify({ version: 1, preset: 'default', original: 'none', added: { 'permissions.ask': [CLONE_ASK] } });
+  // Reads: the hook's text check, the first look, the look under the locks; it changes after the first look.
+  const res = w.raw({ env: { NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'change-state-after-reads.mjs')}`, CHANGE_STATE_AFTER: '2', CHANGE_STATE_TO: rerun } });
+  check(res);
+  assert.doesNotMatch(res.stdout, /removed the/);
+  assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), 'the rule is /setup\'s now');
+});
+
+test('a session whose record does not hold the push ask rule never loads safety.mjs for it', () => {
+  const preload = { NODE_OPTIONS: `--import=${join(ROOT, 'tests', 'fixtures', 'log-safety-load.mjs')}` };
+  const none = oldDefault({ ours: false });
+  const res = none.raw({ env: preload });
+  check(res);
+  assert.doesNotMatch(res.stderr, /safety\.mjs loaded/);
+  const ours = oldDefault();
+  assert.match(ours.raw({ env: preload }).stderr, /safety\.mjs loaded/, 'the probe sees a load');
+});
+
+test('a held safety.json lock delays the push ask migration to a later session, never the rules', () => {
+  const w = oldDefault();
+  const lock = join(w.cfg, 'onscope', 'safety.json.lock');
+  writeFileSync(lock, `${process.pid} held-by-the-test`);
+  const t0 = Date.now();
+  // A long general lock wait: the migration's own short wait must still apply.
+  const ctx = w.start({ env: { ONSCOPE_LOCK_WAIT_MS: '60000' } });
+  assert.ok(Date.now() - t0 < 20_000, `the hook waited ${Date.now() - t0} ms`);
+  assert.doesNotMatch(ctx, /removed the/);
+  assert.ok(w.settings().permissions.ask.includes(PUSH_ASK));
+  rmSync(lock);
+  assert.match(w.start(), /removed the/, 'the next session start does it');
+});

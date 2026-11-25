@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { readJson, readStdin, writeJsonAtomic } from './lib/io.mjs';
-import { configDir, dataDir, pluginRoot, real } from './lib/paths.mjs';
+import { configDir, dataDir, pluginRoot, real, setupStatePath } from './lib/paths.mjs';
 import { hasCredential } from './lib/redact.mjs';
 import * as S from '../skills/map/scripts/store.mjs';
 
@@ -149,6 +149,15 @@ let context = `onscope rules for this session. The user's own CLAUDE.md and mess
 try {
   const memory = resume(input);
   if (memory) context += `\n\n${memory}`;
+} catch {}
+// Push is auto by default since 2026-11-25: an older /setup's machine-wide push ask rule goes (safety.mjs
+// migratePushAsk). The record is read as text first, so every other session loads nothing more for it. Not in a
+// worker (ONSCOPE_CLAIM) or a compacted session: its once-only line would never reach the owner there.
+try {
+  if (input.source !== 'compact' && !process.env.ONSCOPE_CLAIM && readFileSync(setupStatePath(), 'utf8').includes('"Bash(git push *)"')) {
+    const line = (await import('./safety.mjs')).migratePushAsk();
+    if (line) context += `\n\n${line}`;
+  }
 } catch {}
 // After the memory part, so a slow remote never eats its deadline. Once per session: a resumed or compacted session
 // already saw it; a worker (ONSCOPE_CLAIM) leaves it to its master.

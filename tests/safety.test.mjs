@@ -116,9 +116,9 @@ test('preview (and set without --yes) shows the change and the settings diff and
   const { safetyFile, settingsFile, safetyCli } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
   const before = readFileSync(settingsFile, 'utf8');
   for (const cmd of ['preview', 'set']) {
-    const res = safetyCli(cmd, 'push', 'auto', '--scope', 'global');
+    const res = safetyCli(cmd, 'push', 'off', '--scope', 'global');
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /global: push ask → auto/);
+    assert.match(res.stdout, /global: push auto → off/);
     assert.match(res.stdout, /- +"Bash\(git push \*\)"/);
     assert.match(res.stdout, /Nothing written/);
   }
@@ -127,14 +127,15 @@ test('preview (and set without --yes) shows the change and the settings diff and
 });
 
 test('the owner flow stores the switch, logs the confirmed request by its id, and prints a quoted absolute undo line', () => {
-  const { repo, key, safetyFile, owner } = sandbox();
-  const res = owner( 'push', 'auto', '--scope', 'repo', '--cwd', repo);
+  const { repo, key, env, safetyFile, owner } = sandbox();
+  assert.equal(run('scripts/safety.mjs', { args: ['set', 'push', 'ask', '--yes'], env }).code, 0, 'push asks globally first');
+  const res = owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   const s = load(safetyFile);
   assert.equal(s.version, 1);
   assert.equal(s.switches[key].push, 'auto');
-  assert.equal(s.log.length, 1);
-  const [entry] = s.log;
+  assert.equal(s.log.length, 2);
+  const entry = s.log[1];
   assert.deepEqual([entry.scope, entry.line, entry.from, entry.to, entry.by], [key, 'push', 'ask', 'auto', 'owner yes']);
   assert.match(entry.request, /^[0-9a-f]{16}$/);
   assert.match(entry.at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/);
@@ -159,11 +160,11 @@ test('the printed undo line is one shell command whose words are exactly the val
   mkdirSync(repo, { recursive: true });
   gitq('init', '-q', repo);
   const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
-  const res = ownerSet(env, 'push', 'auto', '--scope', `repo:${repo}`);
+  const res = ownerSet(env, 'push', 'off', '--scope', `repo:${repo}`);
   assert.equal(res.code, 0, res.stderr);
   const line = /\((node '.*--yes)\)\.$/m.exec(res.stdout)[1];
   const words = spawnSync('sh', ['-c', `printf '%s\\n' ${line.slice(5)}`], { cwd: home, encoding: 'utf8' }).stdout.trim().split('\n');
-  assert.deepEqual(words, [join(ROOT, 'scripts', 'safety.mjs'), 'set', 'push', 'ask', '--scope', `repo:${realpathSync(repo)}/.git`, '--yes']);
+  assert.deepEqual(words, [join(ROOT, 'scripts', 'safety.mjs'), 'set', 'push', 'auto', '--scope', `repo:${realpathSync(repo)}/.git`, '--yes']);
   assert.equal(existsSync(join(home, 'pwned')), false);
 });
 
@@ -177,7 +178,7 @@ test('repo scopes are keyed by the real git common dir: worktrees share it, a sa
   gitq('init', '-q', clone);
   assert.equal(owner('push', 'auto', '--scope', `repo:${repo}`).code, 0);
   assert.match(safetyCli('show', '--cwd', wt).stdout, new RegExp(`push +auto +\\(${esc(key)}\\)`));
-  assert.match(safetyCli('show', '--cwd', clone).stdout, /push +ask +\(default\)/);
+  assert.match(safetyCli('show', '--cwd', clone).stdout, /push +auto +\(default\)/);
 });
 
 test('a dotfiles repo at HOME gives no repo scope to the folders under it', () => {
@@ -186,7 +187,7 @@ test('a dotfiles repo at HOME gives no repo scope to the folders under it', () =
   const proj = join(home, 'notes');
   mkdirSync(proj);
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { [`repo:${realpathSync(home)}/.git`]: { push: 'auto' } }, log: [] }));
-  assert.match(safetyCli('show', '--cwd', proj).stdout, /push +ask +\(default\)/);
+  assert.match(safetyCli('show', '--cwd', proj).stdout, /push +auto +\(default\)/);
   const res = safetyCli('set', 'push', 'off', '--scope', 'repo', '--cwd', proj, '--yes');
   assert.equal(res.code, 1);
   assert.match(res.stderr, /home folder/);
@@ -277,30 +278,52 @@ test('every change is logged, and an unchanged value is not a change', () => {
   assert.deepEqual(load(safetyFile).log.map((e) => `${e.from}>${e.to}`), ['ask>off', 'off>ask']);
 });
 
-test('defaults: commit auto, push ask; push auto when /setup wrote the owner preset', () => {
-  const { home, safetyCli } = sandbox();
-  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(default\)/);
-  const setupEnv = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
-  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env: setupEnv }).code, 0);
-  const res = safetyCli('show', '--cwd', home);
-  assert.match(res.stdout, /push +auto +\(default\)/);
-  assert.match(res.stdout, /commit +auto +\(default\)/);
+test('defaults: commit auto, push auto, sandbox off, the rest ask: with no /setup, after either preset, and whatever its record says', () => {
+  // Owner, 2026-11-25: push is auto by default for every user, not only the owner preset.
+  const { home, env, safetyCli } = sandbox();
+  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
+  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask', sandbox: 'off' };
+  const lines = () => Object.fromEntries(Object.entries(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).lines).map(([l, v]) => [l, v.scope === 'default' && v.value]));
+  assert.deepEqual(lines(), want, 'no /setup');
+  for (const preset of ['default', 'owner']) {
+    assert.equal(run('scripts/setup.mjs', { args: ['--preset', preset, '--yes'], env }).code, 0);
+    assert.deepEqual(lines(), want, preset);
+  }
+  writeFileSync(record, JSON.stringify({ version: 1, preset: 'everything', original: 'backup', added: {} }));
+  assert.deepEqual(lines(), want, 'a record naming an unknown preset');
+  writeFileSync(record, '{not json');
+  assert.deepEqual(lines(), want, 'a record that does not parse');
+  // "ask me again before push" still sets push ask, and it needs no yes.
+  assert.equal(safetyCli('set', 'push', 'ask', '--yes').code, 0);
+  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(global\)/);
 });
 
-test('the mirror: a repo push auto drops the global ask rule and names the repo path in auto-mode prose', () => {
+// Review 2026-11-25: only a global push set changes the machine-wide push rules; a repo or project push auto
+// dropped the user's own Bash(git push *) ask rule, or allowed push for every folder.
+test('the mirror: a repo or project push auto keeps the machine-wide ask rule, adds no push allow, and names its folder in auto-mode prose', () => {
   const { repo, settingsFile, owner } = sandbox({ settings: { model: 'opus', permissions: { ask: [PUSH_ASK, 'Bash(make deploy *)'] } } });
   const res = owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
   assert.equal(res.code, 0, res.stderr);
   const s = load(settingsFile);
   assert.equal(s.model, 'opus');
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)']);
+  assert.deepEqual(s.permissions.ask, [PUSH_ASK, 'Bash(make deploy *)']);
   assert.equal(s.autoMode.allow[0], '$defaults');
+  assert.ok(!s.autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(s.autoMode.allow));
   assert.ok(s.autoMode.allow.includes(`onscope switch: push in the repository at ${realpathSync(repo)}: plain git push of the current branch runs without asking (never force push); the owner said so.`), JSON.stringify(s.autoMode.allow));
+  for (const args of [['--scope', 'repo', '--cwd'], ['--scope', 'domain:shop-demo']]) {
+    const none = sandbox();
+    assert.equal(none.owner('push', 'auto', ...args, ...(args.length === 3 ? [none.repo] : [])).code, 0);
+    const after = load(none.settingsFile);
+    assert.ok(!(after.autoMode?.allow ?? []).includes(PUSH_ALLOW), `${args[1]}: ${JSON.stringify(after.autoMode)}`);
+    assert.ok((after.autoMode?.allow ?? []).some((r) => r.startsWith('onscope switch: push in ')), args[1]);
+  }
 });
 
-test('the mirror: global push ask keeps the ask rule; switching back removes the repo prose', () => {
+test('the mirror: global push ask keeps the ask rule, a repo switch leaves it; switching back removes the repo prose', () => {
   const { repo, settingsFile, safetyCli, owner } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  assert.equal(safetyCli('set', 'push', 'ask', '--yes').code, 0);
   owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
+  assert.deepEqual(load(settingsFile).permissions.ask, [PUSH_ASK], 'a narrower auto leaves the machine-wide ask rule');
   safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes');
   const s = load(settingsFile);
   assert.deepEqual(s.permissions.ask, [PUSH_ASK]);
@@ -330,113 +353,51 @@ test('the mirror: global production auto removes the production soft_deny line /
 
 test('the mirror: an unconfirmed or hand-written switch never becomes an auto-mode allow rule', () => {
   // Settings as /setup writes them, then a safety.json edited by hand: a repo push auto whose log line has
-  // no owner-yes mark, and a global push auto and a project production off with no log line at all.
+  // no owner-yes mark, and a global production auto and a project production off with no log line at all.
   // show ignores all three.
   const { repo, key, env, safetyFile, settingsFile, safetyCli, owner } = sandbox();
   assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
   const [unmarked] = confirmedLog({ [key]: { push: 'auto' } }); // its mark is never written
   const folders = [realpathSync(repo)];
-  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' }, [key]: { push: 'auto' }, 'domain:shop-demo': { production: 'off' } }, domains: { 'shop-demo': folders }, log: [unmarked] }));
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { production: 'auto' }, [key]: { push: 'auto' }, 'domain:shop-demo': { production: 'off' } }, domains: { 'shop-demo': folders }, log: [unmarked] }));
   assert.equal(safetyCli('show', '--cwd', repo).stdout.match(/ignored: the owner did not confirm it/g)?.length, 3);
   const prose = () => (load(settingsFile).autoMode?.allow ?? []).filter((r) => r.startsWith('onscope switch:'));
   // The owner confirms push auto for the project: that switch is mirrored, the hand-written repo one is not.
   assert.equal(owner('push', 'auto', '--scope', 'domain:shop-demo').code, 0);
-  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), 'the hand-written global push auto must not add the push allow rule');
+  assert.ok(load(settingsFile).autoMode.soft_deny.some((r) => /production/.test(r)), 'the hand-written global production auto must not drop the production line');
   assert.deepEqual(prose(), [`onscope switch: push in project shop-demo (folders ${folders[0]}): plain git push of the current branch runs without asking (never force push); the owner said so.`]);
-  // A set on the production line must not turn the hand-written production off into FULL CONTROL prose.
+  // A set on the production line must not turn the hand-written production switches into FULL CONTROL prose.
   assert.equal(safetyCli('set', 'production', 'ask', '--scope', 'global', '--yes').code, 0);
   assert.ok(!prose().some((r) => /FULL CONTROL/.test(r)), JSON.stringify(prose()));
   assert.ok(load(settingsFile).autoMode.soft_deny.some((r) => /production/.test(r)));
 });
 
-test('an unconfirmed global switch falls back to the /setup preset, so a stale push allow rule is removed', () => {
-  // /setup's default preset, then the push allow rule an earlier mirror wrote for a hand-written global
-  // push auto, which is still in safety.json but unconfirmed.
+test('an unconfirmed global switch falls back to the default: a hand-written global push off keeps the push allow rule', () => {
+  // /setup's default preset, then a hand-written global push off, unconfirmed: a narrower set mirrors the
+  // default push auto, not the switch.
   const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox();
   assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
-  const s = load(settingsFile);
-  s.autoMode.allow.push(PUSH_ALLOW);
-  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
-  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'auto' } }, log: [] }));
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(default\)/);
-  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
-  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
-  assert.ok(load(settingsFile).permissions.ask.includes(PUSH_ASK));
-  // With /setup's owner preset (it adds the rule and records it) the same set keeps the push allow rule.
-  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: {}, log: [] }));
-  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
+  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW));
+  writeFileSync(safetyFile, JSON.stringify({ version: 1, switches: { global: { push: 'off' } }, log: [] }));
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default\)/);
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
   assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(repo:/);
   assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
+  assert.ok(!(load(settingsFile).permissions.ask ?? []).includes(PUSH_ASK), 'the repo ask is the git hook\'s, not a machine-wide rule');
 });
 
-test('a /setup record that names the push allow rule is not enough on its own: settings must still hold it', () => {
-  // The record is a file no guard protects; an edit to it alone must not make push auto or write the rule.
-  const { repo, env, settingsFile, safetyCli } = sandbox();
-  assert.equal(run('scripts/setup.mjs', { args: ['--yes'], env }).code, 0);
-  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const r = load(record);
-  r.added['autoMode.allow'].push(PUSH_ALLOW);
-  writeFileSync(record, JSON.stringify(r));
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +ask +\(default\)/);
+// Review 2026-11-25: with push auto by default, a tightening repo push ask re-mirrored the global fallback,
+// dropping the user's own machine-wide push ask rule and allowing push everywhere, with no yes.
+test('a narrower push ask with no global switch keeps the user\'s own push ask rule and adds no push allow', () => {
+  const { repo, settingsFile, safetyCli } = sandbox();
+  writeFileSync(settingsFile, JSON.stringify({ permissions: { ask: [PUSH_ASK] } }, null, 2));
   assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
-  assert.ok(!load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
-});
-
-test('a push allow rule already in settings when /setup --preset owner ran counts as the preset\'s', () => {
-  // The rule was there first, so /setup does not list it as added; the preset name in the record says it is wanted.
-  const { home, repo, env, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
-  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /push +auto +\(default\)/);
-  // The next push set keeps the rule, since the fallback is the preset's push auto.
-  assert.equal(safetyCli('set', 'push', 'ask', '--scope', 'repo', '--cwd', repo, '--yes').code, 0);
-  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW), JSON.stringify(load(settingsFile).autoMode.allow));
-  // The preset name alone is not enough either: with the rule gone from settings, push asks.
   const s = load(settingsFile);
-  s.autoMode.allow = s.autoMode.allow.filter((r) => r !== PUSH_ALLOW);
-  writeFileSync(settingsFile, JSON.stringify(s, null, 2));
-  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(default\)/);
-});
-test('a /setup record older than the preset name keeps the added list as its test for push', () => {
-  const { home, env, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
-  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const write = (added) => {
-    mkdirSync(join(env.CLAUDE_CONFIG_DIR, 'onscope'), { recursive: true });
-    writeFileSync(record, JSON.stringify({ version: 1, original: 'backup', added }));
-  };
-  write({ 'autoMode.allow': [PUSH_ALLOW] });
-  let res = safetyCli('show', '--cwd', home).stdout;
-  assert.match(res, /push +auto +\(default\)/);
-  assert.match(res, /commit +auto +\(default\)/);
-  // The rule was there before /setup (not added): push asks, as before the preset name.
-  write({});
-  assert.match(safetyCli('show', '--cwd', home).stdout, /push +ask +\(default\)/);
-  // A record naming a preset onscope does not know gives push ask, also with the rule listed as added.
-  writeFileSync(record, JSON.stringify({ version: 1, preset: 'everything', original: 'backup', added: { 'autoMode.allow': [PUSH_ALLOW] } }));
-  res = safetyCli('show', '--cwd', home).stdout;
-  assert.match(res, /push +ask +\(default\)/);
-  assert.match(res, /commit +auto +\(default\)/);
-  assert.ok(load(settingsFile).autoMode.allow.includes(PUSH_ALLOW));
+  assert.deepEqual(s.permissions.ask, [PUSH_ASK]);
+  assert.ok(!(s.autoMode?.allow ?? []).includes(PUSH_ALLOW), JSON.stringify(s.autoMode));
 });
 
-test('a /setup record that cannot be read counts as none: push asks, also under the owner preset', (t) => {
-  const { home, env, safetyCli } = sandbox();
-  assert.equal(run('scripts/setup.mjs', { args: ['--preset', 'owner', '--yes'], env }).code, 0);
-  const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  assert.equal(load(record).preset, 'owner');
-  assert.match(safetyCli('show', '--cwd', home).stdout, /push +auto +\(default\)/);
-  chmodSync(record, 0o000);
-  try {
-    if (process.getuid?.() === 0) return t.skip('root ignores modes');
-    const res = safetyCli('show', '--cwd', home);
-    assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /push +ask +\(default\)/);
-  } finally {
-    chmodSync(record, 0o644);
-  }
-});
-
-test('an unconfirmed global switch falls back to the /setup preset for every line: commit and production as before, and the owner preset keeps a push allow rule the user had first', () => {
+test('an unconfirmed global switch falls back to the default for every line: commit and production as before, and push auto keeps a push allow rule the user had first', () => {
   // The owner preset over settings that already held the push allow rule, then hand-written global switches
   // for every line /setup writes rules for. A set on each line mirrors the preset's value, not the switch.
   const { repo, env, safetyFile, settingsFile, safetyCli } = sandbox({ settings: { autoMode: { allow: ['$defaults', PUSH_ALLOW] } } });
@@ -486,10 +447,10 @@ test('a loosening entry counts only with the owner-yes mark for its request; a l
   const line = { at: '2026-11-01T10:00:00+07:00', scope: key, line: 'push', from: 'ask', to: 'auto', by: 'owner yes', request: '0123456789abcdef' };
   const mark = JSON.parse(marksFor([line])).marks[0];
   const cases = [
-    [{ global: { push: 'auto' } }, [], [], /push +ask +\(default\)/],
-    [{ [key]: { push: 'auto' } }, [line], [], /push +ask +\(default\)/],
-    [{ [key]: { push: 'auto' } }, [line], [{ ...mark, request: 'fedcba9876543210' }], /push +ask +\(default\)/],
-    [{ [key]: { push: 'off' } }, [{ ...line, to: 'off' }], [mark], /push +ask +\(default\)/],
+    [{ global: { push: 'auto' } }, [], [], /push +auto +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [line], [], /push +auto +\(default\)/],
+    [{ [key]: { push: 'auto' } }, [line], [{ ...mark, request: 'fedcba9876543210' }], /push +auto +\(default\)/],
+    [{ [key]: { push: 'off' } }, [{ ...line, to: 'off' }], [mark], /push +auto +\(default\)/],
     [{ [key]: { push: 'auto' } }, [line], [mark], /push +auto +\(repo:/],
     [{ global: { commit: 'ask' } }, [], [], /commit +ask +\(global\)/],
   ];
@@ -974,19 +935,19 @@ test('preview still shows the change and the undo line when settings.json cannot
   const { settingsFile, safetyFile, safetyCli } = sandbox({ settings: { model: 'opus' } });
   chmodSync(settingsFile, 0o000);
   try {
-    const res = safetyCli('preview', 'push', 'auto', '--scope', 'global');
+    const res = safetyCli('preview', 'push', 'off', '--scope', 'global');
     assert.equal(res.code, 0, res.stderr);
-    assert.match(res.stdout, /global: push ask → auto/);
+    assert.match(res.stdout, /global: push auto → off/);
     assert.match(res.stdout, /settings diff could not be shown/);
-    assert.match(res.stdout, /Undo .*set push back to ask/);
-    assert.equal(safetyCli('set', 'push', 'auto', '--scope', 'global', '--yes').code, 1, 'set still refuses to write blind');
+    assert.match(res.stdout, /Undo .*set push back to auto/);
+    assert.equal(safetyCli('set', 'push', 'off', '--scope', 'global', '--yes').code, 1, 'set still refuses to write blind');
     assert.equal(existsSync(safetyFile), false);
   } finally {
     chmodSync(settingsFile, 0o600);
   }
 });
 
-// 2026-11-06: settings that already allow push (the owner preset) made the effective value auto, so the
+// 2026-11-06: with push auto in force (the default since 2026-11-25) the
 // preview of push auto said to set it "back to auto", which undoes nothing; "back to ask" instead would be
 // stricter than before. The undo removes this scope's switch.
 test('when the value set is already in force, the undo removes this scope\'s switch, and following it restores the state before', () => {
@@ -999,7 +960,7 @@ test('when the value set is already in force, the undo removes this scope\'s swi
   const set = owner('push', 'auto', '--scope', 'repo', '--cwd', repo);
   assert.equal(set.code, 0, set.stderr);
   assert.match(set.stdout, /Written\. Undo: say "remove the push switch for /);
-  // The undo: the line falls back to auto (the owner preset), so removing the switch is a loosening and
+  // The undo: the line falls back to auto (the default), so removing the switch is a loosening and
   // needs the owner's yes like any other.
   assert.equal(safetyCli('set', 'push', 'unset', '--scope', key, '--yes').code, 2, 'no yes: refused');
   assert.equal(load(safetyFile).switches[key].push, 'auto');
@@ -1045,8 +1006,8 @@ test('removing a switch always needs the owner\'s yes, keeps the other lines and
 
 test('the undo line still goes back to the value in force when it differs from the new one', () => {
   const { env } = sandbox();
-  const res = arm(env, ['push', 'auto', '--scope', 'global'], 'test-session-undo-back');
-  assert.match(res.stdout, /Undo after applying: say "set push back to ask for global" \(node .* set 'push' 'ask' --scope 'global' --yes\)/);
+  const res = arm(env, ['push', 'off', '--scope', 'global'], 'test-session-undo-back');
+  assert.match(res.stdout, /Undo after applying: say "set push back to auto for global" \(node .* set 'push' 'auto' --scope 'global' --yes\)/);
 });
 
 test('show lists the history', () => {
@@ -1144,18 +1105,18 @@ test('the marks file is written under a lock: a held lock stops a yes from being
 
 test('a preview nothing can confirm hands out no set --yes command, and the armed readable path still does', () => {
   const { env, safetyCli } = sandbox();
-  const args = ['push', 'auto', '--scope', 'global'];
+  const args = ['push', 'off', '--scope', 'global'];
   const bare = safetyCli('preview', ...args); // no hook saw it: not run inside a Claude Code session
   assert.equal(bare.code, 0, bare.stderr);
-  assert.match(bare.stdout, /global: push ask → auto/);
+  assert.match(bare.stdout, /global: push auto → off/);
   assert.match(bare.stdout, /Nothing written/);
-  assert.match(bare.stdout, /Undo .*set push back to ask/);
+  assert.match(bare.stdout, /Undo .*set push back to auto/);
   assert.match(lastLine(bare.stdout), /^cannot apply: nothing can record a yes from this session \(it is not a Claude Code session, or its sandbox hides the onscope data folder\)$/);
   assert.doesNotMatch(bare.stdout.slice(bare.stdout.indexOf('Nothing written')), /--yes|safety\.mjs/);
   const armed = arm(env, args, 'test-session-armed');
   assert.equal(armed.code, 0, armed.stderr);
-  assert.match(armed.stdout, /confirm push auto global \(request [0-9a-f]{16}\)/);
-  assert.match(armed.stdout, /Apply it with: node .* set 'push' 'auto' --scope 'global' --yes/);
+  assert.match(armed.stdout, /confirm push off global \(request [0-9a-f]{16}\)/);
+  assert.match(armed.stdout, /Apply it with: node .* set 'push' 'off' --scope 'global' --yes/);
 });
 
 test('a preview from someone other than the owner ends in the fixed cannot apply line, on one line; a bad call stays an error', () => {
@@ -1176,16 +1137,16 @@ test('a preview whose request cannot be recorded still gives the undo wording, a
   const { env, home } = sandbox();
   if (userInfo().uid === 0) return;
   const data = join(home, 'config', 'onscope');
-  const args = ['push', 'auto', '--scope', 'global'];
+  const args = ['push', 'off', '--scope', 'global'];
   hookSees(env, 'test-session-readonly', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
   chmodSync(data, 0o555); // readable, but the request cannot be written (EPERM/EACCES in a sandbox)
   try {
     const res = node('safety.mjs', env, ['preview', ...args]);
     assert.equal(res.code, 2, res.stderr);
     const out = res.stdout + res.stderr;
-    assert.match(out, /global: push ask → auto/);
+    assert.match(out, /global: push auto → off/);
     assert.match(res.stderr, /Nothing was written and nothing was proposed/);
-    assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
+    assert.match(res.stderr, /Undo after applying: say "set push back to auto for global"/);
     assert.match(lastLine(res.stderr), /^cannot apply: the owner's yes cannot be recorded from this session \(E(ACCES|PERM)\)$/);
     assert.doesNotMatch(out, /--yes|confirm push|safety\.mjs/);
   } finally {
@@ -1196,13 +1157,13 @@ test('a preview whose request cannot be recorded still gives the undo wording, a
 test('a preview held up by the pending lock says to run it again, keeps the undo wording, and never says it cannot be applied', () => {
   const { env, home } = sandbox();
   const data = join(home, 'config', 'onscope');
-  const args = ['push', 'auto', '--scope', 'global'];
+  const args = ['push', 'off', '--scope', 'global'];
   hookSees(env, 'test-session-locked-pending', `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'preview', ...args])}`);
   writeFileSync(join(data, 'safety.pending.json.lock'), `${process.pid} held-by-the-test`);
   const res = node('safety.mjs', { ...env, ONSCOPE_LOCK_WAIT_MS: '300' }, ['preview', ...args]);
   assert.equal(res.code, 2, res.stderr);
   assert.match(res.stderr, /^onscope safety: .*locked by another session; try again\. Nothing was written and nothing was proposed\./);
-  assert.match(res.stderr, /Undo after applying: say "set push back to ask for global"/);
+  assert.match(res.stderr, /Undo after applying: say "set push back to auto for global"/);
   assert.equal(lastLine(res.stderr), 'busy: run the preview again');
   assert.doesNotMatch(res.stderr, /cannot apply/);
   assert.doesNotMatch(res.stdout + res.stderr, /--yes|confirm push|safety\.mjs/);
@@ -1243,7 +1204,7 @@ test('an unused mark plus a hand-appended log entry does not confirm a switch', 
   writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: [entry] }));
   writeFileSync(marksFile, JSON.stringify({ marks: [{ at: entry.at, scope: entry.scope, line: entry.line, to: entry.to, request: entry.request, session: 's' }] })); // never used
   const show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
-  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' });
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: 'default' });
 });
 
 test('a used mark cannot be replayed: not by a later copy of its log entry, and not by an entry older than the mark', () => {
@@ -1256,13 +1217,32 @@ test('a used mark cannot be replayed: not by a later copy of its log entry, and 
   // Replay: the same request appended again after the owner set the line back to ask.
   writeFileSync(safetyFile, JSON.stringify({ ...s, switches: { [key]: { push: 'auto' } }, log: [...s.log, { ...first, at: '2099-01-01T00:00:00+00:00' }] }));
   let show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
-  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' }, 'a request counts for its first entry only');
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: 'default' }, 'a request counts for its first entry only');
   // Backdated: a first entry that predates the mark it claims.
   s = load(safetyFile);
   writeFileSync(safetyFile, JSON.stringify({ ...s, log: [{ ...first, at: '2020-01-01T00:00:00+00:00' }] }));
   show = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
-  assert.deepEqual(show.lines.push, { value: 'ask', scope: 'default' }, 'an entry earlier than the mark does not count');
+  assert.deepEqual(show.lines.push, { value: 'auto', scope: 'default' }, 'an entry earlier than the mark does not count');
   assert.ok(load(marksFile).marks.some((m) => m.used));
+});
+
+// Review 2026-11-25: a stored value that is not ask, auto or off read as no switch, so push ran at the default auto.
+test('a stored switch value that is not ask, auto or off reads as ask, with a one-line warning; set replaces a broken scope entry', () => {
+  const { repo, safetyFile, safetyCli } = sandbox();
+  mkdirSync(join(safetyFile, '..'), { recursive: true });
+  for (const switches of [{ global: { push: 'Ask' } }, { global: { push: 'always' } }, { global: { push: null } }, { global: { push: 'xyz' } }, { global: 'ask' }]) {
+    writeFileSync(safetyFile, JSON.stringify({ version: 1, switches, log: [] }));
+    const push = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push;
+    assert.equal(push.value, 'ask', JSON.stringify(switches));
+    assert.equal(push.scope, 'global');
+    assert.match(push.warning, /^onscope: .* in safety\.json holds .*, so (it|every line there) reads as ask until it is fixed\.$/);
+    const shown = safetyCli('show', '--cwd', repo);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.match(shown.stdout, /^ {2}push +ask +\(global\)$/m, JSON.stringify(switches));
+    assert.ok(shown.stdout.split('\n').includes(push.warning), shown.stdout);
+  }
+  assert.equal(safetyCli('set', 'push', 'ask', '--yes').code, 0);
+  assert.deepEqual(load(safetyFile).switches.global, { push: 'ask' }, 'replaced, not spread into letters');
 });
 
 test('set refuses to overwrite a safety.json that does not parse or has the wrong shape; show still reads it as empty', () => {
@@ -1279,7 +1259,13 @@ test('set refuses to overwrite a safety.json that does not parse or has the wron
       else assert.doesNotMatch(res.stderr, /cannot apply/, 'set keeps its own refusal');
     }
     assert.equal(readFileSync(safetyFile, 'utf8'), broken, 'the file is left as it was');
-    assert.equal(safetyCli('show', '--cwd', repo).code, 0, 'show reads it as empty');
+    const shown = safetyCli('show', '--cwd', repo);
+    assert.equal(shown.code, 0, 'show reads it as empty');
+    assert.match(shown.stdout, /does not parse or has the wrong shape: its switches are not counted, every line is at its default except push, which asks\. Fix or remove the file\.$/m);
+    // Push defaults to auto, so a broken file reads push as ask: a push ask it held must not stop asking.
+    const lines = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines;
+    assert.deepEqual(lines.push, { value: 'ask', scope: 'safety.json (it does not parse)' });
+    assert.deepEqual(lines.commit, { value: 'auto', scope: 'default' }, 'the other lines stay at their default');
   }
   assert.equal(readFileSync(settingsFile, 'utf8'), settingsBefore);
 });
@@ -1545,7 +1531,7 @@ test('a copy of the entry one second after usedAt is ignored: only the exact ent
   const later = `${new Date(Date.parse(entry.at) + 1000 + offset * 60000).toISOString().slice(0, 19)}${m[2]}${m[3]}:${m[4]}`;
   assert.notEqual(later, entry.at);
   writeFileSync(safetyFile, JSON.stringify({ ...s, log: [{ ...entry, at: later }] })); // the real entry removed, a copy one second later
-  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'ask', scope: 'default' });
+  assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: 'default' });
   writeFileSync(safetyFile, JSON.stringify(s)); // the real entry back
   assert.deepEqual(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.push, { value: 'auto', scope: key });
 });
@@ -1815,16 +1801,25 @@ test('a preview the hook did not see as one plain command, in a Claude Code sess
   }
 });
 
-// #404: a repo-scoped push auto drops the machine-wide Bash(git push *) ask rule; the preview says so in one line.
-test('a narrower push switch that removes the machine-wide git push ask rule says so; a global one does not', () => {
-  const NOTE = /^Note: this removes the machine-wide Bash\(git push \*\) ask rule/m;
-  const { repo, safetyCli } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
-  const narrow = safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', repo);
-  assert.equal(narrow.code, 0, narrow.stderr);
-  assert.match(narrow.stdout, NOTE);
+// #404: a Bash(git push *) ask rule cannot be limited to one folder. Only a global set removes it, and says so;
+// a narrower push that would run without asking leaves it, and says Claude Code still asks there.
+test('the push Note is true on every path: a global set that removes the ask rule, a narrower auto or off that leaves it', () => {
+  const REMOVES = /^Note: this removes the machine-wide Bash\(git push \*\) ask rule/m;
+  const STAYS = /^Note: the machine-wide Bash\(git push \*\) ask rule in .* stays .*, so Claude Code still asks before a git push here too\./m;
+  const { repo, settingsFile, safetyCli } = sandbox({ settings: { permissions: { ask: [PUSH_ASK] } } });
+  for (const [value, args] of [['auto', ['--scope', 'repo', '--cwd', repo]], ['off', ['--scope', 'repo', '--cwd', repo]], ['auto', ['--scope', 'domain:shop-demo']]]) {
+    const narrow = safetyCli('preview', 'push', value, ...args);
+    assert.equal(narrow.code, 0, narrow.stderr);
+    assert.match(narrow.stdout, STAYS, `${value} ${args[1]}`);
+    assert.doesNotMatch(narrow.stdout, REMOVES, `${value} ${args[1]}`);
+  }
+  const ask = safetyCli('preview', 'push', 'ask', '--scope', 'repo', '--cwd', repo);
+  assert.doesNotMatch(ask.stdout, /^Note: the machine-wide/m, 'a narrower ask: push asks there anyway');
   const wide = safetyCli('preview', 'push', 'auto', '--scope', 'global');
   assert.equal(wide.code, 0, wide.stderr);
-  assert.doesNotMatch(wide.stdout, NOTE);
+  assert.match(wide.stdout, REMOVES);
+  assert.doesNotMatch(wide.stdout, STAYS);
+  assert.deepEqual(load(settingsFile).permissions.ask, [PUSH_ASK], 'previews write nothing');
   const none = sandbox();
-  assert.doesNotMatch(none.safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', none.repo).stdout, NOTE);
+  assert.doesNotMatch(none.safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', none.repo).stdout, /^Note: (this removes|the machine-wide)/m);
 });

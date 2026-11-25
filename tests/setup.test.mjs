@@ -51,9 +51,9 @@ test('--yes on a fresh config writes the default preset with "$defaults" first',
     assert.equal(s.autoMode[list][0], '$defaults', list);
     assert.ok(s.autoMode[list].length > 1, list);
   }
-  assert.deepEqual(s.permissions.ask, [PUSH_ASK, ...ALWAYS_ASK]);
+  assert.deepEqual(s.permissions.ask, ALWAYS_ASK, 'push needs no question by default (owner, 2026-11-25)');
   assert.ok(s.autoMode.allow.some((r) => /commit/.test(r)));
-  assert.ok(!s.autoMode.allow.some((r) => /push/.test(r)), 'default preset must not allow push');
+  assert.ok(s.autoMode.allow.some((r) => /push/.test(r)), 'the default preset allows plain push');
 });
 
 test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old file', () => {
@@ -76,7 +76,7 @@ test('keeps unknown keys, hooks, user rules and "$defaults"; backs up the old fi
   assert.deepEqual(s.hooks, before.hooks);
   assert.deepEqual(s.permissions.allow, before.permissions.allow);
   assert.equal(s.permissions.defaultMode, 'auto', 'owner decision 2026-11-01: setup turns auto mode on');
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', PUSH_ASK, ...ALWAYS_ASK]);
+  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...ALWAYS_ASK]);
   assert.deepEqual(s.autoMode.soft_deny.slice(0, 2), ['$defaults', 'Never touch the example-vault folder']);
   assert.deepEqual(s.autoMode.environment, before.autoMode.environment);
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), originalText);
@@ -90,17 +90,19 @@ test('a list the user owns without "$defaults" stays without it', () => {
   assert.ok(!s.autoMode.hard_deny.includes('$defaults'));
 });
 
-test('owner preset: push runs without asking; switching presets leaves nothing of the other', () => {
-  const { file, setup } = sandbox({ permissions: { ask: ['Bash(make deploy *)'] } });
-  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
-  let s = load(file);
+test('an install from the old default preset: a re-run drops the push ask rule onscope added and allows push; owner is the same', () => {
+  const { config, file, setup } = sandbox({ permissions: { ask: ['Bash(make deploy *)', PUSH_ASK, ...ALWAYS_ASK] } });
+  mkdirSync(join(config, 'onscope'));
+  writeFileSync(STATE(config), JSON.stringify({ version: 1, preset: 'default', original: 'backup', added: { 'permissions.ask': [PUSH_ASK, ...ALWAYS_ASK] } }));
+  const res = setup('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /^Note: kept/m);
+  const s = load(file);
   assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...ALWAYS_ASK]);
   assert.ok(s.autoMode.allow.some((r) => /push/.test(r)));
-
-  assert.equal(setup('--preset', 'default', '--yes').code, 0);
-  s = load(file);
-  assert.deepEqual(s.permissions.ask, ['Bash(make deploy *)', ...ALWAYS_ASK, PUSH_ASK], 'entries added later go last');
-  assert.ok(!s.autoMode.allow.some((r) => /push/.test(r)));
+  const text = readFileSync(file, 'utf8');
+  assert.equal(setup('--preset', 'owner', '--yes').code, 0);
+  assert.equal(readFileSync(file, 'utf8'), text, 'the owner preset writes the same settings');
 });
 
 test('a second run reports no changes and does not rewrite', () => {
@@ -243,14 +245,11 @@ test('a push ask rule the user had before onscope survives a preset switch', () 
   const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
   const first = setup('--yes');
   assert.equal(first.code, 0, first.stderr);
-  assert.doesNotMatch(first.stdout, /^Note: kept/m, 'the default preset wants the entry anyway: no note');
+  assert.match(first.stdout, /^Note: kept.*Bash\(git push \*\).*before onscope/im, 'the preset does not want it, so the note says why it stays');
   assert.ok(existsSync(STATE(config)), 'onscope records what it added');
-  const again = setup('--yes');
-  assert.match(again.stdout, /No changes/);
-  assert.doesNotMatch(again.stdout, /^Note: kept/m, 'no note on a run that would not remove it');
+  assert.ok(!load(STATE(config)).added['permissions.ask'].includes(PUSH_ASK), 'not recorded as onscope\'s');
   const owner = setup('--preset', 'owner', '--yes');
   assert.equal(owner.code, 0, owner.stderr);
-  assert.match(owner.stdout, /^Note: kept.*Bash\(git push \*\).*before onscope/im, 'note only where it would otherwise be removed');
   assert.deepEqual(load(file).permissions.ask, [PUSH_ASK, ...ALWAYS_ASK]);
 });
 
@@ -264,7 +263,7 @@ test('the state file stays in the config dir whether or not CLAUDE_PLUGIN_DATA i
   assert.equal(existsSync(join(data, 'setup-state.json')), false);
   const next = run('scripts/setup.mjs', { args: ['--preset', 'default', '--yes'], env: { HOME: home, CLAUDE_CONFIG_DIR: config } });
   assert.equal(next.code, 0, next.stderr);
-  assert.ok(!load(join(config, 'settings.json')).autoMode.allow.some((r) => /push/.test(r)), 'the push allow onscope added is removed');
+  assert.ok(load(join(config, 'settings.json')).autoMode.allow.some((r) => /push/.test(r)), 'both presets keep the push allow');
   assert.doesNotMatch(next.stdout, /^Note: kept/m);
 });
 
@@ -352,6 +351,11 @@ test('a failed settings write leaves the record as it was', () => {
   assert.equal(existsSync(state), false, 'no record claims a first run that never wrote');
   assert.equal(setup('--yes').code, 0);
   const recorded = readFileSync(state, 'utf8');
+  // Both presets write the same settings: take a rule out so the next run has a settings write to fail.
+  const file = join(config, 'settings.json');
+  const s = load(file);
+  s.permissions.ask = s.permissions.ask.slice(1);
+  writeFileSync(file, JSON.stringify(s, null, 2));
   const failedSwitch = run('scripts/setup.mjs', { args: ['--yes', '--preset', 'owner'], env });
   assert.notEqual(failedSwitch.code, 0);
   assert.equal(readFileSync(state, 'utf8'), recorded, 'the record is restored byte for byte');
@@ -507,4 +511,80 @@ test('two first runs at once: the failing one never removes the record or the on
   assert.ok(existsSync(join(config, 'onscope', 'setup-state.json')), 'the record of the run that wrote survives');
   assert.equal(readFileSync(`${file}.onscope-backup`, 'utf8'), original, 'the only pristine backup survives');
   assert.ok(load(file).autoMode);
+});
+
+const writeSafety = (config, body) => {
+  mkdirSync(join(config, 'onscope'), { recursive: true });
+  writeFileSync(join(config, 'onscope', 'safety.json'), typeof body === 'string' ? body : JSON.stringify(body));
+};
+
+// A fresh install, then "ask me again before push": safety.mjs set wrote push = ask and mirror() the ask rule.
+test('/setup under a global push ask leaves the push rules to the switch: no push allow, no "before onscope" note', () => {
+  const { config, file, setup } = sandbox({ permissions: { ask: [PUSH_ASK] } });
+  writeSafety(config, { version: 1, switches: { global: { push: 'ask' } }, log: [] });
+  const res = setup('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.doesNotMatch(res.stdout, /^Note: kept/m);
+  assert.match(res.stdout, /^Note: push asks before every push here/m);
+  const s = load(file);
+  assert.deepEqual(s.permissions.ask, [PUSH_ASK, ...ALWAYS_ASK], 'the ask rule stays');
+  assert.ok(!s.autoMode.allow.some((r) => /git push/.test(r)), 'no plain-push allow beside the ask');
+  // Push back at auto (the switch gone): a re-run allows plain push again.
+  writeSafety(config, { version: 1, switches: {}, log: [] });
+  const again = setup('--yes');
+  assert.equal(again.code, 0, again.stderr);
+  assert.ok(load(file).autoMode.allow.some((r) => /git push/.test(r)));
+  assert.doesNotMatch(again.stdout, /push asks before every push/);
+});
+
+test('/setup under a global push ask keeps the record of a push allow onscope added, for a later run to remove', () => {
+  const { config, file, setup } = sandbox();
+  assert.equal(setup('--yes').code, 0);
+  const pushAllow = load(file).autoMode.allow.find((r) => /git push/.test(r));
+  writeSafety(config, { version: 1, switches: { global: { push: 'ask' } }, log: [] });
+  // An install rule taken out by hand, so this run writes settings and the record again.
+  const s = load(file);
+  s.permissions.ask = s.permissions.ask.filter((r) => r !== INSTALL_ASK[0]);
+  writeFileSync(file, JSON.stringify(s, null, 2));
+  const res = setup('--yes');
+  assert.equal(res.code, 0, res.stderr);
+  assert.ok(load(file).permissions.ask.includes(INSTALL_ASK[0]), 'the run wrote');
+  assert.ok(load(STATE(config)).added['autoMode.allow'].includes(pushAllow));
+});
+
+// Review 2026-11-25: one reader for a stored switch (storedSwitch). A wrong value reads as ask, with its warning;
+// a global push auto or off is no ask, so a run allows plain push.
+test('/setup reads a wrong stored push value as ask with a one-line warning, and a global push auto or off as no ask', () => {
+  for (const global of [{ push: 'Ask' }, { push: 'always' }, { push: null }, { push: 'xyz' }, 'ask']) {
+    const w = sandbox();
+    writeSafety(w.config, { version: 1, switches: { global }, log: [] });
+    const res = w.setup('--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, /^onscope: .* in safety\.json holds .*, so (it|every line there) reads as ask until it is fixed\.$/m, JSON.stringify(global));
+    assert.match(res.stdout, /^Note: push asks before every push here/m, JSON.stringify(global));
+    assert.ok(!load(w.file).autoMode.allow.some((r) => /git push/.test(r)), JSON.stringify(global));
+  }
+  for (const push of ['auto', 'off']) {
+    const w = sandbox();
+    writeSafety(w.config, { version: 1, switches: { global: { push } }, log: [] });
+    const res = w.setup('--yes');
+    assert.equal(res.code, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /push asks before every push|reads as ask/, push);
+    assert.ok(load(w.file).autoMode.allow.some((r) => /git push/.test(r)), push);
+  }
+});
+
+test('/setup reads a safety.json it cannot parse as push ask, and a folder-only push ask as none', () => {
+  const broken = sandbox();
+  writeSafety(broken.config, '{"version": 1, "switches": {"global": {"push": "ask"}');
+  assert.equal(broken.setup('--yes').code, 0);
+  assert.ok(!load(broken.file).autoMode.allow.some((r) => /git push/.test(r)), 'the safe side');
+  const shape = sandbox();
+  writeSafety(shape.config, { version: 1, switches: [] });
+  assert.equal(shape.setup('--yes').code, 0);
+  assert.ok(!load(shape.file).autoMode.allow.some((r) => /git push/.test(r)), 'a wrong shape too');
+  const repo = sandbox();
+  writeSafety(repo.config, { version: 1, switches: { 'repo:/x/demo/.git': { push: 'ask' } }, log: [] });
+  assert.equal(repo.setup('--yes').code, 0);
+  assert.ok(load(repo.file).autoMode.allow.some((r) => /git push/.test(r)), 'a folder ask is the git hook\'s, per scope');
 });

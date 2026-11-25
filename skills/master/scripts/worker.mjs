@@ -1776,9 +1776,10 @@ const INBOUND_HOOK = { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 
 // pane draws it (lib/ask-guard.mjs, copied to D like the peer guard). With no node it lets the stop through.
 const ASK_GUARD_SH = 'if command -v node >/dev/null 2>&1 && [ -f "$1" ]; then exec node "$1"; fi; exit 0';
 const STOP_HOOK = { Stop: [{ hooks: [{ type: 'command', command: `/bin/sh -c ${quote(ASK_GUARD_SH)} onscope-ask-guard ${quote(askGuard)}`, timeout: 10 }] }] };
-// #561: every git push asks, so the broker gets its request: in bypassPermissions the secret scan never asks, and the
-// machine-wide Bash(git push *) rule is dropped once any narrower push switch is set (#404), so a push in a repo whose
-// switch asks ran unasked. The broker allows at once a push the switch lets run (broker.mjs pushRunsBySwitch).
+// #561: every git push in a worker raises a permission request, so the broker sees it: in bypassPermissions the secret
+// scan never asks, and the owner's settings may hold no Bash(git push *) rule (push is auto by default, and mirror()
+// drops it once a narrower push switch is set, #404). The broker allows at once a push the switch lets run
+// (broker.mjs pushRunsBySwitch); the rest wait for the owner's press.
 const PUSH_ASKS = ['Bash(git push *)', 'Bash(git -C * push *)'];
 // A sandboxed worker may write D/inbox, but not make it: made here, 0700 (#572).
 if (sandboxed) mkdirSync(join(D, 'inbox'), { recursive: true, mode: 0o700 });
