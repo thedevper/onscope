@@ -27,22 +27,26 @@ export function alive(pid) {
   }
 }
 
-// The start times of `pids` (proc.mjs parseStarts), by one ps; an empty Map when ps fails or no pid is given.
-export function readStarts(pids) {
+// The start times of `pids` (proc.mjs parseStarts), by one ps; an empty Map when ps fails, runs past `timeout` ms
+// or no pid is given. `argv` is the ps to run (a test slows it down).
+export function readStarts(pids, { timeout = 5000, argv = psStartArgv } = {}) {
   if (!pids.length) return new Map();
-  const [cmd, ...args] = psStartArgv(pids);
-  return parseStarts(quiet(() => spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000 }).stdout, ''));
+  const [cmd, ...args] = argv(pids);
+  return parseStarts(quiet(() => spawnSync(cmd, args, { encoding: 'utf8', timeout }).stdout, ''));
 }
 
 // Live interactive and background sessions (kind "interactive" or "bg", pid running; a bg one also has its short
 // jobId), newest first. A file that is not JSON or not a session is skipped, and so is one whose pid runs another
 // process than the one it records (procStart differs: the pid given out again, proc.mjs sameStart). A file with no
-// procStart, or a start ps cannot read, counts by its pid alone.
-export function liveSessions(cfg = configDir()) {
+// procStart, or a start ps cannot read (ps failed, or ran past `timeout`), counts by its pid alone: under load a reused
+// pid then counts as live (#664), and that is the safe side, since callers that hide a live session would remove its
+// worktree or give its thread away, and the 5 s fits the 10 s hooks and pane calls that run this. `timeout` and `argv`
+// are for tests (readStarts).
+export function liveSessions(cfg = configDir(), { timeout, argv } = {}) {
   const found = quiet(() => readdirSync(join(cfg, 'sessions')), [])
     .filter((f) => f.endsWith('.json')).map((f) => quiet(() => JSON.parse(readFileSync(join(cfg, 'sessions', f), 'utf8'))))
     .filter((s) => typeof s?.sessionId === 'string' && s.sessionId && (s.kind === 'interactive' || s.kind === 'bg') && alive(s.pid));
-  const starts = readStarts(found.filter((s) => typeof s.procStart === 'string').map((s) => s.pid));
+  const starts = readStarts(found.filter((s) => typeof s.procStart === 'string').map((s) => s.pid), { timeout, argv });
   return found.filter((s) => sameStart(s.pid, s.procStart, starts) !== false).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
 }
 

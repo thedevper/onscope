@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { ROOT, tempDir } from './helpers.mjs';
 import { alive, liveSessions, threadHolder } from '../scripts/lib/sessions.mjs';
 import { gone } from '../scripts/lib/lock.mjs';
+import { psStartArgv } from '../scripts/lib/proc.mjs';
 import { default as interactive } from './fixtures/real/session-interactive.ts';
 import { default as bg } from './fixtures/real/session-bg.ts';
 
@@ -45,7 +46,9 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
     writeFileSync(join(sessions, `${process.ppid}.json`), JSON.stringify({ ...unstamped, pid: process.ppid, sessionId: 'no-start', messagingSocketPath: `/tmp/cc-socks/${process.ppid}.sock` }));
     writeFileSync(join(sessions, '7.json'), '{"pid": 7, "sess'); // cut off mid-write
     writeFileSync(join(sessions, 'notes.txt'), 'not a session');
-    const lib = liveSessions(cfg).map((s) => s.sessionId);
+    // The rule when ps answers: both copies get ps all the time it needs (#664: on a loaded runner ps ran past their
+    // 5 s, and a start not read counts by pid, as the next test pins).
+    const lib = liveSessions(cfg, { timeout: 120e3 }).map((s) => s.sessionId);
     assert.deepEqual(new Set(lib), new Set(['live-interactive', 'live-bg', 'eperm-bg', 'no-start']));
 
     // peer-guard as a start installs it: <config>/onscope/peer-guard.mjs, its config folder the parent.
@@ -54,7 +57,32 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
     const { fromMaster } = await import(pathToFileURL(join(cfg, 'onscope', 'peer-guard.mjs')).href);
     const guardSees = (pid) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`).why);
     const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended, reused: old.pid, 'no-start': process.ppid };
+    process.env.ONSCOPE_PEER_GUARD_PS_MS = '120000';
     for (const [id, pid] of Object.entries(files)) assert.equal(guardSees(pid), lib.includes(id), id);
+  } finally {
+    delete process.env.ONSCOPE_PEER_GUARD_PS_MS;
+    kid.kill();
+    old.kill();
+  }
+});
+
+// #664: a start ps does not give in time counts by pid, a reused one too: the safe side for the callers (a live
+// session hidden from them would lose its worktree or thread), and 5 s fits their 10 s hooks and pane calls.
+test('liveSessions: a ps past its timeout counts every file by pid, a reused one too; one that answers leaves it out', () => {
+  const cfg = tempDir();
+  mkdirSync(join(cfg, 'sessions'));
+  const kid = spawn('sleep', ['30'], { stdio: 'ignore' });
+  const old = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    const start = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(kid.pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' } }).trim();
+    const put = (pid, sessionId, procStart) => writeFileSync(join(cfg, 'sessions', `${pid}.json`), JSON.stringify({ ...bg, pid, sessionId, procStart }));
+    put(kid.pid, 'live', start);
+    put(old.pid, 'reused', 'Fri Nov  6 06:49:03 2026');
+    // The real ps, answering only after 2 s.
+    const slow = (pids) => ['/bin/sh', '-c', 'sleep 2; exec "$@"', 'sh', ...psStartArgv(pids)];
+    const ids = (o) => liveSessions(cfg, o).map((s) => s.sessionId).sort();
+    assert.deepEqual(ids({ argv: slow, timeout: 200 }), ['live', 'reused'], 'ps cut off: counted by pid');
+    assert.deepEqual(ids({ argv: slow, timeout: 120e3 }), ['live'], 'ps answered: the reused pid is left out');
   } finally {
     kid.kill();
     old.kill();

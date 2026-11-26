@@ -21,11 +21,12 @@ const real = (p) => {
 
 // Is session file `s`'s pid still the process it records (its procStart, as ps lstart prints it in UTC)? The rule of
 // scripts/lib/proc.mjs sameStart, kept here since this copy imports nothing but node's own modules. A start not
-// recorded or not read counts as the same.
+// recorded or not read (ps failed, or ran past 5 s, as under load: #664) counts as the same, as liveSessions counts
+// it; 5 s leaves room inside this hook's own 10 s (worker.mjs INBOUND_HOOK). ONSCOPE_PEER_GUARD_PS_MS is a test-only seam.
 const words = (t) => String(t ?? '').trim().split(/\s+/).join(' ');
 function sameStart(s) {
   if (typeof s.procStart !== 'string' || !words(s.procStart)) return true;
-  const now = words(spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(s.pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' }, timeout: 5000 }).stdout);
+  const now = words(spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(s.pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' }, timeout: Number(process.env.ONSCOPE_PEER_GUARD_PS_MS) > 0 ? Number(process.env.ONSCOPE_PEER_GUARD_PS_MS) : 5000 }).stdout);
   return !now || now === words(s.procStart);
 }
 
