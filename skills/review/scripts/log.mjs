@@ -11,6 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { atOrAboveHome, dataDir } from '../../../scripts/lib/paths.mjs';
+import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { hasCredential, stripPrivate } from '../../../scripts/lib/redact.mjs';
 
 const OUTCOMES = ['fixed', 'reported', 'carded', 'dismissed', 'missed'];
@@ -25,11 +26,11 @@ const CHECKS = ['destination', 'test-hygiene', 'least-code', 'truthful-report', 
 // of spaces, underscores, colons and dashes as one dash (none at either end), and a lens- prefix dropped.
 // KIND_CHECKS: kind-like names read as one check, the name kept as the kind: /simplify's own categories
 // (also as simplify-<category>), and names that ask one lens's own question (agents/review-lens.md).
-// race is lens 10's own example (skills/review/SKILL.md). Names that fit several checks (logic,
+// race is lens 10's own example (skills/review/SKILL.md); understanding is lens 1's know-step miss (#659). Names that fit several checks (logic,
 // weak-assertion, lost-error) stay under other.
 const KIND_CHECKS = { altitude: 'simplify', efficiency: 'simplify', reuse: 'simplify', simplification: 'simplify',
   'guard-bypass': 'guards', 'wrong-recipient': 'standing-questions', 'check-then-act': 'standing-questions',
-  race: 'standing-questions' };
+  race: 'standing-questions', understanding: 'destination' };
 // ALIASES: spelling variants of the lens names, read as the lens.
 const ALIASES = { 'real-data-assumptions': 'real-data-assumption', 'real-data': 'real-data-assumption',
   'bug-on-the-way': 'bugs-on-the-way', bugs: 'bugs-on-the-way', bug: 'bugs-on-the-way' };
@@ -54,7 +55,7 @@ let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
-    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, until: { type: 'string' }, log: { type: 'string', multiple: true } },
+    options: { repo: { type: 'string' }, depth: { type: 'string' }, since: { type: 'string' }, until: { type: 'string' }, log: { type: 'string', multiple: true }, model: { type: 'string' } },
   });
 } catch (err) {
   fail(err.message);
@@ -96,6 +97,13 @@ function add() {
   const depth = Number(values.depth);
   if (![0, 1, 2].includes(depth) || values.depth?.trim() === '') fail('--depth must be 0, 1 or 2');
   const repo = (values.repo || repoName()).trim();
+  // --model (#659): the reviewing session's model, so the log can tell a mechanical worker's (sonnet) reviews apart.
+  // One it cannot read is said and left off the rows: the findings are never lost over it.
+  let model = values.model?.trim();
+  if (values.model !== undefined && !isModel(model)) {
+    console.error(`review log: --model must be ${MODEL_HINT}; the rows are written without it`);
+    model = undefined;
+  }
   let findings;
   try {
     findings = JSON.parse(readFileSync(0, 'utf8'));
@@ -115,7 +123,7 @@ function add() {
     const named = asCheck(oneLine(f.check), oneLine(f.kind ?? ''));
     // Checked on the raw text (a cut could leave half a key) and on the final row (removing a
     // <private> span could join a key back together).
-    const row = { date, repo, depth, check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome };
+    const row = { date, repo, depth, ...(model && { model }), check: named.check, ...(named.kind && { kind: named.kind }), finding: oneLine(f.finding), outcome: f.outcome };
     if ([repo, f.check, f.kind ?? '', f.finding, JSON.stringify(row)].some(hasCredential)) dropped++;
     else {
       rows.push(row);
@@ -236,6 +244,7 @@ function summary() {
   console.log(JSON.stringify({ reviews: reviews.size, checks }));
 }
 
+if (values.model !== undefined && positionals[0] !== 'add') fail('--model is read only by add');
 if (positionals[0] === 'add') add();
 else if (positionals[0] === 'summary') summary();
 else fail('usage: log.mjs add --repo <name> --depth <0|1|2> < findings.json | log.mjs summary [--since <date>] [--until <date>] [--log <file or folder>]...');

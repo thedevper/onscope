@@ -1624,6 +1624,26 @@ test('a master in bypass leaves crossSessionInbound unset (mode parity); one in 
 // A tightening needs no yes: turning the sandbox on (ask) is a plain log entry.
 const switchOn = (s, scope) => writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { [scope]: { sandbox: 'ask' } }, log: [{ at: '2026-11-15T09:00:00+07:00', scope, line: 'sandbox', from: 'off', to: 'ask', by: 'owner' }] }));
 
+test('--model starts the worker on that model and keeps it in its entry; a start without it names none; a bad one or one outside a start is refused (#659)', () => {
+  const s = setup();
+  const dry = (more) => run(s, ['--repo', s.repo, '--name', 'refund', ...BASE, '--dry-run', ...more]);
+  const on = dry(['--model', 'sonnet']);
+  assert.equal(on.code, 0, on.stderr);
+  const { open, entry } = JSON.parse(on.stdout);
+  assert.match(open.command, / --model sonnet /);
+  assert.equal(entry.model, 'sonnet');
+  assert.equal(JSON.parse(dry(['--model', 'claude-opus-5-5[1m]']).stdout).entry.model, 'claude-opus-5-5[1m]');
+  const plain = JSON.parse(dry([]).stdout);
+  assert.doesNotMatch(plain.open.command, /--model/);
+  assert.equal('model' in plain.entry, false);
+  for (const bad of ['gpt-5', 'sonnet; rm -rf ~', '', '-claude', `${'a'.repeat(115)}claude`]) assert.match(dry([`--model=${bad}`]).stderr, /--model takes a Claude Code model alias/, bad);
+  assert.equal(JSON.parse(dry(['--model', `${'a'.repeat(114)}claude`]).stdout).entry.model.length, 120, 'at the cap: taken');
+  assert.equal(start(s, 'refund', ['--model', 'sonnet']).code, 0);
+  for (const more of [['--scope', 'refund', '--owns', 'api/**'], ['--adopt', 'some-session', '--name', 'other', '--domain', 'shop-demo']]) {
+    assert.match(run(s, [...more, '--model', 'sonnet']).stderr, /--model is read only when a worker starts/, more.join(' '));
+  }
+});
+
 // Owner 2026-11-15: the worker sandbox is opt-in.
 test('with no sandbox switch set a worker starts unsandboxed, from its own settings file, and the start line says how to turn it on', () => {
   const s = setup();
@@ -3099,6 +3119,25 @@ test('owns must name files: prose is refused, none means the whole clone, --scop
   assert.notEqual(run(s, ['--scope', 'nobody', '--owns', 'api/**']).code, 0);
 });
 
+test('--scope logs each change of a worker\'s owns or shares after the start, for the review lens (#659)', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund', ['--owns', 'api/refunds/**']).code, 0);
+  const events = () => (existsSync(join(s.data, 'scope-events.jsonl')) ? readFileSync(join(s.data, 'scope-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : []);
+  assert.deepEqual(events(), [], 'a start is no change');
+  assert.equal(run(s, ['--scope', 'refund', '--owns', 'api/refunds/**,api/orders/**']).code, 0);
+  assert.equal(run(s, ['--scope', 'refund', '--owns', 'api/refunds/**,api/orders/**']).code, 0, 'the same scope again');
+  assert.equal(run(s, ['--scope', 'refund', '--shares', 'docs/api.md']).code, 0);
+  const [widen, share, ...rest] = events();
+  assert.deepEqual(rest, [], 'an unchanged scope logs nothing');
+  assert.equal(widen.worker, 'refund');
+  assert.equal(widen.started, workers(s)[0].started, 'the start it belongs to, so a reused name reads apart');
+  assert.ok(Date.parse(widen.at));
+  assert.deepEqual(widen.before, { owns: 'api/refunds/**', shares: null });
+  assert.deepEqual(widen.after, { owns: 'api/refunds/**,api/orders/**', shares: null });
+  assert.deepEqual(share.after, { owns: 'api/refunds/**,api/orders/**', shares: 'docs/api.md' });
+  assert.equal(statSync(join(s.data, 'scope-events.jsonl')).mode & 0o777, 0o600);
+});
+
 test('--bind ties a worker left with session null to the live session of its name in its folder', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
@@ -3539,6 +3578,45 @@ test('--pending lists each worker\'s broker request and [อนุมัติ] 
   assert.equal(res.stdout.trim().split('\n').length, 2);
 });
 
+// #605: a thread's [อนุมัติ] question the owner already answered kept being listed after its hour passed unused, so the
+// master sent the owner to a pane with nothing to press.
+test('--pending closes an answered thread question as the pane does: hidden for the hour, then marked expired unused; unstamped, an old answer counts for nothing (#605)', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  const iso = (ago) => new Date(Date.now() - ago).toISOString();
+  const answer = (ago) => writeFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ kind: 'question', worker: 'refund', id, what: PUSH_Q, decision: 'allow', choice: 'push', by: 'owner', via: 'master', at: iso(ago) })}\n`);
+  const stamp = (at) => writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/^waiting_(?:at|stamps): .*\n/gm, '').replace(/^waiting_on_owner: .*$/m, (l) => `${l}\nwaiting_at: ${at}\nwaiting_stamps: ${at} ;; ${at}`));
+  const open = new RegExp(`^refund ${id} question `, 'm');
+  // Unstamped: an answer within the hour closes it; an older one may answer an earlier ask of the same words: open.
+  answer(10 * 60_000);
+  assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id), 'answered, the hour not over: not pending');
+  answer(2 * 3600_000);
+  assert.match(run(s, ['--pending']).stdout, open, 'unstamped, answered 2 h ago: the pane shows it again, so it is open');
+  // Stamped 3 h ago, answered 2 h ago: closed for good in the pane, so marked, never listed as open.
+  stamp(iso(3 * 3600_000));
+  const old = run(s, ['--pending']).stdout;
+  assert.match(old, new RegExp(`^refund ${id} answered allow \\(push\\) at \\d\\d:\\d\\d, expired unused: \\[อนุมัติ\\] push feat/refund`, 'm'));
+  assert.doesNotMatch(old, open);
+  // Its wake failed: listed at once with what to press, as the pane draws it (ส่งซ้ำ); open again after the hour.
+  // Only a wake record of this worker, of this decision, with its text counts.
+  const wake = (ago, over = {}) => {
+    answer(ago);
+    const rec = readFileSync(join(s.data, 'approvals.jsonl'), 'utf8');
+    writeFileSync(join(s.data, 'approvals.jsonl'), `${rec}${JSON.stringify({ at: iso(ago - 5), worker: 'refund', kind: 'wake', of: JSON.parse(rec).at, what: PUSH_Q, why: 'no session', text: 'push', ...over })}\n`);
+    return run(s, ['--pending']).stdout;
+  };
+  const failed = new RegExp(`^refund ${id} answered allow \\(push\\) at \\d\\d:\\d\\d, wake failed: press ส่งซ้ำ in the pane: \\[อนุมัติ\\] push`, 'm');
+  assert.match(wake(10 * 60_000), failed, 'inside the hour: shown at once, never hidden');
+  for (const over of [{ worker: 'other' }, { of: iso(3600_000) }, { text: undefined }]) assert.doesNotMatch(wake(10 * 60_000, over), new RegExp(id), JSON.stringify(over));
+  assert.match(wake(2 * 3600_000), open, 'its wake failed, the hour over: open again');
+  for (const over of [{ worker: 'other' }, { of: iso(3600_000) }]) assert.doesNotMatch(wake(2 * 3600_000, over), open, JSON.stringify(over));
+  answer(2 * 3600_000);
+  // Asked again (stamped) after that answer: open again.
+  stamp(new Date().toISOString());
+  assert.match(run(s, ['--pending']).stdout, open);
+});
+
 for (const [how, over] of [['typed', {}], ['sent while Claude was busy, as remote control sends it (queued)', { promptSource: 'queued' }]]) {
   test(`--approve allow passes a broker request on the owner's own yes in the master, ${how}, and records who and when`, () => {
     const s = setup();
@@ -3949,6 +4027,11 @@ test('--ask makes the master\'s own [อนุมัติ] question that --pend
   // Decided: no longer pending, and the decision is not given twice.
   assert.doesNotMatch(run(s, ['--pending']).stdout, new RegExp(id));
   assert.match(run(s, ['--approve', 'refund', id, 'allow', 'merge']).stderr, /was decided already/);
+  // #605: asked again after that decision (inside its hour), the ask's own time is its stamp: open, not hidden.
+  const recs = join(s.data, 'approvals.jsonl');
+  writeFileSync(recs, `${JSON.stringify({ ...r, at: new Date(Date.now() - 10 * 60_000).toISOString() })}\n`);
+  writeFileSync(join(s.data, 'asks.jsonl'), `${JSON.stringify({ ...rec, at: new Date().toISOString() })}\n`);
+  assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${id} question `, 'm'), 'a re-ask is a new question');
 });
 
 test('--ask runs only in the master, for a registered worker, with a question and two choices or none', () => {

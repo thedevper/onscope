@@ -12,7 +12,7 @@ const field = (fm, key) => new RegExp(`^${key}:[ \\t]*(.*)$`, 'm').exec(fm)?.[1]
 // rules a review judges by, word for word. rules.md marks them with <!-- lens -->; until that
 // marker lands there, the same lines are picked by pattern.
 const MARK = '<!-- lens -->';
-const FALLBACK = [/^3\. /, /^4\. /, /\*\*Anchor:\*\*/, /\*\*Park\*\*/, /\*\*Check\*\*/, /^6a\. /, /^7\. /, /^10\. /];
+const FALLBACK = [/^3\. /, /^4\. /, /\*\*Anchor:\*\*/, /\*\*Know:\*\*/, /\*\*Park\*\*/, /\*\*Check\*\*/, /^6a\. /, /^7\. /, /^10\. /];
 const strip = (l) => l.replace(MARK, '').trim();
 
 function carriedRules(rulesText) {

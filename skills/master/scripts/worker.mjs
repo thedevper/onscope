@@ -1,10 +1,11 @@
 // Start one onscope worker from a master session, and end it:
 //   node worker.mjs --repo <folder> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type feat|fix|hotfix|release|chore] [--owns <files>] [--shares <files>]
-//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--master <session id>] [--dry-run]
+//                   [--check <command>] [--out-of-scope <text>] [--role <role>] [--model <alias>] [--master <session id>] [--dry-run]
 //                                       --shares: files other workers add their own entries to as well
 //                                       --role: a role plugin's skills, rules, done-check and review questions
 //                                       (its onscope-role.json, lib/role.mjs) go into the brief
+//                                       --model: the worker's model (sonnet only for mechanical work), kept in its entry
 //   node worker.mjs --adopt <session id or name> --name <n> --domain <d> [--thread <thread>] [--parent <thread>]
 //                   --destination <text> [--type …] [--owns <files>] [--check <command>] [--out-of-scope <text>]
 //                   [--master <session id>] [--dry-run]
@@ -72,6 +73,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { configDir, dataDir, home, pluginRoot, real, under } from '../../../scripts/lib/paths.mjs';
+import { isModel, MODEL_HINT } from '../../../scripts/lib/model.mjs';
 import { boundDomains, checkName, domainDir, frontmatter, listDomains, readText, sessionSlug } from '../../map/scripts/store.mjs';
 import { claudeLine, desktopEntry, desktopMaster, envNames, envPrefix, lastPermissionMode, MASTER_NAME, masterStartLine, modeFlags, noBackslash, quote, SESSION_ID } from '../../../scripts/lib/master.mjs';
 import { isoLocal, markerPath, readRegistry, updateRegistry } from './registry.mjs';
@@ -365,7 +367,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun', 'inbox', 'report', 'nudge'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun', 'inbox', 'report', 'nudge', 'model'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
     ),
   });
@@ -911,6 +913,7 @@ function newestOf(reqs) {
 // migration on staging" with no question of it open): D/asks.jsonl, one line each. One is open for an hour, until a decision is recorded for
 // its id after it was asked; the newest ask of an id counts.
 const ASKS_FILE = 'asks.jsonl';
+const SCOPE_EVENTS_FILE = 'scope-events.jsonl'; // one line per --scope that changed a worker's owns or shares (#659)
 function asksOf(w) {
   const now = Date.now();
   const mine = new Map(transcriptEntries(join(D, ASKS_FILE)).filter((r) => r?.worker === w.name && typeof r.what === 'string' && r.id === questionId(r.what)).map((r) => [r.id, r]));
@@ -921,7 +924,7 @@ function asksOf(w) {
 function openQuestions(w) {
   const text = threadText(w.thread);
   const mine = approvalsOf(rawLine(text, 'waiting_on_owner'));
-  return [...mine.map((what) => ({ what, at: askedAt(text, what) })), ...asksOf(w).filter((r) => !mine.includes(r.what))];
+  return [...mine.map((what) => ({ what, at: askedAt(text, what), stamp: stampOf(text, what) })), ...asksOf(w).filter((r) => !mine.includes(r.what)).map((r) => ({ ...r, stamp: r.at }))];
 }
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
@@ -930,7 +933,24 @@ function pendingList() {
   const all = queued(D);
   const lines = reg.flatMap((w) => [
     ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}, open until ${hhmm(r.expires)}` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`})`),
-    ...questionsOf(w).map((q) => `${w.name} ${questionId(q)} question ${q}`),
+    ...openQuestions(w).flatMap(({ what: q, stamp }) => {
+      // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
+      // record after its own stamp, else one within the hour (RELAY_MS; the same words asked later are a new ask). It
+      // is left out for that hour, then marked, never listed as open, so the master never sends the owner to a pane
+      // with nothing to press. One whose wake failed (WAKE_FAILED of that record, with its text) is listed at once as
+      // the pane draws it, with ส่งซ้ำ, and is open again after the hour, as there.
+      const d = lastDecision(D, w.name, questionId(q));
+      const when = Date.parse(d?.at);
+      const age = Date.now() - when;
+      const open = [`${w.name} ${questionId(q)} question ${q}`];
+      if (!(stamp ? when >= Date.parse(stamp) : age < RELAY_MS)) return open;
+      const said = `${w.name} ${questionId(q)} answered ${d.decision}${d.choice ? ` (${d.choice})` : ''} at ${hhmm(when)}`;
+      if (transcriptEntries(join(D, APPROVALS_FILE)).some((r) => r?.kind === WAKE_FAILED && r.worker === w.name && typeof r.text === 'string' && Date.parse(r.of) === when)) {
+        return age >= RELAY_MS ? open : [`${said}, wake failed: press ส่งซ้ำ in the pane: ${q}`];
+      }
+      if (age < RELAY_MS) return [];
+      return [`${said}, expired unused: ${q}`];
+    }),
   ]);
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
   process.exit(0);
@@ -1168,13 +1188,15 @@ function paneDecided(w, id, q) {
 // #356: the owner's press in the master pane is recorded here too, on the worker's first --approved after it: the
 // question still open in its thread, the press in its own session after the question was asked (lib/approve.mjs
 // paneProof). The record is the proof either way, so the worker acts on a recorded decision only.
-function askedAt(text, q) {
+const isoOr = (x) => (Number.isFinite(Date.parse(x)) ? x : undefined);
+// The question's own waiting_stamps stamp (the pane's `stamped`), or undefined.
+function stampOf(text, q) {
   const all = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim());
   const stamps = rawLine(text, 'waiting_stamps').split(' ;; ').map((x) => x.trim());
   const [wasAt, tag] = [rawLine(text, 'waiting_at'), rawLine(text, 'waiting_stamps_at')];
-  const iso = (x) => (Number.isFinite(Date.parse(x)) ? x : undefined);
-  return (stamps.length === all.length && (!tag || tag === wasAt) && iso(stamps[all.indexOf(q)])) || iso(wasAt);
+  return (stamps.length === all.length && (!tag || tag === wasAt) && isoOr(stamps[all.indexOf(q)])) || undefined;
 }
+const askedAt = (text, q) => stampOf(text, q) || isoOr(rawLine(text, 'waiting_at'));
 function panePressed(name, id, last) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const text = w ? threadText(w.thread) : '';
@@ -1332,6 +1354,13 @@ try {
     process.exit(0);
   }
   if (o.role !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who || o.scope)) fail('--role is read only when a worker starts or is adopted; --rebrief reads the role its entry already has');
+  // --model (#659): the worker's model, a Claude Code alias or a claude-* id, passed to its claude and kept in its entry;
+  // only a start chooses it (an adopted session already runs its own).
+  if (o.model !== undefined) {
+    if (o.name === undefined || o.adopt !== undefined || o.trust !== undefined || o.rebrief || o.rethread || o.bind || o.end || o.who || o.scope) fail('--model is read only when a worker starts (--repo … --name …)');
+    o.model = o.model.trim();
+    if (!isModel(o.model)) fail(`--model takes ${MODEL_HINT}, not ${JSON.stringify(o.model.slice(0, 60))}`);
+  }
   if (o.shares !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who)) fail('--shares is read when a worker starts or is adopted, and by --scope; --rebrief reads the shares its entry already has');
   if (o.end) {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
@@ -1424,9 +1453,11 @@ try {
     const set = {};
     if (o.owns !== undefined || shares === undefined) set.owns = ownsOf(o.owns);
     if (shares !== undefined) set.shares = shares ?? undefined; // --shares "" clears them
-    let w;
-    updateRegistry((ws) => ws.map((x) => (x.name === o.scope ? (w = { ...x, ...set }) : x)));
+    let w, was;
+    updateRegistry((ws) => ws.map((x) => (x.name === o.scope ? ((was = x), (w = { ...x, ...set })) : x)));
     if (!w) fail(`no worker named ${o.scope}`);
+    // #659: a scope changed after the start is an event the review lens reads (its know step named other files).
+    if (was.owns !== w.owns || was.shares !== w.shares) appendFileSync(join(D, SCOPE_EVENTS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: o.scope, started: w.started ?? null, before: { owns: was.owns ?? null, shares: was.shares ?? null }, after: { owns: w.owns ?? null, shares: w.shares ?? null } })}\n`, { mode: 0o600 });
     process.stdout.write(`${o.scope} now owns ${w.owns || 'the whole clone'}${w.shares ? ` and shares ${w.shares}` : ''}.${typeof w.repoPath === 'string' ? testsLine(w.repoPath, scopeGlobs(w)) : ''} Run --rebrief ${o.scope} so its brief says so.\n`);
     process.exit(0);
   }
@@ -1796,11 +1827,12 @@ const WORKER_SETTINGS = {
   hooks: { ...INBOUND_HOOK, ...STOP_HOOK, ...(sandboxed ? denialHooks(D) : {}) },
   ...(offPlugins.length ? { enabledPlugins: Object.fromEntries(offPlugins.map((id) => [id, false])) } : {}),
 };
-const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, prompt];
+// --model (#659) is a saved option of the job: a wake by `claude --resume <id> --bg` keeps it (spike 1e).
+const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', workerSettings, '--name', o.name, '--worktree', o.name, ...(o.model ? ['--model', o.model] : []), prompt];
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: join(repo, '.claude', 'worktrees', o.name), thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(o.model ? { model: o.model } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {

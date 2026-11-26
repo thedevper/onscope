@@ -40,6 +40,34 @@ test('add writes one JSONL line per finding with the fixed schema', () => {
   assert.deepEqual(rows.map((r) => r.outcome), ['fixed', 'dismissed']);
 });
 
+test('--model is kept on each row of that review; none given writes none; a bad one is refused (#659)', () => {
+  const { env, file } = setup();
+  const one = [{ check: 'code-review', finding: 'loop runs one past the end', outcome: 'fixed' }];
+  assert.equal(add(env, ['--repo', 'shop-demo-api', '--depth', '1', '--model', 'sonnet'], [...one, ...one]).code, 0);
+  assert.equal(add(env, ['--repo', 'shop-demo-api', '--depth', '1'], one).code, 0);
+  assert.deepEqual(lines(file).map((r) => r.model), ['sonnet', 'sonnet', undefined]);
+  // One it cannot read is said and left off: the findings are never lost over it.
+  const bad = add(env, ['--repo', 'shop-demo-api', '--depth', '1', '--model', 'gpt-5 --x'], one);
+  assert.equal(bad.code, 0, bad.stderr);
+  assert.match(bad.stderr, /--model must be a Claude Code model alias.*written without it/);
+  assert.deepEqual(lines(file).map((r) => r.model), ['sonnet', 'sonnet', undefined, undefined]);
+  // Every name `claude --model` takes is kept: the aliases opusplan and default, a full id, the 1M suffix, any case,
+  // a Bedrock id or ARN and a Vertex id.
+  const good = ['opusplan', 'default', 'claude-opus-5-5', 'sonnet[1m]', 'Opus', 'us.anthropic.claude-sonnet-5-5-v1:0', 'arn:aws:bedrock:us-east-1:111122223333:inference-profile/us.anthropic.claude-opus-5-5-v1:0', 'claude-sonnet-5-5@20261001'];
+  for (const m of good) assert.equal(add(env, ['--repo', 'shop-demo-api', '--depth', '1', '--model', m], one).code, 0, m);
+  assert.deepEqual(lines(file).slice(4).map((r) => r.model), good);
+  // Only add reads it: a summary is never filtered by it.
+  assert.match(run(LOG, { args: ['summary', '--model', 'sonnet'], env }).stderr, /--model is read only by add/);
+});
+
+test('the model check refuses a flag, a shell word, whitespace, look-alike letters and a token past 120 characters (#659)', async () => {
+  const { isModel, MODEL_MAX } = await import(join(ROOT, 'scripts', 'lib', 'model.mjs'));
+  assert.equal(MODEL_MAX, 120);
+  for (const ok of ['sonnet', 'Opus', 'opus[1m]', 'claude-opus-5-5', 'us.anthropic.claude-x-v1:0', `${'a'.repeat(114)}claude`]) assert.equal(isModel(ok), true, ok);
+  const bad = ['', '-claude', '--model=claude', '.claude', '../claude', 'claude;rm', 'claude x', 'claude\n', 'sonnet\n', 'claude-$(id)', 'claude`id`', 'sonnet[2m]', 'ｃｌａｕｄｅ', 'clаude', 'gpt-5', `${'a'.repeat(115)}claude`, null];
+  for (const b of bad) assert.equal(isModel(b), false, JSON.stringify(b));
+});
+
 test('an outcome outside the five is refused and nothing is written', () => {
   const { env, file } = setup();
   const res = add(env, ['--repo', 'r', '--depth', '2'], [
@@ -233,6 +261,21 @@ test('old names that clearly mean one check read under it: simplify categories k
   assert.deepEqual([lines(file).at(-1).check, lines(file).at(-1).kind], ['simplify', 'altitude']);
   assert.equal(add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'guard-bypass', kind: 'for loop', finding: 'g', outcome: 'fixed' }]).stderr, '');
   assert.deepEqual([lines(file).at(-1).check, lines(file).at(-1).kind], ['guards', 'guard-bypass / for loop']);
+});
+
+// #659: the lens logs a skipped know step with check `understanding`; it counts under destination, kind understanding,
+// so the two-week comparison reads it apart from other destination findings and no 'other' line hides it.
+test('a know-step miss logged as understanding counts under destination with kind understanding', () => {
+  const { env, file } = setup();
+  const res = add(env, ['--repo', 'r', '--depth', '1'], [
+    { check: 'understanding', kind: 'file not in code read', finding: 'diff touches a file the Understanding never read', outcome: 'reported' },
+    { check: 'destination', kind: 'missing entry point', finding: 'm', outcome: 'fixed' },
+  ]);
+  assert.equal(res.stderr, '', 'no unknown-check warning');
+  assert.deepEqual([lines(file)[0].check, lines(file)[0].kind], ['destination', 'understanding / file not in code read']);
+  const s = summarize(env);
+  assert.equal(s.checks.other, undefined);
+  assert.deepEqual(Object.keys(s.checks.destination.kinds), ['understanding / file not in code read', 'missing entry point']);
 });
 
 test('summary keeps a joined kind add wrote whole: two long free-text checks with different kinds stay apart', () => {
