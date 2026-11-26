@@ -50,6 +50,9 @@ const asCheck = (check, kind, cut = CUT) => {
   if (CHECKS.includes(name)) return { check: name, kind: kind.slice(0, cut), known: true };
   return { check: 'other', kind: joinKind(check, kind) };
 };
+// summary's count key for a kind: case, each run of spaces, underscores and dashes (one space), and a plural s
+// on the last word fold, so "Error_Path" and "error-paths" count once. An s after a, s, u or i stays (alias, loss, status, analysis), as does a lone s.
+const kindKey = (kind) => kind.toLowerCase().replace(/[\s_\u2013\u2014-]+/g, ' ').trim().replace(/(?<=[^\sasiu])s$/, '');
 const file = join(dataDir(), 'review-log.jsonl');
 let parsed;
 try {
@@ -232,7 +235,7 @@ function summary() {
     // not counted; log a review id if the 30-review tune trigger turns out to need it.
     reviews.add(`${r.date}|${r.repo}`);
     const { check, kind: given } = asCheck(r.check, typeof r.kind === 'string' ? r.kind : '', CHECKS.includes(r.check) ? JOINED : CUT);
-    const kind = given.toLowerCase(); // the log keeps the text as given; the count folds case
+    const kind = kindKey(given); // the log keeps the text as given; the count folds case, separators and a plural s
     checks[check] ??= { ...counts(), kinds: Object.create(null) };
     const bump = (c) => {
       c[r.outcome]++;

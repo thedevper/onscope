@@ -150,15 +150,18 @@ test('old log lines (fixed / dismissed / missed only) still read, new outcomes a
 });
 
 test('a kind named like an Object member (constructor, __proto__) is still counted', () => {
+  // __proto__ folds to proto (underscores are separators), so no kind key can be __proto__; constructor still can
   const { env } = setup();
   add(env, ['--repo', 'r', '--depth', '1'], [
     { check: 'constructor', finding: 'a', outcome: 'fixed' },
     { check: 'guards', kind: '__proto__', finding: 'b', outcome: 'carded' },
+    { check: 'guards', kind: 'constructors', finding: 'c', outcome: 'carded' },
   ]);
   const s = JSON.parse(run(LOG, { args: ['summary'], env }).stdout);
   assert.deepEqual(Object.keys(s.checks), ['other', 'guards']);
   assert.equal(s.checks.other.kinds.constructor.fixed, 1);
-  assert.equal(Object.getOwnPropertyDescriptor(s.checks.guards.kinds, '__proto__').value.real, 1);
+  assert.equal(s.checks.guards.kinds.proto.real, 1);
+  assert.equal(Object.getOwnPropertyDescriptor(s.checks.guards.kinds, 'constructor').value.real, 1, 'constructors folds to constructor, still its own key');
 });
 
 test('a check outside the fixed list is logged as other, its name kept as kind, with one warning line', () => {
@@ -253,8 +256,8 @@ test('old names that clearly mean one check read under it: simplify categories k
   assert.deepEqual(fixed, { simplify: 5, 'real-data-assumption': 2, 'test-hygiene': 1, 'truthful-report': 1, 'bugs-on-the-way': 3, 'least-code': 1,
     guards: 1, 'standing-questions': 3, other: 1 });
   assert.deepEqual(Object.keys(s.checks.simplify.kinds), ['altitude', 'efficiency', 'reuse', 'simplification', 'scope']);
-  assert.deepEqual(Object.keys(s.checks.guards.kinds), ['guard-bypass']);
-  assert.deepEqual(Object.keys(s.checks['standing-questions'].kinds), ['wrong-recipient', 'check-then-act', 'race']);
+  assert.deepEqual(Object.keys(s.checks.guards.kinds), ['guard bypass']);
+  assert.deepEqual(Object.keys(s.checks['standing-questions'].kinds), ['wrong recipient', 'check then act', 'race']);
   assert.deepEqual(Object.keys(s.checks.other.kinds), ['logic'], 'a name that fits several checks stays under other');
   const res = add(env, ['--repo', 'r', '--depth', '1'], [{ check: 'altitude', finding: 'new line, old name', outcome: 'dismissed' }]);
   assert.equal(res.stderr, '');
@@ -338,6 +341,18 @@ test('kinds fold case: Logic and logic count once, under other and a fixed check
   assert.equal(s.checks.other.kinds.logic.fixed, 4);
   assert.deepEqual(Object.keys(s.checks.guards.kinds), ['logic']);
   assert.equal(s.checks.guards.kinds.logic.fixed, 2);
+});
+
+test('kinds fold separators and a plural s on the last word: error-path, error path, error_path count once', () => {
+  const { env, file } = setup();
+  const kinds = ['error-path', 'error path', 'Error_Path', ' error -- path ', 'error paths', 'surviving mutation', 'surviving-mutations',
+    'loss', 'status', 'analysis', 'alias', 'Bias', 'stale doc', 'mutation survives', 'S'];
+  assert.equal(add(env, ['--repo', 'r', '--depth', '2'], kinds.map((kind) => ({ check: 'standing-questions', kind, finding: 'f', outcome: 'missed' }))).code, 0);
+  assert.deepEqual(lines(file).map((r) => r.kind), kinds.map((k) => k.trim()), 'the log keeps the text as given');
+  const s = summarize(env).checks['standing-questions'].kinds;
+  assert.deepEqual(Object.fromEntries(Object.entries(s).map(([k, v]) => [k, v.missed])),
+    { 'error path': 5, 'surviving mutation': 2, loss: 1, status: 1, analysis: 1, alias: 1, bias: 1, 'stale doc': 1, 'mutation survive': 1, s: 1 },
+    'an s after a, s, u or i stays, and a lone s; no synonyms: mutation survives stays apart from surviving mutation');
 });
 
 test('summary with no log yet reports zero', () => {
@@ -450,7 +465,7 @@ test('a partial --since (YYYY or YYYY-MM) means local time too', () => {
     row('2026-11-01T03:00:00.000+07:00', 'november'),
   ].join('\n') + '\n');
   const sum = (since) => JSON.parse(run(LOG, { args: ['summary', '--since', since], env: { ...env, TZ: 'Asia/Bangkok' } }).stdout);
-  assert.deepEqual(Object.keys(sum('2026').checks.other.kinds), ['new-year', 'october', 'november']);
+  assert.deepEqual(Object.keys(sum('2026').checks.other.kinds), ['new year', 'october', 'november']);
   assert.deepEqual(Object.keys(sum('2026-11').checks.other.kinds), ['november']);
 });
 
