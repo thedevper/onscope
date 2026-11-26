@@ -71,7 +71,7 @@ test('the brief makes the go line every worker\'s merge yes and gives the deferr
   // fails here.
   const broker = readFileSync(join(ROOT, 'scripts', 'broker.mjs'), 'utf8');
   const approve = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'approve.mjs'), 'utf8');
-  assert.match(broker, /const deferredText = \(id, secs\) => `No answer from the owner within \$\{secs\} s, so this call did not run\..*note "waiting for approval: deferred \$\{id\}"/);
+  assert.match(broker, /const deferredText = \(id, secs, asks\) => `\$\{asks \? `push auto asks: \$\{asks\}\. ` : ''\}No answer from the owner within \$\{secs\} s, so this call did not run\..*note "waiting for approval: deferred \$\{id\}"/);
   assert.match(approve, /Then take "waiting for approval: deferred \$\{r\.id\}" out of your thread/);
   assert.match(brief, /denied with `No answer from the owner within … s` ran nothing, but it stays open in the master pane as deferred `<id>`, for a day: never report it as done and never ask it again/);
   assert.match(brief, /Note `waiting for approval: deferred <id>` in `waiting_on_owner` and carry on with other work/);
@@ -154,4 +154,14 @@ test('the brief reads the inbox first and sends the report into the master\'s in
   assert.match(brief, /\*\*Bearings on wake:\*\* at the start and after any stop, read your inbox first/);
   assert.match(brief, /send the master one short report into its inbox with the Inbox line's `--report`/);
   assert.doesNotMatch(brief, /send the master one short report with SendMessage/);
+});
+
+// #679: a worker's push went to the owner under push auto since its branch tracked origin/main: the brief says to keep
+// the branch with no upstream of another name, and names the fix the broker's reason gives.
+test('the brief keeps a worker\'s branch with no upstream and names git branch --unset-upstream as the fix', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  assert.match(brief, /git switch -c <branch> --no-track/);
+  assert.match(brief, /never `git branch --set-upstream-to` another branch/);
+  assert.match(brief, /A push whose answer starts `push auto asks: `.*names the `git config --unset-all …` that fixes it in the state found: run that, then the same push again/);
+  assert.match(brief, /In a sandboxed session `\.git\/config` is unwritable, so neither `-u` nor that fix runs: the `--no-track` start is the only way there/);
 });

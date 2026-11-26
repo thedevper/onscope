@@ -3576,6 +3576,9 @@ test('--pending lists each worker\'s broker request and [อนุมัติ] 
   assert.match(res.stdout, a.qid);
   assert.doesNotMatch(res.stdout, /which region/);
   assert.equal(res.stdout.trim().split('\n').length, 2);
+  // #679: a request the broker queued with why push auto asks leads its parentheses with it.
+  writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, pushAsks: 'push.followTags is true, so the push sends tags too' }));
+  assert.match(run(s, ['--pending']).stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(push auto asks: push\.followTags is true, so the push sends tags too; its wait ends at \d\d:\d\d/m);
 });
 
 // #605: a thread's [อนุมัติ] question the owner already answered kept being listed after its hour passed unused, so the

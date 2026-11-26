@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ownerProof } from '../skills/master/scripts/lib/approve.mjs';
+import { ownerProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
 
 const A = 'a-5678efab';
 const B = 'a-1234abcd';
@@ -112,4 +112,14 @@ test('a yes for another item beside a complaint about this one is not its yes', 
     assert.equal(proof(s, A, 'worker-a').ok, false, s);
   }
   assert.equal(proof('worker-a failed again, worker-b yes', B, 'worker-b').ok, true, "it is still worker-b's yes");
+});
+
+// #679: --pending and the broker's watch line lead with why push auto asks, kept to one line; a request with none adds nothing.
+test('pushAsksLine names the broker\'s reason on one line, and nothing for a request without one', () => {
+  assert.equal(pushAsksLine({ pushAsks: 'branch fix/demo tracks origin/main (upstream of another name): run git branch --unset-upstream' }), 'push auto asks: branch fix/demo tracks origin/main (upstream of another name): run git branch --unset-upstream; ');
+  assert.equal(pushAsksLine({ pushAsks: 'a\nb' }), 'push auto asks: a b; ');
+  assert.equal(pushAsksLine({ pushAsks: 'another repo (/x\u001b[2Jy)' }), 'push auto asks: another repo (/x[2Jy); ', 'no control character reaches the chat line');
+  assert.equal(pushAsksLine({ pushAsks: 'a\u009b2Jb' }), 'push auto asks: a2Jb; ', 'nor a C1 control (CSI)');
+  assert.equal(pushAsksLine({ pushAsks: 'x'.repeat(300) }), `push auto asks: ${'x'.repeat(200)}; `, 'cut to 200');
+  for (const r of [{}, { pushAsks: '' }, { pushAsks: 3 }, undefined]) assert.equal(pushAsksLine(r), '');
 });

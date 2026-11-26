@@ -3446,6 +3446,7 @@ export const register: Register = on => {
             <Text color={P.dim}>{age(now - req.createdMs)} ที่แล้ว · {c.expired ? 'หมดเวลา' : `เหลือ ${left(req.expiresMs - now)}`}</Text>
           </Box>
           {reason && <Text color={P.dim}>  เหตุผล: {cut(clean(reason))}</Text>}
+          {req.pushAsks && <Text color={P.warn} wrap="wrap">  ทำไมถาม push: {clean(req.pushAsks)}</Text>}
           <Text color={P.dim} wrap="wrap">  cwd {clean(req.cwd)}</Text>
           {c.danger && <Text color={P.bad}>  ⚠ อันตราย: {c.danger}</Text>}
           {done ? (

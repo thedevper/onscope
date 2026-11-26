@@ -92,7 +92,7 @@ import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/liv
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
@@ -932,7 +932,7 @@ function pendingList() {
   const reg = readRegistry().workers ?? [];
   const all = queued(D);
   const lines = reg.flatMap((w) => [
-    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}, open until ${hhmm(r.expires)}` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`})`),
+    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}${r.deferred ? `deferred since ${hhmm(r.deferred)}, open until ${hhmm(r.expires)}` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`})`),
     ...openQuestions(w).flatMap(({ what: q, stamp }) => {
       // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
       // record after its own stamp, else one within the hour (RELAY_MS; the same words asked later are a new ask). It

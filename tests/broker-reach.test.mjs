@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -935,4 +935,133 @@ test('under the default push auto, a push from another repo, a quoted push word,
   }
   assert.equal(recs(s).length, 2); // the two own pushes allowed: fix/demo first, then fix/based made from origin/main
   assert.equal(await ownOutcome(s, 'git push origin fix/demo'), 'allow', 'the same push, put back');
+});
+// #679: a worker's own push went to the owner under push auto because its branch tracked origin/main, and nobody could
+// see why. A push the switch would let run but the own-branch checks refuse is queued with the reason in plain words.
+const ownInput = (s, command, cwd = OWN) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: s.session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+async function ownQueued(s, command, cwd = OWN) {
+  const b = run([], s.env, ownInput(s, command, cwd));
+  const file = await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')));
+  const req = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
+  b.child.kill('SIGTERM');
+  await b.done;
+  rmSync(s.queue, { recursive: true, force: true });
+  return req;
+}
+test('#679: a push queued for an upstream of another name says so, with the fix; the watch line carries it', async () => {
+  const s = ownSetup(null);
+  await withConfig('branch.fix/demo.remote', 'origin', () => withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => {
+    assert.equal((await ownQueued(s, 'git push origin fix/demo')).pushAsks, 'branch fix/demo tracks origin/main (upstream of another name): run git config --unset-all branch.fix/demo.merge && git config --unset-all branch.fix/demo.remote');
+    assert.match((await ownQueued(s, lease())).pushAsks ?? '', /^branch fix\/demo tracks origin\/main /, 'the lease too');
+    const w = run(['--watch', '--once', '--for', '20'], s.env);
+    const b = run([], s.env, ownInput(s, 'git push origin fix/demo'));
+    const o = await w.done;
+    b.child.kill('SIGTERM');
+    await b.done;
+    rmSync(s.queue, { recursive: true, force: true });
+    assert.match(o.stdout, /request Bash: git push origin fix\/demo \(push auto asks: branch fix\/demo tracks origin\/main \(upstream of another name\): run git config --unset-all branch\.fix\/demo\.merge && git config --unset-all branch\.fix\/demo\.remote; its wait ends at/);
+    // The worker's own answer when the wait ends leads with it, so the worker can fix its push itself.
+    writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ ...FAST, timeoutSeconds: 1 }));
+    try {
+      const end = await run([], s.env, ownInput(s, 'git push origin fix/demo')).done;
+      assert.match(end.stdout, /push auto asks: branch fix\/demo tracks origin\/main \(upstream of another name\): run git config --unset-all branch\.fix\/demo\.merge && git config --unset-all branch\.fix\/demo\.remote\. No answer from the owner within 1 s/);
+      assert.match(end.stdout, /If you fix the push as the reason says, run the same call again: once push auto lets it run, this deferred request is withdrawn/);
+    } finally {
+      writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
+      rmSync(s.queue, { recursive: true, force: true });
+    }
+  }));
+  // Two upstream values, its own name first: the reason names the other one. With no branch.<b>.remote, git branch
+  // --unset-upstream exits 128, so the fix named is the one that works, and it does.
+  git(OWN, 'config', 'branch.fix/demo.merge', 'refs/heads/fix/demo');
+  git(OWN, 'config', '--add', 'branch.fix/demo.merge', 'refs/heads/main');
+  const fixes = (reason, env = {}) => {
+    execSync(reason.split(': run ')[1], { cwd: OWN, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', ...env } });
+    assert.throws(() => execFileSync('git', ['-C', OWN, 'config', '--get-all', 'branch.fix/demo.merge'], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', ...env } }), 'the fix unset it');
+  };
+  try {
+    const why = (await ownQueued(s, 'git push origin fix/demo')).pushAsks;
+    assert.equal(why, 'branch fix/demo tracks main (upstream of another name): run git config --unset-all branch.fix/demo.merge');
+    fixes(why);
+    // Its own name twice: no other name to tell, still the fix.
+    git(OWN, 'config', 'branch.fix/demo.merge', 'refs/heads/fix/demo');
+    git(OWN, 'config', '--add', 'branch.fix/demo.merge', 'refs/heads/fix/demo');
+    assert.equal((await ownQueued(s, 'git push origin fix/demo')).pushAsks, 'branch fix/demo sets its own name as its upstream more than once: run git config --unset-all branch.fix/demo.merge');
+    git(OWN, 'config', '--unset-all', 'branch.fix/demo.merge');
+    // The remote '.' (a local upstream) names no remote in the reason, and the fix unsets it too.
+    git(OWN, 'config', 'branch.fix/demo.remote', '.');
+    git(OWN, 'config', 'branch.fix/demo.merge', 'refs/heads/main');
+    assert.equal((await ownQueued(s, 'git push origin fix/demo')).pushAsks, `branch fix/demo tracks main (upstream of another name): ${'run git config --unset-all branch.fix/demo.merge && git config --unset-all branch.fix/demo.remote'}`);
+  } finally {
+    for (const k of ['merge', 'remote']) spawnSync('git', ['-C', OWN, 'config', '--unset-all', `branch.fix/demo.${k}`], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } }); // unset or already gone
+  }
+  // An upstream in the global config (the broker's HOME): the fix names --global, and works there.
+  const home = join(s.env.HOME, '.gitconfig');
+  writeFileSync(home, '[branch "fix/demo"]\n\tmerge = refs/heads/main\n');
+  try {
+    const why = (await ownQueued(s, 'git push origin fix/demo')).pushAsks;
+    assert.equal(why, 'branch fix/demo tracks main (upstream of another name): run git config --global --unset-all branch.fix/demo.merge');
+    fixes(why, { GIT_CONFIG_GLOBAL: home });
+  } finally {
+    rmSync(home, { force: true });
+  }
+});
+test('#679: the other own-branch refusals carry their reason; a force push or a push the switch asks about carries none', async () => {
+  const s = ownSetup(null);
+  await withConfig('push.followTags', 'true', async () => assert.match((await ownQueued(s, 'git push origin fix/demo')).pushAsks ?? '', /push\.followTags is true/));
+  await withConfig('remote.origin.push', 'refs/heads/fix/demo:refs/heads/main', async () => assert.match((await ownQueued(s, 'git push origin fix/demo')).pushAsks ?? '', /remote\.origin\.push/));
+  assert.match((await ownQueued(s, 'git -C sub push origin fix/demo')).pushAsks ?? '', /another repo/);
+  git(OWN, 'switch', '-q', '--no-track', '-c', 'trunk-679'); // its own name: no state from the tests above
+  git(OWN, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk-679');
+  try {
+    assert.equal((await ownQueued(s, 'git push origin trunk-679')).pushAsks, 'trunk-679 is the clone\'s default branch');
+  } finally {
+    git(OWN, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    git(OWN, 'switch', '-q', 'fix/demo');
+    git(OWN, 'branch', '-q', '-D', 'trunk-679');
+  }
+  assert.equal((await ownQueued(s, 'git push origin fix/other')).pushAsks, 'fix/other is not the branch checked out in your worktree');
+  // No origin/HEAD and a branch made from a bare commit: the default cannot be read. An origin/HEAD that names a
+  // local branch names no branch of origin.
+  git(OWN, 'switch', '-q', '--no-track', '-c', 'fix/bare-679', execFileSync('git', ['rev-parse', 'main'], { cwd: OWN, encoding: 'utf8' }).trim());
+  git(OWN, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
+  try {
+    assert.equal((await ownQueued(s, 'git push origin fix/bare-679')).pushAsks, 'the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none)');
+    git(OWN, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/main');
+    assert.equal((await ownQueued(s, 'git push origin fix/bare-679')).pushAsks, 'the clone\'s origin/HEAD names no branch of origin');
+  } finally {
+    git(OWN, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    git(OWN, 'switch', '-q', 'fix/demo');
+    git(OWN, 'branch', '-q', '-D', 'fix/bare-679');
+  }
+  assert.equal((await ownQueued(s, 'git push --force origin fix/demo')).pushAsks, undefined, 'a force push: no own-branch refusal');
+  await withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => assert.equal((await ownQueued(ownSetup({ global: { push: 'ask' } }), 'git push origin fix/demo')).pushAsks, undefined, 'the switch asks'));
+});
+test('#679: once the worker fixes its push and push auto lets the same call run, its deferred request is withdrawn', async () => {
+  const s = ownSetup(null);
+  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ ...FAST, timeoutSeconds: 1 }));
+  try {
+    await withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => {
+      await run([], s.env, ownInput(s, 'git push origin fix/demo')).done; // the wait ends: deferred
+    });
+  } finally {
+    writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
+  }
+  const [file] = readdirSync(s.queue).filter((f) => f.endsWith('.json'));
+  const deferred = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
+  assert.ok(deferred.deferred && deferred.pushAsks, 'deferred, with its reason');
+  // Another call of the same worker (not this one) stays open.
+  const other = { ...deferred, id: '1763300000000-1', input: { command: 'git push -q origin fix/demo' } };
+  writeFileSync(join(s.queue, `${other.id}.json`), JSON.stringify(other));
+  // ownOutcome reads any request file as queued, and two are there: read the answer itself.
+  const o = await run([], s.env, ownInput(s, 'git push origin fix/demo')).done;
+  assert.equal(JSON.parse(o.stdout).hookSpecificOutput.decision.behavior, 'allow', 'fixed: push auto lets it run');
+  assert.deepEqual(readdirSync(s.queue).filter((f) => /\.(?:json|decision)$/.test(f)), [`${other.id}.json`], 'its own deferred request is withdrawn, the other kept');
+  rmSync(s.queue, { recursive: true, force: true });
+});
+test('#679: a plain own push of a branch with no upstream still runs', async () => {
+  const s = ownSetup(null);
+  assert.throws(() => execFileSync('git', ['-C', OWN, 'config', '--get', 'branch.fix/demo.merge'], { stdio: 'ignore' }), 'no upstream');
+  assert.equal(await ownOutcome(s, 'git push origin fix/demo'), 'allow');
+  assert.deepEqual(recs(s).map((r) => r.proof), ['push-auto']);
 });

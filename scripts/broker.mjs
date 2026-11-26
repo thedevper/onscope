@@ -165,13 +165,14 @@ const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push
 // (ownLease, ownRepoPush). Any other line goes to the pane: a chain's other steps can push or change what the push
 // sends, and no allowlist of them held. Owner 2026-11-26: the same push with --force-with-lease (LEASE's shapes: no
 // expected value, no +, no :<other>) runs too, with no go or open PR; its proof word is own-lease.
-function ownPush(input, worker) {
+function ownPush(input, worker, why = {}) {
   if (!worker?.worktree) return false;
-  if (ownLease(input, worker, PUSH, false)) return 'push-auto';
+  if (ownLease(input, worker, PUSH, false, why)) return 'push-auto';
   // Unlike the go's and PR care's lease, a default it cannot read refuses it: no go or PR says the branch is no default.
-  return ownLease(input, worker, LEASE, false) ? 'own-lease' : false;
+  return ownLease(input, worker, LEASE, false, why) ? 'own-lease' : false;
 }
-export async function pushRunsBySwitch(input, worker) {
+// #679: a push the switch would let run but ownPush refuses leaves its reason in `why.text`.
+export async function pushRunsBySwitch(input, worker, why = {}) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return false;
   try {
     const command = String(input.tool_input?.command ?? '');
@@ -189,7 +190,7 @@ export async function pushRunsBySwitch(input, worker) {
     if (eff.some((e) => e.value === 'ask')) return false;
     // A push auto the owner did not confirm (the default): only the worker's own branch, plain or with a lease
     // (ownPush); a bare --force, a + refspec, main, a tag or another branch still asks. The proof word is returned.
-    return !eff.some((e) => e.scope === 'default') ? 'push-auto' : ownPush(input, worker);
+    return !eff.some((e) => e.scope === 'default') ? 'push-auto' : ownPush(input, worker, why);
   } catch {
     return false;
   }
@@ -247,7 +248,8 @@ const DENIED = 'Denied by the owner in the onscope master pane. Do not retry; re
 // works only in claude -p, and workers are interactive --bg sessions, so the broker keeps the request itself: deferred
 // for a day, its nonce unchanged, pressable in the pane and decided by --approve as before.
 export const DEFER_MS = 24 * 60 * 60 * 1000;
-const deferredText = (id, secs) => `No answer from the owner within ${secs} s, so this call did not run. The request stays open as deferred ${id}: the owner can still allow it in the master pane or the master chat, and then the master tells you to run exactly this same call once more, which passes without a new prompt. Do not ask it again in your thread: note "waiting for approval: deferred ${id}" there (waiting_on_owner) and carry on with other work.`;
+// #679: `asks`, the broker's pushAsks, leads the answer, so the worker can fix its own push (git branch --unset-upstream).
+const deferredText = (id, secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No answer from the owner within ${secs} s, so this call did not run. The request stays open as deferred ${id}: the owner can still allow it in the master pane or the master chat, and then the master tells you to run exactly this same call once more, which passes without a new prompt. Do not ask it again in your thread: note "waiting for approval: deferred ${id}" there (waiting_on_owner) and carry on with other work.${asks ? ' If you fix the push as the reason says, run the same call again: once push auto lets it run, this deferred request is withdrawn, so take the note out.' : ''}`;
 // The input a rerun must repeat: every field but Bash's description and timeout, which Claude picks anew each time.
 const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
 const callOf = (tool, input) => {
@@ -258,10 +260,10 @@ const callOf = (tool, input) => {
 // (`allow <nonce>`, as the pane and --approve write it) passes this call at once, once: both files are removed and the
 // carry recorded under the approvals lock, so two reruns cannot both ride on it. A deny on one denies it. One with no
 // decision is removed: this call's own request, queued next, is the one open now.
-async function rerunOf(input, worker, D, queue) {
-  if (!existsSync(queue)) return undefined;
-  const call = callOf(input.tool_name, input.tool_input);
+function deferredOf(input, worker, queue) {
   const mine = [];
+  if (!existsSync(queue)) return mine;
+  const call = callOf(input.tool_name, input.tool_input);
   for (const f of readdirSync(queue)) {
     if (!/^\d+-\d+\.json$/.test(f)) continue;
     let r;
@@ -272,6 +274,10 @@ async function rerunOf(input, worker, D, queue) {
     }
     if (r?.deferred && Date.parse(r.expires) > Date.now() && r.id === f.slice(0, -5) && r.worker === worker.name && r.cwd === input.cwd && /^[0-9a-f]{32}$/.test(r.nonce) && callOf(r.tool, r.input) === call) mine.push(r);
   }
+  return mine;
+}
+async function rerunOf(input, worker, D, queue) {
+  const mine = deferredOf(input, worker, queue);
   if (!mine.length) return undefined;
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
@@ -321,35 +327,51 @@ function defaultOf(run, worktree, branch) {
 // pushInsteadOf, submodule recursion, sshCommand, hooksPath, receivepack, mirror) is trusted: the guard is against a
 // worker's own wrong-ref push, not a steered one. A default that cannot be read refuses the own push; a lease (the go's or PR care's, as before #625)
 // still runs then, since it only rewrites the worker's own branch.
-function ownRepoPush(dir, worktree, branch, lease = false) {
+// #679: each refusal also leaves a short reason in plain words in `why.text`, which the queued request carries.
+function ownRepoPush(dir, worktree, branch, lease = false, why = {}) {
   const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
+  const no = (text) => ((why.text = text), false);
   // The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
   // elsewhere whose core.worktree names the worktree (its top folder is the worktree too) each have their own.
   const gitDir = (d) => { const r = run(d, 'rev-parse', '--absolute-git-dir'); return r.status === 0 ? real(r.stdout.trim()) : undefined; };
   const gd = gitDir(dir);
-  if (!gd || gd !== gitDir(worktree)) return false;
-  if (run(worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return false;
+  if (!gd || gd !== gitDir(worktree)) return no(gd && gitDir(worktree) ? `the push runs in another repo (${dir}), not your worktree's` : `the repo of ${dir} or of your worktree cannot be read`);
+  if (run(worktree, 'config', '--get-all', 'remote.origin.push').status !== 1) return no('the clone sets remote.origin.push, a push mapping that can send it to another ref');
   // push.default upstream (in any scope) sends `git push origin <b>` to the branch's upstream, so an upstream set to
   // origin/main pushes it to main. Only none, or its own name, keeps the destination <b> whatever push.default says.
   const up = run(worktree, 'config', '--get-all', `branch.${branch}.merge`);
-  if (!(up.status === 1 || (up.status === 0 && up.stdout === `refs/heads/${branch}\n`))) return false;
+  if (!(up.status === 1 || (up.status === 0 && up.stdout === `refs/heads/${branch}\n`))) {
+    // A failed spawn leaves stdout null: the reason then says the upstream cannot be read, and the push still queues.
+    if (up.status !== 0) return no(`the upstream of branch ${branch} cannot be read`);
+    const remote = String(run(worktree, 'config', '--get', `branch.${branch}.remote`).stdout ?? '').trim();
+    const other = up.stdout.split('\n').find((l) => l && l !== `refs/heads/${branch}`)?.replace(/^refs\/heads\//, '');
+    // The fix in the state found: git branch --unset-upstream exits 128 with no branch.<b>.remote, and with the key in
+    // global config, so each key is unset in each scope that sets it.
+    const fix = ['merge', 'remote'].flatMap((k) => {
+      const r = run(worktree, 'config', '--show-scope', '--get-all', `branch.${branch}.${k}`);
+      const scopes = r.status === 0 ? [...new Set(String(r.stdout ?? '').split('\n').filter(Boolean).map((l) => l.split('\t')[0]))] : [];
+      return scopes.map((sc) => (/^(?:local|global|system|worktree)$/.test(sc) ? `git config ${sc === 'local' ? '' : `--${sc} `}--unset-all branch.${branch}.${k}` : `unset branch.${branch}.${k} where ${sc} config sets it`));
+    }).join(' && ');
+    return no(`${other ? `branch ${branch} tracks ${remote && remote !== '.' ? `${remote}/` : ''}${other} (upstream of another name)` : `branch ${branch} sets its own name as its upstream more than once`}: run ${fix || 'git branch --unset-upstream'}`);
+  }
   // push.followTags in any scope also sends the annotated tags the commits reach.
-  if (run(worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return false;
+  if (run(worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends tags too');
   const def = defaultOf(run, worktree, branch);
-  return def === undefined ? lease : def !== '' && def !== branch;
+  if (def === undefined) return lease || no('the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none)');
+  return def === '' ? no('the clone\'s origin/HEAD names no branch of origin') : def === branch ? no(`${branch} is the clone's default branch`) : true;
 }
 // The worker's own branch a lease push (or with `re` MERGE, a merge push) sends, or undefined: the branch checked out in its worktree (worktrees share
 // one clone's refs, so another worker's branch is a local branch here too), pushed from the worktree's own repo (not
 // one made inside it, git init sub) to itself (a remote.origin.push mapping would send it to another ref, main, with no
 // :<dst> on the line), and never the clone's default branch.
 // With `lease` false (ownPush), a clone's default branch it cannot read refuses the push.
-function ownLease(input, worker, re = LEASE, lease = true) {
+function ownLease(input, worker, re = LEASE, lease = true, why = {}) {
   const branch = pushedBranch(input, worker.worktree, re);
   if (!branch) return undefined;
   const run = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 5000 });
   const own = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD');
-  if (own.status !== 0 || own.stdout.trim() !== branch) return undefined;
-  return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, lease) ? branch : undefined;
+  if (own.status !== 0 || own.stdout.trim() !== branch) return (why.text = `${branch} is not the branch checked out in your worktree`), undefined;
+  return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, lease, why) ? branch : undefined;
 }
 // #625: the merge rule's last push, `git push origin <branch>:main` after the squash, is the go's too: under the default
 // push auto it waited on the owner though the go is the merge yes. Only a plain push (no force, no +) of the worker's
@@ -415,7 +437,8 @@ async function recordAllow(input, worker, D, fields) {
 
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
-  const proof = await pushRunsBySwitch(input, worker);
+  const why = {};
+  const proof = await pushRunsBySwitch(input, worker, why);
   if (proof) {
     // #625: a push the switch let run left no trace, so it read as a push that raised no request. Recorded as the
     // switch's, never the owner's; a record that fails is said on stderr and the allow stands, as the switch says.
@@ -424,6 +447,9 @@ async function serve(input, worker, D) {
     } catch (err) {
       process.stderr.write(`onscope broker: the push switch's allow was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
     }
+    // #679: a worker that fixed its push (unset the upstream) and ran it again: its deferred request for this same call
+    // is spent, so it leaves the pane and --watch instead of waiting on the owner for a day.
+    for (const r of deferredOf(input, worker, join(D, 'queue'))) for (const f of [`${r.id}.json`, `${r.id}.decision`]) rmSync(join(D, 'queue', f), { force: true });
     answer('allow');
   }
   const queue = join(D, 'queue');
@@ -480,7 +506,7 @@ async function serve(input, worker, D) {
   const expires = now + timeoutSeconds * 1000;
   const request = {
     id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
-    worker: worker.name, created: isoLocal(now), expires: isoLocal(expires),
+    worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }),
   };
   // The one writer of the request file: the request, and its deferred rewrite below.
   const put = (r) => writeJsonAtomic(requestPath, r);
@@ -499,7 +525,7 @@ async function serve(input, worker, D) {
       const at = Date.now();
       put({ ...request, deferred: isoLocal(at), expires: isoLocal(at + DEFER_MS) });
       cleanup = () => {};
-      answer('deny', deferredText(id, timeoutSeconds));
+      answer('deny', deferredText(id, timeoutSeconds, why.text));
     }
     await new Promise((r) => setTimeout(r, pollMs));
   }
@@ -528,7 +554,7 @@ async function watch(args) {
     process.stderr.write('usage: broker.mjs --watch [--once [--fresh]] [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
   }
-  const { deferredDecided, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+  const { deferredDecided, pushAsksLine, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const D = dataDir();
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
@@ -536,7 +562,7 @@ async function watch(args) {
   // [key, line, held]: a plain --watch re-armed every 30 minutes would print a deferred one again each time (it was
   // shown while it waited, and --pending lists it), so it marks it seen without printing it.
   const lines = () => [
-    ...queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`, !once && !!r.deferred]),
+    ...queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`, !once && !!r.deferred]),
     ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`, false]),
   ];
   // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.

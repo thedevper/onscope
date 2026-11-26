@@ -17,6 +17,7 @@ export type Request = {
   createdMs: number
   expiresMs: number
   deferred?: boolean // #571: its wait ended unanswered; it stays open for a day
+  pushAsks?: string // #679: why push auto asks about this push of the worker's own branch
 }
 
 export const NONCE = /^[0-9a-f]{32}$/
@@ -61,6 +62,7 @@ export function parseRequest(stem: string, text: string): Request | string {
     createdMs,
     expiresMs,
     ...(typeof r.deferred === 'string' ? { deferred: true } : {}),
+    ...(typeof r.pushAsks === 'string' && r.pushAsks ? { pushAsks: r.pushAsks.replace(/[\u0080-\u009f]/g, '') } : {}), // C1 controls too: clean() keeps them
   }
 }
 

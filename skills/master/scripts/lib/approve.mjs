@@ -68,6 +68,9 @@ export const requestLine = (r) => {
   return `${r.tool}: ${String(what).replace(/\s+/g, ' ').slice(0, 200)}`;
 };
 
+// #679: why push auto asks about a worker's own push (the broker's pushAsks), as a lead-in for the chat line, or ''.
+export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsks ? `push auto asks: ${oneLine(r.pushAsks).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 200)}; ` : '');
+
 // A prompt the session got: a user entry that is no tool result. Claude Code's own meta lines with no origin (hook
 // context, reminders) are not prompts; a peer's message is (isMeta with origin peer), so it counts as the latest.
 // #425: a harness task notification (a background job ended) is Claude Code's, not anyone's message: no prompt, so one
