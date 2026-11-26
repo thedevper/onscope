@@ -63,8 +63,16 @@ const now = () => {
 // and 'diff read' are honest checks (143 of 248 real done lines on 2026-11-09 name no pass word), but a counted
 // 'before' ('3 fail before the fix') also leaves it open. No check, no tick.
 const passed = (check) => !!check && !/^unchecked\b/i.test(check) && !/(?<!\bpass(?:es|ed|ing)?:?\s+)\b[1-9]\d*\s+(?:(?:tests?|specs?|cases?)\s+)?(?:fail(?:s|ed|ing|ures?)?|errors?)\b|\b(?:fail(?:s|ed|ing|ures?)?|errors?)\s*[:=]?\s*[1-9]/i.test(check);
-// A stored value: cleaned to one line; refused when cleaning leaves nothing.
-const val = (raw, what) => S.oneLine(raw, 500) || fail(`${what} is empty or holds credential/<private> text; not saved`);
+// A stored value: cleaned to one line; refused when cleaning leaves nothing. Over its cap a field is cut with a
+// warning naming it; a note is refused instead, since a cut note lost a worker's Understanding unseen (#681).
+const val = (raw, what) => {
+  const chars = [...(S.oneLine(raw) || fail(`${what} is empty or holds credential/<private> text; not saved`))];
+  const max = what === 'note' ? 4000 : 500;
+  if (chars.length <= max) return chars.join('');
+  if (what === 'note') fail(`note is ${chars.length} characters, over the ${max} cap; nothing was written. Shorten it, or put the long text in a file and name the file in the note.`);
+  process.stderr.write(`map: ${what} is ${chars.length} characters, over its ${max} cap: cut to ${max} if this call saves\n`);
+  return chars.slice(0, max).join('');
+};
 const domain = (d = pos[0]) => {
   S.checkName(d, 'domain');
   if (!existsSync(join(S.domainDir(d), 'domain.md'))) {

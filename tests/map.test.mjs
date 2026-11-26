@@ -1153,3 +1153,34 @@ test('park --thread writes only the card: --title, --status, --waiting and --nod
   assert.match(t, /## Parked\n- reels series \(card: parked\.md\)\n/);
   assert.doesNotMatch(t, /- .*: x$|sess-p: y/m);
 });
+
+test('a --note keeps its full text up to 4000 characters and is refused, writing nothing, over that cap (#681)', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  ok(['thread', 'shop-demo', 'notes', '--session', 's1', '--note', `${'a'.repeat(1000)}\n${'b'.repeat(996)} END`]);
+  const file = dom('threads', 'notes.md');
+  const before = readFileSync(file, 'utf8');
+  assert.ok(before.includes(`s1: ${'a'.repeat(1000)} ⏎ ${'b'.repeat(996)} END\n`), 'the whole note is kept, its newline folded');
+  const over = map(['thread', 'shop-demo', 'notes', '--session', 's1', '--next', 'n', '--note', 'x'.repeat(4001)]);
+  assert.notEqual(over.code, 0);
+  assert.match(over.stderr, /note is 4001 characters, over the 4000 cap/);
+  assert.equal(readFileSync(file, 'utf8'), before, 'nothing written');
+  ok(['thread', 'shop-demo', 'edge', '--session', 's1', '--note', 'y'.repeat(4000)]);
+  assert.ok(readFileSync(dom('threads', 'edge.md'), 'utf8').includes(`s1: ${'y'.repeat(4000)}\n`), 'exactly the cap is kept');
+  for (const bad of ['<private>salary data</private>', 'the key is sk-' + 'a'.repeat(30)]) {
+    const res = map(['thread', 'shop-demo', 'notes', '--session', 's1', '--note', bad]);
+    assert.notEqual(res.code, 0, bad);
+    assert.match(res.stderr, /note is empty or holds credential\/<private> text/);
+  }
+  assert.equal(readFileSync(file, 'utf8'), before);
+});
+
+test('a one-line field other than the note keeps its 500 cap, and a cut warns with the field and both lengths (#681)', () => {
+  const { map, ok, dom } = setup();
+  ok(['init', 'shop-demo']);
+  const res = map(['thread', 'shop-demo', 'cut', '--session', 's1', '--next', 'n'.repeat(600)]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stderr, /map: next is 600 characters, over its 500 cap: cut to 500 if this call saves/);
+  assert.match(readFileSync(dom('threads', 'cut.md'), 'utf8'), new RegExp(`^- ${'n'.repeat(500)}$`, 'm'));
+  assert.doesNotMatch(map(['thread', 'shop-demo', 'cut', '--session', 's1', '--next', 'short']).stderr, /over its/);
+});
