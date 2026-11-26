@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { test } from 'node:test';
 import { masterStartLine } from '../scripts/lib/master.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { carriedFlags, endOld, intoMasterFailure, masterProcess, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf, terminalArgs } from '../skills/master/scripts/restart.mjs';
+import { carriedFlags, endOld, intoMasterFailure, masterProcess, orcaScript, paneHolds, selfRespawn, sessionRestart, surfaceHolds, surfaceOf, terminalArgs } from '../skills/master/scripts/restart.mjs';
 import { ROOT, run, tempDir } from './helpers.mjs';
 
 const SID = '6f1c2d3e-0000-4000-8000-00000000abcd';
@@ -96,7 +96,7 @@ test('the pane holds this process only when its first process is this one or an 
   assert.equal(paneHolds(tmux('50\n'), '%4', parentOf, 50), true, 'this process itself');
   assert.equal(paneHolds(tmux('31\n'), '%4', parentOf, 50), false, 'another pane');
   assert.equal(paneHolds(tmux('1\n'), '%4', parentOf, 50), false, 'init is everyone\'s ancestor and proves nothing');
-  assert.equal(paneHolds(tmux('', 1), '%4', parentOf, 50), false, 'no such pane');
+  assert.equal(paneHolds(tmux('', 1), '%4', parentOf, 50), null, 'no such pane, or no tmux: not known');
 });
 
 test('the old master is found as the nearest claude above this script, and ended only while its start time holds', () => {
@@ -164,12 +164,97 @@ test('restart.mjs --self hands the respawn to tmux, and says when tmux refuses o
   const out = underClaude(same, { ...env, TMUX: '' });
   assert.equal(out.code, 1);
   assert.match(out.stdout, /^onscope-master: skipped: the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: /);
-  // TMUX_PANE leaked in from another pane: nothing is respawned.
+  // TMUX_PANE leaked in from another pane: it does not count as tmux (#669), so nothing is respawned there and the
+  // master is in neither tmux nor cmux; the line to type is the short one for its own tab, with no env -u.
   rmSync(join(dir, 'args'));
   const leaked = underClaude(same, { ...env, FAKE_PANE_PID: '999999' });
   assert.equal(leaked.code, 1);
-  assert.match(leaked.stdout, /^onscope-master: skipped: tmux pane %4 does not run this master/);
+  assert.match(leaked.stdout, /^onscope-master: note: tmux pane %4 does not run this master \(its TMUX came from elsewhere\), so tmux is not used\nonscope-master: skipped: the master is in neither tmux nor cmux; to restart it, quit it and type in its tab: cd '\/work\/proj' && claude /);
+  assert.ok(!leaked.stdout.includes('env -u'), 'no line built for the other tmux server');
   assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
+});
+
+test('restart.mjs --self in an Orca tab hands the restart to orca-bridge, also with a stray TMUX_PANE (#669)', () => {
+  const dir = tempDir();
+  const fake = join(dir, 'tmux');
+  // A tmux server of another app: its pane %0 runs some other process (FAKE_HOLD: any pane runs this one; FAKE_FAIL:
+  // tmux cannot be read).
+  writeFileSync(fake, `#!/bin/sh\necho "$1" >> "${dir}/calls"\n[ "$1" = show-environment ] && { echo CMUX_PANEL_ID=wrong; exit 0; }\n[ "$1" = display-message ] && [ -n "$FAKE_FAIL" ] && exit 1\n[ "$1" = display-message ] && [ -n "$FAKE_HOLD" ] && { echo "$PPID"; exit 0; }\n[ "$1" = display-message ] && { echo 999999; exit 0; }\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  chmodSync(fake, 0o755);
+  const env = { ...masterEnv({ TMUX: '/x/.cmux/local-tmux/s,7,0', TMUX_PANE: '%0', TERM_PROGRAM: 'Orca' }), HOME: dir, ONSCOPE_TMUX: fake };
+  const same = ['--self', '--resume-same'];
+  // orca-bridge not installed: it says so and names no line for the owner to type.
+  const none = underClaude([...same, '--dry-run'], env);
+  assert.equal(none.code, 1);
+  assert.match(none.stdout, /skipped: this master runs in an Orca tab, and the orca-bridge plugin that restarts it there is not installed/);
+  assert.ok(!none.stdout.includes('type in its tab'), none.stdout);
+  // An installed orca-bridge (Claude Code's record): its orca.mjs restart runs, with --dry-run passed on, and its
+  // output and exit code are restart.mjs's.
+  const root = join(dir, '.claude', 'plugins', 'cache', 'onscope', 'orca-bridge', '0.2.2');
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  // The fake prints the TMUX_PANE it got (restart.mjs clears a stray one for what it starts) and, with FAKE_ORCA_KILL,
+  // is killed by a signal before it ends.
+  writeFileSync(join(root, 'scripts', 'orca.mjs'), "if (process.env.FAKE_ORCA_KILL) process.kill(process.pid, 'SIGKILL'); process.stdout.write(`orca ${process.argv.slice(2).join(' ')} pane=${process.env.TMUX_PANE ?? ''}\\n`); process.exit(process.argv.includes('--dry-run') ? 0 : 3);\n");
+  const version = (v) => {
+    mkdirSync(join(root, '.claude-plugin'), { recursive: true });
+    writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'orca-bridge', version: v }));
+  };
+  version('0.2.2');
+  writeFileSync(join(dir, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'onscope@onscope': [], 'orca-bridge@onscope': [{ scope: 'user', installPath: root }] } }));
+  const dry = underClaude([...same, '--dry-run'], env);
+  assert.equal(dry.code, 0, dry.stdout);
+  assert.match(dry.stdout, /note: tmux pane %0 does not run this master \(its TMUX came from elsewhere\), so tmux is not used\norca restart --dry-run pane=\n$/);
+  const real = underClaude(same, env);
+  assert.equal(real.code, 3);
+  assert.match(real.stdout, /\norca restart pane=\n$/);
+  // A fresh restart (--thread) in Orca resumes the same conversation, and says so.
+  assert.match(underClaude(['--self', '--thread', 'main', '--dry-run'], env).stdout, /note: in Orca the master comes back on the same conversation \(--resume\), not as a fresh session\norca restart --dry-run pane=\n$/);
+  // TMUX inherited with no %N pane at all, or one of another shape (even where tmux would answer for it): not tmux.
+  assert.match(underClaude([...same, '--dry-run'], { ...env, TMUX_PANE: '' }).stdout, /note: tmux pane \(none named\) does not run this master[^\n]*\norca restart --dry-run pane=\n$/);
+  assert.match(underClaude([...same, '--dry-run'], { ...env, TMUX_PANE: 'x', FAKE_HOLD: '1' }).stdout, /note: tmux pane x does not run this master[^\n]*\norca restart --dry-run pane=\n$/);
+  // tmux cannot be read: the note says it is not known, not that the pane runs another process.
+  assert.match(underClaude([...same, '--dry-run'], { ...env, FAKE_FAIL: '1' }).stdout, /note: could not confirm tmux pane %0 runs this master, so tmux is not used\norca restart --dry-run pane=\n$/);
+  // orca.mjs killed before it ends: said, and not a pass.
+  const killed = underClaude(same, { ...env, FAKE_ORCA_KILL: '1' });
+  assert.equal(killed.code, 1);
+  assert.match(killed.stdout, /failed: orca.mjs restart did not finish \(SIGKILL\)\n$/);
+  // An orca-bridge older than 0.2.2 has no restart: said in plain words, orca.mjs not run.
+  version('0.2.1');
+  const old = underClaude([...same, '--dry-run'], env);
+  assert.equal(old.code, 1);
+  assert.match(old.stdout, /skipped: orca-bridge 0\.2\.1 cannot restart the master; update it to 0\.2\.2 or later, then restart again\n$/);
+  assert.ok(!old.stdout.includes('orca restart'), old.stdout);
+  version('0.10.0');
+  assert.match(underClaude([...same, '--dry-run'], env).stdout, /\norca restart --dry-run pane=\n$/, 'versions compare by number');
+  // No Orca tab: the stray pane still never runs respawn-pane.
+  assert.match(underClaude([...same, '--dry-run'], { ...env, TERM_PROGRAM: 'Apple_Terminal' }).stdout, /skipped: the master is in neither tmux nor cmux/);
+  assert.ok(!existsSync(join(dir, 'args')), 'respawn-pane never ran');
+  assert.deepEqual([...new Set(readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n'))], ['display-message'], "the other server's environment is never read");
+  // A master really in its own tmux pane, in Orca: tmux restarts it, not orca-bridge.
+  const own = underClaude([...same, '--dry-run'], { ...env, TMUX_PANE: '%3', FAKE_HOLD: '1' });
+  assert.match(own.stdout, /^onscope-master: would run tmux 'respawn-pane' '-k' '-t' '%3' /, own.stdout);
+  assert.ok(!/orca restart|tmux is not used/.test(own.stdout), own.stdout);
+  assert.ok(readFileSync(join(dir, 'calls'), 'utf8').includes('show-environment'), 'its own tmux is read');
+});
+
+test('orcaScript finds an installed orca-bridge orca.mjs, user installs first, and nothing else', () => {
+  const cfg = tempDir();
+  assert.equal(orcaScript(cfg), undefined, 'no record');
+  const at = (name) => {
+    const root = join(cfg, name);
+    mkdirSync(join(root, 'scripts'), { recursive: true });
+    writeFileSync(join(root, 'scripts', 'orca.mjs'), '');
+    return root;
+  };
+  const [proj, user] = [at('p'), at('u')];
+  mkdirSync(join(cfg, 'plugins'));
+  const record = (plugins) => writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), typeof plugins === 'string' ? plugins : JSON.stringify({ plugins }));
+  record({ 'orca-bridge@m': [{ scope: 'project', installPath: proj }, { scope: 'user', installPath: user }] });
+  assert.equal(orcaScript(cfg), join(user, 'scripts', 'orca.mjs'));
+  record({ 'orca-bridgex@m': [{ installPath: user }], 'onscope@m': [{ installPath: user }], 'orca-bridge@m': [{ installPath: relative(process.cwd(), user) }, { installPath: join(cfg, 'gone') }] });
+  assert.equal(orcaScript(cfg), undefined, 'another plugin, a relative path (one that exists from here), a missing folder');
+  record('not json');
+  assert.equal(orcaScript(cfg), undefined);
 });
 
 test('restart.mjs --self starts a fresh master only once its handoff is in a thread it owns, and records where', () => {

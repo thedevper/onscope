@@ -26,6 +26,7 @@ import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths
 import { which } from '../../../scripts/lib/tools.mjs';
 import { checkName, domainDir, frontmatter, listDomains, sessionSlug } from '../../map/scripts/store.mjs';
 import { installedRoot, TARGETS } from './shim.mjs';
+import { inOrca } from './lib/orca.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -405,12 +406,41 @@ export const tmuxLiteral = (s) => String(s).replaceAll('#', '##');
 // Whether tmux pane `pane` runs this process: its first process (#{pane_pid}) is this one or an ancestor.
 // `tmux` runs tmux with the given arguments; `parentOf` gives a pid's parent pid. The pane is looked up on the
 // server TMUX names; a pane of the same id on another server has another first process, so it is refused too.
+// null when tmux could not be read (no tmux, no such pane on that server): not held, and not known either.
 export function paneHolds(tmux, pane, parentOf, pid = process.pid) {
   const r = tmux(['display-message', '-p', '-t', pane, '#{pane_pid}']);
-  const panePid = r.status === 0 ? Number(String(r.stdout).trim()) : NaN;
+  if (r.status !== 0) return null;
+  const panePid = Number(String(r.stdout).trim());
   if (!Number.isInteger(panePid) || panePid <= 1) return false;
   for (let hop = 0; hop < 16 && pid > 1; hop++, pid = parentOf(pid)) if (pid === panePid) return true;
   return false;
+}
+
+// orca-bridge's orca.mjs, by Claude Code's record of installed plugins in config folder `cfg` (any orca-bridge@…
+// key, user installs first); undefined when no installed copy has it. An Orca master restarts through it (#669).
+export function orcaScript(cfg) {
+  let plugins;
+  try {
+    plugins = readJson(join(cfg, 'plugins', 'installed_plugins.json'))?.plugins;
+  } catch {}
+  const entries = Object.entries(plugins ?? {}).flatMap(([key, list]) => (key.startsWith('orca-bridge@') && Array.isArray(list) ? list : []));
+  for (const p of entries.sort((a, b) => (b?.scope === 'user') - (a?.scope === 'user'))) {
+    const file = typeof p?.installPath === 'string' && isAbsolute(p.installPath) ? join(p.installPath, 'scripts', 'orca.mjs') : '';
+    if (file && existsSync(file)) return file;
+  }
+  return undefined;
+}
+
+// The first orca-bridge whose orca.mjs has `restart` (#669).
+export const ORCA_RESTART_SINCE = '0.2.2';
+// The version in the plugin.json of the orca-bridge copy that holds orca.mjs `script`; '' when it has none.
+export function orcaVersion(script) {
+  try {
+    const v = readJson(join(script, '..', '..', '.claude-plugin', 'plugin.json'))?.version;
+    return typeof v === 'string' ? v : '';
+  } catch {
+    return '';
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
@@ -421,9 +451,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   }
   // ONSCOPE_TMUX is a test-only seam (a fake tmux); nothing else sets it.
   const tmux = (args) => spawnSync(process.env.ONSCOPE_TMUX || 'tmux', args, { encoding: 'utf8', timeout: 10000 });
+  const parentOf = (pid) => Number(psOut(['-o', 'ppid=', '-p', String(pid)]).trim()) || 0;
+  // For the master (--self): a TMUX with no pane that runs it (no %N TMUX_PANE, or one tmux does not find running it)
+  // was inherited from another app or server (an Orca tab opened from cmux's local tmux, #669), so it does not count
+  // as tmux here, nor for what this script starts.
+  const held = !o.self || !process.env.TMUX ? true : /^%\d+$/.test(process.env.TMUX_PANE ?? '') ? paneHolds(tmux, process.env.TMUX_PANE, parentOf) : false;
+  if (held !== true) {
+    const pane = `tmux pane ${process.env.TMUX_PANE || '(none named)'}`;
+    process.stdout.write(`${MASTER_NAME}: note: ${held === null ? `could not confirm ${pane} runs this master` : `${pane} does not run this master (its TMUX came from elsewhere)`}, so tmux is not used\n`);
+    process.env.TMUX = process.env.TMUX_PANE = '';
+  }
   // NAME=value, or -NAME for one removed; read from the server's global and the pane's session environment.
   const names = !process.env.TMUX ? [] : [['-g'], ['-t', process.env.TMUX_PANE ?? '']].flatMap((a) => envNames(tmux(['show-environment', ...a]).stdout));
-  const parentOf = (pid) => Number(psOut(['-o', 'ppid=', '-p', String(pid)]).trim()) || 0;
   // Whether a shell runs claude process `proc` (in cmux the surface keeps that shell, which gets the line typed), and
   // lives on after it: a `zsh -c claude` (a profile's command) exits with claude, and its tab or surface closes.
   const shellRuns = (proc) => {
@@ -531,6 +570,24 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     process.exit(0);
   }
   const fresh = !o['resume-same'];
+  // An Orca tab (no tmux pane of its own): orca-bridge brings the master back in a new tab on the same conversation.
+  if (!process.env.TMUX && inOrca(process.env.TERM_PROGRAM)) {
+    const script = orcaScript(configDir());
+    if (!script) {
+      process.stdout.write(`${MASTER_NAME}: skipped: this master runs in an Orca tab, and the orca-bridge plugin that restarts it there is not installed; install orca-bridge from the onscope marketplace, then restart again\n`);
+      process.exit(1);
+    }
+    const v = orcaVersion(script);
+    if (v && v.localeCompare(ORCA_RESTART_SINCE, undefined, { numeric: true }) < 0) {
+      process.stdout.write(`${MASTER_NAME}: skipped: orca-bridge ${v} cannot restart the master; update it to ${ORCA_RESTART_SINCE} or later, then restart again\n`);
+      process.exit(1);
+    }
+    if (fresh) process.stdout.write(`${MASTER_NAME}: note: in Orca the master comes back on the same conversation (--resume), not as a fresh session\n`);
+    // No timeout: a kill midway could leave a new tab that ends this master with nothing said here.
+    const t = spawnSync(process.execPath, [script, 'restart', ...(o['dry-run'] ? ['--dry-run'] : [])], { stdio: 'inherit' });
+    if (t.status === null) process.stdout.write(`${MASTER_NAME}: failed: orca.mjs restart did not finish (${t.error?.message || t.signal})\n`);
+    process.exit(t.status ?? 1);
+  }
   const master = masterProcess();
   const r = selfRespawn(process.env, master?.argv ?? [], names, { resume: !fresh, old: master, cmux, shellParent: Boolean(cmux) && shellRuns(master), surface: lookup(master) });
   const h = r.error || !fresh ? {} : o.thread ? findHandoff(o.thread, r.sid) : { error: 'a fresh restart needs --thread <the thread holding its handoff note>; or restart with --resume-same' };
@@ -544,9 +601,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       process.stdout.write(`${MASTER_NAME}: skipped: cmux surface ${r.cmux.surface} does not run this master${why}; to restart it, quit it and type in its tab: ${r.manual}\n`);
       process.exit(1);
     }
-  } else if (!paneHolds(tmux, process.env.TMUX_PANE, parentOf)) {
-    process.stdout.write(`${MASTER_NAME}: skipped: tmux pane ${process.env.TMUX_PANE} does not run this master (its TMUX_PANE came from elsewhere); to restart it, quit it and type in its tab: ${r.manual}\n`);
-    process.exit(1);
   }
   // Kept, so a respawn that fails leaves the running (old) master with the file its worker.mjs checks against.
   // Missing or not JSON: nothing to put back.
