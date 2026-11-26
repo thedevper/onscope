@@ -12,7 +12,7 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entries, isResult, isYes, plainAnswer, textOf, typedByOwner } from '../../../../scripts/safety-confirm.mjs';
+import { entries, isNo, isResult, isYes, plainAnswer, textOf, typedByOwner } from '../../../../scripts/safety-confirm.mjs';
 
 import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from './approvals.mjs';
 
@@ -405,6 +405,24 @@ const about = (q) => {
   const t = q.replace(MARKS, '').replace(/\s*\[[^\]]*\]\s*$/, '');
   return ([...t].length > 80 ? `${[...t].slice(0, 79).join('')}…` : t).replace(/[\r\n]+/g, ' ').trim();
 };
+// #676: the question's words in full (marks and its last [choices] off, spacing folded), as Claude's reply shows them.
+const wordsOf = (q) => q.replace(MARKS, '').replace(/\s*\[[^\]]*\]\s*$/, '').replace(/\s+/g, ' ').trim();
+const ASKS = /\?|\[[^\]]*\|[^\]]*\]|ไหม|มั้ย|หรือเปล่า|รึเปล่า/;
+// The reply's last ask is q: it shows q's words or its id, and nothing after the last of them asks anything else (q's
+// own [choices] aside). A question with no words of its own matches nothing.
+const lastAskIs = (reply, q) => {
+  const w = wordsOf(q);
+  if (!w) return false;
+  const t = reply.replace(/\s+/g, ' ');
+  const id = questionId(q);
+  const byId = [...t.matchAll(new RegExp(`(?<![\\w-])${escape(id)}(?![\\w-])`, 'g'))].at(-1);
+  const at = t.lastIndexOf(w);
+  const end = Math.max(at < 0 ? -1 : at + w.length, byId ? byId.index + id.length : -1);
+  return end >= 0 && !ASKS.test(t.slice(end).replace(/^\s*\[[^\]]*\]/, ''));
+};
+// An owner prompt that is itself a stop or a no ("wait, hold off", "no"); one that merely holds an "if" or a "?" (or
+// the master's --wake text, typed as the owner's words are) is none.
+const OWNER_STOP = /^(?:n$|no\b|nope|wait|hold|stop|cancel|don'?t|not (?:now|yet)|หยุด|รอ|ยกเลิก|อย่า|ไม่)/;
 const PANE_MS = 2 * 60 * 1000;
 export function paneProof(all, q, name, now = Date.now(), { since, deliveries = [], sessions, others = [] } = {}) {
   const choices = choicesOf(q);
@@ -413,12 +431,15 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
   const delivered = (p) => deliveries.some((d) => d?.by === 'pane' && d.worker === name && (sessions === undefined || sessions.includes(d.session))
     && String(d.text ?? '').trim() === p.text && Date.parse(d.at) <= Date.parse(p.at) + 1000 && Date.parse(p.at) - Date.parse(d.at) < PANE_MS);
   const byPane = (e) => e?.origin?.kind === 'plugin' && e.origin.name === 'onscope' && e.origin.asUser === true;
+  let stopped = false; // a prompt newer than this one is a stop or a no (a plain yes then "wait"); whoever sent it, it holds
   for (let at = all.length - 1; at >= 0; at--) {
     const p = promptOf(all[at]);
     if (!p) continue;
     const t = Date.parse(p.at);
     if (!Number.isFinite(t)) continue;
     if (!(now - t < RELAY_MS) || (since !== undefined && !(t > Date.parse(since)))) break;
+    const later = stopped;
+    if (OWNER_STOP.test(plainAnswer(p.text))) stopped = true;
     if (!typedByOwner(p.e) && !(byPane(p.e) && delivered(p))) continue;
     // The pane's own shapes only: one answer, or its header (`คำตอบทุกข้อ (2): `) and numbered items; a message that
     // merely holds such an item (the master's --wake text) is none.
@@ -432,6 +453,13 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
     }).find((x) => x !== undefined);
     if (answer === undefined) continue;
     const choice = choiceLabel(answer);
+    // #676: a plain yes or no the owner typed in the worker's own session, the one question open (with another open it
+    // says not which): the yes picks the first choice, the no is a deny. Claude's text, a peer's or the pane's never.
+    // It answers what Claude's reply just before it asked last (lastAskIs), and no later stop of the owner's takes it back.
+    if (!others.length && !choices.includes(choice) && typedByOwner(p.e) && !later && lastAskIs(lastReplyBefore(all, at), q)) {
+      const decision = isYes(p.text) || plainAnswer(p.text) === 'อนุมัติ' ? 'allow' : isNo(p.text) ? 'deny' : undefined;
+      if (decision) return { decision, ...(decision === 'allow' && choices.length ? { choice: choices[0] } : {}), entry: { timestamp: p.at, promptSource: p.e.promptSource }, text: p.text };
+    }
     if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) continue; // a free-text reply is no press
     return { decision: choices.length && choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: p.at, promptSource: p.e.promptSource ?? (byPane(p.e) ? 'pane' : undefined) }, text: p.text };
   }

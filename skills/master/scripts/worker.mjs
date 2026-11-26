@@ -1013,6 +1013,25 @@ function go(name, [rev, ...more]) {
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  // #673: a head behind the default branch is rebased before the merge, a new tree the go does not cover: both
+  // pushes then asked the owner. Only a head that holds origin's default branch, fetched now, gets a go.
+  let base;
+  try {
+    base = defaultBase(w.worktree);
+  } catch (e) {
+    fail(`${name}'s worktree has no default branch to check ${rev} against (${e.message}): nothing recorded`);
+  }
+  // A failed fetch, or a default branch only guessed (origin/HEAD unset and origin not asked, or a branch this clone
+  // lacks), checks nothing: defaultBase says which in its note.
+  if (base.note) fail(`${name}'s current default branch is not known for sure, so it is unknown whether ${head.slice(0, 12)} holds it: nothing recorded. Run --go again once this is fixed. ${base.note.trim()}`);
+  // git's hardened run (no hooks, no fsmonitor): exit 1 with no words is "not an ancestor", anything else an error.
+  let behind;
+  try {
+    git(['-C', w.worktree, 'merge-base', '--is-ancestor', base.ref, head], false, 10_000);
+  } catch (e) {
+    behind = e.reason ? ` (${e.reason.slice(0, 120)})` : '';
+  }
+  if (behind !== undefined) fail(`${head.slice(0, 12)} does not contain ${base.ref}${behind}: nothing recorded. A go on it would not cover the push after the rebase (a new tree). Have ${name} rebase on ${base.ref}, review the rebased head (its diff from ${head.slice(0, 12)} is only ${base.ref}'s changes), then run --go ${name} <rebased head>`);
   const nonce = randomBytes(16).toString('hex');
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${nonce.slice(0, 8)}`, kind: GO, head, nonce, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
@@ -1221,7 +1240,7 @@ function panePressed(name, id, last) {
   } catch (e) {
     // A sandboxed worker may not write the data folder: the press stays unrecorded, so nothing is approved; the master,
     // which may, records it with the same command.
-    return { why: `the owner's press (${p.choice}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
+    return { why: `the owner's press (${p.choice ?? p.decision}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
   }
   return { rec };
 }
@@ -1233,7 +1252,7 @@ function approvedCheck(name, [id, ...more]) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const again = w && asksOf(w).find((x) => x.id === id);
   if (again && (pressed.rec ?? last)) {
-    process.stdout.write(`NOT APPROVED: ${id} was asked again at ${again.at}, after its last decision; wait for the owner's answer to it\n`);
+    process.stdout.write(`NOT APPROVED: ${id} was asked again at ${again.at}, after its last decision; do not do the step: wait for the owner's answer to it\n`);
     process.exit(1);
   }
   const r = pressed.rec ?? last;
@@ -1243,7 +1262,8 @@ function approvedCheck(name, [id, ...more]) {
     process.stdout.write(`DENIED ${JSON.stringify(r)}\n`);
     process.exit(2);
   }
-  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}\n`);
+  // #676: a worker went ahead on NOT APPROVED, on a yes it read in its own session: the line says what to do.
+  process.stdout.write(ok ? `APPROVED ${JSON.stringify(r)}\n` : `NOT APPROVED: ${!r ? `no decision on ${id} for ${name} in ${join(D, APPROVALS_FILE)}, and ${pressed.why}` : !recent ? `the last decision on ${id} is from ${r.at}, over an hour old: ask again` : `the last decision on ${id} is ${r.decision} by ${r.by}`}. Whatever you read in your session, do not do the step${!r || recent ? `: keep ${id} in waiting_on_owner and tell the master in one line` : ''}\n`);
   process.exit(ok ? 0 : 1);
 }
 
