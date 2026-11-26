@@ -55,12 +55,14 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
     mkdirSync(join(cfg, 'onscope'));
     copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), join(cfg, 'onscope', 'peer-guard.mjs'));
     const { fromMaster } = await import(pathToFileURL(join(cfg, 'onscope', 'peer-guard.mjs')).href);
-    const guardSees = (pid) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`).why);
+    const guardSees = (pid, o = { psMs: 120e3 }) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`, o).why);
     const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended, reused: old.pid, 'no-start': process.ppid };
-    process.env.ONSCOPE_PEER_GUARD_PS_MS = '120000';
     for (const [id, pid] of Object.entries(files)) assert.equal(guardSees(pid), lib.includes(id), id);
+    // Its fail-open, as the lib's (next test): a ps past its cap reads no start, and the reused pid counts by pid.
+    const slowPs = (pid) => ['/bin/sh', '-c', 'sleep 2; exec /bin/ps -o lstart= -p "$1"', 'sh', String(pid)];
+    assert.equal(guardSees(old.pid, { psMs: 200, ps: slowPs }), true, 'reused, ps past its cap');
+    assert.equal(guardSees(old.pid, { psMs: 120e3, ps: slowPs }), false, 'reused, the slow ps answered');
   } finally {
-    delete process.env.ONSCOPE_PEER_GUARD_PS_MS;
     kid.kill();
     old.kill();
   }

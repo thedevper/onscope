@@ -8,6 +8,7 @@ NEXT:
 - brief: sandboxed workers push without -u, master pushes code branches
 - process checks without /bin/ps for sandboxed workers
 - flaky: worker.test 'a late job whose stop fails' startedAt +1 s
+- flaky: heavy-slot and worktree lock count a reused pid when ps is slow
 - secret-scan bypass deny on a push refspec from a shell variable names other branches
 - F3 doc lines in the master and safety skills
 - F4: pane labels เหตุผล as the worker's words
@@ -366,3 +367,4 @@ IDEA:
 - [ ] 2026-11-21 sweep on Linux and Windows is unchecked: dirSize runs /usr/bin/du and lockHeld reads process starts through ps (readStarts); neither has run off macOS (#476 review)
 - [ ] 2026-11-21 rm-vars temp roots: tests miss four checks (hit=2 sticky, /tmp skipped when TMPDIR is set, unreadable real path, the jobs/<id>/tmp shape); the same mutations survive on main 3164098. Add shell tests for /tmp with TMPDIR set, a root-then-child order and a job folder not shaped jobs/<id>/tmp (lens review of #477)
 - [ ] 2026-11-21 rm-trash nogit: a single-quoted backtick word keeps git. nogit() returns any word holding a backtick unchanged, even when the backtick is in single quotes and runs nothing, so the rewrite of such an rm still names the word and the worktree guard refuses it. Fix: skip only an unquoted or double-quoted backtick or $(. From the master's round-2 review of #487.
+- [ ] 2026-11-26 [NEXT] heavy-slot and the worktree lock read process starts with readStarts' 5 s cap and count by pid when ps does not answer (scripts/lib/heavy-slot.mjs:46,95; skills/master/scripts/lib/worktrees.mjs:76 lockHeld): under load a holder or lock whose pid was given out again keeps its slot or counts as held. Their tests can fail the same way #664's did: tests/worktrees.test.mjs:66,427,445, tests/heavy-slot.test.mjs:48, tests/heavy-slot-roles.test.mjs:54 (a 1 ms cap fails 10 of them; the rate under real load is unmeasured). Decide per caller whether a ps that does not answer may count by pid, say it in the comment, and give the tests ps the time it needs, as tests/sessions.test.mjs does (from: master review of #680)

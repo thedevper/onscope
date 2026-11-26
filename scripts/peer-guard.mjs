@@ -21,12 +21,14 @@ const real = (p) => {
 
 // Is session file `s`'s pid still the process it records (its procStart, as ps lstart prints it in UTC)? The rule of
 // scripts/lib/proc.mjs sameStart, kept here since this copy imports nothing but node's own modules. A start not
-// recorded or not read (ps failed, or ran past 5 s, as under load: #664) counts as the same, as liveSessions counts
-// it; 5 s leaves room inside this hook's own 10 s (worker.mjs INBOUND_HOOK). ONSCOPE_PEER_GUARD_PS_MS is a test-only seam.
+// recorded or not read (ps failed, or ran past `psMs`, as under load: #664) counts as the same, as liveSessions
+// counts it; the hook's 5 s leaves room inside its own 10 s (worker.mjs INBOUND_HOOK).
 const words = (t) => String(t ?? '').trim().split(/\s+/).join(' ');
-function sameStart(s) {
+const PS = (pid) => ['/bin/ps', '-o', 'lstart=', '-p', String(pid)];
+function sameStart(s, { psMs, ps }) {
   if (typeof s.procStart !== 'string' || !words(s.procStart)) return true;
-  const now = words(spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(s.pid)], { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' }, timeout: Number(process.env.ONSCOPE_PEER_GUARD_PS_MS) > 0 ? Number(process.env.ONSCOPE_PEER_GUARD_PS_MS) : 5000 }).stdout);
+  const [cmd, ...args] = ps(s.pid);
+  const now = words(spawnSync(cmd, args, { encoding: 'utf8', env: { TZ: 'UTC0', LC_ALL: 'C' }, timeout: psMs }).stdout);
   return !now || now === words(s.procStart);
 }
 
@@ -55,10 +57,11 @@ function liveSessions() {
 // Is `from` (the envelope's from="uds:<socket>", stamped by Claude Code; never from-name, which any session can
 // take) the master: the live session whose messagingSocketPath it is, resolved now, and whose id the master recorded
 // at its last start (D/master-session.json, docs/formats.md). No file, no master; a name or folder never counts.
-export function fromMaster(from) {
+// `psMs` caps the ps that reads the session's start; `ps` is that ps's argv for a pid (a test slows it down).
+export function fromMaster(from, { psMs = 5000, ps = PS } = {}) {
   const sock = /^uds:(\/\S+\.sock)$/.exec(from)?.[1];
   if (!sock) return { ok: false, why: `"${String(from).slice(0, 120)}" is not a local session's address (uds:/…/<pid>.sock): not your master` };
-  const s = liveSessions().find((x) => x.messagingSocketPath === sock && sameStart(x));
+  const s = liveSessions().find((x) => x.messagingSocketPath === sock && sameStart(x, { psMs, ps }));
   if (!s) return { ok: false, why: `no live session has the address ${sock}: not your master` };
   let master;
   try {
