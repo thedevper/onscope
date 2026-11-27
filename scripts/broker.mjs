@@ -1,9 +1,9 @@
 // PermissionRequest hook for onscope workers. It queues the request as queue/<id>.json in the data dir
-// and waits for queue/<id>.decision, which only the master writes on the owner's yes. Its two allows of its own are a
-// plain push of a branch the owner's recorded [อนุมัติ] yes asked to push (#403, carriedPush), in bypassPermissions
-// a push line whose every push the push switch lets run at its folder (#561, pushRunsBySwitch; under the default auto
-// only the worker's own branch, plain or with --force-with-lease, 2026-11-26), and on the master's recorded go one
-// force-with-lease push of the worker's branch and one fast-forward <branch>:main push (#573, goPush).
+// and waits for queue/<id>.decision, which only the master writes on the owner's yes; one unanswered when the wait ends
+// is denied. Its allows of its own: a worker's push of its own branch, plain or with --force-with-lease (ownPush,
+// whatever the push switch says, owner 2026-11-27), in bypassPermissions a push line whose every push the push switch
+// lets run at its folder (#561, pushRunsBySwitch), and on the master's recorded go the fast-forward <branch>:main push
+// (#573, goPush).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
@@ -81,12 +81,16 @@ function sweep(queue, now) {
       continue; // not a readable file (a folder): left alone, the pane shows it as an error card
     }
     if (!text && !existsSync(join(queue, `${stem}.json`))) continue; // answered and removed meanwhile
-    let expires;
+    let expires, deferred;
     try {
-      expires = Date.parse(JSON.parse(text).expires);
+      const r = JSON.parse(text);
+      deferred = r?.deferred;
+      expires = Date.parse(r.expires);
     } catch {}
     let why;
-    if (!Number.isFinite(expires)) why = expires === undefined ? 'cannot be parsed' : 'expires is not a valid time';
+    // A request deferred before 2026-11-27 (#571, removed) has no broker waiting on it: a press on it would reach nobody.
+    if (deferred !== undefined) why = 'deferred requests are gone';
+    else if (!Number.isFinite(expires)) why = expires === undefined ? 'cannot be parsed' : 'expires is not a valid time';
     else if (expires < now && now - age(`${stem}.json`) < expires) why = 'expired';
     if (!why) continue;
     requests.delete(stem);
@@ -104,13 +108,12 @@ function sweep(queue, now) {
 // answer (owner 2026-11-03). Questions belong in the thread, where the pane draws each with its choices.
 export const ASK_IN_THREAD = 'Do not use AskUserQuestion as an onscope worker: the owner answers from the master pane, which shows only your thread\'s questions. Put every question there now, one --waiting each, with the choices at the end in brackets, each a whole sentence (your recommended one first, ending in (แนะนำ)), and its description folded into the sentence: map.mjs thread <domain> <thread> --waiting "<question> [<choice 1 (แนะนำ)> | <choice 2>]" --status waiting. Then wait for the answer typed in your session.';
 
-// #403: the push of the one branch an [อนุมัติ] question named, right after the owner's yes to it, raised a second
-// prompt that waited 600 s unseen. Only one plain push of a branch to itself (no flag but -u, no force, never main,
-// master or a tag) is carried, and only in bypassPermissions: there the secret scan never asks (it warns, or denies a
-// credential), so the prompt is the push switch's own ask rule (Bash(git push *)); in any other mode it may be the
-// scan's ask about a credential, which only the owner's own answer to it passes.
+// A worker's own push (ownPush) is one plain push of a branch to itself (no flag but -u or -q, no force, never main,
+// master or a tag), and only in bypassPermissions: there the secret scan never asks (it warns, or denies a
+// credential), so the prompt is the push rule worker.mjs writes; in any other mode it may be the scan's ask about a
+// credential, which only the owner's own answer to it passes.
 // #529: as workers really push (20 days of worker transcripts): mostly with the output cut (`2>&1 | tail -3`), some
-// quiet (-q), some from `cd <worktree> &&` or as `git -C <worktree> push`. Those carry too; a folder is one word with no
+// quiet (-q), some from `cd <worktree> &&` or as `git -C <worktree> push`. Those pass too; a folder is one word with no
 // expansion ($, `, ~, globs), and nothing else may follow or precede (another pipe, a redirect to a file, a second ; or &&).
 // #671: `cd <dir>; git push …` reads the same as with &&: the folder must exist by its real path (inside() reads it).
 // A cd that fails anyway leaves a `;` push in the starting folder, so pushOf returns that folder as `start` and
@@ -164,15 +167,16 @@ const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push
 // chain, redirect or second command, of the branch checked out in the worker's worktree, from its own repo
 // (ownLease, ownRepoPush). Any other line goes to the pane: a chain's other steps can push or change what the push
 // sends, and no allowlist of them held. Owner 2026-11-26: the same push with --force-with-lease (LEASE's shapes: no
-// expected value, no +, no :<other>) runs too, with no go or open PR; its proof word is own-lease.
+// expected value, no +, no :<other>) runs too; its proof word is own-lease. Owner 2026-11-27: both run whatever the
+// push switch says (serve).
 function ownPush(input, worker, why = {}) {
   if (!worker?.worktree) return false;
   if (ownLease(input, worker, PUSH, false, why)) return 'push-auto';
-  // Unlike the go's and PR care's lease, a default it cannot read refuses it: no go or PR says the branch is no default.
   return ownLease(input, worker, LEASE, false, why) ? 'own-lease' : false;
 }
-// #679: a push the switch would let run but ownPush refuses leaves its reason in `why.text`.
-export async function pushRunsBySwitch(input, worker, why = {}) {
+// #679: a push the switch would let run but ownPush refused (serve ran it first, its reason in `refused.text`) leaves
+// that reason in `why.text`.
+export async function pushRunsBySwitch(input, worker, why = {}, refused = {}) {
   if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return false;
   try {
     const command = String(input.tool_input?.command ?? '');
@@ -188,9 +192,11 @@ export async function pushRunsBySwitch(input, worker, why = {}) {
     const defs = defaults(readJson(settingsPath()) ?? {});
     const eff = pushes.map((a) => effective(state, 'push', scopesFor(a.ctx.dir, a.ctx.env, state), defs));
     if (eff.some((e) => e.value === 'ask')) return false;
-    // A push auto the owner did not confirm (the default): only the worker's own branch, plain or with a lease
-    // (ownPush); a bare --force, a + refspec, main, a tag or another branch still asks. The proof word is returned.
-    return !eff.some((e) => e.scope === 'default') ? 'push-auto' : ownPush(input, worker, why);
+    // A push auto the owner did not confirm (the default) lets only ownPush's lines run, which serve tried first; a
+    // bare --force, a + refspec, main, a tag or another branch still asks.
+    if (!eff.some((e) => e.scope === 'default')) return 'push-auto';
+    if (refused.text) why.text = refused.text;
+    return false;
   } catch {
     return false;
   }
@@ -206,112 +212,12 @@ export function pushedBranch(input, worktree, re = PUSH) {
   const has = (ref) => spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], { stdio: 'ignore', timeout: 5000 }).status === 0;
   return has(`refs/heads/${branch}`) && !has(`refs/tags/${branch}`) ? branch : undefined;
 }
-// The owner's recorded yes it rides on: worker `name`'s [อนุมัติ] question that asks to push `branch` (the word push
-// right before the name, or a backticked git push of it), answered by the owner with its plain yes (the first choice,
-// itself a push with no stop or condition word) within the hour (a pane press by the press's time, as --approved reads
-// it), still its latest decision, and not carried before. Only records approvals.jsonl holds count: worker.mjs
-// --approve writes by: owner only behind the owner's proof, --approved only for the owner's press. The worker writes
-// the question's words, so this is a layer like the nonce, not a boundary (skills/master/SKILL.md).
-// `lib` is skills/master/scripts/lib/approve.mjs, loaded only for a push so every other dialog stays fast.
-const NOT = /\b(?:no|not|never|nothing|don'?t|can'?t|cannot|hold|wait|stop|skip|later|cancel|without|except|but|after|until|unless|when|if|once|discard|drop|abandon|revert|undo|tomorrow)\b|\?|ไม่|อย่า(?!ง)|รอ|หยุด|ยกเลิก|ห้าม|ถ้า|หลัง|เว้น/i;
-export function carriedPush(lib, D, name, branch, now = Date.now(), worktree = '') {
-  const { APPROVALS_FILE, RELAY_MS, choicesOf, entries, unTagged } = lib;
-  const recs = entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name);
-  const latest = new Map(recs.map((r) => [r.id, r]));
-  const used = new Set(recs.map((r) => r.carried).filter(Boolean));
-  const target = new RegExp(`\\bpush (?:(?:the|branch|-u|--set-upstream|origin) )*['"\`]?${branch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-]|\\.[\\w])`, 'i');
-  return recs.findLast((r) => {
-    // Never one passed on an earlier order or a carried yes (proof order, carried): the owner did not read that question.
-    if (r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || ![undefined, 'reworded'].includes(r.proof) || latest.get(r.id) !== r || used.has(r.id)) return false;
-    if (!(now - Date.parse(r.via === 'pane' ? r.promptAt : r.at) < RELAY_MS)) return false;
-    const raw = unTagged(String(r.what ?? ''));
-    const q = raw.replace(/\s+/g, ' ');
-    const plain = choicesOf(q)[0];
-    // #529: a question that quotes its one command, a plain push of this branch (the brief's re-ask of an expired push:
-    // "run `<command>` again? … [run it again | not now]"): its plain yes may say run, not push. The span is read from
-    // the question's own text (not collapsed), and its words outside the span and the choices must ask to run it.
-    const spans = raw.match(/`[^`]*`/g) ?? [];
-    const asked = spans.length === 1 ? pushOf(spans[0].slice(1, -1), worktree) : undefined;
-    const stem = spans.length === 1 ? raw.replace(spans[0], ' ').replace(/\[[^\]]*\]\s*$/, '') : '';
-    const quoted = asked?.branch === branch && inside(asked.cwd, worktree) && /\b(?:re-?run|run|again)\b/i.test(stem);
-    // Its yes says push, or run it again: "run the checks first" runs something else.
-    const yesWord = quoted ? /\bpush\b|\brun (?:it |that |the push )?again\b/i : /\bpush\b/i;
-    // A question with choices: its plain yes (the first) must itself say so, with no stop or condition word.
-    if (plain === undefined ? r.choice !== undefined : (r.choice !== undefined && r.choice !== plain) || !yesWord.test(plain) || NOT.test(plain.replace(/\(แนะนำ\)/, ''))) return false;
-    return quoted || target.test(q);
-  });
-}
-
 const DENIED = 'Denied by the owner in the onscope master pane. Do not retry; record it in your thread and carry on.';
-// #571: a request no one answered within the hook's limit (600 s, Claude Code's own cap) died there, and the owner's
-// later yes found nothing to apply to. Claude Code's native defer (permissionDecision "defer") is PreToolUse-only and
-// works only in claude -p, and workers are interactive --bg sessions, so the broker keeps the request itself: deferred
-// for a day, its nonce unchanged, pressable in the pane and decided by --approve as before.
-export const DEFER_MS = 24 * 60 * 60 * 1000;
 // #679: `asks`, the broker's pushAsks, leads the answer, so the worker can fix its own push (git branch --unset-upstream).
-const deferredText = (id, secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No answer from the owner within ${secs} s, so this call did not run. The request stays open as deferred ${id}: the owner can still allow it in the master pane or the master chat, and then the master tells you to run exactly this same call once more, which passes without a new prompt. Do not ask it again in your thread: note "waiting for approval: deferred ${id}" there (waiting_on_owner) and carry on with other work.${asks ? ' If you fix the push as the reason says, run the same call again: once push auto lets it run, this deferred request is withdrawn, so take the note out.' : ''}`;
-// The input a rerun must repeat: every field but Bash's description and timeout, which Claude picks anew each time.
-const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
-const callOf = (tool, input) => {
-  const { description, timeout, ...rest } = input && typeof input === 'object' ? input : {};
-  return `${tool}\n${canon(tool === 'Bash' ? rest : input)}`;
-};
-// The deferred requests of this worker for this very call (tool, input, folder), oldest first. The owner's allow on one
-// (`allow <nonce>`, as the pane and --approve write it) passes this call at once, once: both files are removed and the
-// carry recorded under the approvals lock, so two reruns cannot both ride on it. A deny on one denies it. One with no
-// decision is removed: this call's own request, queued next, is the one open now.
-function deferredOf(input, worker, queue) {
-  const mine = [];
-  if (!existsSync(queue)) return mine;
-  const call = callOf(input.tool_name, input.tool_input);
-  for (const f of readdirSync(queue)) {
-    if (!/^\d+-\d+\.json$/.test(f)) continue;
-    let r;
-    try {
-      r = JSON.parse(readText(join(queue, f)));
-    } catch {
-      continue;
-    }
-    if (r?.deferred && Date.parse(r.expires) > Date.now() && r.id === f.slice(0, -5) && r.worker === worker.name && r.cwd === input.cwd && /^[0-9a-f]{32}$/.test(r.nonce) && callOf(r.tool, r.input) === call) mine.push(r);
-  }
-  return mine;
-}
-async function rerunOf(input, worker, D, queue) {
-  const mine = deferredOf(input, worker, queue);
-  if (!mine.length) return undefined;
-  try {
-    const lib = await import('../skills/master/scripts/lib/approve.mjs');
-    const { withLock } = await import('./lib/lock.mjs');
-    return withLock(join(D, lib.APPROVALS_FILE), () => {
-      let out;
-      for (const r of mine.sort((a, b) => (a.id < b.id ? -1 : 1))) {
-        const [req, dec] = [join(queue, `${r.id}.json`), join(queue, `${r.id}.decision`)];
-        if (!existsSync(req)) continue; // spent by another rerun meanwhile
-        const text = readText(dec);
-        if (!out && lib.allows(text, r.nonce)) {
-          lib.record(D, {
-            at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine(r),
-            decision: 'allow', by: 'owner', via: 'broker', proof: 'deferred', carried: r.id, session: input.session_id,
-          });
-          out = 'allow';
-        } else if (!out && text) out = 'deny';
-        for (const f of [req, dec]) rmSync(f, { force: true });
-      }
-      return out;
-    });
-  } catch {
-    return undefined; // a library or the lock that fails: this call is queued for the owner, as any other
-  }
-}
-// #573: the master's merge go (worker.mjs --go <worker> <reviewed head>, a `go` line in approvals.jsonl with a nonce)
-// carries one `git push --force-with-lease origin <branch>` of the worker's own branch, from its own worktree, whose tree
-// is the reviewed head's: the squash onto main that the merge rule pushes to the PR branch first. Only the worker's
-// latest go counts, within the hour, once (a later record carries its id). Every other force push asks, as before.
+const unanswered = (secs, asks) => `${asks ? `push auto asks: ${asks}. ` : ''}No answer from the owner within ${secs} s, so this call did not run. Do not run it again unasked: ask the master in your thread (waiting_on_owner) and carry on with other work.${asks ? ' If you fix the push as the reason says, run the same call again.' : ''}`;
+// A worker's `git push --force-with-lease origin <its branch>`: the same shapes as PUSH, with no expected value, no +,
+// no :<other>.
 const LEASE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-u|--set-upstream|-q|--quiet))* --force-with-lease(?: (?:-u|--set-upstream|-q|--quiet))* origin (?<b>(?!-)[\w./-]+)(?::\k<b>)?(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
-const treeOf = (dir, rev) => {
-  const r = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${rev}^{tree}`], { encoding: 'utf8', timeout: 5000 });
-  return r.status === 0 ? r.stdout.trim() : undefined;
-};
 // The clone's default branch: origin/HEAD, else the base worker.mjs branched the worker's branch from (git records it
 // as the branch's first reflog line, `branch: Created from origin/main`). undefined when neither can be read.
 function defaultOf(run, worktree, branch) {
@@ -325,10 +231,10 @@ function defaultOf(run, worktree, branch) {
 // made inside it, git init sub, nor a submodule), no push mapping, upstream of another name or push.followTags sends it
 // elsewhere or sends more, and it is not the clone's default branch. Other config written earlier (pushurl,
 // pushInsteadOf, submodule recursion, sshCommand, hooksPath, receivepack, mirror) is trusted: the guard is against a
-// worker's own wrong-ref push, not a steered one. A default that cannot be read refuses the own push; a lease (the go's or PR care's, as before #625)
-// still runs then, since it only rewrites the worker's own branch.
+// worker's own wrong-ref push, not a steered one. A default that cannot be read refuses the push, except the merge push
+// (`merge` true): that one goes to main itself, so whether the branch is the default does not matter.
 // #679: each refusal also leaves a short reason in plain words in `why.text`, which the queued request carries.
-function ownRepoPush(dir, worktree, branch, lease = false, why = {}) {
+function ownRepoPush(dir, worktree, branch, merge = false, why = {}) {
   const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
   const no = (text) => ((why.text = text), false);
   // The git dir (by real path) is what a push reads, so it alone names the repo: a nested repo, a submodule and a repo
@@ -357,71 +263,50 @@ function ownRepoPush(dir, worktree, branch, lease = false, why = {}) {
   // push.followTags in any scope also sends the annotated tags the commits reach.
   if (run(worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends tags too');
   const def = defaultOf(run, worktree, branch);
-  if (def === undefined) return lease || no('the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none)');
+  if (def === undefined) return merge || no('the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none)');
   return def === '' ? no('the clone\'s origin/HEAD names no branch of origin') : def === branch ? no(`${branch} is the clone's default branch`) : true;
 }
 // The worker's own branch a lease push (or with `re` MERGE, a merge push) sends, or undefined: the branch checked out in its worktree (worktrees share
 // one clone's refs, so another worker's branch is a local branch here too), pushed from the worktree's own repo (not
 // one made inside it, git init sub) to itself (a remote.origin.push mapping would send it to another ref, main, with no
 // :<dst> on the line), and never the clone's default branch.
-// With `lease` false (ownPush), a clone's default branch it cannot read refuses the push.
-function ownLease(input, worker, re = LEASE, lease = true, why = {}) {
+// Only the merge push (`merge` true, goPush) passes a clone's default branch it cannot read.
+function ownLease(input, worker, re, merge = false, why = {}) {
   const branch = pushedBranch(input, worker.worktree, re);
   if (!branch) return undefined;
   const run = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 5000 });
   const own = run(worker.worktree, 'symbolic-ref', '--quiet', '--short', 'HEAD');
   if (own.status !== 0 || own.stdout.trim() !== branch) return (why.text = `${branch} is not the branch checked out in your worktree`), undefined;
-  return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, lease, why) ? branch : undefined;
+  return ownRepoPush(pushOf(String(input.tool_input.command), String(input.cwd ?? ''), re).cwd, worker.worktree, branch, merge, why) ? branch : undefined;
 }
-// #625: the merge rule's last push, `git push origin <branch>:main` after the squash, is the go's too: under the default
-// push auto it waited on the owner though the go is the merge yes. Only a plain push (no force, no +) of the worker's
-// own branch to main, whose tree is the go's and which is a fast-forward of the clone's origin/main; once per go.
+// #625: the merge rule's last push, `git push origin <branch>:main` after the squash, runs on the master's go
+// (worker.mjs --go, a `go` line in approvals.jsonl): a plain push (no force, no +) of the worker's own branch to main,
+// when the worker's latest go has carried no merge push yet and the push is a fast-forward of the clone's origin/main
+// (what stops a stale main being overwritten). Owner 2026-11-27: no nonce, no hour, no tree match against the
+// reviewed head.
 const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
 async function goPush(input, worker, D) {
-  const lease = ownLease(input, worker);
-  const merge = lease ? undefined : ownLease(input, worker, MERGE);
-  const branch = lease ?? merge;
+  const branch = ownLease(input, worker, MERGE, true);
   if (!branch) return false;
-  // The lease push and the merge push each carry the go once.
-  const proof = merge ? 'go-merge' : 'go';
   try {
     const lib = await import('../skills/master/scripts/lib/approve.mjs');
     const { withLock } = await import('./lib/lock.mjs');
     return withLock(join(D, lib.APPROVALS_FILE), () => {
       const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
-      const go = recs.findLast((r) => r.kind === 'go');
-      if (!go || !/^[0-9a-f]{32}$/.test(go.nonce ?? '') || !/^[0-9a-f]{40}$/.test(go.head ?? '') || recs.some((r) => r.carried === go.id && (r.proof ?? 'go') === proof)) return false;
-      if (!(Date.now() - Date.parse(go.at) < lib.RELAY_MS)) return false;
-      const tree = treeOf(worker.worktree, `refs/heads/${branch}`);
-      if (!tree || tree !== treeOf(worker.worktree, go.head)) return false;
-      if (merge && spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return false;
+      // Only a go recorded since this worker started: a name is used again after --end, and an old unspent go
+      // (its merge landed another way) must not carry a new worker's push.
+      const since = Date.parse(worker.started) || 0;
+      const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
+      if (!go || typeof go.id !== 'string' || recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return false;
+      if (spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return false;
       lib.record(D, {
         at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
-        decision: 'allow', by: 'master', via: 'broker', proof, carried: go.id, head: go.head, session: input.session_id,
+        decision: 'allow', by: 'master', via: 'broker', proof: 'go-merge', carried: go.id, session: input.session_id,
       });
       return true;
     });
   } catch {
-    return false; // a library or the lock that fails: the owner's prompt, as before
-  }
-}
-
-// PR care (owner's yes, 2026-11-25: own branch only, with a lease; never main, never another branch): a worker rebasing
-// its open PR onto the default branch pushes its own branch with --force-with-lease without asking, while the PR watch
-// (skills/master/scripts/lib/pr-watch.mjs) holds that branch's PR open for this worker and its base is another branch.
-// The merge still waits on the master's go: this pushes only the PR's own branch. Since 2026-11-26 the push switch's
-// auto lets that lease run anyway (ownPush), so this carries it only where the switch asks.
-async function carePush(input, worker, D) {
-  const branch = ownLease(input, worker);
-  if (!branch) return false;
-  try {
-    const { openPr } = await import('../skills/master/scripts/lib/pr-watch.mjs');
-    const st = openPr(D, worker.name, branch);
-    if (!st) return false;
-    await recordAllow(input, worker, D, { by: 'owner', proof: 'pr-care', pr: String(st.url ?? '') });
-    return true;
-  } catch {
-    return false; // a library, the state file or the lock that fails: the owner's prompt, as before
+    return false; // a library or the lock that fails: the request is queued, as any other
   }
 }
 
@@ -438,46 +323,23 @@ async function recordAllow(input, worker, D, fields) {
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   const why = {};
-  const proof = await pushRunsBySwitch(input, worker, why);
+  // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
+  // switch says; the switch still rules every other push line (pushRunsBySwitch) and the owner's own sessions.
+  const refused = {}; // ownPush's reason, shown only where push auto would let the line run
+  const proof = ownPush(input, worker, refused) || (await pushRunsBySwitch(input, worker, why, refused));
   if (proof) {
-    // #625: a push the switch let run left no trace, so it read as a push that raised no request. Recorded as the
-    // switch's, never the owner's; a record that fails is said on stderr and the allow stands, as the switch says.
+    // #625: an allow of the broker's own left no trace, so it read as a push that raised no request. Recorded as the
+    // switch's (by switch, its proof push-auto or own-lease), never the owner's; a record that fails is said on stderr and the allow stands.
     try {
       await recordAllow(input, worker, D, { by: 'switch', proof });
     } catch (err) {
-      process.stderr.write(`onscope broker: the push switch's allow was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
+      process.stderr.write(`onscope broker: the push's allow was not recorded (${String(err?.message ?? err).split('\n')[0]})\n`);
     }
-    // #679: a worker that fixed its push (unset the upstream) and ran it again: its deferred request for this same call
-    // is spent, so it leaves the pane and --watch instead of waiting on the owner for a day.
-    for (const r of deferredOf(input, worker, join(D, 'queue'))) for (const f of [`${r.id}.json`, `${r.id}.decision`]) rmSync(join(D, 'queue', f), { force: true });
     answer('allow');
   }
-  const queue = join(D, 'queue');
-  // #571: the rerun of a deferred request the owner answered since; an unanswered one is superseded by this request.
-  const back = await rerunOf(input, worker, D, queue);
-  if (back === 'allow') answer('allow');
-  if (back === 'deny') answer('deny', DENIED);
-  // #573: the merge's force push of the worker's own branch, on the master's recorded go.
+  // #573, #625: the merge push of the worker's own branch to main, on the master's recorded go.
   if (await goPush(input, worker, D)) answer('allow');
-  if (await carePush(input, worker, D)) answer('allow');
-  const branch = pushedBranch(input, worker.worktree);
-  // A carry that fails (a library or the lock) falls through to the owner's prompt, as before #403.
-  if (branch) try {
-    const lib = await import('../skills/master/scripts/lib/approve.mjs');
-    const { withLock } = await import('./lib/lock.mjs');
-    // Under the file's lock, so two pushes at once cannot both ride on one yes.
-    const yes = withLock(join(D, lib.APPROVALS_FILE), () => {
-      const r = carriedPush(lib, D, worker.name, branch, Date.now(), worker.worktree);
-      if (!r) return undefined;
-      const what = lib.requestLine({ tool: input.tool_name, input: input.tool_input });
-      lib.record(D, {
-        at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what,
-        decision: 'allow', by: 'owner', via: 'broker', proof: 'carried-push', carried: r.id, session: input.session_id,
-      });
-      return r;
-    });
-    if (yes) answer('allow');
-  } catch {}
+  const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
   const pollMs = Number(cfg.pollMs ?? 200);
@@ -508,9 +370,7 @@ async function serve(input, worker, D) {
     id, nonce, tool: input.tool_name, input: input.tool_input, cwd: input.cwd, session: input.session_id,
     worker: worker.name, created: isoLocal(now), expires: isoLocal(expires), ...(why.text && { pushAsks: why.text }),
   };
-  // The one writer of the request file: the request, and its deferred rewrite below.
-  const put = (r) => writeJsonAtomic(requestPath, r);
-  put(request);
+  writeJsonAtomic(requestPath, request);
 
   for (;;) {
     // An empty file may be a pane write still in progress: wait for the next poll.
@@ -519,14 +379,8 @@ async function serve(input, worker, D) {
       if (text === `allow ${nonce}` || text === `allow ${nonce}\n`) answer('allow');
       answer('deny', DENIED);
     }
-    if (Date.now() >= expires) {
-      // #571: the request stays in the queue, deferred for a day with its nonce, so the owner's later yes (a press in
-      // the pane, or --approve) still applies to it; the rerun of this same call then passes at once (rerunOf).
-      const at = Date.now();
-      put({ ...request, deferred: isoLocal(at), expires: isoLocal(at + DEFER_MS) });
-      cleanup = () => {};
-      answer('deny', deferredText(id, timeoutSeconds, why.text));
-    }
+    // Owner 2026-11-27 (#571 deferral removed): a request no one answered is a plain deny, removed from the queue.
+    if (Date.now() >= expires) answer('deny', unanswered(timeoutSeconds, why.text));
     await new Promise((r) => setTimeout(r, pollMs));
   }
 }
@@ -554,17 +408,12 @@ async function watch(args) {
     process.stderr.write('usage: broker.mjs --watch [--once [--fresh]] [--for <seconds, 1 to 86400>]\n');
     process.exit(2);
   }
-  const { deferredDecided, pushAsksLine, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
+  const { pushAsksLine, queued, requestLine } = await import('../skills/master/scripts/lib/approve.mjs');
   const D = dataDir();
   const seenFile = join(D, 'watch-seen.json');
   const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
-  // #571: a deferred request the owner answered in the pane wakes no worker by itself: the master tells it (--rerun).
-  // [key, line, held]: a plain --watch re-armed every 30 minutes would print a deferred one again each time (it was
-  // shown while it waited, and --pending lists it), so it marks it seen without printing it.
-  const lines = () => [
-    ...queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}${r.deferred ? `deferred since ${hhmm(r.deferred)}: its worker carries on, and on a yes runs it again` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`}): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`, !once && !!r.deferred]),
-    ...deferredDecided(D).map((r) => [`decided:${r.id}`, `${r.worker} ${r.id} deferred request ${requestLine(r)} was ${r.verdict === 'allow' ? 'allowed' : 'denied'} in the pane: tell ${r.worker} now with worker.mjs --rerun ${r.worker} ${r.id}`, false]),
-  ];
+  // [key, line]
+  const lines = () => queued(D).map((r) => [r.id, `${r.worker} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied): show it to the owner now; on the owner's yes, worker.mjs --approve ${r.worker} ${r.id} allow`]);
   // #572: the inboxes' lines (skills/master/scripts/lib/inbox-watch.mjs), read every inboxPollMs (broker.json, default 30 s), not every pass.
   let cfg = {};
   try {
@@ -620,8 +469,8 @@ async function watch(args) {
   const readPrs = () => {
     if (prReading) return;
     prReading = prLines()
-      .then((l) => { if (l) pr = l.map(([k, line]) => [k, line, false]); })
-      .catch((err) => (pr = [['pr-watch-failed', `the PR watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): workers' PRs are not looked after until it runs again`, false]]))
+      .then((l) => { if (l) pr = l; })
+      .catch((err) => (pr = [['pr-watch-failed', `the PR watch failed (${String(err.message).split('\n')[0].slice(0, 160)}): workers' PRs are not looked after until it runs again`]]))
       .finally(() => (prReading = null));
   };
   let box = [];
@@ -631,8 +480,8 @@ async function watch(args) {
     if (reading || Date.now() < boxAt) return reading;
     boxAt = Date.now() + boxEvery;
     reading = inboxLines()
-      .then((l) => (box = l.map(([k, line]) => [k, line, false])))
-      .catch((err) => (box = [['inbox-watch-failed', `the watch could not read the inboxes (${String(err.message).split('\n')[0].slice(0, 160)}): reports and unread messages may wait unseen`, false]]))
+      .then((l) => (box = l))
+      .catch((err) => (box = [['inbox-watch-failed', `the watch could not read the inboxes (${String(err.message).split('\n')[0].slice(0, 160)}): reports and unread messages may wait unseen`]]))
       .finally(() => (reading = null));
     return reading;
   };
@@ -655,16 +504,16 @@ async function watch(args) {
   while (Date.now() < end && Date.now() < doneAt) {
     readBoxes();
     readPrs();
-    for (const [key, line, held] of allLines()) {
+    for (const [key, line] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
-      if (held || late.has(key)) continue;
+      if (late.has(key)) continue;
       if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
       process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));
   }
-  // #584: a plain watch saves its seen ids too (shown, or held back), so the --once its stop line hands over does not ping
+  // #584: a plain watch saves its seen ids too, so the --once its stop line hands over does not ping
   // the owner again; only ids a pass saw, so a request queued after the last pass is still new to that --once.
   try {
     const open = openIds();

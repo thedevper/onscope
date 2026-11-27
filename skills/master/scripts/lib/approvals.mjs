@@ -1,5 +1,5 @@
 // The approvals record's file and how long a decision in it stays good, one copy for lib/approve.mjs (worker.mjs
-// --approve, --approved, the broker's carried push) and mods/master-pane.tsx (its read of the master's records), so
+// --approve, --approved, the broker's go) and mods/master-pane.tsx (its read of the master's records), so
 // the two never read the file or the hour differently. No imports: the pane loads it as it does globs.mjs.
 export const APPROVALS_FILE = 'approvals.jsonl';
 // How long a relayed approval stays good for --approved: a question's id is its text's hash, so the same question

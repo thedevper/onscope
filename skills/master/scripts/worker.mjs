@@ -37,10 +37,8 @@
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
-//   node worker.mjs --rerun <worker> <id>   tell a worker its deferred request was decided in the pane (#571)
-//   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's one
-//                                       force-with-lease push of its branch at that tree and one fast-forward
-//                                       <branch>:main push of it, within the hour
+//   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's next
+//                                       <branch>:main push that fast-forwards origin/main, once
 //   node worker.mjs --scope <name> [--owns <files>] [--shares <files>]   set the files an existing worker owns or shares
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
@@ -91,7 +89,7 @@ import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transc
 import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/live.mjs';
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, MARKS, STEM, deferredNoteId, WAKE_FAILED, isGate, isReview, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
@@ -363,7 +361,7 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'rerun', 'inbox', 'report', 'nudge', 'model'].map((k) => [k, { type: 'string' }])
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model'].map((k) => [k, { type: 'string' }])
         .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
     ),
   });
@@ -395,15 +393,15 @@ if (o.sweep || o.deps) {
   }
   process.exit(0);
 }
-// Only --wake, --ask, --approve, --approved, --rerun, --go and --report take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --rerun <worker> <id>, --go <worker> <reviewed head> and --report <worker> "<report>" take one`);
+// Only --wake, --ask, --approve, --approved, --go and --report take words that are no option's value.
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> and --report <worker> "<report>" take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.rerun === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
@@ -625,7 +623,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.nudge !== undefined || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.rerun !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.nudge !== undefined || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -932,7 +930,7 @@ function pendingList() {
   const reg = readRegistry().workers ?? [];
   const all = queued(D);
   const lines = reg.flatMap((w) => [
-    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}${r.deferred ? `deferred since ${hhmm(r.deferred)}, open until ${hhmm(r.expires)}` : `its wait ends at ${hhmm(r.expires)}, then it stays open as deferred`})`),
+    ...newestOf(requestsOf(w, all)).map((r) => `${w.name} ${r.id} request ${requestLine(r)} (${pushAsksLine(r)}its wait ends at ${hhmm(r.expires)}, then it is denied)`),
     ...openQuestions(w).flatMap(({ what: q, stamp }) => {
       // #605: a question the owner already answered is closed as the pane closes it (master-pane.tsx chatDecisionOf): a
       // record after its own stamp, else one within the hour (RELAY_MS; the same words asked later are a new ask). It
@@ -981,43 +979,19 @@ function transcriptOf(sid) {
   }
   return null;
 }
-// Why an id is not open: decided already (its record here), or a request whose wait ended (#571: the broker keeps an
-// unanswered one deferred for a day, so one gone is a day old, or its worker ran it again, which re-asked it), else unknown.
+// Why an id is not open: decided already (its record here), or a request whose wait ended (denied unanswered), else
+// unknown.
 function goneWhy(name, id) {
   const done = lastDecision(D, name, id);
   if (done) return `${name}'s ${id} was decided already (${done.decision} by ${done.by} at ${done.at}): nothing changed`;
-  const ran = transcriptEntries(join(D, APPROVALS_FILE)).findLast((r) => r?.worker === name && r.carried === id && r.proof === 'deferred');
-  if (ran) return `${name}'s deferred request ${id} ran already: its rerun passed at ${ran.at} on the owner's yes. Nothing changed`;
   const asked = /^\d{13}-\d+$/.test(id) ? Number(id.split('-')[0]) : 0;
   const wait = Number(quiet(() => readJson(join(D, 'broker.json'))?.timeoutSeconds, null) ?? 600) * 1000;
-  if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: it was deferred at ${hhmm(asked + wait)}, and since then ${name} ran it again (a new request, its own id) or a day passed. Run --pending for the ids now; nothing it asked ran on this id, unless it was pressed in its pane`;
+  if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: its wait ended at ${hhmm(asked + wait)} with no answer, so it was denied and did not run. ${name} asks the master in its thread for it; run --pending for the ids now`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
 }
-// #571: tell a worker the owner's answer to its deferred request is in the queue, so it runs the call again (the broker
-// passes the rerun on the decision file alone) or drops it. A running worker takes the words by SendMessage (exit 3).
-async function tellRerun(name, r, verdict) {
-  const text = rerunText(r, verdict);
-  process.stdout.write(`${name}'s ${r.id} was deferred: telling ${name}: ${text}\n`);
-  try {
-    await wakeWorker(name, [text]);
-  } catch (err) {
-    // The answer stands in the queue either way; one that may have reached the worker is never sent twice.
-    throw new Error(err.mayHaveReached ? err.message : `${err.message}. The answer stands in the queue: tell ${name} later with --rerun ${name} ${r.id}`);
-  }
-}
-// --rerun <worker> <id>: after the watch says the owner answered a deferred request in the pane.
-async function rerun(name, [id, ...more]) {
-  if (!id || more.length || !STEM.test(id)) fail('--rerun takes the worker and the id of its deferred request: --rerun <worker> <id>');
-  const r = quiet(() => readJson(join(D, 'queue', `${id}.json`)), null);
-  if (!r?.deferred || r.worker !== name || !(Date.parse(r.expires) > Date.now())) fail(`${name} has no deferred request ${id} in the queue (ran again already, or a day old): run --pending for the ids now`);
-  const text = decisionOf(D, id);
-  if (!text) fail(`${name}'s deferred request ${id} has no answer yet: it waits in the pane, or for --approve ${name} ${id} on the owner's yes`);
-  await tellRerun(name, r, allows(text, r.nonce) ? 'allow' : 'deny');
-}
 // #573: --go <worker> <reviewed head>: the master's merge go, after its review, as the go line is sent. It records a
-// mark the broker spends on the worker's one `git push --force-with-lease origin <its branch>` whose tree is that
-// head's (the squash onto main, pushed to the PR branch before main) and on its one `git push origin <its branch>:main`
-// of that tree that fast-forwards origin/main, each once, within the hour. Nothing else passes on it.
+// mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
+// (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
 function go(name, [rev, ...more]) {
   if (!rev || more.length) fail('--go takes the worker and the reviewed head: --go <worker> <commit>');
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
@@ -1026,29 +1000,9 @@ function go(name, [rev, ...more]) {
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
-  // #673: a head behind the default branch is rebased before the merge, a new tree the go does not cover: both
-  // pushes then asked the owner. Only a head that holds origin's default branch, fetched now, gets a go.
-  let base;
-  try {
-    base = defaultBase(w.worktree);
-  } catch (e) {
-    fail(`${name}'s worktree has no default branch to check ${rev} against (${e.message}): nothing recorded`);
-  }
-  // A failed fetch, or a default branch only guessed (origin/HEAD unset and origin not asked, or a branch this clone
-  // lacks), checks nothing: defaultBase says which in its note.
-  if (base.note) fail(`${name}'s current default branch is not known for sure, so it is unknown whether ${head.slice(0, 12)} holds it: nothing recorded. Run --go again once this is fixed. ${base.note.trim()}`);
-  // git's hardened run (no hooks, no fsmonitor): exit 1 with no words is "not an ancestor", anything else an error.
-  let behind;
-  try {
-    git(['-C', w.worktree, 'merge-base', '--is-ancestor', base.ref, head], false, 10_000);
-  } catch (e) {
-    behind = e.reason ? ` (${e.reason.slice(0, 120)})` : '';
-  }
-  if (behind !== undefined) fail(`${head.slice(0, 12)} does not contain ${base.ref}${behind}: nothing recorded. A go on it would not cover the push after the rebase (a new tree). Have ${name} rebase on ${base.ref}, review the rebased head (its diff from ${head.slice(0, 12)} is only ${base.ref}'s changes), then run --go ${name} <rebased head>`);
-  const nonce = randomBytes(16).toString('hex');
-  const rec = { at: new Date().toISOString(), worker: name, id: `go-${nonce.slice(0, 8)}`, kind: GO, head, nonce, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its one git push --force-with-lease origin <its branch> and its one git push origin <its branch>:main (a fast-forward), whose tree is that head's, pass without a prompt, within the hour. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
   process.exit(0);
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
@@ -1150,18 +1104,11 @@ async function approve(name, [id, verdict, choice, ...more]) {
     // link(2) refuses one already there (the pane's press, another run).
     const target = join(D, 'queue', `${id}.decision`);
     const tmp = join(D, 'queue', `.${id}.${process.pid}-${Date.now().toString(36)}.tmp`);
-    // A deferred one under the approvals lock, as the broker's rerun takes it: a rerun that removed it unanswered
-    // meanwhile (its own request is the open one now) leaves no decision behind for nothing.
-    const put = () => {
-      if (req.deferred && !existsSync(join(D, 'queue', `${id}.json`))) throw Object.assign(new Error(goneWhy(name, id)), { gone: true });
+    try {
       writeFileSync(tmp, allow ? `allow ${req.nonce}` : 'deny', { mode: 0o600 });
       linkSync(tmp, target);
-    };
-    try {
-      if (req.deferred) withLock(join(D, APPROVALS_FILE), put);
-      else put();
     } catch (err) {
-      throw new Error(err.gone ? err.message : err.code === 'EEXIST' ? `${id} was decided meanwhile (the pane, or another run): nothing changed` : `could not write the decision: ${err.message}`);
+      throw new Error(err.code === 'EEXIST' ? `${id} was decided meanwhile (the pane, or another run): nothing changed` : `could not write the decision: ${err.message}`);
     } finally {
       quiet(() => rmSync(tmp, { force: true }));
     }
@@ -1170,9 +1117,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
     } catch (err) {
       throw new Error(`${id} is ${allow ? 'allowed' : 'denied'} (its decision is written), but ${join(D, APPROVALS_FILE)} could not record it: ${err.message}. Tell the owner in one line`);
     }
-    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} ${name}'s ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}.${req.deferred ? '' : ' The broker answers the worker within a second.'}\n`);
-    // #571: no broker waits on a deferred request: the worker is told, and its rerun passes on the decision file.
-    if (req.deferred) await tellRerun(name, req, verdict);
+    process.stdout.write(`${verdict === 'allow' ? 'allowed' : 'denied'} ${name}'s ${id} (${rec.what}); recorded in ${join(D, APPROVALS_FILE)}. The broker answers the worker within a second.\n`);
     process.exit(0);
   }
   recordApproval(D, rec);
@@ -1280,15 +1225,10 @@ function panePressed(name, id, last) {
   }
   return { rec };
 }
-// #689: an ended background worker's thread kept its "waiting for approval: deferred <id>" lines, so the pane showed a
-// closed session's card a day after its PR merged, and nobody but the ended session could clear them. --end clears
-// them through map.mjs as that session (once its session is stopped or gone, so nothing reruns the request), and marks
-// the thread done when the worker had reported since the thread's last write, it is in progress or waiting, and
-// nothing else waits but review items. Only a thread that session owns, and no
-// other registered worker is on, is touched. Returns the line to print, or ''.
-// The item is the note alone the broker tells a worker to write (`waiting for approval: deferred <id> (<what>) []`), after
-// its marks, as the pane reads it (deferredNoteId, lib/approve.mjs). An item that quotes one, or adds a question after
-// it, is the worker's own and stays.
+// #689: --end marks an ended background worker's thread done (through map.mjs as that session, once its session is
+// stopped or gone) when the worker had reported since the thread's last write, it is in progress or waiting, and
+// nothing else waits but review items. Only a thread that session owns, and no other registered worker is on, is
+// touched. Returns the line to print, or ''.
 function closeEndedThread(w, others, gone) {
   // Only once its session was stopped here or is shown gone (known only for a kind "bg" worker with a session, so an
   // adopted or terminal one never gets here): one left open, as the owner's own terminal, is still at work.
@@ -1299,24 +1239,21 @@ function closeEndedThread(w, others, gone) {
   const text = file ? readText(file) : '';
   const f = frontmatter(text);
   if (!text || typeof f.domain !== 'string') return '';
-  const all = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter((x) => x && x !== 'null');
-  const dead = all.filter((q) => deferredNoteId(q.replace(MARKS, '')) !== undefined);
+  const left = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter((x) => x && x !== 'null');
   const name = id.slice('thread:'.length);
   // A thread with no owner (an empty `owner:` parses as a list) is any session's to write, as map.mjs lets it.
-  if (typeof f.owner === 'string' && sessionSlug(f.owner) !== sessionSlug(w.session)) return dead.length ? `${w.name}'s thread ${name} is held by another session, so its ${dead.length} deferred request line${dead.length > 1 ? 's stay' : ' stays'}: clear ${dead.length > 1 ? 'them' : 'it'} from the session that holds it, or take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take\n` : '';
-  const left = all.filter((q) => !dead.includes(q));
+  if (typeof f.owner === 'string' && sessionSlug(f.owner) !== sessionSlug(w.session)) return '';
   // Its done report counts only when it came at or after the thread's last write (the file's mtime: only map.mjs
   // thread writes it, and `updated` is floored to the minute, too coarse when the report follows in the same minute):
   // a mark from before follow-up work is no word on that work. Done only from a working status: a parked or done
   // thread is left as it is.
   const reported = Date.parse(w.reported) >= quiet(() => statSync(file).mtimeMs, Infinity);
   const done = reported && (f.status === 'in-progress' || f.status === 'waiting') && left.every(isReview);
-  if (!dead.length && !done) return '';
-  const what = [dead.length && `cleared ${dead.length} deferred request line${dead.length > 1 ? 's' : ''}`, done && 'marked it done'].filter(Boolean).join(' and ');
-  const args = ['thread', f.domain, name, '--session', w.session, ...(left.length ? left.flatMap((q) => ['--waiting', q]) : ['--waiting', '']), '--decision', `worker.mjs --end ${w.name}: ${what} (the worker is ended, so nothing of it waits on these lines)`, ...(done ? ['--status', 'done'] : [])];
+  if (!done) return '';
+  const args = ['thread', f.domain, name, '--session', w.session, '--decision', `worker.mjs --end ${w.name}: marked it done (the worker is ended and had reported)`, '--status', 'done'];
   const r = spawnSync(process.execPath, [MAP, ...args], { encoding: 'utf8', timeout: 15000 });
-  if (r.status !== 0) return `${w.name}'s thread ${name} was left as it was (${firstLine(r)}): its waiting lines stay; take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take to clear them\n`;
-  return `${what} in ${w.name}'s thread ${name}\n`;
+  if (r.status !== 0) return `${w.name}'s thread ${name} was left as it was (${firstLine(r)}); take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take to mark it done\n`;
+  return `marked it done in ${w.name}'s thread ${name}\n`;
 }
 function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
@@ -1588,7 +1525,6 @@ try {
   if (o.pending) pendingList();
   if (o.ask !== undefined) askOwner(o.ask, positionals);
   if (o.approve !== undefined) await approve(o.approve, positionals);
-  if (o.rerun !== undefined) await rerun(o.rerun, positionals);
   if (o.go !== undefined) go(o.go, positionals);
   if (o.rebrief) {
     // A brief is read once, at start, so a new rule in brief.md reached only workers started after it

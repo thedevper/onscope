@@ -8,7 +8,7 @@ export function view({ D = dataDir(), now = Date.now(), live } = {}) {
   const s = snapshot(D, live?.());
   if (!s.ok) return s;
   const requests = s.requests.map((r) =>
-    r.error ? { error: r.error } : { worker: cut(clean(r.worker), 80), tool: cut(clean(r.tool), 80), ...subjectOf(r), cwd: cut(clean(r.cwd), 300), expiresMs: r.expiresMs, deferred: r.deferred, expired: r.expiresMs <= now },
+    r.error ? { error: r.error } : { worker: cut(clean(r.worker), 80), tool: cut(clean(r.tool), 80), ...subjectOf(r), cwd: cut(clean(r.cwd), 300), expiresMs: r.expiresMs, expired: r.expiresMs <= now },
   );
   return { ...s, requests };
 }

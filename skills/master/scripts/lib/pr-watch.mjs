@@ -222,15 +222,6 @@ export function step(prev, snap, { repo, branch, now, owners = [] }) {
   return { next: s, lines: [head, ...lines, gate] };
 }
 
-// The PR the watch holds open for `name` on `branch`, based on another branch (the broker's PR care push), or null.
-// Only while a pass read it open lately (`until`, three polls on): with no watch running, or gh failing, the push asks.
-// An issue past its cap (PUSH_CAP pushes) makes every push ask too: the owner decides it.
-export function openPr(D, name, branch, now = Date.now()) {
-  const st = readJson(join(D, PR_STATE))?.[name];
-  const capped = Object.values(st?.issues ?? {}).some((v) => v?.capped);
-  return st && !st.done && !capped && st.branch === branch && Number.isInteger(st.number) && st.base && st.base !== branch && Number(st.until) > now ? st : null;
-}
-
 // The state file; one that does not parse is moved aside (a line says so) and the watch starts again from nothing.
 function load(file, out, t) {
   try {
@@ -316,7 +307,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       const sent = withLock(file, () => {
         const all = load(file, out, t);
         const r = step(all[w.name], snap, { repo: p.repo, branch: p.branch, now: t, owners: who });
-        const next = { ...r.next, readAt: t, until: t + 3 * everyMs };
+        const next = { ...r.next, readAt: t };
         if (next.done) next.local = p.head;
         let m = null;
         if (r.lines.length) m = send(D, w.name, { from: FROM, text: r.lines.join('\n') });

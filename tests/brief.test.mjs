@@ -60,22 +60,17 @@ test('a worker and the master never stop for a question that is no gate', () => 
 });
 
 // #299: two workers with the same brief merged differently (one by gh pr merge, one by asking an [อนุมัติ]). One yes:
-// the master's go line is the merge yes, and the worker never asks again for it (how it merges: #434 below). #294: a request the
-// broker deferred is noted and carried on from, never asked again, and run once more on the master's word (#571).
-test('the brief makes the go line every worker\'s merge yes and gives the deferred flow in the broker\'s own words', () => {
+// the master's go line is the merge yes, and the worker never asks again for it (how it merges: #434 below). #294: a request
+// denied unanswered is never reported done or run again unasked: the worker asks the master in its thread.
+test('the brief makes the go line every worker\'s merge yes and gives the unanswered-request deny in the broker\'s own words', () => {
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
   assert.match(brief, /on the master's go line, sent after the owner's or the master's merge decision: that go line is the merge yes/);
   assert.match(brief, /never raise an `\[อนุมัติ\]` for it/);
-  // The brief quotes the deny the broker gives and the note it and the master's rerun word name, so a reworded broker
-  // fails here.
+  // The brief quotes the deny the broker gives, so a reworded broker fails here.
   const broker = readFileSync(join(ROOT, 'scripts', 'broker.mjs'), 'utf8');
-  const approve = readFileSync(join(ROOT, 'skills', 'master', 'scripts', 'lib', 'approve.mjs'), 'utf8');
-  assert.match(broker, /const deferredText = \(id, secs, asks\) => `\$\{asks \? `push auto asks: \$\{asks\}\. ` : ''\}No answer from the owner within \$\{secs\} s, so this call did not run\..*note "waiting for approval: deferred \$\{id\}"/);
-  assert.match(approve, /Then take "waiting for approval: deferred \$\{r\.id\}" out of your thread/);
-  assert.match(brief, /denied with `No answer from the owner within … s` ran nothing, but it stays open in the master pane as deferred `<id>`, for a day: never report it as done and never ask it again/);
-  assert.match(brief, /Note `waiting for approval: deferred <id>` in `waiting_on_owner` and carry on with other work/);
-  assert.match(brief, /tells you the owner allowed it, run exactly that same call once more, unchanged and from the same folder/);
+  assert.match(broker, /const unanswered = \(secs, asks\) => `\$\{asks \? `push auto asks: \$\{asks\}\. ` : ''\}No answer from the owner within \$\{secs\} s, so this call did not run\. Do not run it again unasked: ask the master in your thread/);
+  assert.match(brief, /denied with `No answer from the owner within … s` ran nothing: never report it as done and never run it again unasked; ask the master in your thread/);
   assert.doesNotMatch(brief, /No approval within|again\? Its request expired/);
   assert.match(skill, /The go line is the merge yes for every worker alike/);
   assert.match(skill, /the owner's own merge order typed here within the hour/);

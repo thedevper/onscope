@@ -49,7 +49,7 @@ function parseRequest(stem, text) {
   const createdMs = Date.parse(str('created'));
   const expiresMs = Date.parse(str('expires'));
   if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs)) return 'อ่านเวลาในคำขอไม่ได้';
-  return { tool: r.tool, input: r.input, cwd: r.cwd, worker: r.worker, expiresMs, deferred: typeof r.deferred === 'string' };
+  return { tool: r.tool, input: r.input, cwd: r.cwd, worker: r.worker, expiresMs };
 }
 
 // What a card shows as the request's subject (the pane's subject), cleaned, and what is odd about it.
@@ -63,7 +63,7 @@ export function subjectOf(req) {
 }
 
 // Every request in the queue: the open ones, and those that cannot be read. One answered in the pane shows until the
-// broker removes it (its next poll), or, deferred, until its rerun: the panel reads no decision file.
+// broker removes it (its next poll): the panel reads no decision file.
 function readQueue(D) {
   const queue = join(D, 'queue');
   let names;

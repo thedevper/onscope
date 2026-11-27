@@ -46,16 +46,16 @@ test('what the panel gets never holds a nonce or a queue name, and drawing it wr
   assert.deepEqual(JSON.parse(v).messages.map((m) => [m.text, m.read]), [['done', false], ['PR opened', true]], 'newest first; read lines only read');
 });
 
-test('each request is drawn as the pane lists it: open, expired, deferred, or unreadable', () => {
+test('each request is drawn as the pane lists it: open, expired, or unreadable', () => {
   const s = setup();
   const now = Date.parse('2026-11-25T10:00:00+07:00');
   queueRequest(s, { id: '1764000000000-1', expires: '2026-11-25T10:05:00+07:00' });
-  queueRequest(s, { id: '1764000000000-2', expires: '2026-11-25T09:59:00+07:00', deferred: '1763999999999-9' });
+  queueRequest(s, { id: '1764000000000-2', expires: '2026-11-25T09:59:00+07:00' });
   queueRequest(s, { id: '1764000000000-3', nonce: 'not-a-nonce' });
   writeFileSync(join(s.queue, 'notes.json'), '{}'); // not a request name: never drawn
   symlinkSync(join(s.queue, '1764000000000-1.json'), join(s.queue, '1764000000000-4.json')); // a valid request, linked
   const r = view({ D: s.D, now, live: LIVE }).requests;
-  assert.deepEqual(r.map((q) => [q.expired, q.deferred, q.error]), [[false, false, undefined], [true, true, undefined], [undefined, undefined, 'คำขอไม่มี nonce ที่ถูกต้อง'], [undefined, undefined, 'คำขอไม่ใช่ไฟล์ธรรมดา']]);
+  assert.deepEqual(r.map((q) => [q.expired, q.error]), [[false, undefined], [true, undefined], [undefined, 'คำขอไม่มี nonce ที่ถูกต้อง'], [undefined, 'คำขอไม่ใช่ไฟล์ธรรมดา']]);
   assert.deepEqual([r[0].worker, r[0].tool, r[0].subject, r[0].cwd], ['worker-1', 'Bash', 'npm publish', '/w']);
 });
 

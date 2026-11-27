@@ -18,7 +18,7 @@ const STATE = {
       ]
     }
   ],
-  requests: [{ worker: 'worker-1', tool: 'Bash', subject: 'npm publish', cwd: '/w', expiresMs: Date.now() + 60_000, deferred: false, expired: false }],
+  requests: [{ worker: 'worker-1', tool: 'Bash', subject: 'npm publish', cwd: '/w', expiresMs: Date.now() + 60_000, expired: false }],
   decisions: ['choose a host'],
   more: 0,
   messages: [{ from: 'worker-1', at: '2026-11-25T10:00:00Z', text: 'PR opened', read: false }]

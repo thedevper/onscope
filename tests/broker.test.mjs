@@ -50,8 +50,7 @@ const pending = async (queue) => {
   return JSON.parse(readFileSync(join(queue, file), 'utf8'));
 };
 const decisionOf = (out) => JSON.parse(out.stdout).hookSpecificOutput.decision;
-// The queue after a broker that timed out: its own request stays, deferred (#571), and is left out here.
-const left = (queue) => readdirSync(queue).filter((f) => { try { return !JSON.parse(readFileSync(join(queue, f), 'utf8')).deferred; } catch { return true; } }).sort();
+const left = (queue) => readdirSync(queue).sort();
 
 test('a worker request is queued with a nonce; `allow <nonce>` allows it; both files are removed', async () => {
   const s = setup({ config: FAST });
@@ -123,115 +122,21 @@ test('an empty decision file is a write in progress: the broker keeps waiting fo
   assert.equal(decisionOf(await done).behavior, 'allow');
 });
 
-// #571: an unanswered request died at the hook's limit, so the owner's later yes had nothing to apply to.
-test('no decision before the timeout denies, and the request stays queued as deferred for a day with its nonce', async () => {
+// Owner 2026-11-27: no deferral (#571 removed). An unanswered request is a plain deny that sends the worker to the
+// master, and it leaves the queue.
+test('no decision before the timeout denies, tells the worker to ask the master in its thread, and removes the request', async () => {
   const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
   const t0 = Date.now();
   const b = start(s.env);
-  const asked = await pending(s.queue);
+  await pending(s.queue);
   const out = await b.done;
   assert.ok(Date.now() - t0 >= 1000);
   assert.equal(out.code, 0, out.stderr);
   const d = decisionOf(out);
   assert.equal(d.behavior, 'deny');
-  assert.match(d.message, new RegExp(`waiting for approval: deferred ${asked.id}`));
-  assert.deepEqual(readdirSync(s.queue), [`${asked.id}.json`]);
-  const kept = JSON.parse(readFileSync(join(s.queue, `${asked.id}.json`), 'utf8'));
-  assert.equal(kept.nonce, asked.nonce);
-  assert.ok(Number.isFinite(Date.parse(kept.deferred)));
-  assert.ok(Date.parse(kept.expires) - Date.now() > 23 * 3_600_000, 'open for a day');
-});
-
-const deferred = async (s, input) => {
-  const b = start(s.env, input);
-  const r = await pending(s.queue);
-  await b.done;
-  return r;
-};
-const answered = async (s, input) => {
-  const before = new Set(readdirSync(s.queue));
-  const b = start(s.env, input);
-  const first = await Promise.race([b.done.then((o) => ({ o })), waitFor(() => readdirSync(s.queue).some((f) => f.endsWith('.json') && !before.has(f))).then(() => ({}))]);
-  if (first.o) return decisionOf(first.o).behavior;
-  b.child.kill('SIGTERM');
-  await b.done;
-  return 'queued';
-};
-const call = (command, { cwd = '/w', session = SESSION, description } = {}) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: session, cwd, tool_name: 'Bash', tool_input: { command, ...(description ? { description } : {}) } });
-
-test('the rerun of a deferred request the owner allowed since passes at once, once, and is recorded', async () => {
-  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
-  const r = await deferred(s, call('npm publish', { description: 'Publish' }));
-  writeFileSync(join(s.queue, `${r.id}.decision`), `allow ${r.nonce}`);
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
-  assert.equal(await answered(s, call('npm publish', { description: 'Publish the package again' })), 'allow');
-  assert.deepEqual(readdirSync(s.queue), [], 'spent: both files gone');
-  const rec = JSON.parse(readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim());
-  assert.deepEqual([rec.kind, rec.decision, rec.by, rec.via, rec.proof, rec.carried, rec.worker, rec.what, rec.session], ['request', 'allow', 'owner', 'broker', 'deferred', r.id, 'worker-1', 'Bash: npm publish', SESSION]);
-  assert.equal(await answered(s, call('npm publish')), 'queued', 'once');
-});
-
-test('a deferred request denied since denies its rerun; one still unanswered gives way to the rerun\'s own request', async () => {
-  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
-  const r = await deferred(s, call('npm publish'));
-  writeFileSync(join(s.queue, `${r.id}.decision`), 'deny\n');
-  assert.equal(await answered(s, call('npm publish')), 'deny');
+  assert.match(d.message, /No answer from the owner within 1 s, so this call did not run.*ask the master in your thread \(waiting_on_owner\)/);
+  assert.doesNotMatch(d.message, /deferred/);
   assert.deepEqual(readdirSync(s.queue), []);
-  const open = await deferred(s, call('npm publish'));
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
-  assert.equal(await answered(s, call('npm publish')), 'queued');
-  assert.equal(existsSync(join(s.queue, `${open.id}.json`)), false, 'the old one is gone; the new one is the open ask');
-});
-
-test('an allowed deferred request passes no other call: another command, folder or worker still asks, and it stays', async () => {
-  const two = { version: 1, workers: [
-    { name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' },
-    { name: 'worker-2', session: 'session-worker-2', master: 'm', repo: 'demo-api', worktree: '/w', thread: 'thread:demo-2', started: '2026-11-01T10:00:00+07:00' },
-  ] };
-  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 }, workers: two });
-  const r = await deferred(s, call('npm publish'));
-  writeFileSync(join(s.queue, `${r.id}.decision`), `allow ${r.nonce}`);
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
-  for (const [why, input] of [
-    ['another command', call('npm publish --tag next')],
-    ['a chained command', call('npm publish && npm publish')],
-    ['another folder', call('npm publish', { cwd: '/w/sub' })],
-    ['another worker', call('npm publish', { session: 'session-worker-2' })],
-  ]) {
-    assert.equal(await answered(s, input), 'queued', why);
-    for (const f of readdirSync(s.queue)) if (!f.startsWith(r.id)) rmSync(join(s.queue, f));
-  }
-  assert.deepEqual(readdirSync(s.queue).sort(), [`${r.id}.decision`, `${r.id}.json`]);
-  // A request file with no nonce is never carried, even beside a decision that reads `allow undefined`.
-  const file = join(s.queue, `${r.id}.json`);
-  const { nonce, ...bare } = JSON.parse(readFileSync(file, 'utf8'));
-  assert.ok(nonce);
-  writeFileSync(file, JSON.stringify(bare));
-  writeFileSync(join(s.queue, `${r.id}.decision`), 'allow undefined');
-  assert.equal(await answered(s, call('npm publish')), 'queued', 'no nonce');
-  for (const f of readdirSync(s.queue)) if (!f.startsWith(r.id)) rmSync(join(s.queue, f));
-  writeFileSync(file, JSON.stringify({ ...bare, nonce }));
-  // A decision that is not this request's nonce passes nothing.
-  writeFileSync(join(s.queue, `${r.id}.decision`), `allow ${'0'.repeat(32)}`);
-  assert.equal(await answered(s, call('npm publish')), 'deny');
-});
-
-test('a rerun may pick another Bash timeout, not another background mode; an allowed deferred request past its day passes nothing', async () => {
-  const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
-  const bash = (tool_input) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: '/w', tool_name: 'Bash', tool_input });
-  const r = await deferred(s, bash({ command: 'npm publish', timeout: 120000 }));
-  writeFileSync(join(s.queue, `${r.id}.decision`), `allow ${r.nonce}`);
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
-  assert.equal(await answered(s, bash({ command: 'npm publish', run_in_background: true })), 'queued', 'background mode is part of the call');
-  for (const f of readdirSync(s.queue)) if (!f.startsWith(r.id)) rmSync(join(s.queue, f));
-  assert.equal(await answered(s, bash({ command: 'npm publish', timeout: 600000 })), 'allow');
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify({ version: 1, timeoutSeconds: 1, pollMs: 50 }));
-  const old = await deferred(s, call('npm publish'));
-  const file = join(s.queue, `${old.id}.json`);
-  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), expires: new Date(Date.now() - 1000).toISOString() }));
-  writeFileSync(join(s.queue, `${old.id}.decision`), `allow ${old.nonce}`);
-  writeFileSync(join(s.data, 'broker.json'), JSON.stringify(FAST));
-  assert.equal(await answered(s, call('npm publish')), 'queued', 'past its day');
 });
 
 test('a session not in the registry, or no session id, gets no output and nothing is queued', () => {
@@ -284,7 +189,7 @@ test('the queue folder is private (0700); requests expired by both their time an
   assert.deepEqual(left(s.queue), [`${jumped}.json`, `${live}.json`]);
 });
 
-test('the sweep removes orphan decisions, old orphan temp files and requests that cannot be parsed or have no valid expiry; live ones stay', async () => {
+test('the sweep removes orphan decisions, old orphan temp files and requests that cannot be parsed, have no valid expiry or were deferred; live ones stay', async () => {
   const s = setup({ config: { version: 1, timeoutSeconds: 1, pollMs: 50 } });
   mkdirSync(s.queue, { mode: 0o700 });
   const at = (f, text, mtime) => {
@@ -303,10 +208,12 @@ test('the sweep removes orphan decisions, old orphan temp files and requests tha
   at('1700000000000-10.decision', 'deny\n');
   at('1700000000000-11.json', JSON.stringify({ id: '1700000000000-11', expires: 'soon' })); // expiry is NaN
   at('1700000000000-12.json', JSON.stringify({ id: '1700000000000-12' })); // no expiry
+  at('1700000000000-13.json', JSON.stringify({ id: '1700000000000-13', expires: '2286-11-20T17:46:39+00:00', deferred: '2026-11-26T10:00:00Z' })); // deferred before #571 was removed
+  at('1700000000000-13.decision', 'allow x\n');
   const res = await start(s.env).done;
   assert.equal(decisionOf(res).behavior, 'deny', 'the request itself times out as usual');
   assert.deepEqual(left(s.queue), [`.1700000000000-9.json.123.456.tmp`, `.${live}.abc123.tmp`, `${live}.decision`, `${live}.json`].sort());
-  for (const f of ['1700000000000-7.decision', '.1700000000000-8.k3j2.tmp', '1700000000000-10.json', '1700000000000-10.decision', '1700000000000-11.json', '1700000000000-12.json']) {
+  for (const f of ['1700000000000-7.decision', '.1700000000000-8.k3j2.tmp', '1700000000000-10.json', '1700000000000-10.decision', '1700000000000-11.json', '1700000000000-12.json', '1700000000000-13.json', '1700000000000-13.decision']) {
     assert.match(res.stderr, new RegExp(`onscope broker: swept ${f.replace(/\./g, '\\.')} \\(`), f);
   }
 });
@@ -411,11 +318,11 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   assert.ok(statics.length > 0);
   for (const s of statics) assert.match(s, /^(node:|\.\/lib\/[a-z-]+\.mjs$)/, s);
   assert.doesNotMatch(src, /\bimport\s*\(\s*[^'"\s]/, 'no computed dynamic import');
-  // #403: a push's carried yes and --watch read approvals.jsonl and the queue through the master's approve.mjs. A
+  // #573: the go and --watch read approvals.jsonl and the queue through the master's approve.mjs. A
   // dynamic import runs only inside a function (never at load), and serve's is inside the try that answers deny.
   // #561: a worker's push the push switch lets run reads the line through secret-scan.mjs and the switch through safety.mjs, inside a try that queues it.
   // #572: --watch reads the inboxes through the master's inbox-watch.mjs, imported inside the watch only.
-  // PR care: --watch reads workers' PRs and serve reads the watch's state through pr-watch.mjs, inside functions only.
+  // --watch reads workers' PRs through pr-watch.mjs, inside the watch only.
   for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words)\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
@@ -426,7 +333,7 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
 
 // Integrator item: a worker's request for the secret-scan ask (a commit or push the PreToolUse scan asks
 // about) or for `safety.mjs set` / `preview` always waits for the owner. The broker's one allow of its own is a
-// plain branch push in bypassPermissions riding on the owner's recorded yes (#403, tests/broker-reach.test.mjs): stray broker.json keys and the request's permission suggestions change nothing, no decision means
+// worker's own push in bypassPermissions (tests/broker-reach.test.mjs): stray broker.json keys and the request's permission suggestions change nothing, no decision means
 // deny, and the owner's allow adds no rule (no updatedPermissions), so the next request waits again.
 test('safety.mjs set/preview and secret-scan asks from a worker always go to the owner', async () => {
   const safety = join(ROOT, 'scripts', 'safety.mjs');
@@ -443,7 +350,7 @@ test('safety.mjs set/preview and secret-scan asks from a worker always go to the
     assert.equal(req.input.command, command, 'queued for the owner as it is');
     const d = decisionOf(await done);
     assert.equal(d.behavior, 'deny', `${command}: no owner decision is never an allow`);
-    assert.match(d.message, /waiting for approval/);
+    assert.match(d.message, /No answer from the owner/);
   }
   for (const command of commands) {
     const s = setup({ config: { ...config, timeoutSeconds: 30 } });

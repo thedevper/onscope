@@ -3211,18 +3211,10 @@ const NO_THREAD = BASE.filter((a, i) => a !== '--thread' && BASE[i - 1] !== '--t
 // A bg one's jobId is its sessionId's first 8 characters, as in the sample.
 const realSession = (s, pid, over = {}) => s.session(pid, { ...(over.kind === 'bg' ? { ...bgSample, jobId: over.sessionId?.slice(0, 8) ?? bgSample.jobId } : interactiveSample), pid, cwd: s.cwd, startedAt: Date.now(), messagingSocketPath: `/tmp/cc-socks/${pid}.sock`, procStart: startOf(pid), ...over });
 
-// #689: an ended worker's thread kept its "waiting for approval: deferred <id>" line, so the pane showed a closed
-// session's card a day after its PR merged, and the master's own write was refused (the ended session owns the thread).
-test('--end clears the ended worker\'s deferred request lines, marks a reported one\'s thread done, and leaves a thread another session owns (#689)', () => {
-  const DEFERRED = 'waiting for approval: deferred 1795633964150-48482 (git push of feat/refund) []';
+// #689: an ended worker's thread stayed open, so the pane showed a closed session's card a day after its PR merged.
+test('--end marks a reported, ended worker\'s thread done, and leaves a thread another session owns (#689)', () => {
   const REVIEW = '[รีวิว] name the field pushAsks? [yes | no]';
   const GATE = '[อนุมัติ] merge PR #7? [merge | wait]';
-  const GATE_NAMING = '[อนุมัติ] run it again? it says waiting for approval: deferred 1795633964150-48482 [run | wait]';
-  const PLAIN_NAMING = 'drop the note "waiting for approval: deferred 12-34"? [yes | no]';
-  // Not the note alone: an id STEM refuses, and a real question after the note.
-  const LONG_ID = 'waiting for approval: deferred 12-34-56 (git push of feat/refund) []';
-  const NOTE_AND_ASK = 'waiting for approval: deferred 12-34 (git push); also: deploy to prod now? [deploy | wait]';
-  const REVIEW_NAMING = '[รีวิว] cleared waiting for approval: deferred 12-34 by hand? [ok | redo]';
   const MID_REVIEW = 'which region? see the [รีวิว] notes [eu | us]';
   const local = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
   // later: a thread write after the report (follow-up work). Without it the report follows the thread's last write
@@ -3260,75 +3252,29 @@ test('--end clears the ended worker\'s deferred request lines, marks a reported 
     const t = readFileSync(threadFile(s, 'refund'), 'utf8');
     return { res, t, before, front: (k) => new RegExp(`^${k}: (.*)$`, 'm').exec(t)?.[1] };
   };
-  // Not reported: the dead line goes, a review item stays, the status is left.
-  const a = ended({ waiting: [DEFERRED, REVIEW] });
-  assert.match(a.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(a.front('waiting_on_owner'), REVIEW);
-  assert.equal(a.front('status'), 'waiting');
-  // Reported (its PR merged) with nothing else waiting: done.
-  const b = ended({ waiting: [DEFERRED], reported: true });
-  assert.match(b.res.stdout, /^cleared 1 deferred request line and marked it done in refund's thread refund$/m);
-  assert.equal(b.front('waiting_on_owner'), 'null');
-  assert.equal(b.front('status'), 'done');
-  // An [อนุมัติ] question still open keeps it from done; the deferred line still goes.
-  const c = ended({ waiting: [DEFERRED, GATE, GATE_NAMING], reported: true });
-  assert.equal(c.front('waiting_on_owner'), `${GATE} ;; ${GATE_NAMING}`, 'an [อนุมัติ] question that quotes a deferred line is kept');
-  assert.notEqual(c.front('status'), 'done');
-  // A plain question or a review item that only quotes a deferred line is the worker's own: kept.
-  // A mark before the note alone is read past, as the pane reads it: still the dead note.
-  const marked = ended({ waiting: [`[รีวิว] ${DEFERRED}`, REVIEW] });
-  assert.match(marked.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(marked.front('waiting_on_owner'), REVIEW);
-  // The pane's other dead shapes (deferredNoteId): approval choices in the box, a "," tail.
-  const shapes = ended({ waiting: ['waiting for approval: deferred 12-34 (git push) [allow | deny]', 'waiting for approval: deferred 12-35, the push of feat/refund. []', REVIEW] });
-  assert.match(shapes.res.stdout, /^cleared 2 deferred request lines in refund's thread refund$/m);
-  assert.equal(shapes.front('waiting_on_owner'), REVIEW);
-  const g = ended({ waiting: [DEFERRED, PLAIN_NAMING, REVIEW_NAMING, LONG_ID, NOTE_AND_ASK, 'waiting for approval: deferred 12-34 (git push) [push | wait]'] });
-  assert.equal(g.front('waiting_on_owner'), `${PLAIN_NAMING} ;; ${REVIEW_NAMING} ;; ${LONG_ID} ;; ${NOTE_AND_ASK} ;; waiting for approval: deferred 12-34 (git push) [push | wait]`);
-  // [รีวิว] inside a plain question's text is no review mark: not done, the dead line still goes.
-  const i = ended({ waiting: [DEFERRED, MID_REVIEW], reported: true });
-  assert.match(i.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(i.front('waiting_on_owner'), MID_REVIEW);
-  assert.equal(i.front('status'), 'waiting');
-  // A done report from before the thread's last write is no word on the work since.
-  const f = ended({ waiting: [DEFERRED], reported: true, later: true });
-  assert.match(f.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(f.front('status'), 'waiting');
-  // Reported with only a review item left and no deferred line: done alone.
+  // Reported with only a review item left: done.
   const l = ended({ waiting: [REVIEW], reported: true });
   assert.match(l.res.stdout, /^marked it done in refund's thread refund$/m);
   assert.equal(l.front('status'), 'done');
   assert.equal(l.front('waiting_on_owner'), REVIEW);
+  // An [อนุมัติ] question, or a plain one with [รีวิว] inside its text, keeps it from done.
+  for (const q of [GATE, MID_REVIEW]) assert.equal(ended({ waiting: [q], reported: true }).front('status'), 'waiting', q);
+  // A done report from before the thread's last write is no word on the work since.
+  assert.equal(ended({ waiting: [REVIEW], reported: true, later: true }).front('status'), 'waiting');
   // A parked thread stays parked.
-  const h = ended({ waiting: [DEFERRED], reported: true, status: 'parked' });
-  assert.match(h.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(h.front('status'), 'parked');
-  // Another session (the master) owns the thread: nothing is written, and --end says why.
-  const d = ended({ waiting: [DEFERRED], reported: true, owner: 'master' });
-  assert.equal(d.t, d.before);
-  assert.match(d.res.stdout, /^refund's thread refund is held by another session, so its 1 deferred request line stays: clear it from the session that holds it, or take the thread with map\.mjs thread shop-demo refund --session <yours> --take$/m);
-  // Another registered worker is on the thread: untouched.
-  const j = ended({ waiting: [DEFERRED], reported: true, twin: true });
-  assert.equal(j.t, j.before);
-  // Its session left open as the owner's own terminal: still at work, untouched.
-  const k = ended({ waiting: [DEFERRED], reported: true, open: true });
-  assert.equal(k.t, k.before);
-  assert.doesNotMatch(k.res.stdout, /deferred request line/);
-  // claude agents --json unreadable, so whether its session is gone is not known: untouched.
-  const m = ended({ waiting: [DEFERRED], reported: true, agents: 'not json' });
-  assert.equal(m.t, m.before);
-  // A thread with no owner is any session's to write: cleared.
-  const n = ended({ waiting: [DEFERRED, REVIEW], owner: 'none' });
-  assert.match(n.res.stdout, /^cleared 1 deferred request line in refund's thread refund$/m);
-  assert.equal(n.front('waiting_on_owner'), REVIEW);
+  assert.equal(ended({ waiting: [REVIEW], reported: true, status: 'parked' }).front('status'), 'parked');
+  // Not reported; another session (the master) owns the thread; another registered worker is on it; its session left
+  // open as the owner's own terminal; claude agents --json unreadable: untouched.
+  for (const o of [{}, { owner: 'master' }, { twin: true }, { open: true }, { agents: 'not json' }]) {
+    const r = ended({ waiting: [REVIEW], reported: !!Object.keys(o).length, ...o });
+    assert.equal(r.t, r.before, JSON.stringify(o));
+  }
+  // A thread with no owner is any session's to write.
+  assert.equal(ended({ waiting: [REVIEW], reported: true, owner: 'none' }).front('status'), 'done');
   // A map write that fails is told, with the take that clears it; the end stands.
-  const o = ended({ waiting: [DEFERRED], readOnly: true });
-  assert.match(o.res.stdout, /^refund's thread refund was left as it was \(.+\): its waiting lines stay; take the thread with map\.mjs thread shop-demo refund --session <yours> --take to clear them$/m);
+  const o = ended({ waiting: [REVIEW], reported: true, readOnly: true });
+  assert.match(o.res.stdout, /^refund's thread refund was left as it was \(.+\); take the thread with map\.mjs thread shop-demo refund --session <yours> --take to mark it done$/m);
   assert.equal(o.t, o.before);
-  assert.equal(o.res.code, 0);
-  // Nothing to clear and not reported: nothing written either.
-  const e = ended({ waiting: [REVIEW] });
-  assert.equal(e.t, e.before);
   // An adopted worker's session is the owner's own again: its thread is never touched.
   const s = setup();
   ownSession(s);
@@ -3336,7 +3282,7 @@ test('--end clears the ended worker\'s deferred request lines, marks a reported 
   assert.equal(adopt(s, 'mbp-own').code, 0);
   assert.equal(workers(s)[0].thread, 'thread:refund');
   const own = 'abab1212-0000-4000-8000-owner';
-  map(s, ['thread', 'shop-demo', 'refund', '--session', own, '--waiting', DEFERRED]);
+  map(s, ['thread', 'shop-demo', 'refund', '--session', own, '--waiting', REVIEW]);
   const was = readFileSync(threadFile(s, 'refund'), 'utf8');
   const end = run(s, ['--end', 'refund']);
   assert.equal(end.code, 0, end.stderr);
@@ -3462,7 +3408,7 @@ test('--pending lists each worker\'s broker request and [อนุมัติ] 
   const a = approvals(s);
   const res = run(s, ['--pending']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(its wait ends at \d\d:\d\d, then it stays open as deferred\)$/m);
+  assert.match(res.stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(its wait ends at \d\d:\d\d, then it is denied\)$/m);
   assert.match(res.stdout, a.qid);
   assert.doesNotMatch(res.stdout, /which region/);
   assert.equal(res.stdout.trim().split('\n').length, 2);
@@ -3636,72 +3582,8 @@ test('--approve allow on an [อนุมัติ] question wakes the stopped w
   assert.equal(run(s, ['--approved', 'other', id]).code, 1);
 });
 
-// #571: a request whose 600 s wait ended stays in the queue, deferred; no broker waits on it, so the worker is told.
-const defer = (s, a) => writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, deferred: new Date(Date.now() - 60_000).toISOString(), expires: new Date(Date.now() + 86_400_000).toISOString() }));
-test('--approve allow on a deferred request writes the decision and wakes the worker to run that same call again', () => {
-  const s = setup();
-  const a = approvals(s);
-  defer(s, a);
-  assert.match(run(s, ['--pending']).stdout, /^refund 1763300000000-4242 request Bash: git push -u origin feat\/refund \(deferred since \d\d:\d\d, open until \d\d:\d\d\)$/m);
-  a.say([a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?'), a.prompt('อนุมัติ')]);
-  listAgents(s, []);
-  const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(a.decision(), `allow ${a.req.nonce}`);
-  assert.doesNotMatch(res.stdout, /within a second/);
-  const wakes = resumes(s);
-  assert.equal(wakes.length, 1);
-  assert.match(inboxRows(s, 'refund').at(-1).text, /The owner allowed your deferred request 1763300000000-4242 \(Bash: git push -u origin feat\/refund\)\. Run exactly that same call once more now/);
-  assert.match(wakes[0][3], /never an approval itself/, 'the words are the master\'s; the decision file is the proof');
-});
-
-test('--rerun tells the worker after a pane press on its deferred request, and refuses one with no answer or not deferred', () => {
-  const s = setup();
-  const a = approvals(s);
-  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /no deferred request 1763300000000-4242/);
-  defer(s, a);
-  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /has no answer yet/);
-  assert.match(run(s, ['--rerun', 'other', a.req.id]).stderr, /other has no deferred request/);
-  writeFileSync(join(s.data, 'queue', `${a.req.id}.decision`), 'deny');
-  listAgents(s, []);
-  const res = run(s, ['--rerun', 'refund', a.req.id]);
-  assert.equal(res.code, 0, res.stderr);
-  assert.match(inboxRows(s, 'refund').at(-1).text, /The owner said no to your deferred request 1763300000000-4242 .*do not run it/);
-  assert.match(run(s, ['--rerun', 'refund']).stderr, /--rerun takes the worker and the id/);
-  // Past its day it passes no rerun, so nothing is told.
-  writeFileSync(join(s.data, 'queue', `${a.req.id}.json`), JSON.stringify({ ...a.req, deferred: new Date(Date.now() - 90_000_000).toISOString(), expires: new Date(Date.now() - 1000).toISOString() }));
-  assert.match(run(s, ['--rerun', 'refund', a.req.id]).stderr, /no deferred request 1763300000000-4242/);
-  // Gone because its rerun ran: --approve says so, not "nothing ran".
-  rmSync(join(s.data, 'queue', `${a.req.id}.json`));
-  rmSync(join(s.data, 'queue', `${a.req.id}.decision`));
-  appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ kind: 'request', worker: 'refund', id: '1763300099999-1', decision: 'allow', by: 'owner', via: 'broker', proof: 'deferred', carried: a.req.id, at: '2026-11-20T10:00:00+07:00' })}\n`);
-  assert.match(run(s, ['--approve', 'refund', a.req.id, 'allow']).stderr, /deferred request 1763300000000-4242 ran already: its rerun passed at 2026-11-20T10:00:00\+07:00/);
-});
-
-// A rerun removes an unanswered deferred request under the approvals lock; --approve links its decision under the same
-// lock, so it never leaves a decision for a request already gone.
-test('--approve on a deferred request waits for the approvals lock and writes nothing when a rerun removed it meanwhile', async () => {
-  const s = setup();
-  const a = approvals(s);
-  defer(s, a);
-  a.say([a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?'), a.prompt('อนุมัติ')]);
-  listAgents(s, []);
-  const lock = join(s.data, 'approvals.jsonl.lock');
-  writeFileSync(lock, `${process.pid} held-by-the-test`);
-  const child = spawn(process.execPath, [WORKER, '--approve', 'refund', a.req.id, 'allow'], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: s.cwd });
-  let err = '';
-  child.stderr.on('data', (d) => { err += d; });
-  const code = new Promise((r) => child.on('exit', r));
-  await new Promise((r) => setTimeout(r, 1500));
-  rmSync(join(s.data, 'queue', `${a.req.id}.json`));
-  rmSync(lock);
-  assert.notEqual(await code, 0);
-  assert.match(err, /1763300000000-4242/);
-  assert.equal(existsSync(join(s.data, 'queue', `${a.req.id}.decision`)), false, 'no decision left behind');
-});
-
-// #573: the master's merge go, a mark the broker spends on one force-with-lease push of the worker's own branch.
-test('--go records a go for the worker at the reviewed head, with a nonce; only in the master, only a commit in its worktree', () => {
+// #573: the master's merge go, a mark the broker spends on one merge push of the worker's own branch to main.
+test('--go records a go for the worker at the reviewed head; only in the master, only a commit in its worktree', () => {
   const s = setup();
   const a = approvals(s);
   const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
@@ -3715,8 +3597,8 @@ test('--go records a go for the worker at the reviewed head, with a nonce; only 
   const [g] = a.records();
   assert.equal(g.kind, 'go');
   assert.equal(g.head, head);
-  assert.match(g.nonce, /^[0-9a-f]{32}$/);
-  assert.equal(g.id, `go-${g.nonce.slice(0, 8)}`);
+  assert.match(g.id, /^go-[0-9a-f]{8}$/);
+  assert.equal(g.nonce, undefined);
   assert.equal(g.by, 'master');
   // A go is no decision on any request or question.
   assert.match(run(s, ['--approved', 'refund', g.id]).stdout, /^NOT APPROVED/);
@@ -3724,60 +3606,6 @@ test('--go records a go for the worker at the reviewed head, with a nonce; only 
   assert.match(run(s, ['--go', 'nobody', head]).stderr, /no worker named nobody/);
   assert.match(run(s, ['--go', 'refund']).stderr, /--go takes the worker and the reviewed head/);
   assert.match(run(s, ['--go', 'refund', head], { ONSCOPE_MASTER: '' }).stderr, /not an onscope master session/);
-  assert.equal(a.records().length, 1);
-});
-
-// #673: a go on a PR head behind main does not cover the push: the worker's rebase makes a new tree, which the broker
-// rightly asks about. --go fetches origin and records nothing for a head that lacks origin's default branch.
-test('--go refuses a head that does not contain origin\'s default branch after a fetch, and records nothing (#673)', () => {
-  const s = setup();
-  const a = approvals(s);
-  const g = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
-  const origin = join(s.cfg, 'origin.git');
-  mkdirSync(origin, { recursive: true });
-  g(origin, 'init', '-q', '--bare', '-b', 'main');
-  dropStartTree(s, a.w.worktree); // a repo of its own there, with its own origin
-  mkdirSync(a.w.worktree, { recursive: true });
-  g(a.w.worktree, 'init', '-q', '-b', 'main');
-  g(a.w.worktree, 'remote', 'add', 'origin', origin);
-  g(a.w.worktree, 'commit', '-q', '--allow-empty', '-m', 'base');
-  g(a.w.worktree, 'push', '-q', 'origin', 'main');
-  g(a.w.worktree, 'switch', '-q', '-c', 'fix/refund');
-  g(a.w.worktree, 'commit', '-q', '--allow-empty', '-m', 'reviewed');
-  const head = g(a.w.worktree, 'rev-parse', 'HEAD');
-  // main moves on at origin after the review (another PR merged), unseen by the worktree until a fetch.
-  const other = join(s.cfg, 'other');
-  g(s.cfg, 'clone', '-q', origin, other);
-  g(other, 'commit', '-q', '--allow-empty', '-m', 'another PR');
-  g(other, 'push', '-q', 'origin', 'main');
-  const res = run(s, ['--go', 'refund', head]);
-  assert.equal(res.code, 1, res.stdout);
-  assert.match(res.stderr, new RegExp(`${head.slice(0, 12)} does not contain origin/main: nothing recorded.*rebase on origin/main, review the rebased head .*--go refund <rebased head>`));
-  assert.deepEqual(a.records(), [], 'nothing recorded');
-  // Rebased on the new main, the head passes.
-  g(a.w.worktree, 'rebase', '-q', 'origin/main');
-  const rebased = g(a.w.worktree, 'rev-parse', 'HEAD');
-  assert.equal(run(s, ['--go', 'refund', rebased]).code, 0);
-  assert.equal(a.records()[0].head, rebased);
-  // A fetch that fails tells nothing about origin's main: refused too.
-  g(a.w.worktree, 'remote', 'set-url', 'origin', join(s.cfg, 'gone.git'));
-  const off = run(s, ['--go', 'refund', rebased]);
-  assert.equal(off.code, 1);
-  assert.match(off.stderr, /current default branch is not known for sure.*git fetch origin failed/);
-  assert.equal(a.records().length, 1);
-  // origin answers but names no default branch (its HEAD points at no branch): only guessed, refused too.
-  g(a.w.worktree, 'remote', 'set-url', 'origin', origin);
-  g(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk');
-  g(a.w.worktree, 'update-ref', '--no-deref', '-d', 'refs/remotes/origin/HEAD'); // a newer git's fetch set it from origin's earlier HEAD
-  const guessed = run(s, ['--go', 'refund', rebased]);
-  assert.equal(guessed.code, 1, guessed.stdout);
-  assert.match(guessed.stderr, /current default branch is not known for sure.*origin named no default branch/);
-  // No default branch at all (no origin, no main or master here): refused.
-  g(a.w.worktree, 'remote', 'remove', 'origin');
-  g(a.w.worktree, 'branch', '-q', '-D', 'main');
-  const none = run(s, ['--go', 'refund', rebased]);
-  assert.equal(none.code, 1, none.stdout);
-  assert.match(none.stderr, /refund's worktree has no default branch to check .*no default branch found/);
   assert.equal(a.records().length, 1);
 });
 
@@ -4895,8 +4723,8 @@ test('a refused allow on an accepted suggestion tells the master to have the own
   assert.match(res.stderr, /accepted suggestion.*type the yes in full/);
 });
 
-// #294, #571: a request gone from the queue ran nothing on its id, and the master is told so. The old re-ask's yes
-// carries nothing any more: an unanswered request stays deferred instead of expiring.
+// #294: a request gone from the queue ran nothing on its id, and the master is told so. The old re-ask's yes carries
+// nothing: an unanswered request is denied when its wait ends, and the worker asks the master in its thread.
 test('--approve on a request gone from the queue says nothing ran on it; a yes to the old re-ask carries nothing', () => {
   const s = setup();
   const cmd = 'git push origin feat/refund';
@@ -4905,8 +4733,7 @@ test('--approve on a request gone from the queue says nothing ran on it; a yes t
   a.say([a.reply(`(${a.req.id})`), a.prompt(`อนุมัติ ${a.req.id}`)]);
   const gone = run(s, ['--approve', 'refund', a.req.id, 'allow']);
   assert.equal(gone.code, 1);
-  // #571: one gone from the queue was deferred, then run again (its own id) or a day old.
-  assert.match(gone.stderr, /1763300000000-4242 is no longer in the queue: it was deferred at \d\d:\d\d, and since then refund ran it again \(a new request, its own id\) or a day passed\. .*nothing it asked ran on this id/);
+  assert.match(gone.stderr, /1763300000000-4242 is no longer in the queue: its wait ended at \d\d:\d\d with no answer, so it was denied and did not run\. refund asks the master in its thread for it/);
   // The old re-ask (#294) passes nothing: the worker's rerun opens a new request, which waits for the owner.
   const qid = a.qid.exec(run(s, ['--pending']).stdout)[1];
   a.say([a.reply(`refund: run \`${cmd}\` again? (${qid})`), a.prompt('ok')]);

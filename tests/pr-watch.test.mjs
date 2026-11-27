@@ -203,7 +203,7 @@ test('a closed PR is read again every tenth pass: one reopened is looked after a
   assert.match(unread(D, 'refund').at(-1).text, /"reopened: one more fix"/);
 });
 
-test('the push allow ends three polls after the last read; a wake the watch never finished is tried again', async () => {
+test('a wake the watch never finished is tried again', async () => {
   const D = tempDir();
   let hang = true;
   const pending = watcher(D, [answer(RED)], 0, { wake: async () => (hang ? new Promise(() => {}) : { code: 0 }) });
@@ -211,7 +211,6 @@ test('the push allow ends three polls after the last read; a wake the watch neve
   await new Promise((r) => setTimeout(r, 50));
   const st = JSON.parse(readFileSync(join(D, PR_STATE), 'utf8')).refund;
   assert.ok(st.wake, 'the pending wake is saved with the event');
-  assert.equal(st.until, st.readAt + 3000);
   const woke = [];
   const next = watcher(D, [answer(RED)], 0, { wake: async (name) => (woke.push(name), { code: 0 }) });
   await next.lines();

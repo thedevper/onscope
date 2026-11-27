@@ -27,7 +27,6 @@ type Req = {
   long?: boolean
   cwd?: string
   expiresMs?: number
-  deferred?: boolean
   expired?: boolean
 }
 type Message = { from: string; at: string; text: string; read: boolean }
@@ -79,7 +78,6 @@ function RequestCard({ r }: { r: Req }) {
         {r.hidden ? <Text tone="warning">มีอักขระควบคุมหรือ bidi ซ่อนอยู่ (ถูกเอาออกก่อนแสดง)</Text> : null}
         {r.long ? <Text tone="warning">คำสั่งยาวเกินแสดงครบ</Text> : null}
         <Row gap="xs">
-          {r.deferred ? <Badge tone="warning">deferred</Badge> : null}
           {r.expired ? <Badge tone="neutral">หมดเวลา</Badge> : <Text muted size="xs">หมดเวลา</Text>}
           {r.expired ? null : <RelativeTime at={r.expiresMs ?? 0} muted />}
         </Row>

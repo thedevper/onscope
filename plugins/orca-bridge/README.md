@@ -106,8 +106,7 @@ button and writes no file, and every request and question is answered in the mas
 - **ข้อความจาก worker**: the last five messages in the master's inbox.
 
 The panel never gets a request's nonce or queue name, only what its card draws. A request answered in the pane stays
-on the panel until the broker takes it: within a second or two, or, for a deferred request (marked deferred), until
-its rerun, since the panel reads no decision file.
+on the panel until the broker takes it, within a second or two, since the panel reads no decision file.
 
 The terminal pane keeps working beside it; the panel is optional.
 

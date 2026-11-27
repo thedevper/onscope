@@ -16,7 +16,6 @@ export type Request = {
   worker: string
   createdMs: number
   expiresMs: number
-  deferred?: boolean // #571: its wait ended unanswered; it stays open for a day
   pushAsks?: string // #679: why push auto asks about this push of the worker's own branch
 }
 
@@ -30,9 +29,6 @@ export const MAX_SUBJECT = 2000 // about 25 rows at 80 columns: still a card the
 export const clean = (s: string) => s.replace(/\r?\n/g, ' ⏎ ').replace(/\t/g, ' ').replace(HIDDEN, '')
 // The broker names a request `<epoch ms>-<pid>`; any other name is never written to.
 export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/
-// The words a worker notes for a request the broker deferred (scripts/broker.mjs deferredText, lib/approve.mjs), the
-// id after them; tests/pane-delivery.test.mjs holds both scripts to them (#689).
-export const DEFERRED_NOTE_WORDS = 'waiting for approval: deferred'
 
 // The request, or why it cannot be shown as one. The nonce must be the broker's 32 hex digits,
 // so a missing or odd nonce can never be allowed.
@@ -64,7 +60,6 @@ export function parseRequest(stem: string, text: string): Request | string {
     worker: str('worker') as string,
     createdMs,
     expiresMs,
-    ...(typeof r.deferred === 'string' ? { deferred: true } : {}),
     ...(typeof r.pushAsks === 'string' && r.pushAsks ? { pushAsks: r.pushAsks.replace(/[\u0080-\u009f]/g, '') } : {}), // C1 controls too: clean() keeps them
   }
 }

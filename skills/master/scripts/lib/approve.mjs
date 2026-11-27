@@ -37,28 +37,6 @@ export const approvalsOf = (waiting) => String(waiting ?? '').split(' ;; ').map(
 // the broker writes (the pane's parseRequest checks the same, mods/lib/requests.ts).
 export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/;
 export const NONCE = /^[0-9a-f]{32}$/;
-// #689: the id of a waiting item (its marks stripped) that is the broker's deferred note alone, else undefined: the
-// pane's deferredNoteId (mods/master-pane.tsx), kept the same here, since worker.mjs imports nothing from mods/. After
-// the id, at most: a tail that starts with "," or "(" and holds no "?", "？", bracket or second deferred id; a "[…]"
-// that is empty or holds only approval choices; a full stop.
-const NOTE_CHOICES = new Set(['allow', 'deny', 'hold', 'approve', 'อนุญาต', 'ปฏิเสธ', 'รอ']);
-const NOTE_HEAD = new RegExp(`^waiting for approval: deferred (${STEM.source.slice(1, -1)})`);
-export function deferredNoteId(item) {
-  const line = String(item).trim();
-  const m = NOTE_HEAD.exec(line);
-  if (!m) return undefined;
-  let rest = line.slice(m[0].length).replace(/\.\s*$/, '');
-  const box = /\s*\[([^[\]]*)\]\s*$/.exec(rest);
-  if (box) {
-    if (!box[1].split('|').map((c) => c.trim().toLowerCase()).filter(Boolean).every((c) => NOTE_CHOICES.has(c))) return undefined;
-    rest = rest.slice(0, box.index);
-  }
-  rest = rest.trim();
-  if (rest && !/^[,(]/.test(rest)) return undefined;
-  return /[?？[\]]|deferred\s+[0-9]+-[0-9]+/i.test(rest) ? undefined : m[1];
-}
-// A decision file's text allows only as `allow <nonce>`, the request's own nonce (the pane and --approve write it).
-export const allows = (text, nonce) => text === `allow ${nonce}` || text === `allow ${nonce}\n`;
 export function queued(D, now = Date.now()) {
   const dir = join(D, 'queue');
   let names = [];
@@ -493,50 +471,10 @@ export function paneProof(all, q, name, now = Date.now(), { since, deliveries = 
   return { why: `no press of the owner's on it in ${name}'s own session${since ? ` since it was asked (${since})` : ''} within the hour` };
 }
 
-// #573: the master's merge go for one worker, written by worker.mjs --go: `head` the reviewed commit, `nonce` random.
-// The broker carries one force-with-lease push of the worker's branch whose tree is that head's, and one fast-forward
-// push of that branch to main (`git push origin <branch>:main`), each once (scripts/broker.mjs, goPush).
+// #573: the master's merge go for one worker, written by worker.mjs --go (`head` the reviewed commit): the broker
+// passes that worker's next fast-forward push of its branch to main (`git push origin <branch>:main`) once
+// (scripts/broker.mjs, goPush).
 export const GO = 'go';
-// #571: the deferred requests (the broker's wait ended, the request kept: `deferred` set) that have a decision now and
-// whose worker has not been told: a press in the pane, which wakes no one. One --approve decided was told by --approve
-// itself (its record via master). Each with `verdict`, allow only for `allow <nonce>`.
-// The text of request `id`'s decision file, '' when there is none (or no answer yet).
-export function decisionOf(D, id) {
-  try {
-    return readFileSync(join(D, 'queue', `${id}.decision`), 'utf8');
-  } catch {
-    return '';
-  }
-}
-export function deferredDecided(D) {
-  const dir = join(D, 'queue');
-  let names = [];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return [];
-  }
-  let told; // the ids --approve decided (and told), read once
-  const byMaster = () => (told ??= new Set(entries(join(D, APPROVALS_FILE)).filter((r) => r?.via === 'master' && r.kind !== WAKE_FAILED && r.kind !== GO).map((r) => `${r.worker}\n${r.id}`)));
-  return names.filter((n) => n.endsWith('.decision')).flatMap((n) => {
-    const id = n.slice(0, -9);
-    if (!STEM.test(id)) return [];
-    try {
-      const r = JSON.parse(readFileSync(join(dir, `${id}.json`), 'utf8'));
-      const text = decisionOf(D, id);
-      if (!r?.deferred || r.id !== id || !NONCE.test(r.nonce) || !text || !(Date.parse(r.expires) > Date.now())) return [];
-      if (byMaster().has(`${r.worker}\n${id}`)) return [];
-      return [{ ...r, verdict: allows(text, r.nonce) ? 'allow' : 'deny' }];
-    } catch {
-      return [];
-    }
-  });
-}
-// The words that tell a worker the owner's answer to its deferred request reached the queue: the decision file is
-// the proof the broker reads at the rerun, never these words.
-export const rerunText = (r, verdict) => (verdict === 'allow'
-  ? `The owner allowed your deferred request ${r.id} (${requestLine(r)}). Run exactly that same call once more now, unchanged: the broker passes it once without a new prompt. Then take "waiting for approval: deferred ${r.id}" out of your thread.`
-  : `The owner said no to your deferred request ${r.id} (${requestLine(r)}): do not run it. Take "waiting for approval: deferred ${r.id}" out of your thread and record the no there.`);
 
 export function record(D, rec) {
   appendFileSync(join(D, APPROVALS_FILE), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
