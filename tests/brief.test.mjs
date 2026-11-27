@@ -163,5 +163,4 @@ test('the brief keeps a worker\'s branch with no upstream and names git branch -
   assert.match(brief, /git switch -c <branch> --no-track/);
   assert.match(brief, /never `git branch --set-upstream-to` another branch/);
   assert.match(brief, /A push whose answer starts `push auto asks: `.*names the `git config --unset-all …` that fixes it in the state found: run that, then the same push again/);
-  assert.match(brief, /In a sandboxed session `\.git\/config` is unwritable, so neither `-u` nor that fix runs: the `--no-track` start is the only way there/);
 });

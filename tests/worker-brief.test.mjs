@@ -40,20 +40,20 @@ const briefOf = (s, args) => {
 };
 
 // #544, #547: Claude Code's worktree guard refuses a worktree worker git aimed at the main clone, a heredoc with a
-// quote inside {…} and a compound line naming bind. Both kinds of brief say how to do the same work from the worktree.
-test('a started and an adopted worker\'s brief say what the worktree guard refuses and how to work around it', () => {
+// quote inside {…} and a compound line naming bind. An adopted worker enters its worktree (EnterWorktree), so its brief
+// says how to do the same work from there; a started one runs in its worktree with no guard, so its brief keeps it out
+// of the main clone instead (owner 2026-11-27).
+test('an adopted worker\'s brief says what the worktree guard refuses; a started one\'s keeps it out of the main clone', () => {
   const s = setup();
-  const briefs = {
-    start: briefOf(s, ['--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow']),
-    adopt: briefOf(s, ['--adopt', 'mbp-own', '--name', 'refund']),
-  };
-  for (const [kind, brief] of Object.entries(briefs)) {
-    assert.ok(brief.includes(`refuses git aimed at the main clone ${s.repo}`), kind);
-    assert.match(brief, /unchecked: the master runs .* in the main clone/, kind);
-    assert.match(brief, /heredoc .* under tmp\/ in your worktree and pass the file/, kind);
-    assert.match(brief, /map\.mjs bind as a plain command on its own\. \S/, kind);
-    assert.match(brief, /git push origin <branch>:<default branch>/, kind);
-  }
+  const start = briefOf(s, ['--repo', s.repo, '--name', 'refund', '--thread', 'shop-demo/refund-flow']);
+  const adopt = briefOf(s, ['--adopt', 'mbp-own', '--name', 'refund']);
+  assert.ok(adopt.includes(`refuses git aimed at the main clone ${s.repo}`));
+  assert.match(adopt, /unchecked: the master runs .* in the main clone/);
+  assert.match(adopt, /heredoc .* under tmp\/ in your worktree and pass the file/);
+  assert.match(adopt, /map\.mjs bind as a plain command on its own\. \S/);
+  assert.match(adopt, /git push origin <branch>:<default branch>/);
+  assert.ok(start.includes(`The main clone ${s.repo} is the owner's checkout: never edit, commit, stash or switch branches there`));
+  assert.doesNotMatch(start, /worktree guard refuses/);
 });
 
 // A worker whose files take in a plugin's mods/ or hooks/ folder is told to use the plugin-authoring skill for them;

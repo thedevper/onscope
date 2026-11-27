@@ -3,9 +3,8 @@
 // session dies (a worker whose session ended before its report, a master restarted mid-handoff).
 // - One append-only JSON-lines file per addressee, all in D/inbox: <worker>.jsonl for a worker, .master.jsonl for the
 //   master (no worker name starts with a dot; worker.mjs refuses a worker named master, the master's box on the
-//   command line). Besides the map, a sandboxed worker may write only its own inbox and the master's, each with its
-//   lock files (#628, skills/master/scripts/lib/sandbox.mjs); the master pane appends its answers outside the lock (a
-//   mod has no node:fs; each line starts on a line of its own, so a torn line never eats it).
+//   command line). The master pane appends its answers outside the
+//   lock (a mod has no node:fs; each line starts on a line of its own, so a torn line never eats it).
 // - A message line: {"id", "at", "from", "text", "session"?, "question"?}; a read line: {"read": "<id>", "at",
 //   "session"?}. Nothing is rewritten: a message is unread while no read line names its id.
 // - #628: an answer the master pane writes names the questions it answers (`question`, a list). A later message from

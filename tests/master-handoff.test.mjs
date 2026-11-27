@@ -48,7 +48,7 @@ test('a fresh master records its new id, takes over the last master\'s workers a
   const s = setup();
   s.record();
   const ctx = s.start(NEW);
-  assert.equal(s.recorded(), NEW, 'the peer guard now trusts the new id');
+  assert.equal(s.recorded(), NEW, 'the new id is recorded');
   assert.deepEqual(s.masters(), [NEW, 'cccc0000-another-master'], 'only the last master\'s workers move');
   const line = ctx.split('\n').find((l) => l.startsWith('This master was restarted fresh'));
   assert.ok(line, ctx);

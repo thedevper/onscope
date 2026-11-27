@@ -278,11 +278,11 @@ test('every change is logged, and an unchanged value is not a change', () => {
   assert.deepEqual(load(safetyFile).log.map((e) => `${e.from}>${e.to}`), ['ask>off', 'off>ask']);
 });
 
-test('defaults: commit auto, push auto, sandbox off, the rest ask: with no /setup, after either preset, and whatever its record says', () => {
+test('defaults: commit auto, push auto, the rest ask: with no /setup, after either preset, and whatever its record says', () => {
   // Owner, 2026-11-25: push is auto by default for every user, not only the owner preset.
   const { home, env, safetyCli } = sandbox();
   const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask', sandbox: 'off' };
+  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask' };
   const lines = () => Object.fromEntries(Object.entries(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).lines).map(([l, v]) => [l, v.scope === 'default' && v.value]));
   assert.deepEqual(lines(), want, 'no /setup');
   for (const preset of ['default', 'owner']) {
@@ -1278,7 +1278,7 @@ test('set writes safety.json under a lock: a held lock stops it, and parallel se
   assert.notEqual(held.code, 0);
   assert.equal(existsSync(safetyFile), false, 'nothing was written while the lock was held');
   rmSync(`${safetyFile}.lock`);
-  const lines = ['commit', 'push', 'production', 'secret-scan', 'rm-trash', 'sandbox'];
+  const lines = ['commit', 'push', 'production', 'secret-scan', 'rm-trash'];
   const done = await Promise.all(lines.map((line) => new Promise((resolve) => {
     const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', line, 'ask', '--scope', 'global', '--yes'], { env: { PATH: process.env.PATH, ...env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: repo });
     p.on('close', resolve);
@@ -1645,22 +1645,6 @@ test('show says the yes marks cannot be read, and why, instead of calling every 
   // Readable again: the same switches count, and no marks line is shown.
   writeFileSync(marksFile, marksFor(log));
   assert.doesNotMatch(safetyCli('show', '--cwd', repo).stdout, /cannot be read|not counted|ignored/);
-});
-
-// Owner 2026-11-15: the worker sandbox is opt-in, so with no switch set the line reads off, and turning it on is a
-// tightening (no yes): what show says is what worker.mjs starts.
-test('the sandbox line is off with no switch set; turning it on needs no yes', () => {
-  const { repo, safetyCli } = sandbox();
-  assert.match(safetyCli('show').stdout, /^ *sandbox +off\b/m);
-  assert.match(safetyCli('show').stdout, /^ *rm-trash +ask\b/m, 'the other lines keep ask');
-  const on = safetyCli('set', 'sandbox', 'ask', '--scope', 'repo', '--cwd', repo, '--yes');
-  assert.equal(on.code, 0, on.stderr);
-  assert.match(safetyCli('show', '--cwd', repo).stdout, /^ *sandbox +ask +\(repo:/m, 'on for that repo');
-  // auto sandboxes the worker too, so it is a tightening and counts without a yes; off below it still needs one.
-  const auto = safetyCli('set', 'sandbox', 'auto', '--scope', 'global', '--yes');
-  assert.equal(auto.code, 0, auto.stderr);
-  assert.match(safetyCli('show').stdout, /^ *sandbox +auto +\(global\)/m);
-  assert.equal(safetyCli('set', 'sandbox', 'off', '--scope', 'global', '--yes').code, 2, 'turning it off still needs the owner yes');
 });
 
 // The master pane delivers the owner's answer into an adopted or loose session as the onscope plugin's prompt (not a

@@ -72,9 +72,8 @@ function readSettings() {
 }
 
 // The value of each line with no switch: commit auto, push auto (for every user since 2026-11-25, owner's
-// order; "ask me again before push" sets push ask), sandbox off (the worker sandbox is opt-in, owner
-// 2026-11-15), every other line ask. The same for every /setup preset and with no /setup at all.
-export const DEFAULTS = Object.freeze(Object.fromEntries(LINES.map((l) => [l, l === 'commit' || l === 'push' ? 'auto' : l === 'sandbox' ? 'off' : 'ask'])));
+// order; "ask me again before push" sets push ask), every other line ask. The same for every /setup preset and with no /setup at all.
+export const DEFAULTS = Object.freeze(Object.fromEntries(LINES.map((l) => [l, l === 'commit' || l === 'push' ? 'auto' : 'ask'])));
 // Callers outside this file still pass settings; the defaults no longer read them.
 export function defaults() {
   return { ...DEFAULTS };
@@ -146,8 +145,7 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 // A value that loosens a line (auto or off) counts only when the newest log line for that scope
 // and line set exactly it and its request carries the owner's yes mark (written by the
 // UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
-// The sandbox line is the other way round: ask and auto both turn the worker sandbox on, so only off loosens it.
-export const loosening = (line, value) => value === 'off' || (value === 'auto' && line !== 'sandbox');
+export const loosening = (line, value) => value === 'off' || value === 'auto';
 export function confirmed(state, scope, line, value, marks) {
   if (!loosening(line, value)) return true;
   const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);

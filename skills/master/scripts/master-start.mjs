@@ -131,8 +131,8 @@ try {
 } catch (err) {
   process.stderr.write(`onscope claim: ${err.message}\n`);
 }
-// The master records its own session id at every start: the one sender a worker's peer guard trusts
-// (docs/formats.md, master-session.json). Only from the claude a master start line runs (`--name onscope-master`,
+// The master records its own session id at every start: the one master --approve and the
+// handoff read (docs/formats.md, master-session.json). Only from the claude a master start line runs (`--name onscope-master`,
 // scripts/lib/master.mjs), in the foreground: a session the master's process starts inherits ONSCOPE_MASTER (workers
 // woken from the pane got the master page, 2026-11-06), and one recording its id would lock the master out. Seen in
 // ps 2026-11-08: background sessions run as `claude bg-spare --bg-spare …`, or with plain flags and their own --name.

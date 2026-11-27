@@ -1,6 +1,6 @@
 // Claude Code's live sessions and who holds a thread, one reader for worker.mjs, map.mjs (--take) and lock.mjs
 // (docs/formats.md: <config>/sessions/<pid>.json; callers pass the workers.json list). Imports nothing from skills/, so lock.mjs keeps a
-// hook's load chain inside scripts/. peer-guard.mjs keeps its own copy by design; a test holds it to this one.
+// hook's load chain inside scripts/.
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ export const quiet = (fn, or) => {
   }
 };
 
-// Is process `pid` running? One rule (peer-guard.mjs keeps the same): signal 0 reaches it, or EPERM (another user's).
+// Is process `pid` running? Signal 0 reaches it, or EPERM (another user's).
 // ESRCH or any other error (a pid out of range) is no process, nor is a non-positive one (kill(0) signals the group).
 export function alive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;

@@ -1,13 +1,11 @@
 // scripts/lib/sessions.mjs: one reader of Claude Code's live sessions, one pid rule and who holds a thread, on
-// real-shape session files (tests/fixtures/real, Claude Code 2.1.319). peer-guard.mjs keeps its own copy by design
-// (copied to the data folder, node modules only), so it is held to the lib here on the same folder.
+// real-shape session files (tests/fixtures/real, Claude Code 2.1.319).
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { ROOT, tempDir } from './helpers.mjs';
+import { tempDir } from './helpers.mjs';
 import { alive, liveSessions, threadHolder } from '../scripts/lib/sessions.mjs';
 import { gone } from '../scripts/lib/lock.mjs';
 import { psStartArgv } from '../scripts/lib/proc.mjs';
@@ -25,7 +23,7 @@ test('alive: a running pid or EPERM (another user\'s process) is alive; an ended
   assert.deepEqual([gone(`${process.pid} n`), gone('1 n'), gone(`${endedPid()} n`), gone('0 n'), gone('x')], [false, false, true, true, true]);
 });
 
-test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder', async () => {
+test('liveSessions on a real-shape sessions folder: live, EPERM and unstamped sessions count; ended, reused and broken files do not', () => {
   const cfg = tempDir();
   const sessions = join(cfg, 'sessions');
   mkdirSync(sessions);
@@ -46,22 +44,11 @@ test('liveSessions and peer-guard\'s copy agree on a real-shape sessions folder'
     writeFileSync(join(sessions, `${process.ppid}.json`), JSON.stringify({ ...unstamped, pid: process.ppid, sessionId: 'no-start', messagingSocketPath: `/tmp/cc-socks/${process.ppid}.sock` }));
     writeFileSync(join(sessions, '7.json'), '{"pid": 7, "sess'); // cut off mid-write
     writeFileSync(join(sessions, 'notes.txt'), 'not a session');
-    // The rule when ps answers: both copies get ps all the time it needs (#664: on a loaded runner ps ran past their
+    // The rule when ps answers: ps gets all the time it needs (#664: on a loaded runner ps ran past its
     // 5 s, and a start not read counts by pid, as the next test pins).
     const lib = liveSessions(cfg, { timeout: 120e3 }).map((s) => s.sessionId);
     assert.deepEqual(new Set(lib), new Set(['live-interactive', 'live-bg', 'eperm-bg', 'no-start']));
 
-    // peer-guard as a start installs it: <config>/onscope/peer-guard.mjs, its config folder the parent.
-    mkdirSync(join(cfg, 'onscope'));
-    copyFileSync(join(ROOT, 'scripts', 'peer-guard.mjs'), join(cfg, 'onscope', 'peer-guard.mjs'));
-    const { fromMaster } = await import(pathToFileURL(join(cfg, 'onscope', 'peer-guard.mjs')).href);
-    const guardSees = (pid, o = { psMs: 120e3 }) => !/no live session has the address/.test(fromMaster(`uds:/tmp/cc-socks/${pid}.sock`, o).why);
-    const files = { 'live-interactive': kid.pid, 'live-bg': process.pid, 'eperm-bg': 1, ended, reused: old.pid, 'no-start': process.ppid };
-    for (const [id, pid] of Object.entries(files)) assert.equal(guardSees(pid), lib.includes(id), id);
-    // Its fail-open, as the lib's (next test): a ps past its cap reads no start, and the reused pid counts by pid.
-    const slowPs = (pid) => ['/bin/sh', '-c', 'sleep 2; exec /bin/ps -o lstart= -p "$1"', 'sh', String(pid)];
-    assert.equal(guardSees(old.pid, { psMs: 200, ps: slowPs }), true, 'reused, ps past its cap');
-    assert.equal(guardSees(old.pid, { psMs: 120e3, ps: slowPs }), false, 'reused, the slow ps answered');
   } finally {
     kid.kill();
     old.kill();
