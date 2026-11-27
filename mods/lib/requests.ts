@@ -95,9 +95,6 @@ const RAW: [RegExp, string][] = [
   [/\bDELETE\s+FROM\b/i, 'SQL DELETE'],
   [/\breset\s+(.*\s)?--hard\b/, 'git reset --hard'],
   [/\bpush\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s\+\S|\s:\S)/, 'force push หรือลบ branch ปลายทาง'],
-  // Sends of files or data out through gh, curl or wget (scripts/egress-scan.mjs gates them too).
-  [/\bgh\s+(gist\s+(create|new|edit)\b|repo\s+create\b.*\s--push\b|api\b.*(\s(-X\s*|--method[\s=])(POST|PUT|PATCH|DELETE)\b|\s(-f|-F|--field|--raw-field|--input)[\s=])|(issue|pr)\s+(comment|create|new|edit|review)\b.*\s(--body-file|-F)[\s=])/i, 'ส่งไฟล์หรือข้อมูลออกนอกเครื่อง (gh)'],
-  [/\bcurl\b[^|;&\n]*\s(-d|--data[\w-]*|--json|-F|--form|-T|--upload-file)(?=[\s=@]|$)|\bcurl\b[^|;&\n]*\s-[A-Za-z]*[dFT]|\bwget\b[^|;&\n]*\s--(post|body)-(data|file)\b/, 'ส่งไฟล์หรือข้อมูลออกนอกเครื่อง (curl/wget)'],
   [/\bunlink\s*\(/, 'ลบไฟล์'],
   [/(\s|^)(-delete|--delete)(\s|$)/, 'ลบไฟล์'],
   [/\b(prod|production|deploy|publish)\b/i, 'production หรือ publish'],

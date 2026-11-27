@@ -7,7 +7,6 @@
 //
 // The guards run as their own code, never a copy of their rules:
 //   secret-scan   scripts/secret-scan.mjs, the PreToolUse hook, fed the recorded hook input on stdin
-//   egress-scan   scripts/egress-scan.mjs, the same way
 //   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): $ names read (readVars), then the
 //                 rewrite (trashCommand), whose deny counts as a block; a line with a plain rm and a temp rm counts one rewrite of each kind
 //   safety        the same mod's nested-claude and safety.mjs-path checks (the Bash side of the
@@ -35,16 +34,10 @@ process.env.ONSCOPE_SCAN_BUDGET_MS = String(1e9); // 11 days, under a timer's 2^
 const { gitActions } = await import(pathToFileURL(join(ROOT, 'scripts/secret-scan.mjs')).href);
 if (budget === undefined) delete process.env.ONSCOPE_SCAN_BUDGET_MS;
 else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
-const { sends } = await import(pathToFileURL(join(ROOT, 'scripts/egress-scan.mjs')).href);
 const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
 const { bare, base, trashCommand } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
 const { readVars } = await import(pathToFileURL(join(ROOT, 'mods/lib/rm-vars.mjs')).href);
-// egress-scan.mjs returns at once on a line without its EGRESS_WORD, or with no sends(); the word is read from
-// its source (it is not exported) so the two never drift.
-const EGRESS_SRC = /^const EGRESS_WORD = \/(.+)\/;$/m.exec(readFileSync(join(ROOT, 'scripts/egress-scan.mjs'), 'utf8'));
-if (!EGRESS_SRC) throw new Error('scripts/egress-scan.mjs no longer has `const EGRESS_WORD = /…/;`; update replay.mjs');
-const EGRESS_WORD = new RegExp(EGRESS_SRC[1]);
 
 // mods/rm-trash.tsx as node can load it: types stripped (it has no JSX), its imports pointed at this checkout,
 // and the mod-only data folder lookup stubbed (only register() uses it, and the replay does not call register).
@@ -240,7 +233,7 @@ export function reasonKey(text) {
   if (trash) return `delete that cannot go to the Trash (${trash[1]})`;
   return first
     .replace(/^onscope[\w -]*:\s*/, '')
-    .replace(/(looks like a credential) at .*?(?=( to |\.\s|$))/, '$1 at …')
+    .replace(/(looks like a credential) at .*?(?=\.\s|$)/, '$1 at …')
     .replace(/`[^`]*`/g, '`…`')
     .replace(/"[^"]*"/g, '"…"')
     .replace(/(^|[\s(])[~.]?\/\S+/g, '$1<path>')
@@ -357,16 +350,15 @@ async function replay(calls, { jobs = 8 } = {}) {
         }
       };
       const git = gate(() => gitActions(call.command, call.cwd));
-      const egress = EGRESS_WORD.test(call.command) && gate(() => sends(call.command, call.cwd));
       let ro;
       try {
         ro = readOnly(call.command);
       } catch {
         ro = false;
       }
-      for (const [guard, script, on] of [['secret-scan', 'secret-scan.mjs', git], ['egress-scan', 'egress-scan.mjs', egress]]) {
-        if (!on) continue;
-        const f = { guard, ...(await runHook(script, call, env)) };
+      if (git) {
+        const script = 'secret-scan.mjs';
+        const f = { guard: 'secret-scan', ...(await runHook(script, call, env)) };
         // The hooks answer by mode (bypassPermissions turns some denies into warnings, others only deny there),
         // and a subagent's transcript records no mode at all. So a read-only line the recorded mode lets through
         // is asked again in the other mode; a block there is a stopper too.

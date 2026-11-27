@@ -1,6 +1,6 @@
 # Guard replay
 
-Before a release that changes a guard (secret-scan, egress-scan, rm-trash, or the safety checks of the
+Before a release that changes a guard (secret-scan, rm-trash, or the safety checks of the
 safety-confirm flow), the master replays the real Bash commands of the last 7 days through the new
 guards and reads what they would block. A guard that blocks a read-only command is a release stopper.
 
@@ -66,11 +66,10 @@ glob) or `cd -` is not judged, so such a line counts as before.
 
 ## What it runs, and what it does not
 
-- secret-scan and egress-scan run as the hooks themselves (`scripts/secret-scan.mjs`,
-  `scripts/egress-scan.mjs`), one process per command, fed the hook input the session would have sent:
-  the command, its recorded folder and the session's permission mode at that point. secret-scan runs
-  only for a line its own `gitActions` reads as a git commit or push (the hook returns at once on any
-  other); egress-scan only for a line naming gh, curl or wget (the same).
+- secret-scan runs as the hook itself (`scripts/secret-scan.mjs`), one process per command, fed the
+  hook input the session would have sent: the command, its recorded folder and the session's permission
+  mode at that point. It runs only for a line its own `gitActions` reads as a git commit or push (the
+  hook returns at once on any other).
 - rm-trash and the safety checks run from the mod's own code (`mods/rm-trash.tsx`, types stripped by
   node), in the mod's order, the first deny answering: a nested claude that skips permissions, a
   `safety.mjs` that is not an onscope plugin's own, then the rm-trash rewrite. The order is copied from the

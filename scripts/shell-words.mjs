@@ -65,7 +65,7 @@ export const leadAssign = (x, wrapped = false) => !!x?.assign && !(wrapped && x.
 export const envSets = (x) => !!x && !x.pre && !x.split && !x.t.startsWith('-') && x.t.includes('=') &&
   (x.dyn ? /^[A-Za-z_]\w*=/.test(x.t) : !x.br || /^[^={]*=/.test(x.t));
 
-// One table of each for the three scans (secret-scan, egress-scan, delete-match), so an entry added for one reaches all
+// One table of each for the scans (secret-scan, delete-match), so an entry added for one reaches all
 // (#332); each scan keeps only its own extra rules where it reads them.
 // Shells that run a -c string, or text fed through a pipe, here-document or here-string.
 export const SHELLS = /^(sh|bash|zsh|dash|ksh|mksh|ash|yash|fish|csh|tcsh)$/
@@ -118,7 +118,7 @@ export const option = (t, spec) => {
     if (spec.short?.includes(t[k])) return { name: t[k], value: t.slice(k + 1) || undefined }
   }
 }
-// One flag word f of wrapper a, for the scans that read a command's exact words (secret-scan, egress-scan), with w the
+// One flag word f of wrapper a, for the scans that read a command's exact words (secret-scan), with w the
 // words after it: false when the words after it cannot be read (an env flag other than -i, -- and -u, a long name not
 // typed in full, or a flag shape no wrapper takes without a value), else true once the flag's value word is off w.
 // A flag whose value is a command line (script -c) gives that value as split, a word.
@@ -142,8 +142,8 @@ export const splitWords = (v, w) => (v.sub ? [v, ...w] : [{ t: 'sh', dyn: false,
 export const KEYWORDS = /^(if|then|elif|else|do|while|until|!)$/
 // How many pos words a wrapper reads off w: none when posIf says the word is not one (chrt -o x runs x, no priority).
 export const posWords = (spec, w) => (spec?.pos && (!spec.posIf || (w[0] && (w[0].dyn || spec.posIf.test(w[0].t)))) ? spec.pos : 0)
-// The command a segment's words run, for the scans that read its exact words (secret-scan, egress-scan), one loop for
-// both so a wrapper fix lands once (#340): ( { ) }, keywords, leading assignments and the wrappers (with their flags
+// The command a segment's words run, for the scans that read its exact words (secret-scan), one loop so a wrapper fix
+// lands once (#340): ( { ) }, keywords, leading assignments and the wrappers (with their flags
 // and pos words) taken off the front. set(x, env) takes each assignment, a leading NAME=value or (env true) a word env
 // reads as one, and answers false when the scan cannot follow it. Gives { uncertain: true } for a word it cannot read
 // (an unknown wrapper flag, set's false), else { w, assigned: only assignments ran, wide: through script or busybox,
@@ -184,14 +184,6 @@ export function skipWrapper(words, set) {
     } else return { w, assigned: assigned && !w.length, wide }
   }
 }
-// Whether every here-document delimiter in a command's text is quoted (<<'EOF', <<"EOF", <<\EOF): its text then
-// expands nothing. A here-string (<<<) expands whatever its quotes, so a text with one is never quoted. Shared by
-// delete-match and egress-scan, so both read cat <<'A' <<B alike.
-export const hereQuoted = (raw) => {
-  if (raw.includes('<<<')) return false
-  const delims = [...raw.matchAll(/<<-?[ \t]*(\S+)/g)].map((m) => m[1])
-  return delims.length > 0 && delims.every((d) => /['"\\]/.test(d))
-}
 // The -c string of a shell's words (w[0] the shell): the first word after its options once a -c is among them, as the
 // shell reads it (bash -c -e 'x', bash -c -o pipefail 'x', sh -c -- 'x' run x; #338). Undefined when no -c comes
 // before it or an option word holds an expansion; in bash deploy.sh -c prod the -c is the script's argument.
@@ -210,8 +202,6 @@ export function shellBody(w) {
 // (#334, #338): NAME=$(…) or a NAME= from a name already so set (isBuilt), the name of a for or select over such a
 // word, and every name read, mapfile (readarray) or printf -v sets (its input is any text: read x < <(echo gi''t),
 // printf -v x %s gi''t; #347).
-// The commands boundNames reads as setting names from text it cannot see; a scan's quick gate is built from this list.
-export const BINDERS = ['read', 'mapfile', 'readarray', 'printf']
 export function boundNames(w, isBuilt) {
   // In order, so a later assignment of the same command sees an earlier one (x=$(…) y=$x).
   const names = []
