@@ -1,11 +1,7 @@
 // rm → Trash: each plain `rm` in a command (alone or in an &&, || or ; chain) becomes a move into
-// its own new folder in the Trash, so a delete can always be undone. Build, temp and cache folders
-// are really removed, but only inside the session repo's top folder, when the path names one
-// plainly and its real path stays inside it. A $NAME assigned literally earlier in the line goes to the Trash; one
-// below $TMPDIR, $CLAUDE_JOB_DIR/tmp, or /tmp when TMPDIR is empty, is removed after a run-time check (lib/rm-vars).
-// A plain rm whose glob covers the top-level entries of / or home (rm -rf ~/*) is denied (#586).
-// Passes on as written, for Claude Code's own dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each
-// naming the root, a top-level folder, home, or a folder holding the project and the shell's folder (nativeGuarded).
+// its own new folder in the Trash, so a delete can always be undone. Passes on as written, for Claude Code's own
+// dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each naming the root, a top-level folder,
+// home, or a folder holding the project and the shell's folder (nativeGuarded).
 // Every other delete runs as written, nothing moved (owner 2026-11-26, guard audit: 236 refusals in 30 days, none a
 // real catch): an rm it cannot move (quoted, wrapped, piped, a flag it does not know, a $ glob), sh -c and eval
 // strings, here-documents, interpreter code, find -delete, rsync --delete, git clean and the like. That is a known
@@ -35,7 +31,6 @@ import type { EngineInterface, Register } from 'claude-code'
 import { bare, base, commands, segments, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
 import { absDir } from '../scripts/lib/posix.mjs'
 import { dataDir } from './lib/paths'
-import { readVars } from './lib/rm-vars.mjs'
 
 // The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these from here.
 export { bare, INTERP, segments } from '../scripts/delete-match.mjs'
@@ -228,18 +223,15 @@ export const register: Register = on => {
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
     const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
-    // rm paths built from $ that can be read: literal values put in, temp ones checked when they run (lib/rm-vars).
-    const vars = readVars(e.command, stamp)
-    const probe = trashCommand(vars.command, '/T', stamp)
-    if (!probe.command && !probe.deny && !vars.temps) return next(e)
+    const probe = trashCommand(e.command, '/T', stamp)
+    if (!probe.command && !probe.deny) return next(e)
     const here = await shown($, await $.session.cwd())
     if (here.off) return next(e)
     if (probe.deny) return { deny: probe.deny }
     if ((await hasNativeRmCheck($)) && nativeGuarded(e.command, await $.env.get('HOME'), [await $.session.root(), await $.session.cwd()])) return next(e)
-    if (!probe.command) return next({ ...e, command: vars.restore(vars.command) })
     const trash = await trashDir($)
     if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
-    return next({ ...e, command: vars.restore(trashCommand(vars.command, trash, stamp, here.top).command as string) })
+    return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
   }).catch(($, e, next) =>
     next.called || (!plainSafety(e.command) && !nestedClaude(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
       ? next(e)

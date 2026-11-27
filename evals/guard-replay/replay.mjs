@@ -7,8 +7,8 @@
 //
 // The guards run as their own code, never a copy of their rules:
 //   secret-scan   scripts/secret-scan.mjs, the PreToolUse hook, fed the recorded hook input on stdin
-//   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): $ names read (readVars), then the
-//                 rewrite (trashCommand), whose deny counts as a block; a line with a plain rm and a temp rm counts one rewrite of each kind
+//   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): the rewrite (trashCommand), whose deny counts
+//                 as a block
 //   safety        the same mod's nested-claude and safety.mjs-path checks (the Bash side of the
 //                 safety-confirm flow: a nested claude that skips permissions, a safety.mjs that is
 //                 not the plugin's own)
@@ -37,7 +37,6 @@ else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
 const { bare, base, trashCommand } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
-const { readVars } = await import(pathToFileURL(join(ROOT, 'mods/lib/rm-vars.mjs')).href);
 
 // mods/rm-trash.tsx as node can load it: types stripped (it has no JSX), its imports pointed at this checkout,
 // and the mod-only data folder lookup stubbed (only register() uses it, and the replay does not call register).
@@ -303,14 +302,10 @@ export function modCheck(call) {
     if (mod.nestedClaude(call.command) === 'bypass') return [{ guard: 'safety', kind: 'block', reason: 'a nested claude may not skip permissions' }];
     const script = mod.plainSafety(call.command);
     if (script && !ownSafety(script, call.cwd)) return [{ guard: 'safety', kind: 'block', reason: "only the plugin's own scripts/safety.mjs may run" }];
-    // As register(): $ names read first (lib/rm-vars), then the rewrite, whose deny answers first.
-    const vars = readVars(call.command, 'STAMP');
-    const probe = trashCommand(vars.command, '/T', 'STAMP');
+    // As register(): the rewrite, whose deny answers first.
+    const probe = trashCommand(call.command, '/T', 'STAMP');
     if (probe.deny) return [{ guard: 'rm-trash', kind: 'block', reason: probe.deny }];
-    const found = [];
-    if (probe.command) found.push({ guard: 'rm-trash', kind: 'rewrite', reason: 'plain rm moved to the Trash' });
-    if (vars.temps) found.push({ guard: 'rm-trash', kind: 'rewrite', reason: 'rm of a temp path, checked when it runs' });
-    return found;
+    return probe.command ? [{ guard: 'rm-trash', kind: 'rewrite', reason: 'plain rm moved to the Trash' }] : [];
   } catch (err) {
     return [{ guard: 'rm-trash', kind: 'error', reason: `the mod's check threw: ${err.message}` }];
   }

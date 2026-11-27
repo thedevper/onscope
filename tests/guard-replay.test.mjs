@@ -196,23 +196,21 @@ test('the CLI lists a read-only line whose cd target is gone as [folder gone], n
   assert.match(res.stdout, /OK: no read-only command blocked/);
 });
 
-test("modCheck runs rm-trash in the mod's order: $ names read first, then the rewrite", () => {
+test("modCheck runs rm-trash as the mod does: each plain rm a rewrite, the switch write a block", () => {
   const kinds = (command) => modCheck({ command, cwd: '/w' }).map((f) => `${f.kind}: ${f.reason}`);
-  assert.deepEqual(kinds('S=/w/a; rm -rf $S/x'), ['rewrite: plain rm moved to the Trash']);
-  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"'), ['rewrite: rm of a temp path, checked when it runs']);
-  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; rm a'), ['rewrite: plain rm moved to the Trash', 'rewrite: rm of a temp path, checked when it runs']);
+  // Owner 2026-11-27: no $ name reading, temp-path removal or glob deny; a plain rm is moved, whatever its path.
+  for (const c of ['S=/w/a; rm -rf $S/x', 'rm -rf "$TMPDIR/x"', 'rm -rf "$TMPDIR/x"; rm a', 'rm -rf $HOME/x', 'rm -rf ~/*']) {
+    assert.deepEqual(kinds(c), ['rewrite: plain rm moved to the Trash'], c);
+  }
   // Owner 2026-11-19 and 2026-11-26: a delete the mod cannot read runs as written, whatever it names.
-  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; $X -rf /'), ['rewrite: rm of a temp path, checked when it runs']);
-  assert.deepEqual(kinds('rm -rf $HOME/x'), ['rewrite: plain rm moved to the Trash']);
+  assert.deepEqual(kinds('rm -rf "$TMPDIR/x"; $X -rf /'), ['rewrite: plain rm moved to the Trash']);
   assert.deepEqual(kinds('rm -rf $S/*'), []);
   assert.deepEqual(kinds('ls; echo hi'), []);
-  // The rewrite's own refusals (#586, #394) are counted as rm-trash blocks (master review of the 2026-11-26 trim).
-  for (const c of ['rm -rf ~/*', 'cp /dev/null ~/.claude/onscope/safety.json']) {
-    const found = modCheck({ command: c, cwd: '/w' });
-    assert.equal(found.length, 1, c);
-    assert.equal(`${found[0].guard} ${found[0].kind}`, 'rm-trash block', c);
-    assert.match(found[0].reason, /^onscope rm-trash: /, c);
-  }
+  // The rewrite's own refusal (#394) is counted as an rm-trash block (master review of the 2026-11-26 trim).
+  const found = modCheck({ command: 'cp /dev/null ~/.claude/onscope/safety.json', cwd: '/w' });
+  assert.equal(found.length, 1);
+  assert.equal(`${found[0].guard} ${found[0].kind}`, 'rm-trash block');
+  assert.match(found[0].reason, /^onscope rm-trash: /);
 });
 
 test('the CLI counts real guard answers, exits 0 with no stopper and writes nothing to the config folder', () => {

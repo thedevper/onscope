@@ -1,15 +1,13 @@
 // The rm-trash mod's rewrite (mods/rm-trash.tsx), as plain JavaScript so node and the tests load it too: each plain
-// top-level rm of a Bash line becomes a move to the Trash (trashCommand), with the build and cache folders rm may really
-// remove (exempt). Anything else that deletes runs as written: the owner removed every refusal of a delete the hook
-// cannot read (2026-11-26, guard audit: 236 refusals in 30 days, none a real catch); docs/formats.md, "rm-trash", has
-// the known limit. Imports only shell-words.mjs and lib/quote.mjs, which import nothing, so the mod environment loads
-// it as it is.
+// top-level rm of a Bash line becomes a move to the Trash (trashCommand). Anything else that deletes runs as written:
+// the owner removed every refusal of a delete the hook cannot read (2026-11-26, guard audit: 236 refusals in 30 days,
+// none a real catch); docs/formats.md, "rm-trash", has the known limit. Imports only shell-words.mjs and
+// lib/quote.mjs, which import nothing, so the mod environment loads it as it is.
 import { quote } from './lib/quote.mjs'
 import { INTERP, leadAssign, nameAssign, option, posWords, SHELLS, shellWords, WRAPPERS } from './shell-words.mjs'
 
 export { INTERP }
 
-const DISPOSABLE = /^(node_modules|dist|build|out|target|coverage|\.next|\.nuxt|\.turbo|\.cache|cache|tmp|temp|__pycache__|\.pytest_cache)$/
 const FLAGS = /^-[rRfivdI]+$|^--(recursive|force|verbose|dir)$/
 const SHELL_CHARS = /[;&|<>`$()\n\\]/
 const QUIET = /\s+2>\s*\/dev\/null\s*$/
@@ -21,27 +19,8 @@ const EXPANSION = /\$\{[A-Za-z_]\w*\}|\$(?:[A-Za-z_]\w*|\d)|\$\([^()`$\\;&|<>\n"
 const again = x => x.src ?? (x.dyn || x.sub || x.glob || x.br ? x.t : quote(x.t))
 const KEYWORDS = /^(then|do|else|elif|if|while|until|!|\{|\})$/
 
-const unquote = (s) => s.replace(/^(["'])(.*)\1$/, '$2')
 export const base = (s) => s.slice(s.lastIndexOf('/') + 1)
 export const WAY_OUT = 'Use a plain `rm <paths>` (on its own, or joined with && or ;), or the owner can say "turn rm-trash off".'
-const denied = (why) => ({ deny: `onscope rm-trash: this delete cannot be moved to the Trash (${why}), so it did not run and nothing was deleted. ${WAY_OUT}` })
-// A plain rm's glob over the top-level entries of / or the home folder is refused, never moved (#586): moved, it is out of
-// sight of Claude Code's own dangerous-rm check, which asks before rm -rf / or ~.
-const TOP_GLOB_WHY = 'its glob covers the top-level entries of / or the home folder; name the entries one by one'
-// Quotes and backslashes are cut first (\/ is /); a tail of /, /. or /.. stays as far up (review: $HOME/.. and \/ ran).
-// A glob or brace word counts by its fixed part before the first *, ?, [ or { (security review: /?*, ~/?*, /[!.]* and
-// /{a,b} ran), and ~name is another user's home.
-const ROOTISH = /^(\/\.{0,2}|~[\w.-]*|\$HOME|\$\{HOME(?:[:%#+?=-][^}]*)?\}|\$\{\w+:?[-=](\/|~|\$HOME)\})(\/+\.{0,2})*$/
-// Where a word's first glob or brace list starts; a ${…} or $( ) is no glob or brace list, whatever it holds (${HOME:?}).
-const globAt = s => s.replace(/\$\{[^}]*\}|\$\([^)]*\)/g, m => '_'.repeat(m.length)).search(/[*?[{]/)
-// True for an rm's words (wrappers off: sudo rm, time rm) when one is such a glob. Only a glob in the last part of the
-// path covers the top-level entries (~/*/node_modules does not: code review); its fixed part counts, $HOME and ${HOME} too.
-const topGlob = w => base(w[0]?.t ?? '') === 'rm' && !w[0].dyn && w.slice(1).some(p => {
-  const s = p.src.replace(/["'\\]/g, '')
-  const g = p.glob && !s.startsWith('-') ? globAt(s) : -1
-  return g > 0 && !/\/[^/]/.test(s.slice(g)) && ROOTISH.test(s.slice(0, g))
-})
-
 // The simple commands of a shell line (scripts/shell-words.mjs, shared with the secret scan), less the patterns of
 // a case. shell-words reads each pattern after a |, a ;; or an opening ( as its own command, so a glob pattern would
 // read as a program to the mod's other checks (segments, nativeGuarded; 2026-11-15, the guard replay: read-only
@@ -158,19 +137,6 @@ const switchWrite = (c, whole) => {
   return false
 }
 const SWITCH_DENY = { deny: 'onscope rm-trash: this command writes an onscope switch file (safety*.json, workers.json or setup-state.json in the onscope data folder), so it did not run and nothing was changed. A switch changes only through `safety.mjs set`, which asks the owner.' }
-// A path rm may really remove: no `..`, glob or ~, and its first or last segment a disposable
-// name. Answers the disposable folder and its name, for the real-path check at run time.
-function exempt(word) {
-  const p = unquote(word)
-  if (/[*?[\]{}~]/.test(p) || /(^|\/)\.\.(\/|$)/.test(p)) return undefined
-  const segs = p.split('/').filter(s => s && s !== '.')
-  const lead = p.startsWith('/') ? '/' : ''
-  if (!segs.length) return undefined
-  if (DISPOSABLE.test(segs[0])) return { dir: lead + segs[0], name: segs[0] }
-  if (DISPOSABLE.test(segs.at(-1))) return { dir: lead + segs.join('/'), name: segs.at(-1) }
-  return undefined
-}
-
 // A shell word's source with each "git" (any case) split by an empty quote, '' or "" as its quoting needs, so it
 // means the same: Claude Code's worktree guard refuses a compound command whose text holds git anywhere, so a
 // rewritten rm of git-hooks/x or under a repo top in ~/git was refused (master review of #487). A word that runs a
@@ -202,12 +168,8 @@ export function nogit(src) {
 const quoted = (s) => nogit(quote(s))
 // The real path of a shell word, as $( ): a folder's own, else its parent's real path and its name.
 const real = (x) => `$(if [ -d ${x} ] && [ ! -L ${x} ]; then (cd -P -- ${x} && pwd -P); else d=$(cd -P -- "$(dirname -- ${x})" && pwd -P) && printf "%s/%s" "\${d%/}" "$(basename -- ${x})"; fi)`
-// True at run time when "$f" is no link and its real path lies inside the disposable folder ex.dir, itself no link,
-// named ex.name in its real parent, and inside the repo top folder.
-const inside = (ex) => `[ ! -L "$f" ] && [ ! -L ${quoted(ex.dir)} ] && rd=${real(quoted(ex.dir))} && pd=$(cd -P -- "$(dirname -- ${quoted(ex.dir)})" && pwd -P) && [ "$rd" = "\${pd%/}/"${quoted(ex.name)} ] && rp=${real('"$f"')} && case "$rp" in "$rd"|"$rd"/*) case "$rd" in "$TOP"/*) true;; *) false;; esac;; *) false;; esac`
 // One simple `rm [flags] paths` as a shell script: a new folder in the Trash for this call, every
-// user path moved there (mv -n, never over another entry), disposable ones removed after their
-// real path is checked to stay inside the disposable folder and inside the repo top folder `top`.
+// path moved there (mv -n, never over another entry). `top` is the session repo's top folder, for the far check below.
 // {} for an rm it cannot move (a flag it does not know, a path built from $ with a glob): that rm runs as written.
 function rewrite(seg, trashDir, stamp, top) {
   // Words as the shell splits them, each kept as its source text: "my dir"/x is one word, not "my dir" and /x.
@@ -242,13 +204,11 @@ function rewrite(seg, trashDir, stamp, top) {
     `mkdir -p "$T" && D=$(mktemp -d "$T/onscope-${stamp}-XXXXXX") || exit 1`,
     'rc=0; i=0; n=0',
   ]
-  parts.push(`TOP=${quoted(top ?? '')}`)
   const userPaths = []
   const built = []
-  const globs = []
   for (const p of paths) {
-    // A path built from $ or `...` is read when it runs, never really removed, and never moved when it is /, a
-    // repo root, or the home folder or the session's repo or a folder holding either (far, below).
+    // A path built from $ or `...` is read when it runs, and not moved when it is /, a repo root, or the home folder
+    // or the session's repo or a folder holding either (far, below).
     if (p.dyn || p.sub) {
       // ${NAME} is no brace list (code review: rm ${BUILD_DIR} was refused as a glob). One with a glob is not moved:
       // the whole rm runs as written (owner, 2026-11-19 and 2026-11-26).
@@ -256,27 +216,16 @@ function rewrite(seg, trashDir, stamp, top) {
       built.push(nogit(p.src))
       continue
     }
-    if (p.glob) globs.push(nogit(p.src))
-    const ex = top ? exempt(p.t) : undefined
-    if (!ex) userPaths.push(nogit(p.src))
-    else parts.push(`for f in ${quoted(p.t)}; do if ${inside(ex)}; then rm ${flags.join(' ')} -- "$f" || rc=1; else ${trash}; fi; done`)
+    userPaths.push(nogit(p.src))
   }
   if (userPaths.length) parts.push(`for f in ${userPaths.join(' ')}; do ${trash}; done`)
   if (built.length) {
     parts.push(
+      `TOP=${quoted(top ?? '')}`,
       'H=$(cd -P -- "$HOME" 2>/dev/null && pwd -P)',
       // far: / , a repo root, or a folder holding the home folder or this repo; one whose real path cannot be read too.
       // ".g""it": the worktree guard refuses a compound command that names git (#477); a glob would stop zsh on no match.
       `for f in "$@"; do far=0; if [ ! -L "$f" ] && [ -e "$f" ]; then if rp=${real('"$f"')}; then if [ "$rp" = / ] || [ -e "$rp/.g""it" ]; then far=1; fi; for k in "$H" "$TOP"; do [ -n "$k" ] && case "$k/" in "$rp"/*) far=1;; esac; done; else far=1; fi; fi; if [ "$far" = 1 ]; then echo "rm: $f: onscope rm-trash does not move /, a repo root or a folder holding the home folder or this repo; nothing was moved" >&2; rc=1; else ${trash}; fi; done`,
-    )
-  }
-  // A glob that lands in / or the home folder when it runs (a literal home path, after a cd, through a link) stops the
-  // whole rm before anything is moved (#586). A home folder that is empty or cannot be read counts as / (cd "" stays put).
-  if (globs.length) {
-    parts.unshift(
-      'G=/; if [ -n "$HOME" ]; then G=$(cd -P -- "$HOME" 2>/dev/null && pwd -P) || G=/; fi',
-      // Each match's folder is resolved once, with no dirname process per match (code review: +56% on 2000 files).
-      `l=; for f in ${globs.join(' ')}; do if [ -e "$f" ] || [ -L "$f" ]; then case "$f" in */) d=$(dirname -- "$f");; */*) d=\${f%/*}; d=\${d:-/};; *) d=.;; esac; if [ "$d" != "$l" ]; then l=$d; p=$(cd -P -- "$d" 2>/dev/null && pwd -P); fi; case "$p" in /|"$G") echo "rm: $f: onscope rm-trash does not move the top-level entries of / or the home folder; nothing was moved or deleted" >&2; exit 1;; esac; fi; done`,
     )
   }
   // The built paths are read first, before any name above is set (code review: i=1; rm "keep$i.txt" read i as the
@@ -286,9 +235,8 @@ function rewrite(seg, trashDir, stamp, top) {
   return { command: `( ${parts.join('; ')} )` }
 }
 
-// The command with every plain rm rewritten, a deny for a write to a switch file or any rm's glob over the
-// top-level entries of / or home, or {} when no plain rm in it can be moved. `top` is the session repo's real top
-// folder: disposable folders are exempt only inside it, and with none nothing is exempt.
+// The command with every plain rm rewritten, a deny for a write to a switch file, or {} when no plain rm in it can be
+// moved. `top` is the session repo's real top folder (rewrite's far check).
 const LEAD = /^(?:\s*(?:then|do|else|elif|if|while|until|!|\{)\s+)+/
 export function trashCommand(command, trash, stamp, top) {
   let out = ''
@@ -298,9 +246,6 @@ export function trashCommand(command, trash, stamp, top) {
   // …/onscope/safety.json' ran once those were no longer opened for deletes).
   if (/onscope/i.test(command) && segments(command).some(c => switchWrite(c, c.line))) return SWITCH_DENY
   for (const c of commands(command)) {
-    // #586 on every rm, before anything that lets it run as written: a flag it does not know, a $ glob or ${…} beside
-    // it, a pipe, a redirect, sudo (master review of the 2026-11-26 trim: rm -rf ${HOME:?}/*, rm -rf ~/* | cat ran).
-    if (topGlob(bare(c.w, command).w)) return denied(TOP_GLOB_WHY)
     // Only a plain top-level rm is rewritten: no pipe in or out, redirect, group or substitution. The
     // one redirect taken is a trailing 2>/dev/null, kept on the rewritten subshell (2026-11-03: a
     // worker's `rm -r dir 2>/dev/null` was denied as shell syntax). Any other command runs as written.
@@ -313,7 +258,6 @@ export function trashCommand(command, trash, stamp, top) {
     const plain = c.depth === 0 && !c.piped && !c.here && (quiet || !c.out.length) && !/^\s*\|(?!\|)/.test(command.slice(c.end))
     if (!plain || !/^\s*rm\s/.test(raw) || SHELL_CHARS.test(raw.replace(EXPANSION, '_'))) continue
     const r = rewrite(raw, trash, stamp, top)
-    if (r.deny) return r
     if (!r.command) continue
     out += command.slice(last, c.start) + lead + r.command + (quiet ? ' 2>/dev/null' : '')
     last = c.end

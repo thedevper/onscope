@@ -20,7 +20,7 @@ function place(files) {
     if (text === null) mkdirSync(join(work, name), { recursive: true });
     else writeFileSync(join(work, name), text);
   }
-  // The work folder stands for the session repo's top folder (disposable folders are exempt only there).
+  // The work folder stands for the session repo's top folder (the far check reads it).
   const rm = (command, stamp = 'STAMP', top = realpathSync.native(work)) => {
     const out = trashCommand(command, trash, stamp, top);
     assert.equal(out.deny, undefined, `${command}: ${out.deny}`);
@@ -56,59 +56,6 @@ test('two calls with the same stamp and the same names never overwrite each othe
   const contents = readdirSync(trash).map((d) => readFileSync(join(trash, d, '1-x.txt'), 'utf8')).sort();
   assert.deepEqual(contents, ['FIRST', 'SECOND']);
   assert.equal(existsSync(join(work, 'a/x.txt')) || existsSync(join(work, 'b/x.txt')), false);
-});
-
-test('build, temp and cache folders are really removed; user files beside them go to the Trash', () => {
-  const { work, rm, trashed } = place({ 'build/out.js': 'x', 'node_modules/p/i.js': 'x', 'src/dist/b.js': 'x', 'notes.md': 'mine' });
-  assert.equal(rm('rm -rf build node_modules/p src/dist notes.md').code, 0);
-  for (const gone of ['build', 'node_modules/p', 'src/dist']) assert.equal(existsSync(join(work, gone)), false, gone);
-  assert.deepEqual(trashed(), ['onscope-STAMP/1-notes.md']);
-});
-
-test('a ".." segment or a symlink never turns a user folder into a permanent delete', () => {
-  const { root, work, rm, inTrash } = place({ 'node_modules/x': 'x', 'important/keep.txt': 'keep', 'other/keep.txt': 'keep2' });
-  assert.equal(rm('rm -rf node_modules/../important').code, 0);
-  assert.equal(readFileSync(join(inTrash('important'), 'keep.txt'), 'utf8'), 'keep');
-  symlinkSync(join(work, 'other'), join(work, 'build'));
-  assert.equal(rm('rm -rf build').code, 0);
-  assert.equal(readFileSync(join(work, 'other', 'keep.txt'), 'utf8'), 'keep2', 'the link target is untouched');
-  mkdirSync(join(work, 'cache'));
-  symlinkSync(join(work, 'other'), join(work, 'cache', 'inside'));
-  assert.equal(rm('rm -rf cache/inside').code, 0);
-  assert.equal(existsSync(join(work, 'other', 'keep.txt')), true);
-  const outside = join(root, 'outside');
-  mkdirSync(outside);
-  writeFileSync(join(outside, 'f.txt'), 'f');
-  symlinkSync(outside, join(work, 'tmp'));
-  assert.equal(rm('rm -rf tmp/f.txt').code, 0);
-  assert.ok(inTrash('f.txt'), 'a file reached through a linked tmp folder goes to the Trash');
-  for (const cmd of ['rm -rf ~/build', 'rm -rf build*', 'rm -rf {build,src}']) {
-    const out = trashCommand(cmd, '/T', 'S', '/w').command;
-    assert.ok(out.includes('mv -n -- "$f"'), cmd);
-    assert.ok(!out.includes("[ ! -L '"), `${cmd}: no disposable-folder check, so nothing is removed for good`);
-  }
-});
-
-test('the ".." check alone and the symlink check alone each keep a user folder', () => {
-  const { work, rm, inTrash } = place({ 'build/x': 'x', 'mine/keep.txt': 'keep', 'theirs/keep.txt': 'keep2' });
-  assert.equal(rm('rm -rf build/../mine').code, 0, 'a ".." path is never exempt, even when the link check would pass');
-  assert.equal(readFileSync(join(inTrash('mine'), 'keep.txt'), 'utf8'), 'keep');
-  symlinkSync(join(work, 'theirs'), join(work, 'dist'));
-  assert.equal(rm('rm -rf dist').code, 0, 'a linked disposable name with no ".." still goes to the Trash');
-  assert.equal(readFileSync(join(work, 'theirs', 'keep.txt'), 'utf8'), 'keep2');
-  assert.ok(inTrash('dist'));
-});
-
-test('disposable folders outside the session repo top, or with no repo, go to the Trash', () => {
-  const { root, work, rm, inTrash } = place({ 'build/x': 'x' });
-  const elsewhere = join(root, 'Documents', 'build');
-  mkdirSync(elsewhere, { recursive: true });
-  writeFileSync(join(elsewhere, 'report.txt'), 'r');
-  assert.equal(rm(`rm -rf ${elsewhere}`).code, 0);
-  assert.equal(readFileSync(join(inTrash('build'), 'report.txt'), 'utf8'), 'r');
-  assert.equal(rm('rm -rf build', 'NOREPO', null).code, 0);
-  assert.equal(existsSync(join(work, 'build')), false);
-  assert.ok(readdirSync(join(root, 'Trash')).some((d) => d.startsWith('onscope-NOREPO')), 'with no repo top, build is moved, not removed');
 });
 
 test('rm keeps its own errors: a missing file fails unless -f, a folder needs -r', () => {
@@ -349,31 +296,6 @@ test('a folder that holds the home folder through a linked parent is kept: real 
   }
 });
 
-// The folder's link check and its real-name check back each other up: removing one alone leaves this caught.
-test('a disposable name that links to a source folder inside the top is moved, not removed (master review of #487)', () => {
-  const { work, rm, inTrash } = place({ 'src/a.txt': 'a' });
-  symlinkSync(join(work, 'src'), join(work, 'build'));
-  assert.equal(rm('rm -rf build/a.txt').code, 0);
-  assert.ok(inTrash('a.txt'), 'src/a.txt is in the Trash');
-});
-
-test('a link inside a disposable folder is moved, not removed (master review of #487)', () => {
-  const { work, rm, inTrash } = place({ 'build/real/a.txt': 'a' });
-  symlinkSync(join(work, 'build/real'), join(work, 'build/l'));
-  assert.equal(rm('rm -rf build/l').code, 0);
-  assert.ok(inTrash('l'), 'the link is in the Trash');
-  assert.equal(existsSync(join(work, 'build/real/a.txt')), true);
-});
-
-test('a file reached through a disposable link to a folder outside it is moved, not removed (master review of #487)', () => {
-  const { root, work, rm, inTrash } = place({ 'node_modules/keep.txt': 'k' });
-  mkdirSync(join(root, 'outside'));
-  writeFileSync(join(root, 'outside/f'), 'f');
-  symlinkSync(join(root, 'outside'), join(work, 'node_modules/esc'));
-  assert.equal(rm('rm -rf node_modules/esc/f').code, 0);
-  assert.ok(inTrash('f'), 'the file outside the disposable folder is in the Trash');
-});
-
 test('an mv that says it moved a file it left in place is an error (master review of #487)', () => {
   const { root, work } = place({ 'a.txt': 'a' });
   mkdirSync(join(root, 'bin'));
@@ -403,53 +325,4 @@ test('a move that fails is not counted, names the path and the reason, and exits
   assert.notEqual(both.code, 0);
   assert.match(both.stderr, /onscope: moved 1 item\(s\) to /);
   assert.ok(inTrash('ok.txt'), 'the movable file is in the Trash');
-});
-
-// #586: a glob over the top-level entries of / or the home folder was moved to the Trash, out of sight of Claude Code's
-// own dangerous-rm check. Its spellings are refused up front; a literal home path, a cd or a link when it runs.
-test('an rm whose glob covers the top-level entries of / or the home folder is refused (#586)', () => {
-  for (const c of ['rm -rf /*', 'rm -rf /.*', 'rm -rf //*', 'rm -rf /./*', 'rm -rf /[a-z]*', 'rm -rf /?*', 'rm -f -- /*', 'rm -rf ~/*', 'rm -rf ~/.*', 'rm -rf ~/?*', 'rm -rf ~/*.log', 'rm -rf ~other/*', 'rm -rf "/"*', 'rm -rf /x /*', 'echo hi; rm -rf ~/*', 'rm -rf /tmp/x && rm -rf /*', 'rm -rf ~/* 2>/dev/null', 'rm -rf /{a,b}*', 'rm -rf ~/{.,}*', 'rm -rf ~/*/']) {
-    const out = trashCommand(c, '/T', 'S', '/w/repo');
-    assert.match(out.deny ?? '', /glob covers the top-level entries of \/ or the home folder/, c);
-  }
-  // Refused before anything that lets the rm run as written: a $ glob beside it, a flag it does not know, $HOME, an rm
-  // after then (code review of the 2026-11-26 trim).
-  for (const c of ['rm -rf ~/* $X/*', 'rm -rf "$TMPDIR"/* ~/*', 'rm -rf "$HOME"/*', 'rm -rf ${HOME}/*', 'rm -rfx ~/*', 'if true; then rm -rf ~/*; fi',
-    // Master review: ${HOME:?} and ${X:-/}, a pipe, a redirect, sudo, time, an array element assignment in front.
-    'rm -rf ${HOME:?}/*', 'rm -rf ${X:-/}*', 'rm -rf ~/* | cat', 'rm -rf ~/* > log', 'sudo rm -rf ~/*', 'time rm -rf /*', 'N[1]=1 rm -rf ~/*']) {
-    const out = trashCommand(c, '/T', 'S', '/w/repo');
-    assert.match(out.deny ?? '', /glob covers the top-level entries of \/ or the home folder/, c);
-  }
-  // Look-alikes: a folder below / or home (a glob in a middle part too), the work folder, a brace list of named entries,
-  // and no glob stay rewrites.
-  for (const c of ['rm -rf ~/x/*', 'rm -rf /tmp/x/*', 'rm -rf ~/*/node_modules', 'rm -rf /*/tmp/cache', 'rm -rf ~/[w]ork/x/old', 'rm -rf ./*', 'rm -rf *', 'rm -rf ~/{a,b}', 'rm -rf ~/a.txt', 'rm -rf /x']) {
-    const out = trashCommand(c, '/T', 'S', '/w/repo');
-    assert.equal(out.deny, undefined, c);
-    assert.ok(out.command, c);
-  }
-  // A piped or sudo rm of a look-alike still runs as written.
-  for (const c of ['rm -rf ~/x/* | cat', 'sudo rm -rf ./*']) assert.deepEqual(trashCommand(c, '/T', 'S', '/w/repo'), {}, c);
-});
-
-test('a glob that reaches the home folder when it runs is refused with nothing moved (#586)', () => {
-  const root = realpathSync.native(tempDir('onscope-rm-'));
-  const home = join(root, 'home');
-  const work = join(root, 'work');
-  mkdirSync(join(home, 'docs'), { recursive: true });
-  mkdirSync(work);
-  writeFileSync(join(home, 'a.txt'), 'a');
-  writeFileSync(join(home, 'docs/d.txt'), 'd');
-  symlinkSync(home, join(root, 'link'));
-  // A second glob in another folder is checked too, and a match ending in / is checked by its own parent.
-  for (const c of [`rm -rf ${home}/*`, `rm -rf ${home}/a* x`, `cd ${home} && rm -rf *`, `rm -rf ${join(root, 'link')}/*`, `rm -rf ${home}/docs/* ${home}/*`, `rm -rf ${home}/*/`]) {
-    const r = runRewrite(c, { cwd: work, env: { HOME: home } });
-    assert.notEqual(r.code, 0, c);
-    assert.match(r.stderr, /onscope rm-trash does not move the top-level entries of \/ or the home folder; nothing was moved/, c);
-    assert.deepEqual(readdirSync(home).sort(), ['a.txt', 'docs'], c);
-    assert.equal(existsSync(join(root, 'Trash')) ? readdirSync(join(root, 'Trash')).length : 0, 0, c);
-  }
-  // One level below the home folder is moved as before, a glob in a middle part included.
-  const r = runRewrite(`rm -rf ${home}/*/d.txt`, { cwd: work, env: { HOME: home } });
-  assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(readdirSync(join(home, 'docs')), []);
 });

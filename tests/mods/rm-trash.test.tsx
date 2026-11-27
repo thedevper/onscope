@@ -109,20 +109,19 @@ test('a delete that cannot be rewritten runs as written', async ($, on) => {
   expect([...ran]).toEqual(lines)
 })
 
-test('owner 2026-11-15: an rm through a literal $ name goes to the Trash, a temp one is checked when it runs', async ($, on) => {
+test('owner 2026-11-27: an rm through $ goes to the Trash, each path read when it runs', async ($, on) => {
   const ran = world(on)
   await $.tool.call({ tool: 'Bash', command: 'S=/work/shop-demo-api/scratch; rm -rf $S/pr44 && mkdir -p $S/pr44' })
-  expect(ran[0]).toContain(`for f in '/work/shop-demo-api/scratch/pr44'; do if [ ! -e "$f" ]`)
+  expect(ran[0]).toMatch(/^S=\/work\/shop-demo-api\/scratch; \( set -o noglob; set -- \$S\/pr44; set \+o noglob; .*mv -n/)
   expect(ran[0]).toMatch(/\)\s*&& mkdir -p \$S\/pr44$/)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; mkdir "$TMPDIR/old"' })
-  expect(ran[1]).toContain('set -- "${TMPDIR}"\'/old\'; rc=0; for f in "$@"; do')
-  expect(ran[1]).not.toContain('mv -n')
+  expect(ran[1]).toContain('mv -n -- "$f"')
   expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$HOME/proj"' })
   expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*do far=0; /)
 })
 
-test('owner 2026-11-15: with rm-trash off, a temp rm through $ runs as written', async ($, on) => {
+test('owner 2026-11-15: with rm-trash off, an rm through $ runs as written', async ($, on) => {
   const off = world(on, { show: { rmTrash: 'off', top: CWD } })
   await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"' })
   expect(off.at(-1)).toBe('rm -rf "$TMPDIR/old"')
@@ -207,20 +206,6 @@ test('if safety.mjs fails or answers garbage, rm still goes to the Trash', async
     expect(ran.at(-1)).toContain('mv -n')
   }
   expect(ran.length).toBe(2)
-})
-
-test('disposable folders are exempt only inside the repo top folder safety.mjs reports', async ($, on) => {
-  const ran = world(on)
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(ran[0]).toContain("TOP='/work/shop-demo-api'")
-  expect(ran[0]).toContain("[ ! -L 'build' ]")
-})
-
-test('outside a repo (or a repo at HOME) nothing is exempt: build goes to the Trash too', async ($, on) => {
-  const ran = world(on, { show: { rmTrash: 'ask', top: null } })
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(ran[0]).not.toContain("[ ! -L 'build' ]")
-  expect(ran[0]).toContain('mv -n -- "$f"')
 })
 
 test('with no data dir (a bad CLAUDE_CONFIG_DIR) rm still goes to the Trash', async ($, on) => {
@@ -383,15 +368,6 @@ test('a program word built from $ counts as claude with -p, --continue, --resume
   await $.tool.call({ tool: 'Bash', command: '"$(which claude)" -p yes' })
   expect([...ran]).toEqual(['"$CLAUDE" -p yes', '$EDITOR notes.md', '"$(which claude)" -p yes'])
 })
-
-test('a show --json that exits 1 gives no repo top folder either', async ($, on) => {
-  const ran = world(on, { show: 'off-but-failed' })
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf build' })
-  expect(ran[0]).not.toContain("[ ! -L 'build' ]")
-  expect(ran[0]).toContain('mv -n -- "$f"')
-})
-
-const GIT_SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks']
 
 test('a nested claude inside sh -c, bash -c, eval, a here-string or xargs counts too; $0, {} and -pc as well', async ($, on) => {
   const w: World = { files: { [`${DATA}/safety.pending.json`]: JSON.stringify({ sets: { 'push auto': { session: 's', at: Date.now() } } }) } }
