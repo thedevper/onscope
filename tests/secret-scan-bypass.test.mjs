@@ -86,17 +86,6 @@ test('commit messages: -F <file> and messages of pushed commits are scanned', ()
   asks(p.scan('git push origin main'), 'pushed message');
 });
 
-test('password and secret keys: quoted values of 8+ characters; ordinary words and placeholders pass', () => {
-  for (const line of ['password = "Tr0ub4dor"', "db_secret: 'S3cr3t!x'", 'PASSWORD="CorrectHorseBattery"', 'client_secret = "abcdefghijklmnopqrstu"']) {
-    const { stage, scan } = sandbox();
-    stage('c.cfg', `${line}\n`);
-    asks(scan('git commit -m x'), line);
-  }
-  const clean = sandbox();
-  clean.stage('c.cfg', 'password: "required"\nsecret = "Optional"\npassword = "changeme"\nPASSWORD=${DB_PASSWORD}\nlabel = "Password"\npassword: "<your password>"\n');
-  assert.equal(clean.scan('git commit -m x').stdout, '');
-});
-
 test('more vendor token shapes are caught', () => {
   const tokens = [
     'https://hooks.slack.com/services/' + 'T0ABCDEFG/B0ABCDEFG/' + 'a1b2c3d4e5f6g7h8i9j0k1l2',
@@ -116,8 +105,9 @@ test('more vendor token shapes are caught', () => {
 });
 
 test('Stripe publishable keys pass the scan: they are public by design', () => {
-  // Under any key name, the scan's key = value rules included; a secret key under the same names still asks.
-  const lines = (tok) => [`STRIPE_PUBLISHABLE_KEY=${tok}`, `NEXT_PUBLIC_STRIPE_API_KEY=${tok}`, `stripeApiKey: "${tok}"`, `stripe_secret: '${tok}'`, 'stripe_token:', `  ${tok}`];
+  // Under any key name and as a Bearer token; a secret key under the same names still asks.
+  const B = 'Authorization: Bear' + 'er ';
+  const lines = (tok) => [`STRIPE_PUBLISHABLE_KEY=${tok}`, `stripeApiKey: "${tok}"`, `${B}${tok}`];
   const { stage, scan } = sandbox();
   for (const m of ['live', 'test']) {
     stage('c.txt', lines('pk_' + m + '_' + 'a1B2c3D4e5F6g7H8i9J0k1L2').join('\n') + '\n');
@@ -125,18 +115,9 @@ test('Stripe publishable keys pass the scan: they are public by design', () => {
     assert.equal(res.code, 0, res.stderr);
     assert.equal(res.stdout, '', m);
   }
-  // Only a whole lowercase key passes: a secret key, a longer value behind the prefix, or an uppercase
-  // look-alike under the same names still asks, on one line or the YAML next line.
+  // Only a whole lowercase key passes: a secret key, or a longer Bearer value behind the prefix, still asks.
   const pk = 'pk_' + 'live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2';
-  for (const text of [
-    `NEXT_PUBLIC_STRIPE_API_KEY=${'sk_' + 'live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2'}`,
-    `NEXT_PUBLIC_STRIPE_API_KEY=${pk}/x9+Yz==`,
-    `password=${pk}#hunter2sup3rsecret`,
-    `DB_PASSWORD=${pk}$hunter2sup3rsecret`,
-    `api_key=${pk}.hunter2sup3rsecret`,
-    `api_key=${pk.toUpperCase()}`,
-    `api_key:\n  ${pk.toUpperCase()}`,
-  ]) {
+  for (const text of [`NEXT_PUBLIC_STRIPE_API_KEY=${'sk_' + 'live_' + 'a1B2c3D4e5F6g7H8i9J0k1L2'}`, `${B}${pk}/x9+Yz==`, `${B}${pk}.hunter2sup3rsecret`, `${B}${pk}#hunter2sup3rsecret`]) {
     stage('c.txt', `${text}\n`);
     asks(scan('git commit -m x'), text);
   }

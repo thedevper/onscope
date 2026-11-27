@@ -190,7 +190,7 @@ test('every vendor shape has a token here, and the scan and redact both catch ev
   }
 });
 
-// What may end a publishable key the scan lets through, and key names its key = value rules read.
+// What may end a publishable key the scan lets through, and key names that may stand before it.
 const endEdge = fc.constantFrom('', ' ', '\t', '"', "'", '`', ')', ',', '.', ';', ':', '!', '?', '. ok', ') ok');
 const keyName = fc.constantFrom('', 'api_key=', 'NEXT_PUBLIC_STRIPE_API_KEY=', 'stripeApiKey: ', 'STRIPE_SECRET=', 'password: ', 'token = ');
 
@@ -218,7 +218,7 @@ test('property: a token is caught by the scan and by redact whatever stands arou
 
 test('property: what redact keeps holds no credential, and cleaning twice keeps the same text', () => {
   fc.assert(
-    fc.property(fc.array(fc.oneof(safeWord, token, fc.constantFrom('<private>', '</private>', '\n', 'token:', 'password is', '-----BEGIN RSA PRIVATE KEY-----')), { maxLength: 12 }), fc.array(fc.constantFrom(' ', '\n', '\t'), { minLength: 12, maxLength: 12 }), (parts, gaps) => {
+    fc.property(fc.array(fc.oneof(safeWord, token, fc.constantFrom('<private>', '</private>', '\n', 'token:', 'password is', '-----BEGIN RSA PRIVATE ' + 'KEY-----')), { maxLength: 12 }), fc.array(fc.constantFrom(' ', '\n', '\t'), { minLength: 12, maxLength: 12 }), (parts, gaps) => {
       const text = parts.map((p, i) => p + gaps[i]).join('');
       const out = clean(text);
       // Both: a shape ending in $ matches a line on its own but not the same line inside the whole text.

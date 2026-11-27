@@ -23,244 +23,42 @@ import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNam
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
-// The vendor-token shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both; the scanner
-// owns the rest: key = value and a YAML key whose value sits on the next, indented line. Env
-// references and placeholders pass. A quoted password or secret needs 8+ characters and is not an ordinary word (lowercase or Capitalised,
-// up to 12 letters) or natural-language text (isText below); an unquoted value needs 16+ characters with a digit.
-// The key words, one list for a NAME=value key and a --flag name (#606).
-const KEY_WORD = String.raw`api[_-]?key|secret|token|passw(?:or)?d|credential|private[_-]?key`;
-const KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:${KEY_WORD})[A-Za-z0-9_]*["']?\s*`;
-const PW_KEY = String.raw`(?:^|[^A-Za-z0-9])[A-Za-z0-9_]*(?:secret|passw(?:or)?d)[A-Za-z0-9_]*["']?\s*`;
-const VALUE = String.raw`["']?(?!process\.env|\$\{|<)(?=[A-Za-z0-9+/=_.~!@%^*-]*?\d)[A-Za-z0-9+/=_.~!@%^*-]{16,}`;
-// A quoted value that starts with one of these is a reference or template, not a literal.
-const REF_CHARS = '<$%{';
-const REF_START = `[${REF_CHARS}]`;
-// JOINED skips these, all but %: a %-led piece is read as the value itself by VALUE (security review).
-const JOINED_START = `[${REF_CHARS.replace('%', '')}]`;
-const QUOTED = String.raw`(["'])(?![a-z]{1,12}\1)(?![A-Z][a-z]{1,11}\1)(?!${REF_START})([^"'\n]{8,}?)\1`;
-// #606: a value joined right after a quoted one that starts with $ (PASSWORD="$A:latest"'<literal>'), which QUOTED and
-// VALUE pass over, is read as the value: the $-led quoted pieces before it are skipped. A path joined after them
-// ("$PWD"/keys/sa.json) is not a literal.
-const JOINED = String.raw`(?:(?:"${JOINED_START}[^"\n]*"|'${JOINED_START}[^'\n]*')+(?!["']?[/.~]))?`;
-const KEYED = new RegExp(`${KEY}[:=]\\s*${JOINED}${VALUE}`, 'i');
-const SHAPES = [...VENDOR_SHAPES, KEYED];
-const EVERY = SHAPES.map((re) => ({ re: new RegExp(re.source, `${re.flags.replace('g', '')}g`), keyed: re === KEYED }));
-const PW_QUOTED = new RegExp(`${PW_KEY}[:=]\\s*${JOINED}${QUOTED}`, 'gi');
-// Natural-language text, such as a UI label in a locale catalog (2026-11-17: Thai login labels stopped a commit and a push).
-// Every blank-separated part is a word (letters, joined by a hyphen, with outer punctuation) or a number, words outnumber
-// numbers, and a value with no blank is mostly non-ASCII letters, since Thai writes a phrase without blanks. A mixed part
-// (Acme1!, Xq7#mP2) keeps the value a credential. Plain JS, not regex lookaheads: those backtracked on long values.
-const WORD = /^[(["]?[\p{L}\p{M}]+(?:[-‐–][\p{L}\p{M}]+)*[.,:;!?…)\]]*$/u;
-const NUMBER = /^[(]?\p{Nd}+[.,:;!?…)%]*$/u;
-function isText(value) {
-  const parts = value.split(/[ \t]+/).filter(Boolean);
-  const words = parts.filter((w) => WORD.test(w)).length;
-  const numbers = parts.filter((w) => NUMBER.test(w)).length;
-  if (words + numbers < parts.length || words <= numbers) return false;
-  if (parts.length > 1) return true;
-  const nonAscii = (value.match(/[^\P{L}\x00-\x7F]/gu) ?? []).length;
-  return nonAscii * 2 > (value.match(/\p{L}/gu) ?? []).length;
-}
-// A value that fills no secret (2026-11-19, feedback from three Macs: test fixtures and config code stopped commits and
-// PRs): a template or variable (f"…{cfg.password}@…", ${pass}), an ordinary word (postgres, secret), or words joined by
-// - _ or . with up to 4 digits after, one of them a word that marks a stand-in (test-secret, dummy-password,
-// invalid_token123; code review: a wider list let admin-pass-2024 and dev-secret-key-1234 through). Only the generic
-// shapes read it: key = value, a quoted password, a URL's password and a Bearer token; a vendor prefix (AKIA, ghp_,
-// sk-) stays a finding however it reads. word: whether one ordinary word counts (not for a URL to another host).
+// The shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both: vendor token formats, private key
+// blocks, a JWT, a URL with user:password@ and a Bearer token, high-confidence by their own prefix or structure.
+// Nothing else is read (owner, 2026-11-27: the generic key = value and quoted-password heuristics asked mostly on
+// fixtures and the scanner's own source).
+const EVERY = VENDOR_SHAPES.map((re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`));
+// A URL's password or a Bearer token that only stands in for one: a template or variable (${pass}, {cfg.password},
+// $PASS, %s), an ordinary word (postgres, secret), or words joined by - _ or . with up to 4 digits after, one of them a
+// word that marks a stand-in (test-secret, dummy-password). word: whether one ordinary word counts (not for a URL to
+// another host). A vendor prefix (AKIA, ghp_, sk-) stays a finding however it reads.
 const MARKER = /^(test|testing|dummy|fake|example|sample|mock|invalid|placeholder|changeme|foo|bar|baz)$/i;
-// In a test file (#369) the words may end in a hex or digit tail of up to 16 (example-admin-test-token-<16 hex>,
-// set only with t.Setenv): a fixture made to look unique, still marked as a stand-in by its words. A longer tail is
-// a real key's length (32, 40 hex) and stays a finding.
-function placeholder(value, word = true, test = false) {
+function placeholder(value, word = true) {
   const v = value.replace(/^["']|["']$/g, '');
   if (/^(\{[^{}]*\}|\$\{[^{}]*\}|\$\w+|%(\(\w+\))?s)$/.test(v) || (word && /^([a-z]{1,12}|[A-Z][a-z]{1,11})$/.test(v))) return true;
-  const parts = (test ? v.replace(/[-_.](?=[0-9a-f]{1,16}$)[0-9a-f]*\d[0-9a-f]*$/i, '') : v).replace(/[-_.]?\d{1,4}$/, '').split(/[-_.]/);
+  const parts = v.replace(/[-_.]?\d{1,4}$/, '').split(/[-_.]/);
   return parts.length > 1 && parts.every((p) => /^[a-z]{1,12}$/i.test(p)) && parts.some((p) => MARKER.test(p));
 }
-// Whether what a generic shape matched holds only stand-ins; a vendor shape never does. Every user:password@ in the
-// match is read (code review: a greedy URL match ran a placeholder URL into a real one after it). A one-word password
-// is a stand-in only for this machine or a service name with no dot (localhost, db), or the user name itself
-// (postgres:postgres); a one-word password to a dotted host is a finding.
-// The value after the key's = or :, past any $-led quoted pieces joined before it (#606).
-const STAND_IN_VALUE = new RegExp(String.raw`[:=]\s*${JOINED}["']?([^"'\s]+)["']?$`);
-function standIn(keyed, text, test) {
-  if (keyed) {
-    const value = STAND_IN_VALUE.exec(text)?.[1];
-    return value !== undefined && (placeholder(value, true, test) || madeUp(value));
-  }
+// Whether a URL or Bearer match holds only stand-ins. Every user:password@ in the match is read (code review: a greedy
+// URL match ran a placeholder URL into a real one after it). A one-word password is a stand-in only for this machine
+// or a service name with no dot (localhost, db), or the user name itself (postgres:postgres).
+function standIn(text) {
   const urls = [...text.matchAll(/[a-z][a-z0-9+.-]*:\/\/([^\s:/@]+):([^\s@/]+)@([^\s/:?#"',]*)/gi)];
   if (urls.length) return urls.every(([, user, pass, host]) => placeholder(pass, pass === user || /^(localhost|127(\.\d+){3}|0\.0\.0\.0|\[::1\]|[\w-]+)$/i.test(host)));
   const bearer = /^Bearer\s+(\S+)$/i.exec(text)?.[1];
   return bearer !== undefined && placeholder(bearer);
 }
-// A test source file, by its file name alone, as each language's runner names one: x.test.ts, x.spec.js, x_test.go,
-// x_test.py, x_spec.rb, test_x.py, tests.py, FooTest.java, AuthTests.swift, x.bats; and a script under a __tests__/
-// folder, which Jest runs as a test whatever its name. Only code: a dotenv, key, data or config file (yaml, json,
-// tfvars, toml, a workflow, deploy_test.sh) runs or is read for real and can hold a real one. A folder never makes a
-// file a test (tests/settings.py, tests/db.py, spec/spec_helper.rb, tests/jest.setup.js are setup and config), and a
-// word inside a test's name never unmakes one (keyboard.test.js, environment_test.go).
-const CODE = String.raw`(?:[cm]?[jt]sx?|py|rb|go|java|kts?|scala|swift|cs|php|rs|exs?|dart)`;
-const TEST_FILE = new RegExp(String.raw`(?:^|/)(?:[^/]+[._](?:test|spec)\.${CODE}|test_[^/]+\.py|tests\.py|[A-Z]\w*Tests?\.(?:java|kts?|scala|swift|cs|php)|[^/]+\.bats|__tests__/(?:[^/]+/)*[^/]+\.[cm]?[jt]sx?)$`);
-const isTestFile = (file) => TEST_FILE.test(file);
-// How a file's lines are read: a test file's fixtures get leniency only when the caller opts in (the commit and push
-// scan; egress reads every file the same), and an .sql file's lines may start an SQL statement.
-// hash: # starts a comment in this file: not a Markdown heading, a CSS selector or colour, an HTML anchor, or a private
-// field or ref in JS, TS, Vue or Svelte (code review), nor a directive or attribute in a C-family or Rust file.
-const NO_HASH_COMMENT = /\.(?:md|markdown|mdx|css|scss|sass|less|html?|svg|[cm]?[jt]sx?|vue|svelte|json5?|c|cc|cpp|h|hpp|cs|java|kts?|swift|go|rs|dart|scala)$/i;
-const fileKind = (file, tests) => ({ test: tests && isTestFile(file), sql: /\.sql$/i.test(file), hash: !NO_HASH_COMMENT.test(file) });
-// A value plainly typed by hand, not drawn at random (#518: a test fixture GH_TOKEN=<prefix>_abcdefghijklmnop1234
-// stopped a commit): 8 or more letters or digits in order (abcdefgh, 01234567) or the same one 8 or more times
-// (xxxxxxxx), and that run is more than half the value's letters and digits, so a weak real password with a short
-// run in it (password12345678) stays a finding. Only the generic key = value shape reads it (standIn), on the value
-// after the key's = or : (a key name such as ABCDEFGH_TOKEN does not count), and never a URL there: a vendor prefix
-// (AKIA, ghp_, sk-) at its full length stays a finding however it reads.
-function madeUp(value) {
-  if (value.includes('://')) return false;
-  const runs = value.match(/[A-Za-z0-9]+/g) ?? [];
-  let longest = 0;
-  let covered = 0;
-  for (const r of runs) {
-    // Split each word into its in-order runs (abcd, 0123) and same-character runs (zzzz); a run of 4+ counts as typed.
-    for (const step of [1, 0]) {
-      let typed = 0;
-      for (let i = 0, n = 1; i <= r.length; i++) {
-        if (i > 0 && i < r.length && r.charCodeAt(i) === r.charCodeAt(i - 1) + step) n++;
-        else if (i > 0) [typed, longest, n] = [typed + (n >= 4 ? n : 0), Math.max(longest, n), 1];
-      }
-      covered = Math.max(covered, typed);
-    }
-  }
-  // One run is most of the value, and typed runs cover three quarters of it: Company123456789 (9 of 16) stays a
-  // finding (code review), and so does a key-length tail of two hex runs.
-  const total = runs.join('').length;
-  return longest >= 8 && longest * 2 > total && covered * 4 >= total * 3;
-}
-const shapeHit = (line, test) => EVERY.some(({ re, keyed }) => [...line.matchAll(re)].some((m) => !standIn(keyed, m[0], test)));
-// A quoted password that only starts an expression, a short prefix joined by SQL's || to something that is not a
-// literal (SET password = 'tmp_' || md5(random()::text), || $1, || col; #369), fills no secret: the value is made
-// when the query runs. Only as an assignment in an uppercase UPDATE … SET (or DO UPDATE SET, ON DUPLICATE KEY UPDATE;
-// in an .sql file also a line that starts with SET): the column is the first one after it or follows other
-// assignments, so SET in a comment or a log string before code (/* UPDATE t SET */ const password = …) is not SQL.
-// JavaScript's, Python's, Ruby's or the shell's || is a fallback, and the literal is the password, even after
-// cfg.values() or cache.set(). The prefix is lowercase words each ending in - _ . (up to 16: 'reset-user-') or up to
-// three letters ('x'): a literal with digits, a long word or one that does not end as a prefix
-// ('correcthorsebatterystaple' || x) is read as a password. What follows the || holds no literal of any kind ('…',
-// E'…', U&'…', $$…$$, CONCAT('…')): a literal there, or in a later assignment on the line, can be the secret, so the
-// line is read as a password. In a test file a short fixture (up to 11 lowercase letters, digits and - _ .:
-// 'user-b2-pw') passes too; a mixed-case or symbol value (Summer2024!) is still read as a password there.
-const SQL_JOIN = /^\s*\|\|\s*[^\s'"|]/;
-// MySQL reads "…" as a string too, and a hex literal or chr() chain spells one; a lone " or ` after the || only
-// closes the host language's string (db.query("UPDATE … || $1")), so a pair of them is a literal.
-const SQL_LITERAL = /'|\$[A-Za-z_]*\$|"[^"]*"|`[^`]*`|\b0x[0-9a-f]|\b(?:chr|char)\s*\(/i;
-const ASSIGN = String.raw`\s*[\w."]+\s*=\s*(?:[^,;"\x60'/*-]|'[^'\n]*'|-(?!-))*,`;
-const SQL_OPEN = String.raw`(?:^|[\s'"\x60(])UPDATE\s+[\w."\x60[\]]+(?:\s+(?:AS\s+)?\w+)?\s+SET|\bDO\s+UPDATE\s+SET|\bON\s+DUPLICATE\s+KEY\s+UPDATE`;
-const SQL_SET = new RegExp(`(?:${SQL_OPEN})(?:${ASSIGN})*\\s*$`); // the key's match starts at the blank before it
-const SQL_LINE_SET = new RegExp(`^\\s*SET(?:${ASSIGN})*\\s*$`);
-const PREFIX = (v) => v.length <= 16 && /^(?:(?:[a-z]+[_.-])+|[a-z]{1,3})$/.test(v);
-const LOWER = /^[a-z0-9_.-]+$/;
-// The expression must end on its line, read up to a lone " or ` that closes the host language's string: one left open
-// (a ( not closed, or ending in ( || + or ,) goes on to a next line the scan reads on its own, which can hold the
-// literal. So does a query string the host joins to the next one (" +, " . or " \ at the end; Python's adjacent
-// strings, a closer that ends a line inside an open bracket). A run of 8 or more digits, or a token of 8 or more
-// letters and digits mixed (|| 9182736455463728, || [Xk9mQ2vL7pR4zT8w]), reads as a value, not a column or a function.
-const SQL_VALUE = /\d{8,}|(?<![A-Za-z0-9])(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{8,}(?![A-Za-z0-9])/;
-const unclosed = (text) => (text.match(/[([]/g) ?? []).length > (text.match(/[)\]]/g) ?? []).length;
-const sqlClosed = (line, after) => {
-  const [part, ...rest] = after.split(/["`]/);
-  const sqlPart = part.trimEnd();
-  if (unclosed(sqlPart) || /(?:\(|\|\||\+|,)$/.test(sqlPart) || SQL_VALUE.test(sqlPart)) return false;
-  if (!rest.length) return true;
-  const host = rest.join('"').trimEnd();
-  return !/[+.\\]$/.test(host) && !(host === '' && unclosed(line));
-};
-const sqlExpr = (line, m, sql) => {
-  const before = line.slice(0, m.index);
-  const after = line.slice(m.index + m[0].length);
-  return PREFIX(m[2]) && (SQL_SET.test(before) || (sql && SQL_LINE_SET.test(before))) && SQL_JOIN.test(after) && !SQL_LITERAL.test(after) && sqlClosed(line, after);
-};
-// #594: a deploy list that only names secrets, such as Cloud Run's --set-secrets built in a shell variable named for
-// secrets and set to ",DB_TOKEN=$DB_SECRET_NAME:latest": every comma entry is empty, a $VAR or ${VAR} expansion (the list so
-// far), or an env name (upper case, as env names are: a mixed-case random literal there is still a value), =, an
-// expansion and :latest or :<number>; and the closing quote ends the value: after it come only the line's end, a
-// trailing comma, ;, &&, ), a # comment or a backslash-newline, or blanks and then a --flag or another NAME= (an outer
-// sh -c quote may close first). Anything else after the quote (another quote, $, + or ., a bare word) stops it, as on
-// main. (A value that starts with $ is skipped before this by QUOTED's lookahead, as before.)
-const EXPANSION = String.raw`\$(?:\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)`;
-const SECRET_REF = new RegExp(String.raw`^(?:${EXPANSION}|[A-Z_][A-Z0-9_]*=${EXPANSION}:(?:latest|\d+))?$`);
-const secretRefs = (v) => /[^\s,]/.test(v) && v.split(',').every((e) => SECRET_REF.test(e.trim()));
-const REF_END = /^['"]?(?:\s*(?:,?\s*$|;|&&|\)|#|\\$)|\s+(?:--?[A-Za-z]|[A-Za-z_]\w*=))/;
-const pwValue = (v, test) => !isText(v) && !placeholder(v, true, test) && !(test && LOWER.test(v) && v.length <= 11);
-// A password set to a quoted literal of any length joined by || to more (SET password = 'x' || 'Xk9mQ2vL7pR4zT8w'):
-// a later literal that reads as a password, or a long digit run or mixed token before the host's string closes, is
-// the secret, though the first literal is too short to be one (#396). Functions, columns and binds ('x' || md5(…),
-// || $1) pass.
-const CAST = String.raw`(?:\s*::\s*[A-Za-z_]\w*(?:\([\d,\s]*\))?)*`;
-const PW_JOINED = new RegExp(`${PW_KEY}[:=]\\s*(["'])[^"'\\n]*\\1${CAST}\\s*\\|\\|(.*)$`, 'i');
-// Only the chain's own operands are read, each right after a ||: a WHERE, another column or a call's argument after it
-// is not the value (#396 review). A literal is '…' (E'…', N'…' too), "…" or $tag$…$tag$; a call or a bracket
-// (upper('…'), ('…')) is read as a chain of its own, up to its first comma (to_char(now(), 'YYYY-MM-DD') passes);
-// a column is passed over to the next operand; ::casts are skipped.
-// Sticky, read in place: a line of thousands of operands stays linear.
-const OPERAND = new RegExp(String.raw`\s*(?:(?:[EeNnBbXx]|[Uu]&)?'((?:[^'\n]|'')*)'|"([^"\n]*)"|\$(\w*)\$(.*?)\$\3\$|(\d+)(?![\w.(])|(?:[A-Za-z_][\w.]*)?\(((?:[^()\n]|\([^()\n]*\))*)\)|[A-Za-z_][\w.]*(?![\w.([]))${CAST}\s*`, 'y');
-const JOIN = /\|\|/y;
-const chainHit = (text, test) => {
-  for (let at = 0, m; text !== undefined; at = JOIN.lastIndex) {
-    OPERAND.lastIndex = at;
-    if (!(m = OPERAND.exec(text))) return false;
-    const end = OPERAND.lastIndex;
-    const v = m[1] ?? m[2] ?? m[4];
-    if (m[5] !== undefined ? SQL_VALUE.test(m[5]) : m[6] !== undefined ? chainHit(m[6], test) : v !== undefined && v.length >= 8 && pwValue(v, test)) return true;
-    JOIN.lastIndex = end;
-    if (!JOIN.test(text)) return false;
-  }
-  return false;
-};
-const joinHit = (line, test) => chainHit(PW_JOINED.exec(line)?.[2], test);
-const pwHit = (line, { test, sql }) => joinHit(line, test) || [...line.matchAll(PW_QUOTED)].some((m) => pwValue(m[2], test) && !(secretRefs(m[2]) && REF_END.test(line.slice(m.index + m[0].length))) && !sqlExpr(line, m, sql));
-const KEY_ONLY = new RegExp(`${KEY}:\\s*(?:[|>][-+]?)?\\s*$`, 'i');
-const NEXT_VALUE = new RegExp(`^\\s+${VALUE}["']?\\s*$`);
-// A Stripe publishable key is public by design, so it is taken out of the line before any rule reads
-// it, under any key name. Only a whole key: lowercase, as Stripe writes it, and ending at a blank, a
-// quote, the line's end or closing punctuation; `pk_live_…#more` or `pk_live_….more` is still read.
+// A Stripe publishable key is public by design, so it is taken out of the line before any shape reads it. Only a
+// whole key: lowercase, as Stripe writes it, and ending at a blank, a quote, the line's end or closing punctuation;
+// `pk_live_…#more` or `pk_live_….more` is still read.
 const PUBLISHABLE = new RegExp(`${STRIPE_PUBLISHABLE.source}(?=[.,;:!?)\\]]*(?:[\\s"'\`]|$))`, 'g');
-const unpublish = (line) => line?.replace(PUBLISHABLE, ' ');
 // Every line a scan found, so an approval's scan id covers what was found, not only where (code review: a real key
 // put on the approved file:line had the same id).
 const hitLines = new Set();
-// #606: a credential given as a CLI flag's value (--token X, --api-key "X", --client-secret=X) is read as the
-// key = value of an assignment: a flag whose name ends in a key word gets = for the blanks after it and _ for the
-// hyphens in its name, so every rule and stand-in reading above applies as it does to NAME=X. A flag that names
-// something else (--token-file, --secret-name, --password-stdin) or has no value (--token --next) is left as it is.
-const FLAG = new RegExp(String.raw`(?<![\w-])(--?[A-Za-z0-9_-]*?(?:${KEY_WORD})(?:[-_]?key|s)?(?:[-_]?value)?)(?:([ \t]+)(?=[^\s-])|=)`, 'gi');
-// After a blank, a value that names a file (--token /run/s/t, ./t, ~/t, /t.txt) or a list of two or more key=value
-// pairs (--secret id=x,src=y), or a lowercase kebab name for a non-password flag (gcloud --secret prod-db-pass-2024),
-// is not the credential. Base64 may start with / or end in =, so a lone / word or one key=value is still read.
-const NAMED = /^(?:[.~]|\/[\w.-]+(?:\/[\w.-]+)+(?![\w+=/])|\/[\w-]+\.\w{1,5}(?![\w+=/])|[a-z][\w-]*=[^\s,]*,[a-z][\w-]*=)/;
-// A kebab name has a piece of letters only (prod-db-pass-2024); a UUID or hex-kebab token has none, so it is read.
-const KEBAB = /^(?=(?:[a-z0-9]+-)*[a-z]+(?![a-z0-9]))[a-z0-9]+(?:-[a-z0-9]+)+(?![\w-])/;
-const flagsAsAssign = (line) => line.replace(FLAG, (flag, name, blank, at) => {
-  const rest = line.slice(at + flag.length);
-  if (blank && (NAMED.test(rest) || (!/passw/i.test(name) && KEBAB.test(rest)))) return flag;
-  return `${name.replace(/(?<=\w)-/g, '_')}=`;
-});
-// #606: a token-shaped word in a # comment (echo hi # <token>), which no key names, is read by its shape alone: 16 or
-// more letters, digits, _ and -, upper and lower case and two or more digits, at most half of it in lowercase runs of
-// 3 or more (an identifier such as getUserById2V2Cache is mostly words), and not typed by hand (madeUp). A piece of a
-// path, URL or base64 run (next to / + = or .) is not one. A # starts a comment at the line start or after a blank.
-const COMMENT = /(?:^|\s)#([^]*)/; // [^] takes a CRLF file's \r too, and with no $ nothing backtracks
-const TOKEN_WORD = /(?<![\w+/=.#-])[A-Za-z0-9_-]{16,}(?![\w+/=-]|\.\S)/g;
-// An ssh public key (ssh-ed25519 AAAA…) is no secret: the word after its key type is not read.
-const SSH_PUBLIC = /\b(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-[\w-]+@openssh\.com)\s+\S+/g;
-const lowerRuns = (w) => (w.match(/[a-z]{3,}/g) ?? []).join('').length;
-// A hyphen-joined name (PROJ-1234-FixAuth2Flow3Thing, a model or timestamp name) is read piece by piece.
-const tokenPiece = (w) => w.length >= 16 && /[A-Z]/.test(w) && /[a-z]/.test(w) && /\d.*\d/.test(w) && lowerRuns(w) * 2 <= w.length && !madeUp(w);
-const tokenShaped = (w) => w.split('-').some(tokenPiece);
-const commentHit = (line) => [...(COMMENT.exec(line)?.[1] ?? '').replace(SSH_PUBLIC, ' ').matchAll(TOKEN_WORD)].some(([w]) => tokenShaped(w));
-const hit = (line, prev, { test = false, sql = false, hash = true } = {}) => {
-  const l = flagsAsAssign(unpublish(line));
-  const p = unpublish(prev);
-  const found = shapeHit(l, test) || pwHit(l, { test, sql }) || (hash && commentHit(l)) || (p !== undefined && KEY_ONLY.test(p) && NEXT_VALUE.test(l) && !placeholder(l.trim(), true, test));
-  if (found) hitLines.add(`${prev ?? ''}\n${line}`);
+const hit = (line) => {
+  const l = line.replace(PUBLISHABLE, ' ');
+  const found = EVERY.some((re) => [...l.matchAll(re)].some((m) => !standIn(m[0])));
+  if (found) hitLines.add(line);
   return found;
 };
 
@@ -539,7 +337,7 @@ const KNOWN_SAFE = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'a
 // inside one (a path, a shell string).
 const gitWord = (t) => /(^|[\s;&|(`/])git(-[a-z-]+)?(\s|$)/.test(t);
 
-// The command a segment runs (shell-words.mjs's skipWrapper, shared with egress-scan), collecting GIT_* assignments.
+// The command a segment runs (shell-words.mjs's skipWrapper), collecting GIT_* assignments.
 // An unknown flag on a wrapper, env -S and similar make the segment uncertain. wide: the words came through a wrapper
 // this scan did not read before the tables were shared (script, busybox; #332), whose git step is still a hidden one (scanAny).
 function unwrap(words, env) {
@@ -674,8 +472,8 @@ export function gitActions(command, cwd) {
     const all = ctx.lost ? [{ ...ctx, wt: undefined, dir: ctx.wt.path }] : ctx.also ? [ctx, { dir: ctx.wt.back, env: ctx.env }] : [ctx];
     return away && all.some((c) => gone(c).gone) && breaks(away.line.slice(away.from, at)) ? [...all, { dir: away.dir, env: ctx.env }] : all;
   };
-  // One shell line; a sh -c or bash -c body is read the same way, with the same state, as
-  // egress-scan reads it (depth caps the nesting).
+  // One shell line; a sh -c or bash -c body is read the same way, with the same state
+  // (depth caps the nesting).
   const walk = (line, depth) => {
     const segs = shellWords(line);
     // Past an if, a loop, a case, a { } group or a function, a NAME=value may run never, later or
@@ -1008,18 +806,14 @@ let diffHits = [];
 // Added lines of a unified diff (or git log -p) holding a credential shape: file, line, commit.
 // `+++` names a file only in a diff header, so an added line starting "++" is still content.
 // In a log, the message lines between "commit <sha>" and its first diff are scanned too.
-// tests: a file of tests (TEST_FILE) gets the stand-in reading of #369. Only the commit and push scan sets it;
-// what leaves the machine another way (egress-scan) is read the same under any name.
-export function findInDiff(text, { tests = false } = {}) {
+export function findInDiff(text) {
   const found = [];
   diffHits = [];
   let file = '';
-  let as = {};
   let n = 0;
   let commit = '';
   let header = false;
   let message = false;
-  let prev;
   for (const line of text.split('\n')) {
     if (line.startsWith('commit ') && /^commit [0-9a-f]{7,}$/.test(line)) {
       commit = line.slice(7, 14);
@@ -1031,17 +825,14 @@ export function findInDiff(text, { tests = false } = {}) {
       if (hit(line)) found.push(`the message of commit ${commit}`);
     } else if (header && line.startsWith('+++ ')) {
       file = line.slice(4).replace(/^"?b\//, '').replace(/"$/, '');
-      as = fileKind(file, tests);
     } else if (line.startsWith('@@')) {
       header = false;
       n = Number(/\+(\d+)/.exec(line)?.[1] ?? 0);
-      prev = undefined;
     } else if (!header && line.startsWith('+')) {
-      if (hit(line.slice(1), prev, as)) {
+      if (hit(line.slice(1))) {
         found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
         diffHits.push({ at: found.at(-1), file, n, text: line.slice(1) });
       }
-      prev = line.slice(1);
       n++;
     }
   }
@@ -1150,8 +941,7 @@ function tagMessages(ctx, refs, found) {
   for (const rec of out.text.split('\x01\n')) {
     const [type, name, text] = rec.split('\0');
     if (type !== 'tag' || !text) continue;
-    const lines = text.split('\n');
-    if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message of tag ${name}`);
+    if (text.split('\n').some(hit)) found.push(`the message of tag ${name}`);
   }
   return out.tooLarge;
 }
@@ -1177,9 +967,7 @@ function scanUntracked(ctx, { ignored, specs }, found, unscannable, hits) {
       unscannable.push(`${name} (binary)`);
       continue;
     }
-    const lines = text.split('\n');
-    const as = fileKind(name, true);
-    lines.forEach((l, i) => hit(l, lines[i - 1], as) && found.push(`${name}:${i + 1}`) && hits.push({ at: `${name}:${i + 1}`, file: name, n: i + 1, text: l }));
+    text.split('\n').forEach((l, i) => hit(l) && found.push(`${name}:${i + 1}`) && hits.push({ at: `${name}:${i + 1}`, file: name, n: i + 1, text: l }));
   }
   return false;
 }
@@ -1228,13 +1016,12 @@ function scan(action) {
   }
   for (const file of action.files ?? []) {
     try {
-      const lines = readFileSync(file, 'utf8').split('\n');
-      if (lines.some((l, i) => hit(l, lines[i - 1]))) found.push(`the message file ${basename(file)}`);
+      if (readFileSync(file, 'utf8').split('\n').some(hit)) found.push(`the message file ${basename(file)}`);
     } catch {}
   }
   let stale = false;
   for (const d of diffs) {
-    const at = findInDiff(d.text, { tests: true });
+    const at = findInDiff(d.text);
     stale ||= d === staged && at.length > 0;
     found.push(...at);
     hits.push(...diffHits);
@@ -1306,7 +1093,7 @@ function main(input) {
   const asks = [];
   const warnings = [];
   const valued = []; // one per credential finding: its value key and whether a push sends it (#426)
-  const inLine = command.split('\n').flatMap((l, i, all) => (hit(l, all[i - 1]) ? ['the command itself'] : []));
+  const inLine = command.split('\n').flatMap((l) => (hit(l) ? ['the command itself'] : []));
   for (const action of actions) {
     const what = action.kind === 'any' ? `this git ${action.sure ?? 'command'}` : `git ${action.kind}`;
     const scopes = scopesFor(action.ctx.dir, action.ctx.env);

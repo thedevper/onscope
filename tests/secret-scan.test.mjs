@@ -38,221 +38,42 @@ test('a credential shape in the staged diff of git commit is caught, named by fi
   }
 });
 
-test('key=value shapes: prefixed keys, unquoted values, Bearer tokens; env references pass', () => {
-  for (const line of [`GITHUB_TOKEN=${LONG}`, `export MY_API_KEY="${LONG}"`, `DB_PASSWORD='${LONG}'`, `Authorization: Bearer ${LONG}`, `API_KEY=${LONG}`, `password="${LONG}"`, `client_secret: ${LONG}`]) {
-    const { stage, scan } = sandbox();
-    stage('.env', `${line}\n`);
-    asks(scan('git commit -m k'), line);
-  }
-  const clean = sandbox();
-  clean.stage('app.js', 'token: process.env.TOKEN\nAPI_KEY=${API_KEY}\npassword: <your password here>\nsecret_name = "x"\n');
-  assert.equal(clean.scan('git commit -m k').stdout, '');
-});
-
-test('a quoted password-like key whose value is natural-language text passes; a secret-like value is still caught', () => {
-  // 2026-11-17: a locale catalog's Thai login labels stopped a commit and a push as credentials.
-  // The key is built at run time, as the shapes above, so this file passes an older scanner too.
+// Owner, 2026-11-27: only a vendor token format (VENDOR_SHAPES) is a finding. A generic key name with a long mixed
+// value, a quoted password word, a YAML value on the next line, a flag value or a token-shaped # comment passes.
+test('only a vendor shape is a finding: a generic key with a long value or a quoted password passes', () => {
   const pw = 'pass' + 'word';
-  const catalog = sandbox();
-  catalog.stage('messages/th.json', `{\n  "login": {\n    "${pw}": "รหัสผ่านของคุณ",\n    "${pw}Placeholder": "กรอกรหัสผ่าน",\n    "forgot${pw}": "ลืมรหัสผ่าน?",\n    "${pw}Hint": "อย่างน้อย 8 ตัวอักษร",\n    "${pw}Label": "Enter your ${pw}"\n  }\n}\n`);
-  const res = catalog.scan('git commit -m "th labels"');
-  assert.equal(res.code, 0, res.stderr);
-  assert.equal(res.stdout, '');
-  // A blank alone, a mixed part beside words, a digit (Thai digits too) or one non-ASCII letter in ASCII does not make a value text.
-  const secrets = [LONG, 'Tr0ub4dor&3', 'รหัสผ่านลับ123', 'รหัส๑๒๓๔๕๖', 'Xq7#mP2!wZ', 'Xq7#mP2 !wZ9', ' Xq7#mP2!wZ', 'Summer 2024', 'Welcome to Acme1!', 'Xq7#mP2!wZ9 ok', 'Kx9#2mPq ab.Z7!q', 'xK!qZ@mWé$pLvB', 'Contraseña_Segura!', 'pässwörtgeheim'];
-  for (const line of [...secrets.map((s) => `${pw}="${s}"`), `sec${'ret'}: 'hunter2hunter'`, `"${pw}": "รหัสผ่าน", "${pw}2": "${LONG}"`]) {
+  const generic = [`GITHUB_TOKEN=${LONG}`, `export MY_API_KEY="${LONG}"`, `DB_PASSWORD='${LONG}'`, `client_secret: ${LONG}`, `${pw}="Tr0ub4dor&3"`,
+    `${pw}:`, `  ${LONG}`, `deploy --to${'ken'} ${LONG}`, `# ${LONG}`, `UPDATE users SET ${pw} = 'x' || '${LONG}';`];
+  assert.deepEqual(findInDiff(diffOf(generic)), []);
+  const clean = sandbox();
+  clean.stage('.env', `API_KEY=${LONG}\n${pw}="Xq7#mP2vL9"\n`);
+  assert.equal(clean.scan('git commit -m k').stdout, '');
+  for (const line of [`key = "${AWS}"`, `t.Setenv("GH", "${GH}")`, `Authorization: Bear${'er'} ${LONG}`]) {
     assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
   }
-  // Long values are read once, not once per word: an earlier regex-lookahead draft took 9 s to over a minute on lines like these.
-  for (const line of [`${pw}="${'ก ข'.repeat(66000)}`, `${pw}="${'é'.repeat(66000)}1"`, `${pw}="${'ab '.repeat(300000)}"`]) {
-    const start = Date.now();
-    findInDiff(diffOf([line]));
-    assert.ok(Date.now() - start < 2000, `a ${line.length}-character value took ${Date.now() - start} ms`);
-  }
 });
 
-// 2026-11-19, feedback from three Macs: test placeholders and config code stopped commits and PRs as credentials.
-test('a placeholder in a generic shape passes: a template, an ordinary word, filler words; a vendor shape or a random value is caught', () => {
+// 2026-11-19: a URL's password or a Bearer token that only stands in for one passes; a real one is caught.
+test('a placeholder URL password or Bearer token passes; a real one, or one beside a placeholder, is caught', () => {
   const pw = 'pass' + 'word';
   const at = (u, p) => `postgres:\x2f/${u}:${p}@localhost:5432/app`;
   const R = 'Xq7mP2' + 'vL9rT4';
-  const placeholders = [`url = f"${at('{cfg.user}', '{cfg.' + pw + '}')}"`, 'const url = `' + at('${user}', '${pass}') + '`', `DATABASE_URL \x3d "${at('u', 'secret')}"`, `DATABASE_URL \x3d "${at('postgres', 'postgres')}"`, `SECRET_KEY \x3d "test-secret"`, `${pw} \x3d "dummy-${pw}"`, `headers = {"authorization"\x3a "Bear${'er'} invalid_token123"}`, `API_KEY\x3dtest_api_key_value_1234`, `TOKEN\x3a "%(token)s"`];
+  const placeholders = [`url = f"${at('{cfg.user}', '{cfg.' + pw + '}')}"`, 'const url = `' + at('${user}', '${pass}') + '`', `DATABASE_URL \x3d "${at('u', 'secret')}"`, `DATABASE_URL \x3d "${at('postgres', 'postgres')}"`, `headers = {"authorization"\x3a "Bear${'er'} invalid_token123"}`];
   for (const line of placeholders) assert.deepEqual(findInDiff(diffOf([line])), [], `caught ${line}`);
-  const secrets = [`key \x3d "${AWS}"`, `url \x3d "https:\x2f/x:${GH}@github.com/me/r.git"`, `DATABASE_URL \x3d "${at('app', R)}"`, `Authorization\x3a Bear${'er'} 8fJ2kLq9ZxV3mN7pR1tY`, `Authorization\x3a Bear${'er'} abcdefghqrstuvwxyzmn`, `${pw} \x3d "correct-horse-battery-staple"`, `${pw} \x3d "Xq7#mP2vL9"`, `API_KEY\x3d${LONG}`, `API_KEY\x3dtest_${LONG}`, `token \x3d "sk-test-${'a1'.repeat(12)}"`];
-  // Review: words with no stand-in marker, a one-word password to another host, and a real URL run on after a placeholder one.
-  secrets.push(`${pw} \x3d "admin-${'pass'}-2024"`, `SECRET_KEY \x3d "dev-${'secret'}-key-1234"`, `${pw} \x3d "my-correct-${'horse'}-battery"`, `API_KEY\x3dmy_secret_${'token'}_9999`, `db \x3d "mysql:\x2f/root:${'let'}me${'in'}@db.prod.example.com/app"`,
-    `urls = ["${at('u', 'test')}","postgres:\x2f/app:${R}@h2/db"]`, `DB\x3d${at('u', 'secret')},postgres:\x2f/app:${R}@h2/db`, `next \x3d "https:\x2f/u:{p}@x.com/?next=https:\x2f/app:${R}@h2/db"`);
+  const secrets = [`url \x3d "https:\x2f/x:${GH}@github.com/me/r.git"`, `DATABASE_URL \x3d "${at('app', R)}"`, `Authorization\x3a Bear${'er'} 8fJ2kLq9ZxV3mN7pR1tY`, `Authorization\x3a Bear${'er'} abcdefghqrstuvwxyzmn`,
+    `db \x3d "mysql:\x2f/root:${'let'}me${'in'}@db.prod.example.com/app"`, `urls = ["${at('u', 'test')}","postgres:\x2f/app:${R}@h2/db"]`, `next \x3d "https:\x2f/u:{p}@x.com/?next=https:\x2f/app:${R}@h2/db"`,
+    `a = "${at('u', '{p}')}" b = "${at('app', R)}"`];
   for (const line of secrets) assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
-  // A placeholder beside a real value on one line does not hide it.
-  assert.deepEqual(findInDiff(diffOf([`a = "${at('u', '{p}')}" b = "${at('app', R)}"`])), ['f.txt:1']);
 });
 
-// #518: a test fixture typed by hand (an alphabet after a token prefix) stopped a commit; #513: a lower-case
-// kebab-case note slug after sk- did too. Built at run time, so this file passes an older scanner.
-test('a value typed in order or a kebab-case sk- slug passes; a random value, a weak real password or a real sk- key stops', () => {
-  const gp = 'gh' + 'p_';
+// #513: a lower-case kebab-case note slug after sk- passes; a real sk- key stops.
+test('a kebab-case sk- slug passes; a real sk- key stops', () => {
   const sk = 's' + 'k-';
-  const abc = 'abcdefghijklmnop';
   const R = 'Xk9mQ2vL7pR4zT8w' + 'B3nC6yH1jF5dS0aE';
-  const pass = [
-    `x='GH_TOKEN=${gp}${abc}qrstuvwxyz0123'`, // the issue's line, in a file that is no test by its name
-    `x='GH_TOKEN=${gp}${abc}1234'`,
-    `API_KEY=${'0123456789'}abcdef`,
-    `SECRET: ${'x'.repeat(24)}`,
-    // The same key 8 or more times, and a run of exactly 8 that is more than half the value.
-    `API_KEY=${'z'.repeat(16)}`,
-    `API_KEY=${abc.slice(0, 8)}-q1`,
-    `see [[${sk}example-memory-earnings-preview-2026]]`,
-    `slug = "${sk}acme-corp-q3-notes-2026"`,
-  ];
-  for (const line of pass) assert.deepEqual(findInDiff(diffOf([line], 'tests/example.sh')), [], `caught ${line}`);
-  const stop = [
-    `x='GH_TOKEN=${gp}${R}abcd'`,
-    `API_KEY=${R}`,
-    // A short run in a real-looking value: the run is not most of it.
-    `DB_PASSWORD=password${'12345678'}`,
-    // Weak real passwords with a long run in them (code review): the run is not three quarters of the value.
-    `MYSQL_PASSWORD=Company${'123456789'}`,
-    `ADMIN_PASSWORD=Qwerty${'1234567890'}`,
-    `DB_PASSWORD=password${'123456789'}`,
-    `API_KEY=Xk9mQ2vL-${abc}qrstu`,
-    `API_KEY=${R}${abc}`,
-    // A key name in order does not count; the value is what is read.
-    `ABCDEFGHIJ_TOKEN=${R}`,
-    // A URL's host in order never hides its password.
-    `DATABASE_URL=postgres:\x2f/app:${R}@abcdefghij.example.com/db`,
-    // A vendor prefix at its full length stays a finding however its value reads.
-    `x = "${gp}${abc}${abc}${abc.slice(0, 4)}"`,
-    `${sk}${R}${R}`,
-    `${sk}proj-${R}`,
-    `${sk}ant-api03-${R}`,
-    `${sk}example-${R}`,
-    // A mixed letters-and-digits part, as a UUID-shaped key has, is no slug word.
-    `${sk}3f9a2c1d-7b4e-4a8f-9c2d-1e5f7a9b3c4d`,
-    // Slug limits: a letters-only part in mixed case, a word past 20 letters, a number past 4 digits.
-    `${sk}AbCdEfGhIj-KlMnOpQrSt-UvWx`,
-    `${sk}abcdefghijklmnopqrstuvwxyz-notes`,
-    `${sk}123456789-notes-draft`,
-  ];
-  for (const line of stop) assert.deepEqual(findInDiff(diffOf([line], 'tests/example.sh')), ['tests/example.sh:1'], `missed ${line}`);
-});
-
-// #369: a made-up fixture in a Go test stopped a commit, and so did SQL setting a password column to an expression
-// or a short literal. Values are built at run time, as above, so this file passes an older scanner too.
-test('a marked fixture in a test file, a SQL expression and a short test literal pass; real-looking values still stop', () => {
-  const pw = 'pass' + 'word';
-  const ex = 'exam' + 'ple';
-  const hex = '0123456789' + 'abcdef';
-  const fixture = `const adminTestToken = "${ex}-admin-test-token-${hex}"`;
-  const at = (file, line) => findInDiff(diffOf([line], file), { tests: true });
-  // A test by its file name alone; a word inside the name (key, env, conf, cred, seed) never unmakes one.
-  const tests = ['internal/auth/example_test.go', 'src/auth.test.ts', 'e2e/login.spec.ts', 'spec/auth_spec.rb', 'tests/test_auth.py', 'src/AuthTest.java', 'App/Tests/AuthTests.swift', 'src/__tests__/auth.js',
-    'app/test_auth.py', 'src/test_settings.py', 'x/keyboard.test.js', 'x/monkey_test.py', 'x/environment_test.go', 'x/turnkey.spec.ts', 'x/hotkeys.test.ts', 'x/confirm.test.js',
-    'x/conference.test.js', 'x/credit_card.test.js', 'x/keycloak_auth_test.go', 'x/venv_test.py', 'x/seeder_test.go'];
-  for (const file of tests) {
-    assert.deepEqual(at(file, fixture), [], `caught in ${file}`);
-    assert.deepEqual(at(file, `DB_${pw.toUpperCase()}='prodpass991'`), [], `caught a short test literal in ${file}`);
+  for (const line of [`see [[${sk}example-memory-earnings-preview-2026]]`, `slug = "${sk}acme-corp-q3-notes-2026"`]) assert.deepEqual(findInDiff(diffOf([line])), [], `caught ${line}`);
+  for (const line of [`${sk}${R}${R}`, `${sk}proj-${R}`, `${sk}ant-api03-${R}`, `${sk}3f9a2c1d-7b4e-4a8f-9c2d-1e5f7a9b3c4d`, `${sk}AbCdEfGhIj-KlMnOpQrSt-UvWx`]) {
+    assert.deepEqual(findInDiff(diffOf([line])), ['f.txt:1'], `missed ${line}`);
   }
-  // Outside a test file, the same fixture is still a finding, and so it is in a dotenv, key, secrets, data or config
-  // file named or placed like a test (deployed or read as config), and in what leaves another way (findInDiff
-  // without tests: egress-scan).
-  const configs = ['tests/.env', '.env.test.local', 'e2e/.env', 'fixtures/prod.env', 'tests/secrets.test.yml', 'testdata/env.txt',
-    '.github/workflows/deploy-test.yml', 'deploy/prod_test.tfvars', 'prod/manifest-test.yaml', 'config/app-spec.yml', 'k8s/e2e/deploy.yaml',
-    'fixtures/prod.env.json', 'prod/x.test.json', 'tests/app.toml', '.github/tests/check.sh',
-    // A deploy script, or a config, seed or settings module named or placed near tests, is no test file.
-    'scripts/deploy-test.sh', 'scripts/deploy_test.sh', 'tests/deploy.sh', 'e2e/config.ts', 'fixtures/seed.py', 'testdata/env.go', 'src/abTest.js',
-    'src/tests/settings.py', 'tests/auth.mjs',
-    // A folder never makes a test: setup, config and helpers under tests/ or spec/ are read as any file.
-    'tests/prod.py', 'tests/production.js', 'tests/db.py', 'tests/database.js', 'tests/deploy.py', 'tests/vault.py', 'tests/local.py', 'tests/defaults.js',
-    'tests/__init__.py', 'spec/spec_helper.rb', 'spec/support/database.rb', 'tests/jest.setup.js',
-    // A config, settings, env, credential, key, seed or fixture module is no test by its name either, in any case.
-    'Tests/Config.cs', 'tests/Settings.py', 'tests/CONFIG.js', 'tests/settings_prod.py', 'tests/envs.py', 'tests/environment.js', 'tests/dotenv.js',
-    'tests/app.config.js', 'tests/config/prod.js', 'tests/settings/index.js', 'tests/creds.py', 'tests/keys.py', 'tests/fixtures/users.py'];
-  for (const file of ['internal/auth/example.go', ...configs]) {
-    assert.deepEqual(at(file, fixture), [`${file}:1`], `missed in ${file}`);
-    assert.deepEqual(at(file, `${pw} = "k8x2q9z7m1w"`), [`${file}:1`], `missed a short password in ${file}`);
-    assert.deepEqual(at(file, `DB_${pw.toUpperCase()}='prodpass991'`), [`${file}:1`], `missed a short literal in ${file}`);
-  }
-  assert.deepEqual(findInDiff(diffOf([fixture], 'x/a_test.go')), ['x/a_test.go:1']);
-  // A tail longer than 16 hex is a real key's length, whatever words come before it.
-  assert.deepEqual(at('x/a_test.go', `API_KEY = "test-live-${hex}${hex}"`), ['x/a_test.go:1']);
-  // In a test file, a value with no stand-in word, a random value and a vendor shape still are findings.
-  for (const line of [`const adminToken = "prod-admin-token-${hex}"`, `API_KEY\x3d${LONG}`, `API_KEY\x3dtest_${LONG}`, `key \x3d "${AWS}"`, `t.Setenv("GH", "${GH}")`, `${pw} \x3d "Summer2024!"`, `${pw} \x3d "Xq7#mP2vL9"`, `${pw} \x3d "hunter2hunter2"`]) {
-    assert.deepEqual(at('x/a_test.go', line), ['x/a_test.go:1'], `missed ${line}`);
-  }
-  // SQL: a password column set to an expression passes anywhere; a short lowercase literal passes in a test file.
-  const sql = (v) => `db.Exec(\`UPDATE app_user SET ${pw} = ${v} WHERE id = $1\`, id)`;
-  for (const v of [`'x' || md5(random()::text)`, `'tmp_${'pass'}_' || md5(random()::text)`, `'reset-user-' || gen_random_uuid()`, `'tmp_${'pass'}_' || $2`, `'tmp_${'pass'}_' || salt`, '$1', `'b2'`]) {
-    assert.deepEqual(at('x/repo.go', sql(v)), [], `caught ${v}`);
-  }
-  assert.deepEqual(at('x/repo.go', sql(`'Xq7mP2vL9abc' || lower('a')`)), ['x/repo.go:1']);
-  // A statement split over lines (SET at the line's start), an upsert, and an aliased table pass too.
-  for (const line of [`  SET ${pw} = 'reset-pw-' || md5(random()::text)`, `ON CONFLICT (id) DO UPDATE SET ${pw} = 'reset-pw-' || $2`, `UPDATE app_user AS u SET ${pw} = 'reset-pw-' || $2`,
-    `UPDATE app_user SET name = 'Bob', ${pw} = 'reset-pw-' || $2`]) {
-    assert.deepEqual(at('x/m.sql', line), [], `caught ${line}`);
-  }
-  // A line that starts with SET is SQL only in an .sql file.
-  assert.deepEqual(at('x/app.js', `  SET ${pw} = 'admin-pass-' || x`), ['x/app.js:1']);
-  // A literal after the || (any SQL string form), or in a later assignment, can be the secret: the line is read.
-  const sec = 'sec' + 'ret';
-  for (const tail of [`E'Xk9mQ2vL7pR4zT8w'`, `('Xk9mQ2vL7pR4zT8w')`, `$$Xk9mQ2vL7pR4zT8w$$`, `$k$Xk9mQ2vL7pR4zT8w$k$`, `U&'Xk9mQ2vL7pR4zT8w'`, `CONCAT('Xk9mQ2vL7pR4zT8w')`,
-    `md5(x), ${sec} = 'pfx-' || E'Zq8wN3vB6yH1kL4m'`,
-    // MySQL reads "…" as a string; a hex literal or a chr() chain spells one.
-    `CONCAT("Xk9mQ2vL7pR4zT8w");`, `("Xk9mQ2vL7pR4zT8w")`, `/* c */ "Xk9mQ2vL7pR4zT8w"`, '`Xk9mQ2vL7pR4zT8w`', `0x586b396d5132764c`, `CHR(88) || CHR(107)`]) {
-    const line = `UPDATE users SET ${pw} = 'reset-user-' || ${tail}`;
-    assert.deepEqual(at('x/m.sql', line), ['x/m.sql:1'], `missed ${line}`);
-    assert.deepEqual(findInDiff(diffOf([line], 'x/m.sql')), ['x/m.sql:1'], `egress missed ${line}`);
-  }
-  // An expression left open at the line's end goes on to a line the scan reads on its own, which can hold the
-  // literal; a long digit run or a mixed letter-and-digit token after the || is a value.
-  const open = [`UPDATE users SET ${pw} = 'reset-user-' || CONCAT(`, `UPDATE users SET ${pw} = 'reset-user-' || (`, `  SET ${pw} = 'reset-pw-' || md5(random()::text),`,
-    `UPDATE users SET ${pw} = 'reset-user-' || md5(x) ||`, `UPDATE users SET ${pw} = 'reset-user-' || 9182736455463728`, `UPDATE users SET ${pw} = 'reset-user-' || [Xk9mQ2vL7pR4zT8w]`,
-    `UPDATE users SET ${pw} = 'reset-user-' || Xk9mQ2vL7pR4zT8w`];
-  for (const line of open) assert.deepEqual(at('x/m.sql', line), ['x/m.sql:1'], `missed ${line}`);
-  assert.deepEqual(at('x/m.sql', `UPDATE users SET ${pw} = 'reset-user-' || CONCAT(`).concat(at('x/m.sql', `  'Xk9mQ2vL7pR4zT8w');`)), ['x/m.sql:1']);
-  for (const line of ['db.query(`UPDATE users SET ' + pw + " = 'reset-user-' || CONCAT(", `db.query("UPDATE users SET ${pw} = 'reset-user-' || CONCAT(" +`,
-    `const q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x) " +`, `q = ("UPDATE users SET ${pw} = 'reset-user-' || md5(x) "`,
-    `$q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x) " .`]) {
-    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
-  }
-  // A host call that goes on after the query string closed is no open SQL.
-  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || $1 WHERE id = $2",`), []);
-  assert.deepEqual(at('x/app.py', `q = "UPDATE users SET ${pw} = 'reset-user-' || md5(x)"`), []);
-  assert.deepEqual(at('x/app.js', `db.query(\`UPDATE users SET ${pw} = 'reset-user-' || md5(random()::text) WHERE id = $1\`, [id])`), []);
-  const upsert = `INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE ${pw} = 'reset-user-' || CONCAT("Xk9mQ2vL7pR4zT8w")`;
-  assert.deepEqual(at('x/m.sql', upsert), ['x/m.sql:1'], 'missed the MySQL upsert');
-  // In host code, a lone " after the || only closes the query string; an escaped pair is a literal.
-  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || $1", [id])`), []);
-  assert.deepEqual(at('x/app.js', `db.query("UPDATE users SET ${pw} = 'reset-user-' || \\"Xk9mQ2vL7pR4zT8w\\"")`), ['x/app.js:1']);
-  // SET in a comment or a log string before code is not SQL.
-  for (const line of [`/* UPDATE t SET */ const ${pw} = 'reset-user-' || process.env.PW`, `log("UPDATE t SET x"), ${pw} = 'reset-user-' || fallback`]) {
-    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
-  }
-  // Outside an SQL assignment, || is a fallback and the literal is the password: a SET, VALUES, UPDATE or INSERT
-  // word in code before it, a lowercase or ended statement, or SET used as a name changes nothing. In SQL, a
-  // literal that is not a short prefix is the password itself.
-  for (const line of [`const ${pw} = 'zebrakitchen77' || process.env.PW`, `${pw}='zebrakitchen77' || true`,
-    `const v = Object.values(cfg); const ${pw} = 'hunter2hunt' || process.env.X`, `cache.set(k, 1); const ${pw} = 'zq8x7m2kw9p' || fallback`,
-    `rows.insert(0, x); db_${pw} = 'zq8x7m2kw9p' || default`, `SET = 1; ${pw} = 'zq8x7m2kw9p' || ENV['X']`, `SET = 1; ${pw} = 'reset-pw-' || ENV['X']`,
-    `q("UPDATE t SET a = 1"); const ${pw} = 'reset-pw-' || x`, `update users set ${pw} = 'reset-pw-' || md5(x)`,
-    `UPDATE users SET ${pw} = 'zq8x7m2kw9pa7k3' || x`, `UPDATE users SET ${pw} = 'correcthorsebatterystaple' || x`, `UPDATE users SET ${pw} = 'correct-horse-battery-' || x`]) {
-    assert.deepEqual(at('x/app.js', line), ['x/app.js:1'], `missed ${line}`);
-    assert.deepEqual(findInDiff(diffOf([line], 'x/app.js')), ['x/app.js:1'], `egress missed ${line}`);
-  }
-  assert.deepEqual(at('x/repo_test.go', sql(`'user-b2-pw'`)), []);
-  assert.deepEqual(at('x/repo.go', sql(`'user-b2-pw'`)), ['x/repo.go:1']);
-  for (const v of [`'Summer2024!'`, `'Xq7#mP2vL9'`, `'hunter2hunter2'`, `'Xq7#mP2vL9' || 'x'`]) {
-    assert.deepEqual(at('x/repo_test.go', sql(v)), ['x/repo_test.go:1'], `missed ${v}`);
-  }
-});
-
-test('a YAML key with its value on the next, indented line is caught', () => {
-  const { stage, scan } = sandbox();
-  stage('config.yml', `db:\n  password:\n    ${LONG}\n`);
-  asks(scan('git commit -m y'), 'yaml split');
-  const block = sandbox();
-  block.stage('config.yml', `api_key: |\n  ${LONG}\n`);
-  asks(block.scan('git commit -m y'), 'yaml block');
 });
 
 test('an added line that starts with "++" is still scanned', () => {
@@ -1070,34 +891,6 @@ test('commits origin has are scanned again when they go to a second remote; once
   assert.doesNotMatch(scan('git push').reason, /deploy\.sh/, 'no target named, no origin');
 });
 
-// #396: a password joined by || to a later literal secret or a long number.
-test('a password joined by || to a later literal secret or a long number is caught; functions, binds and short literals pass', () => {
-  const pw = 'pass' + 'word';
-  const at = (file, line) => findInDiff(diffOf([line], file), { tests: true });
-  for (const [file, line] of [['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 9182736455463728;`],
-    ['x/repo.go', 'db.Exec(`UPDATE u SET ' + pw + " = 'x' || 'Xk9mQ2vL7pR4zT8w'`)"], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(a) || 'Xk9mQ2vL7pR4zT8w';`],
-    ['x/app.js', `const ${pw} = '' || 'Xk9mQ2vL7pR4zT8w'`],
-    // Calls with quoted arguments, casts, brackets, E'…' and $$…$$ in the chain (#396 review).
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5('a') || 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'a'::text || 9182736455463728;`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || upper('Xk9mQ2vL7pR4zT8w');`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || ('Xk9mQ2vL7pR4zT8w');`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || E'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || $$Xk9mQ2vL7pR4zT8w$$;`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || $t$Xk9mQ2vL7pR4zT8w$t$::text;`]]) {
-    assert.deepEqual(at(file, line), [`${file}:1`], `missed ${line}`);
-    assert.deepEqual(findInDiff(diffOf([line], file)), [`${file}:1`], `egress missed ${line}`);
-  }
-  for (const [file, line] of [['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text);`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'ab';`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || gen_random_uuid(), name = 'Bo';`], ['x/repo.go', 'db.Exec(`UPDATE u SET ' + pw + " = 'x' || $1`, pw)"],
-    ['x/app.js', `db.query("UPDATE u SET ${pw} = 'x' || $1 WHERE a = 'b'", [id])`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5('a'), name = 'Bob Smith';`],
-    // What follows the chain is not its value: a WHERE, another column, a lookup by a quoted name.
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text) WHERE email = 'alice@corp.io';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text), updated_at = '2024-01-01 00:00:00';`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || md5(random()::text) WHERE id = 12345678;`], ['x/app.js', `const ${pw} = '' || process.env['DATABASE_PASSWORD'];`],
-    ['x/app.js', `const ${pw} = '' || cfg.dbPassword2;`], ['x/app.rb', `${pw} = '' || ENV['DB_PASSWORD_PROD']`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x'::text || md5(now()::text) WHERE note = 'Xk9mQ2vL7pR4zT8w';`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || :new_pass;`],
-    ['x/m.sql', `UPDATE users SET ${pw} = 'x' || to_char(now(), 'YYYY-MM-DD');`], ['x/m.sql', `UPDATE users SET ${pw} = 'x' || 'Ab12';`]]) {
-    assert.deepEqual(at(file, line), [], `caught ${line}`);
-  }
-});
-
 // #437: git add <file> && git commit in one command. The scan runs before the add, so the index still holds the
 // old version of the file; what the commit takes for a file the add names is its working-tree version.
 test('a git add on the same line that names a fixed file judges its working-tree version, not the old staged one (#437)', () => {
@@ -1184,118 +977,4 @@ test('a git add of the whole tree joined by && judges the working tree; an add t
   assert.match(after, /deploy\.sh:1/, 'an add after the commit');
   assert.doesNotMatch(after, /has not run yet/, 'an add after the commit gets no note (code review)');
   assert.doesNotMatch(scan('git commit -m x').reason, /has not run yet/, 'no add on the line, no note');
-});
-
-// #594: a deploy line that only names secrets (Cloud Run's --set-secrets list built in a shell variable) stopped a
-// commit when its entry sat right after the opening quote: the quoted-password rule read the list variable's quoted
-// value as a password, and only a value starting with $ was spared. Every entry a reference passes wherever it sits; a
-// literal still stops. The key names and values are built at run time, so this file itself never holds a finding.
-test('a quoted list of secret references passes in any position; a literal entry in it is still a finding (#594)', () => {
-  const at = (line) => findInDiff(diffOf([line], 'deploy/run.sh'));
-  // V is under 16 characters, so the keyed rule cannot catch it on its own: each stop below rests on the list check.
-  const [S, S1, PW, V] = ['SECRET' + 'S', 'SECRE' + 'T', 'DB_PASS' + 'WORD', 'Xk9mQ2' + 'vL7p'];
-  for (const line of [S + '=",DB_TOKEN=$DB_SECRET_NAME:latest"', S + '="DB_TOKEN=$DB_SECRET_NAME:latest"', S + "=',DB_TOKEN=$DB_SECRET_NAME:latest'",
-    S + '=",DB_TOKEN=${DB_SECRET_NAME}:latest"', S + '=",DB_TOKEN=$DB_SECRET_NAME:12"', S + '="$SECRETS,API_TOKEN=$API_TOKEN_SECRET:latest"',
-    S + '="$SECRETS,API_TOKEN=${TOKEN_NAME}:latest"', S + '="$SECRETS,API_TOKEN=$SLACK_SECRET:3"',
-    S + '="API_TOKEN=$A_SECRET:latest,DB_TOKEN=$DB_SECRET_NAME:latest,$SECRETS"', '  export ' + S + '="${SECRETS},DB_TOKEN=$DB_SECRET_NAME:latest" && gcloud run deploy x',
-    PW + '=",DB_PASSWORD=$DB_PASSWORD_SECRET:latest"', 'gcloud run deploy x --set-' + S.toLowerCase() + '="DB_TOKEN=$DB_SECRET_NAME:latest" --region x',
-    "sh -c '" + S + '=",DB_TOKEN=$DB_SECRET_NAME:latest"' + "'"]) {
-    assert.deepEqual(at(line), [], `caught ${line}`);
-  }
-  for (const line of [S + '=",DB_TOKEN=' + V + ':latest"', S + '=",DB_TOKEN=$DB_SECRET_NAME:latest,API_KEY=' + V + '"',
-    S + '="DB_TOKEN=$DB_SECRET_NAME:latestXk9mQ2"', S + '="A_TOKEN=$A_SECRET:1,Xk9m$Q2vL7pR4:1"', S1 + '="hunter2$Xk9mQ:latest"', PW + '="Xk9mQ2vL,$DB_SECRET:latest"', S + '=",' + V + '=$DB_SECRET_NAME:latest"',
-    PW + '=",DB=$A_SECRET:latest" + "hunter2' + V + '"']) {
-    assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
-  }
-});
-
-// #594 (master review): a reference list is spared only when its closing quote ends the value. A literal right after it
-// (an adjacent quote, $, + or a bare word) was stopped on main and must still be, in any file type.
-test('a reference list followed by a literal after its closing quote is still a finding; a quote that ends the value passes (#594)', () => {
-  const [S, PW, L] = ['SECRET' + 'S', 'DB_PASS' + 'WORD', 'Xk9mQ2vL7pR4' + 'zT8wQ3nB'];
-  const R = '",DB_TOKEN=$X_NAME:latest"';
-  for (const file of ['deploy/run.sh', 'deploy/.env', 'deploy/app.yaml', 'deploy/app.json']) {
-    const at = (line) => findInDiff(diffOf([line], file));
-    for (const tail of ["'" + L + "'", L, '"' + L + '"', '$' + L, " or '" + L + "'", ' + ' + L, ' ' + L + 'aB3x', '"" + "' + L + '"']) {
-      assert.deepEqual(at(S + '=' + R + tail), [file + ':1'], `missed ${file}: ${S}=${R}${tail}`);
-    }
-    for (const tail of ['', ' ', ',', ' ;', ' && gcloud run deploy x', ' # the list', ' \\', ' --region x', ' OTHER=1', ')']) {
-      assert.deepEqual(at(S + '=' + R + tail), [], `caught ${file}: ${S}=${R}${tail}`);
-    }
-  }
-  // A value of only commas or blanks holds no reference, so it is read as a value as before.
-  assert.deepEqual(findInDiff(diffOf([PW + '=",,,,,,,,"'], 'deploy/run.sh')), ['deploy/run.sh:1']);
-});
-
-// #606: a credential given as a CLI flag's value, a token-shaped word in a # comment, and a literal joined right after a
-// $-led quoted value all passed, though each is caught as NAME="…". Values are built at run time (no finding in this file).
-test('a token as a flag value, in a # comment, or joined after a $-led quoted value is a finding; ordinary flags and comments pass (#606)', () => {
-  const at = (line) => findInDiff(diffOf([line], 'deploy/run.sh'));
-  const [T, A, PW, S] = ['--to' + 'ken', '--api' + '-key', '--pass' + 'word', '--sec' + 'ret'];
-  const L = 'Xk9mQ2vL7pR4' + 'zT8wQ3nB';
-  const P = 'PASS' + 'WORD';
-  for (const line of [`deploy ${T} ${L}`, `deploy ${A} "${L}"`, `deploy ${PW}=${L}`, `deploy ${S} ${L}`, `deploy ${A} '${L}'`,
-    `deploy ${T}  ${L}`, `deploy --client-${S.slice(2)} ${L}`, `deploy ${S}-key ${L}`, `deploy ${S}_key=${L}`,
-    `deploy ${PW} "Summer2024!x"`, `cd x && deploy ${T} ${L}`, `sh -c 'deploy ${T} ${L}'`, `  ${T} ${L} \\`, `deploy --AUTH-TO` + `KEN ${L}`,
-    `echo hi # ${L}`, `echo hi # ${L}\r`, `# ${L}`,`  # old key ${L} (rotated)`, `key: value # ${L}`,
-    `${P}="$A_SECRET:latest"'${L}'`, `${P}="\${A}"'${L}'`, `${P}='$A'"${L}"`, 'API_TO' + `KEN="$A"${L}`, `deploy ${PW} "$A"'${L}'`]) {
-    assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
-  }
-  for (const line of [`deploy ${T}-file /run/s/Ab12Cd34Ef56Gh78`, `deploy ${T} "$GH_TOKEN"`, `deploy ${T} \${GH_TOKEN}`, 'gh auth login --with-to' + 'ken < f',
-    `deploy ${PW}-stdin`, `deploy ${S}-name prod-db-pass`, `deploy ${T} --next`, `deploy ${T} example-token-placeholder`, `deploy ${A} 'abcdefghijklmnop1234'`,
-    `deploy ${T}-ttl 3600`, `use ${T} to pass it`, '# getUserById2V2' + 'CacheHelper', `# see https://x.io/${L}`, `curl https://x.io/#${L}`,
-    '# commit 3f2a9c1e8b7d6a5f' + '4e3d2c1b0a9f8e7d6c5b4a39', '# sha384-oqVuAfXRKap7' + 'fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQ',
-    '# abcdefghijklmn' + 'opQR12', '# Deploy the API2 service to europe-west1', `${P}="$A_SECRET:latest"`, `${P}="$A"`, `${P}="$A"'example-password-1'`,
-    // review: a path joined after a $-led piece, a flag value that names a file, a resource or a key=value list, and
-    // a hyphen-joined model, version or timestamp name in a comment are not credentials.
-    'GOOGLE_APPLICATION_CREDENTI' + 'ALS="$PWD"/keys/sa-2024.json', 'PRIVATE_K' + 'EY_PATH="${DIR}"/keys/id_ed25519',
-    'SECRET_F' + 'ILE="$HOME"/.config/app/secret2.json', `${P}_FILE="$DIR"'/secrets/db.txt'`,
-    `gcloud secrets versions access latest ${S} prod-db-password-2024`, `docker build ${S} id=npm_token_2024_ci,src=$HOME/.npmrc .`,
-    `deploy ${T} /run/secrets/api_token_2024`, '# model: claude-3-5-Sonnet-20241022', '# 2024-11-24T10-30-00Z-Release-Build-v2-Final',
-    'image: nginx:1.25 # see ISSUE-123-NginxTLS-2024']) {
-    assert.deepEqual(at(line), [], `caught ${line}`);
-  }
-  // A token at the end of a sentence in a comment is still one; a password flag's kebab value is still read.
-  for (const line of [`# rotated ${L}.`, `deploy ${PW} correct-horse-battery-staple-9`]) assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
-  // # is no comment in Markdown or CSS: a heading or a selector passes there.
-  assert.deepEqual(findInDiff(diffOf(['## Benchmarks for Qwen2-72B-Instruct-AWQ', `# ${L}`, 'div #NavBar2Item3' + 'Ctr4Wrap5 {'], 'docs/notes.md')), []);
-  // A %-led quoted piece is still read as the value, not skipped for a stand-in joined after it (security review).
-  assert.deepEqual(at('TO' + `KEN="%${L}"'dummy-test-token-1234'`), ['deploy/run.sh:1']);
-});
-
-// #606 master review, round 1: each line pins one piece of the flag and comment rules.
-test('#606 review: base64, a lone key=value and camelCase flags are read; ssh keys, fragments, code-file # and hyphen-joined names pass', () => {
-  const at = (line, file = 'deploy/run.sh') => findInDiff(diffOf([line], file));
-  const T = '--to' + 'ken';
-  const L = 'Xk9mQ2vL7pR4' + 'zT8wQ3nB';
-  const B64 = 'q7Zk/9mQ2vL7pR4zT8wQ' + '3nB+xY5hJ0cA==';
-  for (const line of [
-    `deploy ${T} ${B64}`, `deploy ${T} /${B64}`, `deploy ${T} a=${L}`, `deploy ${T} A_B=${L}`, // a value that only looks named
-    `deploy --accessTo` + `ken ${L}`, `deploy --access-to` + `ken-value ${L}`, `deploy --client-sec` + `ret-value ${L}`, // flag names
-    `deploy -to` + `ken ${L}`, `deploy ${T}\t${L}`, // a single dash; a tab
-    'PASS' + `WORD="$A"'Summer2024!x'`, // a short quoted password after a $-led piece: only PW_QUOTED reads it
-    `deploy --sec` + `rets ${L}`, // a plural flag name
-    `deploy ${T} 123e4567-e89b-12d3` + '-a456-426614174000', `deploy ${T} a1b2c3d4-e5f6a7b8` + '-c9d0e1f2', // a UUID, a hex-kebab token
-    '# qwrtXY12zmvn' + 'ZQ9K', // 16 characters, exactly half of them in lowercase runs
-  ]) assert.deepEqual(at(line), ['deploy/run.sh:1'], `missed ${line}`);
-  for (const line of [
-    `deploy ${T} --next-release-2024-build`, // a flag after the flag is no value
-    `deploy release-to` + `ken ${L}`, // a hyphenated word is no flag
-    '# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5' + 'AAAAIOq7Zk9mQ2vL7pR4zT8wQ3nBxY5hJ0cA user@host',
-    '# PROJ-1234-FixAuth2' + 'Flow3Thing', `# see https://a.b/#${L}`, // a URL fragment
-    '# XkqmQwvLzpRrzTbw' + 'Q3nB', // one digit
-    '# ABCDEFGHIJKL' + 'mnop12', // typed in order
-    `# file ${L}.json`, // a file name
-  ]) assert.deepEqual(at(line), [], `caught ${line}`);
-  for (const file of ['src/App.vue', 'src/a.ts', 'src/a.tsx']) {
-    for (const line of ['  #RefName2Long3' + 'IdentifierX = 1', `  # ${L}`]) assert.deepEqual(at(line, file), [], `caught ${line} in ${file}`);
-  }
-});
-
-test('a flag-value token stops a commit on the same ask path as an assignment (#606)', () => {
-  const { stage, scan } = sandbox();
-  stage('deploy/run.sh', 'deploy --to' + 'ken Xk9mQ2vL7pR4' + 'zT8wQ3nB\n');
-  const res = scan('git commit -m x');
-  asks(res, 'flag value');
-  assert.match(res.reason, /deploy\/run\.sh:1/);
 });
