@@ -6,8 +6,7 @@
 // (#573, goPush).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
-//   The nonce is a layer against stale or guessed decisions, not a boundary: the boundary is the master
-//   sandbox (skills/master/SKILL.md).
+//   The nonce is a layer against stale or guessed decisions, not a security boundary.
 // - Config comes from broker.json, never env (env does not reach hooks in --bg sessions).
 // - A bg worker has no one at its native dialog (spike S-b2: no output or exit 1 hangs it), so a session
 //   onscope started (its registry entry, or its D/sessions/<id> marker written by the claim) gets a deny

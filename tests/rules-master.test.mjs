@@ -28,7 +28,7 @@ test('a master session is told to carry out a guarded order of the owner by the 
 // asked status.
 test('the master reports only outcomes, one line each, with no N-still-waiting trailer outside an asked status', () => {
   const rules = readFileSync(join(ROOT, 'rules', 'master.md'), 'utf8');
-  assert.match(rules, /The chat says outcomes only \(#550\): one line each for a PR merged, a worker blocked or asking, an approval waiting, a question for the owner\./);
+  assert.match(rules, /The chat says outcomes only: one line each for a PR merged, a worker blocked or asking, an approval waiting, a question for the owner\./);
   assert.match(rules, /No `N still waiting` trailer: the count belongs only in a status the owner asked for/);
   assert.doesNotMatch(rules, /report in one line what changed and `N still waiting`/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
@@ -59,7 +59,7 @@ test('the master keeps routine events to one line, its open decisions in the pan
   assert.match(rules, /No reply text at all for a watch stopping or re-armed, a test pass on the way to a merge, a rebase notice to other workers, or a worker's still-working note\./);
   assert.match(rules, /name one in chat only when it is added or answered, never the open ones again/);
   const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
-  const keep = skill.split('\n').find((l) => l.startsWith("- **The owner's open decisions, in one place (#545):**"));
+  const keep = skill.split('\n').find((l) => l.startsWith("- **The owner's open decisions, in one place:**"));
   assert.ok(keep, 'the master skill says where the open decisions live');
   assert.match(keep, /`<onscope data>\/owner-decisions\.md`/);
   const pane = readFileSync(join(ROOT, 'mods', 'lib', 'decisions.ts'), 'utf8');

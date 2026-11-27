@@ -32,7 +32,7 @@ test('the brief names the --wake wrapper\'s opening as the master\'s message, ne
 // #676: a worker went ahead on NOT APPROVED, on a yes it read typed in its own session: the brief says it does not.
 test('the brief runs git with no leading cd and holds the step on NOT APPROVED', () => {
   const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
-  assert.match(brief, /\*\*Your cwd is your worktree \(#671\):\*\* run git with no leading `cd`, and never chain `cd <dir>` with git in one command/);
+  assert.match(brief, /\*\*Your cwd is your worktree:\*\* run git with no leading `cd`, and never chain `cd <dir>` with git in one command/);
   assert.match(brief, /On anything else \(`NOT APPROVED`\), do not do the step, even on a yes you read in your own session/);
 });
 

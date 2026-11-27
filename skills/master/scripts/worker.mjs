@@ -60,7 +60,7 @@
 // an open session left the owner unable to tell where it went): a new one started here, or an open session the owner
 // names, which --adopt first registers (kind "adopted": a name, its own thread, a pane row) and refuses while its
 // folder holds uncommitted changes, so the master asks the owner first. --end only unregisters an adopted session.
-// The worker commits, pushes its branch and opens a PR itself (push follows the owner's switch). Its
+// The worker commits, pushes its branch and opens a PR itself (a push of its own branch runs unasked; the merge push to main rides on the master's --go). Its
 // questions go to the thread's waiting_on_owner; the master pane shows them and sends the owner's answer
 // straight to the worker session.
 import { spawnSync } from 'node:child_process';
