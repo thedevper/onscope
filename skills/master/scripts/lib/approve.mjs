@@ -37,6 +37,26 @@ export const approvalsOf = (waiting) => String(waiting ?? '').split(' ;; ').map(
 // the broker writes (the pane's parseRequest checks the same, mods/lib/requests.ts).
 export const STEM = /^[0-9]{1,16}-[0-9]{1,10}$/;
 export const NONCE = /^[0-9a-f]{32}$/;
+// #689: the id of a waiting item (its marks stripped) that is the broker's deferred note alone, else undefined: the
+// pane's deferredNoteId (mods/master-pane.tsx), kept the same here, since worker.mjs imports nothing from mods/. After
+// the id, at most: a tail that starts with "," or "(" and holds no "?", "？", bracket or second deferred id; a "[…]"
+// that is empty or holds only approval choices; a full stop.
+const NOTE_CHOICES = new Set(['allow', 'deny', 'hold', 'approve', 'อนุญาต', 'ปฏิเสธ', 'รอ']);
+const NOTE_HEAD = new RegExp(`^waiting for approval: deferred (${STEM.source.slice(1, -1)})`);
+export function deferredNoteId(item) {
+  const line = String(item).trim();
+  const m = NOTE_HEAD.exec(line);
+  if (!m) return undefined;
+  let rest = line.slice(m[0].length).replace(/\.\s*$/, '');
+  const box = /\s*\[([^[\]]*)\]\s*$/.exec(rest);
+  if (box) {
+    if (!box[1].split('|').map((c) => c.trim().toLowerCase()).filter(Boolean).every((c) => NOTE_CHOICES.has(c))) return undefined;
+    rest = rest.slice(0, box.index);
+  }
+  rest = rest.trim();
+  if (rest && !/^[,(]/.test(rest)) return undefined;
+  return /[?？[\]]|deferred\s+[0-9]+-[0-9]+/i.test(rest) ? undefined : m[1];
+}
 // A decision file's text allows only as `allow <nonce>`, the request's own nonce (the pane and --approve write it).
 export const allows = (text, nonce) => text === `allow ${nonce}` || text === `allow ${nonce}\n`;
 export function queued(D, now = Date.now()) {
@@ -403,7 +423,11 @@ const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim();
 // As the pane's parseQuestion and aboutOf make it (mods/master-pane.tsx): every leading mark off, the last [choices]
 // off, cut to 79 characters and … past 80, line breaks as spaces.
 // MARKS as mods/lib/marks.mjs has it: this file runs from a plugin folder without mods/ (tests/master-open.test.mjs).
-const MARKS = /^(?:\s*\[(?:อนุมัติ|รีวิว)\])+\s*/;
+export const MARKS = /^(?:\s*\[(?:อนุมัติ|รีวิว)\])+\s*/;
+// isGate and isReview as mods/lib/marks.mjs has them (only the leading marks count), for the same reason.
+const leadOf = (line) => MARKS.exec(String(line))?.[0] ?? '';
+export const isGate = (line) => leadOf(line).includes('[อนุมัติ]');
+export const isReview = (line) => leadOf(line).includes('[รีวิว]') && !isGate(line);
 const about = (q) => {
   const t = q.replace(MARKS, '').replace(/\s*\[[^\]]*\]\s*$/, '');
   return ([...t].length > 80 ? `${[...t].slice(0, 79).join('')}…` : t).replace(/[\r\n]+/g, ' ').trim();

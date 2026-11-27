@@ -1,6 +1,6 @@
 // The domain map CLI: domains, threads, inbox proposals, facts, parked ideas. See ../SKILL.md.
 import { execFileSync } from 'node:child_process';
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
+import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readJson } from '../../../scripts/lib/io.mjs';
@@ -272,6 +272,7 @@ const cmds = {
       // so a standing "merge when CI is green?" never holds the next design questions back.
       // Read raw: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one.
       const raw = (k) => new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(/^---\n([\s\S]*?)\n---/.exec(t.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))?.[1] ?? '')?.[1].trim() ?? '';
+      let dropRows = '';
       if (o.waiting !== undefined) {
         const was = raw('waiting_on_owner').split(' ;; ');
         const open = raw('waiting_set').replace(/^null$/, '');
@@ -297,6 +298,14 @@ const cmds = {
         const each = qs.map((q) => kept.get(q) ?? at).join(' ;; ') || 'null';
         const fields = { waiting_on_owner: qs.join(' ;; ') || 'null', waiting_at: at, waiting_set: set, waiting_stamps: each, waiting_stamps_at: at };
         for (const [k, v] of Object.entries(fields)) t = S.setFrontmatter(t, k, v);
+        // #685: an [อนุมัติ] question this write takes out (compared as --waiting writes it, so one only re-marked or
+        // re-spaced stays) is kept in the domain's dropped-asks.jsonl (under domains/, which a sandboxed worker may
+        // write) with its own stamp (null when the thread had none), so worker.mjs --pending still names one that left
+        // with no recorded decision and --approved can still record the owner's press of it. Appended once the thread
+        // write is done; a log that cannot be written stops nothing: the thread is the worker's to keep.
+        const asWritten = (q) => oneMark(S.oneLine(q, 1200).replaceAll(';;', ';'));
+        const stampOf = (q) => (mine && iso(stamps[was.indexOf(q)])) || iso(wasAt) || null;
+        dropRows = was.filter((q) => isGate(q) && !qs.includes(asWritten(q))).map((q) => `${JSON.stringify({ at, thread: `thread:${name}`, what: q, asked: stampOf(q), session: me })}\n`).join('');
       }
       // A done thread asks nothing (owner 2026-11-05): the pane drops a done thread's questions, and a merge
       // approval left in a done thread never reached the owner. So a write that leaves a question open never
@@ -313,6 +322,7 @@ const cmds = {
       if (nodes) t = S.setFrontmatter(t, 'nodes', `[${nodes.join(', ')}]`);
       if (me && (!owner || owner === me || o.take)) t = S.setFrontmatter(t, 'session', me);
       S.writeText(file, S.setFrontmatter(t, 'updated', now()));
+      if (dropRows) quiet(() => appendFileSync(join(S.domainDir(d), 'dropped-asks.jsonl'), dropRows, { mode: 0o600 }));
     });
     console.log(`thread ${name} saved: ${file}`);
     if (reopened) console.log(`status set to waiting, not done: a question is open in waiting_on_owner. Set --status done once the last answer is in and --waiting "" clears it.`);

@@ -92,7 +92,7 @@ import { isPair, lastLive, liveAgents, othersOf } from '../../../scripts/lib/liv
 import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { defaults, effective, readSafety, scopesFor } from '../../../scripts/safety.mjs';
-import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, STEM, WAKE_FAILED, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
+import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, MARKS, STEM, deferredNoteId, WAKE_FAILED, isGate, isReview, allows, approvalsOf, decisionOf, rerunText, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { DENIALS_FILE, denialHooks, LOG_SCRIPT, machinePaths, workerSandbox } from './lib/sandbox.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
 import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
@@ -882,13 +882,17 @@ async function report(name, words) {
 
 // --pending, --approve, --approved (lib/approve.mjs): the owner approves from the master chat (owner 2026-11-16).
 // A thread's file text, by its id, read in every domain; '' when none has that id (a name no map thread can have too).
-function threadText(thread) {
+function threadFileOf(thread) {
   const name = quiet(() => checkName(String(thread ?? '').slice('thread:'.length)), '');
   for (const d of name ? quiet(() => listDomains(), []) : []) {
-    const text = readText(join(domainDir(d), 'threads', `${name}.md`));
-    if (frontmatter(text).id === thread) return text;
+    const file = join(domainDir(d), 'threads', `${name}.md`);
+    if (frontmatter(readText(file)).id === thread) return file;
   }
   return '';
+}
+function threadText(thread) {
+  const file = threadFileOf(thread);
+  return file ? readText(file) : '';
 }
 const threadFront = (thread) => frontmatter(threadText(thread));
 // One front-matter line as written: frontmatter() takes a line in brackets for a list, and `[อนุมัติ] q [a | b]` is one
@@ -951,9 +955,22 @@ function pendingList() {
       if (age < RELAY_MS) return [];
       return [`${said}, expired unused: ${q}`];
     }),
+    ...droppedLines(w),
   ]);
   process.stdout.write(lines.length ? `${lines.join('\n')}\n` : 'nothing waits on the owner\'s approval\n');
   process.exit(0);
+}
+// #685: one the worker took out of its thread leaves only on a decision recorded since it was asked; until then it is
+// named for the hour as dropped, not answered. A press is never looked for here: a dropped one is no gate a press can
+// answer, so nothing offers or records an allow for it.
+function droppedLines(w) {
+  const { rows, unread } = droppedOf(w, questionsOf(w));
+  if (unread) return [`${w.name}: the [อนุมัติ] questions taken out of its thread could not be checked (${unread})`];
+  return rows.flatMap(({ what: q, at, asked, id }) => {
+    const d = lastDecision(D, w.name, id);
+    if (d && Date.parse(d.at) >= Date.parse(asked)) return [];
+    return [`${w.name} ${id} taken out of ${w.name}'s thread at ${hhmm(at)}: dropped, not answered, not approved: ${q}`];
+  });
 }
 // The master's own transcript: <config>/projects/<its cwd's folder>/<session>.jsonl, else any folder (a session moved by
 // EnterWorktree writes under another one); null for an id that cannot be a session's.
@@ -1216,6 +1233,29 @@ function stampOf(text, q) {
   return (stamps.length === all.length && (!tag || tag === wasAt) && isoOr(stamps[all.indexOf(q)])) || undefined;
 }
 const askedAt = (text, q) => stampOf(text, q) || isoOr(rawLine(text, 'waiting_at'));
+// #685: the [อนุมัติ] questions a worker's thread took out within the hour (map.mjs logs each in its domain's dropped-asks.jsonl
+// with its ask's stamp) that it does not hold again, the newest of each id.
+const DROPPED_FILE = 'dropped-asks.jsonl';
+function droppedOf(w, open) {
+  const now = Date.now();
+  const mine = new Map();
+  // Its thread's own domain only (a thread of the same name elsewhere is another's), and since this worker started (a
+  // worker ended earlier on the same thread name is another's). `started` is floored to the second, so a row written
+  // since the start is never before it.
+  const domain = frontmatter(threadText(w.thread)).domain;
+  const since = Date.parse(w.started) || 0;
+  const file = typeof domain === 'string' ? join(domainDir(domain), DROPPED_FILE) : '';
+  // A file there that cannot be read is told, never read as no dropped question (a failed read is not "none found").
+  if (file && existsSync(file) && !quiet(() => (readFileSync(file).length, true), false)) return { rows: [], unread: `${file} could not be read` };
+  for (const r of file ? transcriptEntries(file) : []) {
+    // A question is one line: a `what` with a line break would print as rows of its own (a forged open question).
+    if (r?.thread !== w.thread || !(Date.parse(r.at) >= since) || typeof r.what !== 'string' || /[\r\n]/.test(r.what) || !approvalsOf(r.what).length || !(now - Date.parse(r.at) < RELAY_MS)) continue;
+    // No stamp (a thread from an older map.mjs): a decision within the hour before the drop answers it, as for an open one.
+    const asked = isoOr(r.asked) ?? new Date(Date.parse(r.at) - RELAY_MS).toISOString();
+    mine.set(questionId(r.what), { id: questionId(r.what), what: r.what, at: r.at, asked });
+  }
+  return { rows: [...mine.values()].filter((r) => !open.includes(r.what)) };
+}
 function panePressed(name, id, last) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const text = w ? threadText(w.thread) : '';
@@ -1243,6 +1283,44 @@ function panePressed(name, id, last) {
     return { why: `the owner's press (${p.choice ?? p.decision}) is in ${name}'s session, but this session cannot record it (${e.code ?? e.message}): send the master one line asking it to run --approved ${name} ${id}, which records it` };
   }
   return { rec };
+}
+// #689: an ended background worker's thread kept its "waiting for approval: deferred <id>" lines, so the pane showed a
+// closed session's card a day after its PR merged, and nobody but the ended session could clear them. --end clears
+// them through map.mjs as that session (once its session is stopped or gone, so nothing reruns the request), and marks
+// the thread done when the worker had reported since the thread's last write, it is in progress or waiting, and
+// nothing else waits but review items. Only a thread that session owns, and no
+// other registered worker is on, is touched. Returns the line to print, or ''.
+// The item is the note alone the broker tells a worker to write (`waiting for approval: deferred <id> (<what>) []`), after
+// its marks, as the pane reads it (deferredNoteId, lib/approve.mjs). An item that quotes one, or adds a question after
+// it, is the worker's own and stays.
+function closeEndedThread(w, others, gone) {
+  // Only once its session was stopped here or is shown gone (known only for a kind "bg" worker with a session, so an
+  // adopted or terminal one never gets here): one left open, as the owner's own terminal, is still at work.
+  if (!gone || typeof w.thread !== 'string') return '';
+  const id = w.thread;
+  if (others.some((x) => x.thread === id)) return '';
+  const file = threadFileOf(id);
+  const text = file ? readText(file) : '';
+  const f = frontmatter(text);
+  if (!text || typeof f.domain !== 'string') return '';
+  const all = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter((x) => x && x !== 'null');
+  const dead = all.filter((q) => deferredNoteId(q.replace(MARKS, '')) !== undefined);
+  const name = id.slice('thread:'.length);
+  // A thread with no owner (an empty `owner:` parses as a list) is any session's to write, as map.mjs lets it.
+  if (typeof f.owner === 'string' && sessionSlug(f.owner) !== sessionSlug(w.session)) return dead.length ? `${w.name}'s thread ${name} is held by another session, so its ${dead.length} deferred request line${dead.length > 1 ? 's stay' : ' stays'}: clear ${dead.length > 1 ? 'them' : 'it'} from the session that holds it, or take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take\n` : '';
+  const left = all.filter((q) => !dead.includes(q));
+  // Its done report counts only when it came at or after the thread's last write (the file's mtime: only map.mjs
+  // thread writes it, and `updated` is floored to the minute, too coarse when the report follows in the same minute):
+  // a mark from before follow-up work is no word on that work. Done only from a working status: a parked or done
+  // thread is left as it is.
+  const reported = Date.parse(w.reported) >= quiet(() => statSync(file).mtimeMs, Infinity);
+  const done = reported && (f.status === 'in-progress' || f.status === 'waiting') && left.every(isReview);
+  if (!dead.length && !done) return '';
+  const what = [dead.length && `cleared ${dead.length} deferred request line${dead.length > 1 ? 's' : ''}`, done && 'marked it done'].filter(Boolean).join(' and ');
+  const args = ['thread', f.domain, name, '--session', w.session, ...(left.length ? left.flatMap((q) => ['--waiting', q]) : ['--waiting', '']), '--decision', `worker.mjs --end ${w.name}: ${what} (the worker is ended, so nothing of it waits on these lines)`, ...(done ? ['--status', 'done'] : [])];
+  const r = spawnSync(process.execPath, [MAP, ...args], { encoding: 'utf8', timeout: 15000 });
+  if (r.status !== 0) return `${w.name}'s thread ${name} was left as it was (${firstLine(r)}): its waiting lines stay; take the thread with map.mjs thread ${f.domain} ${name} --session <yours> --take to clear them\n`;
+  return `${what} in ${w.name}'s thread ${name}\n`;
 }
 function approvedCheck(name, [id, ...more]) {
   if (!id || more.length) fail('--approved takes the worker and the id: --approved <worker> <id>');
@@ -1454,6 +1532,7 @@ try {
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
+    if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));
     process.exit(0);
   }
   // The master got this worker's done report: the pane stops warning that it never arrived. The mark ends
@@ -2332,7 +2411,7 @@ async function adopt(s) {
       const h = holderOf(o.thread, undefined, ws, s.sessionId);
       if (h) throw new Error(held(o.thread, h, startWay(o.thread, o.name)));
       return [...ws, entry];
-    });
+  });
     reserved = true;
   } catch (err) {
     fail(err.message);

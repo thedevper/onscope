@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { run, tempDir } from './helpers.mjs';
@@ -355,6 +355,51 @@ test('thread --done leaves an item open when its check counts failures; an hones
   ok(['thread', 'shop-demo', 'ticks', '--session', 'sess-t', ...items.flatMap((x) => ['--done', x])]);
   const lines = /## Done list\n([\s\S]*)$/.exec(readFileSync(dom('threads', 'ticks.md'), 'utf8'))[1].trim().split('\n');
   assert.deepEqual(lines, Object.entries(cases).map(([check, box], i) => `- [${box}] item ${i} | ${check}`));
+});
+
+// #685: an [อนุมัติ] question a worker took out of its thread left no trace, so worker.mjs --pending lost it unrecorded.
+test('thread --waiting keeps each [อนุมัติ] question a write takes out in dropped-asks.jsonl, with when it was asked', () => {
+  const { ok, map, data } = setup();
+  ok(['init', 'shop-demo']);
+  const gate = '[อนุมัติ] merge PR #7? [merge | wait]';
+  const log = join(data, 'domains', 'shop-demo', 'dropped-asks.jsonl');
+  const rows = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', gate, '--waiting', 'a? [1 | 2]']);
+  const asked = /^waiting_stamps: (\S+)/m.exec(readFileSync(join(data, 'domains', 'shop-demo', 'threads', 'bots.md'), 'utf8'))[1];
+  // Kept word for word, or only a plain question taken out: nothing logged.
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', gate]);
+  assert.deepEqual(rows(), []);
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', '']);
+  const [r, more] = rows();
+  assert.equal(more, undefined);
+  assert.deepEqual({ thread: r.thread, what: r.what, asked: r.asked, session: r.session }, { thread: 'thread:bots', what: gate, asked, session: 'sess-t' });
+  assert.ok(Date.parse(r.at) >= Date.parse(asked));
+  if (process.platform !== 'win32') assert.equal(statSync(log).mode & 0o777, 0o600, 'made owner-only (the mode applies only when the file is made)');
+  // A refused write logs nothing: a plain question still open stops --status done, and the gate stays in the thread.
+  writeFileSync(log, '');
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', gate, '--waiting', 'a? [1 | 2]']);
+  assert.equal(map(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', 'a? [1 | 2]', '--status', 'done']).code, 1);
+  assert.deepEqual(rows(), [], 'a refused write logs no drop');
+  // Written back as --waiting writes it (a doubled mark an older map.mjs kept): the same question, not dropped.
+  const file = join(data, 'domains', 'shop-demo', 'threads', 'bots.md');
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^waiting_on_owner: .*$/m, `waiting_on_owner: [รีวิว] ${gate}`).replace(/^waiting_stamps: .*$/m, 'waiting_stamps: x').replace(/^waiting_at: .*$/m, 'waiting_at: never'));
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', gate]);
+  assert.deepEqual(rows(), []);
+  // No stamp and no waiting_at to read: asked is null, never the drop's own time.
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^waiting_stamps: .*$/m, 'waiting_stamps: x').replace(/^waiting_at: .*$/m, 'waiting_at: never'));
+  ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', '']);
+  assert.equal(rows()[0].asked, null);
+  // A stamps line an older map.mjs left (waiting_stamps_at is not waiting_at) belongs to other questions: asked is
+  // the thread's waiting_at; with no stamp to read, also waiting_at.
+  const at = '2026-01-02T03:04:05.000Z';
+  const stale = '2026-01-01T00:00:00.000Z';
+  for (const [stamps, tag] of [[stale, '2025-12-31T00:00:00.000Z'], ['x', at]]) {
+    writeFileSync(log, '');
+    ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', gate]);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/^waiting_stamps: .*$/m, `waiting_stamps: ${stamps}`).replace(/^waiting_at: .*$/m, `waiting_at: ${at}`).replace(/^waiting_stamps_at: .*$/m, `waiting_stamps_at: ${tag}`));
+    ok(['thread', 'shop-demo', 'bots', '--session', 'sess-t', '--waiting', '']);
+    assert.equal(rows()[0].asked, at, stamps);
+  }
 });
 
 test('thread --waiting ignores a stamps line an older map.mjs left behind when it rewrote the questions', () => {

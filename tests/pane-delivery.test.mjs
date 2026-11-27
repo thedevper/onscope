@@ -46,13 +46,15 @@ for (const [what, session, worker, written] of [
 
 // #689: the pane hides a worker's deferred-request note by its words (mods/lib/requests.ts DEFERRED_NOTE_WORDS), so the
 // broker's deferredText and approve.mjs's answer lines must ask for exactly those words; a reword in one fails here.
-// Each line that names the note counts: the broker's ask, approve.mjs's allow line and its deny line.
+// Each line that names the note counts: the broker's ask, approve.mjs's allow line and its deny line, and approve.mjs's
+// deferredNoteId head (the pane's matcher, ported for worker.mjs --end), which must read the same words.
 test('the deferred-note words the pane matches are the ones the broker and approve.mjs ask a worker to write', () => {
   const words = /^export const DEFERRED_NOTE_WORDS = '([^']+)'$/m.exec(readFileSync(join(ROOT, 'mods', 'lib', 'requests.ts'), 'utf8'))?.[1];
   assert.ok(words, 'DEFERRED_NOTE_WORDS in mods/lib/requests.ts');
-  for (const [file, lines] of [['scripts/broker.mjs', 1], ['skills/master/scripts/lib/approve.mjs', 2]]) {
+  for (const [file, lines, heads] of [['scripts/broker.mjs', 1, 0], ['skills/master/scripts/lib/approve.mjs', 2, 1]]) {
     const text = readFileSync(join(ROOT, file), 'utf8');
     assert.equal(text.split(`"${words} \${`).length - 1, lines, `${file}: each line asking for the note uses the words`);
-    assert.equal(text.split(/waiting for approval: deferred/i).length - 1, lines, `${file}: no other line names the deferred note`);
+    assert.equal(text.split(`^${words} (\${`).length - 1, heads, `${file}: its matcher reads the same words`);
+    assert.equal(text.split(/waiting for approval: deferred/i).length - 1, lines + heads, `${file}: no other line names the deferred note`);
   }
 });
