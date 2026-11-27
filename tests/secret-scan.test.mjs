@@ -818,6 +818,61 @@ test('a tag made on a remote-tracking ref is scanned for what origin lacks, not 
   assert.match(scan('git push mirror old-pr:main && git tag v9 mirror/main && git push origin v9').reason, /fixture\.test\.mjs:1/);
   assert.doesNotMatch(scan('git push mirror old-pr:main').reason, /credential/, 'the mirror has old-pr');});
 
+// #688: a release line (cd, git tag at a commit id, a read of the tag, the gh token, GH_TOKEN=… git push of the tag)
+// dropped the line's tag tracking at its gh step, so the push scanned every local branch and tag, and a fixture on an
+// unpushed branch the tag does not contain stopped it. Only a call whose every step is on releaseLine's list is read
+// so; any other reads as before.
+test('a release line pushing a tag is scanned for what the tag reaches; any other line as before', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'fix/example');
+  stage('tests/fixture.test.mjs', `const key = '${AWS}';\n`);
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  stage('CHANGELOG.md', 'release\n');
+  git(repo, 'commit', '-q', '-m', 'release');
+  git(repo, 'push', '-q', 'origin', 'main');
+  git(repo, 'tag', 'v0');
+  const sha = git(repo, 'rev-parse', 'main').trim();
+  const gh = 't="$(gh auth token -u example)" && GH_TOKEN="$t" git push origin v1';
+  // Each row pins one entry of the list: without it the row reads as before, and the gh step scans every branch.
+  for (const cmd of [
+    `cd ${repo} && git tag -s v1 ${sha} -m "example 1.2.3" && git cat-file -p v1 | head -4 && ${gh} 2>&1 | tail -3`,
+    `git tag -a v1 main -m x && git show -s v1 | tail -n 2 && ${gh}`,
+    `git tag -F CHANGELOG.md v1 ${sha} && git log -1 v1 | grep -q release && ${gh}`,
+    `git tag v1 v0 && git status && ${gh}`,
+    `git tag v1 && git rev-parse v1; git describe v1; git for-each-ref refs/tags; git ls-remote origin\n${gh}`,
+    `git tag -a v1 -m x && t="$(gh auth token -u example)" && GH_TOKEN="$t" git push -q origin tag v1 main 2>&1 | head -n 5`,
+    'git push origin tag v0',
+  ]) assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
+  // Over a secret commit, or off the list (read as before: every branch, with the unpushed one), it stops.
+  for (const cmd of [
+    `git tag v1 fix/example && ${gh}`,
+    `git tag v1 ${sha} && git push origin tag v1 fix/example`,
+    'git push origin tag fix/example',
+    'git push origin fix/example',
+    // The round 4 bypasses: a wrapper word, a rebase exec, a fetch through git remote, a variable, any other program.
+    `time H=$(git rev-parse main) && git tag v1 $H && ${gh}`,
+    `git tag v1 main && git rebase -qx "git tag -f v1 fix/example" main && ${gh}`,
+    `git tag v1 main && git rebase --exec="git tag -f v1 fix/example" main && ${gh}`,
+    `git tag v1 main && git remote -v update && ${gh}`,
+    `git tag v1 main && gh example && git push origin v1`,
+    `git tag v1 main && time ${gh}`,
+    `cd ${repo} && cd ${repo} && git tag v1 main && ${gh}`,
+    `git tag v1 main && git cat-file -p v1 | sh && ${gh}`,
+    `git tag v1 main && ${gh} 2>&1 | sh`,
+    `git tag v1 main && ${gh} 2>&1 > out.log`,
+    // Steps main reads as moving no tag, still off the list: the line reads as main, with the gh step wide.
+    `git tag -f v1 main && ${gh}`,
+    `git tag v1 main && echo push origin v1 && ${gh}`,
+    `git tag v1 main && git diff origin main && ${gh}`,
+    `git tag v1 main && git log -1 "$REF" && ${gh}`,
+    `git tag v1 main && git log -1 | wc -l && ${gh}`,
+    `git tag v1 main | head && ${gh}`,
+    'echo release && git push origin tag v0',
+  ]) assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);
+  assert.doesNotMatch(scan('git push origin main').reason, /credential/);
+});
+
 // #314: a push from a worktree the same line adds, often through a variable (W=…; cd $W), was read
 // in the old checkout: a push word or a tag it could not resolve there scanned every branch and tag.
 test('a push from a worktree the line adds sends that commit, not every unpushed local branch', () => {

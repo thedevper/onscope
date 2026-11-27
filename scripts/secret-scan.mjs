@@ -453,6 +453,63 @@ function fetchesAway(ctx, args) {
   }
 }
 
+// The release line (#688): every step of the call on one short list, so the gh token step it needs is read as moving no
+// ref and git push origin tag v1 as refs/tags/v1; any other line reads as before. Steps split on && ; or a newline:
+// - cd <dir>, first only;
+// - git tag [-a] [-s] [-m <msg>] [-F <file>] <name> [<commit id or plain branch or tag name>];
+// - git <a read below> <literal words>, piped only into head or tail [-n N | -N] or grep -q <word>;
+// - NAME="$(gh auth token -u <account>)";
+// - [GH_TOKEN="$NAME"] git push [-q] <remote> [tag] <name>… [2>&1], each name plain (no :, +, option or expansion),
+//   piped only as a read is.
+// A word is bare or quoted text with no expansion, apart from the two gh forms; anything else (a wrapper word such as
+// time or env, a substitution, a subshell, a redirect, another program or option) is not the release line.
+const RELEASE_READS = new Set(['cat-file', 'show', 'log', 'status', 'rev-parse', 'describe', 'for-each-ref', 'ls-remote']);
+const RELEASE_WORD = /[ \t]*(&&|;|\n|\||2>&1(?=[ \t|;&\n]|$)|(?:[\w./@%+=,:-]+|'[^']*'|"[^"$`\\!]*"|"\$\(gh auth token -u [\w.-]+\)"|"\$[A-Za-z_]\w*")+)/y;
+const GH_TOKEN_SET = /^([A-Za-z_]\w*)="\$\(gh auth token -u [\w.-]+\)"$/;
+export function releaseLine(command) {
+  const steps = [[[]]];
+  RELEASE_WORD.lastIndex = 0;
+  const text = command.trim();
+  while (RELEASE_WORD.lastIndex < text.length) {
+    const m = RELEASE_WORD.exec(text);
+    if (!m) return false;
+    if (m[1] === '|') steps.at(-1).push([]);
+    else if (/^(&&|;|\n)$/.test(m[1])) steps.push([[]]);
+    else steps.at(-1).at(-1).push(m[1]);
+  }
+  const lit = (x) => x.replace(/'([^']*)'|"([^"]*)"/g, '$1$2');
+  const name = (x) => /^(?!-)[\w./-]+$/.test(x) && !x.includes('..');
+  const tokens = new Set();
+  return steps.every((cmds, i) => {
+    const [w, ...pipe] = cmds;
+    if (!w.length || cmds.some((c) => !c.length)) return false;
+    if (w.length === 1 && GH_TOKEN_SET.test(w[0]) && !pipe.length) return tokens.add(GH_TOKEN_SET.exec(w[0])[1]);
+    const token = /^GH_TOKEN="\$([A-Za-z_]\w*)"$/.exec(w[0]);
+    const v = (token && tokens.has(token[1]) ? w.slice(1) : w).map((x) => (x.includes('$') ? '\0' : lit(x)));
+    if (v.includes('\0') || (token && v[1] !== 'push')) return false;
+    if (pipe.length) {
+      const tail = (p) => (/^(head|tail)$/.test(p[0]) && (p.length === 1 || (p.length === 2 && /^-n?\d+$/.test(p[1])) || (p.length === 3 && p[1] === '-n' && /^\d+$/.test(p[2])))) || (p.length === 3 && p[0] === 'grep' && p[1] === '-q' && !p[2].includes('$'));
+      if (!pipe.every(tail)) return false;
+    }
+    if (v[0] === 'cd') return i === 0 && !pipe.length && v.length === 2 && !v[1].startsWith('-');
+    if (v[0] !== 'git') return false;
+    if (RELEASE_READS.has(v[1])) return true;
+    if (v[1] === 'push' && v.at(-1) === '2>&1') v.pop();
+    if (pipe.length && v[1] !== 'push') return false;
+    if (v[1] === 'tag') {
+      const pos = [];
+      for (let k = 2; k < v.length; k++) {
+        if (/^-[mF]$/.test(v[k]) && k + 1 < v.length) k++;
+        else if (!/^-[as]$/.test(v[k])) pos.push(v[k]);
+      }
+      return pos.length >= 1 && pos.length <= 2 && pos.every(name);
+    }
+    if (v[1] !== 'push') return false;
+    const rest = v.slice(v[2] === '-q' ? 3 : 2);
+    if (rest.length < 2 || !name(rest[0])) return false;
+    return rest.every(name); // the word tag of git push origin tag v1 is a plain name too
+  });
+}
 // The tag a git tag step makes and the commit it names (HEAD when none), or undefined when the step
 // could be anything else: a list, a delete, an expansion, an option it does not know.
 function tagMade(args) {
@@ -528,6 +585,7 @@ const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
 // context each runs in.
 export function gitActions(command, cwd) {
   const actions = [];
+  const release = releaseLine(command);
   const added = new Map();
   let seq = 0; // each segment's place on the line, sh -c bodies included (#437: what runs between an add and the commit)
   let dir = cwd;
@@ -732,7 +790,8 @@ export function gitActions(command, cwd) {
         const code = (INTERP.test(name) && w.slice(1).some((x) => /\bgit\b/.test(x.t))) || (SHELLS.test(name) && (seg.piped || seg.here) && lineGit);
         // sed only printing lines of what it reads (sed -n 3,4p; incident 2026-11-17), never -i, a w command or a file.
         const prints = name === 'sed' && w.slice(1).every((x) => !x.dyn && /^(-[nEr]+|(\d+|\$)(,(\d+|\$))?p)$/.test(x.t));
-        const quiet = !prog.dyn && (QUIET.has(name) || prints) && !writes && !anyGit && (name !== 'ln' || !w.some((x) => x.dyn || /(^|\/)\.git(\/|$)/.test(x.t)));
+        // On the release line, gh is its gh auth token step: it prints the token and moves no git ref (#688).
+        const quiet = !prog.dyn && (QUIET.has(name) || prints || (release && name === 'gh')) && !writes && !anyGit && (name !== 'ln' || !w.some((x) => x.dyn || /(^|\/)\.git(\/|$)/.test(x.t)));
         if (quiet) still = true;
         // Any other program may write into a worktree the line added, by any path (#318 review).
         else for (const t of trees) t.dirty ||= name;
@@ -934,7 +993,7 @@ export function gitActions(command, cwd) {
           const prior = (entry) => !!entry?.at?.some((a) => a.step < step);
           for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, chained, prior, raw: seg.raw, ...gone(c) });
         }
-      } else if (sub === 'push') for (const c of ways(ctx, seg.start)) actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...gone(c), tags: new Map(tags ?? []) });
+      } else if (sub === 'push') for (const c of ways(ctx, seg.start)) actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...gone(c), tags: new Map(tags ?? []), release });
     }
   };
   walk(command, 0);
@@ -992,7 +1051,8 @@ export function findInDiff(text, { tests = false } = {}) {
 // The commits a push sends: refspec sources, --all/--tags/--mirror, a mirror remote, else the
 // current branch. Anything it cannot resolve falls back to every branch and tag. pushedTags gets the tag refs a
 // refspec names, whose own message (an annotated tag's) goes too (#395).
-function pushRevs(ctx, args, made = new Map(), pushedTags = []) {
+// release: the call is the release line (releaseLine), whose push names a tag as git push origin tag v1 does.
+function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false) {
   const revs = new Set();
   // The tags made earlier on the line in this repo, by name.
   const repo = made.size ? `${repoKey(ctx)}\0` : '';
@@ -1013,7 +1073,9 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = []) {
     else if (/^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t)) wide = true;
     else if (!a.t.startsWith('-')) positional.push(a.t);
   }
-  const specs = positional.slice(1);
+  // git push origin tag v1 is git's own form of refs/tags/v1, read on the release line only (#688).
+  const specs = [];
+  for (let k = 1; k < positional.length; k++) specs.push(release && positional[k] === 'tag' && k + 1 < positional.length ? `refs/tags/${positional[++k]}` : positional[k]);
   const config = (k) => git(ctx, ['config', '--get', k], [0, 1]).text.trim();
   if (git(ctx, ['config', '--get-regexp', String.raw`^remote\..*\.mirror$`], [0, 1]).text.split('\n').some((l) => /\strue$/i.test(l))) revs.add('--all');
   if (config('push.followTags') === 'true') revs.add('--tags');
@@ -1132,7 +1194,7 @@ function scan(action) {
   const hits = [];
   if (action.kind === 'push') {
     const pushedTags = [];
-    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags);
+    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags, action.release);
     tooLarge ||= tagMessages(ctx, revs.some((r) => r === '--tags' || r === '--all') ? ['refs/tags/'] : pushedTags, found);
     if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...targetHas(ctx, action.args)]));
   }
