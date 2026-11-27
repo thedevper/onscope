@@ -29,7 +29,7 @@ import { findTool, missingTool, onPath } from './lib/tools'
 import { loadReports, markRead, prOf, pruneReports, readsAsReport, reportFor, takeReport } from './lib/reports'
 import type { Report } from './lib/reports'
 import { addToFeed, feedItems, loadFeed, nameColor, seeFeed, seeWorker } from './lib/feed'
-import { clean, destructive, jobTmp, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
+import { clean, DEFERRED_NOTE_WORDS, destructive, jobTmp, MAX_SUBJECT, parseRequest, STEM, subject } from './lib/requests'
 import type { Request } from './lib/requests'
 import { movedIn, ringOf } from './lib/focus'
 import { idsOf, isPair, lastLive, liveAgents, othersOf, remember } from './lib/live'
@@ -324,8 +324,44 @@ const keepParsed = (path: string, e: Listed | undefined, value: unknown) => {
   if (e) parsedAt.set(path, { mtimeMs: e.mtimeMs, size: e.size, value })
 }
 
-async function readCards($: EngineInterface, D: string, clones: Map<string, string | undefined>, now: number): Promise<Card[]> {
-  const entries = await $.fs.list(`${D}/queue`).catch(() => [])
+// #689: a worker notes "waiting for approval: deferred <id>" for a request the broker deferred (scripts/broker.mjs
+// deferredText), a mark before it or not. An item that is that note alone (deferredNoteId) waits only while its request
+// is in the queue: a <id>.json with no <id>.decision (a press here writes one). One past its expires still waits until
+// the broker's sweep removes it (the owner, 2026-11-27). `names`: the queue's names from the caller's own listing,
+// undefined when that listing failed: a failed read says nothing about which are gone.
+// The choices a worker adds to the note so map.mjs takes it (it refuses an item with none): they only answer that request.
+const APPROVAL_CHOICES = new Set(['allow', 'deny', 'hold', 'approve', 'อนุญาต', 'ปฏิเสธ', 'รอ'])
+// STEM is a plain /^…$/ literal (tests/orca-bridge/panel.test.mjs pins its text), so its source between the anchors is the id.
+const DEFERRED_HEAD = new RegExp(`^${DEFERRED_NOTE_WORDS} (${STEM.source.slice(1, -1)})`)
+// The id of an item (its marks stripped) that is the note alone, else undefined. After the id, at most: a tail that
+// starts with "," or "(" and holds no "?", "？", bracket or second deferred id; a "[…]" that is empty or holds only
+// approval choices; a full stop. Anything else (text before it, more id digits, another choice, a question) stays.
+function deferredNoteId(item: string): string | undefined {
+  const line = item.trim()
+  const m = DEFERRED_HEAD.exec(line)
+  if (!m) return undefined
+  let rest = line.slice(m[0].length).replace(/\.\s*$/, '')
+  const box = /\s*\[([^[\]]*)\]\s*$/.exec(rest)
+  if (box) {
+    if (!box[1]!.split('|').map(c => c.trim().toLowerCase()).filter(Boolean).every(c => APPROVAL_CHOICES.has(c))) return undefined
+    rest = rest.slice(0, box.index)
+  }
+  rest = rest.trim()
+  if (rest && !/^[,(]/.test(rest)) return undefined
+  return /[?？[\]]|deferred\s+[0-9]+-[0-9]+/i.test(rest) ? undefined : m[1]
+}
+const DEFERRED_WHY = 'its deferred request is gone from the queue or decided'
+// D/queue's names, undefined when the listing fails: for a caller with no listing of its own (approvalsAnswered).
+const queueNamesOf = async ($: EngineInterface, D: string | undefined) => (D ? await $.fs.list(`${D}/queue`).then(es => new Set(es.map(e => e.name)), () => undefined) : undefined)
+const deferredDone = (raw: string | undefined, names: Set<string> | undefined) => {
+  const id = raw && names ? deferredNoteId(raw.replace(MARKS, '')) : undefined
+  return !!names && id !== undefined && (!names.has(`${id}.json`) || names.has(`${id}.decision`))
+}
+
+// The queue's cards, and its names (undefined when the listing failed) for the questions read with it.
+async function readCards($: EngineInterface, D: string, clones: Map<string, string | undefined>, now: number): Promise<{ cards: Card[]; names: Set<string> | undefined }> {
+  let listed = true
+  const entries = await $.fs.list(`${D}/queue`).catch(() => ((listed = false), []))
   const cards: Card[] = []
   const names = new Set(entries.map(e => e.name))
   for (const e of entries.filter(e => e.name.endsWith('.json') && !e.name.startsWith('.')).sort((a, b) => (a.name < b.name ? -1 : 1))) {
@@ -353,7 +389,7 @@ async function readCards($: EngineInterface, D: string, clones: Map<string, stri
     else if (!decided.has(stem) && names.has(`${stem}.decision`)) continue
     else cards.push({ stem, req, danger: destructive(req, clones.get(`${req.session} ${req.worker}`), jobTmp(configDir(D), req.session)), expired: req.expiresMs <= now })
   }
-  return cards
+  return { cards, names: listed ? names : undefined }
 }
 
 // #425: what the master recorded for an [อนุมัติ] question (worker.mjs --approve: the owner's answer in the master chat),
@@ -676,7 +712,11 @@ function heldThreads(list: Worker[], threads: Thread[], agentsList: Agent[]): Ma
 // turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show.
 // A review item shows too once the poll saw its thread turn done (map.mjs lets a thread be done with one open, for the
 // owner to review later); a loose or long-done thread's review items stay hidden, so they never pile up.
-function hiddenBy(q: Question, t: Thread, doneAt: number | undefined): string | undefined {
+// First, in a thread of any status and before the approval rule: a worker's deferred-request note whose request is no
+// longer open (#689, deferredDone) is no wait, an approval-marked one too, since nothing is left to approve. Not while
+// the owner's answer to it waits to be sent or their pick is held: hiding it would drop that answer unsaid.
+function hiddenBy(q: Question, t: Thread, doneAt: number | undefined, names: Set<string> | undefined): string | undefined {
+  if (deferredDone(q.raw, names) && !answered.get(keyOf(q))?.queued && !drafts.has(keyOf(q))) return DEFERRED_WHY
   if (t.status !== 'done' || q.approval) return undefined
   if (doneAt === undefined) return 'done thread; the pane never saw it turn done'
   if (q.review) return undefined
@@ -699,11 +739,12 @@ const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x
 // thread's waiting_stamps (else its waiting_at); then those in threads no worker holds (owner 2026-11-03: workers ended under the
 // old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
 // with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
-function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
+// `names`: the queue's names from the caller's own listing (hiddenBy), undefined when it failed or none was read.
+function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], names: Set<string> | undefined): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
   const holds = heldThreads(list, threads, agentsList)
   const hidden: { q: Question; why: string }[] = []
   const shown = (t: Thread, qs: Question[], doneAt: number | undefined) => qs.filter(q => {
-    const why = hiddenBy(q, t, doneAt)
+    const why = hiddenBy(q, t, doneAt, names)
     if (why) hidden.push({ q, why })
     return !why
   })
@@ -745,9 +786,9 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const reg = await readWorkers($, D)
   const list = typeof reg === 'string' ? [] : reg
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
-  const [cards, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
+  const [{ cards, names }, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
-  const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
+  const { questions, loose: nextLoose } = openQuestions(list, threads, live.list, names)
   loose = nextLoose
   await markGone($, questions)
   await markStale($, questions, now)
@@ -2274,8 +2315,8 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
 // the box, with the picks of its set before it), when one of them is an approval; else none. open: the reply names
 // none of them and the worker has an open approval. Read from the threads now: the poll's last read may predate it.
 async function approvalsAnswered($: EngineInterface, reg: Worker[], worker: string, body: string): Promise<{ keys: string[]; open: boolean }> {
-  const [threads, live] = await Promise.all([listThreads($).catch(() => [] as Thread[]), readAgents($, await $.clock.now())])
-  const mine = openQuestions(reg, threads, live.list).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)))
+  const [threads, live, names] = await Promise.all([listThreads($).catch(() => [] as Thread[]), readAgents($, await $.clock.now()), masterData($).then(D => queueNamesOf($, D), () => undefined)])
+  const mine = openQuestions(reg, threads, live.list, names).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)))
   const named = body.includes(' →') ? mine.filter(q => body.includes(`${aboutOf(q)} →`)) : []
   return { keys: named.some(q => q.approval) ? named.map(keyOf) : [], open: !named.length && mine.some(q => q.approval) }
 }
@@ -2947,7 +2988,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     if (turned) await keepAnswers($)
   }
   const list = typeof reg === 'string' ? [] : reg
-  const { questions: qs, hidden } = openQuestions(list, threads, live.list)
+  const { questions: qs, hidden } = openQuestions(list, threads, live.list, listed ? queuedNames : undefined)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live, now, top && (top.some(e => e.name === 'last-live.json') ? inD('last-live.json') : null)) : liveAgents(list, live.list)
@@ -2964,7 +3005,8 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
         ...(unreportedFor(w, t, now) !== undefined ? [[`done\n${w.name}`, t?.mtimeMs ?? 0] as [string, number]] : []),
       ]
     }))
-    if (pruneDismissed(qs, reg, listed ? stems : undefined, warned)) gone = true
+    // A deferred note hidden as done keeps its dismissal while it is in the thread: a later failed listing shows it again.
+    if (pruneDismissed([...qs, ...hidden.filter(h => h.why === DEFERRED_WHY).map(h => h.q)], reg, listed ? stems : undefined, warned)) gone = true
     if (gone) await keepAnswers($)
     for (const d of reaskedKept.splice(0)) {
       await note($, 'delivery', { what: 'answer', queued: true, worker: d.worker, outcome: 'asked again', text: d.text })
