@@ -978,3 +978,224 @@ test('a git add of the whole tree joined by && judges the working tree; an add t
   assert.doesNotMatch(after, /has not run yet/, 'an add after the commit gets no note (code review)');
   assert.doesNotMatch(scan('git commit -m x').reason, /has not run yet/, 'no add on the line, no note');
 });
+
+// #694: a push after a step on the same line that may move the branch reads that branch as unknown and scans wide.
+test('a branch push after a step that moves it on the same line scans wide', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'fix/example');
+  stage('test/fixture.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'fixture');
+  const dangling = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'checkout', '-q', 'main');
+  for (const cmd of ['git merge -q fix/example && git push origin main', 'git merge -q fix/example; git push', 'git reset -q --hard fix/example && git push origin HEAD', 'git pull -q . fix/example && git push origin main', 'git rebase -q fix/example && git push origin main', 'git branch -f other fix/example && git push origin other', 'git update-ref refs/heads/main fix/example && git push origin main', 'git checkout -q fix/example && git push origin HEAD:main', 'git switch -q fix/example && git push', 'git -C . merge -q fix/example && git -C . push origin main', "sh -c 'git merge -q fix/example' && git push origin main", 'git merge -q fix/example\ngit push origin main', 'git status; git merge -q fix/example || true; git push origin main']) asks(scan(cmd), cmd);
+  // The same push with nothing on the line moving the branch reads only main.
+  for (const cmd of ['git status && git push origin main', 'git log -1 fix/example && git push origin main', 'git fetch -q origin && git push origin main', 'git branch --show-current && git push origin main', 'git branch -a && git push origin main', 'git symbolic-ref --short HEAD && git push origin main']) assert.doesNotMatch(scan(cmd).reason, /secret scan/, cmd);
+  // A commit named only by its id is still read once a step brings it in.
+  git(repo, 'branch', '-D', 'fix/example');
+  asks(scan(`git cherry-pick ${dangling} && git push origin main`), 'cherry-pick by id');
+  // A remote-tracking ref of another remote is on no local branch and not on the target either.
+  git(repo, 'update-ref', 'refs/remotes/upstream/feature', dangling);
+  asks(scan('git merge -q upstream/feature && git push origin main'), 'merge of another remote');
+  asks(scan('git merge -q upstream/feature \\\n  && git push origin main'), 'after a backslash-newline');
+});
+
+// #701 item 1: a merge commit is judged by what it adds over both parents.
+test('a conflicted catch-up merge does not ask for fixture lines already on the other parent', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'old');
+  stage('README.md', 'old\n');
+  git(repo, 'commit', '-q', '-m', 'old');
+  git(repo, 'push', '-q', 'origin', 'old');
+  git(repo, 'checkout', '-q', 'main');
+  stage('test/fixture.txt', `${AWS}\n`);
+  stage('README.md', 'main\n');
+  git(repo, 'commit', '-q', '-m', 'fixture on main');
+  git(repo, 'push', '-q', 'origin', 'main');
+  git(repo, 'fetch', '-q', 'origin');
+  git(repo, 'checkout', '-q', 'old');
+  spawnSync('git', ['merge', 'main'], { cwd: repo });
+  writeFileSync(join(repo, 'README.md'), 'resolved\n');
+  git(repo, 'add', 'README.md');
+  assert.doesNotMatch(scan('git commit --no-edit').reason, /secret scan/, 'commit of the merge');
+  assert.doesNotMatch(scan('git commit --no-edit && git push origin old').reason, /secret scan/, 'commit and push');
+  // A line new over both parents still asks.
+  writeFileSync(join(repo, 'README.md'), `resolved ${AWS}\n`);
+  git(repo, 'add', 'README.md');
+  asks(scan('git commit --no-edit'), 'a new line in the merge');
+  writeFileSync(join(repo, 'README.md'), 'resolved\n');
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-q', '--no-edit');
+  // Its push reads the merge over both parents too.
+  assert.doesNotMatch(scan('git push origin old').reason, /secret scan/, 'push of the merge');
+});
+
+// #701 item 2 (a limit): a clean git merge writes its commit with no commit scan; the push scan still reads what it brings.
+test('a clean merge of an unpushed branch is read when the branch is pushed', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'side');
+  stage('k.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'k');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side');
+  git(repo, 'branch', '-D', 'side');
+  asks(scan('git push origin main'), 'push after a clean merge');
+});
+
+test('a merge drops a line only when the remote has the other parent, and a step before may end the merge', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'wip');
+  stage('c.js', `export const k = "${AWS}";\n`);
+  git(repo, 'commit', '-q', '-m', 'wip');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'merge', '-q', '--no-commit', '--no-ff', 'wip');
+  // wip is on no remote: the line is news, and a push on the same line cannot read wip's commits.
+  asks(scan('git commit -qm merge'), 'merge of an unpushed branch');
+  asks(scan('git commit -qm merge && git push -q origin main'), 'commit and push of it');
+  git(repo, 'merge', '--abort');
+  // A pushed branch with the line, then a step that ends the merge: the commit is a plain one again.
+  git(repo, 'push', '-q', 'origin', 'wip');
+  git(repo, 'merge', '-q', '--no-commit', '--no-ff', 'wip');
+  assert.doesNotMatch(scan('git commit -qm merge').reason, /secret scan/, 'the remote has it');
+  asks(scan('git merge --abort && git checkout wip -- c.js && git commit -qm port'), 'after merge --abort');
+  asks(scan('git reset -q --merge; git checkout wip -- c.js; git commit -qm port'), 'after reset --merge');
+  git(repo, 'merge', '--abort');
+  // A message line cannot pass for a header naming the pushed wip as a parent.
+  stage('c.js', `export const k = "${AWS}";\n`);
+  const wip = git(repo, 'rev-parse', 'wip').trim();
+  git(repo, 'commit', '-q', '-m', 'port', '-m', `commit ${wip.slice(0, 7)} ${wip} ${wip}`);
+  asks(scan('git push origin main'), 'a header in the message');
+  git(repo, 'reset', '-q', '--hard', 'HEAD~1');
+  // A merge pushed with a line new on both sides asks at push.
+  git(repo, 'merge', '-q', '--no-commit', '--no-ff', 'wip');
+  writeFileSync(join(repo, 'README.md'), `${AWS}\n`);
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-q', '-m', 'merge');
+  asks(scan('git push origin main'), 'push of a merge with a new line');
+});
+
+test('a push after a step that moves a branch to commits no branch holds reads them, or asks', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'remote', 'add', 'upstream', 'https://git.example.invalid/me/r.git');
+  // A detached HEAD with a key: a step with no start point puts it on main.
+  git(repo, 'checkout', '-q', '--detach');
+  stage('k.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'key');
+  for (const cmd of ['git checkout -q -B main && git push origin main', 'git switch -q -C main && git push origin main', 'git branch -f main && git push origin main']) asks(scan(cmd), cmd);
+  // A reflog entry names it once HEAD has left it.
+  git(repo, 'checkout', '-q', 'main');
+  asks(scan('git reset -q --hard HEAD@{1} && git push origin main'), 'reset to a reflog entry');
+  asks(scan('git reset --hard HEAD@{1} -q && git push origin main'), 'a reflog entry read whole');
+  asks(scan('git merge -q ORIG_HEAD HEAD@{1}; git push origin main'), 'merge of reflog names');
+  // What a fetch or pull from another remote brings cannot be read before the line runs; an expansion is not known.
+  for (const cmd of ['git pull -q upstream feature && git push origin main', 'git fetch -q upstream feature && git merge -q FETCH_HEAD && git push origin main', 'git merge -q "$(cat id.txt)" && git push origin main']) asks(scan(cmd), cmd);
+  assert.doesNotMatch(scan('git fetch -q upstream && git push origin main').reason, /secret scan/, 'a fetch moves no branch');
+  // A branch moved in a worktree the line adds is the same branch here.
+  git(repo, 'branch', 'side', 'HEAD@{1}');
+  asks(scan(`git worktree add -q ${join(repo, '..', 'w')} && git -C ${join(repo, '..', 'w')} branch -f other side && git push origin other`), 'branch -f in a new worktree');
+});
+
+test('a branch moved in another clone on the line is not read in the push repo, and git merge - reads the branch it names', () => {
+  const { home, repo, scan, stage } = pushed();
+  const other = join(home, 'other');
+  git(home, 'clone', '-q', join(home, 'remote.git'), other);
+  git(other, 'checkout', '-q', '-b', 'side');
+  writeFileSync(join(other, 'side.txt'), 'side\n');
+  git(other, 'add', 'side.txt');
+  git(other, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'side');
+  git(other, 'checkout', '-q', 'main');
+  // An unpushed branch here with a key: a wide read of this repo would ask.
+  git(repo, 'checkout', '-q', '-b', 'wip');
+  stage('w.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'wip');
+  git(repo, 'checkout', '-q', 'main');
+  for (const cmd of [`git -C ${other} merge -q side && git push origin main`, `cd ${other} && git merge -q side; cd ${repo} && git push origin main`, `git -C ${other} checkout -q side && git push origin main`, `git -C ${other} reset -q --hard side && git push origin main`]) {
+    const res = scan(cmd);
+    assert.equal(res.code, 0, `${cmd}: ${res.stderr}`);
+    assert.doesNotMatch(res.reason ?? '', /secret scan|blocked/, cmd);
+  }
+  // A step there that names no commit (the previous branch) would read every branch here if it counted.
+  assert.doesNotMatch(scan(`git -C ${other} merge -q - && git push origin main`).reason ?? '', /secret scan/, 'merge - in the other clone');
+  // The same step in the push's own repo reads it.
+  asks(scan(`git -C ${repo} merge -q wip && git push origin main`), 'merge in the push repo');
+  // The previous branch (-) is named by no word the scan resolves: the wide read has it.
+  asks(scan('git merge -q - && git push origin main'), 'merge of the previous branch');
+});
+
+test('a commit during a merge, pushed on the same line, is judged against that push\'s remote', () => {
+  const { home, repo, scan, stage } = pushed();
+  const up = join(home, 'up.git');
+  git(home, 'init', '-q', '--bare', up);
+  git(repo, 'remote', 'add', 'up', up);
+  git(repo, 'checkout', '-q', '-b', 'feature');
+  stage('c.js', `export const k = "${AWS}";\n`);
+  git(repo, 'commit', '-q', '-m', 'feature');
+  git(repo, 'push', '-q', 'up', 'feature');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'merge', '-q', '--no-commit', '--no-ff', 'up/feature');
+  // up has the line: a commit alone, or one pushed to up, brings no news.
+  assert.doesNotMatch(scan('git commit -q --no-edit').reason ?? '', /secret scan/, 'a commit alone');
+  assert.doesNotMatch(scan('git commit -q --no-edit && git push -q up main').reason ?? '', /secret scan/, 'pushed to up');
+  // origin lacks it, and the push there cannot read the merge commit before it is made.
+  asks(scan('git commit -q --no-edit && git push -q origin main'), 'pushed to origin');
+  asks(scan('git commit -q --no-edit && git push -q up main && git push -q origin main'), 'pushed to both');
+  // A push from another clone does not send this commit: the commit is judged as one alone.
+  const other = join(home, 'other');
+  git(home, 'clone', '-q', join(home, 'remote.git'), other);
+  assert.doesNotMatch(scan(`git commit -q --no-edit && git -C ${other} push -q origin main`).reason ?? '', /secret scan/, 'a push in another clone');
+  git(repo, 'merge', '--abort');
+});
+
+test('a name only a fetch from another remote earlier on the line brings asks, though it resolves to nothing yet', () => {
+  const { home, repo, scan, stage } = pushed();
+  const up = join(home, 'up.git');
+  git(home, 'init', '-q', '--bare', up);
+  git(repo, 'remote', 'add', 'upstream', up);
+  git(repo, 'checkout', '-q', '-b', 'feat');
+  stage('k.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'k');
+  git(repo, 'push', '-q', 'upstream', 'feat');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'branch', '-q', '-D', 'feat');
+  git(repo, 'update-ref', '-d', 'refs/remotes/upstream/feat');
+  for (const cmd of ['git fetch -q upstream && git switch -q feat && git push origin HEAD:x', 'git fetch -q upstream && git checkout -q feat && git push origin HEAD:x', 'git fetch -q upstream && git reset -q --hard upstream/feat && git push origin main', 'git fetch -q upstream && git checkout -q upstream/feat && git push origin HEAD:x', 'git fetch -q upstream && git checkout -q -B x upstream/feat && git push origin x', 'git fetch -q upstream && git branch -f x upstream/feat && git push origin x']) asks(scan(cmd), cmd);
+});
+
+test('a step to the previous branch, a range or a word that names no commit here reads every branch', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'wip');
+  stage('w.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'wip');
+  git(repo, 'checkout', '-q', 'main');
+  for (const cmd of ['git checkout - && git push origin HEAD:main', 'git switch - && git push origin HEAD', 'git checkout @{-1} && git push origin HEAD:main', 'git checkout -B main - && git push origin main', 'git reset --hard @{-1} && git push origin main', 'git reset --hard - && git push origin main', 'git merge -m main - && git push origin main', 'git cherry-pick main..wip && git push origin main', 'git merge -q main - && git push origin main', 'git rebase -q && git push origin main']) {
+    const res = scan(cmd);
+    assert.equal(res.code, 0, `${cmd}: ${res.stderr}`);
+    asks(res, cmd);
+  }
+  // An option's value is no name: a merge of the remote's own branch with a message stays narrow.
+  assert.doesNotMatch(scan('git merge -q -m "catch up" origin/main && git push origin main').reason ?? '', /secret scan/, 'merge -m of origin/main');
+});
+
+test('a step that moves no branch to commits the push lacks keeps the push narrow', () => {
+  const { repo, scan, stage } = pushed();
+  git(repo, 'checkout', '-q', '-b', 'wip');
+  stage('w.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'wip');
+  git(repo, 'checkout', '-q', 'main');
+  git(repo, 'branch', 'old');
+  for (const cmd of ['git fetch -q origin && git merge -q origin/main && git push origin main', 'git rebase -q origin/main && git push origin main', 'git reset -q --hard origin/main && git push origin main', 'git checkout -q main && git push origin main', 'git checkout -q -- README.md && git push origin main', 'git branch -d old; git push origin main', 'git branch -q -u origin/main && git push origin main', 'git switch -q main && git push', 'git reset -q -- README.md && git push origin main', 'git reset -q && git push origin main']) {
+    assert.doesNotMatch(scan(cmd).reason ?? '', /secret scan/, cmd);
+  }
+  // A look-alike that does bring it: a checkout of the branch, then a push of HEAD.
+  asks(scan('git checkout -q wip && git push origin HEAD:main'), 'checkout of wip');
+  asks(scan('git branch -f main wip && git push origin main'), 'branch -f to wip');
+  // A checkout of paths from a branch fills the work tree only.
+  assert.doesNotMatch(scan('git checkout -q wip -- . && git push origin main').reason ?? '', /secret scan/, 'checkout of paths from wip');
+  // On a detached HEAD with a key, a delete or an upstream moves no branch onto it.
+  git(repo, 'checkout', '-q', '--detach');
+  stage('d.txt', `${AWS}\n`);
+  git(repo, 'commit', '-q', '-m', 'detached');
+  for (const cmd of ['git branch -d old; git push origin main', 'git branch -q -u origin/main main && git push origin main', 'git branch -q --set-upstream-to=origin/main main && git push origin main']) {
+    assert.doesNotMatch(scan(cmd).reason ?? '', /secret scan/, cmd);
+  }
+  asks(scan('git branch -f main && git push origin main'), 'branch -f onto the detached HEAD');
+});

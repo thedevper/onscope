@@ -144,6 +144,9 @@ const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-pars
 const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'cat', 'cut', 'tr', 'pwd', 'ls', 'sleep', 'date', 'ln', 'set']);
 // git steps in a worktree the line adds that bring in the commits they name (#314).
 const BRINGS = new Set(['rebase', 'merge', 'cherry-pick', 'reset']);
+// git steps that may move a local branch or HEAD to commits a push after them sends (#694). A git commit is left out:
+// its own scan reads what it adds. A pull from a network remote brings only what that remote has.
+const MOVES = new Set([...BRINGS, 'pull', 'revert', 'am', 'branch', 'update-ref', 'symbolic-ref', 'checkout', 'switch', 'bisect']);
 
 // git worktree add [options] <path> [<commit-ish>]: the folder, the commit it starts at (undefined
 // when it cannot tell: no commit-ish without --detach, -b or -B, --orphan, an expansion), its new
@@ -237,6 +240,56 @@ function elsewhere(ctx, args) {
 // branch's remote. What it moves (a remote-tracking ref, HEAD, a branch, a tag) then holds no commit of this
 // machine beyond what the name holds now, so a tag the line makes after it keeps its commit (incident 2026-11-19:
 // git pull; git tag -s v1 -m m origin/main && git push origin v1 scanned every local branch).
+// The remote a fetch or pull reads: the one named, else the branch's remote, else origin.
+function fetchRemote(ctx, args) {
+  const named = args.find((a) => !a.t.startsWith('-'))?.t;
+  if (named) return named;
+  try {
+    const branch = git(ctx, ['symbolic-ref', '--short', '-q', 'HEAD'], [0, 1]).text.trim();
+    return (branch && git(ctx, ['config', '--get', `branch.${branch}.remote`], [0, 1]).text.trim()) || 'origin';
+  } catch (err) {
+    // Not a repo yet (a folder the line makes): no remote this push could share.
+    if (err instanceof OutOfTime) throw err;
+    return '\0';
+  }
+}
+
+// The remote a push goes to: the one named, else git's own pick (pushRemote, pushDefault, the branch's remote, origin).
+function pushRemote(ctx, args) {
+  try {
+    const named = args.find((a) => !a.t.startsWith('-'))?.t;
+    if (named) return named;
+    const head = git(ctx, ['symbolic-ref', '-q', 'HEAD'], [0, 1]).text.trim();
+    return git(ctx, ['for-each-ref', '--format=%(push:remotename)', head || 'refs/heads/-']).text.trim() || 'origin';
+  } catch (err) {
+    if (err instanceof OutOfTime) throw err;
+    return '\x01';
+  }
+}
+
+// Any name git reads as a commit, as its id; '' when it names none or git cannot run there yet.
+function commitId(ctx, t) {
+  try {
+    // A range (A..B) prints one line per end and is no one commit.
+    const r = git(ctx, ['rev-parse', '--verify', '-q', `${t}^{commit}`], [0, 1]);
+    const id = r.text.trim();
+    return r.status === 0 && !id.includes('\n') ? id : '';
+  } catch (err) {
+    if (err instanceof OutOfTime) throw err;
+    return '';
+  }
+}
+
+// The repo a step runs in, shared by its worktrees; '' when git cannot run there yet.
+function moveKey(ctx) {
+  try {
+    return realpathSync.native(git(ctx.wt ? { ...ctx, dir: ctx.wt.dir } : ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim());
+  } catch (err) {
+    if (err instanceof OutOfTime) throw err;
+    return '';
+  }
+}
+
 function fetchesAway(ctx, args) {
   try {
     if (args.some((a) => a.dyn || /^(--upload-pack|-u|--exec|--stdin|--multiple|--all|--recurse-submodules.*|--negotiate-only)(=|$)/.test(a.t))) return false;
@@ -409,6 +462,13 @@ export function gitActions(command, cwd) {
   let still = true;
   // A push so far on the line: it moves the remote-tracking refs a later tag step may name (#354).
   let pushedHere = false;
+  // A step earlier on the line that may move a branch or HEAD (MOVES), and the commit ids such steps name (#694): a
+  // push after it reads every local branch and tag the remote lacks, and those commits, as a moved tag does (#688).
+  // Each step that may move a branch: its repo, the commits it names, the remotes fetched before it.
+  const moves = [];
+  // The remotes a fetch or pull earlier on the line brings commits from ('\0': cannot tell which), and those a moving
+  // step after it may put on a branch: what they bring cannot be read before the line runs (#694).
+  const fetched = new Set();
   // Variables the line sets once, at its top level, to a value it can read (W=$S/m300), by name (#314).
   const vars = new Map();
   // Names the line sets from a substitution (x=$(echo gi''t), for x in $(…), read x; shell-words.mjs's boundNames), at
@@ -466,6 +526,12 @@ export function gitActions(command, cwd) {
   // In a worktree the line adds, a commit there holds only what git brought in: after another program
   // (it may write files there) or a git step the scan cannot follow, it cannot be read before the line runs.
   const gone = (ctx) => (ctx.wt?.dirty || ctx.wt?.wide ? { blind: blind || `a step in this line (${ctx.wt.dirty || 'git'}) may change the new worktree before this runs` } : ctx.wt || ctx.dir === cwd || existsSync(ctx.dir) ? { blind } : { blind: 'the folder this git step runs in does not exist yet', gone: true });
+  // The moves in the repo a step runs in (worktrees share it); a folder not there yet may be any.
+  const mine = (c) => {
+    if (!moves.length) return moves;
+    const key = moveKey(c);
+    return moves.filter((m) => !m.key || !key || m.key === key);
+  };
   // Past a cd elsewhere since the add, the shell may be in a folder neither way names.
   // A step in a folder not there, past a ; or || since the cd that failed, runs where the shell stayed.
   const ways = (ctx, at) => {
@@ -653,6 +719,71 @@ export function gitActions(command, cwd) {
       // Only a later tag or push reads tags; without the word on the line, the 3 git calls are skipped.
       else if (/^(fetch|pull)$/.test(sub) && tags && /\b(tag|push)\b/.test(command) && fetchesAway(ctx, args)) still = true;
       if (sub === 'push') pushedHere = true;
+      // A git branch listing and git symbolic-ref <name> alone only read.
+      const names = args.filter((a) => !a.t.startsWith('-')).length;
+      const reads = (sub === 'branch' && !args.some((a) => a.dyn) && (!names || args.some((a) => /^(-l|--list|-a|--all|-r|--remotes|--show-current|--contains|--no-contains|--merged|--no-merged|--points-at)$/.test(a.t)))) || (sub === 'symbolic-ref' && names < 2 && !args.some((a) => a.dyn || /^(-d|--delete)$/.test(a.t)));
+      let pulled = false;
+      if (/^(fetch|pull)$/.test(sub)) {
+        const unsure = ctx.wt || args.some((a) => a.dyn || /^(--all|--multiple|--stdin)(=|$)/.test(a.t));
+        const far = unsure || fetchesAway(ctx, args);
+        // A fetch from a local path brings commits this repo cannot read yet too; a pull of . reads its own branches.
+        const from = unsure ? '\0' : fetchRemote(ctx, args);
+        if (far || from !== '.') fetched.add(from);
+        pulled = sub === 'pull' && far;
+      }
+      // Worktrees share refs, so a step in one the line adds that names a branch moves it here too; one that moves
+      // only that worktree's HEAD (a rebase, a reset) is read by its own push there.
+      const namesBranch = /^(branch|update-ref|symbolic-ref)$/.test(sub) || ((sub === 'checkout' || sub === 'switch' || sub === 'worktree') && args.some((a) => /^-[BC]$/.test(a.t)));
+      const flag = (re) => args.some((a) => re.test(a.t));
+      // The words a step reads as names, - (the previous branch) among them; an option's value is no name.
+      const valued = sub === 'checkout' || sub === 'switch' ? /^(-[bBcC]|--orphan)$/ : /^(-[mFsXx]|--message|--file|--strategy|--strategy-option|--exec|--into-name|--cleanup)$/;
+      const pos = [];
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k];
+        if (a.t === '--') break;
+        if (valued.test(a.t) && !/^(branch|reset)$/.test(sub)) k++;
+        else if (a.t === '-' || !a.t.startsWith('-')) pos.push(a);
+      }
+      // The words that name a commit the step goes to: not a pull's remote, a new branch's name or a ref being set.
+      const renames = flag(/^(-[mMcC]|--move|--copy)$/);
+      const starts = sub === 'pull' || sub === 'update-ref' ? pos.slice(1, sub === 'pull' ? undefined : 2) : sub === 'branch' ? (renames ? [] : pos.slice(1)) : /^(symbolic-ref|worktree|bisect)$/.test(sub) ? [] : pos;
+      // A word that is neither a commit here nor a path: the previous branch, a range, a name a fetch on the line
+      // brings. What it names cannot be read before the line runs, so every branch is.
+      const isPath = (t) => existsSync(resolve(ctx.here ?? ctx.dir, untilde(t)));
+      const unread = MOVES.has(sub) && starts.some((a) => !a.dyn && !commitId(ctx, a.t) && !isPath(a.t));
+      let counts = MOVES.has(sub) || (sub === 'worktree' && args[0]?.t === 'add' && flag(/^-B$/));
+      // A start point left out is HEAD as it is now; one given is among the words.
+      const named = [];
+      if (sub === 'checkout' || sub === 'switch') {
+        // A checkout of paths moves nothing; one of a commit moves HEAD there (a push of HEAD then sends it), and a new
+        // or reset branch with no start point gets HEAD.
+        const make = flag(valued);
+        counts = make || (!flag(/^--$/) && (unread || pos.some((a) => a.dyn || commitId(ctx, a.t))));
+        if (make && !pos.length) named.push('HEAD');
+      } else if (sub === 'reset') {
+        // A reset of paths, or to HEAD, moves no branch to new commits (it may end a merge: HEAD stands for it).
+        if (!unread && !pos.some((a) => a.dyn || commitId(ctx, a.t))) named.push('HEAD');
+      } else if (sub === 'branch') {
+        // A delete, an upstream or a listing moves no branch to new commits; a force, move, copy or start point does.
+        counts = !flag(/^(-[dDu]|--delete|--set-upstream-to(=.*)?|--unset-upstream|--edit-description)$/) && (flag(/^(-f|--force)$/) || renames || pos.length >= 2);
+        if (pos.length < 2) named.push('HEAD');
+      }
+      if (!reads && (!ctx.wt || namesBranch) && counts) {
+        // A pull from a network remote brings only what that remote has: no news to a push there, and a push elsewhere asks.
+        const move = { key: moveKey(ctx), ids: new Set(), from: [...fetched], pulled, open: unread };
+        moves.push(move);
+        if (!pulled) {
+          if (args.some((a) => a.dyn)) blind ||= `an expansion names what git ${sub} earlier in this line brings in`;
+          // shell-words drops a segment's closing brace, so HEAD@{1} at the end arrives as HEAD@{1: name it unknown.
+          if (args.some((a) => /\{[^}]*$/.test(a.t))) blind ||= `a name git ${sub} earlier in this line moves to could not be read whole`;
+          // An id, a branch, a remote-tracking ref or a reflog entry (FETCH_HEAD, ORIG_HEAD, HEAD@{1}) the step brings in.
+          for (const t of [...named, ...pos.filter((a) => !a.dyn).map((a) => a.t)]) {
+            const c = commitId(ctx, t);
+            if (c) move.ids.add(c);
+          }
+          move.open ||= !move.ids.size;
+        }
+      }
       const { wt } = ctx;
       if (sub === 'worktree' && !wt) {
         const made = args[0]?.t === 'add' && worktreeAdd(args.slice(1));
@@ -789,12 +920,25 @@ export function gitActions(command, cwd) {
           };
           // An add before the commit on the line, trusted or not, has not run when the scan reads the index.
           const prior = (entry) => !!entry?.at?.some((a) => a.step < step);
-          for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, chained, prior, raw: seg.raw, ...gone(c) });
+          for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all, paths, files: files.filter((f) => f && f !== '-').map((f) => resolve(ctx.here ?? ctx.dir, f)), added, chained, prior, raw: seg.raw, ...gone(c), afterMove: mine(c).some((m) => !m.pulled) });
         }
-      } else if (sub === 'push') for (const c of ways(ctx, seg.start)) actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...gone(c), tags: new Map(tags ?? []), release });
+      } else if (sub === 'push') {
+        for (const c of ways(ctx, seg.start)) {
+          const g = gone(c);
+          const here = mine(c);
+          const from = [...new Set(here.flatMap((m) => m.from))].filter((n) => n !== pushRemote(c, args));
+          if (from.length) g.blind ||= `a fetch or pull earlier in this line brings commits from ${from[0] === '\0' ? 'a remote' : from[0]} that a step then puts on a branch`;
+          const steps = here.filter((m) => !m.pulled);
+          // A step none of whose words names a commit (git merge -, a rebase onto the upstream) may bring any local branch.
+          const moved = steps.length ? { ids: [...new Set(steps.flatMap((m) => [...m.ids]))], open: steps.some((m) => m.open) } : null;
+          actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...g, tags: new Map(tags ?? []), release, moved });
+        }
+      }
     }
   };
   walk(command, 0);
+  // A commit the line then pushes is judged against where those pushes go (#701 item 1).
+  for (const [k, a] of actions.entries()) if (a.kind === 'commit') a.pushes = actions.slice(k + 1).filter((b) => b.kind === 'push');
   return actions;
 }
 
@@ -812,11 +956,15 @@ export function findInDiff(text) {
   let file = '';
   let n = 0;
   let commit = '';
+  let parents = [];
   let header = false;
   let message = false;
   for (const line of text.split('\n')) {
-    if (line.startsWith('commit ') && /^commit [0-9a-f]{7,}$/.test(line)) {
-      commit = line.slice(7, 14);
+    // \0commit <id> [<parent id>…] (a root commit's %P is empty, so a blank may end it). The NUL, which no message
+    // holds, keeps a message line from passing for a header with other parents.
+    if (line.startsWith('\0commit ') && /^\0commit [0-9a-f]{7,}(?: [0-9a-f]{7,})* ?$/.test(line)) {
+      [commit, ...parents] = line.slice(8).trim().split(' ');
+      commit = commit.slice(0, 7);
       message = true;
     } else if (line.startsWith('diff --git ')) {
       header = true;
@@ -831,7 +979,7 @@ export function findInDiff(text) {
     } else if (!header && line.startsWith('+')) {
       if (hit(line.slice(1))) {
         found.push(`${file}:${n}${commit ? ` (commit ${commit})` : ''}`);
-        diffHits.push({ at: found.at(-1), file, n, text: line.slice(1) });
+        diffHits.push({ at: found.at(-1), file, n, text: line.slice(1), parents });
       }
       n++;
     }
@@ -843,7 +991,9 @@ export function findInDiff(text) {
 // current branch. Anything it cannot resolve falls back to every branch and tag. pushedTags gets the tag refs a
 // refspec names, whose own message (an annotated tag's) goes too (#395).
 // release: the call is the release line (releaseLine), whose push names a tag as git push origin tag v1 does.
-function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false) {
+// moved: when a step earlier on the line in this repo may move a branch or HEAD (#694), the commit ids those steps name
+// (ids) and whether one names none (open: read every branch); else null.
+function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false, moved = null) {
   const revs = new Set();
   // The tags made earlier on the line in this repo, by name.
   const repo = made.size ? `${repoKey(ctx)}\0` : '';
@@ -896,6 +1046,11 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false)
   // A worktree step it could not read leaves the old fallback; its commits may be on no branch yet.
   if (wt?.wide) wide = true;
   if (wide && wt) for (const s of wt.srcs) revs.add(s);
+  if (moved && !del) {
+    // Only this repo's steps are here (another clone's ids would fail git log); one the target has already is dropped by --not.
+    for (const id of moved.ids) revs.add(id);
+    if (moved.open) wide = true;
+  }
   if (wide) revs.add('--branches').add('--tags');
   // --tags (and --all) reads the tags there are now; a tag made earlier on the line is sent too.
   if (revs.has('--tags') || revs.has('--all')) for (const shas of tags.values()) for (const sha of shas) revs.add(sha);
@@ -972,6 +1127,17 @@ function scanUntracked(ctx, { ignored, specs }, found, unscannable, hits) {
   return false;
 }
 
+// Whether this file holds the hit's line, as is, on that commit. A file the commit lacks, or a renamed one, holds none.
+// blobs keeps each file's lines by commit, so several hits in one file read it once.
+function onParent(ctx, blobs, commit, h) {
+  const key = `${commit}:${h.file}`;
+  if (!blobs.has(key)) {
+    const blob = git(ctx, ['cat-file', 'blob', key], [0, 128]);
+    blobs.set(key, new Set(blob.status === 0 ? blob.text.split('\n') : []));
+  }
+  return blobs.get(key).has(h.text);
+}
+
 function scan(action) {
   const { ctx } = action;
   const diffs = [];
@@ -980,11 +1146,14 @@ function scan(action) {
   let tooLarge = false;
   let staged; // the index read while an add on the line has not run yet (#437)
   const hits = [];
+  // What the remote has already: the push's target, or for a commit any remote.
+  let target = ['--remotes'];
   if (action.kind === 'push') {
     const pushedTags = [];
-    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags, action.release);
+    const revs = action.wide ? ['--all'] : pushRevs(ctx, action.args, action.tags, pushedTags, action.release, action.moved);
     tooLarge ||= tagMessages(ctx, revs.some((r) => r === '--tags' || r === '--all') ? ['refs/tags/'] : pushedTags, found);
-    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:commit %H%n%B', ...revs, '--not', ...targetHas(ctx, action.args)]));
+    target = targetHas(ctx, action.args);
+    if (revs.length) diffs.push(git(ctx, ['log', '-p', ...DIFF, '--diff-merges=first-parent', '--pretty=format:%x00commit %H %P%n%B', ...revs, '--not', ...target]));
   }
   // A commit in a worktree the line adds commits what its start and the steps there brought in (a
   // push from it scans those); files the line writes there blind it.
@@ -1019,12 +1188,48 @@ function scan(action) {
       if (readFileSync(file, 'utf8').split('\n').some(hit)) found.push(`the message file ${basename(file)}`);
     } catch {}
   }
+  // A commit made while a merge is in progress has the merge heads as its other parents (#701 item 1), read only once a
+  // diff has a hit.
+  let heads;
+  const mergeHeads = () => {
+    if (heads) return heads;
+    heads = [];
+    // A step earlier on the line may end the merge (merge --abort, reset) before the commit runs.
+    if (action.kind !== 'commit' || ctx.wt || action.afterMove) return heads;
+    try {
+      heads = readFileSync(git(ctx, ['rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD']).text.trim(), 'utf8').split('\n').filter((l) => /^[0-9a-f]{40,64}$/.test(l));
+    } catch (err) {
+      if (err instanceof OutOfTime) throw err;
+    }
+    return heads;
+  };
+  const blobs = new Map();
+  // A parent the remote has already: the line on it is no news there. A parent it lacks is dropped from no read, since
+  // a push on the same line, or a commit on another remote only, would leave its commits unread.
+  const has = new Map();
+  const onTarget = (p) => {
+    // A commit the line then pushes: every one of those pushes' targets has it.
+    // A push in a folder not there yet asks on its own; git cannot read its target.
+    // Only a push from the commit's own repo sends it.
+    const later = action.pushes?.filter((b) => !b.gone && moveKey(b.ctx) === moveKey(ctx)) ?? [];
+    const targets = later.length ? later.map((b) => targetHas(b.ctx, b.args)) : [target];
+    if (!has.has(p)) has.set(p, targets.every((t) => !git(ctx, ['rev-list', '-n1', p, '--not', ...t]).text.trim()));
+    return has.get(p);
+  };
   let stale = false;
   for (const d of diffs) {
-    const at = findInDiff(d.text);
+    let at = findInDiff(d.text);
+    // A merge is judged by what it adds over every parent (#701 item 1): its diff is read against the first one, and a
+    // line already in the same file on another parent is no new line. A line new on neither side still counts.
+    const gone = new Set();
+    for (const h of diffHits) {
+      const others = action.kind === 'commit' ? mergeHeads() : h.parents.slice(1);
+      if (others.some((p) => onParent(ctx, blobs, p, h) && onTarget(p))) gone.add(h.at);
+      else hits.push(h);
+    }
+    at = at.filter((x) => !gone.has(x));
     stale ||= d === staged && at.length > 0;
     found.push(...at);
-    hits.push(...diffHits);
   }
   // Each finding read as a file, line and value gets its key, read only when asked (an approval in bypassPermissions);
   // a finding with none (a message, the command) has no key.
