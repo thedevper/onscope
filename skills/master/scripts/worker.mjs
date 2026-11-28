@@ -161,6 +161,35 @@ const noGlob = (paths) => {
 // git and claude, found on PATH when first needed (scripts/lib/tools.mjs); node is the one running this.
 const found = {};
 const which = (name) => (found[name] ??= findOnPath(name, { cwd: CWD }));
+// #732: after --end, the processes whose command names the worker's worktree path as a whole, read once from ps, so
+// the master reads one line instead of a grep of its own. `claude daemon run` is left out: Claude Code's one background
+// supervisor for every session on the machine, whose --spawned-by names the cwd of whichever claude --bg started it; it
+// exits by itself a few seconds after the last background session ends, and a kill of it stopped a running worker.
+// Known by its words, not its argv0: a versioned binary path, or node and cli.js for an npm install.
+const isDaemon = (cmd) => /(^|\s)daemon\s+run\s.*--spawned-by/.test(cmd);
+const DAEMON_NOTE = "claude daemon run, Claude Code's shared background supervisor, is never the worker's: it exits by itself once no background session runs, so leave it";
+const leftoverLine = (name, tree) => {
+  // An empty or root path would name every process.
+  if (!/^\/[^/]/.test(tree)) return `${name}'s worktree path ${JSON.stringify(tree)} is not a folder path, so no leftover was looked for; ${DAEMON_NOTE}\n`;
+  // Before the path: a start, a separator, or ps's octal escape of a newline or tab (`\012`, `\011`) in a multi-line command.
+  const names = new RegExp(`(^|[^\\w./-]|\\\\[0-7]{3})${tree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.-])`);
+  // ONSCOPE_PS: tests only, a stand-in for /bin/ps (as in startingPids, whose 15 s outlasts a ps slowed by load, #478).
+  // A UTF-8 locale: under C, macOS ps escapes a non-ASCII path (a Thai folder) and the match never holds.
+  const ps = spawnSync(process.env.ONSCOPE_PS || '/bin/ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 15000, maxBuffer: 16 << 20, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } });
+  if (ps.status !== 0) return `ps could not be read (${(ps.stderr || ps.error?.message || `exit ${ps.status}`).trim().split('\n')[0]}), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
+  const rows = ps.stdout.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean);
+  // A real ps always lists itself: no row read is a failed read, never none.
+  if (!rows.length) return `ps could not be read (it printed no process), so no leftover of ${name} was looked for: read ps -axo pid,ppid,command by hand for its worktree path; ${DAEMON_NOTE}\n`;
+  const left = rows.filter((m) => Number(m[1]) !== process.pid && Number(m[1]) !== process.ppid && names.test(m[3]) && !isDaemon(m[3]));
+  // The part of a command around the path: a Claude Code Bash tool's shell wrapper can fill its first 400 characters.
+  const around = (cmd) => {
+    const at = Math.max(0, cmd.search(names) - 120);
+    return `${at ? '…' : ''}${cmd.slice(at, at + 400)}${cmd.length > at + 400 ? '…' : ''}`;
+  };
+  // Only the path in a command is seen: one started by a relative path from inside the worktree is not.
+  if (!left.length) return `no process names ${name}'s worktree in its command\n`;
+  return `still running with ${name}'s worktree in its command: ${left.slice(0, 10).map(([, pid, ppid, cmd]) => `pid ${pid} (ppid ${ppid}) ${around(cmd)}`).join('; ')}${left.length > 10 ? ` and ${left.length - 10} more` : ''}. Stop each one the worker started (kill, then kill -9) and name it; the owner's own editor or shell is named, not stopped; ${DAEMON_NOTE}\n`;
+};
 // node: the master's shell runs `node worker.mjs` and `node map.mjs` by bare name (the allow rules name it so),
 // so PATH's node and the one running this must both lie outside the working folder.
 const checkNode = () => {
@@ -1465,6 +1494,14 @@ try {
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
     if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
+    // Only a background worker whose session is gone leaves leftovers; an adopted or terminal one, or a bg one open in the
+    // owner's terminal, still runs and its processes are its own.
+    // One whose listing could not be read and that no stop ended may still run: nothing is looked for either.
+    const open = ended && (ended.kind !== 'bg' || (live?.read && live.of(ended)));
+    const unknown = ended && !open && live && !live.read && !run;
+    if (ended?.worktree && unknown) process.stdout.write(`${o.end}'s session could not be shown as gone (claude agents --json could not be read), so no leftover was looked for: none is to be stopped until it is\n`);
+    else if (ended?.worktree && !open) process.stdout.write(leftoverLine(o.end, ended.worktree));
+    else if (ended?.worktree) process.stdout.write(`${o.end}'s session stays open, so the processes in its worktree are its own: none was looked for or is to be stopped\n`);
     if (ended) process.stdout.write(closeEndedThread(ended, readRegistry().workers ?? [], Boolean(run) || Boolean(live?.read && !live.of(ended))));
     process.exit(0);
   }
@@ -1476,7 +1513,7 @@ try {
     const at = new Date().toISOString();
     updateRegistry((ws) => ws.map((w) => (w.name === o.reported ? ((found = true), { ...w, reported: at }) : w)));
     if (!found) fail(`no worker named ${o.reported}`);
-    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree goes when clean and merged, else it is named), then check ps for a process naming its worktree\n`);
+    process.stdout.write(`marked ${o.reported} as reported. Once its PR is merged, end it: --end ${o.reported} (its worktree goes when clean and merged, else it is named), and stop each process it names that the worker started (the owner's own editor or shell is named, not stopped); claude daemon run is Claude Code's shared background supervisor, never the worker's: leave it\n`);
     process.exit(0);
   }
   if (o.scope) {

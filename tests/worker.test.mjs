@@ -1804,6 +1804,73 @@ test('--end on a background worker stops its session, waits until it is gone, th
   assert.deepEqual(workers(s), []);
 });
 
+// #732: --end reads ps itself and names what still holds the worktree path. Claude Code's shared supervisor (claude daemon
+// run, whose --spawned-by names the cwd of the first claude --bg it served) is never named: a kill of it stopped a
+// running worker. A ps that fails is said, never read as none.
+test('--end names the processes left on the worktree path, never claude daemon run, and says when ps fails', () => {
+  const s = setup();
+  const ps = join(s.home, 'fake-ps');
+  // One environment, three ends: each case starts the worker again and gives ps a new body.
+  const endWith = (body) => {
+    writeFileSync(ps, `#!/bin/sh\n${body}\n`);
+    chmodSync(ps, 0o755);
+    assert.equal(start(s, 'refund').code, 0);
+    const res = run(s, ['--end', 'refund'], { ONSCOPE_PS: ps });
+    assert.equal(res.code, 0, res.stderr);
+    return res.stdout;
+  };
+  const lines = (tree) => [
+    `  201     1 /home/owner/.local/bin/claude daemon run --origin transient --spawned-by {"label":"claude --bg","cwd":"${tree}","pid":200}`,
+    `  207     1 /home/owner/.local/share/claude/versions/2.1.332 daemon run --origin transient --spawned-by {"cwd":"${tree}"}`,
+    `  208     1 node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js daemon run --origin transient --spawned-by {"cwd":"${tree}"}`,
+    `  202   201 claude bg-pty-host --bg-pty-host /tmp/cc-daemon-501/spare/1.pty.sock 200 50`,
+    `  203     1 node ${tree}/node_modules/.bin/vite --port 5173`,
+    `  204     1 tail -f ${tree}`,
+    `  205     1 node ${tree}-old/server.mjs`,
+    `  206     1 vim ${tree}.bak`,
+    // ps prints a newline or tab in a command as an octal escape: a multi-line Bash tool command.
+    `  210     1 /bin/zsh -c true\\012${tree}/server.sh\\012true`,
+    `  211     1 /bin/zsh -c cd\\011${tree} && npm start`,
+  ];
+  const tree = join(s.repo, '.claude', 'worktrees', 'refund'); // where a start makes it
+  const named = endWith(`cat <<'EOF'\n${lines(tree).join('\n')}\nEOF`).split('\n').find((l) => l.startsWith('still running'));
+  assert.ok(named);
+  assert.deepEqual([...named.matchAll(/pid (\d+) \(ppid 1\) /g)].map((m) => m[1]), ['203', '204', '210', '211']);
+  assert.ok(named.includes(`${tree}/node_modules/.bin/vite --port 5173; pid 204`), named);
+  assert.match(named, /claude daemon run, Claude Code's shared background supervisor, is never the worker's/);
+  assert.match(endWith(`cat <<'EOF'\n${lines(tree).slice(0, 4).join('\n')}\nEOF`), /\nno process names refund's worktree in its command\n/);
+  const bad = endWith(`echo 'ps: broken' >&2\nexit 1`);
+  assert.match(bad, /ps could not be read \(ps: broken\), so no leftover of refund was looked for/);
+  assert.doesNotMatch(bad, /no process names/);
+  // A ps that exits 0 with no row read is a failed read too: a real ps lists itself.
+  const empty = endWith(`echo 'garbage'\nexit 0`);
+  assert.match(empty, /ps could not be read \(it printed no process\), so no leftover of refund was looked for/);
+  assert.doesNotMatch(empty, /no process names/);
+  // A Claude Code Bash tool's wrapper fills the first 400 characters: the part around the path is shown.
+  const wrapped = endWith(`echo '  209     1 /bin/zsh -c source /home/owner/.claude/shell-snapshots/${'x'.repeat(420)}.sh && eval '"'"'npm run dev --prefix ${tree}'"'"''`);
+  assert.match(wrapped, new RegExp(`pid 209 \\(ppid 1\\) …[^;]*npm run dev --prefix ${tree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), wrapped);
+});
+
+// #732 review: the real /bin/ps, a worktree path with Thai letters. Under LC_ALL=C macOS ps escapes them, so no leftover
+// matched and --end said none.
+test('--end names a real leftover whose worktree path is not ASCII, read from the real ps', async () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = join(s.home, 'งาน', 'refund');
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers[0].worktree = tree;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', `${tree}/server.mjs`], { stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    const res = run(s, ['--end', 'refund']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`still running with refund's worktree in its command: pid ${child.pid} `), res.stdout);
+  } finally {
+    child.kill();
+  }
+});
+
 // --end --remove-worktree (#288): the worker's registered worktree made a real git worktree of the demo repo, on its own
 // branch, with a bare origin. `push` pushes the branch with its upstream set; `merged` lands its change on the default
 // branch by squash (one new commit, pushed), as a merged PR does.
@@ -1925,7 +1992,7 @@ test('--end --remove-worktree refuses a worktree with uncommitted or untracked c
   // Plain --end ends the worker and names the worktree that must stay; its files stay.
   const plain = run(s, ['--end', 'refund']);
   assert.equal(plain.code, 0, plain.stderr);
-  assert.match(plain.stdout, /\(job ab12cd34; its worktree stays\) and removed refund from the worker registry\nrefund's worktree .* stays: it holds 1 uncommitted or untracked change \(\?\? notes\.txt\)\. Tell the owner in one line\n$/);
+  assert.match(plain.stdout, /\(job ab12cd34; its worktree stays\) and removed refund from the worker registry\nrefund's worktree .* stays: it holds 1 uncommitted or untracked change \(\?\? notes\.txt\)\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(join(tree, 'notes.txt')));
   assert.deepEqual(workers(s), []);
 });
@@ -2068,7 +2135,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: tree, kind: 'bg', name: 'refund', status: 'idle' });
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /stopped refund's background session \(job ab12cd34\) and removed refund from the worker registry\nremoved refund's worktree .*; its branch stays\n$/);
+  assert.match(res.stdout, /stopped refund's background session \(job ab12cd34\) and removed refund from the worker registry\nremoved refund's worktree .*; its branch stays\nno process names refund's worktree in its command\n$/);
   assert.equal(existsSync(tree), false);
   assert.ok(branches(s).includes('feat/refund'));
 
@@ -2078,7 +2145,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   const t2 = realTree(s2, { push: true });
   const kept = run(s2, ['--end', 'refund']);
   assert.equal(kept.code, 0, kept.stderr);
-  assert.match(kept.stdout, /refund's worktree .* stays: its work is not merged: 1 commit hold changes origin\/main lacks\. Tell the owner in one line\n$/);
+  assert.match(kept.stdout, /refund's worktree .* stays: its work is not merged: 1 commit hold changes origin\/main lacks\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(t2));
   assert.deepEqual(workers(s2), []);
 
@@ -2100,7 +2167,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   s4.session(process.pid, { sessionId: 'owner-look', name: 'look', cwd: join(t4, 'src') });
   const looked = run(s4, ['--end', 'refund']);
   assert.equal(looked.code, 0, looked.stderr);
-  assert.match(looked.stdout, /refund's worktree .* stays: session look \(pid \d+\) works in it\. Tell the owner in one line\n$/);
+  assert.match(looked.stdout, /refund's worktree .* stays: session look \(pid \d+\) works in it\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(t4));
 
   // An ignored file only it holds (a .env): git worktree remove would delete it, so it stays.
@@ -2116,7 +2183,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   writeFileSync(join(t5, 'node_modules', 'x.js'), '1');
   const env = run(s5, ['--end', 'refund']);
   assert.equal(env.code, 0, env.stderr);
-  assert.match(env.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) that no install, build or main-clone copy gives back\. Tell the owner in one line\n$/);
+  assert.match(env.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) that no install, build or main-clone copy gives back\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.equal(readFileSync(join(t5, '.env'), 'utf8'), 'TOKEN=mine\n');
 
   // Another worktree inside it, under a folder a build makes again: git would delete that one too.
@@ -2127,7 +2194,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   gitIn(s6.repo, 'worktree', 'add', '-q', '-b', 'fix/inner', join(t6, 'build', 'inner'));
   const nested = run(s6, ['--end', 'refund']);
   assert.equal(nested.code, 0, nested.stderr);
-  assert.match(nested.stdout, /refund's worktree .* stays: worktree .*\/build\/inner sits inside it\. Tell the owner in one line\n$/);
+  assert.match(nested.stdout, /refund's worktree .* stays: worktree .*\/build\/inner sits inside it\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(join(t6, 'build', 'inner')));
 
   // A session only claude agents --json lists (a job whose session file is not written yet) works in it: it stays.
@@ -2137,7 +2204,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   listAgents(s7, [{ id: 'feed0001', sessionId: 'feed0001-0000-4000-8000-other', kind: 'background', name: 'other-job', cwd: join(t7, 'src'), state: 'working' }]);
   const job = run(s7, ['--end', 'refund']);
   assert.equal(job.code, 0, job.stderr);
-  assert.match(job.stdout, /refund's worktree .* stays: session other-job works in it\. Tell the owner in one line\n$/);
+  assert.match(job.stdout, /refund's worktree .* stays: session other-job works in it\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(t7));
   // The worker's own job in that list, under another name (renamed), is no reason to keep it.
   const s8 = setup();
@@ -2146,7 +2213,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   listAgents(s8, [{ id: 'ab12cd34', sessionId: workers(s8)[0].session, kind: 'background', name: 'refund-renamed', cwd: t8, state: 'working' }]);
   const own = run(s8, ['--end', 'refund']);
   assert.equal(own.code, 0, own.stderr);
-  assert.match(own.stdout, /removed refund's worktree .*; its branch stays\n$/);
+  assert.match(own.stdout, /removed refund's worktree .*; its branch stays\nno process names refund's worktree in its command\n$/);
   // Another background job of the worker's name, under another id: names are not unique, so it stays.
   const s10 = setup();
   assert.equal(start(s10, 'refund').code, 0);
@@ -2155,7 +2222,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   s10.session(process.pid, { sessionId: 'beef0003-0000-4000-8000-twin', jobId: 'beef0003', kind: 'bg', name: 'refund', cwd: join(t10, 'src'), status: 'busy' });
   const twin = run(s10, ['--end', 'refund']);
   assert.equal(twin.code, 0, twin.stderr);
-  assert.match(twin.stdout, /refund's worktree .* stays: session refund (\(pid \d+\) )?works in it\. Tell the owner in one line\n$/);
+  assert.match(twin.stdout, /refund's worktree .* stays: session refund (\(pid \d+\) )?works in it\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.ok(existsSync(t10));
 
   // claude agents --json that cannot be read: no session can be shown not to work in it, so it stays.
@@ -2165,7 +2232,7 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   writeFileSync(join(s9.bin, 'agents.json'), 'Error: not json');
   const unread = run(s9, ['--end', 'refund']);
   assert.equal(unread.code, 0, unread.stderr);
-  assert.match(unread.stdout, /refund's worktree .* stays: claude agents --json could not be read \(.*\), so no session can be shown not to work in it\. Tell the owner in one line\n$/);
+  assert.match(unread.stdout, /refund's worktree .* stays: claude agents --json could not be read \(.*\), so no session can be shown not to work in it\. Tell the owner in one line\nrefund's session could not be shown as gone \(claude agents --json could not be read\), so no leftover was looked for: none is to be stopped until it is\n$/);
   assert.ok(existsSync(t9));
 });
 
@@ -2322,6 +2389,9 @@ test('--end on a background worker open in the owner\'s terminal stops nothing: 
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'stop'), []);
+  // #732 review: its processes are the open session's own, so none is named to stop.
+  assert.match(res.stdout, /refund's session stays open, so the processes in its worktree are its own/);
+  assert.doesNotMatch(res.stdout, /no process names|still running with/);
   assert.deepEqual(workers(s), []);
 });
 
@@ -2845,6 +2915,7 @@ test('--end takes an old terminal worker (no kind, from 0.3.10 or before) out an
   const res = run(s, ['--end', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /its session stays open/);
+  assert.doesNotMatch(res.stdout, /no process names|still running with/);
   assert.deepEqual(workers(s), []);
   assert.equal(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')), false);
 });
@@ -2855,6 +2926,8 @@ test('--reported stamps the worker and keeps it in the registry', () => {
   const res = run(s, ['--reported', 'refund']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /Once its PR is merged, end it: --end refund \(its worktree goes when clean and merged, else it is named\)/);
+  // #732 review: only what the worker started is stopped; the owner's editor or shell is named, not stopped.
+  assert.match(res.stdout, /stop each process it names that the worker started \(the owner's own editor or shell is named, not stopped\)/);
   assert.ok(Date.parse(workers(s)[0].reported));
   assert.ok(existsSync(join(s.data, 'sessions', 'ab12cd34-0000-4000-8000-refund')));
   assert.notEqual(run(s, ['--reported', 'nobody']).code, 0);
