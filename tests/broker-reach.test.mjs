@@ -346,6 +346,32 @@ test('no merge push without a go, on a spent go or another worker\'s, forced, to
   assert.equal(await outcome(leaseSetup([goMark()]), merge(), undefined, LG), 'allow', 'the same go once origin/main is back');
   assert.equal(await outcome(leaseSetup([goMark()]), lease(), undefined, LG), 'queued', 'a go carries no lease push');
 });
+// #717 item 1: a registry entry whose `started` is missing or not a date (hand-edited) read as 0, so any old go of
+// that name carried the push. Now the go is refused, and the queued request says why.
+async function goQueued(s) {
+  const b = run([], s.env, push(merge(), undefined, LG));
+  const file = await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')));
+  const req = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
+  b.child.kill('SIGTERM');
+  await b.done;
+  return req;
+}
+test('#717: a worker whose started is missing or not a date gets no merge push on a go, and the queued request says why', async () => {
+  for (const started of [undefined, 'not a date', '', 12, '2026', 'Nov 1 2026', null]) {
+    const s = leaseSetup([goMark()]);
+    const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+    if (started === undefined) delete reg.workers[0].started;
+    else reg.workers[0].started = started;
+    writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+    const req = await goQueued(s);
+    assert.match(req.pushAsks ?? '', /started in workers\.json is not an ISO time/, JSON.stringify(started));
+    assert.ok(!recs(s).some((r) => r.proof === 'go-merge'), `no go spent: ${JSON.stringify(started)}`);
+  }
+  // The go is spent when the push is let through: a push the remote refused, run again, is queued saying so.
+  for (const [approvals, reason] of [[[goMark(), spent], /the go go-1a2b3c4d was spent on an earlier merge push: ask the master for a new --go/], [[], /no go from the master since you started/]]) {
+    assert.match((await goQueued(leaseSetup(approvals))).pushAsks ?? '', reason);
+  }
+});
 
 
 // Owner 2026-11-25: a worker's own push must not wait on the owner. Two pushes of a worker's own branch, with their

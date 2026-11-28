@@ -3594,6 +3594,7 @@ test('--go records a go for the worker at the reviewed head; only in the master,
   const res = run(s, ['--go', 'refund', head.slice(0, 10)]);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`^go recorded for refund at ${head.slice(0, 12)} \\(go-[0-9a-f]{8}\\)`));
+  assert.match(res.stdout, /a push the remote refuses needs a new --go/, '#717: the go is spent when the push is let through');
   const [g] = a.records();
   assert.equal(g.kind, 'go');
   assert.equal(g.head, head);

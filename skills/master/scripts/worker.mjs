@@ -1002,7 +1002,7 @@ function go(name, [rev, ...more]) {
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
   process.exit(0);
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that

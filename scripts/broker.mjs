@@ -284,7 +284,7 @@ function ownLease(input, worker, re, merge = false, why = {}) {
 // (what stops a stale main being overwritten). Owner 2026-11-27: no nonce, no hour, no tree match against the
 // reviewed head.
 const MERGE = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin (?<b>(?!-)[\w./-]+):main(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
-async function goPush(input, worker, D) {
+async function goPush(input, worker, D, why = {}) {
   const branch = ownLease(input, worker, MERGE, true);
   if (!branch) return false;
   try {
@@ -294,9 +294,14 @@ async function goPush(input, worker, D) {
       const recs = lib.entries(join(D, lib.APPROVALS_FILE)).filter((r) => r?.worker === worker.name);
       // Only a go recorded since this worker started: a name is used again after --end, and an old unspent go
       // (its merge landed another way) must not carry a new worker's push.
-      const since = Date.parse(worker.started) || 0;
+      // #717: a `started` missing or not the ISO time worker.mjs writes (a hand-edited entry; Date.parse reads '2026' as
+      // a date) refuses, never reads as 0, the dawn of time.
+      const since = /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(worker.started ?? '') ? Date.parse(worker.started) : NaN;
+      if (!Number.isFinite(since)) return (why.text = 'your started in workers.json is not an ISO time, so no go can be dated after it: ask the master, never edit workers.json'), false;
       const go = recs.findLast((r) => r.kind === lib.GO && Date.parse(r.at) >= since);
-      if (!go || typeof go.id !== 'string' || recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return false;
+      if (!go || typeof go.id !== 'string') return (why.text = 'no go from the master since you started: ask the master for --go'), false;
+      // #717: the go is spent when the push is let through, so a push the remote refused needs a new --go.
+      if (recs.some((r) => r.carried === go.id && r.proof === 'go-merge')) return (why.text = `the go ${go.id} was spent on an earlier merge push: ask the master for a new --go`), false;
       if (spawnSync('git', ['-C', worker.worktree, 'merge-base', '--is-ancestor', 'refs/remotes/origin/main', `refs/heads/${branch}`], { stdio: 'ignore', timeout: 5000 }).status !== 0) return false;
       lib.record(D, {
         at: new Date().toISOString(), worker: worker.name, id: `${Date.now()}-${process.pid}`, kind: 'request', what: lib.requestLine({ tool: input.tool_name, input: input.tool_input }),
@@ -337,7 +342,7 @@ async function serve(input, worker, D) {
     answer('allow');
   }
   // #573, #625: the merge push of the worker's own branch to main, on the master's recorded go.
-  if (await goPush(input, worker, D)) answer('allow');
+  if (await goPush(input, worker, D, why)) answer('allow');
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);
