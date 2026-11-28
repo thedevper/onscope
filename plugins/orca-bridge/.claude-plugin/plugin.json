@@ -1,6 +1,6 @@
 {
   "name": "orca-bridge",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Optional bridge from onscope to the Orca desktop app: opens the onscope master in a tab of Orca's project for the master folder (and restarts it there on the same conversation), with Orca's agent variables taken out so only the owner's press decides a permission request, and a read-only Orca sidebar panel that shows what the master pane shows. Without it onscope runs as before.",
   "author": {
     "name": "thedevper"
