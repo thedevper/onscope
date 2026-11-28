@@ -126,23 +126,70 @@ async function gone(pid) {
   return !alive(pid);
 }
 
-test('off by default: run refuses and never calls agy; on and off are per repo; only "true" is on', () => {
+test('on by install: a fresh repo runs; off opts this clone out, on clears it; any value git does not read as true is off', () => {
   const dir = repo();
+  const status = (d) => run(d, 'success', ['status']).out;
+  assert.deepEqual(status(dir), { on: true });
+  assert.equal(run(dir, 'success', ['run', 'HEAD']).code, 0); // nothing set: agy runs
+  assert.equal(run(dir, 'success', ['off']).code, 0);
+  assert.equal(spawnSync('git', ['config', '--local', '--get', 'onscope.geminiReview'], { cwd: dir, encoding: 'utf8' }).stdout, 'false\n');
   const r = run(dir, 'success', ['run', 'HEAD']);
   assert.equal(r.code, 3);
   assert.match(r.out.why, /off for this repo/);
   assert.equal(r.called, null);
-  for (const v of ['yes', 'false', '1']) {
+  for (const v of ['false', 'no', 'off', '0', 'yes2', '']) {
     git(dir, 'config', '--local', 'onscope.geminiReview', v);
     assert.equal(run(dir, 'success', ['run', 'HEAD']).code, 3, v);
+    assert.deepEqual(status(dir), { on: false }, v);
   }
+  for (const v of ['true', 'yes', '1']) {
+    git(dir, 'config', '--local', 'onscope.geminiReview', v);
+    assert.deepEqual(status(dir), { on: true }, v);
+  }
+  git(dir, 'config', '--local', '--add', 'onscope.geminiReview', 'yes'); // two values: git reads the last
+  assert.equal(run(dir, 'success', ['off']).code, 0); // off replaces every value
+  assert.deepEqual(status(dir), { on: false });
+  git(dir, 'config', '--local', '--add', 'onscope.geminiReview', 'false');
   on(dir);
-  assert.deepEqual(JSON.parse(spawnSync(process.execPath, [SCRIPT, 'status'], { cwd: dir, encoding: 'utf8' }).stdout), { on: true });
+  assert.equal(spawnSync('git', ['config', '--local', '--get', 'onscope.geminiReview'], { cwd: dir }).status, 1); // on removes every value
+  on(dir); // on where nothing is set is no error
   const other = repo();
-  assert.equal(run(other, 'success', ['status']).out.on, false);
-  assert.equal(run(other, 'success', ['off']).code, 0); // off where it was never on is no error
-  spawnSync(process.execPath, [SCRIPT, 'off'], { cwd: dir });
-  assert.equal(run(dir, 'success', ['run', 'HEAD']).code, 3);
+  assert.equal(run(dir, 'success', ['off']).code, 0);
+  assert.equal(status(other).on, true); // off is per clone
+});
+
+test('an opt-out in any git config scope holds: an include.path file, the worktree config, a global value; a failed off says so', () => {
+  const home = mkdtempSync(join(root, 'home-'));
+  const st = (d, env = {}) => run(d, 'success', ['status'], { env }).out;
+  const inc = repo();
+  writeFileSync(join(inc, 'extra.gitconfig'), '[onscope]\n\tgeminiReview = false\n');
+  git(inc, 'config', '--local', 'include.path', join(inc, 'extra.gitconfig'));
+  assert.deepEqual(st(inc), { on: false });
+  assert.equal(run(inc, 'success', ['run', 'HEAD']).code, 3);
+
+  const wt = repo();
+  git(wt, 'config', '--local', 'extensions.worktreeConfig', 'true');
+  git(wt, 'config', '--worktree', 'onscope.geminiReview', 'false');
+  assert.deepEqual(st(wt), { on: false });
+
+  const plain = repo();
+  git(home, 'config', '--file', join(home, '.gitconfig'), 'onscope.geminiReview', 'false');
+  assert.deepEqual(st(plain, { HOME: home }), { on: false }); // a global false is off in every repo
+  assert.deepEqual(run(plain, 'success', ['on'], { env: { HOME: home } }).out, { on: false }); // on clears only this clone
+  assert.equal(run(plain, 'success', ['run', 'HEAD'], { env: { HOME: home } }).code, 3);
+  git(plain, 'config', '--local', 'onscope.geminiReview', 'true');
+  assert.deepEqual(st(plain, { HOME: home }), { on: true }); // a local true wins over the global false
+
+  const ro = repo();
+  assert.deepEqual(run(ro, 'success', ['off']).out, { on: false });
+  on(ro);
+  chmodSync(join(ro, '.git'), 0o555);
+  try {
+    const r = run(ro, 'success', ['off']);
+    assert.equal(r.code, 1);
+    assert.match(r.out.why, /^git config failed: ./);
+    assert.deepEqual(st(ro), { on: true });
+  } finally { chmodSync(join(ro, '.git'), 0o755); }
 });
 
 test('success: findings come back as file, line and claim; agy gets the whole diff in its prompt, an empty workspace, its flags and a minimal env', () => {
@@ -684,7 +731,7 @@ test('run through a link to the script, as a plugin cache or bin folder does', (
   const link = join(root, 'linked-gemini-review.mjs');
   symlinkSync(SCRIPT, link);
   const r = run(repo(), 'success', ['status'], { script: link });
-  assert.deepEqual(r.out, { on: false });
+  assert.deepEqual(r.out, { on: true });
 });
 
 test('findAgy: an executable file in an absolute PATH folder or ~/.local/bin, never one inside the repo', () => {

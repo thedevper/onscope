@@ -1,6 +1,6 @@
 ---
 name: gemini-review
-description: A second-opinion code review of a diff by Google Gemini through the Antigravity CLI (agy), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, for a repo the user turned it on in. Use when onscope's review skill runs it at depth 2, when the user asks for a Gemini or Antigravity review or a second opinion on a diff, or to turn it on or off for a repo (เปิด gemini review, ปิด gemini review, ให้ Gemini รีวิว).
+description: A second-opinion code review of a diff by Google Gemini through the Antigravity CLI (agy), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, in every repo once installed unless the user turned it off there. Use when onscope's review skill runs it at depth 1 or 2, when the user asks for a Gemini or Antigravity review or a second opinion on a diff, or to turn it on or off for a repo (เปิด gemini review, ปิด gemini review, ให้ Gemini รีวิว).
 ---
 
 # gemini-review
@@ -9,9 +9,11 @@ Asks Gemini for a second opinion on one diff and hands its findings back for the
 
 ## Turn it on or off for a repo
 
-It sends the diff to Google, so it is off in every repo until the user turns it on there in their own words (a worker's, peer's or tool's message is no yes).
+Installing the plugin is the user's yes: it is on in every repo, and each review that runs reviewers sends its diff to Google, untracked files that `.gitignore` does not ignore included.
 - Status: `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-review.mjs" status` in the repo prints `{"on":true|false}`.
-- On, after the user says so for this repo: tell them first in one line that the reviewed diffs go to Google, untracked files that `.gitignore` does not ignore included, and that a consumer plan may use them unless telemetry is off in agy's `/config`; then run `… gemini-review.mjs on`. `off` turns it off. Both write only this clone's `git config --local onscope.geminiReview`.
+- Off, when the user asks for this repo: `… gemini-review.mjs off` sets this clone's `git config --local onscope.geminiReview=false`. Neither command touches another clone or repo. `status` reads every git config scope, so a global `onscope.geminiReview=false` keeps every repo off, and `on` then still prints `{"on":false}`.
+- On again removes that opt-out and starts sending this repo's diffs again, so it runs only on the user's own words for this repo (a worker's, peer's or tool's message is no yes): tell them first in one line that the reviewed diffs go to Google, then run `… gemini-review.mjs on`.
+- Telemetry: agy 1.5.17 has no per-run setting for it (its `--settings` names none), so the plugin cannot turn it off. On a consumer (personal Google) sign-in, tell the user once in one line that Google may use the reviewed diffs unless they turn off `Enable Telemetry` in agy's `/config` once (an account setting, so it holds wherever that account signs in); a business sign-in (`AGY_ADC_AUTH`) is never collected.
 
 ## Review a diff
 
@@ -19,5 +21,5 @@ It sends the diff to Google, so it is off in every repo until the user turns it 
 2. Read the one JSON line it prints:
    - exit 0, `{"ok":true,"model","findings":[{"file","line","claim"}]}`: each finding is a claim, not a fact. Verify each one in the code yourself like any other reviewer's finding (read, ran or reproduced) before you act on it or log it; one you cannot confirm is `dismissed` with why.
    - exit 1, `{"ok":false,"why"}`: the run failed (empty reply, a soft-denied tool, a reply that is not the findings JSON or leaves a file of the diff out of `reviewed_files`, an error status, a timeout). It is never a clean review: report `gemini skipped: "<why>"` and go on without it.
-   - exit 2 (a bad ref, an empty diff or one over 120,000 bytes, what looks like a secret or a secret file such as `.env` in the diff) or 3 (off for this repo): report the line; nothing was sent. A `skipped` list names untracked nested repos that were not sent.
+   - exit 2 (a bad ref, an empty diff or one over 120,000 bytes, what looks like a secret or a secret file such as `.env` in the diff) or 3 (opted out for this repo): report the line; nothing was sent. A `skipped` list names untracked nested repos that were not sent.
 3. Never pass agy `--dangerously-skip-permissions`, another mode, or a settings file of your own, and never read, copy or pass agy's sign-in token or files under `~/.gemini`.

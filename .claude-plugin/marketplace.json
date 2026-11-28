@@ -66,7 +66,7 @@
     {
       "name": "gemini-review",
       "source": "./plugins/gemini-review",
-      "description": "Optional: a second-opinion code review by Google Gemini through the official Antigravity CLI (agy -p), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked, off for a repo until you turn it on there, since it sends the diff to Google. onscope runs as before without it."
+      "description": "Optional: a second-opinion code review by Google Gemini through the official Antigravity CLI (agy -p), with the diff in its prompt, every agy tool denied by agy's own rules and its empty temp workspace checked. Installing it is the yes: it is on in every repo and each review sends the diff to Google, unless you turn it off for a repo. onscope runs as before without it."
     },
     {
       "name": "rodu",

@@ -3,10 +3,12 @@
 // prompt; agy's own settings deny its every action (command, write_file, read_file, read_url, mcp), and this script checks
 // afterwards that agy's temp workspace is still empty. agy keeps its own state in ~/.gemini; a write anywhere else
 // cannot be seen from here.
-//   gemini-review.mjs status|on|off       this repo's opt-in (git config --local onscope.geminiReview), off until turned on
+//   gemini-review.mjs status|on|off       on in every repo once the plugin is installed; off opts this clone out
+//                                         (git config --local onscope.geminiReview=false), on clears that opt-out;
+//                                         the read takes every git config scope, so a global false is off everywhere
 //   gemini-review.mjs run <base> [<head>] [--model <id>] [--timeout <seconds>]
 // run sends the diff (base...head, or base against the working tree plus untracked files .gitignore does not ignore) to
-// Google, so it refuses in a repo that is not opted in. It prints one JSON line: {"ok":true,"model","findings":[{"file",
+// Google, so it refuses in a repo that is opted out. It prints one JSON line: {"ok":true,"model","findings":[{"file",
 // "line","claim"}]} (exit 0) or {"ok":false,"why"} (exit 1; 2 for an empty diff, a bad ref or a secret in the diff, 3
 // when off). A failed run is never a clean review: empty stdout (agy issues #76, #318), a soft-deny notice on stderr or
 // in the reply, a changed workspace, a non-SUCCESS status, a non-zero exit, a timeout, a reply that is not the findings
@@ -81,8 +83,12 @@ const DIFF = ['-c', 'core.quotePath=false', '-c', 'diff.mnemonicPrefix=false', '
   '-c', 'diff.dstPrefix=b/', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short',
   '--ignore-submodules=none', '--no-renames'];
 
+// Installing the plugin is the yes: on unless an opt-out is set. The read takes every scope git does (system, global,
+// local, worktree, include.path files; the last value wins), so an opt-out in any of them holds. git reads the value
+// as a boolean (false, no, off, 0 are an opt-out); a value git cannot read as one, or a failed read, counts as off,
+// never as a silent yes.
 export function optedIn(cwd) {
-  const r = git(['config', '--local', '--get', KEY], cwd);
+  const r = git(['config', '--type=bool', '--default=true', '--get', KEY], cwd);
   return r.status === 0 && r.stdout.trim() === 'true';
 }
 
@@ -390,9 +396,9 @@ async function main(argv) {
   const say = (o, code) => { console.log(JSON.stringify(o)); return code; };
   if (cmd === 'status') return say({ on: optedIn(cwd) }, 0);
   if (cmd === 'on' || cmd === 'off') {
-    const r = git(['config', '--local', ...(cmd === 'on' ? [KEY, 'true'] : ['--unset-all', KEY])], cwd);
-    if (r.status !== 0 && !(cmd === 'off' && r.status === 5)) return say({ ok: false, why: `git config failed: ${r.stderr.trim()}` }, 1);
-    return say({ on: cmd === 'on' }, 0);
+    const r = git(['config', '--local', ...(cmd === 'on' ? ['--unset-all', KEY] : ['--replace-all', KEY, 'false'])], cwd);
+    if (r.status !== 0 && !(cmd === 'on' && r.status === 5)) return say({ ok: false, why: `git config failed: ${r.stderr.trim()}` }, 1);
+    return say({ on: optedIn(cwd) }, 0); // on can stay off under a false set in another scope
   }
   if (cmd !== 'run') {
     console.error('usage: gemini-review.mjs status|on|off | run <base> [<head>] [--model <id>] [--timeout <seconds>]');
@@ -412,7 +418,7 @@ async function main(argv) {
   const top = git(['rev-parse', '--show-toplevel'], cwd);
   if (top.status !== 0) return say({ ok: false, why: `not in a git repo: ${top.stderr.trim()}` }, 2);
   const root = top.stdout.trim(); // every read from the top, so a run in a subfolder sees the whole change
-  if (!optedIn(root)) return say({ ok: false, why: 'gemini-review is off for this repo; it sends the diff to Google, so the user turns it on here first' }, 3);
+  if (!optedIn(root)) return say({ ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview); `gemini-review.mjs on` clears this clone\'s opt-out' }, 3);
   const d = diffOf(pos[0], pos[1], root);
   if (d.error) return say({ ok: false, why: d.error }, 2);
   if (!d.text.trim()) return say({ ok: false, why: 'the diff is empty' }, 2);

@@ -7,15 +7,22 @@ workspace is still empty. agy keeps its own state in `~/.gemini`, and a write an
 seen by the plugin (see below for what is enforced by whom, and what was measured). Findings come back as `file:line`
 plus a claim, for the calling session to verify. Measured with agy 1.5.17 on macOS.
 
-onscope does not depend on this plugin. When it is not installed, or is off for a repo, onscope behaves exactly as
-without it. It adds no hooks and edits none of onscope's files.
+onscope does not depend on this plugin. When it is not installed, or is turned off for a repo, onscope behaves exactly
+as without it. It adds no hooks and edits none of onscope's files.
 
 ## What is sent to Google, and when
 
-Nothing, until the user turns the plugin on for a repo. It is off in every repo by default. Saying "turn on Gemini
-review here" in a repo makes Claude run `scripts/gemini-review.mjs on`, which sets `onscope.geminiReview=true` in that
-clone's local git config (`git config --local`, never committed, shared by the clone's worktrees). `off` removes it, and
-`status` shows it.
+Installing the plugin is the yes. Once it is installed it is on in every repo, and every onscope review that runs
+reviewers (depth 1 and 2) sends its diff to Google; nothing has to be turned on per repo. To keep one repo out, say
+"turn off Gemini review here": Claude runs `scripts/gemini-review.mjs off`, which sets `onscope.geminiReview=false` in
+that clone's local git config (`git config --local`, never committed, shared by the clone's worktrees). `on` removes
+that opt-out, and `status` shows it. git reads the value as a boolean, so `no`, `off` and `0` are an opt-out too, and a
+value git cannot read as one counts as off. The check reads every scope git reads (system, global, the clone's local
+config, a worktree's own config and `include.path` files; the last value wins), so `git config --global
+onscope.geminiReview false` turns it off in every repo, and a local `true` turns one repo back on under it. `on` removes
+only the clone's own opt-out, and prints `{"on":false}` while a false in another scope still holds. A new clone of a
+repo is on again until it is turned off there, and a submodule is its own repo, with its own setting. To send nothing
+anywhere, uninstall the plugin.
 
 In a repo where it is on, each review sends:
 
@@ -99,10 +106,16 @@ reads, copies or passes agy's sign-in token.
   `GOOGLE_APPLICATION_CREDENTIALS`) or a proxy set in the environment was not tried; `GOOGLE_APPLICATION_CREDENTIALS`
   and the proxy variables are not passed to agy.
 
-**Terms.** On a consumer (personal Google account) plan, Google may use prompts, code and replies to improve its
-products unless telemetry is off: turn off `Enable Telemetry` in agy's `/config`. Business sign-ins (a Google Cloud
-project, `AGY_ADC_AUTH`) are not collected, as agy's own changelog says. Read Google's terms for your plan before you
-turn the plugin on for code that is not yours to share.
+**Terms and telemetry.** On a consumer (personal Google account) plan, Google may use prompts, code and replies to
+improve its products unless telemetry is off. The plugin cannot turn it off for you: agy 1.5.17 has no per-run setting,
+flag or environment variable for it. Its `--settings` refuses any key it does not know by name, and none of the 39 keys
+it accepts is telemetry (measured: every JSON field name in the agy binary was tried; agy 1.5.19 still refuses `telemetry`, `telemetryEnabled`, `enableTelemetry` and `telemetry_enabled`); `Enable Telemetry` in agy's
+`/config` is an account setting kept by Google, beside `Marketing Emails`. So on a personal sign-in, turn off
+`Enable Telemetry` in agy's `/config` once, yourself; being an account setting, it then holds wherever that account
+signs in to agy (inferred from where agy keeps it, not measured on a second machine). Business sign-ins (a Google Cloud project, `AGY_ADC_AUTH`) are
+never collected, as agy's own changelog says, and their `/config` row shows `off (disabled)`. Read Google's terms for
+your plan before you install the plugin, since it then sends the diffs of every repo you review that you have not
+turned off.
 
 ## What to install
 
@@ -115,7 +128,7 @@ turn the plugin on for code that is not yours to share.
 
 `node scripts/gemini-review.mjs run <base> [<head>] [--model <id>] [--timeout <seconds>]`, anywhere in the repo (it reads the whole change from the top folder):
 
-1. It refuses (exit 3) when the repo is not turned on, and (exit 2) on a bad ref, a failed `git diff`, an empty diff, a
+1. It refuses (exit 3) when the repo is turned off, and (exit 2) on a bad ref, a failed `git diff`, an empty diff, a
    diff over 120,000 bytes, a diff holding a NUL byte (a binary file diffed as text, such as through a `*.bin diff`
    attribute), or what looks like a secret in it. The diff is one argument of agy's command line, and Linux takes at
    most 128 KiB in one argument, so a bigger diff is refused rather than cut; review a narrower range. Every `git diff`
@@ -155,7 +168,8 @@ starts with fixed text, never a slash, so there is nothing to expand.
 
 ## With onscope's review
 
-onscope's `review` skill runs this plugin as one more reviewer at depth 2, when it is installed and on for the repo.
+onscope's `review` skill runs this plugin as one more reviewer at depth 1 and 2 (never at depth 0), when it is
+installed and not turned off for the repo.
 Each Gemini finding is verified like any other before it is fixed, and its outcome is logged in the review log with
 check `other` and a kind that starts with `gemini:` (`gemini: off-by-one`), so a two-week trial can be judged from the
 log. A failed run is reported as skipped and never holds the review.
@@ -187,7 +201,9 @@ test calls Google. It covers:
   A mutation probe (each new regex bound, list entry and check changed one at a time) is run before each push; it
   checks these guards, not every line of the script;
 - the minimal env, how `agy` is found (another-case spelling, links into the repo, relative `PATH` folders and `HOME`
-  values, a folder named `agy`), and the opt-in.
+  values, a folder named `agy`), and on by install with the per-repo off (each value git reads as false, one it
+  cannot read, `on` clearing the opt-out, one clone's off leaving another on, an opt-out in an `include.path` file, a
+worktree's config or the global config, and an `off` that git cannot write failing with its error).
 
 ## Credits
 
