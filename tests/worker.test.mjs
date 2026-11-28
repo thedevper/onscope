@@ -1804,21 +1804,35 @@ test('--end on a background worker stops its session, waits until it is gone, th
   assert.deepEqual(workers(s), []);
 });
 
+// #734: the started worker's registered worktree, set to a path of the test's own.
+const setWorktree = (s, tree) => {
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  reg.workers[0].worktree = tree;
+  writeFileSync(s.registry, JSON.stringify(reg));
+};
+const refundTree = (s) => join(s.repo, '.claude', 'worktrees', 'refund'); // where a start makes it
+// #734: one --end against a fake ps whose body is given; the worker is started again for each, and `before` runs after
+// the start.
+const endWithPs = (s, body, before = () => {}) => {
+  const ps = join(s.home, 'fake-ps');
+  writeFileSync(ps, `#!/bin/sh\n${body}\n`);
+  chmodSync(ps, 0o755);
+  assert.equal(start(s, 'refund').code, 0);
+  before();
+  const res = run(s, ['--end', 'refund'], { ONSCOPE_PS: ps });
+  assert.equal(res.code, 0, res.stderr);
+  return res.stdout;
+};
+const heredoc = (rows) => `cat <<'EOF'\n${rows.join('\n')}\nEOF`;
+const namedPids = (out) => [...(out.split('\n').find((l) => l.startsWith('still running')) ?? '').matchAll(/pid (\d+) \(ppid \d+\) /g)].map((m) => m[1]);
+
 // #732: --end reads ps itself and names what still holds the worktree path. Claude Code's shared supervisor (claude daemon
 // run, whose --spawned-by names the cwd of the first claude --bg it served) is never named: a kill of it stopped a
 // running worker. A ps that fails is said, never read as none.
 test('--end names the processes left on the worktree path, never claude daemon run, and says when ps fails', () => {
   const s = setup();
-  const ps = join(s.home, 'fake-ps');
   // One environment, three ends: each case starts the worker again and gives ps a new body.
-  const endWith = (body) => {
-    writeFileSync(ps, `#!/bin/sh\n${body}\n`);
-    chmodSync(ps, 0o755);
-    assert.equal(start(s, 'refund').code, 0);
-    const res = run(s, ['--end', 'refund'], { ONSCOPE_PS: ps });
-    assert.equal(res.code, 0, res.stderr);
-    return res.stdout;
-  };
+  const endWith = (body) => endWithPs(s, body);
   const lines = (tree) => [
     `  201     1 /home/owner/.local/bin/claude daemon run --origin transient --spawned-by {"label":"claude --bg","cwd":"${tree}","pid":200}`,
     `  207     1 /home/owner/.local/share/claude/versions/2.1.332 daemon run --origin transient --spawned-by {"cwd":"${tree}"}`,
@@ -1857,9 +1871,7 @@ test('--end names a real leftover whose worktree path is not ASCII, read from th
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
   const tree = join(s.home, 'งาน', 'refund');
-  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
-  reg.workers[0].worktree = tree;
-  writeFileSync(s.registry, JSON.stringify(reg));
+  setWorktree(s, tree);
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', `${tree}/server.mjs`], { stdio: 'ignore' });
   try {
     await new Promise((r) => setTimeout(r, 300));
@@ -1869,6 +1881,133 @@ test('--end names a real leftover whose worktree path is not ASCII, read from th
   } finally {
     child.kill();
   }
+});
+
+// #734: the path shapes the matcher names and the look-alikes it must not. macOS ps prints a newline or tab as an octal
+// escape and another control character in caret form (^M ^L ^K ^A ^_ ^?), read from the real ps.
+test('--end leftover matcher: which commands around the worktree path are named', () => {
+  const s = setup();
+  const tree = refundTree(s);
+  const named = [
+    ['plain', `node ${tree}/server.mjs`],
+    ['\\012', `/bin/zsh -c true\\012${tree}/run.sh`],
+    ['\\011', `/bin/zsh -c cd\\011${tree} && npm start`],
+    ['quoted', `vim "${tree}/a b.txt"`],
+    ['=joined', `node --prefix=${tree}`],
+    ['^M', `node x^M${tree}/a`],
+    ['^L', `node x^L${tree}/a`],
+    ['^K', `node x^K${tree}/a`],
+    ['^A', `node x^A${tree}/a`],
+    ['^_', `node x^_${tree}/a`], // 0x1f, the last of @-_
+    ['^?', `node x^?${tree}/a`], // DEL, named by its separator ?
+    ['^[', `node x^[${tree}/a`], // escape
+    // Known limit, errs safe: a folder whose name ends in a caret and a capital reads as a caret form.
+    ['^B in a folder name', `ls /data/a^B${tree}/a`],
+    // Siblings a real worker name cannot take (names are ASCII kebab), named since the boundary after is \w-only.
+    ['space copy', `open ${tree} copy/a`],
+    ['~', `vim ${tree}~`],
+    ['+x', `ls ${tree}+x`],
+    ['@2', `ls ${tree}@2`],
+    ['non-ASCII suffix', `ls ${tree}งาน`],
+  ];
+  const notNamed = [
+    ['-old', `node ${tree}-old/server.mjs`],
+    ['.bak', `vim ${tree}.bak`],
+    ['x suffix', `ls ${tree}x/a`],
+    ['/prefix', `ls /private${tree}/a`],
+    ['file://', `open file://${tree}/index.html`],
+    ['letter before', `ls x${tree}/a`],
+    ['dot before', `ls .${tree}/a`],
+    ['dash before', `ls x-${tree}/a`],
+    // A caret before a lowercase letter or a digit is no caret form.
+    ['^a', `ls x^a${tree}/a`],
+    ['^1', `ls x^1${tree}/a`],
+    // A command holding the daemon's words is taken for it and skipped.
+    ['daemon words', `node ${tree}/w.mjs daemon run --spawned-by x`],
+  ];
+  const rows = (cases, from) => cases.map(([, cmd], i) => `  ${from + i}     1 ${cmd}`);
+  // At most 10 named rows a run: the line names 10.
+  for (const [cases, from] of [[named.slice(0, 9), 300], [named.slice(9), 400]]) {
+    const got = namedPids(endWithPs(s, heredoc(rows(cases, from))));
+    assert.deepEqual(got, cases.map((_, i) => String(from + i)), `named: ${cases.map(([n]) => n).join(', ')}`);
+  }
+  const none = endWithPs(s, heredoc(rows(notNamed, 500)));
+  assert.match(none, /\nno process names refund's worktree in its command\n/, none);
+});
+
+test('--end names a real leftover whose path follows a caret-form control character, read from the real ps', async () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = join(s.home, 'wt', 'refund');
+  setWorktree(s, tree);
+  const kids = ['\r', '\f', '\v', '\x01', '\x1f', '\x7f'].map((c) => spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', `x${c}${tree}/a`], { stdio: 'ignore' }));
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    const res = run(s, ['--end', 'refund']);
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(namedPids(res.stdout).sort(), kids.map((k) => String(k.pid)).sort(), res.stdout);
+  } finally {
+    for (const k of kids) k.kill();
+  }
+});
+
+// #734: each branch of the scan that no other --end test fails without, one test each.
+
+test('--end leftover scan leaves out its own process and its parent', () => {
+  const s = setup();
+  const tree = refundTree(s);
+  // worker.mjs (ps's parent) and the one that ran it name the path, as in an --end run from the worktree.
+  const out = endWithPs(s, `echo "$PPID 1 node worker.mjs --end refund ${tree}"\necho "${process.pid} 1 node test ${tree}"\necho "  700 1 node ${tree}/server.mjs"`);
+  assert.deepEqual(namedPids(out), ['700'], out);
+});
+
+test('--end leftover scan names 10 and counts the rest', () => {
+  const s = setup();
+  const tree = refundTree(s);
+  // 11: one past the 10 shown.
+  const out = endWithPs(s, heredoc(Array.from({ length: 11 }, (_, i) => `  ${600 + i}     1 node ${tree}/s${i}.mjs`)));
+  assert.deepEqual(namedPids(out), Array.from({ length: 10 }, (_, i) => String(600 + i)), out);
+  assert.match(out, /pid 609 \(ppid 1\) node [^;]*\/s9\.mjs and 1 more\. Stop each/, out);
+});
+
+test('--end leftover scan ends a command cut after the shown part with an ellipsis', () => {
+  const s = setup();
+  const out = endWithPs(s, `echo "  710 1 node ${refundTree(s)}/s.mjs ${'y'.repeat(500)}"`);
+  assert.match(out, /pid 710 \(ppid 1\) node [^…;]*y…\. Stop each/, out);
+});
+
+test('--end leftover scan reads whole commands from ps (-ww), not cut at the terminal width', () => {
+  const s = setup();
+  // This ps cuts at 80 characters unless given ww; the path starts past them.
+  const out = endWithPs(s, `line="  720 1 node ${'z'.repeat(80)} ${refundTree(s)}/s.mjs"\ncase "$1" in *ww*) echo "$line" ;; *) echo "$line" | cut -c1-80 ;; esac`);
+  assert.deepEqual(namedPids(out), ['720'], out);
+});
+
+test('--end leftover scan looks for nothing when the worktree path is no folder path', () => {
+  const s = setup();
+  const out = endWithPs(s, `echo "  730 1 node wt/refund/s.mjs"`, () => setWorktree(s, 'wt/refund'));
+  assert.match(out, /refund's worktree path "wt\/refund" is not a folder path, so no leftover was looked for/, out);
+  assert.deepEqual(namedPids(out), [], out);
+});
+
+test('--end leftover scan looks for nothing when the worktree path is the root folder', () => {
+  const s = setup();
+  // "/" would name every command with an absolute path; treeCheck keeps it (not under .claude/worktrees).
+  const out = endWithPs(s, `echo "  735 1 node /usr/lib/s.mjs"`, () => setWorktree(s, '/'));
+  assert.match(out, /refund's worktree path "\/" is not a folder path, so no leftover was looked for/, out);
+  assert.deepEqual(namedPids(out), [], out);
+});
+
+// #734: the listing cannot be read, but the stop ran and ended the session: it is gone, so leftovers are looked for.
+test('--end looks for leftovers when claude agents --json cannot be read but the stop itself ended the session', () => {
+  const s = setup();
+  const out = endWithPs(s, `echo "  740 1 node ${refundTree(s)}/server.mjs"`, () => {
+    s.session(process.pid, { sessionId: workers(s)[0].session, jobId: 'ab12cd34', cwd: workers(s)[0].worktree, kind: 'bg', name: 'refund', status: 'idle' });
+    writeFileSync(join(s.bin, 'agents.json'), 'Error: not json');
+  });
+  assert.match(out, /stopped refund's background session \(job ab12cd34/, out);
+  assert.deepEqual(namedPids(out), ['740'], out);
+  assert.doesNotMatch(out, /could not be shown as gone/);
 });
 
 // --end --remove-worktree (#288): the worker's registered worktree made a real git worktree of the demo repo, on its own

@@ -171,8 +171,10 @@ const DAEMON_NOTE = "claude daemon run, Claude Code's shared background supervis
 const leftoverLine = (name, tree) => {
   // An empty or root path would name every process.
   if (!/^\/[^/]/.test(tree)) return `${name}'s worktree path ${JSON.stringify(tree)} is not a folder path, so no leftover was looked for; ${DAEMON_NOTE}\n`;
-  // Before the path: a start, a separator, or ps's octal escape of a newline or tab (`\012`, `\011`) in a multi-line command.
-  const names = new RegExp(`(^|[^\\w./-]|\\\\[0-7]{3})${tree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.-])`);
+  // Before the path: a start, a separator, ps's octal escape of a newline or tab (`\012`, `\011`) in a multi-line command,
+  // or macOS ps's caret form of another control character (`^M` carriage return, `^L`, `^K`, `^A`, `^_`; #734), which a
+  // caret typed before the path takes too. Delete's `^?` (and `^[`) end in a separator already.
+  const names = new RegExp(`(^|[^\\w./-]|\\\\[0-7]{3}|\\^[@-_])${tree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^\\w.-])`);
   // ONSCOPE_PS: tests only, a stand-in for /bin/ps (as in startingPids, whose 15 s outlasts a ps slowed by load, #478).
   // A UTF-8 locale: under C, macOS ps escapes a non-ASCII path (a Thai folder) and the match never holds.
   const ps = spawnSync(process.env.ONSCOPE_PS || '/bin/ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8', timeout: 15000, maxBuffer: 16 << 20, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } });
