@@ -662,6 +662,12 @@ test('--take refuses a live owner (the master, a registered bg worker), takes fr
     noSessions();
     ended(master);
     writeFileSync(join(sessions, '0.json'), JSON.stringify({ ...master, pid: 0 })); // pid 0 is no process (kill(0) signals the group)
+    // #736: with its owner gone, a plain write's refusal names --take, the path that closes the thread; nothing is written.
+    const before = readFileSync(file, 'utf8');
+    const gone = map(['thread', 'shop-demo', 'umbrella', '--session', bg.sessionId, '--waiting', '', '--status', 'done']);
+    assert.notEqual(gone.code, 0);
+    assert.match(gone.stderr, /owned by session .*; add a --note, or start on your own thread \(map\.mjs thread shop-demo <new-name>\); nothing holds it any more \(its session ended or its workers moved on\), so run it again with --take to take the thread over and write it$/m);
+    assert.equal(readFileSync(file, 'utf8'), before);
     ok(['thread', 'shop-demo', 'umbrella', '--session', bg.sessionId, '--take', '--destination', 'the worker took it']);
     assert.match(readFileSync(file, 'utf8'), new RegExp(`^owner: ${bg.sessionId}$`, 'm'));
 

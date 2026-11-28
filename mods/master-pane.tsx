@@ -676,8 +676,12 @@ function heldThreads(list: Worker[], threads: Thread[], agentsList: Agent[]): Ma
 // #55), so: an approval always shows; another question shows when written (waiting_at) after the poll saw its thread
 // turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show.
 // A review item shows too once the poll saw its thread turn done (map.mjs lets a thread be done with one open, for the
-// owner to review later); a loose or long-done thread's review items stay hidden, so they never pile up.
-function hiddenBy(q: Question, t: Thread, doneAt: number | undefined): string | undefined {
+// owner to review later); a loose or long-done thread's review items stay hidden, so they never pile up. `live`: false for a
+// thread no worker holds whose session is gone (goneLoose: GONE_POLLS good listings in a row without it, so one failed
+// or missed listing never hides them, and no process runs it), or that has no session: its review items hide whatever its status, since a worker ended with
+// its thread still waiting or in-progress left them in รีวิวทีหลัง for good (#736); its gates still show.
+function hiddenBy(q: Question, t: Thread, doneAt: number | undefined, live = true): string | undefined {
+  if (q.review && !live) return 'review item of a thread no worker holds, its session not live'
   if (t.status !== 'done' || q.approval) return undefined
   if (doneAt === undefined) return 'done thread; the pane never saw it turn done'
   if (q.review) return undefined
@@ -700,11 +704,19 @@ const unsentOf = (q: Question, asked: Question[]) => asked.filter(x => sameSet(x
 // thread's waiting_stamps (else its waiting_at); then those in threads no worker holds (owner 2026-11-03: workers ended under the
 // old Done rule left questions the pane never showed). Answered in the thread's own session while it runs;
 // with that session closed they are shown without buttons. `loose`: such a live session's name -> its id.
-function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
+// The sessions of loose waiting threads that are gone (sessionGone: GONE_POLLS missed listings and no process runs it),
+// for openQuestions' sync hide rule. ps and lsof are read once per poll (processLive's psRead), not per thread.
+async function goneLoose($: EngineInterface, threads: Thread[]): Promise<Set<string>> {
+  const gone = new Set<string>()
+  for (const t of threads) if (t.waitingOnOwner && t.session && missedPolls(t.session) >= GONE_POLLS && (await sessionGone($, t.session))) gone.add(t.session)
+  return gone
+}
+
+function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], gone: Set<string>): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
   const holds = heldThreads(list, threads, agentsList)
   const hidden: { q: Question; why: string }[] = []
-  const shown = (t: Thread, qs: Question[], doneAt: number | undefined) => qs.filter(q => {
-    const why = hiddenBy(q, t, doneAt)
+  const shown = (t: Thread, qs: Question[], doneAt: number | undefined, live = true) => qs.filter(q => {
+    const why = hiddenBy(q, t, doneAt, live)
     if (why) hidden.push({ q, why })
     return !why
   })
@@ -718,7 +730,7 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[]): 
     if (!t.waitingOnOwner || held.has(t.id)) continue
     const agent = agentsList.find(a => t.session && a.sessionId === t.session)
     const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
-    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs, thread: t.path }), undefined)
+    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs, thread: t.path }), undefined, Boolean(agent) || (Boolean(t.session) && !gone.has(t.session)))
     if (name) found.set(name, t.session)
     questions.push(...qs)
   }
@@ -748,7 +760,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const clones = new Map(list.map(w => [`${w.session} ${w.name}`, w.worktree]))
   const [cards, live, threads, ownerDecisions] = await Promise.all([readCards($, D, clones, now), readAgents($, now), listThreads($).catch(() => [] as Thread[]), readDecisions($, D)])
   const threadOf = (w: Worker) => threads.find(t => w.thread && t.id === w.thread)
-  const { questions, loose: nextLoose } = openQuestions(list, threads, live.list)
+  const { questions, loose: nextLoose } = openQuestions(list, threads, live.list, await goneLoose($, threads))
   loose = nextLoose
   await markGone($, questions)
   await markStale($, questions, now)
@@ -2276,7 +2288,7 @@ async function forwardReply($: EngineInterface, e: PromptSubmitInput, next: Next
 // none of them and the worker has an open approval. Read from the threads now: the poll's last read may predate it.
 async function approvalsAnswered($: EngineInterface, reg: Worker[], worker: string, body: string): Promise<{ keys: string[]; open: boolean }> {
   const [threads, live] = await Promise.all([listThreads($).catch(() => [] as Thread[]), readAgents($, await $.clock.now())])
-  const mine = openQuestions(reg, threads, live.list).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)))
+  const mine = openQuestions(reg, threads, live.list, await goneLoose($, threads)).questions.filter(q => q.worker === worker && !answered.has(keyOf(q)))
   const named = body.includes(' →') ? mine.filter(q => body.includes(`${aboutOf(q)} →`)) : []
   return { keys: named.some(q => q.approval) ? named.map(keyOf) : [], open: !named.length && mine.some(q => q.approval) }
 }
@@ -2948,7 +2960,8 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     if (turned) await keepAnswers($)
   }
   const list = typeof reg === 'string' ? [] : reg
-  const { questions: qs, hidden } = openQuestions(list, threads, live.list)
+  const looseGone = await goneLoose($, threads)
+  const { questions: qs, hidden } = openQuestions(list, threads, live.list, looseGone)
   // A failed queue listing or registry read says nothing about requests or workers: the stalls stand.
   // Each worker's live session, resolved once for this poll: the stall and limit passes read the same one.
   const found = typeof reg !== 'string' ? await liveFound($, reg, live, now, top && (top.some(e => e.name === 'last-live.json') ? inD('last-live.json') : null)) : liveAgents(list, live.list)
@@ -3051,13 +3064,13 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   }
   // Stalls count by name only: like a row's age, the minutes shown refresh at the next redraw.
   // A closed question's session turning gone (GONE_POLLS missed, its process ended) redraws too: that is when its
-  // เปิดกลับมา shows. The ps behind it runs once per good listing, and only for such a session.
+  // เปิดกลับมา shows, and when a loose thread's review items hide (looseGone). The ps behind it runs once per good listing, and only for such a session.
   const gone = await markGone($, qs)
   const stale = await markStale($, qs, now)
   current()
   // #545: the master writing owner-decisions.md redraws too, so a decision it adds shows within a poll.
   const owned = top?.find(x => x.name === DECISIONS_FILE)
-  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
+  const sig = files.map(e => `${e.name}:${e.mtimeMs}`).sort().join('|') + `#${asking}#${unreported}#${[...stalls.keys()].join()}#${gone}#${[...looseGone].join()}#${stale}#${owned ? `${owned.mtimeMs}:${owned.size}` : ''}#${open}#${[...ownWaits.values()].map(v => v.label).join()}`
   const agentSig = JSON.stringify(live.list) + (live.error ?? '')
   if (sig !== shownQueue || agentSig !== shownAgents) {
     shownQueue = sig

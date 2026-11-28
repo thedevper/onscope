@@ -215,7 +215,12 @@ const cmds = {
       const way = `add a --note, or start on your own thread (map.mjs thread ${d} <new-name>)`;
       if (owner && owner !== me && !o.take) {
         // With no --session the caller may be the owner that left the flag out (#367): say that first.
-        if (edits.length || o.note === undefined) fail(`thread ${name} is owned by session ${owner}${me ? `; ${way}` : `, and this call has no --session: if that is your session, run it again with --session <your session id>; else ${way}`}`);
+        // #736: an owner that holds nothing any more (ended) leaves the thread to --take; the refusal names it, so the
+        // master can close a thread its gone worker left open. A live owner's refusal still does not offer it.
+        if (edits.length || o.note === undefined) {
+          const ended = me && holderOf(owner, `thread:${name}`, me) === '' ? '; nothing holds it any more (its session ended or its workers moved on), so run it again with --take to take the thread over and write it' : '';
+          fail(`thread ${name} is owned by session ${owner}${me ? `; ${way}${ended}` : `, and this call has no --session: if that is your session, run it again with --session <your session id>; else ${way}`}`);
+        }
       } else if (o.take || !owner) {
         if (o.take && !me) fail('--take needs --session');
         if (owner && owner !== me) {

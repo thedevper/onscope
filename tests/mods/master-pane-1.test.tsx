@@ -1213,6 +1213,49 @@ test('questions in a thread no worker holds are shown: handed to its session whi
   await ui.unmount()
 })
 
+// #736: a worker ended with its thread still waiting or in-progress left its [รีวิว] items in รีวิวทีหลัง for good. A
+// thread no worker holds whose session is not live hides its review items, whatever its status; its gates still show,
+// and a live session's review items still show.
+test('a review item of a thread no worker holds is hidden once its session is not live, whatever the thread status', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const gone = (id: string, status: string, line: string) => thread(id, 'old work', line).replace('session: sess-x', 'session: sess-gone').replace(/^status: .*$/m, `status: ${status}`)
+  const ran = thread('thread:core', 'push core', '[รีวิว] ใช้สีเดิมไหม [ใช้ (แนะนำ) | เปลี่ยน]').replace('session: sess-x', 'session: sess-core')
+  const agents = [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-core', name: 'core-mono', status: 'idle', state: 'idle' }]
+  const w = world(on, {
+    ...workers(list), ...threads(),
+    [`${DATA}/domains/shop-demo/threads/old.md`]: { text: gone('thread:old', 'waiting', '[รีวิว] เก็บ route เก่าไว้ไหม [เก็บไว้ (แนะนำ) | ลบทิ้ง] ;; keep the old bucket? [keep it | delete it]'), mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/older.md`]: { text: gone('thread:older', 'in-progress', '[รีวิว] ปิด issue เก่าไหม [ปิด (แนะนำ) | เปิดไว้]'), mtimeMs: NOW - 60_000 },
+    [`${DATA}/domains/shop-demo/threads/core.md`]: { text: ran, mtimeMs: NOW - 60_000 },
+  }, { idle: true, cmux: true, agents })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  // Not listed yet for GONE_POLLS polls in a row: one missed listing never hides it.
+  expect(await flat(ui)).toContain('เก็บ route เก่าไว้ไหม')
+  await missPolls(w)
+  const all = await flat(ui)
+  expect(all).not.toContain('เก็บ route เก่าไว้ไหม')
+  expect(all).not.toContain('ปิด issue เก่าไหม')
+  expect(all).toContain('thread:old ? keep the old bucket?')
+  expect(all).toMatch(/รีวิวทีหลัง 1/)
+  expect(all).toContain('core-mono รีวิวทีหลัง ใช้สีเดิมไหม')
+  await ui.unmount()
+})
+
+test('a review item of a loose thread stays while a process runs its session, though claude agents does not list it', async ($, on) => {
+  const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
+  const text = thread('thread:desk', 'desk work', '[รีวิว] เก็บ route เก่าไว้ไหม [เก็บไว้ (แนะนำ) | ลบทิ้ง]').replace('session: sess-x', 'session: sess-desk').replace(/^status: .*$/m, 'status: waiting')
+  const w = world(on, { ...workers(list), ...threads(), [`${DATA}/domains/shop-demo/threads/desk.md`]: { text, mtimeMs: NOW - 60_000 } }, { idle: true, cmux: true })
+  w.live.procs = '  4242 /usr/local/bin/claude --output-format stream-json --resume sess-desk\n'
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  await missPolls(w)
+  expect(await flat(ui)).toContain('เก็บ route เก่าไว้ไหม')
+  w.live.procs = ''
+  await missPolls(w)
+  expect(await flat(ui)).not.toContain('เก็บ route เก่าไว้ไหม')
+  await ui.unmount()
+})
+
 // A loose session (no worker) owns a thread with one open question; `line` is its waiting_on_owner.
 function looseAsking(line: string) {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
