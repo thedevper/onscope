@@ -46,7 +46,9 @@ jobs:
     # the boundary is the repo's Actions settings (approval for outside contributors' runs).
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, onscope]
-    timeout-minutes: 15
+    # 30, not 15 (#695): the one runner is the owner's Mac, so the suite slows with whatever else runs there (worker
+    # suites); a run takes 7-9 min alone and 13-16 under that load, and 15 cancelled passing suites mid-step.
+    timeout-minutes: 30
     steps:
       # A throwaway HOME, Claude config folder and TMPDIR for every later step (validate, gh, npm,
       # the tests' temp dirs), never the owner's; the job's claude never updates itself (an update

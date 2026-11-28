@@ -654,7 +654,11 @@ test('under the default push auto, a push from another repo, a quoted push word,
 const ownInput = (s, command, cwd = OWN) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: s.session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
 async function ownQueued(s, command, cwd = OWN) {
   const b = run([], s.env, ownInput(s, command, cwd));
-  const file = await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')));
+  // 20 s, kept below the broker's own 30 s wait (FAST), after which it removes the file: it comes in 0.3-0.9 s here, idle
+  // or with 24 CPU hogs, but CI under load passed the 5 s default twice (#720's first run). A broker that answers without
+  // queuing ends the wait at once, with its answer.
+  const file = await Promise.race([waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')), 20_000),
+    b.done.then((o) => { throw new Error(`the broker answered without queuing: ${o.stdout}`); })]);
   const req = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
   b.child.kill('SIGTERM');
   await b.done;

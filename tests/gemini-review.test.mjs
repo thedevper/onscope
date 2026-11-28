@@ -528,11 +528,18 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   for (const line of [`DB_PASS=${v}`, `smtp_pass: ${v}`, `MYSQL_PWD=${v}`, `AWS_CREDENTIAL=${v}`, `SECRET_KEY=${'abc123'}def4567890`]) {
     assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
   }
-  // one long line is scanned in linear time: 200 KB of shapes that would backtrack
+  // one long line is scanned in linear time: 200 KB of shapes that would backtrack. Each is timed against plain linear
+  // work over the same line (20 passes of a char-code hash, no regex, so a slower pattern cannot slow it too), measured
+  // just before it in the same run, so a busy machine slows both (#700); a pair over the bound is timed again, up to 3
+  // times, so a one-off stall passes. Idle or at load 50, every shape takes 0.1-4.6x its reference; a backtracking
+  // pattern takes far more (the sk- lookahead made unbounded: 451x).
+  const time = (f) => { const t0 = performance.now(); f(); return performance.now() - t0; };
+  const linear = (line) => { let h = 0; for (let k = 0; k < 20; k++) for (let i = 0; i < line.length; i++) h = (h * 31 + line.charCodeAt(i)) | 0; return h; };
+  linear('x'.repeat(10_000)); // warm, so the first reference is not timed cold
   for (const long of ['a='.repeat(100_000), 'a:'.repeat(100_000) + '(', `${'sk'}-`.repeat(66_000), 'x://u:'.repeat(33_000), 'password="'.repeat(20_000), `password=${'a'.repeat(200_000)}`]) {
-    const t0 = performance.now();
-    secretIn(`+++ b/c.yml\n+${long}\n`);
-    assert.ok(performance.now() - t0 < 1000, `${long.slice(0, 12)}… took ${Math.round(performance.now() - t0)} ms`);
+    let base, took;
+    for (let i = 0; i < 3 && !(took < 20 * base + 5); i++) [base, took] = [time(() => linear(long)), time(() => secretIn(`+++ b/c.yml\n+${long}\n`))];
+    assert.ok(took < 20 * base + 5, `${long.slice(0, 12)}… took ${Math.round(took)} ms, ${Math.round(took / base)}x plain linear work over it (${Math.round(base)} ms)`);
   }
   // refused by name alone, whatever they hold: compared lower case, a backup suffix taken off
   const named = {
