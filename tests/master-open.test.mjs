@@ -351,7 +351,7 @@ test('a shim with no installed onscope fails with one clear line and runs nothin
   const r = viaShim(s, 'restart.mjs', []);
   assert.equal(r.status, 1);
   assert.equal(r.stdout, '');
-  assert.match(r.stderr, /runs only worker\.mjs, map\.mjs, terminal\.mjs through this file, not restart\.mjs/);
+  assert.match(r.stderr, /runs only worker\.mjs, map\.mjs, terminal\.mjs, push-grant\.mjs through this file, not restart\.mjs/);
 });
 
 test('in the master, an older onscope folder still in the cache is refused; the shim runs the installed one', () => {

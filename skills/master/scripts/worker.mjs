@@ -83,6 +83,7 @@ import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
+import { grantsOf, openAsks } from '../../../scripts/lib/push-grant.mjs';
 import { installedRoot, writeShims } from './shim.mjs';
 import { intoMasterFailure, masterProcess } from './restart.mjs';
 import { ended, listAgents, MASTER_VAR, stateOf, stopAndWake, TAIL_BYTES, transcriptFile, userMessageIn } from '../../../scripts/lib/wake.mjs';
@@ -1088,11 +1089,14 @@ async function approve(name, [id, verdict, choice, ...more]) {
   }
   const allow = verdict === 'allow';
   const sid = allow ? recordedMaster() : quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null;
-  const others = reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]).filter((x) => x !== id);
+  // #737: an open push-grant ask (push-grant.mjs --ask) waits too, so a yes after a reply that showed one beside this id
+  // is no yes for this id.
+  const grantAsks = quiet(() => openAsks(grantsOf(D)), []);
+  const others = [...reg.flatMap((x) => [...requestsOf(x, all).map((r) => r.id), ...questionsOf(x).map(questionId)]), ...grantAsks.map((r) => r.id)].filter((x) => x !== id);
   const file = allow ? transcriptOf(sid) : null;
   const rows = file ? transcriptEntries(file) : [];
-  const owners = Object.fromEntries(reg.flatMap((x) => [...requestsOf(x, all).map((r) => [r.id, x.name]), ...questionsOf(x).map((y) => [questionId(y), x.name])]));
-  const siblings = [...requestsOf(w, all).map((r) => r.id), ...questionsOf(w).map(questionId)].filter((x) => x !== id);
+  const owners = Object.fromEntries([...reg.flatMap((x) => [...requestsOf(x, all).map((r) => [r.id, x.name]), ...questionsOf(x).map((y) => [questionId(y), x.name])]), ...grantAsks.map((r) => [r.id, r.worker])]);
+  const siblings = [...requestsOf(w, all).map((r) => r.id), ...questionsOf(w).map(questionId), ...grantAsks.filter((r) => r.worker === w.name).map((r) => r.id)].filter((x) => x !== id);
   let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
   // #371: a question the worker reworded (a new id) takes the owner's press on its old wording when its text differs

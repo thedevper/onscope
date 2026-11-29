@@ -314,6 +314,55 @@ async function goPush(input, worker, D, why = {}) {
   }
 }
 
+// #737: a push the owner granted (scripts/push-grant.mjs --grant, D/push-grants.jsonl): `git [-C <dir>] push [-q]
+// origin HEAD:<branch>` (or HEAD:refs/heads/<branch>; no force, no lease, no +, no -u, which would make <branch> the
+// upstream of the worker's own; the source is HEAD alone, since a tag as the source, v1:<branch>, makes a tag named
+// <branch> on origin, and an empty one deletes), the same cd and tail forms as the own push, run inside
+// the worker's own repo, where <branch> is exactly a name in a live grant of this worker (its name and started), never
+// main, master, HEAD, the clone's default branch or a tag there, and push.followTags is not true. A bare
+// `git push origin <branch>` asks: with push.default upstream it may go elsewhere.
+const GRANT = new RegExp(String.raw`^git(?: -C ${DIR})? push(?: (?:-q|--quiet))* origin HEAD:(?<b>(?![-+:])[\w./-]+)(?: 2>&1)?(?: \| tail -(?:n )?\d{1,4})?$`);
+async function grantPush(input, worker, D, why = {}) {
+  if (input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions' || !worker.worktree) return false;
+  try {
+    // The command first: only a push line reads the grants (every Bash request of a worker reaches here).
+    const command = String(input.tool_input?.command ?? '');
+    const p = pushOf(command, String(input.cwd ?? ''), GRANT);
+    const bare = p ? undefined : pushOf(command, String(input.cwd ?? ''));
+    if (!p && !bare) return false;
+    const lib = await import('./lib/push-grant.mjs');
+    const live = lib.liveGrants(lib.grantsOf(D), worker);
+    if (!p) {
+      if (live.some((g) => g.branches.includes(bare.branch))) why.text ||= `a granted branch passes only as git push origin HEAD:${bare.branch} from your worktree`;
+      return false;
+    }
+    if (!live.length) return false;
+    const branch = p.branch.replace(/^refs\/heads\//, '');
+    // An earlier step's reason (a merge push with no go, an own push's fix) stays: it is the one that applies.
+    const no = (text) => ((why.text ||= text), false);
+    const g = live.find((x) => x.branches.includes(branch));
+    if (!g) return no(`${branch} is in no push grant of yours (granted: ${[...new Set(live.flatMap((x) => x.branches))].join(', ')})`);
+    if (!inside(p.cwd, worker.worktree) || (p.start !== undefined && !inside(p.start, worker.worktree))) return no('a granted push runs from your worktree');
+    const run = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', timeout: 5000 });
+    const gitDir = (d) => { const r = run(d, 'rev-parse', '--absolute-git-dir'); return r.status === 0 ? real(r.stdout.trim()) : undefined; };
+    const gd = gitDir(p.cwd);
+    if (!gd || gd !== gitDir(worker.worktree)) return no(`the push runs in another repo (${p.cwd}), not your worktree's`);
+    if (run(worker.worktree, 'config', '--bool', 'push.followTags').stdout.trim() === 'true') return no('push.followTags is true, so the push sends tags too');
+    if (run(worker.worktree, 'show-ref', '--verify', '--quiet', `refs/tags/${branch}`).status !== 1) return no(`${branch} is a tag in your clone (or cannot be read)`);
+    // HEAD is the source, so it must be a branch: a HEAD file written to name refs/tags/<t> pushes a tag.
+    const own = run(worker.worktree, 'symbolic-ref', '--quiet', 'HEAD');
+    const head = own.status === 0 ? own.stdout.trim() : '';
+    if (!head.startsWith('refs/heads/')) return no('HEAD is not a branch, so a granted push cannot be told apart from a tag push');
+    const def = defaultOf(run, worker.worktree, head.slice('refs/heads/'.length));
+    if (!def) return no('the clone\'s default branch cannot be read, so a granted push cannot be told apart from it');
+    if (def === branch) return no(`${branch} is the clone's default branch`);
+    await recordAllow(input, worker, D, { by: 'owner', proof: 'push-grant', carried: g.id });
+    return true;
+  } catch {
+    return false; // a library, a git call or the record that fails: the request is queued, as any other
+  }
+}
+
 // One approvals line for an allow the broker gives itself, under the approvals lock; throws when it cannot write.
 async function recordAllow(input, worker, D, fields) {
   const lib = await import('../skills/master/scripts/lib/approve.mjs');
@@ -343,6 +392,8 @@ async function serve(input, worker, D) {
   }
   // #573, #625: the merge push of the worker's own branch to main, on the master's recorded go.
   if (await goPush(input, worker, D, why)) answer('allow');
+  // #737: a plain push to a branch the owner granted this worker.
+  if (await grantPush(input, worker, D, why)) answer('allow');
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);

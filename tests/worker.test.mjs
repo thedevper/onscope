@@ -3714,6 +3714,33 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
   assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 0);
 });
 
+// #737: an open push-grant ask (push-grant.mjs --ask) waits beside the broker's requests, so a plain yes after a reply
+// that showed both proves neither, and the worker's name alone is no yes for its request.
+test('--approve allow is refused on a plain yes after a reply that showed an open push-grant ask too', () => {
+  const s = setup();
+  const a = approvals(s);
+  writeFileSync(join(s.data, 'push-grants.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), kind: 'ask', id: 'a-0badf00d', worker: 'refund', started: '2026-11-01T10:00:00+07:00', branches: ['feat/x'] })}\n`);
+  for (const yes of ['yes', 'refund อนุมัติ']) {
+    a.say([a.reply(`refund asks to run git push (1763300000000-4242); refund a-0badf00d push grant: feat/x. อนุมัติไหม?`), a.prompt(yes)]);
+    const res = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+    assert.equal(res.code, 1, yes);
+    assert.equal(a.decision(), null, yes);
+  }
+  // The worker's own open ask is one more of its items, even when the reply showed the request alone: its name is no yes.
+  writeFileSync(threadFile(s, 'refund'), readFileSync(threadFile(s, 'refund'), 'utf8').replace(/ ;; .*$/m, ''));
+  a.say([a.reply(`refund asks to run git push (1763300000000-4242). อนุมัติไหม?`), a.prompt('refund อนุมัติ')]);
+  const own = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(own.code, 1, 'refund อนุมัติ with its own grant ask open');
+  assert.match(own.stderr, /waits on a-0badf00d too/, 'the grant ask is its one other item');
+  // The ask's id is refund's own, never "no listed worker's".
+  a.say([a.reply(`refund asks to run git push (1763300000000-4242). อนุมัติไหม?`), a.prompt('refund (a-0badf00d) อนุมัติ')]);
+  const beside = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(beside.code, 1);
+  assert.doesNotMatch(beside.stderr, /no listed worker's/, 'the grant ask is known as refund\'s');
+  a.say([a.reply(`refund asks to run git push (1763300000000-4242); refund a-0badf00d push grant: feat/x.`), a.prompt('อนุมัติ 1763300000000-4242')]);
+  assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 0, 'the yes that names the request');
+});
+
 // #425 comment: the owner's yes, then a background task's notification before the master ran --approve. The notification
 // is Claude Code's own, not a message from anyone: it does not hide the owner's yes.
 test('--approve allow takes the owner\'s yes when a task notification landed after it', () => {
