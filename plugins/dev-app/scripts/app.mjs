@@ -8,7 +8,8 @@
 // all) and nothing failed: those checks are run by hand, 3 when there is no test step or it ran no tests (nothing
 // proves the change). bugs exits 0. A wrong option exits 64.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -58,7 +59,7 @@ export function findStacks(root) {
     const tool = flutter ? 'flutter' : 'dart';
     const dirs = ['lib', 'bin', 'test', 'integration_test'].filter((d) => has(root, d));
     out.push({ stack: flutter ? 'flutter' : 'dart', steps: [
-      { step: 'format', command: dirs.length ? ['dart', 'format', '--output=none', '--set-exit-if-changed', ...dirs] : null, hint: `run dart format ${dirs.join(' ')}` },
+      { step: 'format', command: dirs.length ? ['dart', 'format', '--output=none', '--set-exit-if-changed', ...dirs] : null, hint: `run dart format ${dirs.join(' ')}`, dirs },
       { step: 'analyze', command: [tool, 'analyze'] },
       // Unit and widget tests in test/; integration_test/ needs a booted device, so it is run by hand. `dart test` exits
       // 79 and prints "No tests ran." when it found none.
@@ -88,7 +89,83 @@ export function manualStacks(root) {
   ].filter(([, on]) => on).map(([s]) => s);
 }
 
-function runStep(root, stack, { step, command, ranNone, noneCode, hint }, minutes) {
+// ---- format on changed lines only (#686): in a git repo, dart format charges only the lines changed since the merge
+// base with the default branch, so a check never pushes a reflow of lines the change did not touch. No git or no
+// default branch: the whole folders, as before. ----
+// Every git read gets the step's timeout; a read that fails throws, and the step falls back to the whole folders.
+const git = (root, minutes, ...args) => spawnSync('git', ['-c', 'core.quotePath=false', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000 });
+const gitOut = (root, minutes, ...args) => {
+  const r = git(root, minutes, ...args);
+  if (r.error || r.status !== 0) throw new Error(`git ${args[0]} failed: ${(r.error?.message ?? r.stderr).trim()}`);
+  return r.stdout;
+};
+
+export function formatBase(root, minutes = 10) {
+  const ref = ['origin/HEAD', 'origin/main', 'origin/master', 'origin/develop', 'main', 'master', 'develop'].find((r) => git(root, minutes, 'rev-parse', '--verify', '--quiet', `${r}^{commit}`).status === 0);
+  const mb = ref && git(root, minutes, 'merge-base', 'HEAD', ref);
+  return mb?.status === 0 ? mb.stdout.trim() : null;
+}
+
+// The line numbers a -U0 diff's hunks touch on one side ('+' new, '-' old). A hunk that only adds or only removes
+// (count 0) touches the lines on both sides of where it sits.
+function hunkSet(diff, side) {
+  const lines = new Set();
+  for (const m of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const [start, count] = side === '+' ? [+m[3], +(m[4] ?? 1)] : [+m[1], +(m[2] ?? 1)];
+    if (count === 0) lines.add(start).add(start + 1); else for (let i = start; i < start + count; i++) lines.add(i);
+  }
+  return lines;
+}
+
+// Each changed .dart file under dirs and its changed lines: tracked ones from the diff with the base (committed, staged
+// and unstaged), untracked ones whole. Names come -z, so a space, a quote or a diff prefix setting cannot hide a file;
+// a rename is paired (-M, both paths in the hunk diff), so a moved file is charged only on the lines it changed.
+function changedDart(root, minutes, dirs, base) {
+  const z = (...args) => gitOut(root, minutes, ...args, '-z', '--', ...dirs).split('\0').filter(Boolean);
+  const changed = new Map();
+  const st = z('diff', '--name-status', '-M', '--diff-filter=d', '--relative', base);
+  for (let i = 0; i < st.length; i++) {
+    const from = st[++i];
+    const to = /^[RC]/.test(st[i - 1]) ? st[++i] : from;
+    if (!to.endsWith('.dart')) continue;
+    const paths = from === to ? [to] : [from, to];
+    changed.set(to, hunkSet(gitOut(root, minutes, 'diff', '-U0', '-M', '--no-color', '--no-ext-diff', base, '--', ...paths), '+'));
+  }
+  for (const f of z('ls-files', '--others', '--exclude-standard')) if (f.endsWith('.dart')) changed.set(f, new Set(read(join(root, f)).split('\n').map((_, i) => i + 1)));
+  return changed;
+}
+
+// From dart format --output=json, each changed file whose formatting differs on a line the change touched, with those
+// lines ("lib/a.dart:1,2"). git diff --no-index -U0 against the formatted copy gives the current file's lines on '-'.
+// Output it cannot read throws, and the step fails with that.
+function unformattedChanged(root, json, changed) {
+  const tmp = mkdtempSync(join(tmpdir(), 'dev-app-format-'));
+  try {
+    const out = json.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l));
+    // dart format exits 0 with no JSON for a path it cannot find: a changed file it never answered for is no pass.
+    const unread = [...changed.keys()].filter((f) => !out.some((o) => o.path === f));
+    if (unread.length) throw new Error(`dart format gave no result for ${unread.join(', ')}`);
+    return out.flatMap(({ path, source }) => {
+      if (source === read(join(root, path))) return [];
+      writeFileSync(join(tmp, 'formatted.dart'), source);
+      const d = spawnSync('git', ['diff', '--no-index', '-U0', '--no-color', '--no-ext-diff', join(root, path), join(tmp, 'formatted.dart')], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+      if (d.error || d.status !== 1) throw new Error(`git diff of ${path} against its formatted copy failed: ${d.error?.message ?? d.stderr.trim()}`);
+      const hit = [...hunkSet(d.stdout, '-')].filter((n) => changed.get(path)?.has(n));
+      return hit.length ? [`${path}:${hit.join(',')}`] : [];
+    });
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+function runStep(root, stack, { step, command, ranNone, noneCode, hint, dirs }, minutes) {
+  let base = dirs && formatBase(root, minutes);
+  let changed;
+  let gitFailed;
+  if (base) try { changed = changedDart(root, minutes, dirs, base); } catch (e) { base = null; gitFailed = e.message; }
+  if (base) {
+    if (!changed.size) return { stack, step, command: `dart format (no .dart file changed since ${base.slice(0, 7)})`, status: 'passed', code: 0, seconds: 0 };
+    command = ['dart', 'format', '--output=json', ...changed.keys()];
+    hint = 'dart format could not read a changed file: fix the error in the tail, then run check again (never format whole folders)';
+  }
   const t = Date.now();
   // CI=1 makes watch-by-default runners (jest under some configs) run once.
   const r = spawnSync(command[0], command.slice(1), { cwd: root, env: { ...process.env, CI: '1' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: minutes * 60_000, shell: process.platform === 'win32' });
@@ -103,10 +180,16 @@ function runStep(root, stack, { step, command, ranNone, noneCode, hint }, minute
   else if (r.error) why = r.error.message;
   else if (r.signal) why = `killed by ${r.signal}`;
   else if (r.status !== 0 && !none) why = hint;
-  const entry = { stack, step, command: command.join(' '), status: ran && (r.status === 0 || none) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
+  let bad = [];
+  if (changed && !why) try { bad = unformattedChanged(root, r.stdout, changed); } catch (e) { why = e.message; }
+  if (bad.length) why = `format only these lines you changed (by hand or your editor's format selection), never the whole file: ${bad.join('; ')}`;
+  const entry = { stack, step, command: command.join(' '), status: ran && (r.status === 0 || none) && !(changed && why) ? 'passed' : 'failed', code: r.status, seconds: Math.round((Date.now() - t) / 100) / 10 };
   if (why) entry.why = why;
+  if (dirs && !base) entry.note = `${gitFailed ? `${gitFailed}: ` : 'no git or no default branch: '}the whole folders were checked, untouched lines too`;
   if (none || (entry.status === 'passed' && ranNone?.(`${r.stdout}\n${r.stderr}`))) entry.tests = 0;
-  if (entry.status === 'failed') entry.tail = [tail(r.stdout), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
+  // On changed lines, stdout's JSON lines are whole files' source: never in the tail, on any failure.
+  const out = changed ? (r.stdout ?? '').split('\n').filter((l) => !l.startsWith('{')).join('\n') : r.stdout;
+  if (entry.status === 'failed' && !bad.length) entry.tail = [tail(out), tail(r.stderr)].filter(Boolean).join('\n--- stderr ---\n');
   return entry;
 }
 

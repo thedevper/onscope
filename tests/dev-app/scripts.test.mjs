@@ -53,11 +53,13 @@ test('flutter: dart format as a check over the folders that exist, then flutter 
 test('flutter: an unformatted file fails the check with how to fix it; an analyzer issue fails with its tail', () => {
   const { bin } = fakes('flutter', 'dart');
   const dir = flutterApp();
-  let r = app(dir, ['check'], { FAIL_dart: 'format' }, bin);
+  // Outside any git repo, even when the temp folder sits in one: the whole folders.
+  let r = app(dir, ['check'], { FAIL_dart: 'format', GIT_CEILING_DIRECTORIES: dirname(dir) }, bin);
   assert.equal(r.code, 1);
   const format = r.json.steps.find((s) => s.step === 'format');
   assert.equal(format.status, 'failed');
   assert.equal(format.why, 'run dart format lib test');
+  assert.match(format.note, /no git or no default branch/);
   r = app(dir, ['check'], { FAIL_flutter: 'analyze' }, bin);
   assert.equal(r.code, 1);
   assert.match(r.json.steps.find((s) => s.step === 'analyze').tail, /flutter broke/);
@@ -191,4 +193,175 @@ test("formats.md matches qa-web's: the same format versions, status words and ex
   }
   const marks = (t) => [...new Set([...t.matchAll(/`(test\.fail|test\.failing|xfail|\{ todo \}|todo)`/g)].map((m) => m[1].replace(/[{} ]/g, '')))].sort();
   assert.deepEqual(marks(ours), marks(readFileSync(join(QA_WEB, 'onscope-role.md'), 'utf8')));
+});
+
+// #686: in a git repo the format step charges only the lines the change touched since the base, so a worker is never
+// pushed to reflow untouched lines. A fake dart prints, for `format --output=json <files>`, the formatted source from
+// FORMATTED (a JSON map of path to source) and the file as it is for any other path.
+// A fake dart whose format --output=json prints, per file, FORMATTED's source for it (else the file as it is), as dart
+// 3 does; DART_SKIP names a file it gives no result for; DART_EXIT prints the results, then a parse error, and exits so.
+// GIT_FAIL makes a git read whose arguments hold it fail as a blobless clone's would; every other git call is real git.
+const REAL_GIT = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+const dartJson = () => {
+  const { bin, log } = fakes('flutter');
+  writeFileSync(join(bin, 'dart'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(bin, 'log.txt'))}, 'dart ' + a.join(' ') + '\\n');
+if (a[0] === 'format' && a[1] === '--output=json') {
+  if (process.env.DART_JUNK) console.log('{not json');
+  const want = JSON.parse(process.env.FORMATTED || '{}');
+  for (const p of a.slice(2)) if (p !== process.env.DART_SKIP) console.log(JSON.stringify({ path: p, source: want[p] ?? fs.readFileSync(p, 'utf8'), selection: { offset: -1, length: -1 } }));
+  if (process.env.DART_EXIT) { console.error('lib/a.dart:1:1: Expected a declaration.'); process.exit(+process.env.DART_EXIT); }
+}
+`);
+  chmodSync(join(bin, 'dart'), 0o755);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *"$GIT_FAIL"*) [ -n "$GIT_FAIL" ] && { echo "fatal: could not fetch abc123 from promisor remote" >&2; exit 128; };; esac\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
+  return { bin, log };
+};
+// A throwaway git repo: init on a branch, commit everything as "base", then a feature branch.
+const gitRepo = (dir, branch = 'main') => {
+  const git = (...args) => { const r = spawnSync(REAL_GIT, args, { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  git('init', '-q', '-b', branch);
+  git('add', '-A');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+  git('switch', '-q', '-c', 'feat/b');
+  return git;
+};
+
+test('flutter in git: format fails only where the formatter would change lines the branch changed, untracked files too', () => {
+  const { bin, log } = dartJson();
+  const before = 'int   a( ){return 1;}\n\nint b() {\n  return 2;\n}\n';
+  const dir = flutterApp({ 'lib/a.dart': before });
+  const git = (...args) => { const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  git('init', '-q', '-b', 'main');
+  git('add', '-A');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+  git('switch', '-q', '-c', 'feat/b');
+  const tidy = (s) => s.replace('int   a( ){return 1;}', 'int a() {\n  return 1;\n}');
+  // Line 4 changed and is formatted; line 1 is untouched and is not: the check passes.
+  writeFileSync(join(dir, 'lib/a.dart'), before.replace('return 2', 'return 3'));
+  let r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/a.dart': tidy(before.replace('return 2', 'return 3')) }) }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.ok(log().includes('dart format --output=json lib/a.dart'), log().join('\n'));
+  assert.ok(!log().some((l) => l.includes('--set-exit-if-changed')), 'no whole-folder format in a git repo');
+  // A change on the unformatted line itself fails, naming that line.
+  writeFileSync(join(dir, 'lib/a.dart'), before.replace('return 1', 'return 9'));
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/a.dart': tidy(before).replace('return 1', 'return 9') }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  const step = r.json.steps.find((s) => s.step === 'format');
+  assert.equal(step.status, 'failed');
+  assert.match(step.why, /lib\/a\.dart:1\b/);
+  assert.match(step.why, /only these lines/);
+  assert.equal(step.tail, undefined, 'no file source in the report');
+  // A deleted line touches the lines on both sides of it: removing the blank line 2 next to unformatted line 1 fails.
+  writeFileSync(join(dir, 'lib/a.dart'), before.replace('\n\n', '\n'));
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/a.dart': tidy(before.replace('\n\n', '\n')) }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(r.json.steps.find((s) => s.step === 'format').why, /lib\/a\.dart:1\b/);
+  // An untracked new file counts as all changed.
+  writeFileSync(join(dir, 'lib/a.dart'), before);
+  write(dir, { 'lib/new.dart': 'int  c()=>1;\n' });
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/new.dart': 'int c() => 1;\n' }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(r.json.steps.find((s) => s.step === 'format').why, /lib\/new\.dart:1\b/);
+  // A name with a space, under a diff prefix setting that renames b/ to w/: still found.
+  const trash = spawnSync('git', ['clean', '-fq', 'lib'], { cwd: dir });
+  assert.equal(trash.status, 0);
+  git('config', 'diff.mnemonicPrefix', 'true');
+  write(dir, { 'lib/x y.dart': 'int d() {\n  return 1;\n}\n' });
+  git('add', 'lib/x y.dart');
+  git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'x y');
+  writeFileSync(join(dir, 'lib/x y.dart'), 'int  d() {\n  return 1;\n}\n');
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/x y.dart': 'int d() {\n  return 1;\n}\n' }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(r.json.steps.find((s) => s.step === 'format').why, /lib\/x y\.dart:1\b/);
+  // dart format failing on a changed file never tells the worker to format whole folders; output it cannot read fails
+  // the step, never the whole check.
+  r = app(dir, ['check'], { DART_EXIT: '65' }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  let format = r.json.steps.find((s) => s.step === 'format');
+  assert.match(format.why, /never format whole folders/);
+  assert.match(format.tail, /Expected a declaration/);
+  assert.doesNotMatch(format.tail, /"source"|return 1/, 'no file source in the tail on a parse error either');
+  r = app(dir, ['check'], { DART_JUNK: '1' }, bin);
+  assert.equal(r.code, 1, r.stderr);
+  format = r.json.steps.find((s) => s.step === 'format');
+  assert.equal(format.status, 'failed');
+  assert.match(format.why, /JSON/);
+});
+
+test('flutter in git with no default branch to compare with: the whole folders, and the step says so', () => {
+  const { bin, log } = fakes('flutter', 'dart');
+  const dir = flutterApp();
+  for (const args of [['init', '-q', '-b', 'trunk'], ['add', '-A'], ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base']]) assert.equal(spawnSync('git', args, { cwd: dir }).status, 0);
+  const r = app(dir, ['check'], {}, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.ok(log().includes('dart format --output=none --set-exit-if-changed lib test'), log().join('\n'));
+  assert.match(r.json.steps.find((s) => s.step === 'format').note, /no git or no default branch/);
+});
+
+test('flutter in git: renames, deletes, failed git reads and odd layouts are charged only on the lines changed', () => {
+  const { bin, log } = dartJson();
+  const ugly = 'int   a( ){return 1;}\n\nint b() => 2;\n';
+  const tidy = (src) => src.replace('int   a( ){return 1;}', 'int a() {\n  return 1;\n}');
+  const dir = flutterApp({ 'lib/old.dart': ugly, 'lib/gone.dart': 'int g() => 1;\n', 'lib/notes.txt': 'x\n' });
+  const git = gitRepo(dir);
+  const step = (r) => r.json.steps.find((s) => s.step === 'format');
+  const clear = () => writeFileSync(join(bin, 'log.txt'), '');
+  // Nothing changed: no dart format at all, and the step says why.
+  clear();
+  let r = app(dir, ['check'], {}, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.match(step(r).command, /no \.dart file changed since/);
+  assert.ok(!log().some((l) => l.startsWith('dart format')), log().join('\n'));
+  // A pure rename of a file with an untouched unformatted line passes; a deleted file and a changed non-Dart file are
+  // never handed to dart format.
+  git('mv', 'lib/old.dart', 'lib/new.dart');
+  git('rm', '-q', 'lib/gone.dart');
+  writeFileSync(join(dir, 'lib/notes.txt'), 'y\n');
+  clear();
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/new.dart': tidy(ugly) }) }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  assert.ok(log().includes('dart format --output=json lib/new.dart'), log().join('\n'));
+  // The formatter adds lines above a changed formatted line: the current file's line numbers are the ones compared, so
+  // line 3 (now 5 once formatted) is not charged for line 1's reflow.
+  writeFileSync(join(dir, 'lib/new.dart'), ugly.replace('=> 2', '=> 3'));
+  r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/new.dart': tidy(ugly.replace('=> 2', '=> 3')) }) }, bin);
+  assert.equal(r.code, 0, JSON.stringify(r.json));
+  // A changed file dart format gives no result for fails, naming it.
+  r = app(dir, ['check'], { DART_SKIP: 'lib/new.dart' }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(step(r).why, /gave no result for lib\/new\.dart/);
+  // A git read that fails is no pass: the whole folders are checked, and the note says why.
+  clear();
+  r = app(dir, ['check'], { GIT_FAIL: '-U0 -M' }, bin);
+  assert.ok(log().includes('dart format --output=none --set-exit-if-changed lib test'), log().join('\n'));
+  assert.match(step(r).note, /git diff failed: fatal: could not fetch/);
+  // The diff against the formatted copy failing fails the step.
+  writeFileSync(join(dir, 'lib/new.dart'), ugly.replace('return 1', 'return 9'));
+  r = app(dir, ['check'], { GIT_FAIL: '--no-index', FORMATTED: JSON.stringify({ 'lib/new.dart': tidy(ugly).replace('return 1', 'return 9') }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  assert.match(step(r).why, /formatted copy failed: fatal: could not fetch/);
+});
+
+test('flutter in git: an app in a monorepo subfolder, and a default branch found only through origin/HEAD', () => {
+  const { bin, log } = dartJson();
+  const ugly = 'int   a( ){return 1;}\n\nint b() {\n  return 2;\n}\n';
+  const top = tempDir('onscope-dev-app-mono-');
+  write(top, { 'README.md': 'mono\n' });
+  const dir = join(top, 'apps', 'tasks');
+  write(dir, { 'pubspec.yaml': FLUTTER_PUBSPEC, 'lib/a.dart': ugly, 'test/tasks_test.dart': 'void main() {}\n' });
+  const git = gitRepo(top, 'trunk');
+  // No main, master or develop: origin/HEAD names the default branch.
+  git('update-ref', 'refs/remotes/origin/trunk', 'trunk');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk');
+  writeFileSync(join(dir, 'lib/a.dart'), ugly.replace('return 1', 'return 9'));
+  const r = app(dir, ['check'], { FORMATTED: JSON.stringify({ 'lib/a.dart': ugly.replace('int   a( ){return 1;}', 'int a() {\n  return 9;\n}') }) }, bin);
+  assert.equal(r.code, 1, JSON.stringify(r.json));
+  const format = r.json.steps.find((s) => s.step === 'format');
+  assert.equal(format.note, undefined, JSON.stringify(format));
+  assert.ok(log().includes('dart format --output=json lib/a.dart'), log().join('\n'));
+  assert.match(format.why, /lib\/a\.dart:1\b/);
 });
