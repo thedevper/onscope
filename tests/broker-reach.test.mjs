@@ -55,21 +55,53 @@ function run(args, env, input) {
   child.stdin.end(input ?? '');
   return { child, done, out: () => stdout };
 }
-async function waitFor(fn, ms = 5000) {
-  const end = Date.now() + ms;
+// #735: broker `b`'s request queued in s.queue ({ file }), or its answer when it answered without queuing
+// ({ answered }). The wait ends on one of those, the broker's own end conditions, not on a race with a clock: a fixed
+// 5 s wait here lost to a loaded CI runner, where a push line costs the broker a node start and about 16 git calls,
+// measured at 4.7 s while a whole npm test ran beside it (#720 met the same wait). STUCK only catches a broker that
+// hangs before it queues (its timeoutSeconds clock starts once queued), far above any real step: 1.5 s per git call
+// still queued in about 24 s.
+const STUCK = 120_000;
+async function queuedOr(s, b) {
+  let answered;
+  b.done.then((o) => (answered = o));
+  const mine = `-${b.child.pid}.json`;
+  const end = Date.now() + STUCK;
   while (Date.now() < end) {
-    const v = fn();
-    if (v) return v;
+    const file = existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith(mine));
+    if (file) return { file };
+    if (answered) return { answered };
     await new Promise((r) => setTimeout(r, 20));
   }
-  throw new Error('timed out waiting');
+  b.child.kill('SIGTERM');
+  throw new Error(`the broker neither queued nor answered in ${STUCK / 1000} s: ${b.out()}`);
+}
+// Watch `w`'s first printed line that `match` takes. Like queuedOr, it ends on the watch's own end conditions (the line,
+// or its exit, which --for bounds), not a fixed wait that would also cover the watch's cold node start.
+async function printed(w, match) {
+  let ended;
+  w.done.then((o) => (ended = o));
+  const end = Date.now() + STUCK;
+  while (Date.now() < end) {
+    const line = w.out().split('\n').find(match);
+    if (line) return line;
+    if (ended) throw new Error(`the watch ended without the line (exit ${ended.code}): ${ended.stdout}${ended.stderr}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  w.child.kill('SIGTERM');
+  throw new Error(`the watch printed no such line in ${STUCK / 1000} s: ${w.out()}`);
+}
+async function queuedFile(s, b) {
+  const { file, answered } = await queuedOr(s, b);
+  if (!file) throw new Error(`the broker answered without queuing (exit ${answered.code}): ${answered.stdout}${answered.stderr}`);
+  return file;
 }
 const recs = (s) => readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 // Queued (the prompt the owner must answer), or answered at once: which one, then the broker is ended.
 async function outcome(s, command, mode, cwd) {
   const b = run([], s.env, push(command, mode, cwd));
-  const first = await Promise.race([b.done.then((o) => ({ answered: o })), waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json'))).then(() => ({ queued: true }))]);
-  if (first.queued) {
+  const first = await queuedOr(s, b);
+  if (first.file) {
     b.child.kill('SIGTERM');
     await b.done;
     return 'queued';
@@ -79,10 +111,11 @@ async function outcome(s, command, mode, cwd) {
 
 test('--watch prints each waiting request once, at once, with the id the master approves', async () => {
   const s = setup();
-  const w = run(['--watch', '--for', '20'], s.env);
   const b = run([], s.env, push('git push origin fix/demo'));
-  const line = await waitFor(() => w.out().split('\n').find((l) => l.startsWith('worker-1 ')), 3000);
-  const id = readdirSync(s.queue).find((f) => f.endsWith('.json')).slice(0, -5);
+  const id = (await queuedFile(s, b)).slice(0, -5);
+  // The watch starts once the request waits (its first pass shows it), so its --for clock never covers the broker's own start.
+  const w = run(['--watch', '--for', '120'], s.env);
+  const line = await printed(w, (l) => l.startsWith('worker-1 '));
   assert.match(line, new RegExp(`^worker-1 ${id} request Bash: git push origin fix/demo \\(its wait ends at \\d\\d:\\d\\d, then it is denied\\)`));
   assert.match(line, new RegExp(`--approve worker-1 ${id} allow`));
   await new Promise((r) => setTimeout(r, 1500));
@@ -97,11 +130,10 @@ test('--watch prints each waiting request once, at once, with the id the master 
 // #550: --once runs under Bash run_in_background (no 30-minute cap) and wakes the master once per request.
 test('--watch --once exits after printing a new request, and a re-armed --once does not wake on it again', async () => {
   const s = setup();
-  const w = run(['--watch', '--once', '--for', '20'], s.env);
   const b = run([], s.env, push('git push origin fix/demo'));
-  const o = await w.done;
+  const id = (await queuedFile(s, b)).slice(0, -5);
+  const o = await run(['--watch', '--once', '--for', '20'], s.env).done;
   assert.equal(o.code, 0, o.stderr);
-  const id = readdirSync(s.queue).find((f) => f.endsWith('.json')).slice(0, -5);
   assert.deepEqual(o.stdout.split('\n').filter(Boolean).map((l) => l.split(' ').slice(0, 2).join(' ')), [`worker-1 ${id}`], 'the request alone, then exit');
   const again = await run(['--watch', '--once', '--for', '2'], s.env).done;
   assert.equal(again.stdout, 'onscope broker: watch stopped after 2 s; start it again to keep watching\n', 'the shown request does not wake it again');
@@ -109,11 +141,30 @@ test('--watch --once exits after printing a new request, and a re-armed --once d
   const fresh = await run(['--watch', '--once', '--fresh', '--for', '20'], s.env).done;
   assert.match(fresh.stdout, new RegExp(`^worker-1 ${id} request `), 'a new master is shown it again');
   assert.doesNotMatch(fresh.stdout, /watch stopped/, 'a --once that printed a request ends without the stop line');
-  const plain = run(['--watch', '--for', '20'], s.env);
-  assert.ok(await waitFor(() => plain.out().split('\n').find((l) => l.startsWith(`worker-1 ${id} `)), 3000), 'plain --watch shows it');
+  const plain = run(['--watch', '--for', '120'], s.env);
+  await printed(plain, (l) => l.startsWith(`worker-1 ${id} `));
   b.child.kill('SIGTERM');
   plain.child.kill('SIGTERM');
   await Promise.all([b.done, plain.done]);
+});
+
+// #403: the watch's main job is a request that comes while it runs. Request a (written by hand) is printed first, which
+// proves a pass ran; only then does the broker queue b, so a watch that reads the queue once at its start never prints b.
+test('a running --watch prints a request queued after its first pass, and the first one only once', async () => {
+  const s = setup();
+  mkdirSync(s.queue, { recursive: true, mode: 0o700 });
+  const now = Date.now();
+  const a = `${now - 60_000}-86`;
+  writeFileSync(join(s.queue, `${a}.json`), JSON.stringify({ nonce: 'f'.repeat(32), tool: 'Bash', cwd: '/x', session: 's', worker: 'worker-1', id: a, input: { command: 'npm run lint' }, created: new Date(now - 60_000).toISOString(), expires: new Date(now + 500_000).toISOString() }));
+  const w = run(['--watch', '--for', '120'], s.env);
+  await printed(w, (l) => l.startsWith(`worker-1 ${a} `));
+  const b = run([], s.env, push('git push origin fix/demo'));
+  const id = (await queuedFile(s, b)).slice(0, -5);
+  assert.match(await printed(w, (l) => l.startsWith(`worker-1 ${id} `)), / request Bash: git push origin fix\/demo /);
+  assert.deepEqual(w.out().split('\n').filter(Boolean).map((l) => l.split(' ')[1]), [a, id], 'a once, then b');
+  b.child.kill('SIGTERM');
+  w.child.kill('SIGTERM');
+  await Promise.all([b.done, w.done]);
 });
 
 // A --for that ends inside the second after a print still saves the seen ids, and a seen file that cannot be written
@@ -121,14 +172,14 @@ test('--watch --once exits after printing a new request, and a re-armed --once d
 test('--watch --once saves what it printed when --for ends first, and a seen file it cannot write is not a crash', async () => {
   const s = setup();
   const b = run([], s.env, push('git push origin fix/demo'));
-  await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json')), 3000);
+  await queuedFile(s, b);
   const o = await run(['--watch', '--once', '--for', '1'], s.env).done;
   assert.match(o.stdout, /^worker-1 \S+ request /, o.stderr);
   assert.doesNotMatch(o.stdout, /watch stopped/);
   assert.equal(JSON.parse(readFileSync(join(s.data, 'watch-seen.json'), 'utf8')).length, 1, 'the printed id is saved');
   const t = setup();
   const b2 = run([], t.env, push('git push origin fix/demo'));
-  await waitFor(() => existsSync(t.queue) && readdirSync(t.queue).some((f) => f.endsWith('.json')), 3000);
+  await queuedFile(t, b2);
   mkdirSync(join(t.data, 'watch-seen.json'));
   const bad = await run(['--watch', '--once', '--for', '20'], t.env).done;
   assert.equal(bad.code, 0, bad.stderr);
@@ -142,7 +193,7 @@ test('--watch --once saves what it printed when --for ends first, and a seen fil
 test('--watch --once with a damaged seen file still shows the request', async () => {
   const s = setup();
   const b = run([], s.env, push('git push origin fix/demo'));
-  await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json')), 3000);
+  await queuedFile(s, b);
   writeFileSync(join(s.data, 'watch-seen.json'), '{not json');
   const o = await run(['--watch', '--once', '--for', '20'], s.env).done;
   assert.match(o.stdout, /^worker-1 \S+ request /, o.stderr);
@@ -199,7 +250,7 @@ test('a request queued after a plain --watch\'s last pass is not saved as seen: 
   const a = `${now - 60_000}-84`;
   writeFileSync(join(s.queue, `${a}.json`), JSON.stringify({ ...base, id: a, input: { command: 'npm run lint' } }));
   const w = run(['--watch', '--for', '1'], s.env);
-  await waitFor(() => w.out().includes(a));
+  await printed(w, (l) => l.includes(a));
   // Hold the watch past its end, so its first pass was its last; then queue c, which it never printed.
   w.child.kill('SIGSTOP');
   await new Promise((r) => setTimeout(r, 1500));
@@ -233,12 +284,14 @@ function autoPush(s, switches = OWNER_AUTO) {
 // as the switch's (by switch), never the owner's.
 test('a line whose pushes the owner\'s confirmed switch lets run (push = auto) is allowed at once, any flag, refspec or chain, and recorded as the switch\'s, never the owner\'s', async () => {
   const s = autoPush(setup());
+  const t0 = Date.now();
   const lines = ['git push -u origin fix/demo', 'git push --force-with-lease origin fix/demo', `git -C ${WT} push origin fix/demo:main`, `cd ${WT} && git push -q origin fix/demo 2>&1 | tail -3`, 'git push', 'git add -A && git commit -qm wip && git push origin fix/demo', 'git fetch -q origin && git rebase origin/main && git push --force-with-lease origin fix/demo', `git push origin fix/demo && git -C ${OTHER} push origin fix/demo`];
   for (const c of lines) assert.equal(await outcome(s, c), 'allow', c);
   const r = recs(s);
+  const t1 = Date.now();
   assert.deepEqual(r.map((x) => [x.kind, x.decision, x.by, x.via, x.proof, x.worker, x.session]), lines.map(() => ['request', 'allow', 'switch', 'broker', 'push-auto', 'worker-1', SESSION]));
   assert.deepEqual(r.map((x) => x.what), lines.map((c) => `Bash: ${c}`));
-  assert.ok(r.every((x) => Number.isFinite(Date.parse(x.at)) && Date.now() - Date.parse(x.at) < 60_000), 'each names when');
+  assert.ok(r.every((x) => Date.parse(x.at) >= t0 && Date.parse(x.at) <= t1), 'each names when, inside this test');
 });
 test('the switch\'s own allow is no decision of the owner or the master: the worker\'s last decision stays the one before it', async () => {
   const s = autoPush(setup([yes()]));
@@ -350,7 +403,7 @@ test('no merge push without a go, on a spent go or another worker\'s, forced, to
 // that name carried the push. Now the go is refused, and the queued request says why.
 async function goQueued(s) {
   const b = run([], s.env, push(merge(), undefined, LG));
-  const file = await waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')));
+  const file = await queuedFile(s, b);
   const req = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
   b.child.kill('SIGTERM');
   await b.done;
@@ -486,8 +539,8 @@ test('on a fresh install with no push switch, a worker\'s plain and lease push o
 });
 async function ownOutcome(s, command, cwd = OWN) {
   const b = run([], s.env, JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: s.session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } }));
-  const first = await Promise.race([b.done.then((o) => ({ answered: o })), waitFor(() => existsSync(s.queue) && readdirSync(s.queue).some((f) => f.endsWith('.json'))).then(() => ({ queued: true }))]);
-  if (first.queued) {
+  const first = await queuedOr(s, b);
+  if (first.file) {
     b.child.kill('SIGTERM');
     await b.done;
     rmSync(s.queue, { recursive: true, force: true });
@@ -680,11 +733,7 @@ test('under the default push auto, a push from another repo, a quoted push word,
 const ownInput = (s, command, cwd = OWN) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: s.session, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
 async function ownQueued(s, command, cwd = OWN) {
   const b = run([], s.env, ownInput(s, command, cwd));
-  // 20 s, kept below the broker's own 30 s wait (FAST), after which it removes the file: it comes in 0.3-0.9 s here, idle
-  // or with 24 CPU hogs, but CI under load passed the 5 s default twice (#720's first run). A broker that answers without
-  // queuing ends the wait at once, with its answer.
-  const file = await Promise.race([waitFor(() => existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith('.json')), 20_000),
-    b.done.then((o) => { throw new Error(`the broker answered without queuing: ${o.stdout}`); })]);
+  const file = await queuedFile(s, b);
   const req = JSON.parse(readFileSync(join(s.queue, file), 'utf8'));
   b.child.kill('SIGTERM');
   await b.done;
@@ -696,9 +745,9 @@ test('#679: a push queued for an upstream of another name says so, with the fix;
   await withConfig('branch.fix/demo.remote', 'origin', () => withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => {
     assert.equal((await ownQueued(s, 'git push origin fix/demo')).pushAsks, 'branch fix/demo tracks origin/main (upstream of another name): run git config --unset-all branch.fix/demo.merge && git config --unset-all branch.fix/demo.remote');
     assert.match((await ownQueued(s, lease())).pushAsks ?? '', /^branch fix\/demo tracks origin\/main /, 'the lease too');
-    const w = run(['--watch', '--once', '--for', '20'], s.env);
     const b = run([], s.env, ownInput(s, 'git push origin fix/demo'));
-    const o = await w.done;
+    await queuedFile(s, b);
+    const o = await run(['--watch', '--once', '--for', '20'], s.env).done;
     b.child.kill('SIGTERM');
     await b.done;
     rmSync(s.queue, { recursive: true, force: true });
