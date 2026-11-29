@@ -32,7 +32,7 @@ export type WakeOptions = {
   // procStart, a pid now running a process started at another time (the pid given out again) is not waited for.
   pidOf?: (session: string) => Promise<number | { pid: number; procStart?: string } | undefined>
 }
-type Shell = { pid: number; command: string }
+type Shell = { pid: number; start: string; command: string }
 
 export const stateOf: (a: Listed | undefined) => string = W.stateOf
 export const wakeText: (text: string) => string = W.wakeText

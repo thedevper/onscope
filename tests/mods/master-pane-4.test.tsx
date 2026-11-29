@@ -17,7 +17,7 @@ import {
   CONFIG, DATA, NOW, CLONE, test, request, workers, thread, threads, AGENTS, world, woke, pane, START, texts, label,
   asking, sends, closedSession, missPolls, DAY, WAKE_FAILS, journal, OLD, rowOf, stallToasts, withStatus, peer, stored,
   DONE, none, eventsOf, asks, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN, IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3,
-  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine, CHECKOUT, inSet, SET,
+  eventsOfKind, peerEntry, REAL_ANSWER, iso, limitLine, CHECKOUT, inSet, SET, psLine,
 } from './helpers/master-pane-world'
 
 
@@ -45,8 +45,9 @@ test('a held approval says the worker only runs a background shell, for how long
   // The press: stopped, its background shell (left running by claude stop, under pid 1) ended, then woken with the
   // answer, as an idle one is.
   const sh = "/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'until grep -q x y; do sleep 3; done'"
-  w.live.trees = [`12 1 12 claude bg-spare --bg-spare /tmp/x.sock\n30001 12 30001 ${sh}\n30002 30001 30001 sleep 3`, `30001 1 30001 ${sh}\n30002 30001 30001 sleep 3`]
+  w.live.trees = [[psLine(12, 1, 12, 'claude bg-spare --bg-spare /tmp/x.sock'), psLine(30001, 12, 30001, sh), psLine(30002, 30001, 30001, 'sleep 3')].join('\n'), [psLine(30001, 1, 30001, sh), psLine(30002, 30001, 30001, 'sleep 3')].join('\n'), '']
   await ui.press({ key: 'stopshell-worker-3' })
+  await w.clock.advance(250) // the SIGTERM grace's first read (wake.mjs endGroups) finds the group gone
   expect(w.live.stops).toEqual(['a2'])
   expect(w.live.kills).toEqual([['-TERM', '--', '-30001']])
   expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
@@ -72,6 +73,25 @@ test('the press tells the owner when a background shell may still run after the 
   expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ไม่ push']])
   expect(w.live.kills).toEqual([])
   expect(w.toasts.some(t => /shell เบื้องหลังของ session sess-w3 อาจยังรันอยู่หลังหยุด/.test(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('the press quotes the clause that says what may still run, not the one that ended', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell') }, { agents: [AGENTS[0], SHELL_W3] })
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 2; i++) await w.clock.advance(5_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  // Two shells: 30001 ends on SIGTERM, 30003's job 30004 (a group of its own) outlives it.
+  const sh = "/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'sleep 9'"
+  const job = psLine(30004, 30003, 30004, 'sleep 311')
+  w.live.trees = [[psLine(12, 1, 12, 'claude bg-spare --bg-spare /tmp/x.sock'), psLine(30001, 12, 30001, sh), psLine(30003, 12, 30003, sh), job].join('\n'), [psLine(30001, 1, 30001, sh), psLine(30003, 1, 30003, sh), job].join('\n'), psLine(30004, 1, 30004, 'sleep 311')]
+  await ui.press({ key: 'stopshell-worker-3' })
+  await w.clock.advance(250)
+  expect(w.live.kills).toEqual([['-TERM', '--', '-30001'], ['-TERM', '--', '-30003']])
+  expect(w.toasts.find(t => /อาจยังรันอยู่หลังหยุด/.test(t))).toContain('(jobs of background shells may still run (in groups of their own, not signalled): 30003)')
   await ui.unmount()
 })
 
@@ -1058,6 +1078,14 @@ test('a limit stop whose reset cannot be read shows the stop, never wakes, raise
   let ui = await $.ui.mount(pane('terminal'))
   const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
   expect(row).toContain('⏸ หยุดที่ usage limit · อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง กด ตอบ เพื่อสั่งให้ทำต่อ')
+  // #743: the row names the fix, worker.mjs --wake alone (the master never claude stops a worker); the pane runs none.
+  expect(row).toContain('แก้: worker.mjs --wake worker-3')
+  expect(row).not.toContain('claude stop')
+  // A terminal worker (worker-2, the owner's own open session) at the same stop: no fix line, the owner answers it.
+  const terminal = (await ui.findAll({ key: 'row-worker-2' }))[0]?.text ?? ''
+  expect(terminal).toContain('usage limit')
+  expect(terminal).not.toContain('แก้:')
+  expect(w.live.stops).toEqual([])
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reply-worker-3')
   await ui.unmount()
   for (let i = 0; i < 3; i++) await w.clock.advance(60_000)
@@ -1931,4 +1959,125 @@ test('a master that goes on under another id writes poll.alive with the new id a
   w.self.id = 'sess-master-2'
   await w.clock.advance(2_000)
   expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }, { master: 'sess-master-2' }])
+})
+
+// #697: a held worker's background shell that used no CPU and wrote nothing for the stall limit is named hung on the
+// kept answer's item, with หยุด shell แล้วส่ง recommended; nothing is stopped or killed without the press.
+test('a held worker\'s background shell with no CPU and no new output for the stall limit is shown hung, never killed', { mockedBudgetMs: 6 * 60_000 }, async ($, on) => {
+  const out = '/private/tmp/claude-501/-work-demo/sess-w3/tasks/b1.output'
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell'), ...STALL_1, [out]: { text: 'waiting\n', mtimeMs: NOW - 60_000 } }, { agents: [AGENTS[0], SHELL_W3] })
+  const sh = "/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'until grep -q x y; do sleep 3; done'"
+  const tree = (cpu: string) => [psLine(12, 1, 12, 'claude bg-spare --bg-spare /tmp/x.sock'), psLine(30001, 12, 30001, sh, cpu), psLine(30002, 30001, 30001, 'sleep 3')].join('\n')
+  w.live.tree = tree('0:00.40')
+  w.live.outs = { 30001: out }
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 3; i++) await w.clock.advance(60_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/⚠ hung: ไม่มี CPU และไม่มี output ใหม่มา \d+ นาที แนะนำ หยุด shell แล้วส่ง/)
+  expect(await label(ui, 'stopshell-worker-3')).toBe('หยุด shell แล้วส่ง (แนะนำ)')
+  expect(eventsOfKind(w, 'shell.hung')).toMatchObject([{ worker: 'worker-3', pid: 12, shells: [30001] }])
+  expect(w.live.kills).toEqual([])
+  expect(w.live.stops).toEqual([])
+  // An lsof that times out leaves the look as it was: still hung, its clock not started again.
+  w.live.lsofFails = true
+  await w.clock.advance(60_000)
+  w.live.lsofFails = false
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toMatch(/⚠ hung: ไม่มี CPU และไม่มี output ใหม่มา \d+ นาที/)
+  // Its tree uses CPU again at each look: no longer hung.
+  for (let i = 1; i <= 2; i++) (w.live.tree = tree(`0:0${i}.10`)), await w.clock.advance(60_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).not.toContain('hung:')
+  expect(await label(ui, 'stopshell-worker-3')).toBe('หยุด shell แล้วส่ง')
+  expect(w.live.kills).toEqual([])
+  await ui.unmount()
+})
+
+test('a shell whose output file cannot be read is never shown hung', { mockedBudgetMs: 6 * 60_000 }, async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile('shell'), ...STALL_1 }, { agents: [AGENTS[0], SHELL_W3] })
+  const sh = "/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'sleep 900'"
+  w.live.tree = [psLine(12, 1, 12, 'claude bg-spare --bg-spare /tmp/x.sock'), psLine(30001, 12, 30001, sh)].join('\n')
+  await $.session.start(START)
+  let ui = await $.ui.mount(pane('terminal'))
+  await ui.press({ key: 'ans-worker-3-1' })
+  for (let i = 0; i < 4; i++) await w.clock.advance(60_000)
+  await ui.unmount()
+  ui = await $.ui.mount(pane('terminal'))
+  expect(await texts(ui)).toContain('shell เบื้องหลัง')
+  expect(await texts(ui)).not.toContain('hung:')
+  await ui.unmount()
+})
+
+// #742: a worker whose last tool call was cancelled by Claude Code (a connector that connected late), with no approval
+// in the queue, shows one row sign naming the fix; no chat line, no toast, nothing stopped.
+const toolUse = (id: string, at: number, name = 'Bash') => JSON.stringify({ type: 'assistant', timestamp: iso(at), message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input: { command: 'npm test' } }] } })
+const toolResult = (id: string, at: number, text: string) => JSON.stringify({ type: 'user', timestamp: iso(at), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: text, is_error: true }] } })
+const CANCEL = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."
+
+test('a worker whose last tool call was refused with no approval queued shows one row sign with the fix', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.transcript = `${toolUse('toolu_1', NOW - 120_000)}\n${toolResult('toolu_1', NOW - 119_000, 'ok')}\n${toolUse('toolu_2', NOW - 60_000)}\n${toolResult('toolu_2', NOW - 59_000, CANCEL)}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toContain('⚠ tool call ล่าสุด (Bash) ถูกยกเลิก ไม่มีคำขออนุมัติค้าง (ถ้าไม่ใช่คุณกดยกเลิก) · แก้: worker.mjs --wake worker-3 (ยังเปิดอยู่: ส่ง nudge ที่มันพิมพ์)')
+  await w.clock.advance(1_000) // the event log is written by the poll
+  // The world's one transcript is every worker's: worker-3's event is noted once.
+  expect(eventsOfKind(w, 'refused.seen').filter(e => e.worker === 'worker-3')).toMatchObject([{ session: 'sess-w3', tool: 'Bash' }])
+  expect(w.sends).toEqual([])
+  expect(w.toasts.filter(t => t.includes('worker-3'))).toEqual([])
+  expect(w.live.stops).toEqual([])
+  expect(w.live.wakes).toEqual([])
+  await ui.unmount()
+})
+
+const OLD_CANCEL = `${toolUse('toolu_2', NOW - 3 * 86_400_000)}\n${toolResult('toolu_2', NOW - 3 * 86_400_000 + 1_000, CANCEL)}\n`
+for (const [why, files, agents] of [
+  ['done', () => withStatus('checkout', 'done'), [AGENTS[0], IDLE_W3]],
+  ['parked', () => withStatus('checkout', 'parked'), [AGENTS[0], IDLE_W3]],
+  ['ended', () => ({}), [AGENTS[0], { ...IDLE_W3, status: undefined, pid: undefined }]],
+  ['unlisted', () => ({}), [AGENTS[0]]],
+] as const) {
+  test(`worker-3 ${why}: no refusal sign: its old last call stays for good`, async ($, on) => {
+    const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...files() }, { agents })
+    w.live.transcript = OLD_CANCEL
+    await $.session.start(START)
+    const ui = await $.ui.mount(pane('terminal'))
+    expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? '').not.toContain('ถูกยกเลิก')
+    await ui.unmount()
+  })
+}
+
+test('a busy worker shows no refusal sign: it is past the refused call', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], BUSY_W3] })
+  w.live.transcript = `${toolUse('toolu_2', NOW - 60_000)}\n${toolResult('toolu_2', NOW - 59_000, CANCEL)}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? '').not.toContain("ถูกยกเลิก ไม่มีคำขออนุมัติ")
+  await ui.unmount()
+})
+
+test('a refused call followed by a later call shows no refusal sign', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads() }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.transcript = `${toolUse('toolu_2', NOW - 60_000)}\n${toolResult('toolu_2', NOW - 59_000, CANCEL)}\n${toolUse('toolu_3', NOW - 30_000)}\n${toolResult('toolu_3', NOW - 29_000, 'done')}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? '').not.toContain('ถูกยกเลิก')
+  await ui.unmount()
+})
+
+test('a refused call with its approval still in the queue shows the approval, not the refusal sign', async ($, on) => {
+  const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...threads(), ...request({ session: 'sess-w3', worker: 'worker-3', cwd: '/work/shop-demo-web-workers/worker-3', input: { command: 'git push' } }) }, { agents: [AGENTS[0], IDLE_W3] })
+  w.live.transcript = `${toolUse('toolu_2', NOW - 60_000)}\n${toolResult('toolu_2', NOW - 59_000, CANCEL)}\n`
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const row = (await ui.findAll({ key: 'row-worker-3' }))[0]?.text ?? ''
+  expect(row).toContain('รออนุมัติ: Bash')
+  expect(row).not.toContain('ถูกยกเลิก')
+  await ui.unmount()
 })

@@ -13,7 +13,7 @@
 // blocked, no pid) is woken with nothing to stop. The caller holds the answer meanwhile. No node imports (proc.mjs
 // has none): the pane runs in the engine, which loads no node modules. One copy for the pane (mods/lib/wake.ts, which
 // holds the types and what each outcome means) and for the master's worker.mjs --wake.
-import { parseStarts, psStartArgv, sameStart } from './proc.mjs'
+import { parseStarts, psStartArgv, sameStart, startWords } from './proc.mjs'
 
 // The transcript of `session` run in `cwd`, under the config dir `cfg`: <cfg>/projects/<cwd with every other
 // character a dash>/<session>.jsonl; null for an id or folder that cannot be one.
@@ -130,41 +130,132 @@ export async function stopAndWake(run, claude, session, text, o = {}) {
   const r = await stopThenWake(run, claude, session, text, o, shells)
   return shells.note ? { ...r, detail: [shells.note, r.detail].filter(Boolean).join('; '), ...(shells.left ? { shellsLeft: true } : {}) } : r
 }
-const PS_TREE = ['/bin/ps', '-axo', 'pid=,ppid=,pgid=,command=']
+// Every process with its group, cumulative CPU time and start time, in UTC with the C locale as proc.mjs reads a start
+// (so a start read here compares with one read later, and with a sessions file's procStart).
+export const PS_TREE = ['/usr/bin/env', 'TZ=UTC0', 'LC_ALL=C', '/bin/ps', '-axo', 'pid=,ppid=,pgid=,time=,lstart=,command=']
 
 // A session's background shells: its child processes that lead their own process group and run Claude Code's Bash
-// wrapper (`<shell> -c source <config>/shell-snapshots/snapshot-…`, measured 2026-11-08), from
-// `ps -axo pid=,ppid=,pgid=,command=`. A helper such as caffeinate stays in the session's group; any other child (an
-// MCP server, say) is never ended here.
+// wrapper (`<shell> -c source <config>/shell-snapshots/snapshot-…`, measured 2026-11-08), from PS_TREE. A helper such
+// as caffeinate stays in the session's group; any other child (an MCP server, say) is never ended here.
 
-const psRows = (stdout) => stdout.split('\n').flatMap(line => {
-  const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s(.*)$/.exec(line)
-  return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), command: m[4] }] : []
+// ps's `time`: [[dd-]hh:]mm:ss[.cc], as seconds; NaN when it is no time.
+export const cpuSeconds = (t) => {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(String(t ?? '').trim())
+  return m ? Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3_600 + Number(m[3]) * 60 + Number(m[4]) : NaN
+}
+export const psRows = (stdout) => String(stdout ?? '').split('\n').flatMap(line => {
+  const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line)
+  return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), cpu: cpuSeconds(m[4]), start: startWords(m[5]), command: m[6] }] : []
 })
+const SNAPSHOT = / -c source \S*\/shell-snapshots\/snapshot-/
 export const shellsIn = (stdout, pid) =>
-  psRows(stdout).filter(x => x.ppid === pid && x.pgid === x.pid && x.pid > 1 && / -c source \S*\/shell-snapshots\/snapshot-/.test(x.command)).map(({ pid, command }) => ({ pid, command }))
+  psRows(stdout).filter(x => x.ppid === pid && x.pgid === x.pid && x.pid > 1 && SNAPSHOT.test(x.command)).map(({ pid, start, command }) => ({ pid, start, command }))
+
+// A claude process (a session, `claude bg-spare`, the daemon and its supervisor), by its program: `claude`, the
+// installed binary `…/claude/versions/<version>` (both seen in ps, 2026-11-29), or that script run by an interpreter
+// (`node …/claude`, an npm install). Only the program is read, never its arguments: a shell's command line holds the
+// owner's own text (`-c … cd ~/claude`).
+const CLAUDE_EXE = /(^|\/)claude$|\/claude\/versions\/[^/]+$/
+export const isClaude = (command) => {
+  const [exe = '', arg = ''] = String(command).split(/\s+/, 2)
+  return CLAUDE_EXE.test(exe) || (/(^|\/)(node|sh|bash|zsh|dash)$/.test(exe) && CLAUDE_EXE.test(arg))
+}
+// #697: ends the process groups of `groups` (each a shell as shellsIn lists it, captured before the stop), SIGTERM, then
+// SIGKILL to a group still running GRACE_MS on. A group is signalled only while it is still the one captured: its
+// leader runs with the same pid, start time and command (o.leader may ask more of it), or, the leader gone, members are
+// left in its group (a live group's id is never given to a new process). A group that holds a claude process or one of
+// o.spare's pids (the worker session itself) is refused, whatever else holds. `ended`: gone without a signal; `termed`
+// and `killed`: gone after that signal; `refused`: found, never signalled; `left`: may still run (a kill failed, or ps
+// could not tell, or no o.pause gave it the grace); `strays`: its group gone after a signal, while a job it started
+// in a group of its own (job control, `timeout`) still runs: never signalled, only named; `unchecked`: ps failed before
+// any signal.
+export const GRACE_MS = 5_000
+const GRACE_STEP_MS = 250
+export async function endGroups(run, groups, o = {}) {
+  const out = { ended: [], termed: [], killed: [], refused: [], left: [], strays: [], unchecked: false }
+  const read = async () => { const r = await run(PS_TREE, 5_000); return r?.exitCode === 0 ? psRows(r.stdout) : undefined }
+  const live = (rows, g) => (rows.some(r => r.pid === g.pid)
+    ? rows.some(r => r.pid === g.pid && r.pgid === g.pid && r.start === g.start && r.command === g.command && (o.leader?.(r) ?? true))
+    : rows.some(r => r.pgid === g.pid))
+  const safe = (rows, g) => Number.isInteger(g.pid) && g.pid > 1 && !rows.some(r => r.pgid === g.pid && (o.spare?.has(r.pid) || isClaude(r.command)))
+  if (!groups.length) return out
+  const rows = await read()
+  if (!rows) return ((out.unchecked = true), (out.left = [...groups]), out)
+  const found = groups.filter(g => live(rows, g))
+  out.ended = groups.filter(g => !found.includes(g))
+  out.refused = found.filter(g => !safe(rows, g))
+  let left = found.filter(g => safe(rows, g))
+  if (!left.length) return out
+  // Each shell's descendants outside its group, as listed before the signal: they outlive it unsignalled.
+  const outside = new Map(left.map(g => {
+    const seen = new Set([g.pid])
+    const jobs = []
+    for (let more = true; more; ) {
+      more = false
+      for (const r of rows) if (seen.has(r.ppid) && !seen.has(r.pid)) ((more = true), seen.add(r.pid), r.pgid !== g.pid && jobs.push(r))
+    }
+    return [g, jobs]
+  }))
+  const settle = (now) => {
+    for (const k of ['termed', 'killed']) {
+      const s = now ? out[k].filter(g => outside.get(g).some(j => now.some(r => r.pid === j.pid && r.start === j.start && r.command === j.command))) : []
+      out.strays.push(...s)
+      out[k] = out[k].filter(g => !s.includes(g))
+    }
+    return out
+  }
+  const signal = (sig, gs) => Promise.all(gs.map(g => run(['/bin/kill', `-${sig}`, '--', `-${g.pid}`], 5_000)))
+  await signal('TERM', left)
+  // The grace: read again each GRACE_STEP_MS until every group is gone or GRACE_MS has passed (one read without a pause).
+  let mid
+  for (let waited = 0; ; ) {
+    if (o.pause) await o.pause(GRACE_STEP_MS)
+    waited += GRACE_STEP_MS
+    mid = await read()
+    if (!o.pause || !mid || waited >= GRACE_MS || !left.some(g => live(mid, g))) break
+  }
+  if (!mid) return ((out.left = left), out)
+  out.termed = left.filter(g => !live(mid, g))
+  left = left.filter(g => live(mid, g))
+  const unsafe = left.filter(g => !safe(mid, g))
+  out.refused.push(...unsafe)
+  left = left.filter(g => !unsafe.includes(g))
+  // No pause, no grace: never SIGKILL a group that had no time to end on SIGTERM; it is left.
+  if (!o.pause) out.left = left
+  if (!left.length || !o.pause) return settle(mid)
+  await signal('KILL', left)
+  // A killed process is listed until its parent reaps it: read again for up to a second (with a pause) until gone.
+  let after
+  for (let i = 0; i < 10; i++) {
+    const r = await read()
+    if (!r) break
+    after = r
+    if (!o.pause || left.every(g => !r.some(x => x.pgid === g.pid))) break
+    await o.pause(100)
+  }
+  out.killed = after ? left.filter(g => !after.some(r => r.pgid === g.pid)) : []
+  out.left = left.filter(g => !out.killed.includes(g))
+  return settle(after ?? mid)
+}
 
 async function stopThenWake(run, claude, session, text, o, shellsEnded) {
   const { tries = 40, pause } = o
-  // After the stop: the group of each shell listed before it is ended (TERM, one group at a time, so one that ended
-  // meanwhile fails alone) while it still runs: its leader under pid 1 with the same command (not a pid reused since),
-  // or, the leader gone, members left in its group (a live group's id is never given to a new process).
-  const endShells = async (shells) => {
+  // After the stop: the group of each shell listed before it is ended (endGroups) while it is still that shell, its
+  // leader now under pid 1 (`claude stop` leaves it there, measured 2026-11-08; one still under a live parent is not
+  // the shell the stop left); never a group holding the session's own process.
+  const endShells = async (shells, sessionPid) => {
     if (!shells.length) return ''
-    const now = await run(PS_TREE, 5_000)
-    if (now?.exitCode !== 0) return ((shellsEnded.left = true), `background shells not checked after the stop: ${shells.map(x => x.pid).join(' ')}`)
-    const rows = psRows(now.stdout)
-    const left = shells.filter(x => rows.some(r => r.pid === x.pid)
-      ? rows.some(r => r.pid === x.pid && r.ppid === 1 && r.pgid === x.pid && r.command === x.command)
-      : rows.some(r => r.pgid === x.pid))
-    if (!left.length) return `background shells ended with the stop: ${shells.length}`
-    const kills = await Promise.all(left.map(x => run(['/bin/kill', '-TERM', '--', `-${x.pid}`], 5_000)))
-    // A kill that failed for a group that is gone since is no shell left: read once more.
-    const after = kills.every(k => k?.exitCode === 0) ? undefined : await run(PS_TREE, 5_000)
-    const stuck = !after ? [] : after.exitCode !== 0 ? left.filter((_, i) => kills[i]?.exitCode !== 0) : left.filter((x, i) => kills[i]?.exitCode !== 0 && psRows(after.stdout).some(r => r.pgid === x.pid))
-    if (!stuck.length) return `background shells ended after the stop: ${left.map(x => x.pid).join(' ')}`
-    shellsEnded.left = true
-    return `background shells left running (kill failed): ${stuck.map(x => x.pid).join(' ')}`
+    const r = await endGroups(run, shells, { pause, leader: x => x.ppid === 1, spare: new Set([sessionPid]) })
+    const ids = (gs) => gs.map(x => x.pid).join(' ')
+    if (r.unchecked) return ((shellsEnded.left = true), `background shells not checked after the stop: ${ids(shells)}`)
+    const notes = []
+    const gone = [...r.termed, ...r.killed]
+    if (gone.length) notes.push(`background shells ended after the stop: ${ids(gone)}${r.killed.length ? ` (SIGKILL after ${GRACE_MS / 1000} s: ${ids(r.killed)})` : ''}`)
+    if (r.refused.length) notes.push(`background shells not signalled (a claude process or the session in its group): ${ids(r.refused)}`)
+    if (r.left.length) notes.push(`background shells may still run (a kill failed, or ps could not tell after SIGTERM): ${ids(r.left)}`)
+    if (r.strays.length) notes.push(`jobs of background shells may still run (in groups of their own, not signalled): ${ids(r.strays)}`)
+    if (r.refused.length || r.left.length || r.strays.length) shellsEnded.left = true
+    return notes.join('; ') || `background shells ended with the stop: ${shells.length}`
   }
   const list = () => listAgents(run, claude)
   const failed = { outcome: 'unreached', detail: 'claude agents --json failed' }
@@ -272,7 +363,7 @@ async function stopThenWake(run, claude, session, text, o, shellsEnded) {
         if (pressed) (shellsEnded.note = 'background shells not ended: the session still ran after the stop', (shellsEnded.left = true))
         return { outcome: 'unreached', detail: 'still listed or running after claude stop' }
       }
-      if (shells) shellsEnded.note = await endShells(shells)
+      if (shells) shellsEnded.note = await endShells(shells, a.pid)
       else if (pressed) (shellsEnded.note = 'background shells not listed before the stop (ps failed)', (shellsEnded.left = true))
     }
   }

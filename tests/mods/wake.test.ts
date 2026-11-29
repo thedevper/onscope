@@ -20,9 +20,10 @@ const replay = (listings: object[][], wakes: { exitCode: number; stdout: string;
   let w = 0
   let t = 0
   const run = async (argv: string[]) => {
-    calls.push(argv[0] === '/bin/kill' ? `kill ${argv.slice(3).join(' ')}` : argv[0] === '/bin/ps' && argv[1] === '-axo' ? 'ps tree' : argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1).join(' '))
+    const tree = argv[0] === '/usr/bin/env' && argv.includes('pid=,ppid=,pgid=,time=,lstart=,command=')
+    calls.push(argv[0] === '/bin/kill' ? `kill ${argv[1]} ${argv[3]}` : tree ? 'ps tree' : argv[0] === '/bin/ps' ? `ps ${argv[2]}` : argv.slice(1).join(' '))
     if (argv[0] === '/bin/kill') return { exitCode: killExit, stdout: '', stderr: '' }
-    if (argv[0] === '/bin/ps' && argv[1] === '-axo') return t < trees.length ? ok(trees[t++]) : { exitCode: 1, stdout: '', stderr: '' }
+    if (tree) return t < trees.length ? ok(trees[t++]) : { exitCode: 1, stdout: '', stderr: '' }
     if (argv[0] === '/bin/ps') return { exitCode: 1, stdout: '', stderr: '' }
     if (argv[1] === 'agents') return ok(JSON.stringify(listings[Math.min(i++, listings.length - 1)]))
     if (argv[1] === 'stop') return ok()
@@ -97,13 +98,16 @@ test('a background session listed done with no pid and no status has ended too, 
 // only its session file said 'shell' (tests/fixtures/real/session-shell.ts). Held as busy, unless the owner presses.
 const SHELL = realShell.agents
 const MID = { ...SHELL, ...realShell.midTurn.agents }
-// `ps -axo pid=,ppid=,pgid=,command=` around the session, the shape measured on the probe (2026-11-08): each Bash task
-// leads its own group under the session; caffeinate shares the session's group. After the stop the shells sit under pid 1.
+// wake.mjs PS_TREE around the session (`ps -axo pid=,ppid=,pgid=,time=,lstart=,command=` in UTC, the shape measured on
+// the probe, 2026-11-08 and 2026-11-29): each Bash task leads its own group under the session; caffeinate shares the
+// session's group. After the stop the shells sit under pid 1.
+const AT = 'Sun Nov 29 10:00:00 2026'
+const ps = (pid: number | string, ppid: number | string, pgid: number | string, command: string, start = AT) => `${String(pid).padStart(5)} ${String(ppid).padStart(5)} ${String(pgid).padStart(5)}   0:00.02 ${start} ${command}`
 const SH = '/bin/zsh -c source /Users/owner/.claude/shell-snapshots/snapshot-zsh-1.sh && eval \'alpha 400\''
 // An MCP server in its own group is a child too, and is never ended.
 const MCP = 'node /Users/owner/mcp/server.js'
-const TREE = [`${SHELL.pid} 10018 ${SHELL.pid} claude bg-spare --bg-spare /tmp/x.sock`, `20001 ${SHELL.pid} 20001 ${SH}`, `20002 20001 20001 sleep 400`, `20003 ${SHELL.pid} 20003 ${SH}`, `20005 ${SHELL.pid} ${SHELL.pid} caffeinate -i -t 300`, `20007 ${SHELL.pid} 20007 ${MCP}`].join('\n')
-const ORPHANED = [`20001 1 20001 ${SH}`, '20002 20001 20001 sleep 400', `20003 1 20003 ${SH}`, '20005 1 20005 caffeinate -i -t 300', `20007 1 20007 ${MCP}`].join('\n')
+const TREE = [ps(SHELL.pid, 10018, SHELL.pid, 'claude bg-spare --bg-spare /tmp/x.sock'), ps(20001, SHELL.pid, 20001, SH), ps(20002, 20001, 20001, 'sleep 400'), ps(20003, SHELL.pid, 20003, SH), ps(20005, SHELL.pid, SHELL.pid, 'caffeinate -i -t 300'), ps(20007, SHELL.pid, 20007, MCP)].join('\n')
+const ORPHANED = [ps(20001, 1, 20001, SH), ps(20002, 20001, 20001, 'sleep 400'), ps(20003, 1, 20003, SH), ps(20005, 1, 20005, 'caffeinate -i -t 300'), ps(20007, 1, 20007, MCP)].join('\n')
 
 test('a session whose turn has ended with only a background shell is shellOnly from its session file; mid-turn is not', () => {
   expect(stateOf(SHELL)).toBe('busy')
@@ -128,12 +132,19 @@ test('stopAndWake: a shell-only session is held without the press; with it, stop
   const asked: number[] = []
   const status = async (pid: number) => (asked.push(pid), 'shell')
   // `claude stop` leaves each background shell running under pid 1 (measured 2026-11-08), so the press ends them after it.
-  const pressed = replay([[SHELL], [SHELL], []], [ok(`note: woke session ${SHELL.id} with its saved options (--model).\n`)], [TREE, ORPHANED])
+  const pressed = replay([[SHELL], [SHELL], []], [ok(`note: woke session ${SHELL.id} with its saved options (--model).\n`)], [TREE, ORPHANED, ''])
   expect(await stopAndWake(pressed.run, 'c', SHELL.sessionId, 'ไม่ push', { status })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20001 20003' })
+  // #697: a job 20001 started in a group of its own (job control, `timeout`) is never signalled; outliving the shell's
+  // group, it is named, and the pane is told a shell may still run.
+  const JOB = ps(20004, 20001, 20004, 'sleep 311')
+  const jobs = replay([[SHELL], [SHELL], []], [ok(`note: woke session ${SHELL.id} with its saved options (--model).\n`)], [`${TREE}\n${JOB}`, `${ORPHANED}\n${JOB}`, ps(20004, 1, 20004, 'sleep 311')])
+  expect(await stopAndWake(jobs.run, 'c', SHELL.sessionId, 'x', { status: async () => 'shell' })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20003; jobs of background shells may still run (in groups of their own, not signalled): 20001', shellsLeft: true })
+  expect(jobs.calls.filter(c => c.startsWith('kill')).some(c => c.includes('20004'))).toBe(false)
   // Listed before the second listing's fresh read, so no ps sits between that read and the stop.
   expect(pressed.calls.slice(0, 4)).toEqual(['agents --json', 'ps tree', 'agents --json', `stop ${SHELL.id}`])
   // Its groups, after the stop and before the wake; never caffeinate (the session's own group) or the pid reused since.
-  expect(pressed.calls.slice(-4)).toEqual(['ps tree', 'kill -20001', 'kill -20003', `--resume ${SHELL.sessionId} --bg ไม่ push`])
+  // SIGTERM to each group, then a read after the grace finds them gone: no SIGKILL.
+  expect(pressed.calls.slice(-5)).toEqual(['ps tree', 'kill -TERM -20001', 'kill -TERM -20003', 'ps tree', `--resume ${SHELL.sessionId} --bg ไม่ push`])
   expect(asked).toEqual([SHELL.pid, SHELL.pid])
   // Pressed, but a turn began before the stop (its file reads busy at the second listing): held, never stopped.
   let reads = 0
@@ -155,14 +166,40 @@ test('the press ends only the shells it listed before the stop, and says when on
   const gone = replay([[SHELL], [SHELL], []], woke, [TREE, ''])
   expect((await stopAndWake(gone.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended with the stop: 2')
   expect(gone.calls.some(c => c.startsWith('kill'))).toBe(false)
-  // A pid reused since by another command, or still under a live parent: left alone.
-  const reused = replay([[SHELL], [SHELL], []], woke, [TREE, `20001 1 20001 /usr/bin/other\n20003 777 20003 ${SH}`])
+  // A pid reused since by another command, by the same command started at another time, or still under a live parent:
+  // left alone (#697: a pid whose pid, start time and command are not the ones listed is never signalled).
+  const reused = replay([[SHELL], [SHELL], []], woke, [TREE, [ps(20001, 1, 20001, '/usr/bin/other'), ps(20003, 777, 20003, SH)].join('\n')])
   expect((await stopAndWake(reused.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended with the stop: 2')
   expect(reused.calls.some(c => c.startsWith('kill'))).toBe(false)
+  const restarted = replay([[SHELL], [SHELL], []], woke, [TREE, [ps(20001, 1, 20001, SH, 'Sun Nov 29 11:00:00 2026'), ps(20003, 1, 20003, SH, 'Sat Nov 28 10:00:00 2026')].join('\n')])
+  expect((await stopAndWake(restarted.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended with the stop: 2')
+  expect(restarted.calls.some(c => c.startsWith('kill'))).toBe(false)
   // A leader gone with its group's members still running (a child that ignored the hang-up): the group is ended.
-  const leaderless = replay([[SHELL], [SHELL], []], woke, [TREE, `20002 1 20001 sleep 400\n20003 1 20003 /usr/bin/other`])
+  const leaderless = replay([[SHELL], [SHELL], []], woke, [TREE, [ps(20002, 1, 20001, 'sleep 400'), ps(20003, 1, 20003, '/usr/bin/other')].join('\n'), ''])
   expect((await stopAndWake(leaderless.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended after the stop: 20001')
-  expect(leaderless.calls.filter(c => c.startsWith('kill'))).toEqual(['kill -20001'])
+  expect(leaderless.calls.filter(c => c.startsWith('kill'))).toEqual(['kill -TERM -20001'])
+  // #697: a group that ignores SIGTERM gets SIGKILL after a 5 s grace, and only the groups still the ones listed.
+  const waits: number[] = []
+  // The grace reads again each 250 ms: still there at each of its 20 reads, then gone at the read after SIGKILL.
+  const deaf = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ...Array<string>(20).fill(ORPHANED), ''])
+  expect(await stopAndWake(deaf.run, 'c', SHELL.sessionId, 'x', { status, pause: async (ms: number) => void waits.push(ms) })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20001 20003 (SIGKILL after 5 s: 20001 20003)' })
+  expect(deaf.calls.filter(c => c.startsWith('kill')).join(' ')).toBe('kill -TERM -20001 kill -TERM -20003 kill -KILL -20001 kill -KILL -20003')
+  expect(deaf.calls.filter(c => c === 'ps tree').length).toBe(1 + 1 + 20 + 1)
+  expect(waits.filter(ms => ms === 250).reduce((a, b) => a + b, 0)).toBe(5_000)
+  // Gone at the grace's first read: no SIGKILL, and no wait beyond that read.
+  const quick: number[] = []
+  const termed = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ''])
+  expect((await stopAndWake(termed.run, 'c', SHELL.sessionId, 'x', { status, pause: async (ms: number) => void quick.push(ms) })).detail).toBe('background shells ended after the stop: 20001 20003')
+  expect(quick.filter(ms => ms === 250)).toEqual([250])
+  const half = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, [ps(20003, 1, 20003, SH, 'Sun Nov 29 12:00:00 2026')].join('\n'), ''])
+  expect((await stopAndWake(half.run, 'c', SHELL.sessionId, 'x', { status })).detail).toBe('background shells ended after the stop: 20001 20003')
+  expect(half.calls.filter(c => c.startsWith('kill -KILL'))).toEqual([])
+  // A group that holds a claude process (the daemon, its supervisor, a session) or the worker session itself: never
+  // signalled, and said so.
+  const daemon = [ps(20001, 1, 20001, SH), ps(20009, 20001, 20001, '/Users/owner/.local/bin/claude daemon run'), ps(20003, 1, 20003, SH), ps(SHELL.pid, 1, 20003, 'node /made/up/session')].join('\n')
+  const guarded = replay([[SHELL], [SHELL], []], woke, [TREE, daemon])
+  expect(await stopAndWake(guarded.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells not signalled (a claude process or the session in its group): 20001 20003', shellsLeft: true })
+  expect(guarded.calls.some(c => c.startsWith('kill'))).toBe(false)
   // A kill that fails for a group gone since is no shell left (read again).
   const raced = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ''], 1)
   expect(await stopAndWake(raced.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells ended after the stop: 20001 20003' })
@@ -170,8 +207,8 @@ test('the press ends only the shells it listed before the stop, and says when on
   const stuck = replay([[SHELL], [SHELL]], woke, [TREE])
   expect(await stopAndWake(stuck.run, 'c', SHELL.sessionId, 'x', { status, tries: 2 })).toEqual({ outcome: 'unreached', detail: 'background shells not ended: the session still ran after the stop; still listed or running after claude stop', shellsLeft: true })
   // The kill fails, or ps cannot list them: still sent, and the detail says so (the pane toasts it).
-  const failed = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ORPHANED], 1)
-  expect(await stopAndWake(failed.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells left running (kill failed): 20001 20003', shellsLeft: true })
+  const failed = replay([[SHELL], [SHELL], []], woke, [TREE, ORPHANED, ORPHANED, ORPHANED], 1)
+  expect(await stopAndWake(failed.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells may still run (a kill failed, or ps could not tell after SIGTERM): 20001 20003', shellsLeft: true })
   const blind = replay([[SHELL], [SHELL], []], woke, [])
   expect(await stopAndWake(blind.run, 'c', SHELL.sessionId, 'x', { status })).toEqual({ outcome: 'sent', detail: 'background shells not listed before the stop (ps failed)', shellsLeft: true })
   // An idle session, no press: ps is never read.

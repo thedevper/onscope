@@ -40,7 +40,9 @@ import { APPROVALS_FILE, RELAY_MS, WAKE_FAILED } from '../skills/master/scripts/
 import type { Scope } from './lib/scope'
 import { setStatus } from './lib/status'
 import { closeTab, inOrca, openInOrca, switchToTab } from './lib/orca'
-import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
+import { delivered, ENVELOPE, ended, holds, mayBeShell, newerAnswer, peerBody, shellOnly, shellsIn, stateOf, stopAndWake, TAIL_BYTES, transcriptFile as transcriptIn, userMessageIn, withoutMaster } from './lib/wake'
+import { PS_TREE, psRows } from '../scripts/lib/wake.mjs'
+import { hungStep, isHung, outputsOf, refusedLast, treeCpu } from './lib/stall.mjs'
 import type { WakeOutcome } from './lib/wake'
 import { LIMIT_WAKE, limitStop } from './lib/limit'
 import type { LimitStop } from './lib/limit'
@@ -93,7 +95,7 @@ type Worker = { name: string; kind?: string; session: string | null; repo?: stri
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
-type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; ownWait?: string; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake }
+type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; ownWait?: string; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake; bg?: boolean; refused?: { at: number; tool: string } }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -772,6 +774,8 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const latest = await Promise.all(sessions.map(async ss => (await Promise.all(ss.map(s => latestOf($, D, s)))).reduce((a, b) => (b.at > a.at ? b : a), { at: 0, say: '' })))
   await loadLimitWoken($)
   const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i], now)))
+  // #742: the last tool call refused, read from the same tail as the limit stop (limitOf).
+  const refusals = list.map((w, i) => limitRead.get(agents[i]?.sessionId ?? w.session ?? w.name)?.refused)
   const rows = list.map((w, i): Row => {
     const agent = agents[i]
     const thread = threadOf(w)
@@ -806,6 +810,10 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       report: reportFor(w.name, w.session, thread),
       session: w.session,
       ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
+      // Not while it runs: a busy worker is past the refused call, its next call not in the tail yet. Only a listed live
+      // worker whose thread is still open: a done, parked, ended or unlisted one keeps its old last call for good.
+      ...(refusals[i] && agent && !ended(agent) && thread?.status !== 'done' && thread?.status !== 'parked' && !(pending && 'req' in pending) && !limits[i] && !isBusy(stateOf(agent)) ? { refused: refusals[i] } : {}),
+      bg: w.kind === 'bg',
     }
   })
   const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, scopeGlobs(w), absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
@@ -1088,6 +1096,50 @@ const keptWhy = (worker: string, s: Pick<Sent, 'held' | 'open' | 'bg'>, shell = 
 // (lib/wake.ts shellOnly), as the poll last read them. Read each good listing; the item says why it waits
 // and offers หยุด shell แล้วส่ง, which only the owner's press runs (incident 2026-11-08: held 40 minutes as busy).
 const shellHeld = new Set<string>()
+// #697: a held worker's background shells that may be hung (lib/stall.mjs). Each is looked at once a HUNG_LOOK_MS: its
+// tree's CPU (ps) and its output file (lsof fd 1, then its size and mtime). Hung once neither moved for the stall limit
+// (broker.json stallMinutes, 15 by default) for every shell of it; the kept answer's item says so and recommends หยุด
+// shell แล้วส่ง, whose kill is wake.mjs endGroups. Only a sign: nothing is stopped without the owner's press.
+const HUNG_LOOK_MS = 60_000
+const hungLooks = new Map<string, { cpu: number; out: string; since: number }>() // `${worker} ${pid} ${start}` -> its last change
+const hungLooked = new Map<string, number>() // worker -> when its shells were last looked at
+const hungOf = new Map<string, number>() // worker -> since when every shell of it is hung
+function forgetHung($: EngineInterface, worker: string) {
+  hungLooked.delete(worker)
+  for (const k of [...hungLooks.keys()]) if (k.startsWith(`${worker} `)) hungLooks.delete(k)
+  if (hungOf.delete(worker)) $.ui.invalidate('ui.render')
+}
+async function lookForHung($: EngineInterface, D: string | undefined, worker: string, pid: number, now: number) {
+  if (!D || now - (hungLooked.get(worker) ?? 0) < HUNG_LOOK_MS) return
+  hungLooked.set(worker, now)
+  const ps = await $.process.run(PS_TREE, { timeoutMs: 5_000 }).catch(() => undefined)
+  if (ps?.exitCode !== 0) return // not read: as it was, looked at again later
+  const rows = psRows(ps.stdout)
+  const shells = shellsIn(ps.stdout, pid)
+  const limitMs = await stallLimitMs($, D)
+  const keep = new Set<string>()
+  const looks: { cpu: number; out: string; since: number }[] = []
+  const lsof = shells.length ? await $.process.run(['/usr/sbin/lsof', '-a', '-p', shells.map(x => x.pid).join(','), '-d', '1', '-Fn'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
+  if (shells.length && !lsof) return // not read: as it was (a clock reset would hide a hang), looked at again later
+  const outputs = outputsOf(lsof?.stdout)
+  for (const sh of shells) {
+    const k = `${worker} ${sh.pid} ${sh.start}`
+    keep.add(k)
+    const path = outputs.get(sh.pid)
+    const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
+    const look = hungStep(hungLooks.get(k), { cpu: treeCpu(rows, sh.pid), out: st ? `${st.size} ${st.mtimeMs}` : '' }, now)
+    hungLooks.set(k, look)
+    looks.push(look)
+  }
+  for (const k of [...hungLooks.keys()]) if (k.startsWith(`${worker} `) && !keep.has(k)) hungLooks.delete(k)
+  const was = hungOf.has(worker)
+  if (looks.length && looks.every(l => isHung(l, now, limitMs))) {
+    const since = Math.max(...looks.map(l => l.since))
+    hungOf.set(worker, since)
+    if (!was) await note($, 'shell.hung', { worker, pid, shells: shells.map(x => x.pid), since: new Date(since).toISOString() })
+  } else hungOf.delete(worker)
+  if (was !== hungOf.has(worker)) $.ui.invalidate('ui.render')
+}
 // The status in a session's <config>/sessions/<pid>.json ('shell', 'busy', 'idle' …), or undefined when it cannot be read
 // or is another session's (a file left by an ended process whose pid was given out again).
 async function sessionStatus($: EngineInterface, pid: unknown, session: string | undefined): Promise<string | undefined> {
@@ -1177,7 +1229,7 @@ function bgTarget($: EngineInterface, session: string, cwd: string | undefined, 
         })
         await note($, 'wake', { session, outcome: r.outcome, detail: r.detail, ...(stopShell ? { stopShell } : {}) })
         // A shell the stop left running (kill failed, or ps could not list them) is the owner's to know: it may loop for good.
-        if (r.shellsLeft) toast($, `onscope: shell เบื้องหลังของ session ${session.slice(0, 8)} อาจยังรันอยู่หลังหยุด (${r.detail.split(';')[0]}) ดูด้วย ps แล้วหยุดเองถ้ายังอยู่`)
+        if (r.shellsLeft) toast($, `onscope: shell เบื้องหลังของ session ${session.slice(0, 8)} อาจยังรันอยู่หลังหยุด (${r.detail.split('; ').find(c => !c.startsWith('background shells ended')) ?? r.detail}) ดูด้วย ps แล้วหยุดเองถ้ายังอยู่`)
         return r.outcome
       } finally {
         waking.delete(session)
@@ -2723,7 +2775,7 @@ const LIMIT_TAIL = 65_536
 const LIMIT_GRACE_MS = 60_000
 const LIMIT_RETRY_MAX_MS = 10 * 60_000
 const LIMIT_WOKEN_KEY = 'masterPaneLimitWoken'
-const limitRead = new Map<string, { sig: string; checked: number; stop?: LimitStop }>() // session -> its transcript as last read, when, and the stop it ends on
+const limitRead = new Map<string, { sig: string; checked: number; stop?: LimitStop; refused?: { at: number; tool: string } }>() // session -> its transcript as last read, when, and the stop it ends on
 const limitWoken = new Set<string>() // `${session}\n${resetAt}`: woken for that reset (kept in the store)
 let limitLoaded = false
 const limitTried = new Map<string, { at: number; misses: number }>() // worker -> its last wake not delivered (busy, open, unreached)
@@ -2747,6 +2799,10 @@ const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, no
   const k = limitWakeOf(w, s, status)
   return k === 'manual' || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
 }
+// #743 and #742: the row names the fix (worker.mjs --wake; the master never `claude stop`s a worker). A sign only:
+// the pane never stops or wakes for it.
+const limitFix = (r: Row) => `แก้: worker.mjs --wake ${r.name}`
+const refusedLabel = (r: Row) => `⚠ tool call ล่าสุด (${r.refused?.tool ?? '?'}) ถูกยกเลิก ไม่มีคำขออนุมัติค้าง (ถ้าไม่ใช่คุณกดยกเลิก) · แก้: worker.mjs --wake ${r.name} (ยังเปิดอยู่: ส่ง nudge ที่มันพิมพ์)`
 const limitLabel = (s: LimitStop, k: LimitWake) =>
   `⏸ หยุดที่ usage limit · ${!s.resetAt ? 'อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง' : `รีเซ็ต ${clock(s.resetAt)}`}${k === 'auto' ? ' จะปลุกเองหลังรีเซ็ต' : k === 'woken' ? ' · ปลุกแล้วหลังรีเซ็ต' : k === 'manual' ? `${s.resetAt ? ' ·' : ''} กด ตอบ เพื่อสั่งให้ทำต่อ` : ''}`
 // fresh: read now, whenever it was last read (right before a wake: the owner may have resumed it since).
@@ -2765,7 +2821,9 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
   const r = await $.process.run(['/usr/bin/tail', '-c', String(LIMIT_TAIL), path], { timeoutMs: 5_000 }).catch(() => undefined)
   if (r?.exitCode !== 0) return fresh ? undefined : had?.stop // not read: as it was (none when it must be fresh), tried again later
   const stop = limitStop(r.stdout)
-  limitRead.set(id, { sig, checked: now, stop })
+  const refused = refusedLast(r.stdout)
+  limitRead.set(id, { sig, checked: now, stop, ...(refused ? { refused: { at: refused.at, tool: refused.tool } } : {}) })
+  if (refused && refused.at !== had?.refused?.at) await note($, 'refused.seen', { worker: w.name, session: session ?? null, at: new Date(refused.at).toISOString(), tool: refused.tool })
   if (stop && stop.at !== had?.stop?.at) await note($, 'limit.seen', { worker: w.name, session: session ?? null, at: new Date(stop.at).toISOString(), resetAt: stop.resetAt ? new Date(stop.resetAt).toISOString() : null, text: stop.text })
   return stop
 }
@@ -3012,6 +3070,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
   // cross-session message reaches it now).
   const keptFor = new Set([...answered].filter(([, v]) => v.queued).map(([k]) => workerOf(k)))
   for (const worker of [...shellHeld]) if (!keptFor.has(worker)) shellHeld.delete(worker)
+  for (const worker of new Set([...hungOf.keys(), ...hungLooked.keys()])) if (!shellHeld.has(worker)) forgetHung($, worker)
   for (const worker of keptFor) {
     if (queuedTried.get(worker) === goodPolls || delivering.has(worker) || (wakeBackoff.get(worker)?.at ?? 0) > goodPolls) continue
     queuedTried.set(worker, goodPolls)
@@ -3025,6 +3084,8 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       await note($, 'held.shell', { worker, session: own?.sessionId ?? null, pid: own?.pid ?? null, shell })
       $.ui.invalidate('ui.render')
     }
+    if (shell && own?.pid) await lookForHung($, D, worker, own.pid, now)
+    else forgetHung($, worker)
     const peerable = [...answered].some(([k, v]) => v.queued && workerOf(k) === worker && !keptApproval(v))
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
     if (f?.entry?.kind === 'bg' ? f.entry.session && (!own || !holds(own) || (peerable && own.kind === 'background')) : f?.entry || f?.agent) void deliverQueued($, worker, 'poll').catch(() => undefined)
@@ -3509,6 +3570,7 @@ export const register: Register = on => {
       const peered = answered.get(key)?.peer === true
       const woken = answered.get(key)?.woken === true
       const shelled = queued && answered.get(key)?.held === true && !answered.get(key)?.open && shellHeld.has(q.worker)
+      const hung = shelled ? hungOf.get(q.worker) : undefined // since when; #697: its shells used no CPU and wrote nothing for the stall limit
       const state = q.loose === 'closed' ? 'closed-session' : !WORKER_NAME.test(q.worker) ? 'buttonless' : queued ? 'answer-queued' : sent !== undefined ? 'answer-not-arrived' : picked !== undefined ? 'picked' : q.bare ? 'no-choices' : 'open'
       const reopenable = q.loose === 'closed' && q.gone === true && Boolean(q.session) && Boolean(D)
       // Why a reopen is offered goes with the item's draw (item.drawn, and the incident's drawn list).
@@ -3534,6 +3596,7 @@ export const register: Register = on => {
         <Text wrap="wrap"><Text bold>{[q.worker, ...twins.map(x => x.worker)].join(', ')}</Text> {q.approval ? <Text bold color={P.warn}>อนุมัติ</Text> : q.review ? <Text color={P.dim}>รีวิวทีหลัง</Text> : <Text color={P.accent}>?</Text>} <Text color={sent ? P.dim : P.text}>{q.text}</Text></Text>
         {sent !== undefined && WORKER_NAME.test(q.worker) && (
           <Box flexDirection="row" flexWrap="wrap" gap={2} paddingLeft={2}>
+            {hung && <Text color={P.warn} wrap="wrap">⚠ hung: ไม่มี CPU และไม่มี output ใหม่มา {Math.max(1, Math.floor((now - hung) / 60_000))} นาที แนะนำ หยุด shell แล้วส่ง</Text>}
             <Text color={P.warn} wrap="wrap">⚠ คำตอบ "{sent}" ยังไม่ถึง {q.worker} {queued ? `${keptWhy(q.worker, answered.get(key) ?? {}, shelled)}${shelled ? ` (พักไว้ ${Math.max(0, Math.floor((now - (answered.get(key)?.at ?? now)) / 60_000))} นาที)` : ''}` : peered ? (answered.get(key)?.inbox ? '(อยู่ใน inbox ของมันแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)' : '(ส่งเป็นข้อความไปแล้ว รอ worker อ่าน จึงไม่ส่งซ้ำ)') : woken ? '(ปลุก worker ด้วยคำตอบนี้แล้ว แต่ยังไม่เห็นใน transcript ของมัน)' : '(อาจค้างอยู่ในช่องพิมพ์)'}</Text>
             {/* One ทิ้ง per item (the question's, below): a kept answer's own discard is ยกเลิกคำตอบ, which drops the
                 answer and lets the question be answered again (owner 2026-11-06: two ทิ้ง read as the same). */}
@@ -3543,7 +3606,7 @@ export const register: Register = on => {
                   // session (ending the shell) and wakes it with the answer. Never offered mid-turn.
                   // No number key: it ends the worker's background job, so it is never one stray digit away (as a
                   // destructive request's อนุมัติ…), and the keys of ส่งซ้ำ and the items below stay as they were.
-                  ...(shelled ? [chip(`stopshell-${id}`, 'หยุด shell แล้วส่ง', onPress($, () => deliverQueued($, q.worker, 'stop-shell')), 'normal')] : []),
+                  ...(shelled ? [chip(`stopshell-${id}`, hung ? 'หยุด shell แล้วส่ง (แนะนำ)' : 'หยุด shell แล้วส่ง', onPress($, () => deliverQueued($, q.worker, 'stop-shell')), 'normal')] : []),
                   chip(`resend-${id}`, 'ส่งซ้ำ', onPress($, () => deliverQueued($, q.worker, 'resend')), 'normal', nextKey()),
                   chip(`unqueue-${id}`, 'ยกเลิกคำตอบ', onPress($, () => dropQueued($, key)), 'quiet'),
                 ]
@@ -3709,7 +3772,8 @@ export const register: Register = on => {
         ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
         : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name && !q.review).length)} ข้อ รอคำตอบ</Text>
-        : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}</Text>
+        : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}{r.limitWake === 'manual' && r.bg ? ` · ${limitFix(r)}` : ''}</Text>
+        : r.refused ? <Text color={P.warn}>{refusedLabel(r)} · {age(now - r.refused.at)}</Text>
         : r.ownWait ? <Text color={P.dim}>⏳ {r.ownWait} · {age(now - r.startedMs)}</Text>
         : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>
     // One worker's card on the board (owner 2026-11-03): what it is, where it goes, what it does now,

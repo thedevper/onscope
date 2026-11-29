@@ -123,7 +123,7 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
   // procs: what `ps -A -ww -o pid=,command=` lists (no process by default); psFails: that ps exits 1.
   // git: what `git -C <tree> status --porcelain` and `git -C <tree> log --oneline HEAD --not --remotes` print; null: git fails.
   // onGit / onStat / onRead: run at each git call / each fs.stat / each fs.read (a change landing mid-way); cwds: lsof's pid -> cwd.
-  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', ptree: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
+  const live = { onGit: undefined as (() => void) | undefined, onStat: undefined as ((path: string) => Promise<void>) | undefined, onRead: undefined as ((path: string) => void) | undefined, cwds: {} as Record<string, string>, git: { status: '', unpushed: '' } as { status: string; unpushed: string } | null, procs: '', ptree: '', psFails: false, agents: o.agents ?? (o.idle ? [AGENTS[0], { ...AGENTS[1], status: 'idle', state: 'done' }] : AGENTS), listFails: false, failPaths: new Set<string>(), transcript: undefined as string | undefined, endExit: 0, missing: new Set<string>(), stops: [] as string[], wakes: [] as string[][], stopLag: 0, leaving: new Map<object, number>(), wakeOut: undefined as string | undefined, wakeOuts: [] as string[], woken: undefined as Record<string, unknown> | undefined, dieLag: 0, dying: new Map<string, { pid: number; left: number }>(), transcriptAt: undefined as Record<string, string> | undefined, trees: [] as string[], tree: '', outs: {} as Record<string, string>, lsofFails: false, kills: [] as string[][], notInstalled: false, shimHangs: false, viewLag: 0, remotes: {} as Record<string, string>, prs: {} as Record<string, string>, gitCommon: '', orca: { repos: [] as { path: string; externalWorktreeVisibility: string }[], tabs: new Map<string, boolean>(), calls: [] as string[][], refuse: '', hangs: false, noSwitch: false, n: 0 } }
   if (!('/usr/local/bin/claude' in files)) files['/usr/local/bin/claude'] = { text: '#!/bin/sh', mtimeMs: NOW }
   const fillModes: (string | undefined)[] = []
   let invalidates = 0
@@ -337,6 +337,12 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     if (e.argv[0] === 'node' && e.argv[1]?.startsWith(`${DATA}/bin/`) && live.shimHangs) throw new Error('timed out')
     if (e.argv[0] === 'node' && e.argv[1]?.startsWith(`${DATA}/bin/`) && live.notInstalled) return { value: { exitCode: 1, stdout: '', stderr: `onscope: onscope is not installed in ${CONFIG} (no onscope@… entry in ${CONFIG}/plugins/installed_plugins.json whose folder holds it). Install or enable the onscope plugin, then open the master again.\n` } } as never
     if (e.argv[0] === 'node' && e.argv[1]?.endsWith('/terminal.mjs')) return { value: { exitCode: o.termOpen ?? 1, stdout: '', stderr: '' } } as never
+    // `lsof -a -p <pid>,<pid>… -d 1 -Fn`: each background shell's output file, live.outs[pid] (none: lsof finds nothing).
+    if (e.argv[0] === '/usr/sbin/lsof' && e.argv[e.argv.indexOf('-d') + 1] === '1') {
+      if (live.lsofFails) throw new Error('timed out')
+      const pids = (e.argv[e.argv.indexOf('-p') + 1] ?? '').split(',').filter(p => live.outs[p])
+      return { value: pids.length ? { exitCode: 0, stdout: pids.map(p => `p${p}\nf1\nn${live.outs[p]}\n`).join(''), stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+    }
     if (e.argv[0] === '/usr/sbin/lsof') return { value: { exitCode: 0, stdout: Object.entries(live.cwds).map(([pid, d]) => `p${pid}\nfcwd\nn${d}\n`).join(''), stderr: '' } } as never
     // `git -C <dir> remote get-url origin`: live.remotes[dir]; `gh pr view <n> -R <slug> --json state -q .state`: live.prs[`slug#n`].
     if (e.argv[0] === 'git' && e.argv[3] === 'remote') {
@@ -349,8 +355,9 @@ export function world(on: On, files: Files, o: { env?: Record<string, string>; a
     }
     if (e.argv[0] === 'git') live.onGit?.()
     if (e.argv[0] === 'git') return { value: !live.git ? { exitCode: 128, stdout: '', stderr: 'not a repository' } : { exitCode: 0, stdout: e.argv[3] === 'status' ? live.git.status : live.git.unpushed, stderr: '' } } as never
-    // `ps -axo pid=,ppid=,pgid=,command=`: the next of live.trees (none: ps fails); `kill`: recorded.
-    if (e.argv[0] === '/bin/ps' && e.argv[1] === '-axo') return { value: live.trees.length ? { exitCode: 0, stdout: live.trees.shift()!, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
+    // wake.mjs PS_TREE (`env TZ=UTC0 LC_ALL=C ps -axo pid=,ppid=,pgid=,time=,lstart=,command=`): the next of live.trees,
+    // then live.tree while it is set (none: ps fails); write each line with psLine. `kill`: recorded.
+    if (e.argv[0] === '/usr/bin/env' && e.argv[3] === '/bin/ps' && e.argv[4] === '-axo') return { value: live.trees.length ? { exitCode: 0, stdout: live.trees.shift()!, stderr: '' } : live.tree ? { exitCode: 0, stdout: live.tree, stderr: '' } : { exitCode: 1, stdout: '', stderr: '' } } as never
     if (e.argv[0] === '/bin/kill') return (live.kills.push(e.argv.slice(1)), { value: { exitCode: 0, stdout: '', stderr: '' } }) as never
     // `ps -A -o pid=,ppid=,comm=`: live.ptree, the process tree a worker's own background task is found in (#647).
     if (e.argv[0] === '/bin/ps' && e.argv[1] === '-A' && e.argv[2] === '-o') return { value: { exitCode: live.psFails ? 1 : 0, stdout: live.ptree, stderr: '' } } as never
@@ -568,3 +575,5 @@ export const limitLine = (at: number, resetAt?: number, text?: string) => {
   if (text !== undefined) e.message.content = [{ type: 'text', text }]
   return `${JSON.stringify(e)}\n${JSON.stringify({ ...REAL_DURATION, timestamp: iso(at + 50) })}`
 }
+// One line of wake.mjs PS_TREE: pid, ppid, pgid, CPU time, start (UTC, C locale), command.
+export const psLine = (pid: number, ppid: number, pgid: number, command: string, cpu = '0:00.02', start = 'Sun Nov  1 09:00:00 2026') => `${String(pid).padStart(5)} ${String(ppid).padStart(5)} ${String(pgid).padStart(5)} ${cpu.padStart(9)} ${start} ${command}`
