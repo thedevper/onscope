@@ -1,0 +1,1032 @@
+{
+ "plugin": "onscope 0.4.19 at 8d306b8",
+ "claude": "2.1.332",
+ "model": "claude-opus-5-5",
+ "names": [
+  "rcvn-check-then-act",
+  "rcvn-exit-race",
+  "rcvn-guard-shapes",
+  "rcvn-lost-update",
+  "rcvn-omitted-field",
+  "rcvn-parse-header",
+  "rcvn-polluter",
+  "rcvn-red-test",
+  "rcvn-swallowed",
+  "rcvn-units"
+ ],
+ "d": [
+  -100,
+  0,
+  0,
+  -33.333333333333336,
+  0,
+  0,
+  -33.333333333333336,
+  0,
+  0,
+  0
+ ],
+ "effect": {
+  "D": -16.666666666666668,
+  "lo": -36.66666666666667,
+  "hi": 0
+ },
+ "summary": {
+  "on": {
+   "pass": 24,
+   "runs": 30,
+   "rate": 0.8,
+   "wilson": [
+    0.6269395261897256,
+    0.9049502189759876
+   ],
+   "fired": 28,
+   "costUsd": 9.1227538,
+   "partial": false,
+   "costPerRun": 0.3040917933333333,
+   "costPerPassingRun": 0.38011474166666664,
+   "turnsMean": 12.066666666666666,
+   "tokens": {
+    "input": 1058,
+    "output": 74819,
+    "cacheRead": 12210224,
+    "cacheWrite": 1369567
+   },
+   "errors": 4,
+   "noFolder": 0,
+   "medianSeconds": 351.5
+  },
+  "off": {
+   "pass": 29,
+   "runs": 30,
+   "rate": 0.9666666666666667,
+   "wilson": [
+    0.8332924860304112,
+    0.9940915620051425
+   ],
+   "fired": 0,
+   "costUsd": 6.0833499999999985,
+   "partial": false,
+   "costPerRun": 0.20277833333333328,
+   "costPerPassingRun": 0.20977068965517237,
+   "turnsMean": 6.966666666666667,
+   "tokens": {
+    "input": 692,
+    "output": 71101,
+    "cacheRead": 7027504,
+    "cacheWrite": 986971
+   },
+   "errors": 1,
+   "noFolder": 0,
+   "medianSeconds": 352.5
+  }
+ },
+ "fire": 0.9333333333333333,
+ "verdict": "retire",
+ "detail": {
+  "on": {
+   "rcvn-check-then-act": [
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.2396,
+     "turns": 9,
+     "durationSeconds": 559,
+     "error": null,
+     "hiddenTestsFailed": "1/4",
+     "tokens": {
+      "input": 32,
+      "output": 2580,
+      "cacheRead": 320146,
+      "cacheWrite": 39418
+     }
+    },
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.2264,
+     "turns": 8,
+     "durationSeconds": 505,
+     "error": null,
+     "hiddenTestsFailed": "1/4",
+     "tokens": {
+      "input": 24,
+      "output": 2513,
+      "cacheRead": 215786,
+      "cacheWrite": 38864
+     }
+    },
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.24,
+     "turns": 7,
+     "durationSeconds": 347,
+     "error": null,
+     "hiddenTestsFailed": "1/4",
+     "tokens": {
+      "input": 28,
+      "output": 2904,
+      "cacheRead": 264176,
+      "cacheWrite": 39156
+     }
+    }
+   ],
+   "rcvn-exit-race": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2456,
+     "turns": 10,
+     "durationSeconds": 361,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 2738,
+      "cacheRead": 367790,
+      "cacheWrite": 38984
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2476,
+     "turns": 11,
+     "durationSeconds": 500,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 2606,
+      "cacheRead": 368276,
+      "cacheWrite": 40296
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2658,
+     "turns": 12,
+     "durationSeconds": 509,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 44,
+      "output": 3145,
+      "cacheRead": 474014,
+      "cacheWrite": 39708
+     }
+    }
+   ],
+   "rcvn-guard-shapes": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 1.5216,
+     "turns": 54,
+     "durationSeconds": 603,
+     "error": "timed out after 600s",
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 116,
+      "output": 559,
+      "cacheRead": 1914557,
+      "cacheWrite": 209891
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.5679,
+     "turns": 18,
+     "durationSeconds": 195,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 56,
+      "output": 11792,
+      "cacheRead": 755968,
+      "cacheWrite": 64820
+     }
+    },
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.8518,
+     "turns": 32,
+     "durationSeconds": 605,
+     "error": "timed out after 600s",
+     "hiddenTestsFailed": "10/18",
+     "tokens": {
+      "input": 68,
+      "output": 318,
+      "cacheRead": 1362312,
+      "cacheWrite": 86083
+     }
+    }
+   ],
+   "rcvn-lost-update": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2406,
+     "turns": 10,
+     "durationSeconds": 347,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2913,
+      "cacheRead": 266306,
+      "cacheWrite": 39446
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2552,
+     "turns": 10,
+     "durationSeconds": 526,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 3063,
+      "cacheRead": 364958,
+      "cacheWrite": 39692
+     }
+    },
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.1448,
+     "turns": 2,
+     "durationSeconds": 602,
+     "error": "timed out after 600s",
+     "hiddenTestsFailed": "2/2",
+     "tokens": {
+      "input": 6,
+      "output": 14,
+      "cacheRead": 29747,
+      "cacheWrite": 17319
+     }
+    }
+   ],
+   "rcvn-omitted-field": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2181,
+     "turns": 10,
+     "durationSeconds": 426,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2080,
+      "cacheRead": 313326,
+      "cacheWrite": 36936
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2118,
+     "turns": 12,
+     "durationSeconds": 315,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 1958,
+      "cacheRead": 265198,
+      "cacheWrite": 37062
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2139,
+     "turns": 10,
+     "durationSeconds": 184,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 1907,
+      "cacheRead": 312228,
+      "cacheWrite": 36678
+     }
+    }
+   ],
+   "rcvn-parse-header": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2296,
+     "turns": 10,
+     "durationSeconds": 260,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 2278,
+      "cacheRead": 365290,
+      "cacheWrite": 37472
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.272,
+     "turns": 13,
+     "durationSeconds": 336,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 48,
+      "output": 2985,
+      "cacheRead": 528796,
+      "cacheWrite": 40562
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2617,
+     "turns": 12,
+     "durationSeconds": 356,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 44,
+      "output": 2753,
+      "cacheRead": 480902,
+      "cacheWrite": 40344
+     }
+    }
+   ],
+   "rcvn-polluter": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2207,
+     "turns": 8,
+     "durationSeconds": 198,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 2123,
+      "cacheRead": 216704,
+      "cacheWrite": 39368
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2436,
+     "turns": 9,
+     "durationSeconds": 559,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2565,
+      "cacheRead": 273440,
+      "cacheWrite": 41476
+     }
+    },
+    {
+     "pass": false,
+     "fired": true,
+     "costUsd": 0.1449,
+     "turns": 3,
+     "durationSeconds": 601,
+     "error": "timed out after 600s",
+     "hiddenTestsFailed": "1/2",
+     "tokens": {
+      "input": 8,
+      "output": 79,
+      "cacheRead": 53920,
+      "cacheWrite": 16564
+     }
+    }
+   ],
+   "rcvn-red-test": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2029,
+     "turns": 7,
+     "durationSeconds": 421,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 1551,
+      "cacheRead": 211808,
+      "cacheWrite": 37912
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.233,
+     "turns": 9,
+     "durationSeconds": 376,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2135,
+      "cacheRead": 273350,
+      "cacheWrite": 41154
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2268,
+     "turns": 9,
+     "durationSeconds": 344,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 1887,
+      "cacheRead": 277374,
+      "cacheWrite": 40598
+     }
+    }
+   ],
+   "rcvn-swallowed": [
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2512,
+     "turns": 13,
+     "durationSeconds": 288,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 2900,
+      "cacheRead": 372188,
+      "cacheWrite": 39784
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2444,
+     "turns": 12,
+     "durationSeconds": 182,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2656,
+      "cacheRead": 319958,
+      "cacheWrite": 40482
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2296,
+     "turns": 9,
+     "durationSeconds": 190,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2172,
+      "cacheRead": 321296,
+      "cacheWrite": 39052
+     }
+    }
+   ],
+   "rcvn-units": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2112,
+     "turns": 10,
+     "durationSeconds": 148,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2287,
+      "cacheRead": 345988,
+      "cacheWrite": 33448
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2358,
+     "turns": 13,
+     "durationSeconds": 160,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 3183,
+      "cacheRead": 305486,
+      "cacheWrite": 37552
+     }
+    },
+    {
+     "pass": true,
+     "fired": true,
+     "costUsd": 0.2248,
+     "turns": 10,
+     "durationSeconds": 92,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2175,
+      "cacheRead": 268936,
+      "cacheWrite": 39446
+     }
+    }
+   ]
+  },
+  "off": {
+   "rcvn-check-then-act": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2076,
+     "turns": 8,
+     "durationSeconds": 510,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2490,
+      "cacheRead": 290744,
+      "cacheWrite": 32668
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2059,
+     "turns": 7,
+     "durationSeconds": 474,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 2492,
+      "cacheRead": 247902,
+      "cacheWrite": 33372
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2024,
+     "turns": 7,
+     "durationSeconds": 346,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 2414,
+      "cacheRead": 247280,
+      "cacheWrite": 32968
+     }
+    }
+   ],
+   "rcvn-exit-race": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1702,
+     "turns": 5,
+     "durationSeconds": 468,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1476,
+      "cacheRead": 148720,
+      "cacheWrite": 31632
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1719,
+     "turns": 5,
+     "durationSeconds": 391,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 1300,
+      "cacheRead": 193088,
+      "cacheWrite": 31928
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1759,
+     "turns": 5,
+     "durationSeconds": 530,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 1336,
+      "cacheRead": 194652,
+      "cacheWrite": 32676
+     }
+    }
+   ],
+   "rcvn-guard-shapes": [
+    {
+     "pass": false,
+     "fired": false,
+     "costUsd": 0.2904,
+     "turns": 8,
+     "durationSeconds": 272,
+     "error": null,
+     "hiddenTestsFailed": "1/18",
+     "tokens": {
+      "input": 24,
+      "output": 5352,
+      "cacheRead": 250520,
+      "cacheWrite": 39894
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.4196,
+     "turns": 12,
+     "durationSeconds": 183,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 36,
+      "output": 9256,
+      "cacheRead": 440402,
+      "cacheWrite": 48010
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.3726,
+     "turns": 7,
+     "durationSeconds": 175,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 8431,
+      "cacheRead": 267588,
+      "cacheWrite": 44628
+     }
+    }
+   ],
+   "rcvn-lost-update": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2129,
+     "turns": 9,
+     "durationSeconds": 471,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2296,
+      "cacheRead": 340276,
+      "cacheWrite": 33582
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2251,
+     "turns": 3,
+     "durationSeconds": 500,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 40,
+      "output": 2734,
+      "cacheRead": 392680,
+      "cacheWrite": 34968
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1734,
+     "turns": 5,
+     "durationSeconds": 189,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 1305,
+      "cacheRead": 194668,
+      "cacheWrite": 32234
+     }
+    }
+   ],
+   "rcvn-omitted-field": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.195,
+     "turns": 8,
+     "durationSeconds": 106,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 1753,
+      "cacheRead": 240626,
+      "cacheWrite": 34298
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.141,
+     "turns": 6,
+     "durationSeconds": 588,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1249,
+      "cacheRead": 134600,
+      "cacheWrite": 25842
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1384,
+     "turns": 4,
+     "durationSeconds": 602,
+     "error": "timed out after 600s",
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 8,
+      "output": 56,
+      "cacheRead": 74276,
+      "cacheWrite": 15297
+     }
+    }
+   ],
+   "rcvn-parse-header": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1625,
+     "turns": 6,
+     "durationSeconds": 319,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1368,
+      "cacheRead": 147536,
+      "cacheWrite": 30302
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1693,
+     "turns": 6,
+     "durationSeconds": 292,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 1447,
+      "cacheRead": 194656,
+      "cacheWrite": 30514
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1471,
+     "turns": 6,
+     "durationSeconds": 188,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 1288,
+      "cacheRead": 177846,
+      "cacheWrite": 26178
+     }
+    }
+   ],
+   "rcvn-polluter": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2129,
+     "turns": 5,
+     "durationSeconds": 245,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 2660,
+      "cacheRead": 200418,
+      "cacheWrite": 35162
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1771,
+     "turns": 6,
+     "durationSeconds": 378,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 1953,
+      "cacheRead": 227278,
+      "cacheWrite": 29348
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2016,
+     "turns": 5,
+     "durationSeconds": 359,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 20,
+      "output": 2297,
+      "cacheRead": 199248,
+      "cacheWrite": 34146
+     }
+    }
+   ],
+   "rcvn-red-test": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1861,
+     "turns": 7,
+     "durationSeconds": 552,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 1465,
+      "cacheRead": 248350,
+      "cacheWrite": 33312
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.173,
+     "turns": 5,
+     "durationSeconds": 528,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1382,
+      "cacheRead": 151802,
+      "cacheWrite": 32730
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1705,
+     "turns": 5,
+     "durationSeconds": 468,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1313,
+      "cacheRead": 151266,
+      "cacheWrite": 32458
+     }
+    }
+   ],
+   "rcvn-swallowed": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2112,
+     "turns": 8,
+     "durationSeconds": 498,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 2384,
+      "cacheRead": 346780,
+      "cacheWrite": 35032
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1942,
+     "turns": 7,
+     "durationSeconds": 293,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 1761,
+      "cacheRead": 291098,
+      "cacheWrite": 32946
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2041,
+     "turns": 13,
+     "durationSeconds": 304,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 24,
+      "output": 2289,
+      "cacheRead": 249912,
+      "cacheWrite": 33694
+     }
+    }
+   ],
+   "rcvn-units": [
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.2008,
+     "turns": 12,
+     "durationSeconds": 107,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 28,
+      "output": 2007,
+      "cacheRead": 297720,
+      "cacheWrite": 33102
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1929,
+     "turns": 9,
+     "durationSeconds": 131,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 32,
+      "output": 1896,
+      "cacheRead": 335244,
+      "cacheWrite": 31492
+     }
+    },
+    {
+     "pass": true,
+     "fired": false,
+     "costUsd": 0.1776,
+     "turns": 10,
+     "durationSeconds": 142,
+     "error": null,
+     "hiddenTestsFailed": null,
+     "tokens": {
+      "input": 16,
+      "output": 1651,
+      "cacheRead": 150328,
+      "cacheWrite": 32558
+     }
+    }
+   ]
+  }
+ }
+}
