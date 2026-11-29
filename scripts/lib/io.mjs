@@ -2,14 +2,27 @@
 import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-// Hook input arrives as JSON on stdin. Never throws: no stdin or bad JSON gives {}.
-export async function readStdin() {
-  if (process.stdin.isTTY) return {};
-  let text = '';
-  for await (const chunk of process.stdin) text += chunk;
+// All of stdin as text ('' on a terminal). The chunks are joined before decoding, so a UTF-8
+// character split across two chunks is not decoded in halves (#739).
+export async function readStdinText() {
+  if (process.stdin.isTTY) return '';
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// Hook input arrives as a JSON object on stdin. No stdin gives {}. Bad JSON gives {} too, or with
+// strict throws (as does JSON that is not an object), so a pre-tool safety hook does not take input
+// it cannot read for "nothing to check".
+export async function readStdin({ strict = false } = {}) {
+  const text = await readStdinText();
+  if (!text.trim()) return {};
   try {
-    return text.trim() ? JSON.parse(text) : {};
-  } catch {
+    const value = JSON.parse(text);
+    if (strict && (value === null || typeof value !== 'object' || Array.isArray(value))) throw new TypeError('hook input is not a JSON object');
+    return value;
+  } catch (err) {
+    if (strict) throw err;
     return {};
   }
 }

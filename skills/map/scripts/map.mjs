@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { readJson } from '../../../scripts/lib/io.mjs';
+import { readJson, readStdinText } from '../../../scripts/lib/io.mjs';
 import { liveSessions, quiet, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
 import { dataDir, home, real, under } from '../../../scripts/lib/paths.mjs';
 import * as S from './store.mjs';
@@ -337,7 +337,7 @@ const cmds = {
     const d = domain();
     let items;
     try {
-      items = JSON.parse(o.items ?? (await stdinText()));
+      items = JSON.parse(o.items ?? (await readStdinText()));
     } catch {
       fail('propose reads a JSON array of {kind, node, text, source?, until?, to?, type?, by?} from stdin or --items');
     }
@@ -587,13 +587,6 @@ function roduOnPath() {
       return false;
     }
   });
-}
-
-async function stdinText() {
-  if (process.stdin.isTTY) return '';
-  let s = '';
-  for await (const c of process.stdin) s += c;
-  return s;
 }
 
 // Each command's positionals, the form it takes and the options it takes. One positional past the count is refused
