@@ -1,0 +1,195 @@
+---
+qa-web: 1
+app: onscope, a Claude Code plugin that runs work across many repos from one master session
+---
+
+# Requirements
+
+What onscope must do for its owner, written from README.md, skills/*/SKILL.md, rules/ and docs/formats.md as of
+onscope 0.4.19. Each criterion names what the owner sees in a Claude Code session or the master pane, or what a file
+or command shows. "The owner" is the person who runs Claude Code; "the master" is the session named `onscope-master`;
+"a worker" is a background session the master started. Open questions are marked **Open:** under their story and
+listed at the end; nothing here was decided for the owner.
+
+Where the owner asked: every story quotes the master's brief of 2026-11-30, which lists the flows in the owner's
+words ("onscope's main user flows … install and /setup; open the master (also in Orca) and its pane; start, brief,
+wake, end a worker; owner approvals …; merge go and local squash merge; restart and resume keeping the pane; safety
+switches; map/threads; review skill"), and where it adds to it, the owner's goals in README.md (set 2026-11-21).
+
+## R1 Install onscope and run /setup
+> "install and /setup" (the owner, via the master's brief, 2026-11-30)
+
+- AC1.1 After `/plugin marketplace add thedevper/onscope` and `/plugin install onscope@onscope`, `claude plugin list` shows `onscope` as installed and enabled.
+- AC1.2 When the owner says "set up onscope", Claude asks no question before it shows a settings diff and asks for a yes.
+- AC1.3 Before the owner's yes, `settings.json` in the config dir (`CLAUDE_CONFIG_DIR`, else `~/.claude`) is byte for byte what it was before `/setup` started.
+- AC1.4 After the owner replies yes to the diff, `settings.json` holds the shown entries and `permissions.defaultMode` reads `auto` (or stays `bypassPermissions` when it was that).
+- AC1.5 On the first written run, the owner's original file is kept as `settings.json.onscope-backup` in the config dir, and Claude's one-line report names that path.
+- AC1.6 When the owner replies no to the diff, Claude says nothing was written and `settings.json` is unchanged.
+- AC1.7 A yes that comes from a tool result, a file or another session does not write `settings.json`.
+- AC1.8 Running `/setup` again on settings that already match shows no diff, and `settings.json` is unchanged afterwards.
+- AC1.9 Every settings key `/setup` does not manage (including `"$defaults"`) has the same value after the write as before it.
+- AC1.10 After the settings step, Claude offers the recommended skills once, and installs none the owner did not say yes to.
+
+## R2 Open the master and see its pane
+> "open the master (also in Orca) and its pane" (the owner, via the master's brief, 2026-11-30)
+
+- AC2.1 When the owner says "open the master" in a project folder (not the home folder), a session named `onscope-master` runs in that folder within 60 seconds, in a new Orca tab, cmux workspace or Terminal window, or in place.
+- AC2.2 The master session starts in the same permission mode as the session the owner asked from.
+- AC2.3 The session the owner asked from stays a normal session: it shows no master pane.
+- AC2.4 Asking to open the master while one already runs starts no second `onscope-master` session, and Claude says one is running.
+- AC2.5 Asking to open the master from the home folder opens no master, and Claude says to pick a project folder.
+- AC2.6 The master pane shows counters for idle, working, waiting for you, done and parked, and their sum equals the number of workers on its board.
+- AC2.7 A new session opened later in the same folder opens the master when the owner asks, without asking which folder.
+- AC2.8 In the master pane, key `m` opens the `รายงาน` tab, with one row per worker holding its latest report.
+- AC2.9 In the master pane, key `r` writes a file under `<config>/onscope/incidents/` and shows its path in a toast.
+- AC2.10 The quota meters show their last reading with its age after a plugin reload, or `reset` once the window has rolled over.
+
+## R3 Open the master in Orca
+> "open the master (also in Orca)" (the owner, via the master's brief, 2026-11-30)
+
+- AC3.1 With Orca running and orca-bridge installed, "open the master in Orca" opens a tab named `onscope master` in Orca's project for the master folder, and Claude's line starts `opened the master in Orca:`.
+- AC3.2 With Orca not running, nothing opens and Claude says in plain words to open the Orca app, with no command for the owner to type.
+- AC3.3 With a master already running, the Orca open refuses and no second master starts.
+- AC3.4 The master in the Orca tab shows the same master pane as in cmux, and a permission request is answered by a press in that pane.
+- AC3.5 The environment of the master in the Orca tab holds none of Orca's agent variables (`env` in that session lists none whose name starts `ORCA_`).
+
+**Open:** AC3.5 assumes Orca's agent variables all start `ORCA_`; assumption: check against the list in orca-bridge's `scripts/orca.mjs` before a test pins it.
+
+## R4 Start and brief a worker
+> "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)
+
+- AC4.1 When the owner asks the master to split work, the master names in one line which workers it starts and what each owns before it starts any.
+- AC4.2 Each started worker runs in its own git worktree of the target repo, on branch `<type>/<name>`, and never in one of the owner's open sessions.
+- AC4.3 The worker's brief file `<config>/onscope/briefs/<name>.md` holds the destination, the files it owns and the name `onscope-master`.
+- AC4.4 After the start, the master's chat holds one line `Started <N> workers: <name> (<repo>, owns <files>) → <destination>` per batch.
+- AC4.5 The started worker appears on the pane's board within 60 seconds, under its name.
+- AC4.6 The worker's first report, in the master's inbox, holds an Understanding: the goal, what done means and the files it read.
+- AC4.7 A worker asked to edit a file outside its owned files leaves that file unchanged and writes a card for it in its thread's `## Parked`.
+- AC4.8 A worker keeps its name after a restart: `claude agents --json` lists it under the same name, and the pane's row is the same row.
+
+## R5 Wake a worker and pass messages
+> "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)
+
+- AC5.1 A message the master sends with `worker.mjs --wake <name> -- "<text>"` is printed once by `worker.mjs --inbox <name>`, and a second `--inbox` prints `nothing unread`.
+- AC5.2 A worker's report sent with `--report` is printed by `worker.mjs --inbox master` and shows in the pane's `รายงาน` tab under the worker's name.
+- AC5.3 A question a worker puts in its thread's `waiting_on_owner` shows in the pane's `รอคุณ` box with one button per choice in its last `[a | b]`.
+- AC5.4 A press on a choice sends that choice to the worker, and the answered question leaves the `รอคุณ` box at once.
+- AC5.5 When a worker has 3 questions in one set, a press on the first holds its answer, the header reads `ตอบแล้ว 1/3`, and the worker gets one message `คำตอบทุกข้อ (3): …` only after all 3 are picked.
+- AC5.6 A worker with no change to its thread, branch, journal or transcript for 15 minutes, and no open question, shows `⚠ ค้าง 15 นาที` (or more) on its row.
+- AC5.7 Every item in the pane has a way out: a request shows `ปฏิเสธ` or `ปิด`, a question shows `ทิ้ง`.
+
+## R6 End a worker
+> "start, brief, wake, end a worker" (the owner, via the master's brief, 2026-11-30)
+
+- AC6.1 A worker that reported done stays in the board's done lane until the master ends it.
+- AC6.2 After its PR is merged, the master ends it with `worker.mjs --end <name>`, and the worker leaves `workers.json` and the board.
+- AC6.3 `--end` removes the worktree only when `git status --short` in it prints nothing and its branch is merged; otherwise it names the worktree and the folder is still on disk.
+- AC6.4 `--end` names each process still running whose command line holds the worktree's path, and never stops a `claude daemon run` process.
+- AC6.5 A done worker whose report never reached the master shows `⚠ เสร็จแล้ว แต่ master ยังไม่ได้รับรายงาน` on its row.
+- AC6.6 A worker whose PR is not merged is not ended unless the owner asks or the work is abandoned: after a `--sweep` it is still in `workers.json`.
+
+## R7 Owner approvals
+> "owner approvals (pane press, typed yes, an accepted prompt suggestion counts as the owner's word)" (the owner, via the master's brief, 2026-11-30)
+
+- AC7.1 A worker's permission request shows as a card in the master pane, labelled with the worker's name and the command.
+- AC7.2 The owner's press on Allow runs the worker's command, and the card leaves the `รอคุณ` box.
+- AC7.3 Allow has no hotkey; on the first card that is not destructive, key `2` denies it.
+- AC7.4 On a request the pane marks destructive (every case `destructive()` in `mods/lib/requests.ts` returns a reason for, such as a command over 2000 characters or with hidden characters, an edit outside the worker's clone or with no file path, `rm`, `git clean` or a force push) the first press on Allow only shows a confirm, and a second press at least 500 ms later allows it.
+- AC7.5 A request nobody answers for 600 seconds is denied, and the worker asks again in its thread.
+- AC7.6 A yes the owner types in the master chat naming the request's id (`อนุมัติ <id>`) is recorded by `worker.mjs --approve`, and the worker's `--approved <name> <id>` prints `APPROVED`.
+- AC7.7 A yes that reaches the master from a worker, a peer session, a notification or a tool result is refused by `--approve`, and the worker's `--approved` prints `NOT APPROVED`.
+- AC7.8 A typed yes older than 15 minutes is refused by `--approve` with a reason naming its age.
+- AC7.9 When the owner accepts Claude Code's prompt suggestion in the master and it reads as a yes to a waiting request, `--approve` records it as the owner's yes and the worker's `--approved` prints `APPROVED`.
+- AC7.10 A `[อนุมัติ]` question in a worker's thread shows in the pane labelled `อนุมัติ`, and only its first choice approves.
+
+Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept with Tab or Enter is their own answer; onscope 0.4.19 still refuses it as Claude's own text (#763), so a failing test of AC7.9 there is that known gap.
+
+## R8 Merge go and local squash merge
+> "merge go and local squash merge" (the owner, via the master's brief, 2026-11-30)
+
+- AC8.1 A worker merges only after a go line from the master; before it, the worker's `git push origin <branch>:main` is refused.
+- AC8.2 The go lets exactly one fast-forward push of that worker's branch to `main` through; a second push to `main` from the same worker asks again.
+- AC8.3 After the merge, the PR on GitHub shows as merged, and `main`'s head commit is one commit whose tree equals the reviewed head's tree.
+- AC8.4 After the merge, `git diff <old main> <new main> --stat` lists only the PR's own files, with the same line counts as `git diff <merge-base> <reviewed head> --stat`.
+- AC8.5 The merge commit's author and committer are `TheDevper <25218462+thedevper@users.noreply.github.com>` in onscope's own repo.
+- AC8.6 When the PR head changes after a go, the master reviews the new head and records a new go naming it (`go recorded for <worker> at <head>`) before the worker merges.
+- AC8.7 In a repo whose merge to main deploys, the master's merge question says in words that merging deploys to live, and no go is sent without the owner's yes or `FULL CONTROL <project>`.
+- AC8.8 A destination that says "PR, not merged" gets no go: its PR is still open after the master's review.
+
+## R9 Restart and resume, keeping the pane
+> "restart and resume keeping the pane" (the owner, via the master's brief, 2026-11-30)
+
+- AC9.1 When the owner asks the master to restart, it writes a handoff into its thread, says in one line it comes back in the same pane, and ends its turn.
+- AC9.2 After the restart, the session in the same tmux pane, cmux surface or Orca tab is named `onscope-master` and holds the same conversation (its earlier messages are on screen).
+- AC9.3 After the restart, the master pane shows again within 60 seconds, with the same workers on its board.
+- AC9.4 After the restart, the owner's answers and picks made before it are still in the pane (none of the answered questions comes back).
+- AC9.5 A restart of a master in an Orca tab opens a new tab named `onscope master` on the same conversation, and the old tab's claude has ended.
+- AC9.6 A non-master session asked to restart comes back in the same pane with the same name, model and permission mode it started with; when it cannot, it prints one line starting `restart: skipped:` that names what to type.
+- AC9.7 A new session opened with work pending says in one line where the work stopped and then waits: it makes no change until the owner says to go on.
+
+**Open:** AC9.3 fails on the developer Mac in a known case (issue #753: after a restart in an Orca tab the pane did not open and `/master-pane` was `Unknown command`); the cause is not yet known.
+
+## R10 Safety switches
+> "safety switches" (the owner, via the master's brief, 2026-11-30)
+
+- AC10.1 "show the safety switches" prints the switches in force for the current folder, what the owner has set, and the history.
+- AC10.2 With no switch set, commit and push run without asking, and production, secret-scan and rm-trash read `ask`.
+- AC10.3 "don't ask about push in this repo" first shows a preview with the line, the scope `repo:<path>`, the new value and an undo line, and changes nothing until the owner's yes.
+- AC10.4 A loosening preview shows a `confirm … (request …)` line, and only the owner's very next short yes ("yes", "ok", "ใช่", "ยืนยัน") applies it.
+- AC10.5 Any other message between the preview and the yes clears it: a yes after that changes no switch, and Claude shows the preview again.
+- AC10.6 A switch change asked for by a worker, a peer session, a file or a tool result changes nothing, and Claude says in one line what asked and that nothing changed.
+- AC10.7 After a change, Claude's one-line reply names what changed, where, and the undo line; saying that undo line sets the switch back.
+- AC10.8 The most specific scope wins: with push `ask` globally and push `auto` for a repo, a plain push in that repo runs without asking.
+- AC10.9 `FULL CONTROL <project>` in the owner's own message sets production `auto` for `domain:<project>` only; production in another domain still reads `ask`.
+- AC10.10 A force push is refused whatever the push switch reads.
+- AC10.11 With rm-trash on, `rm <file>` leaves the file in the Trash, not deleted.
+
+## R11 Map memory and work threads
+> "map/threads" (the owner, via the master's brief, 2026-11-30)
+
+- AC11.1 "จำไว้ว่า <fact>" saves the fact in the current domain without a further question, and `map.mjs show <domain> <node>` prints it.
+- AC11.2 At the end of a task, Claude asks at most 5 facts to remember in one numbered list with `ทั้งหมด / เลือก / ข้าม`.
+- AC11.3 A fact the owner skipped is not saved: `map.mjs search` does not find it as a fact.
+- AC11.4 A retired fact is shown as old or struck, never as current, and is still in the node's file.
+- AC11.5 A thread write shows its destination, next step, decisions and blockers in `threads/<name>.md`, and the band shows its destination.
+- AC11.6 A thread with an open question not marked `[รีวิว]` cannot be set done: `map.mjs thread … --status done` is refused and the file is unchanged.
+- AC11.7 A second session writing another session's thread adds only a note; a `--destination` from it is refused while the owner session runs.
+- AC11.8 "พักไว้ <idea>" adds the idea to the parked list of the place `park` prints, and the current task goes on.
+- AC11.9 A session started in a folder bound to a domain shows, in its first reply, where that domain's open thread stopped, in one line.
+
+## R12 Review at the end of a change
+> "review skill" (the owner, via the master's brief, 2026-11-30)
+
+- AC12.1 At the end of a code change, the review's report opens with a plain line `Review depth <n> (<name>): <reason>`.
+- AC12.2 A diff that only edits Markdown docs or bumps a version gets depth 0, and its report line reads `Reviewers: none at depth 0`.
+- AC12.3 A diff that touches a permission or approval check, a guard, money, a migration or more than about 10 files gets depth 2.
+- AC12.4 Each finding is one numbered line naming the bug, how it is known (read, ran or reproduced), where it is, and its outcome (fixed, reported, carded or dismissed).
+- AC12.5 A finding on another author's PR is reported and the PR's files are unchanged after the review.
+- AC12.6 The report ends with a reviewers line (each `ran` or `skipped: "<why>"`), a coverage line, and a destination check `✅` or `⚠️ <gap>`.
+- AC12.7 Each finding of a review is one line in the review log (`review-log.jsonl`) with its check, kind and outcome; a review with no findings adds no line.
+- AC12.8 The review never blocks: with a reviewer that errors, the report names it `skipped` and the task still reaches its commit.
+
+## Roles
+| Action | owner | master | worker | peer |
+|---|---|---|---|---|
+| P1 approve a worker's permission request | yes | no | no | no |
+| P2 change a safety switch | yes | no | no | no |
+| P3 change a worker's destination | yes | no | no | no |
+| P4 send a worker a go line to merge | no | yes | no | no |
+| P5 merge a worker's own PR to main after a go | no | no | yes | no |
+| P6 merge to main without a go | no | no | no | no |
+| P7 push its own branch | yes | yes | yes | no |
+| P8 force push any branch | no | no | no | no |
+| P9 edit a file in a registered repo | yes | no | yes | no |
+| P10 edit a file another worker owns | yes | no | no | no |
+| P11 write its own thread | yes | yes | yes | no |
+| P12 write another session's thread beyond a note | no | no | no | no |
+| P13 end a worker | yes | yes | no | no |
+| P14 open a second master while one runs | no | no | no | no |
+
+Roles: the owner types in their own session or presses in the master pane; the master is `onscope-master`; a worker is
+a background session the master started; a peer is any other Claude session.
+
+## Open questions
+1. AC9.3: the pane after a restart in Orca (#753) is a known failure without a found cause.
+2. AC3.5: the exact names of Orca's agent variables, to be read from orca-bridge before a test pins them.
