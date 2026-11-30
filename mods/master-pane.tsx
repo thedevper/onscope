@@ -3482,8 +3482,12 @@ export const register: Register = on => {
     const wide = width >= 90
     // The inner width of a cockpit box: three in a row when wide, two side by side when docked.
     const boxInner = Math.max(10, Math.floor((width - (wide ? 4 : 2)) / (wide ? 4 : 2)) - 4)
-    const box = (key: string, children: unknown, grow = 1, color: string = P.line) => (
-      <Box key={key} borderStyle="round" borderColor={color} flexDirection="column" paddingX={1} flexGrow={grow} minWidth={18}>{children}</Box>
+    // #779: in the wide row the counters keep their own width (flexShrink 0) and ON SCOPE starts from none (width 0,
+    // the basis a Box grows from, as Box takes no flexBasis), so it takes what the row leaves, never under its 18
+    // columns, and its long warning lines cut there instead of sizing the row and squeezing the counters until their
+    // labels wrap a letter a line. Docked, beside the quota, it keeps its own width.
+    const box = (key: string, children: unknown, grow = 1, fit: { flexShrink?: number; width?: number; minWidth?: number } = {}) => (
+      <Box key={key} borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} flexGrow={grow} minWidth={18} {...fit}>{children}</Box>
     )
     const meters = ['five_hour', 'seven_day'].map(kind => {
       const r = quota.find(q => q.kind === kind)
@@ -3540,19 +3544,19 @@ export const register: Register = on => {
           <Text bold color={P.text}>{parked}</Text>
         </Box>
       </Box>
-    ), 2)
+    ), 2, { flexShrink: 0 })
     const scopeBox = box('onscope-strip', [
       <Box key="scope-head" flexDirection="row" justifyContent="space-between">
         <Text color={P.dim}>ON SCOPE</Text>
         <Text color={outside ? P.warn : P.ok}>{edited.length ? `${inside}/${edited.length}` : '–'}</Text>
       </Box>,
-      <Text key="scope-bars">{snap.scopes.map(s => <Text key={`seg-${s.name}`} color={!s.owns || !s.edited ? P.track : s.outside.length ? P.bad : P.ok}>{'━'.repeat(Math.max(3, Math.floor(boxInner / Math.max(1, snap.scopes.length)) - 1))} </Text>)}</Text>,
+      <Text key="scope-bars" wrap="truncate-end">{snap.scopes.map(s => <Text key={`seg-${s.name}`} color={!s.owns || !s.edited ? P.track : s.outside.length ? P.bad : P.ok}>{'━'.repeat(Math.max(3, Math.floor(boxInner / Math.max(1, snap.scopes.length)) - 1))} </Text>)}</Text>,
       problemsInScope.length ? null : <Text key="scope-ok" color={P.dim}>{snap.scopes.length ? 'ทุก worker อยู่ใน owns' : 'ยังไม่มี worker'}</Text>,
       ...problemsInScope.map(s =>
         !s.owns
           ? <Text key={`scope-${s.name}`} color={P.dim} wrap="truncate-end">{s.name} ไม่มี owns</Text>
           : <Text key={`scope-${s.name}`} color={P.warn} wrap="truncate-end">⚠ {s.name} {s.inside}/{s.edited} นอก owns: {s.outside.slice(0, 2).join(', ')}{s.outside.length > 2 ? ` +${s.outside.length - 2}` : ''}</Text>),
-    ])
+    ], 1, wide ? { width: 0 } : {})
     // Wide: the three boxes in one row, as drawn. Docked at 40% (about 60 columns): quota and ON SCOPE
     // side by side, the counters under them.
     const cockpit = wide ? (

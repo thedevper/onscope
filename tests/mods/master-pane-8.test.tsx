@@ -1,7 +1,7 @@
 // Pane and inbox fixes of #655 and #647: a request already decided no longer counts as waiting, and a worker that waits
 // on a background task of its own, or on a time its Next names, shows as waiting rather than stalled.
 import { expect } from 'claude-code/testing'
-import { type Ui, AGENTS, DATA, NOW, OLD, QUEUE, START, pane, request, rowOf, stale, test, threads, workers, world } from './helpers/master-pane-world'
+import { type Ui, AGENTS, CLONE, DATA, NOW, OLD, QUEUE, START, journal, pane, request, rowOf, stale, test, threads, workers, world } from './helpers/master-pane-world'
 
 const W3 = { session: 'sess-w3', worker: 'worker-3', cwd: '/work/shop-demo-web-workers/worker-3', input: { command: 'git push -u origin feat/demo > tmp/push.log 2>&1', run_in_background: true } }
 const STEM = '1793471160963-31327'
@@ -205,5 +205,49 @@ test('a wait of its own is looked at again only after 30 s, and leaves the row o
   ui = await $.ui.mount(pane('terminal'))
   expect(await rowOf(ui, 'worker-3')).not.toContain('รองานเบื้องหลัง')
   expect(await rowOf(ui, 'worker-3')).not.toContain('ค้าง')
+  await ui.unmount()
+})
+
+// #779: the kit lays nothing out, so the props that decide the wide row are pinned: the counters keep their own width
+// (no shrink), and ON SCOPE starts from no width (width 0) with its 18-column floor, so its truncate-end lines cut to
+// what is left and it never falls to its border near 90 columns.
+const long = Array.from({ length: 6 }, (_, i) => `10:0${i} edit    ${CLONE}/docs/very/long/path/number-${i}/file-with-a-long-name.md`)
+test('wide cockpit: counters never shrink, ON SCOPE takes what is left and truncates', async ($, on) => {
+  world(on, { ...workers(), ...threads(), ...journal('sess-w2', long) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 200))
+  const [counters] = await ui.findAll({ key: 'counters' })
+  const [scope] = await ui.findAll({ key: 'onscope-strip' })
+  expect(counters?.props).toMatchObject({ flexShrink: 0 })
+  expect(scope?.props).toMatchObject({ width: 0, minWidth: 18, flexGrow: 1 })
+  // Each of its lines stays one cut line: the warnings and the bar.
+  const warned = await ui.findAll({ type: 'Text', text: /นอก owns/ })
+  expect(warned.length).toBeGreaterThan(0)
+  for (const t of warned) expect(t.props.wrap).toBe('truncate-end')
+  const bars = (await ui.findAll({ type: 'Text', text: /━/ })).filter(t => t.props.wrap !== undefined || /^[━ ]+$/.test(t.text ?? ''))
+  expect(bars.some(t => t.props.wrap === 'truncate-end')).toBe(true)
+  await ui.unmount()
+})
+
+// Docked, ON SCOPE sits beside the quota with its 18 columns: a width-0 start there could leave only its border.
+test('docked cockpit: ON SCOPE keeps its own minimum width beside the quota', async ($, on) => {
+  world(on, { ...workers(), ...threads(), ...journal('sess-w2', long) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal', 60))
+  const [scope] = await ui.findAll({ key: 'onscope-strip' })
+  expect(scope?.props.minWidth).toBe(18)
+  expect(scope?.props.width).toBeUndefined()
+  await ui.unmount()
+})
+
+// #764.3: worker-2 of AGENTS is blocked with no request or question of its own (it waits on the master's review). No
+// board column named รอคุณ is drawn under the รอคุณ box when that box says nothing waits.
+test('no รอคุณ column under a รอคุณ box that says nothing waits', async ($, on) => {
+  world(on, { ...workers(), ...threads() })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect((await ui.findAll({ key: 'waiting' }))[0]?.text).toMatch(/ไม่มีอะไรรอคุณ/)
+  expect((await ui.findAll({ key: 'count-รอคุณ' }))[0]?.text).toBe('รอคุณ0')
+  expect(await ui.findAll({ key: 'col-รอคุณ' })).toEqual([])
   await ui.unmount()
 })
