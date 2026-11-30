@@ -3,8 +3,9 @@
 // this path stays only for a yes the owner types in the master unasked. worker.mjs --pending lists what
 // every worker waits on (a PermissionRequest the broker queued, an [อนุมัติ] question in its thread), each with an id;
 // --approve <worker> <id> allow|deny decides one. An allow needs the master's own transcript to show the owner gave it:
-// the latest prompt is the owner's (as safety-confirm reads it: origin human, promptSource typed or queued, so a
-// remote-control prompt counts), is recent, says yes, and names the id or follows the master's reply that showed it.
+// the latest prompt that is not a peer's message or a task notification is the owner's (as safety-confirm reads it:
+// origin human, promptSource typed or queued, so a remote-control prompt counts; or one typed mid-turn, #763), is
+// recent, says yes, and names the id or follows the master's reply that showed it.
 // A worker's or peer's message, a task notification or a tool result is never that prompt; the owner's press in the
 // master's own AskUserQuestion that holds the id is the other proof (pressedProof, #352). A deny needs no proof.
 // Every decision is one line of D/approvals.jsonl (docs/formats.md), and a worker acts on a relayed approval only
@@ -87,9 +88,10 @@ const approves = (text, drop) => {
   return isYes(t) || APPROVE_WORDS.has(plainAnswer(t));
 };
 
-// The master's last reply before entry `at` that holds text: what the owner saw when typing it.
-const lastReplyBefore = (all, at) => {
-  const shown = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim());
+// The master's last reply before entry `at` that holds text: what the owner saw when typing it. A prompt typed mid-turn
+// is written when a tool ends, after text the master wrote since (#763): `until`, its typed time, leaves that out.
+const lastReplyBefore = (all, at, until) => {
+  const shown = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim() && !(Date.parse(x.timestamp) > until));
   return shown ? textOf(shown.message.content) : '';
 };
 
@@ -151,21 +153,36 @@ const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
 // `workers`: every worker's name, so a clause that names two workers ("worker-a and worker-b อนุมัติ") is still a plain yes.
 // `owners`: the worker of each id waiting now ({ id: name }).
 export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {} } = {}) {
-  const at = all.findLastIndex(isPrompt);
+  // #763: the newest prompt that is not a peer's message or a notification, as its own entry or typed mid-turn. A peer's
+  // message never approves, and one landing after the owner's yes no longer hides it (as with a press, #352).
+  let at = all.length;
+  let p;
+  // `skipped`: a peer's message, a notification (as a prompt or as a user entry isPrompt drops) or a meta line came after
+  // it, so the caller knows the yes is not the transcript's last user row.
+  let skipped = false;
+  for (let x; --at >= 0;) {
+    x = all[at];
+    p = promptOf(x);
+    if (p && !OTHERS.has(p.e.origin?.kind)) break;
+    if (p || (x?.type === 'user' && !isResult(x))) skipped = true;
+  }
   if (at < 0) return { ok: false, why: 'the master transcript holds no prompt' };
-  const e = all[at];
-  const text = textOf(e.message?.content).trim();
-  if (!typedByOwner(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${e.promptSource ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves${e.promptSource === 'suggestion_accepted' ? '. It is an accepted suggestion, Claude\'s own text: say so in your reply and have the owner type the yes in full' : ''}` };
+  const { text } = p;
+  const e = { ...p.e, timestamp: p.at };
+  // `at`: the prompt's row, for a caller that reads what came before it (push-grant's idShown).
+  const yes = { ok: true, entry: e, text, at, skipped };
+  const source = e.promptSource ?? e.inputSource;
+  if (!ownerTyped(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${source ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves${source === 'suggestion_accepted' ? '. It is an accepted suggestion, Claude\'s own text: say so in your reply and have the owner type the yes in full' : ''}` };
   if (!(now - Date.parse(e.timestamp) < WINDOW_MS)) return { ok: false, why: 'the owner\'s latest prompt is older than 15 minutes' };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
   // A path is no word of the yes ("./worker-a yes" is a plain yes: the name there is a folder's).
   if (!approves(unpathed(text), [name, ...(choice === undefined ? [] : [choice])])) {
     const named = namedYes(text, id, name, { siblings, workers, others, owners });
-    if (named === true) return { ok: true, entry: e, text };
+    if (named === true) return yes;
     const two = !holdsWord(text, id) && holdsWord(text, name) && siblings.length ? `; ${name} waits on ${siblings.join(', ')} too, so its name alone does not say which` : '';
     return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") is not a plain yes, nor a yes that names ${id}${named ? `: ${named}` : ''}${two}. Accepted: ${ACCEPTED_FORM(id, name)}` };
   }
-  if (holdsWord(text, id)) return { ok: true, entry: e, text }; // whole: a longer id that holds it is another id
+  if (holdsWord(text, id)) return yes; // whole: a longer id that holds it is another id
   // Any id the prompt names, waiting or not (decided, mistyped): a yes that names ids but not this one is not its yes.
   const named = text.match(ANY_ID) ?? [];
   if (named.length) return { ok: false, why: `the owner's yes names ${named.join(', ')}, not ${id}` };
@@ -173,12 +190,12 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   // names the worker in another word ("ok worker-a", "worker-a yes yes") is read as before: by what the reply showed.
   if (holdsWord(unpathed(text), name)) {
     const named = namedYes(text, id, name, { siblings, workers, others, owners });
-    if (named === true) return { ok: true, entry: e, text };
+    if (named === true) return yes;
     if (named || siblings.length) return { ok: false, why: `the owner's yes names ${name}${named ? `, but ${named}` : `, which waits on ${siblings.join(', ')} too, so its name alone does not say which`}. Accepted: ${ACCEPTED_FORM(id, name)}` };
   }
-  const reply = lastReplyBefore(all, at);
+  const reply = lastReplyBefore(all, at, Date.parse(p.at));
   const also = others.filter((x) => reply.includes(x));
-  if (holdsWord(reply, id) && !also.length) return { ok: true, entry: e, text };
+  if (holdsWord(reply, id) && !also.length) return yes;
   if (also.length) return { ok: false, why: `the master's reply showed ${id} with ${also.join(', ')}, and the owner's yes names none: ask again with the id, or have the owner name it` };
   return { ok: false, why: `neither the owner's latest prompt nor the master's reply just before it shows ${id}` };
 }
@@ -298,8 +315,8 @@ export function pressedProof(all, id, name, now = Date.now(), { choice, plain, o
   const answer = choiceLabel(e.toolUseResult.answers?.[question] ?? '');
   const want = choice ?? plain;
   if (want !== undefined ? !(labelIs(answer, want) || (want === plain && yesBuilt(answer, name, from ?? id))) : !approves(answer, [name])) return no(`the owner pressed "${answer.slice(0, 80)}", not ${want === undefined ? 'a yes' : `"${want}"`}`, e.timestamp);
-  const after = all.slice(all.indexOf(e) + 1).map(promptOf).find((p) => p && typedByOwner(p.e) && (isStop(p.text) || NO.test(p.text)));
-  if (after) return no(`the owner's prompt "${after.text.slice(0, 80)}" after the press reads as a stop or a no`, after.e.timestamp);
+  const after = all.slice(all.indexOf(e) + 1).map(promptOf).find((p) => p && ownerTyped(p.e) && (isStop(p.text) || NO.test(p.text)));
+  if (after) return no(`the owner's prompt "${after.text.slice(0, 80)}" after the press reads as a stop or a no`, after.at);
   return { ok: true, entry: { timestamp: e.timestamp, promptSource: 'pressed' }, text: answer, ...(from ? { via: 'reworded', from } : {}) };
 }
 
@@ -344,18 +361,27 @@ function covers(text, reply, name, pr) {
 }
 // An owner prompt as the transcript has it: its own entry, or the queued_command attachment it was absorbed as when it
 // arrived while a tool ran (as safety-confirm reads it), so a stop typed while the master was busy still counts.
+// `at`: when the owner typed it; for a mid-turn one that is the attachment's own time, not the entry's (when it was
+// absorbed, maybe minutes later), so the 15-minute window, an ask's time and a later no are read against the typing (#763).
 const promptOf = (x) => {
   if (isPrompt(x)) return { e: x, text: textOf(x.message?.content).trim(), at: x.timestamp };
-  if (x?.type === 'attachment' && x.attachment?.type === 'queued_command') return { e: x.attachment, text: String(x.attachment.prompt ?? '').trim(), at: x.timestamp ?? x.attachment.timestamp };
+  if (x?.type === 'attachment' && x.attachment?.type === 'queued_command') return { e: x.attachment, text: textOf(x.attachment.prompt).trim(), at: x.attachment.timestamp ?? x.timestamp };
 };
+// #763: the owner's typing, as its own prompt (typedByOwner) or absorbed mid-turn. Claude Code (2.1.33x) writes a
+// mid-turn message only as that attachment: origin human, humanTurn, commandMode prompt and no promptSource; an
+// accepted suggestion there carries inputSource suggestion_accepted (measured on real transcripts, 2026-11-30).
+// safety-confirm.mjs typedByOwner does not read that shape yet: when it does, this folds into it.
+const OTHERS = new Set(['peer', 'task-notification']);
+const ownerTyped = (e) => typedByOwner(e) || (e?.type === 'queued_command' && e.isMeta !== true && e.origin?.kind === 'human' && e.humanTurn === true
+  && e.commandMode === 'prompt' && e.promptSource === undefined && (e.inputSource === undefined || e.inputSource === 'typed' || e.inputSource === 'queued'));
 export function orderProof(all, name, now = Date.now(), { pr } = {}) {
   for (let at = all.length - 1; at >= 0; at--) {
     const p = promptOf(all[at]);
-    if (!p || !typedByOwner(p.e)) continue;
+    if (!p || !ownerTyped(p.e)) continue;
     if (!(now - Date.parse(p.at) < RELAY_MS)) break;
     const { text } = p;
     const e = { ...p.e, timestamp: p.at };
-    const reply = lastReplyBefore(all, at);
+    const reply = lastReplyBefore(all, at, Date.parse(p.at));
     const mine = covers(text, reply, name, pr);
     // Newest first: a stop (in an order or after it) refuses before any older order is read, unless its numbers pick
     // only other workers on the list the reply just before it showed ("don't merge 2" leaves item 1 merged); a stop

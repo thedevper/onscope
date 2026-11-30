@@ -102,7 +102,7 @@ if (o.grant !== undefined) {
   // The same branches for the same worker give the same id, so a yes from before this ask (an earlier round, revoked
   // since) is no yes for it.
   if (!(Date.parse(proof.entry.timestamp) >= Date.parse(ask.at))) fail(`not granted: the owner's yes is from before this ask of ${id} (${hhmm(ask.at)}): show the owner the --ask line again and run this on their new yes. Nothing was recorded`);
-  if (!idShown(rows, proof.entry, id, ask.at, ask.branches)) fail(`not granted: the owner's yes ("${proof.text.slice(0, 80)}") does not name ${id}, nor does your reply just before it show it: show the owner the --ask line with ${id}, then run this again on their yes. Nothing was recorded`);
+  if (!idShown(rows, proof.at, proof.text, proof.entry.timestamp, id, ask.at, ask.branches)) fail(`not granted: the owner's yes ("${proof.text.slice(0, 80)}") does not name ${id}, nor does your reply just before it show it: show the owner the --ask line with ${id}, then run this again on their yes. Nothing was recorded`);
   const rec = { at: new Date().toISOString(), kind: 'grant', id, worker: w.name, started: w.started, branches: ask.branches, by: 'owner', via: 'master', master: sid, prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp };
   const fresh = withLock(file, () => Boolean(openAsk(grantsOf(D), w, id)) && (record(D, rec), true));
   if (!fresh) fail(`${id} was granted meanwhile: nothing changed`);
@@ -146,16 +146,15 @@ function transcriptOf(sid) {
   return null;
 }
 
-// Whether the owner's yes `entry` is for this grant: it names the id, or the master's last reply with text before it
+// Whether the owner's yes (`said`, at row `at` of the transcript and typed at `typed`, as ownerProof found it; a reply written after the typing, before a mid-turn yes was absorbed, was not seen) is for this grant: it names the id, or the master's last reply with text before it
 // shows the id and no other id, and was written after the ask (a question's a-<8 hex> or a request's <n>-<n>, waiting or not). ownerProof counts only
 // the ids it is given as others, and a worker's open questions live in its thread, so a reply that showed one beside the
 // grant leaves a plain yes unsaid; "<worker> อนุมัติ" is no yes for a grant either unless the id was shown alone.
-function idShown(all, entry, id, since, branches = []) {
+function idShown(all, at, said, typed, id, since, branches = []) {
   const whole = (t) => new RegExp(`(?<![\\w-])${id}(?![\\w-])`).test(t);
-  const at = all.indexOf(entry);
-  if (at < 0) return false;
-  if (whole(textOf(entry.message?.content))) return true;
-  const reply = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim());
+  if (!(at >= 0)) return false;
+  if (whole(said)) return true;
+  const reply = all.slice(0, at).findLast((x) => x?.type === 'assistant' && textOf(x.message?.content).trim() && !(Date.parse(x.timestamp) > Date.parse(typed)));
   const text = reply && Date.parse(reply.timestamp) >= Date.parse(since) ? textOf(reply.message.content) : '';
   // A granted branch such as fix/737-1 is no request id: drop each branch where it stands as a whole name (an origin/ or
   // refs/heads/ before it and a sentence's period after it are no part of a name), never inside another word, so a short

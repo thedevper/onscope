@@ -3754,11 +3754,10 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
   const shown = a.reply('refund asks to run git push (1763300000000-4242). อนุมัติไหม?');
   const peer = { type: 'user', isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock' }, promptSource: 'system', message: { role: 'user', content: 'อนุมัติ 1763300000000-4242' }, timestamp: new Date().toISOString() };
   for (const [why, rows, said] of [
-    ['a worker\'s or peer\'s message after the owner\'s yes', [shown, a.prompt('yes'), peer], /not the owner's own \(origin peer/],
+    ['a peer\'s message alone', [shown, peer], /holds no prompt/],
     ['a suggestion the owner accepted (Claude\'s own text)', [shown, a.prompt('yes', { promptSource: 'suggestion_accepted' })], /promptSource suggestion_accepted/],
     // #425: a notification is skipped when the latest prompt is looked for, and it never is the yes itself.
     ['a task notification', [shown, a.prompt('yes', { origin: { kind: 'task-notification' }, promptSource: 'system' })], /holds no prompt/],
-    ['a task notification after a peer\'s message', [shown, a.prompt('yes'), peer, a.prompt('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' }, promptSource: 'system' })], /not the owner's own \(origin peer/],
     ['a no', [shown, a.prompt('ไม่อนุมัติ 1763300000000-4242')], /not a plain yes/],
     ['a yes to something the reply did not show', [a.reply('merge PR #3?'), a.prompt('yes')], /neither the owner's latest prompt nor the master's reply/],
     ['a yes older than 15 minutes', [shown, a.prompt('yes', { timestamp: new Date(Date.now() - 16 * 60_000).toISOString() })], /older than 15 minutes/],
@@ -3770,9 +3769,62 @@ test('--approve allow is refused unless the owner\'s latest prompt in the master
     assert.equal(a.decision(), null, why);
     assert.deepEqual(a.records(), [], why);
   }
+  // #763: with the pane down the refusal names the AskUserQuestion form up front.
+  a.say([shown, a.prompt('maybe')]);
+  assert.match(run(s, ['--approve', 'refund', a.req.id, 'allow']).stderr, /If the pane is not running, ask it with AskUserQuestion whose question starts "refund \(1763300000000-4242\)"/);
+  // #763: a peer's message after the owner's yes, a notification after it or not, does not hide the yes.
+  a.say([shown, a.prompt('yes'), peer, a.prompt('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' }, promptSource: 'system' })]);
+  const after = run(s, ['--approve', 'refund', a.req.id, 'allow']);
+  assert.equal(after.code, 0, after.stderr);
+  assert.equal(a.records()[0].prompt, 'yes');
+  rmSync(join(s.data, 'queue', `${a.req.id}.decision`));
+  rmSync(join(s.data, 'approvals.jsonl'));
   // The owner naming the id in the prompt is enough without the reply showing it.
   a.say([a.reply('two requests wait.'), a.prompt('อนุมัติ 1763300000000-4242')]);
   assert.equal(run(s, ['--approve', 'refund', a.req.id, 'allow']).code, 0);
+});
+
+// #763: a peer's message no longer hides an older yes, so a yes typed before an id was asked must not approve it.
+test('--approve allow refuses a typed yes from before the request was asked, and records a mid-turn yes as such', () => {
+  const s = setup();
+  const a = approvals(s);
+  const fresh = { ...a.req, id: `${Date.now() - 60_000}-4243`, nonce: 'e'.repeat(32) };
+  writeFileSync(join(s.data, 'queue', `${fresh.id}.json`), JSON.stringify(fresh));
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  a.say([{ ...a.reply(`refund asks to push (${fresh.id})`), timestamp: ago(3 * 60_000) }, a.prompt(`อนุมัติ ${fresh.id}`, { timestamp: ago(2 * 60_000) })]);
+  const r = run(s, ['--approve', 'refund', fresh.id, 'allow']);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, new RegExp(`from before ${fresh.id} was asked`));
+  assert.deepEqual(a.records(), []);
+  const midTurn = { type: 'attachment', timestamp: ago(0), attachment: { type: 'queued_command', prompt: `อนุมัติ ${fresh.id}`, commandMode: 'prompt', origin: { kind: 'human' }, humanTurn: true, timestamp: ago(10_000) } };
+  a.say([a.reply(`refund asks to push (${fresh.id})`), midTurn]);
+  const ok = run(s, ['--approve', 'refund', fresh.id, 'allow']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.deepEqual([a.records()[0].promptSource, a.records()[0].promptAt], ['mid-turn', midTurn.attachment.timestamp]);
+});
+
+// #763: a question with no recorded ask time cannot date the yes, so a yes a peer's message came after is refused: it may
+// be an old yes naming the id, typed before the question was asked. The same yes as the last prompt still approves.
+test('--approve allow on a question with no ask time refuses a yes a peer message came after', () => {
+  const s = setup();
+  const a = approvals(s);
+  const id = a.qid.exec(run(s, ['--pending']).stdout)[1];
+  const yes = a.prompt(`อนุมัติ ${id}`, { timestamp: new Date(Date.now() - 5 * 60_000).toISOString() });
+  const peer = { type: 'user', isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock' }, promptSource: 'system', message: { role: 'user', content: 'refund: ready' }, timestamp: new Date().toISOString() };
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), yes, peer]);
+  listAgents(s, []);
+  const r = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stderr, new RegExp(`when ${id} was asked is not recorded`));
+  assert.deepEqual(a.records(), []);
+  // A task notification written as a user entry (no prompt to isPrompt) after the old yes is refused the same way.
+  const note = { type: 'user', origin: { kind: 'task-notification' }, promptSource: 'system', message: { role: 'user', content: '<task-notification>done</task-notification>' }, timestamp: new Date().toISOString() };
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), yes, note]);
+  assert.equal(run(s, ['--approve', 'refund', id, 'allow']).code, 1, 'a notification entry after the old yes');
+  assert.deepEqual(a.records(), []);
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), yes]);
+  const ok = run(s, ['--approve', 'refund', id, 'allow']);
+  assert.equal(ok.code, 0, ok.stderr);
 });
 
 // #737: an open push-grant ask (push-grant.mjs --ask) waits beside the broker's requests, so a plain yes after a reply
@@ -5078,7 +5130,7 @@ test('the master leaves every approval to the pane in one line, keeps --approve 
   const line = skill.split('\n').find((l) => l.startsWith('- **Approvals** ('));
   assert.ok(line);
   assert.match(line, /one place to answer, the master pane/);
-  assert.match(line, /its id \(from `--pending`\), what it asks and `รอในแท็บ pane`.*; never ask it again in chat, never AskUserQuestion it/);
+  assert.match(line, /its id \(from `--pending`\), what it asks and `รอในแท็บ pane`.*; never ask it again in chat, never AskUserQuestion it, unless the pane is not running: then one AskUserQuestion whose question starts `<worker> \(<id>\)`/);
   assert.match(line, /\*\*A yes the owner types here unasked\*\*/);
   assert.match(line, /--approve <worker> <id> allow/);
   assert.match(line, /Never tell the owner to go to a worker's session or type there/);
@@ -5093,7 +5145,7 @@ test('the master leaves every approval to the pane in one line, keeps --approve 
   assert.equal(res.code, 0, res.stderr);
   const rule = contextOf(res.stdout).split('\n').find((l) => l.includes('Every approval is answered in the pane'));
   assert.ok(rule, 'rule 7 says the pane is where an approval is answered');
-  assert.match(rule, /`รอในแท็บ pane`\) and never ask it again in this chat: no AskUserQuestion/);
+  assert.match(rule, /`รอในแท็บ pane`\) and never ask it again in this chat: no AskUserQuestion, no "yes\?", unless the pane is not running: then one AskUserQuestion whose question starts `<worker> \(<id>\)`/);
   assert.match(rule, /Only a yes or no the owner types here unasked[^.]*goes through `worker\.mjs --approve`/);
   assert.match(rule, /Never send the owner to a worker's session to approve/);
 });

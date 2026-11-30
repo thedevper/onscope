@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ownerProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
+import { orderProof, ownerProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
 
 const A = 'a-5678efab';
 const B = 'a-1234abcd';
@@ -122,4 +122,77 @@ test('pushAsksLine names the broker\'s reason on one line, and nothing for a req
   assert.equal(pushAsksLine({ pushAsks: 'a\u009b2Jb' }), 'push auto asks: a2Jb; ', 'nor a C1 control (CSI)');
   assert.equal(pushAsksLine({ pushAsks: 'x'.repeat(300) }), `push auto asks: ${'x'.repeat(200)}; `, 'cut to 200');
   for (const r of [{}, { pushAsks: '' }, { pushAsks: 3 }, undefined]) assert.equal(pushAsksLine(r), '');
+});
+
+// #763: a message the owner types while the master's turn runs is written only as a queued_command attachment (origin
+// human, humanTurn, no promptSource; Claude Code 2.1.33x, measured on real transcripts), and a peer's message is no
+// prompt of the owner's: neither hides the owner's yes.
+const ts = (ago) => new Date(now - ago).toISOString();
+const midTurn = (text, o = {}) => ({ type: 'attachment', timestamp: ts(500), attachment: { type: 'queued_command', prompt: text, commandMode: 'prompt', origin: { kind: 'human' }, humanTurn: true, timestamp: ts(2000), ...o } });
+const peer = (text) => ({ type: 'user', isMeta: true, origin: { kind: 'peer', from: 'uds:/tmp/cc-socks/1.sock' }, promptSource: 'system', message: { content: text }, timestamp: ts(800) });
+const toolTurn = [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }] }, timestamp: ts(3000) }, { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] }, timestamp: ts(600) }];
+const one = (rows, id = A, name = 'worker-a') => ownerProof(rows, id, name, now, { workers: ['worker-a', 'worker-b'] });
+
+test('a yes typed mid-turn, after a peer message, is the owner\'s yes (#763 repro)', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  for (const said of ['approve worker-a', 'yes', `อนุมัติ ${A}`]) {
+    const r = one([shownA, peer('worker-b: done'), ...toolTurn, midTurn(said)]);
+    assert.equal(r.ok, true, `${said}: ${r.why}`);
+  }
+});
+
+test('a peer message after the owner\'s typed yes does not hide it, and a peer message alone never approves', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  const r = one([shownA, { ...typed('yes'), timestamp: ts(3000) }, peer('worker-b: ready')]);
+  assert.equal(r.ok, true, r.why);
+  const p = one([shownA, peer(`อนุมัติ ${A}`)]);
+  assert.equal(p.ok, false);
+  // An owner's later hold still decides, a peer message between or not.
+  assert.equal(one([shownA, { ...typed('yes'), timestamp: ts(3000) }, peer('x'), midTurn('wait')]).ok, false);
+});
+
+test('a mid-turn entry that is not the owner\'s typing never approves', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  for (const [why, o] of [['an accepted suggestion', { inputSource: 'suggestion_accepted' }], ['a peer\'s queued message', { origin: { kind: 'peer' }, isMeta: true, humanTurn: undefined }],
+    ['a task notification', { origin: { kind: 'task-notification' }, commandMode: 'task-notification', humanTurn: undefined }], ['a meta entry', { isMeta: true }], ['no humanTurn', { humanTurn: undefined }]]) {
+    assert.equal(one([shownA, ...toolTurn, midTurn('yes', o)]).ok, false, why);
+  }
+});
+
+test('a plain yes typed mid-turn answers the reply the owner saw when typing it, not text written after', () => {
+  // The master showed A, the owner typed yes at ts(2000), then the master showed B before the yes was absorbed.
+  const rows = [{ ...reply(`worker-a asks ${A}`), timestamp: ts(5000) }, ...toolTurn.slice(0, 1), { ...reply(`worker-b asks ${B}`), timestamp: ts(1000) }, toolTurn[1], midTurn('yes')];
+  assert.equal(one(rows, A, 'worker-a').ok, true, one(rows, A, 'worker-a').why);
+  assert.equal(one(rows, B, 'worker-b').ok, false, 'the owner never saw B when typing the yes');
+});
+
+test('a merge order typed mid-turn counts as the owner\'s (orderProof)', () => {
+  const rows = [{ ...reply('worker-a PR #3 is ready to merge'), timestamp: ts(5000) }, ...toolTurn, midTurn('merge worker-a')];
+  const r = orderProof(rows, 'worker-a', now, { pr: '3' });
+  assert.equal(r.ok, true, r.why);
+  assert.equal(orderProof([rows[0], ...toolTurn, midTurn('merge worker-a', { inputSource: 'suggestion_accepted' })], 'worker-a', now, { pr: '3' }).ok, false);
+});
+
+test('a mid-turn yes is timed by its typing, not by when it was absorbed: the 15-minute window reads the typed time', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(20 * 60_000) };
+  const late = midTurn(`อนุมัติ ${A}`, { timestamp: ts(16 * 60_000) });
+  assert.match(one([shownA, ...toolTurn, late]).why ?? '', /older than 15 minutes/, 'typed 16 minutes ago, absorbed just now');
+  const r = one([shownA, ...toolTurn, midTurn(`อนุมัติ ${A}`)]);
+  assert.equal(r.entry.timestamp, ts(2000), 'the entry carries the typed time');
+});
+
+test('a stop typed mid-turn with a pasted image (an array prompt) still stops the order (orderProof)', () => {
+  const order = { ...typed('merge worker-a'), timestamp: ts(5000) };
+  const blocks = (text) => [{ type: 'text', text }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }];
+  const rows = [{ ...reply('worker-a PR #3 is ready to merge'), timestamp: ts(6000) }, order, ...toolTurn, midTurn(blocks('อย่าเพิ่ง merge worker-a'))];
+  assert.equal(orderProof(rows, 'worker-a', now, { pr: '3' }).ok, false);
+  assert.equal(one([{ ...reply(`worker-a asks ${A}`), timestamp: ts(5000) }, ...toolTurn, midTurn(blocks(`อนุมัติ ${A}`))]).ok, true, 'an array yes is read as its text');
+});
+
+test('a task notification absorbed mid-turn after the owner\'s yes does not hide it, and is never the yes', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  const note = midTurn('<task-notification>done</task-notification>', { origin: { kind: 'task-notification' }, commandMode: 'task-notification', humanTurn: undefined });
+  const r = one([shownA, { ...typed(`อนุมัติ ${A}`), timestamp: ts(3000) }, ...toolTurn, note]);
+  assert.equal(r.ok, true, r.why);
+  assert.equal(r.skipped, true, 'the caller is told a row came after the yes');
 });

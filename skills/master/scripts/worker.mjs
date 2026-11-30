@@ -1151,6 +1151,10 @@ async function approve(name, [id, verdict, choice, ...more]) {
   // The --pending run it reads names this master's own worker command (PENDING_LINE), as given or with `~` for home.
   const worker = [WORKER_CMD, ...(WORKER_CMD.startsWith(`${home()}/`) ? [`~${WORKER_CMD.slice(home().length)}`] : [])];
   const reworded = q ? { text: q, choices, since: lastDecision(D, name)?.at, asks, worker } : undefined;
+  // #763: a typed yes from before this id was asked is no yes for it, though only peers' messages came since. When the
+  // ask's time is not recorded, a yes a peer's message or a notification came after is refused: it may be that old one.
+  const askedAt = asks.find((a) => a.worker === name && a.id === id)?.at;
+  if (proof.ok && (Number.isFinite(askedAt) ? !(Date.parse(proof.entry.timestamp) >= askedAt) : proof.skipped)) proof = { ok: false, why: Number.isFinite(askedAt) ? `the owner's latest prompt is from before ${id} was asked` : `a peer's message or a notification came after the owner's latest prompt, and when ${id} was asked is not recorded, so the yes may be older than it` };
   const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at, reworded }) : null;
   if (pressed && !proof.ok) proof = pressed.ok ? pressed : { ok: false, why: `${proof.why}; nor did the owner press it: ${pressed.why}` };
   // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299).
@@ -1167,12 +1171,12 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
   if (allow && !proof.ok && asksOf(w).some((r) => r.what === q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
-  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked`);
+  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked. If the pane is not running, ask it with AskUserQuestion whose question starts "${name} (${id})", then run this again on the owner's press (#763)`);
   const at = new Date().toISOString();
   const rec = {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),
     by: proof.ok ? 'owner' : 'master', via: 'master', master: sid,
-    ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource } : {}),
+    ...(proof.ok ? { prompt: proof.text.slice(0, 200), promptAt: proof.entry.timestamp, promptSource: proof.entry.promptSource ?? 'mid-turn' } : {}),
     ...(proof.via ? { proof: proof.via } : {}), ...(proof.from ? { from: proof.from } : {}),
   };
   if (req) {

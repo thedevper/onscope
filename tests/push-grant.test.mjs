@@ -309,3 +309,18 @@ test('--revoke refuses an unknown worker or an id that names no live grant, and 
   assert.equal(cli(s, '--revoke', 'worker-1').status, 1, 'nothing left to revoke');
   assert.equal(lines(join(s.data, 'push-grants.jsonl')).filter((r) => r.kind === 'revoke').length, 2, 'a refused revoke records nothing');
 });
+
+// #763: the owner's yes typed while the master's turn runs is written only as a queued_command attachment.
+test('a yes typed mid-turn grants; one typed before the ask, though absorbed after it, does not', () => {
+  const s = setup();
+  const id = idOf(cli(s, '--ask', 'worker-1', 'feat/a').stdout);
+  const midTurn = (text, typedAt) => ({ type: 'attachment', timestamp: now(), attachment: { type: 'queued_command', prompt: text, commandMode: 'prompt', origin: { kind: 'human' }, humanTurn: true, timestamp: typedAt } });
+  said(s, reply(`worker-1 ${id} push grant`), midTurn(`yes ${id}`, new Date(Date.now() - 60_000).toISOString()));
+  const early = cli(s, '--grant', 'worker-1', id);
+  assert.equal(early.status, 1, 'typed a minute before the ask');
+  assert.match(early.stderr, /from before this ask/);
+  said(s, reply(`worker-1 ${id} push grant`), midTurn('yes', now()));
+  const g = cli(s, '--grant', 'worker-1', id);
+  assert.equal(g.status, 0, g.stderr);
+  assert.equal(lines(join(s.data, 'push-grants.jsonl')).at(-1).prompt, 'yes');
+});
