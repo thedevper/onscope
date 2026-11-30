@@ -92,6 +92,9 @@ function resume({ cwd, session_id }) {
 const semver = (s) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(s)?.slice(1).map(Number);
 const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
+// ONSCOPE_VERSION_CHECK_MS, a test seam as ONSCOPE_MEMORY_MS is: a loaded full test run can pass 3 s on a local fixture
+// remote, and the failure is cached, so the fixture's tests set it high (#752).
+const lsRemoteMs = (n = Number(process.env.ONSCOPE_VERSION_CHECK_MS)) => (Number.isSafeInteger(n) && n > 0 ? n : 3000);
 function remoteTags(url) {
   const file = join(dataDir(), 'version-check.json');
   let old;
@@ -103,7 +106,7 @@ function remoteTags(url) {
   // refuses a url that reads as an option.
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
   mkdirSync(dataDir(), { recursive: true });
-  const res = spawnSync('git', ['ls-remote', '--tags', '--', url], { cwd: dataDir(), timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env });
+  const res = spawnSync('git', ['ls-remote', '--tags', '--', url], { cwd: dataDir(), timeout: lsRemoteMs(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env });
   const tags = res.status === 0 ? [...res.stdout.matchAll(/\trefs\/tags\/(v?\d+\.\d+\.\d+)$/gm)].map((m) => m[1]) : null;
   try { writeJsonAtomic(file, { url, at: Date.now(), tags }); } catch {}
   return tags ?? [];

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, run, tempDir } from './helpers.mjs';
@@ -120,7 +120,7 @@ function installed({ version = '0.3.5', tags = [], annotated = [], remote = true
   writeFileSync(join(loc, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: 'mk', plugins: [{ name: 'rodu', source: { source: 'github', repo: 'o/rodu' } }, { name: 'onscope', source }] }));
   writeFileSync(join(cfg, 'plugins', 'known_marketplaces.json'), entry ?? JSON.stringify({ mk: { source: { source: 'git', url: `file://${repo}` }, installLocation: loc } }));
   const start = (source = 'startup', { pluginRoot = root, env = {} } = {}) => {
-    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: pluginRoot, ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's1' }) });
+    const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: pluginRoot, ONSCOPE_VERSION_CHECK_MS: '60000', ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's1' }) });
     check(res);
     return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
   };
@@ -182,6 +182,19 @@ test('the remote is asked at most once a day: the cached tags answer until the d
   const failed = JSON.parse(readFileSync(cache, 'utf8'));
   assert.equal(failed.tags, null);
   assert.ok(Date.now() - failed.at < 60e3, 'the failure is cached with its time');
+});
+
+test('a remote slower than the check\'s timeout says nothing and caches the failure; within it, the line comes', () => {
+  // A git whose ls-remote takes 1 s: past a 300 ms timeout, within the fixture's 60 s. The second start shows the fake
+  // still reaches the real git, so the first one's silence is the timeout's.
+  const bin = tempDir();
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\n[ "$1" = ls-remote ] && sleep 1\nPATH="${PATH#*:}" exec git "$@"\n');
+  chmodSync(join(bin, 'git'), 0o755);
+  const PATH = `${bin}:${process.env.PATH}`;
+  const slow = installed({ tags: ['v0.3.6'] });
+  assert.doesNotMatch(slow.start('startup', { env: { PATH, ONSCOPE_VERSION_CHECK_MS: '300' } }), /is installed;/);
+  assert.equal(JSON.parse(readFileSync(slow.cache, 'utf8')).tags, null, 'the timed-out call is cached as a failure');
+  assert.match(installed({ tags: ['v0.3.6'] }).start('startup', { env: { PATH } }), warn);
 });
 
 test('the same tag, an older one, no tags, a missing or bad marketplace say nothing', () => {

@@ -536,8 +536,10 @@ test('without CMUX ids the master\'s surface and workspace are found from cmux t
 
 test('restart.mjs --self in a cmux surface ends the master and types its line there, and refuses a surface that does not run it', () => {
   const dir = tempDir();
-  // A fake cmux: top lists this run's claude (restart.mjs's parent) under the surface, unless FAKE_OTHER; send records its arguments.
-  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nif [ "$3" = top ]; then [ "$4" = --all ] || exit 2; [ -n "$FAKE_FAIL" ] && { echo 'socket gone' >&2; exit 1; }; c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tworkspace\\tWS-1\\tWIN\\tw\\n0\\t1\\t1\\tpane\\tP\\tWS-1\\t\\n0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args"\n`);
+  // A fake cmux: top lists this run's claude (restart.mjs's parent) under the surface, unless FAKE_OTHER; send records its arguments,
+  // whole: the helper that sends runs on after restart.mjs ends, and a redirect makes the file empty before printf fills it
+  // (#725), so the wait below must see args only once it is written.
+  writeFileSync(join(dir, 'cmux'), `#!/bin/sh\nif [ "$3" = top ]; then [ "$4" = --all ] || exit 2; [ -n "$FAKE_FAIL" ] && { echo 'socket gone' >&2; exit 1; }; c=$(ps -o ppid= -p $PPID | tr -d ' '); [ -n "$FAKE_OTHER" ] && c=1; printf '0\\t1\\t1\\tworkspace\\tWS-1\\tWIN\\tw\\n0\\t1\\t1\\tpane\\tP\\tWS-1\\t\\n0\\t1\\t1\\tsurface\\t${SURF}\\tP\\tx\\n0\\t1\\t1\\tprocess\\t%s\\t${SURF}\\tclaude\\n' "$c"; exit 0; fi\nprintf '%s\\n' "$@" > "${dir}/args.tmp" && mv "${dir}/args.tmp" "${dir}/args"\n`);
   chmodSync(join(dir, 'cmux'), 0o755);
   const env = { ...masterEnv(CMUX_MASTER), HOME: dir, PATH: `${dir}:${CLAUDE_DIR}:/usr/bin:/bin` };
   // As in a cmux surface, a shell runs the master's claude: sh, kept by the command after it, starts bash, which becomes it.
@@ -576,7 +578,9 @@ test('restart.mjs --self in a cmux surface ends the master and types its line th
   assert.equal(r.code, 143, 'the idle claude was ended (SIGTERM) by the helper');
   assert.match(r.stdout, /^onscope-master: restarting; this turn ends here: \/bin\/sh /);
   assert.match(r.stdout, /if it is not back in a few seconds, type in its tab: cd /);
-  for (let i = 0; i < 50 && !existsSync(join(dir, 'args')); i++) sleepMs(100);
+  // Up to 20 s, the time each run above may take: a loaded full run can be slow to reach the send (#725).
+  for (let i = 0; i < 200 && !existsSync(join(dir, 'args')); i++) sleepMs(100);
+  assert.ok(existsSync(join(dir, 'args')), 'the helper typed the line within 20 s');
   const sent = readFileSync(join(dir, 'args'), 'utf8').split('\n');
   assert.deepEqual(sent.slice(0, 6), ['send', '--workspace', 'WS-1', '--surface', SURF, '--']);
   assert.match(sent[6], new RegExp(`^cd '/work/proj' && claude .*--mcp-config .* --resume '${SID}' --name onscope-master\\\\n$`));
