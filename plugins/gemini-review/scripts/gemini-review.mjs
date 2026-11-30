@@ -168,9 +168,9 @@ const SECRETS = [
 // holds private_key or api_key, or it ends in such a word: secret_value, tokenString, SECRET_KEY_BASE, mytoken. An
 // unquoted value (YAML, .env, export) counts only when the key ends in such a word or in pass (DB_PASS), or in it and a
 // last part `key` (SECRET_KEY), so token_url: https://… and password_min_length: 12 pass, and when it holds a character
-// no code name has, such as a digit, and is not all digits, so `token = process.env.TOKEN` and `password: userInput` pass and an all-letter
+// no code name has, such as a digit, and is not a plain number (12, 0.38, .5, -1.5e-3; an exponent of at most 3 digits, so 12345e67890 counts: #758), so `token = process.env.TOKEN` and `password: userInput` pass and an all-letter
 // unquoted value is missed. Only a value that is wholly a ${…}, $VAR, <…>, {{…}} or %…% reference is skipped.
-const ASSIGN = /["']?([A-Za-z_][\w.-]{0,80})["']?\s{0,20}[:=]\s{0,20}(?:(["'])([^"'\s]{8,500})\2|(?!\d{1,500}(?=[\s;,#]|$))(?=[^\s"'`#,;(){}<>]{8})(?=([A-Za-z_.]{0,499}[^A-Za-z_.\s"'`#,;(){}<>][^\s"'`#,;(){}<>]{0,499}))\4(?=[\s;,#]|$))/g;
+const ASSIGN = /["']?([A-Za-z_][\w.-]{0,80})["']?\s{0,20}[:=]\s{0,20}(?:(["'])([^"'\s]{8,500})\2|(?![-+]?(?:\d{1,500}(?:\.\d{0,500})?|\.\d{1,500})(?:[eE][-+]?\d{1,3})?(?=[\s;,#]|$))(?=[^\s"'`#,;(){}<>]{8})(?=([A-Za-z_.]{0,499}[^A-Za-z_.\s"'`#,;(){}<>][^\s"'`#,;(){}<>]{0,499}))\4(?=[\s;,#]|$))/g;
 // (?=(…))\4 takes the run whole, never backtracked into, and every repeat is capped, so a long line costs linear time.
 const parts = (k) => k.replace(/(?<=[a-z0-9])(?=[A-Z])/g, '_').replace(/[.-]/g, '_').toLowerCase();
 const WORD = '(?:password|passwd|pwd|secret|token|credential|apikey)s?\\d*';

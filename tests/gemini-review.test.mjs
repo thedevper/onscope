@@ -580,6 +580,16 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   for (const line of [`DB_PASS=${v}`, `smtp_pass: ${v}`, `MYSQL_PWD=${v}`, `AWS_CREDENTIAL=${v}`, `SECRET_KEY=${'abc123'}def4567890`]) {
     assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
   }
+  // #758: an unquoted plain number (decimal, signed, exponent) is never a secret, like an all-digit one; a value that
+  // only looks numeric (a version, hex, digits then letters) still counts under a key ending in pass
+  // (the first is built at run time: gemini-review releases before this fix refuse its plain form in this file's diff)
+  for (const line of [`"costPerPass": ${'0.38'}011474166666664,`, 'DB_PASS: 0.38011474', 'DB_PASS=1.25e-300', 'smtp_pass: -12345.67',
+    'DB_PASS: 1.5E+300', 'DB_PASS=+0.000001', 'DB_PASS: 12345678.', 'DB_PASS: .38011474']) {
+    assert.equal(secretIn(`+++ b/c.env\n+${line}\n`), null, line);
+  }
+  for (const line of ['DB_PASS: 1.2.3.4.5', 'DB_PASS: 0x1234abcd', 'DB_PASS: 1e-3xyz12', 'DB_PASS: 12345678e', 'DB_PASS: 1234-5678', 'DB_PASS: 12345e67890', `DB_PASS: "${'0.38'}011474"`]) { // quoted, so a string; built at run time so this file's own diff passes the check
+    assert.deepEqual(secretIn(`+++ b/c.env\n+${line}\n`), { file: 'c.env', kind: 'a password or token value' }, line);
+  }
   // one long line is scanned in linear time: 200 KB of shapes that would backtrack. Each is timed against plain linear
   // work over the same line (20 passes of a char-code hash, no regex, so a slower pattern cannot slow it too), measured
   // just before it in the same run, so a busy machine slows both (#700); a pair over the bound is timed again, up to 3
@@ -588,7 +598,8 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
   const time = (f) => { const t0 = performance.now(); f(); return performance.now() - t0; };
   const linear = (line) => { let h = 0; for (let k = 0; k < 20; k++) for (let i = 0; i < line.length; i++) h = (h * 31 + line.charCodeAt(i)) | 0; return h; };
   linear('x'.repeat(10_000)); // warm, so the first reference is not timed cold
-  for (const long of ['a='.repeat(100_000), 'a:'.repeat(100_000) + '(', `${'sk'}-`.repeat(66_000), 'x://u:'.repeat(33_000), 'password="'.repeat(20_000), `password=${'a'.repeat(200_000)}`]) {
+  for (const long of ['a='.repeat(100_000), 'a:'.repeat(100_000) + '(', `${'sk'}-`.repeat(66_000), 'x://u:'.repeat(33_000), 'password="'.repeat(20_000), `password=${'a'.repeat(200_000)}`,
+    `DB_PASS=${'9'.repeat(100_000)}.${'9'.repeat(100_000)}e`, `DB_PASS:${'9'.repeat(1000)}x `.repeat(200), `${'a'.repeat(80)}=${'9'.repeat(1000)}x `.repeat(185)]) {
     let base, took;
     for (let i = 0; i < 3 && !(took < 20 * base + 5); i++) [base, took] = [time(() => linear(long)), time(() => secretIn(`+++ b/c.yml\n+${long}\n`))];
     assert.ok(took < 20 * base + 5, `${long.slice(0, 12)}… took ${Math.round(took)} ms, ${Math.round(took / base)}x plain linear work over it (${Math.round(base)} ms)`);

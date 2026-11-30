@@ -122,7 +122,11 @@ turned off.
 - agy, from Google's [install page](https://antigravity.google/docs/cli/getting-started), signed in once
   interactively. The plugin looks for an executable `agy` in the absolute folders on `PATH`, then in `~/.local/bin`,
   and never runs one inside the repo under review.
-- This plugin, from the onscope marketplace (`gemini-review`).
+- This plugin, from the onscope marketplace (`gemini-review`), in one step on Claude Code 2.1.275 or later:
+
+  ```
+  /plugin install gemini-review --marketplace thedevper/onscope
+  ```
 
 ## How a review runs
 
