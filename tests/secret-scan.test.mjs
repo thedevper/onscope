@@ -562,6 +562,11 @@ test('a tag made earlier on the line is scanned for what origin lacks, not every
   for (const cmd of [line, 'git tag v0.0.0-example && git push origin refs/tags/v0.0.0-example', 'git tag -a -m "r 1" v0.0.0-example main && git push origin v0.0.0-example']) {
     assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
   }
+  // Read-only plumbing between the tag and its push moves nothing (#794): the tag is still read alone.
+  for (const read of ['merge-base --is-ancestor main old-work', 'show-branch main old-work', 'whatchanged -1', 'verify-commit HEAD', 'verify-tag v0', 'diff-tree -r HEAD']) {
+    const cmd = `git tag v0.0.0-example && git ${read}; git push origin v0.0.0-example`;
+    assert.doesNotMatch(scan(cmd).reason, /credential/, cmd);
+  }
   // A step that may move HEAD or the tag, or a tag step it cannot read, keeps the wide scan.
   for (const cmd of ['git merge old-work && git tag v0.0.0-example && git push origin v0.0.0-example', 'git tag v0.0.0-example && ./retag.sh && git push origin v0.0.0-example', 'git tag $T && git push origin v0.0.0-example', 'git fetch -q origin && git tag v0.0.0-example HEAD && git push origin v0.0.0-example', 'git tag v0.0.0-example && git tag -d v0.0.0-example && git push origin v0.0.0-example']) {
     assert.match(scan(cmd).reason, /fixture\.test\.mjs:1/, cmd);

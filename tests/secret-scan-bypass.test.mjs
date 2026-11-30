@@ -343,3 +343,45 @@ test('git named by mapfile, readarray, read -a or printf -v scans everything; ch
   }
   for (const cmd of ['mapfile -t a < list.txt; echo "${a[0]}"', 'printf -v x %s hi; echo $x']) assert.deepEqual(gitActions(cmd, cwd), [], cmd);
 });
+
+// #794: git's folder options take ~ as the shell gives it: expanded in a bare word, kept quoted or after =.
+test('git -C, --git-dir and --work-tree expand a bare ~ the way the shell does (#794)', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const { homedir } = await import('node:os');
+  const ctx = (cmd) => gitActions(cmd, '/nowhere')[0].ctx;
+  const h = process.env.HOME || homedir();
+  assert.equal(ctx('git -C ~/x commit -m x').dir, `${h}/x`);
+  assert.equal(ctx('git -C ~ commit -m x').dir, h);
+  assert.equal(ctx('git --git-dir ~/x/.git commit -m x').env.GIT_DIR, `${h}/x/.git`);
+  assert.equal(ctx('git --work-tree ~/x commit -m x').env.GIT_WORK_TREE, `${h}/x`);
+  assert.equal(ctx('git -C "~/x" commit -m x').dir, '/nowhere/~/x');
+  assert.equal(ctx('git --git-dir=~/x/.git commit -m x').env.GIT_DIR, '/nowhere/~/x/.git');
+  assert.equal(ctx('git -C ~""/x commit -m x').dir, '/nowhere/~/x');
+  assert.equal(ctx('git -C ~\\/x commit -m x').dir, '/nowhere/~/x');
+  // ~user, ~+ and ~- name a folder it cannot tell: the step reads as unknown, like -C "$D".
+  for (const d of ['~other/x', '~+/x', '~-', '~other']) {
+    for (const cmd of [`git -C ${d} commit -m x`, `git --git-dir ${d} commit -m x`, `git -C "$D" commit -m x`]) assert.equal(gitActions(cmd, '/nowhere')[0].kind, 'any', cmd);
+  }
+});
+
+// #794 review: one of the READS steps given a program to run on the line (a pager, gpg.program, an external diff or
+// textconv) may hide a push, so it scans wide as it did as an unknown step. Every other step reads as before #794.
+test('a READS step given a pager, gpg.program or external diff to run scans wide; other steps read as before (#794 review)', async () => {
+  const { gitActions } = await import('../scripts/secret-scan.mjs');
+  const cwd = process.cwd();
+  for (const cmd of ["git -c gpg.program='git push' verify-commit HEAD", "git -c gpg.ssh.program='git push' verify-tag v1", "git -c pager.show-branch='git push' show-branch",
+    "git -c core.pager='git push' merge-base a b", 'git -c core.pager merge-base a b', 'git --config-env=core.pager=P merge-base a b', 'git --config-env core.pager=P merge-base a b',
+    "git -c diff.external='git push' diff-tree -p --ext-diff HEAD", "git -c diff.x.command='git push' diff-tree -p --ext-diff HEAD", "git -c diff.x.textconv='git push' diff-tree -p --textconv HEAD",
+    "GIT_PAGER='git push' git whatchanged", "PAGER='git push origin main' git merge-base a b", "GIT_EXTERNAL_DIFF='git push' git diff-tree -p --ext-diff HEAD"]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), ['any'], cmd);
+  }
+  // A pager that runs nothing more, and steps known before #794 with such config, read as on main.
+  for (const cmd of ["git -c 'core.pager=less -R' merge-base a b", 'GIT_PAGER=cat git show-branch', 'git -c core.pager=cat log', "GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch origin",
+    'git -c diff.external=difft diff', 'GIT_SEQUENCE_EDITOR=: git rebase -i HEAD~1', 'git -c core.pager=delta diff', 'git -c core.fsmonitor=0 status']) {
+    assert.deepEqual(gitActions(cmd, cwd), [], cmd);
+  }
+  for (const [cmd, kind] of [["GIT_SSH_COMMAND='ssh -i k' git push origin main", 'push'], ['git -c core.editor=vim commit -m x', 'commit'],
+    ['GIT_EDITOR=: git rebase --continue', 'commit'], ['git -c core.editor=: merge --continue', 'commit']]) {
+    assert.deepEqual(gitActions(cmd, cwd).map((a) => a.kind), [kind], cmd);
+  }
+});

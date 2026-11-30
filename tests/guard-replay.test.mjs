@@ -178,7 +178,10 @@ test('folderGone: the recorded cwd, or a leading cd or git -C target, that no lo
   assert.equal(gone('cd ~nobody-example/app && ls'), false);
 });
 
-test('the CLI lists a read-only line whose cd target is gone as [folder gone], no stopper (#298)', () => {
+// #298 met this on git merge-base in a gone folder, which secret-scan read as an unknown step and blocked on the
+// alias lookup there; since #794 merge-base is a read, so the lines pass. A blocked line in a gone folder is no
+// stopper: the summarize test above.
+test('the CLI passes a read-only git merge-base whose cd or -C target is gone: no block, no stopper (#298, #794)', () => {
   const dir = tempDir('onscope-replay-cd-');
   const config = join(dir, 'config');
   const work = join(dir, 'work');
@@ -192,7 +195,8 @@ test('the CLI lists a read-only line whose cd target is gone as [folder gone], n
   ].join('\n'));
   const res = run('evals/guard-replay/replay.mjs', { args: ['--days', '1'], cwd: work, env: { HOME: dir, CLAUDE_CONFIG_DIR: config } });
   assert.equal(res.code, 0, res.stderr + res.stdout);
-  assert.equal(res.stdout.match(/\[READ-ONLY\] \[folder gone\]/g)?.length, 2, res.stdout);
+  assert.match(res.stdout, /2 Bash commands \(2 read-only\)/);
+  assert.match(res.stdout, /blocked: 0 /);
   assert.match(res.stdout, /OK: no read-only command blocked/);
 });
 

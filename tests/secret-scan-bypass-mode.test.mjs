@@ -49,6 +49,10 @@ test('bypassPermissions: a line that only mentions git warns even when the repo 
   assert.equal(run(s, note, s.repo, 'default').out.hookSpecificOutput?.permissionDecision, 'ask');
   // The same credential under a commit read with certainty is still denied.
   assert.equal(run(s, 'git commit -m x', s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny');
+  // So is a --continue that commits it with an editor set on the line (#794 review: a program rule once made it unsure).
+  for (const cmd of ['GIT_EDITOR=: git rebase --continue', 'git -c core.editor=: merge --continue']) {
+    assert.equal(run(s, cmd, s.repo, 'bypassPermissions').out.hookSpecificOutput?.permissionDecision, 'deny', cmd);
+  }
 });
 
 // Card 2026-11-14 (NOW): real upload shapes the scan cannot read in full are still sure uploads.
@@ -246,4 +250,37 @@ test('bypassPermissions: a worker\'s deny names its registered thread and the ex
     assert.match(text, /waiting_on_owner of the thread you are registered on/, String(thread));
     assert.match(text, /It must end exactly "\(scan [0-9a-f]{8}\) \[อนุมัติ \| ไม่อนุมัติ\]"/);
   }
+});
+
+// #794: read-only plumbing such as git merge-base is a read like git log: no wide scan, no warning over a credential
+// on an unpushed branch. git -C ~/folder expands the tilde as the shell does, so a step there is scanned like -C /abs.
+test('git merge-base and other read-only plumbing are reads; git -C ~/folder is read as the folder (#794)', () => {
+  const s = sandbox();
+  git(s.repo, 'switch', '-q', '-c', 'old');
+  s.stage('fixture.js', `const key = "AKIA${'Z'.repeat(16)}";\n`);
+  git(s.repo, 'commit', '-q', '-m', 'fixture');
+  git(s.repo, 'switch', '-q', 'main');
+  const outside = tempDir();
+  const quiet = ['git merge-base main old', 'git merge-base --is-ancestor main old', 'git merge-base --fork-point main old', 'git show-branch main old',
+    'git whatchanged -1', 'git verify-commit HEAD', 'git verify-tag v1', 'git diff-tree -r HEAD', 'git log --oneline -3'];
+  for (const cmd of [...quiet, ...quiet.map((c) => `cd ${s.repo} && ${c}`), `git -C ~/${s.repo.split('/').at(-1)} merge-base main old`]) {
+    const r = run(s, cmd, cmd.startsWith('git -C') || cmd.startsWith('cd') ? outside : s.repo, 'bypassPermissions');
+    assert.equal(r.code, 0, `${cmd}: ${r.stderr}`);
+    assert.equal(r.stdout.trim(), '', `${cmd}: ${r.stdout}`);
+  }
+  // A step git cannot read as a read still scans wide and warns; merge-tree --write-tree writes objects.
+  for (const cmd of ['git merge-tree --write-tree main old', 'git --frob merge-base main old']) {
+    assert.match(run(s, cmd, s.repo, 'bypassPermissions').out.systemMessage ?? '', /credential/, cmd);
+  }
+  // -C ~/folder, bare: the push there is read from that repo, as with the absolute path, not failed as missing.
+  const name = s.repo.split('/').at(-1);
+  for (const dir of [`~/${name}`, s.repo]) {
+    const r = run(s, `git -C ${dir} --frob push origin main`, outside, 'bypassPermissions');
+    assert.doesNotMatch(r.stdout, /could not run|ENOENT/, dir);
+    assert.match(r.out.systemMessage ?? '', /credential/, dir);
+  }
+  // Quoted, the shell keeps ~ as a word: git looks for a folder named ~, which is not there.
+  const quoted = run(s, `git -C "~/${name}" --frob push origin main`, outside, 'bypassPermissions');
+  assert.equal(quoted.code, 0, quoted.stderr);
+  assert.doesNotMatch(quoted.out.systemMessage ?? '', /credential/);
 });

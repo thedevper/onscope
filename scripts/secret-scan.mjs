@@ -116,8 +116,12 @@ function denyCredentials(more, id, thread) {
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
 }
 
+// Read-only plumbing, known and moving no ref (#794); merge-tree --write-tree writes objects, so it stays unknown.
+// Before #794 they scanned wide as unknown steps; one that runs a program set on the line (RUNS_CONFIG, RUNS_ENV) still
+// does. Not followed: a program set by export, GIT_CONFIG_* or GIT_CONFIG_GLOBAL, an earlier git config, or a config file.
+const READS = ['merge-base', 'show-branch', 'whatchanged', 'verify-commit', 'verify-tag', 'diff-tree'];
 const BUILTIN = new Set(
-  'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' '),
+  'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' ').concat(READS),
 );
 const BLIND = new Set(['stash', 'apply', 'am', 'update-index', 'read-tree', 'restore']);
 // --force as git reads it: any unambiguous prefix of the long option (git add --forc; #395).
@@ -138,7 +142,7 @@ function indexAdds(args) {
   return add && paths.length ? paths : undefined;
 }
 // git steps that move neither HEAD nor a local branch or tag (a tag step is read on its own).
-const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe']);
+const STILL = new Set(['push', 'tag', 'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'ls-tree', 'ls-remote', 'cat-file', 'rev-list', 'for-each-ref', 'show-ref', 'describe', ...READS]);
 // Programs that move no ref either when they write no file (grep, tail after a push's pipe), and ln
 // when no word of it names a .git folder (a node_modules link in a new worktree).
 const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'cat', 'cut', 'tr', 'pwd', 'ls', 'sleep', 'date', 'ln', 'set']);
@@ -180,6 +184,13 @@ function worktreeAdd(args) {
 }
 
 const untilde = (p) => p.replace(/^~(?=\/|$)/, () => home());
+// A folder word as the shell gives it (#794): a bare ~ or ~/ start is home; quoted ("~/x", ~""/x, ~\/x) it stays a word.
+// Another tilde start (~user, ~+, ~-) names a folder the scan cannot tell: undefined.
+const shTilde = (x) => {
+  const src = x.src ?? x.t;
+  if (/^~(\/|$)/.test(src)) return untilde(x.t);
+  return /^~[^"'\\/]/.test(src) ? undefined : x.t;
+};
 // A folder git worktree add can make: not there, or an empty folder.
 const free = (p) => {
   try {
@@ -542,6 +553,12 @@ function git(ctx, args, ok = [0]) {
 
 const repoKey = (ctx) => realpathSync.native(git(ctx, ['rev-parse', '--absolute-git-dir']).text.trim());
 const RISKY_CONFIG = /^(alias|remote|push|branch|url|include|includeif)\./i;
+// Config and environment that make a READS step run a program, which may be a hidden push (-c gpg.program=… verify-commit,
+// GIT_PAGER=… git whatchanged, -c diff.external=… diff-tree; #794 review). A pager of cat or less runs nothing more.
+const RUNS_CONFIG = /^(core\.pager|pager\.[^=]+|gpg(\.[^.=]+)?\.program|diff\.external|diff\.[^=]+\.(command|textconv))(=|$)/i;
+const RUNS_ENV = /^(GIT_PAGER|PAGER|GIT_EXTERNAL_DIFF)$/;
+const NO_PROGRAM = /^(|cat|less( -[A-Za-z]+)*|more|true|false)$/;
+const runsProgram = (value) => value === undefined || !NO_PROGRAM.test(value.trim());
 
 // The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
 // context each runs in.
@@ -799,6 +816,8 @@ export function gitActions(command, cwd) {
       // lost: an expansion among git's own options (-C "$D", -c "$X", a flag word) hides the repo or
       // the step; an unknown but literal option leaves both known.
       let lost = false;
+      // runs: config or environment makes a READS step run a program of the line's choosing (RUNS_CONFIG, RUNS_ENV).
+      let runs = Object.entries(env).some(([key, value]) => RUNS_ENV.test(key) && runsProgram(value));
       for (let hop = 0; ; hop++) {
         let k = 0;
         for (; k < args.length && args[k].t.startsWith('-'); k++) {
@@ -807,17 +826,27 @@ export function gitActions(command, cwd) {
           if (a.dyn) lost = true;
           else if (a.t === '-C') {
             const v = val();
-            lost ||= v.dyn;
-            ctx.dir = resolve(ctx.dir, v.t);
+            const d = shTilde(v);
+            lost ||= v.dyn || d === undefined;
+            ctx.dir = resolve(ctx.dir, d ?? v.t);
           } else if (a.t === '-c' || a.t === '--config-env') {
             const v = val();
             lost ||= v.dyn;
+            // --config-env key=VAR takes its value from the environment, which the line may not show.
+            const [, key, value] = /^([^=]*)(?:=(.*))?$/s.exec(v.t);
             bad ||= RISKY_CONFIG.test(v.t);
-          } else if (/^--config-env=/.test(a.t)) bad ||= RISKY_CONFIG.test(a.t.slice(13));
+            runs ||= RUNS_CONFIG.test(key) && (a.t !== '-c' || runsProgram(value));
+          } else if (/^--config-env=/.test(a.t)) {
+            bad ||= RISKY_CONFIG.test(a.t.slice(13));
+            runs ||= RUNS_CONFIG.test(a.t.slice(13));
+          }
           else if (/^--(git-dir|work-tree)(=|$)/.test(a.t)) {
-            const v = a.t.includes('=') ? { t: a.t.slice(a.t.indexOf('=') + 1), dyn: false } : val();
-            lost ||= v.dyn;
-            ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = v.t;
+            // --git-dir=~/x keeps its ~: the shell expands only a word that starts with it.
+            const eq = a.t.includes('=');
+            const v = eq ? { t: a.t.slice(a.t.indexOf('=') + 1), dyn: false } : val();
+            const d = eq ? v.t : shTilde(v);
+            lost ||= v.dyn || d === undefined;
+            ctx.env[a.t.startsWith('--git-dir') ? 'GIT_DIR' : 'GIT_WORK_TREE'] = d ?? v.t;
           } else if (/^--(namespace|exec-path)$/.test(a.t)) val();
           else if (!/^(--no-pager|-p|-P|--paginate|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--(namespace|exec-path)=.*)$/.test(a.t)) bad = true;
         }
@@ -837,6 +866,8 @@ export function gitActions(command, cwd) {
         args = [...(shellWords(alias)[0]?.w ?? []), ...args];
       }
       const upload = sub === 'commit' || sub === 'push' ? sub : undefined;
+      // A READS step running such a program may hide a push: it scans wide, as it did as an unknown step.
+      if (runs && READS.includes(sub)) bad = true;
       if (bad || (unsure && upload)) {
         uncertain(!lost && upload, bad ? [] : args);
         continue;
