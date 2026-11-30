@@ -14,9 +14,9 @@
 //
 //   node tests/mods/helpers/roots.mjs   (npm run test:mods; npm test runs it after the node suite)
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..', '..');
@@ -30,12 +30,25 @@ const ROOTS = [
 const SKIP = new Set(['.git', '.claude', 'node_modules']);
 const isTest = (rel) => /\.test\.tsx?$/.test(rel);
 
-// Every *.test.ts(x) the kit would find in the repo, as repo-relative paths.
+// The repo's files (#761): in a git checkout, what git lists (tracked and untracked) minus what .gitignore or
+// .git/info/exclude ignores (a worker's tmp/ copy of the plugin) and minus a nested repo or a deleted tracked file. A
+// folder that is not its own checkout (a `git archive` copy, or one inside an outer repo's ignored tmp/) is walked on
+// disk. A SKIP name at any depth stays out (a session's .claude/worktrees in a subfolder). The repo-wide lints
+// (broker-writers, core-imports) read this list too.
+export function repoFiles(root = ROOT) {
+  const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: root, encoding: 'utf8' });
+  const own = top.status === 0 && top.stdout.trim() === realpathSync(root);
+  const ls = own && spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], { cwd: root, encoding: 'utf8' });
+  if (ls && ls.status !== 0) throw new Error(`git ls-files failed in ${root}: ${ls.stderr || ls.error?.message}`);
+  const all = ls
+    ? ls.stdout.split('\0')
+    : readdirSync(root, { recursive: true }).map((f) => String(f).split('\\').join('/'));
+  return [...new Set(all)].filter((f) => f && !f.split('/').some((x) => SKIP.has(x)) && statSync(join(root, f), { throwIfNoEntry: false })?.isFile());
+}
+
+// Every *.test.ts(x) the kit would find in the repo or in a built root, as repo-relative paths.
 export function testFiles(root = ROOT) {
-  return readdirSync(root, { recursive: true })
-    .map((f) => String(f).split('\\').join('/'))
-    .filter((f) => isTest(f) && !SKIP.has(f.split('/')[0]))
-    .sort();
+  return repoFiles(root).filter(isTest).sort();
 }
 
 // The roots to run: each with the test files it claims, then the whole plugin with the rest. A root with no files is left out.
@@ -53,11 +66,14 @@ export function plan(files) {
 // A copy of the repo holding only `files` of its tests, its hooks module the given one (null: as it ships).
 export function build(dir, { module, files }) {
   const keep = new Set(files);
+  // Only what git lists, and the folders on the way to it: an ignored tmp/ copy of the plugin stays out of the root (#761).
+  const listed = new Set(['']);
+  for (let f of repoFiles()) for (listed.add(f); (f = dirname(f)) !== '.'; ) listed.add(f);
   cpSync(ROOT, dir, {
     recursive: true,
     filter: (src) => {
       const rel = relative(ROOT, src).split('\\').join('/');
-      if (SKIP.has(rel.split('/')[0])) return false;
+      if (!listed.has(rel)) return false;
       return !isTest(rel) || keep.has(rel);
     },
   });

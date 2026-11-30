@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT } from './helpers.mjs';
+import { repoFiles } from './mods/helpers/roots.mjs';
 
 // Policy lint, not a boundary: it keeps onscope's own code from writing approvals. The master runs
 // without a sandbox (owner decision 2026-11-02); a decision without its nonce counts as deny.
@@ -11,16 +12,7 @@ import { ROOT } from './helpers.mjs';
 const MASTER_WRITER = 'skills/master/scripts/worker.mjs';
 const ALLOWED = new Set(['mods/master-pane.tsx', 'scripts/broker.mjs', MASTER_WRITER, 'skills/master/scripts/lib/approve.mjs']);
 // The board (.onscope) is prose like docs, and a board-only change no longer runs CI, so it is not linted.
-const SKIP = /^(\.git|node_modules|tests|docs|\.onscope)(\/|$)/;
-
-function walk(dir) {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-    const abs = join(dir, e.name);
-    const rel = relative(ROOT, abs);
-    if (SKIP.test(rel)) return [];
-    return e.isDirectory() ? walk(abs) : [rel];
-  });
-}
+const SKIP = /^(tests|docs|\.onscope)(\/|$)/;
 
 // The decision file's name, not a `.decision` property (map.mjs reads o.decision for a thread's Decisions).
 const DECISION_FILE = /(?<![\w$)\]?])\.decision\b|[\w$]\.decision['"`]/;
@@ -31,7 +23,7 @@ test('policy lint: the decision-file pattern tells file names from properties', 
 });
 
 test('policy lint: only the master pane and the broker name the decision file', () => {
-  const offenders = walk(ROOT).filter((f) => !ALLOWED.has(f) && DECISION_FILE.test(readFileSync(join(ROOT, f), 'utf8')));
+  const offenders = repoFiles().filter((f) => !SKIP.test(f)).filter((f) => !ALLOWED.has(f) && DECISION_FILE.test(readFileSync(join(ROOT, f), 'utf8')));
   assert.deepEqual(offenders, []);
 });
 
@@ -47,7 +39,7 @@ test('policy lint: the broker has no plain file-write call; stdout goes through 
 });
 
 test('policy lint: the master skill writes an approval in one place only, after the owner\'s proof', () => {
-  for (const f of walk(join(ROOT, 'skills', 'master'))) {
+  for (const f of repoFiles().filter((f) => f.startsWith('skills/master/'))) {
     const text = readFileSync(join(ROOT, f), 'utf8');
     if (!ALLOWED.has(f)) assert.doesNotMatch(text, DECISION_FILE, f);
     assert.doesNotMatch(text, /(echo|printf)[^\n]*\ballow\b[^\n]*>/, f);

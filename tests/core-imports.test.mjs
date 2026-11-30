@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { ROOT } from './helpers.mjs';
+import { repoFiles } from './mods/helpers/roots.mjs';
 
 // Card D2 step 1 (docs/design/core-and-master.md, 1.3, on PR #75): the core never imports the master. These are the master's
 // files; only they may import one another. The core reads the master's data by the contract in docs/formats.md.
@@ -14,19 +15,13 @@ const ALLOWED = (f) => f.startsWith('tests/');
 // The one import allowed until step 2 splits the plugins: a plugin's hooks.json names one hooks module, so
 // mods/index.tsx registers the pane with the core's mods.
 const UNTIL_SPLIT = ['mods/index.tsx -> mods/master-pane.tsx'];
-const SKIP = new Set(['node_modules', '.git', '.claude']);
 const CODE = /\.(mjs|cjs|js|ts|tsx)$/;
 // Static `from '…'`, `import '…'`, dynamic `import('…')` and `require('…')`; relative specifiers only (a bare
 // one is a package, never a file of this repo).
 const SPEC = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(['"`])(\.{1,2}\/[^'"`]+)\1/g;
 
-function files(dir = ROOT) {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-    if (SKIP.has(e.name)) return [];
-    const p = join(dir, e.name);
-    return e.isDirectory() ? files(p) : CODE.test(e.name) ? [relative(ROOT, p)] : [];
-  });
-}
+// The repo's code files as git sees them (#761: an ignored tmp/ copy of the plugin is not one).
+const files = () => repoFiles().filter((f) => CODE.test(f));
 
 // A specifier as a repo file: mods import TypeScript without its extension.
 function target(from, spec) {
