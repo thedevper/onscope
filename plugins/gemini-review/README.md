@@ -138,11 +138,16 @@ turned off.
    never its files, and never left out by an ignore setting (`diff.ignoreSubmodules`, a `.gitmodules` `ignore`).
 2. It makes an empty temp folder and runs there
    `agy -p <prompt with the diff> --model gemini-4-neon-high --output-format json --sandbox --mode plan
-   --settings <deny rules, inline> --json-schema <schema, inline> --print-timeout 300s` in its own process group, and
+   --settings <deny rules, inline> --json-schema <schema, inline> --print-timeout 600s` (600 s unless `--timeout` says otherwise) in its own process group, and
    kills that group (agy and anything it started) 5 s after the timeout if agy has not ended, or as soon as agy
    exits. A SIGTERM, SIGINT, SIGHUP or SIGQUIT to the script kills that group and removes the temp folder too.
 3. It prints one JSON line: `{"ok":true,"model":…,"findings":[{"file","line","claim"}]}` (exit 0), or
    `{"ok":false,"why":…}` (exit 1). The temp folder is removed either way.
+4. Every run, whatever its exit (0, 1, 2 or 3), adds one line to `<config>/onscope/gemini-runs.jsonl` (`<config>` is
+   `CLAUDE_CONFIG_DIR`, else `~/.claude`): the date, the repo's name, the base and head commits, ok, a short why, the
+   seconds it took and the model. No diff text, no finding and no path goes in it. `status` prints its path as `runs`.
+   onscope's `worker.mjs --go` reads it
+   to refuse a merge go for a head Gemini was never tried on (onscope's `docs/formats.md`).
 
 A failed run is never a clean review. These all fail:
 

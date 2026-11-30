@@ -16,13 +16,14 @@
 // Standalone: Node modules only, like plugins/orca-bridge (onscope's own scripts may not be installed beside it).
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { constants as os, homedir, tmpdir } from 'node:os';
-import { basename, delimiter, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const MODEL = 'gemini-4-neon-high';
-export const TIMEOUT_S = 300;
+// #797: at 300 s half the runs on diffs of a few hundred lines timed out with agy's turn still in progress.
+export const TIMEOUT_S = 600;
 const KEY = 'onscope.geminiReview';
 const MAX_OUT = 16 << 20; // bytes of agy output kept; more fails the run
 // bytes. The diff is one argument of agy's prompt: Linux takes at most 128 KiB in one argument (MAX_ARG_STRLEN), macOS
@@ -131,7 +132,7 @@ export function diffOf(base, head, cwd) {
       }
       const r = git([...DIFF, '--no-index', '--', '/dev/null', f], cwd);
       // --no-index exits 1 both for "files differ" and for "error: Could not access": an error must not drop the file
-      if (r.status > 1 || r.status === null || /^(error|fatal):/m.test(r.stderr)) return { error: `git diff of untracked ${f} failed: ${r.stderr.trim()}` };
+      if (r.status > 1 || r.status === null || /^(error|fatal):/m.test(r.stderr)) return { error: `git diff of untracked ${f} failed: ${r.stderr.trim()}`, log: 'git diff of an untracked file failed' };
       text += r.stdout;
       files.push(f);
     }
@@ -357,7 +358,7 @@ function workspaceChange(dir) {
 
 const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT'];
 
-export async function review({ diff, files = [], model = MODEL, timeout = TIMEOUT_S, env = process.env, cwd = process.cwd() }) {
+export async function review({ diff, files = [], model = MODEL, timeout = TIMEOUT_S, env = process.env, cwd = process.cwd(), onStop }) {
   const agy = findAgy(env, cwd);
   if (!agy) return { ok: false, why: 'agy is not installed (not on PATH, not in ~/.local/bin)' };
   let prompt;
@@ -370,6 +371,7 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
   const stop = (sig) => {
     if (child?.pid) killGroup(child.pid);
     rmSync(dir, { recursive: true, force: true });
+    onStop?.(sig);
     process.exit(128 + os.signals[sig]);
   };
   for (const sig of SIGNALS) process.once(sig, stop);
@@ -390,11 +392,106 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
   }
 }
 
+// The run log: one line per `run` attempt, whatever its exit, in onscope's data folder (<config>/onscope, the config
+// folder being CLAUDE_CONFIG_DIR when it is an absolute path, else ~/.claude, as onscope's scripts/lib/paths.mjs reads
+// it). onscope's worker.mjs --go reads it: a head with no attempt is a review that never tried Gemini. Fields in
+// docs/formats.md; no diff text, no finding text and no path: `why` is cut at its first ': ', where a quote of agy's
+// reply or the diff would begin.
+export function runsFile(env = process.env) {
+  const set = env.CLAUDE_CONFIG_DIR;
+  const cfg = set && isAbsolute(set) && resolve(set) !== dirname(resolve(set)) ? resolve(set) : join(env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir(), '.claude');
+  return join(cfg, 'onscope', 'gemini-runs.jsonl');
+}
+// Every message that names a path puts it after its first ': ', except the secret refusal and an untracked file's failed
+// diff, which hand end() a path-free reason of their own. agy's own timeout keeps its two words, so the log tells it apart from another exit 3 (#797: the default is
+// tuned from these lines).
+export function shortWhy(why) {
+  if (why == null) return null;
+  const text = String(why);
+  const head = text.split(': ')[0];
+  return `${head}${/print timeout/.test(text) && head !== text ? ': print timeout' : ''}`.slice(0, 160);
+}
+// A failed write warns and never changes the run's own result: the log is a record, not a gate on the review.
+export function logRun(entry, env = process.env) {
+  const file = runsFile(env);
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  } catch (e) {
+    console.error(`gemini-review: the run was not logged to ${file}: ${e.message}`);
+  }
+}
+// The repo's name only: origin's <owner>/<name>, else the main clone's folder name (a worktree's own folder name says
+// nothing). Never a path.
+export function repoName(root) {
+  const url = git(['remote', 'get-url', 'origin'], root);
+  const u = url.status === 0 ? url.stdout.trim() : '';
+  // A local origin (a path or file://) is folders on this machine, not an <owner>/<name>.
+  const m = u && !/^(?:[/.~]|file:)/i.test(u) && /[/:]([^/:@\s]+\/[^/:@\s]+?)(?:\.git)?\/?$/.exec(u);
+  if (m) return m[1];
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], root);
+  if (common.status !== 0) return basename(root);
+  const dir = common.stdout.trim();
+  return basename(basename(dir) === '.git' ? dirname(dir) : dir);
+}
+const sha = (ref, cwd) => {
+  if (!ref || !cwd) return null;
+  const r = git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd);
+  return r.status === 0 ? r.stdout.trim() : null;
+};
+
+async function run(rest, cwd, say) {
+  const pos = [];
+  let model = MODEL;
+  let timeout = TIMEOUT_S;
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '--model') model = rest[++i];
+    else if (rest[i] === '--timeout') timeout = Number(rest[++i]);
+    else pos.push(rest[i]);
+  }
+  const t0 = Date.now();
+  const top = git(['rev-parse', '--show-toplevel'], cwd);
+  const root = top.status === 0 ? top.stdout.trim() : null; // every read from the top, so a run in a subfolder sees the whole change
+  // Each exit of a run is logged: ok, failed (1), refused (2), opted out (3) and stopped by a signal. head is null for a
+  // working-tree run. The refs resolve once, before the diff is read, so a branch that moves during the run is not logged
+  // as the head that was reviewed.
+  let at = null;
+  const pin = () => (at ??= { base: sha(pos[0], root), head: pos[1] ? sha(pos[1], root) : null });
+  const goodModel = typeof model === 'string' && /^\w[\w.-]*$/.test(model);
+  const log = (ok, why) => logRun({
+    date: new Date().toISOString(), repo: root ? repoName(root) : null, ...pin(),
+    ok, why: ok ? null : shortWhy(why), secs: Math.round((Date.now() - t0) / 100) / 10, model: goodModel ? model.slice(0, 80) : null,
+  });
+  const end = (o, code, why = o.why) => {
+    log(o.ok === true, why);
+    return say(o, code);
+  };
+  if (!goodModel) return end({ ok: false, why: `bad --model: ${model}` }, 2);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return end({ ok: false, why: '--timeout takes whole seconds, 1 to 3600' }, 2);
+  if (pos.length < 1 || pos.length > 2) return end({ ok: false, why: 'run takes <base> [<head>]' }, 2);
+  if (!root) return end({ ok: false, why: `not in a git repo: ${top.stderr.trim()}` }, 2);
+  if (!optedIn(root)) return end({ ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview); `gemini-review.mjs on` clears this clone\'s opt-out' }, 3);
+  pin();
+  const d = diffOf(at.base ?? pos[0], pos[1] && (at.head ?? pos[1]), root);
+  if (d.error) return end({ ok: false, why: d.error }, 2, d.log ?? d.error);
+  if (!d.text.trim()) return end({ ok: false, why: 'the diff is empty' }, 2);
+  const unfit = unsendable(d.text);
+  if (unfit) return end({ ok: false, why: unfit }, 2);
+  const secret = secretIn(d.text, d.files);
+  if (secret) return end({ ok: false, why: `the diff holds what looks like ${secret.kind} in ${secret.file}; nothing was sent` }, 2, `the diff holds what looks like ${secret.kind}; nothing was sent`);
+  let r;
+  try {
+    r = await review({ diff: d.text, files: d.files, model, timeout, cwd: root, onStop: (sig) => log(false, `stopped by ${sig}`) });
+  } catch (e) { r = { ok: false, why: `the review threw: ${e.message}` }; }
+  return end(d.skipped.length ? { ...r, skipped: d.skipped } : r, r.ok ? 0 : 1);
+}
+
 async function main(argv) {
   const [cmd, ...rest] = argv;
   const cwd = process.cwd();
   const say = (o, code) => { console.log(JSON.stringify(o)); return code; };
-  if (cmd === 'status') return say({ on: optedIn(cwd) }, 0);
+  // runs: the run log's path, so onscope's --go reads the file this copy writes (and knows this copy writes one).
+  if (cmd === 'status') return say({ on: optedIn(cwd), runs: runsFile() }, 0);
   if (cmd === 'on' || cmd === 'off') {
     const r = git(['config', '--local', ...(cmd === 'on' ? ['--unset-all', KEY] : ['--replace-all', KEY, 'false'])], cwd);
     if (r.status !== 0 && !(cmd === 'on' && r.status === 5)) return say({ ok: false, why: `git config failed: ${r.stderr.trim()}` }, 1);
@@ -404,30 +501,7 @@ async function main(argv) {
     console.error('usage: gemini-review.mjs status|on|off | run <base> [<head>] [--model <id>] [--timeout <seconds>]');
     return 2;
   }
-  const pos = [];
-  let model = MODEL;
-  let timeout = TIMEOUT_S;
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--model') model = rest[++i];
-    else if (rest[i] === '--timeout') timeout = Number(rest[++i]);
-    else pos.push(rest[i]);
-  }
-  if (!model || !/^\w[\w.-]*$/.test(model)) return say({ ok: false, why: `bad --model: ${model}` }, 2);
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return say({ ok: false, why: '--timeout takes whole seconds, 1 to 3600' }, 2);
-  if (pos.length < 1 || pos.length > 2) return say({ ok: false, why: 'run takes <base> [<head>]' }, 2);
-  const top = git(['rev-parse', '--show-toplevel'], cwd);
-  if (top.status !== 0) return say({ ok: false, why: `not in a git repo: ${top.stderr.trim()}` }, 2);
-  const root = top.stdout.trim(); // every read from the top, so a run in a subfolder sees the whole change
-  if (!optedIn(root)) return say({ ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview); `gemini-review.mjs on` clears this clone\'s opt-out' }, 3);
-  const d = diffOf(pos[0], pos[1], root);
-  if (d.error) return say({ ok: false, why: d.error }, 2);
-  if (!d.text.trim()) return say({ ok: false, why: 'the diff is empty' }, 2);
-  const unfit = unsendable(d.text);
-  if (unfit) return say({ ok: false, why: unfit }, 2);
-  const secret = secretIn(d.text, d.files);
-  if (secret) return say({ ok: false, why: `the diff holds what looks like ${secret.kind} in ${secret.file}; nothing was sent` }, 2);
-  const r = await review({ diff: d.text, files: d.files, model, timeout, cwd: root });
-  return say(d.skipped.length ? { ...r, skipped: d.skipped } : r, r.ok ? 0 : 1);
+  return run(rest, cwd, say);
 }
 
 // Resolved as the sibling scripts do: run through a link (a plugin cache, a bin folder), argv[1] is the link's path.

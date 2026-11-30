@@ -67,7 +67,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readJson, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
@@ -1033,10 +1033,50 @@ function go(name, [rev, ...more]) {
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  const unproved = geminiUntried(w.worktree, head);
+  if (unproved) fail(unproved);
   const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
   process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
   process.exit(0);
+}
+// Owner 2026-11-30 (gemini-proof): the review skill runs Gemini at depth 1 and 2 when the gemini-review plugin is
+// installed and on, and a go must not skip it. Why the go for `head` waits, else null: the plugin loads in the worktree
+// (pluginsFor: installed for this user or this repo, not turned off in settings) from a folder in <config>/plugins, its
+// status there is on, the run log its status names (docs/formats.md) holds no attempt for the head, and depth.mjs reads
+// the head's diff against the default branch (defaultBase, as the worker's own base) as depth 1 or 2. Any attempt
+// counts, a failed or timed-out one too: Gemini failing never blocks, skipping it does. A read that fails refuses, never
+// passes. Stops a go given without trying Gemini; not a reviewer ignoring its findings (the review log shows that).
+function geminiScript(tree) {
+  const { plugins, on } = pluginsFor(tree);
+  const inside = [join(CFG, 'plugins'), resolve(configDir(), 'plugins')];
+  for (const id of Object.keys(plugins && typeof plugins === 'object' ? plugins : {})) {
+    const at = id.startsWith('gemini-review@') ? on(id)?.installPath : null;
+    if (typeof at !== 'string' || !isAbsolute(at)) continue;
+    // Inside <config>/plugins as recorded or as its real path, as installedRoot (shim.mjs) takes onscope's own.
+    const dir = resolve(at);
+    const file = join(dir, 'scripts', 'gemini-review.mjs');
+    if ([dir, quiet(() => realpathSync.native(dir), '')].some((d) => inside.some((i) => d !== i && under(d, i))) && existsSync(file)) return file;
+  }
+  return null;
+}
+function geminiUntried(tree, head) {
+  const script = geminiScript(tree);
+  if (!script) return null;
+  const st = spawnSync(process.execPath, [script, 'status'], { cwd: tree, encoding: 'utf8', timeout: 15_000 });
+  const out = quiet(() => JSON.parse(st.stdout), null);
+  if (st.status !== 0 || typeof out?.on !== 'boolean') return `no go: gemini-review's status could not be read in ${tree} (exit ${st.status}${st.stderr ? `: ${st.stderr.trim().split('\n')[0]}` : ''}); fix that and run --go again`;
+  if (!out.on) return null;
+  // A copy older than the run log (before 0.3.0) names none: past depth 0, no run of it could ever let the go through.
+  const runs = typeof out.runs === 'string' && isAbsolute(out.runs) ? out.runs : null;
+  if (runs && transcriptEntries(runs).some((r) => r?.head === head)) return null;
+  let base;
+  try { base = defaultBase(tree).ref; } catch (e) { return `no go: ${e.message}, to read ${head.slice(0, 12)}'s review depth against, and gemini-review is on there with no run for it`; }
+  const d = spawnSync(process.execPath, [join(ROOT, 'skills', 'review', 'scripts', 'depth.mjs'), base, head], { cwd: tree, encoding: 'utf8', timeout: 60_000 });
+  if (d.status === 0 && /^depth 0:/.test(d.stdout)) return null;
+  if (d.status !== 0 || !/^table:/.test(d.stdout)) return `no go: the review depth of ${head.slice(0, 12)} could not be read (depth.mjs exit ${d.status}: ${(d.stderr || d.stdout).trim().split('\n')[0]}), and gemini-review is on in ${tree} with no run for it`;
+  if (!runs) return `no go: the installed gemini-review (${script}) keeps no run log; update the gemini-review plugin to 0.3.0 or later, run its review on ${head.slice(0, 12)}, then --go again`;
+  return `no go: Gemini was never tried on ${head.slice(0, 12)} (depth 1 or 2, gemini-review on in ${tree}). Run node '${script}' run ${base} ${head} in ${tree}, verify its findings, then --go again; a failed or timed-out run counts`;
 }
 // --ask <worker> "<question>" ["<choice>"…]: the master's own [อนุมัติ] question, so the owner's AskUserQuestion that
 // holds its id (or the owner's typed yes to it) is a decision --approve records and passes to the worker, as for a

@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { delimiter, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { findAgy, judge, MAX_DIFF, MODEL, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { findAgy, judge, MAX_DIFF, MODEL, shortWhy, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
 
 const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
@@ -86,6 +86,8 @@ function setup(mode, extra = {}) {
   const log = join(home, 'log.json');
   writeFileSync(join(home, 'fake.json'), JSON.stringify({ mode, log, ...extra }));
   const env = { ...process.env, HOME: home, PATH: `${extra.bin ?? bin}${delimiter}${safePath}`, GH_TOKEN: 'parent-token-value', AGY_ADC_AUTH: 'agy-own', ...extra.env };
+  // CLAUDE_CONFIG_DIR in the fresh HOME too, so the run log (gemini-runs.jsonl) never reaches the real one.
+  if (!extra.env?.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = join(home, '.claude');
   return { env, log };
 }
 function run(dir, mode, args, extra) {
@@ -93,7 +95,9 @@ function run(dir, mode, args, extra) {
   const r = spawnSync(process.execPath, [extra?.script ?? SCRIPT, ...args], { cwd: dir, env, encoding: 'utf8' });
   let called = null;
   try { called = JSON.parse(readFileSync(log, 'utf8')); } catch { /* agy not called */ }
-  return { code: r.status, out: JSON.parse(r.stdout), called, log };
+  let runs = [];
+  try { runs = readFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'gemini-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)); } catch { /* none logged */ }
+  return { code: r.status, out: JSON.parse(r.stdout), called, log, runs, stderr: r.stderr };
 }
 
 const on = (dir) => assert.equal(spawnSync(process.execPath, [SCRIPT, 'on'], { cwd: dir }).status, 0);
@@ -128,7 +132,7 @@ async function gone(pid) {
 
 test('on by install: a fresh repo runs; off opts this clone out, on clears it; any value git does not read as true is off', () => {
   const dir = repo();
-  const status = (d) => run(d, 'success', ['status']).out;
+  const status = (d) => ({ on: run(d, 'success', ['status']).out.on });
   assert.deepEqual(status(dir), { on: true });
   assert.equal(run(dir, 'success', ['run', 'HEAD']).code, 0); // nothing set: agy runs
   assert.equal(run(dir, 'success', ['off']).code, 0);
@@ -160,7 +164,7 @@ test('on by install: a fresh repo runs; off opts this clone out, on clears it; a
 
 test('an opt-out in any git config scope holds: an include.path file, the worktree config, a global value; a failed off says so', () => {
   const home = mkdtempSync(join(root, 'home-'));
-  const st = (d, env = {}) => run(d, 'success', ['status'], { env }).out;
+  const st = (d, env = {}) => ({ on: run(d, 'success', ['status'], { env }).out.on });
   const inc = repo();
   writeFileSync(join(inc, 'extra.gitconfig'), '[onscope]\n\tgeminiReview = false\n');
   git(inc, 'config', '--local', 'include.path', join(inc, 'extra.gitconfig'));
@@ -206,7 +210,7 @@ test('success: findings come back as file, line and claim; agy gets the whole di
   assert.equal(flag('--model'), MODEL);
   assert.equal(flag('--output-format'), 'json');
   assert.equal(flag('--mode'), 'plan');
-  assert.equal(flag('--print-timeout'), '300s');
+  assert.equal(flag('--print-timeout'), '600s'); // #797: 300 s cut half the larger reviews short
   // every action agy 1.5.17 names is denied, each with an argument (a bare name is ignored)
   assert.deepEqual([...r.called.settings.permissions.deny].sort(), ['command(*)', 'mcp(*)', 'read_file(*)', 'read_url(*)', 'write_file(*)']);
   assert.deepEqual(r.called.settings, SETTINGS);
@@ -485,6 +489,7 @@ test('an untracked file that git diff --no-index cannot open, or a failing ls-fi
     assert.equal(r.code, 2, `${mode} ${JSON.stringify(r.out)}`);
     assert.match(r.out.why, why, mode);
     assert.equal(r.called, null, mode);
+    if (why.source.includes('untracked')) assert.equal(r.runs.at(-1).why, 'git diff of an untracked file failed', mode); // no file name in the log
   }
 });
 
@@ -724,14 +729,33 @@ test('SIGTERM, SIGINT, SIGHUP and SIGQUIT kill agy\'s group and remove the temp 
     assert.equal(await exited, code, sig);
     assert.ok(await gone(pid), `${sig}: the helper still runs`);
     assert.equal(existsSync(cwd), false, `${sig}: the temp folder is left`);
+    const [line] = readFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'gemini-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual([line.ok, line.why], [false, `stopped by ${sig}`], `${sig}: a stopped run is an attempt`);
   }
+});
+
+test('run log: the head is the commit the diff was read at, though the branch moves before the run ends', async () => {
+  const dir = repo();
+  on(dir);
+  commit(dir, 'a.js', 'new.js');
+  const reviewed = sha(dir, 'HEAD');
+  const { env, log } = setup('timeout');
+  const child = spawn(process.execPath, [SCRIPT, 'run', 'HEAD~1', 'HEAD', '--timeout', '60'], { cwd: dir, env, stdio: 'ignore' });
+  const exited = new Promise((done) => child.on('exit', (c) => done(c)));
+  await pidIn(`${log}.pid`);
+  writeFileSync(join(dir, 'later.js'), 'later\n');
+  commit(dir, 'later.js');
+  child.kill('SIGTERM');
+  await exited;
+  const [line] = readFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'gemini-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(line.head, reviewed);
 });
 
 test('run through a link to the script, as a plugin cache or bin folder does', () => {
   const link = join(root, 'linked-gemini-review.mjs');
   symlinkSync(SCRIPT, link);
   const r = run(repo(), 'success', ['status'], { script: link });
-  assert.deepEqual(r.out, { on: true });
+  assert.equal(r.out.on, true);
 });
 
 test('findAgy: an executable file in an absolute PATH folder or ~/.local/bin, never one inside the repo', () => {
@@ -865,4 +889,87 @@ test('judge: a finding that is not file, line and claim fails the run; a fenced 
   assert.equal(judge({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', response: '{"reviewed_files":["a.js"],"findings":[]}' }), stderr: 'warning: something minor\n' }, files).ok, true);
   // an error reading agy's output fails the run, even with a good reply
   assert.match(judge({ status: 0, stdout: JSON.stringify({ status: 'SUCCESS', response: '{"reviewed_files":["a.js"],"findings":[]}' }), stderr: '', ioError: new Error('EPIPE') }, files).why, /reading agy's output failed/);
+});
+
+// gemini-proof: every run attempt is one line of <config>/onscope/gemini-runs.jsonl, read by worker.mjs --go.
+const sha = (dir, ref) => spawnSync('git', ['rev-parse', ref], { cwd: dir, encoding: 'utf8' }).stdout.trim();
+test('run log: one line per attempt, ok, failed, refused and opted out, with its fields and no diff or finding text', () => {
+  assert.equal(TIMEOUT_S, 600);
+  const dir = repo();
+  on(dir);
+  commit(dir, 'a.js', 'new.js');
+  git(dir, 'remote', 'add', 'origin', 'git@github.com:example-org/example-app.git');
+  const [base, head] = [sha(dir, 'HEAD~1'), sha(dir, 'HEAD')];
+  const ok = run(dir, 'success', ['run', 'HEAD~1', 'HEAD']);
+  assert.equal(ok.code, 0);
+  assert.equal(ok.runs.length, 1);
+  const [line] = ok.runs;
+  assert.deepEqual({ ...line, date: 0, secs: 0 }, { date: 0, secs: 0, repo: 'example-org/example-app', base, head, ok: true, why: null, model: MODEL });
+  assert.ok(!Number.isNaN(Date.parse(line.date)) && typeof line.secs === 'number' && line.secs >= 0);
+  const text = JSON.stringify(line);
+  assert.doesNotMatch(text, /brand new|two|off-by-one|a\.js/, 'no diff text, finding text or path');
+  // A failed run is logged as an attempt at that head, with agy's reply left out of why.
+  const bad = run(dir, 'json', ['run', 'HEAD~1', 'HEAD'], { reply: { status: 'SUCCESS', response: 'secret diff words here' } });
+  assert.equal(bad.code, 1);
+  assert.equal(bad.runs.length, 1);
+  assert.equal(bad.runs[0].ok, false);
+  assert.equal(bad.runs[0].head, head);
+  assert.equal(bad.runs[0].why, 'the review is not the findings JSON');
+  // A timeout too (#797), and a refused one (exit 2: an empty diff) and an opted-out one (exit 3).
+  const slow = run(dir, 'timeout', ['run', 'HEAD~1', 'HEAD', '--timeout', '1']);
+  assert.equal(slow.code, 1);
+  assert.deepEqual([slow.runs[0].ok, slow.runs[0].why, slow.runs[0].head], [false, 'agy timed out', head]);
+  const empty = run(dir, 'success', ['run', 'HEAD', 'HEAD']);
+  assert.equal(empty.code, 2);
+  assert.deepEqual([empty.runs[0].why, empty.runs[0].head, empty.called], ['the diff is empty', head, null]);
+  git(dir, 'config', '--local', 'onscope.geminiReview', 'false');
+  const off = run(dir, 'success', ['run', 'HEAD~1', 'HEAD']);
+  assert.equal(off.code, 3);
+  assert.deepEqual([off.runs[0].ok, off.runs[0].head, off.called], [false, head, null]);
+  assert.match(off.runs[0].why, /^gemini-review is off for this repo/);
+});
+
+test('run log: a working-tree run has head null; a secret refusal logs no file name; a bad ref logs null; no origin names the main clone', () => {
+  const dir = repo();
+  on(dir);
+  const wt = run(dir, 'clean', ['run', 'HEAD']);
+  assert.equal(wt.code, 0);
+  assert.equal(wt.runs[0].head, null);
+  assert.equal(wt.runs[0].repo, dir.split('/').pop());
+  // A one-segment remote path with a user part: what is before the @ never lands in repo.
+  git(dir, 'remote', 'add', 'origin', 'https://ci@git.example.com/example-app.git');
+  assert.equal(run(dir, 'clean', ['run', 'HEAD']).runs[0].repo, dir.split('/').pop());
+  git(dir, 'remote', 'set-url', 'origin', join(root, 'clients', 'example-co', 'app.git')); // a local origin: folders, no owner
+  assert.equal(run(dir, 'clean', ['run', 'HEAD']).runs[0].repo, dir.split('/').pop());
+  git(dir, 'remote', 'remove', 'origin');
+  const badModel = run(dir, 'clean', ['run', 'HEAD', '--model', '/somewhere/private/x']);
+  assert.deepEqual([badModel.code, badModel.runs[0].model], [2, null]);
+  const st = run(dir, 'clean', ['status'], { env: { CLAUDE_CONFIG_DIR: join(root, 'cfg-x') } }).out;
+  assert.deepEqual(st, { on: true, runs: join(root, 'cfg-x', 'onscope', 'gemini-runs.jsonl') }); // the file --go reads
+  writeFileSync(join(dir, 'conf.js'), `const t = "${'ghp_' + 'a'.repeat(36)}";\n`);
+  const sec = run(dir, 'clean', ['run', 'HEAD']);
+  assert.equal(sec.code, 2);
+  assert.equal(sec.runs[0].why, 'the diff holds what looks like a GitHub token; nothing was sent');
+  assert.doesNotMatch(JSON.stringify(sec.runs[0]), /conf\.js|ghp_/);
+  const ref = run(dir, 'clean', ['run', 'no-such-ref', 'HEAD']);
+  assert.equal(ref.code, 2);
+  assert.deepEqual([ref.runs[0].base, ref.runs[0].why], [null, 'not a commit']);
+});
+
+test('run log: a log that cannot be written warns on stderr and leaves the run\'s own result', () => {
+  const dir = repo();
+  on(dir);
+  const home = mkdtempSync(join(root, 'cfg-'));
+  writeFileSync(join(home, 'onscope'), 'a file where the folder would be');
+  const r = run(dir, 'clean', ['run', 'HEAD'], { env: { CLAUDE_CONFIG_DIR: home } });
+  assert.equal(r.code, 0);
+  assert.equal(r.out.ok, true);
+  assert.match(r.stderr, /gemini-review: the run was not logged/);
+});
+
+test('shortWhy: cut at the first ": ", agy\'s print timeout kept', () => {
+  assert.equal(shortWhy('agy exited 3: "print timeout after 5m0s with the turn still in progress"'), 'agy exited 3: print timeout');
+  assert.equal(shortWhy('agy\'s reply is not JSON: {"findings":[{"claim":"x"}]}'), 'agy\'s reply is not JSON');
+  assert.equal(shortWhy(null), null);
+  assert.ok(shortWhy('x'.repeat(500)).length <= 160);
 });
