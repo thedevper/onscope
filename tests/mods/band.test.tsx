@@ -241,6 +241,18 @@ test('session.start and turn.complete do not wait for the scan, and refreshes ne
   expect(calls.sessionId).toBe(1)
 })
 
+// #753: on a resume Claude Code holds every engine call for tens of seconds while it loads a big transcript; a band
+// draw that waited on its reads ran past its signal, and two such overruns unloaded the whole plugin.
+test('a band draw does not wait on its reads; the band comes when they answer', async ($, on) => {
+  const { clock } = world(on, base(), { slowMs: 60_000 })
+  void $.session.start(START)
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui)).toBeUndefined()
+  for (let i = 0; i < 10 && !(await bandText(ui)); i++) await clock.advance(60_000) // one held listing after another
+  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
+  await ui.unmount()
+})
+
 // Mirrors tests/paths.test.mjs: dataDir() is <config dir>/onscope, the config dir being
 // CLAUDE_CONFIG_DIR, else three levels above a CLAUDE_PLUGIN_DATA shaped <config>/plugins/data/<id>,
 // else HOME/.claude; an empty value falls through.

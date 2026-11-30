@@ -755,6 +755,38 @@ async function readDecisions($: EngineInterface, D: string): Promise<string[] | 
   return decisionsOf(text)
 }
 
+// The edits less the review skill's scratch files (#764): a path under the clone's tmp/ that git ignores there
+// (tmp/pr.md, tmp/review-findings.json) is no work outside owns. Only tmp/ is asked: any other ignored edit (.env, a
+// local config) still counts. Each path is asked of git once (`check-ignore -z`, so a name git would quote still
+// matches) and its answer kept, so a poll asks only about new paths; a git that fails (not a repository) ignores
+// nothing.
+const ignoredCache = new Map<string, Map<string, boolean>>()
+async function notIgnored($: EngineInterface, clone: string | undefined, edits: string[]): Promise<string[]> {
+  if (!clone) return edits
+  const known = ignoredCache.get(clone) ?? new Map<string, boolean>()
+  ignoredCache.set(clone, known)
+  const ask = edits.filter(e => e.startsWith(`${clone}/tmp/`) && !known.has(e))
+  const check = (paths: string[]) => $.process.run(['git', '-C', clone, 'check-ignore', '-z', '--stdin'], { stdin: `${paths.join('\0')}\0`, timeoutMs: 5_000 }).catch(() => undefined)
+  // check-ignore exits 0 when some path is ignored, 1 when none is; anything else is a failure.
+  // Kept only from an answer: a failed or timed-out run is asked again at the next read.
+  const keep = (paths: string[], ran: Awaited<ReturnType<typeof check>>) => {
+    if (ran?.exitCode !== 0 && ran?.exitCode !== 1) return false
+    const ignored = new Set(ran.exitCode === 0 ? ran.stdout.split('\0') : [])
+    for (const e of paths) known.set(e, ignored.has(e))
+    return true
+  }
+  const ran = ask.length ? await check(ask) : undefined
+  // 128 for the whole batch when one path lies beyond a symbolic link (`fatal: pathspec … is beyond a symbolic
+  // link`), so each is asked alone; one that still gets 128 is not ignored, and kept so git is not rerun every poll.
+  if (ask.length && !keep(ask, ran) && ran?.exitCode === 128) {
+    await Promise.all(ask.map(async e => {
+      const one = await check([e])
+      if (!keep([e], one) && one?.exitCode === 128) known.set(e, false)
+    }))
+  }
+  return edits.filter(e => !known.get(e))
+}
+
 async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const now = await $.clock.now()
   const reg = await readWorkers($, D)
@@ -816,7 +848,11 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       bg: w.kind === 'bg',
     }
   })
-  const scopes = await Promise.all(list.map(async (w, i) => scopeOf(w.name, scopeGlobs(w), absDir(w.worktree), [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())])))
+  const scopes = await Promise.all(list.map(async (w, i) => {
+    const clone = absDir(w.worktree)
+    const edits = [...new Set((await Promise.all(sessions[i]!.map(s => editsOf($, D, s)))).flat())]
+    return scopeOf(w.name, scopeGlobs(w), clone, await notIgnored($, clone, edits))
+  }))
   const problems = [typeof reg === 'string' ? reg : '', live.error ?? '', typeof ownerDecisions === 'string' ? ownerDecisions : ''].filter(Boolean)
   return { cards, questions, rows, scopes, problems, working: rows.filter(r => column(r.state) === 'ทำงาน').length, decisions: typeof ownerDecisions === 'string' ? [] : ownerDecisions }
 }
@@ -878,8 +914,9 @@ const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? '�
 // The one lane a worker is counted in, for the counters and the board alike. Done comes from its thread
 // (map --status done): a live session is never in a "done" state, so the state alone left เสร็จ at 0.
 // A worker stopped at the usage limit (state limit) is ว่าง while the pane wakes it, รอคุณ when only the owner can.
+// A session blocked with no request or question for the owner waits on the master (its PR's review, #764): ทำงาน.
 const lane = (r: Row) =>
-  r.pending || r.asking || isWaiting(r.state) || r.limitWake === 'manual' ? 'รอคุณ' : isBusy(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
+  r.pending || r.asking || r.limitWake === 'manual' ? 'รอคุณ' : isBusy(r.state) || isWaiting(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : s === 'stopped' ? 'หยุดพัก' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
@@ -2496,6 +2533,8 @@ async function reportProblem($: EngineInterface, D: string, surface: RenderSurfa
 // (its own Button's work, nothing else); any other press meanwhile is refused with a toast.
 function onPress($: EngineInterface, work: () => Promise<unknown>, stem?: string, waits = false): () => void {
   return () => {
+    // A press that reaches the plugin leaves a line, so a press that does nothing shows whether it arrived at all.
+    void note($, 'press', { stem: stem ?? null }).catch(() => undefined)
     if (stem !== undefined) {
       if (inFlight.has(stem)) {
         if (waits) queued.set(stem, work)
@@ -2904,7 +2943,7 @@ async function tick($: EngineInterface) {
   let now = tickAt
   try {
     now = tickAt = await $.clock.now()
-    const master = await $.session.id().catch(() => undefined)
+    const master = (await $.session.id().catch(() => undefined)) ?? aliveFor // a failed read keeps the last stamp
     if (now - aliveAt >= ALIVE_MS || master !== aliveFor) {
       aliveAt = now
       aliveFor = master
@@ -3238,6 +3277,58 @@ async function keepReport($: EngineInterface, reg: Worker[], w: Worker, text: st
   $.ui.invalidate('ui.render')
 }
 
+// What the pane draws from (#753): read here, never in the draw. One read at a time; a draw starts one, and a read
+// whose result differs from the last redraws. The draw that shows a read's result starts none: it would find the same.
+// A read running past TICK_STUCK_MS by the poll's clock is stuck: the next draw starts another, and the stuck one, should
+// it resume, is dropped (as tick does).
+type Prepared = { D: string | undefined; now: number; snap: Snapshot; theme: Theme }
+const EMPTY_SNAPSHOT: Snapshot = { cards: [], questions: [], rows: [], scopes: [], problems: [], working: 0, decisions: [] }
+let prepared: Prepared | undefined
+let preparing = false
+let preparingAt = 0
+let prepareGen = 0
+let preparedSig = ''
+let preparedFresh = false // a read's result not drawn yet: the draw its invalidate brings starts no read (a sig with a
+// clock-derived field, such as startedMs, would otherwise read and redraw without end)
+let prepareAgain = false // a draw came while a read ran, maybe after a write that read did not see: read once more
+function preparePane($: EngineInterface) {
+  if (preparedFresh) return void (preparedFresh = false)
+  if (preparing && tickAt - preparingAt < TICK_STUCK_MS) return void (prepareAgain = true)
+  const gen = ++prepareGen
+  preparing = true
+  preparingAt = tickAt
+  void (async () => {
+    const D = await masterData($).catch(() => undefined)
+    if (D) startPolling($, 'draw') // before the slow reads: the poll's clock is what finds a stuck one
+    const now = await $.clock.now()
+    let next: Prepared = { D, now, snap: EMPTY_SNAPSHOT, theme: 'default' }
+    if (D) {
+      await loadQuota($)
+      await loadAnswers($)
+      await loadReports($)
+      await loadFeed($)
+      const snap = await snapshot($, D)
+      await lookForAnswers($)
+      next = { D, now, snap, theme: await currentTheme($) }
+    }
+    if (gen !== prepareGen) return // taken over while stuck: the newer read draws
+    const sig = JSON.stringify({ ...next, now: 0 }) // the clock alone redraws nothing, as before: the poll's tick does
+    prepared = next
+    if (sig !== preparedSig) {
+      preparedSig = sig
+      preparedFresh = true
+      $.ui.invalidate('ui.render')
+    }
+  })().catch(err => note($, 'prepare.error', { message: errText(err) }).catch(() => undefined)).finally(() => {
+    if (gen !== prepareGen) return
+    preparing = false
+    if (prepareAgain) {
+      prepareAgain = false
+      preparePane($)
+    }
+  })
+}
+
 export const register: Register = on => {
   // Matched on isInteractive: the band holds the module's one unmatched session.start hook.
   on('session.start', { isInteractive: true }, async ($, e, next) => {
@@ -3245,6 +3336,10 @@ export const register: Register = on => {
     masterAt = undefined
     desktopAt = recordSeen = recordDir = undefined
     parsedAt.clear()
+    prepared = undefined
+    preparedSig = ''
+    preparedFresh = prepareAgain = preparing = false
+    prepareGen++ // a read still running for the last session draws nothing
     const started = await next(e)
     await $.command.register({ name: 'master-pane', description: 'เปิด onscope master pane: การอนุมัติ คำถาม workers โควตา (/master-pane theme amber|default)', argumentHint: '[theme amber|default]' })
     const D = await masterData($)
@@ -3306,24 +3401,24 @@ export const register: Register = on => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button } = elements
     const Svg = 'Svg' in elements ? elements.Svg : undefined // desktop, vscode and mobile draw Svg; the terminal keeps text
-    const D = await masterData($).catch(() => undefined)
+    // #753: the draw awaits no engine call. It draws what the last read prepared and starts the next read, which
+    // redraws once what it read changed: a draw held through Claude Code's own stall (tens of seconds while it loads a
+    // big transcript on resume) ran past its signal, and two such overruns unloaded the whole plugin as a runaway.
+    preparePane($)
+    const ready = prepared
+    if (!ready) return <Text dimColor>onscope: กำลังโหลด master pane…</Text>
+    const { D, snap } = ready
+    const now = Math.max(ready.now, tickAt) // ages move with the poll's clock, a read or not
     if (!D) return <Text dimColor>onscope: session นี้ไม่ใช่ master จึงไม่แสดงการอนุมัติ</Text>
     startPolling($, 'draw')
-    const now = await $.clock.now()
-    await loadQuota($)
-    await loadAnswers($)
-    await loadReports($)
-    await loadFeed($)
-    const snap = await snapshot($, D)
-    const P = PALETTES[await currentTheme($)]
+    const P = PALETTES[ready.theme]
     lastSurface = e.surface
     const desktop = e.surface === 'desktop' && Svg !== undefined
     const width = e.props.bodyColumns
     const cut = (s: string, n = width - 6) => ([...s].length > n ? `${[...s].slice(0, Math.max(1, n - 1)).join('')}…` : s)
     // An answered question leaves the box (owner 2026-11-02: answered from the master, gone from it),
     // until its answer is seen not to have reached the worker. Answers to questions gone are dropped.
-    // Pruned in the poll alone, from a full read: a draw's snapshot hides questions it could not read.
-    await lookForAnswers($)
+    // Pruned in the poll alone, from a full read: the last read's snapshot hides questions it could not read.
     const asked = snap.questions.filter(q => (answered.get(keyOf(q))?.seen === false || !answered.has(keyOf(q))) && !dropped(qId(q), qStamp(q)))
     // #439: a request a newer one of the same worker session asks again (the same tool and input) is superseded and
     // leaves the list, so it stays short; only the newest of them still open is drawn. One the broker still waits on
@@ -3360,7 +3455,8 @@ export const register: Register = on => {
     const olds = shown.filter(q => isOld(q, now))
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
-    const waiting = cards.length + gates.length
+    // What the รอคุณ box shows, and a worker stopped at the usage limit that only a press of ตอบ wakes (#764).
+    const waiting = cards.length + gates.length + snap.rows.filter(r => r.limitWake === 'manual' && !r.pending && !r.asking).length
     // #545: with open decisions below, nothing waiting here is only no request or question, not nothing at all.
     const empty = <Text color={P.dim}>{snap.decisions.length > 0 ? 'ไม่มีคำขอหรือคำถามรอคุณ' : 'ไม่มีอะไรรอคุณ ✨'} {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
@@ -3392,7 +3488,8 @@ export const register: Register = on => {
     const meters = ['five_hour', 'seven_day'].map(kind => {
       const r = quota.find(q => q.kind === kind)
       const name = kind === 'five_hour' ? '5h' : '7d'
-      if (!r) return <Text key={`meter-${name}`} color={P.dim}>{name} –</Text>
+      // A window with no figure says why (#764): no reading yet, or Claude Code's readings never carried it.
+      if (!r) return <Text key={`meter-${name}`} color={P.dim}>{name} – {quota.length ? 'Claude Code ไม่ได้ส่งค่านี้' : 'ยังไม่มีค่า'}</Text>
       const color = [P.ok, P.warn, P.bad][level(r.percentUsed)]
       // 7d also names the day it resets (owner 2026-11-02): ↻SUN 21:00.
       const at = Date.parse(r.resetsAt ?? '')
@@ -3434,7 +3531,7 @@ export const register: Register = on => {
     const quotaBox = box('quota', [<Text key="quota-title" color={P.dim}>QUOTA</Text>, ...meters])
     const countersBox = box('counters', (
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
-        {counter('รอคุณ', count('รอคุณ') + asked.filter(q => !q.review && !snap.rows.some(r => r.name === q.worker)).length, P.accent)}
+        {counter('รอคุณ', waiting, P.accent)}
         {counter('ทำงาน', count('ทำงาน'), P.ok)}
         {counter('ว่าง', count('ว่าง'), P.dim)}
         {counter('เสร็จ', count('เสร็จ'), P.done)}
@@ -3915,12 +4012,12 @@ export const register: Register = on => {
       const look = `${it.kind}|${it.text}|${it.actions.join('|')}`
       if (drawnSig.get(it.id) === look) continue
       drawnSig.set(it.id, look)
-      await note($, 'item.drawn', { id: it.id, item: it.kind, text: it.text, actions: it.actions, ...(it.why ? { why: it.why } : {}) })
+      void note($, 'item.drawn', { id: it.id, item: it.kind, text: it.text, actions: it.actions, ...(it.why ? { why: it.why } : {}) }).catch(() => undefined)
     }
     const ids = new Set(items.map(it => it.id))
     for (const id of [...drawnSig.keys()]) if (!ids.has(id)) {
       drawnSig.delete(id)
-      await note($, 'item.undrawn', { id })
+      void note($, 'item.undrawn', { id }).catch(() => undefined)
     }
     const rows = e.props.scroll?.bodyRows
     const tree = (

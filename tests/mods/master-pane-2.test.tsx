@@ -732,6 +732,68 @@ test('ON SCOPE strip: files each worker edited against its owns, with what is le
   }
 })
 
+// #764: the review skill's scratch files (tmp/pr.md, tmp/review-findings.json) are git-ignored in the clone, so they
+// are no edit outside owns. The world's git answers check-ignore with live.git.unpushed as its stdout.
+test('ON SCOPE strip: files git ignores in the clone are not counted', async ($, on) => {
+  const w = world(on, {
+    ...workers([{ name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/tmp/pr.md`, `10:03 edit    ${CLONE}/README.md`]),
+  })
+  w.live.git = { status: '', unpushed: `${CLONE}/tmp/pr.md\0` } // check-ignore -z answers NUL-separated
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
+  expect(strip).toMatch(/⚠ worker-2 1\/2 นอก owns: README\.md/)
+  expect(strip).not.toMatch(/tmp\/pr\.md/)
+  await ui.unmount()
+})
+
+// #764 is about the review's scratch files alone: an ignored .env or local config a worker edits outside owns is
+// still shown, and git is never asked about it.
+test('ON SCOPE strip: only ignored files under the clone tmp/ are left out, never an ignored .env', async ($, on) => {
+  const w = world(on, {
+    ...workers([{ name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/tmp/pr.md`, `10:03 edit    ${CLONE}/.env`]),
+  })
+  w.live.checkIgnore = paths => ({ exitCode: 0, stdout: paths.map(p => `${p}\0`).join(''), stderr: '' }) // git ignores every path
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
+  expect(strip).toMatch(/⚠ worker-2 1\/2 นอก owns: \.env/)
+  expect(strip).not.toMatch(/tmp\/pr\.md/)
+  expect(w.live.ignoreAsks.flat()).toEqual([`${CLONE}/tmp/pr.md`])
+  await ui.unmount()
+})
+
+// check-ignore exits 128 for the whole batch when one path lies beyond a symbolic link (probed on git: `fatal:
+// pathspec … is beyond a symbolic link`, the batch's answer cut at that path). Each path is then asked alone; the
+// one past the link counts as not ignored, and both answers are kept, so a later poll runs no git for them.
+test('ON SCOPE strip: a path beyond a symlinked dir does not stop the others being filtered, nor rerun git', async ($, on) => {
+  const w = world(on, {
+    ...workers([{ name: 'worker-2', kind: 'bg', session: 'sess-w2', repo: 'shop-demo-api', worktree: CLONE, owns: 'handlers/refunds/**', thread: 'thread:refund-flow', started: new Date(NOW - 600_000).toISOString() }]),
+    ...threads(),
+    ...journal('sess-w2', [`10:01 edit    ${CLONE}/handlers/refunds/approve.go`, `10:02 edit    ${CLONE}/tmp/pr.md`, `10:03 edit    ${CLONE}/tmp/link/out.md`]),
+  })
+  const LINKED = `${CLONE}/tmp/link/out.md`
+  w.live.checkIgnore = paths => {
+    const cut = paths.indexOf(LINKED)
+    if (cut >= 0) return { exitCode: 128, stdout: paths.slice(0, cut).map(p => `${p}\0`).join(''), stderr: `fatal: pathspec '${LINKED}' is beyond a symbolic link` }
+    return { exitCode: 0, stdout: paths.map(p => `${p}\0`).join(''), stderr: '' }
+  }
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const strip = (await ui.findAll({ key: 'onscope-strip' }))[0]?.text ?? ''
+  expect(strip).toMatch(/⚠ worker-2 1\/2 นอก owns: tmp\/link\/out\.md/)
+  expect(strip).not.toMatch(/tmp\/pr\.md/)
+  const asked = w.live.ignoreAsks.length
+  expect(asked).toBeGreaterThan(0)
+  for (let i = 0; i < 3; i++) await w.clock.advance(5_000)
+  expect(w.live.ignoreAsks.length).toBe(asked)
+  await ui.unmount()
+})
+
 // A file several workers add to (--shares, a locale catalog) is inside each one's scope (2026-11-17).
 test('ON SCOPE strip: an edit to a file the worker shares counts as inside', async ($, on) => {
   world(on, {

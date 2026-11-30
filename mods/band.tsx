@@ -34,7 +34,7 @@ async function current($: EngineInterface, session: string): Promise<Band | null
   return { destination: thread.destination, parked: thread.parked, check: checkMark(thread.check), domainDir: thread.domainDir }
 }
 
-let shownBand = 'null'
+let shownValue: Band | null = null // what the draw shows: read by refresh, never by the draw (#753)
 let poll: Timer | undefined // one per module load; a reload drops it and the next draw starts it again
 let interactive: boolean | undefined // from session.start; unknown after a reload
 let busy = false
@@ -46,8 +46,8 @@ async function refresh($: EngineInterface) {
   try {
     const session = await $.session.id()
     const shown = await current($, session)
-    if (JSON.stringify(shown) !== shownBand) {
-      shownBand = JSON.stringify(shown)
+    if (JSON.stringify(shown) !== JSON.stringify(shownValue)) {
+      shownValue = shown
       $.ui.invalidate('ui.render')
     }
     const saved = await savedAt($, session, shown?.domainDir)
@@ -86,8 +86,11 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    await startPollingIfInteractive($).catch(() => undefined)
-    const shown = await $.session.id().then(session => current($, session)).catch(() => null)
+    // #753: the draw awaits no engine call. Claude Code stalls every call for tens of seconds while it loads a big
+    // transcript on resume; a draw held through it ran past its signal, and two such overruns unloaded the plugin.
+    void startPollingIfInteractive($).catch(() => undefined)
+    if (!shownValue || !poll) void refresh($).catch(() => undefined) // else the poll and turn.complete keep it current
+    const shown = shownValue
     if (!shown || e.props.hasSurvey) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     if (e.props.bodyColumns < NARROW) {

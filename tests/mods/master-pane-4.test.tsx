@@ -1087,6 +1087,10 @@ test('a limit stop whose reset cannot be read shows the stop, never wakes, raise
   expect(terminal).not.toContain('แก้:')
   expect(w.live.stops).toEqual([])
   expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).toContain('reply-worker-3')
+  // Only the owner's ตอบ wakes these two, so the รอคุณ counter counts them as the board's รอคุณ column does (#764).
+  const board = (await ui.findAll({ key: 'col-รอคุณ' }))[0]?.text ?? ''
+  expect(board).toMatch(/^รอคุณ 2/)
+  expect((await ui.findAll({ key: 'count-รอคุณ' }))[0]?.text).toBe('รอคุณ2')
   await ui.unmount()
   for (let i = 0; i < 3; i++) await w.clock.advance(60_000)
   expect(woke(w)).toEqual([])

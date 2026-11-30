@@ -444,11 +444,12 @@ test('views: b board (default), l ล่าสุด', async ($, on) => {
   for (const surface of SURFACES) {
     const ui = await $.ui.mount(pane(surface))
     expect(await ui.findAll({ key: 'view-t' })).toHaveLength(0)
-    // Before any press: the board, รอคุณ then ทำงาน then ว่าง then เสร็จ, empty columns left out.
-    expect((await ui.findAll({ type: 'Box' })).filter(b => /^col-/.test(b.key ?? '')).map(b => b.key)).toEqual(['col-รอคุณ', 'col-ทำงาน'])
+    // Before any press: the board, รอคุณ then ทำงาน then ว่าง then เสร็จ, empty columns left out. worker-2 waits on the
+    // master with nothing for the owner to press, so it works, as the รอคุณ box says (#764).
+    expect((await ui.findAll({ type: 'Box' })).filter(b => /^col-/.test(b.key ?? '')).map(b => b.key)).toEqual(['col-ทำงาน'])
     expect((await ui.findAll({ type: 'Box' })).filter(b => /^count-(รอคุณ|ทำงาน|ว่าง|เสร็จ)$/.test(b.key ?? '')).map(b => b.key)).toEqual(['count-รอคุณ', 'count-ทำงาน', 'count-ว่าง', 'count-เสร็จ'])
-    expect((await ui.findAll({ key: 'col-รอคุณ' }))[0]?.text).toMatch(/^รอคุณ 1[\s\S]*🎯 admin approves a refund in one click/)
-    expect((await ui.findAll({ key: 'col-ทำงาน' }))[0]?.text).toMatch(/^ทำงาน 1[\s\S]*🎯 new checkout page/)
+    expect((await ui.findAll({ key: 'col-ทำงาน' }))[0]?.text).toMatch(/^ทำงาน 2[\s\S]*🎯 new checkout page/)
+    expect((await ui.findAll({ key: 'col-ทำงาน' }))[0]?.text).toMatch(/🎯 admin approves a refund in one click/)
     await ui.press({ key: 'view-l' })
     // ล่าสุด: the worker whose journal moved last comes first, with its last turn's summary.
     const recent = (await ui.findAll({ type: 'Box' })).filter(b => b.key?.startsWith('recent-')).map(b => b.key)

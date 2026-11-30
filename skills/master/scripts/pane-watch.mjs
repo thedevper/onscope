@@ -8,16 +8,18 @@
 // Cheap: hooks.json runs node only when ONSCOPE_MASTER is set or in a desktop session on a machine whose
 // master-session.json is a desktop master's (#591: it has no ONSCOPE_MASTER; masterSince tells it apart by id), and
 // only each file's last TAIL bytes are read.
-// Two live masters write the one log (#457), so the pane stamps its heartbeat with its session id (`master`): once the
-// log carries stamps, only this master's own newest stamped line counts, and another master's fresh lines never hide
-// this one's lost pane. A log with no stamp (a pane from before them) is judged by its newest line, as before.
+// Two live masters write the one log (#457), so the pane stamps its heartbeat with its session id (`master`): only this
+// master's own newest stamped line counts, and another master's fresh lines never hide this one's lost pane. An
+// unstamped line counts only for a caller that names no session: a stray older master's pane, from before the stamps,
+// once kept a dead pane looking alive (#753). The pane this hook ships with always stamps.
 // A Mac waking from sleep can see a stale log for the seconds before the pane's next tick writes; the line says to
 // ignore it when the pane is on screen.
 import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readStdin } from '../../../scripts/lib/io.mjs';
-import { dataDir } from '../../../scripts/lib/paths.mjs';
+import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
+import { dataDir, pluginRoot } from '../../../scripts/lib/paths.mjs';
+import { inOrca } from './lib/orca.mjs';
 
 const ALIVE_MIN = 10; // ALIVE_MS in mods/master-pane.tsx: the poll logs poll.alive this often
 export const STALE_MS = (ALIVE_MIN + 5) * 60_000; // and 5 to spare
@@ -27,23 +29,22 @@ const FILES = ['pane-events.jsonl', 'pane-events.1.jsonl']; // EVENTS and OLD_EV
 
 // 'alive' when the line that judges the pane is from the last STALE_MS, 'stale' when older or no log at all, 'unknown'
 // when the newest file has bytes but no line in its tail parses (never a notice on a log it cannot judge). The line
-// that judges: this master's (`session`) newest stamped line; none while another master's stamp is there: stale; no
-// stamp at all: the newest line.
+// that judges: this master's (`session`) newest stamped line; with no `session`, the newest line. 'never' when a
+// `session` is named and no line of the tails is stamped with it: its pane never ran in this session (its mods did not
+// load), so a restart is no cure. A pane that stamped and then went quiet for hours behind another master's busy log
+// reads 'never' too, the safe side: the owner is told, nothing restarts.
 export function paneState(D, now = Date.now(), session) {
   let newest;
-  let stamped = false;
   for (const name of FILES) {
     const lines = tailLines(join(D, name));
     if (lines === null && newest === undefined) return 'unknown';
     for (const l of lines ?? []) {
       newest ??= l.at;
-      if (session && typeof l.master === 'string') {
-        if (l.master === session) return l.at >= now - STALE_MS ? 'alive' : 'stale';
-        stamped = true;
-      }
+      if (session && l.master === session) return l.at >= now - STALE_MS ? 'alive' : 'stale';
     }
   }
-  return !stamped && newest >= now - STALE_MS ? 'alive' : 'stale';
+  if (session) return 'never';
+  return newest >= now - STALE_MS ? 'alive' : 'stale';
 }
 
 // The whole lines in the file's final TAIL bytes that parse with a time, newest first ({ at, master }); undefined when
@@ -78,7 +79,37 @@ function tailLines(path) {
   }
 }
 
-export const NOTICE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods may be unloaded (for one, after Claude Code updated in the background). Unless the pane is on screen, tell the owner in one line, before the rest of your reply: type /master-pane to bring it back; if that answers "Unknown command", type /restart to start the master again with its mods (a desktop master, which nothing restarts: quit the session and open it again in the app).`;
+const RESTART = join(pluginRoot(), 'skills/master/scripts/restart.mjs');
+const GONE = `onscope: the master pane has logged nothing to pane-events.jsonl for ${STALE_MS / 60_000} minutes or more, though its poll logs poll.alive every ${ALIVE_MIN}, so its mods are likely unloaded (a Claude Code update in the background, or a resume of a big transcript). Unless the pane is on screen:`;
+// No /master-pane or /restart for the owner to type (#753): a master that lost its mods gets them back only from a new
+// session, and a resume of its big transcript is what lost them, so the master starts a fresh one itself, where
+// restart.mjs --self really starts one (tmux, cmux; elsewhere it skips).
+export const NOTICE = `${GONE} tell the owner in one line, before the rest of your reply, that the pane is gone and you are starting a fresh master; then write your handoff to your thread (master skill) and run \`node "${RESTART}" --self --thread <that thread>\`, a new session with the mods, not a resume. Where that skips: ask the owner in one line to quit this master and open a new master session, not a resume of this one.`;
+// In an Orca tab restart.mjs --self brings the master back on the same conversation (orca-bridge resumes it), and a
+// desktop master has no restart: there only the owner can start a fresh one. Orca counts with a TMUX set too, since a
+// TMUX inherited from elsewhere (#669) sends restart.mjs down its Orca way.
+export const OWNER_NOTICE = `${GONE} ask the owner in one line, before the rest of your reply, to quit this master and open a new master session, not a resume of this one. Do not run restart.mjs for it: here it would resume this conversation, which is what loses the mods.`;
+// Never stamped in this session: its mods did not load at all, and a fresh session would fare the same.
+export const NEVER_NOTICE = `onscope: the master pane has logged nothing in this session, so this master's mods did not load (no pane). Unless the pane is on screen: tell the owner so in one line, before the rest of your reply. Do not restart for it: a new session loads the same mods.`;
+
+// The notice for a pane in `state`, in a master with environment `env`; undefined when none is due.
+export function noticeFor(state, env) {
+  if (state === 'never') return NEVER_NOTICE;
+  if (state !== 'stale') return undefined;
+  return !env.ONSCOPE_MASTER || inOrca(env.TERM_PROGRAM) ? OWNER_NOTICE : NOTICE;
+}
+
+// One notice per master session (#753): a master told to restart that did not (a skip, a refusal) is not told again
+// at every prompt, and nothing counts restarts. TOLD records the last session told; a record that cannot be written
+// downgrades the notice to the owner's, so a failed write never repeats a restart.
+const TOLD = 'pane-watch-told.json';
+export function toldAlready(D, session) {
+  try {
+    return JSON.parse(readFileSync(join(D, TOLD), 'utf8')).session === session;
+  } catch {
+    return false; // none yet, or torn: tell
+  }
+}
 
 // When this session became the master, or undefined when it is not the master. The master by its verified key: the
 // session id master-start.mjs records in D/master-session.json with the time, only from the foreground claude a
@@ -101,8 +132,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const D = dataDir();
     const now = Date.now();
     // undefined (not the master) and NaN (a record with no time) both fail the compare: no notice.
-    if (masterSince(D, input.session_id) < now - GRACE_MS && paneState(D, now, input.session_id) === 'stale') {
-      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: NOTICE } }));
+    let notice = masterSince(D, input.session_id) < now - GRACE_MS && !toldAlready(D, input.session_id) ? noticeFor(paneState(D, now, input.session_id), process.env) : undefined;
+    if (notice) {
+      try {
+        writeJsonAtomic(join(D, TOLD), { session: input.session_id, at: new Date(now).toISOString() });
+      } catch (err) {
+        process.stderr.write(`onscope pane-watch: ${err.message}\n`);
+        if (notice === NOTICE) notice = OWNER_NOTICE;
+      }
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notice } }));
     }
   } catch (err) {
     process.stderr.write(`onscope pane-watch: ${err.message}\n`); // never fails the prompt

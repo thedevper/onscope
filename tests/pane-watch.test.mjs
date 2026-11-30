@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { GRACE_MS, NOTICE, paneState, STALE_MS } from '../skills/master/scripts/pane-watch.mjs';
+import { GRACE_MS, NEVER_NOTICE, NOTICE, OWNER_NOTICE, paneState, STALE_MS } from '../skills/master/scripts/pane-watch.mjs';
 import { contextOf, run, tempDir } from './helpers.mjs';
 
 const SCRIPT = 'skills/master/scripts/pane-watch.mjs';
@@ -55,27 +55,33 @@ test('a big log is judged by its last line, from the tail alone', () => {
 
 // The hook itself, as Claude Code runs it: the master is the session master-session.json records.
 const MASTER = 'aaaaaaaa-1111-2222-3333-444444444444';
-function hook({ recorded = MASTER, since = 5 * 60_000 } = {}) {
+function hook({ recorded = MASTER, since = 5 * 60_000, env = { ONSCOPE_MASTER: 'set' } } = {}) {
   const home = tempDir();
   const config = join(home, '.claude');
   const D = join(config, 'onscope');
   mkdirSync(D, { recursive: true });
   if (recorded) writeFileSync(join(D, 'master-session.json'), JSON.stringify({ sessionId: recorded, at: new Date(Date.now() - since).toISOString() }));
-  const go = (session = MASTER) => run(SCRIPT, { env: { HOME: home, CLAUDE_CONFIG_DIR: config }, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session ?? undefined, prompt: 'hi' }) });
-  return { D, go };
+  // This master's pane stamped once, then went quiet: the restart case. `never` leaves it out.
+  const stale = () => writeFileSync(join(D, 'pane-events.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - STALE_MS - 60_000).toISOString(), kind: 'poll.alive', master: MASTER })}\n`);
+  const go = (session = MASTER) => run(SCRIPT, { env: { HOME: home, CLAUDE_CONFIG_DIR: config, ...(process.env.CLAUDE_PLUGIN_ROOT && { CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT }), ...env }, input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session ?? undefined, prompt: 'hi' }) });
+  return { D, go, stale };
 }
 
 test('in the master with no recent log line the hook adds the notice, naming the way back', () => {
-  const res = hook().go();
+  const h = hook();
+  h.stale();
+  const res = h.go();
   assert.equal(res.code, 0, res.stderr);
   assert.equal(JSON.parse(res.stdout).hookSpecificOutput.hookEventName, 'UserPromptSubmit');
   assert.equal(contextOf(res.stdout), NOTICE);
-  assert.match(NOTICE, /\/master-pane.*\/restart/);
+  // #753: no command for the owner to type; the master starts a fresh session itself, never a resume.
+  assert.match(NOTICE, /restart\.mjs" --self --thread <that thread>`, a new session with the mods, not a resume/);
+  assert.doesNotMatch(NOTICE, /\/master-pane|(^|\s)\/restart\b|type /);
 });
 
 test('silent when the pane is alive, and in any session that is not the recorded master', () => {
   const { D, go } = hook();
-  writeFileSync(join(D, 'pane-events.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), kind: 'poll.alive', ms: 1000 })}\n`);
+  writeFileSync(join(D, 'pane-events.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), kind: 'poll.alive', ms: 1000, master: MASTER })}\n`);
   assert.equal(go().stdout, '');
   // A worker, a background session or a `claude -p` the master started inherit ONSCOPE_MASTER but have their own id.
   assert.equal(hook().go('bbbbbbbb-1111-2222-3333-444444444444').stdout, '');
@@ -91,7 +97,9 @@ test('silent when the pane is alive, and in any session that is not the recorded
 
 test('a master started under GRACE_MS ago is not told yet: its pane has not logged poll.start', () => {
   assert.equal(hook({ since: 0 }).go().stdout, '');
-  assert.equal(contextOf(hook({ since: GRACE_MS + 5_000 }).go().stdout), NOTICE);
+  const h = hook({ since: GRACE_MS + 5_000 });
+  h.stale();
+  assert.equal(contextOf(h.go().stdout), NOTICE);
 });
 
 test('a log it cannot read never fails the prompt', () => {
@@ -105,23 +113,25 @@ test('a log it cannot read never fails the prompt', () => {
 // #457: a second live master's pane writes the same log, so its fresh lines hid this master's lost pane. The pane
 // stamps its heartbeat (poll.start, poll.alive) with its session id (`master`): this master's newest stamped line
 // decides; another master's stamped lines and the unstamped ones between them are not this master's pane.
-test("only this master's own stamped lines count once the log carries stamps", () => {
+test("only this master's own stamped lines count", () => {
   const D = tempDir();
   const mine = (msAgo, kind = 'poll.alive') => line(msAgo, kind, { master: MASTER });
   const other = (msAgo) => line(msAgo, 'poll.alive', { master: 'bbbbbbbb-1111-2222-3333-444444444444' });
   write(D, 'pane-events.jsonl', [mine(STALE_MS + 1), other(60_000), line(30_000, 'item.drawn')]);
   assert.equal(paneState(D, NOW, MASTER), 'stale', "another master's fresh lines never hide this one's lost pane");
   write(D, 'pane-events.jsonl', [other(STALE_MS + 1), line(STALE_MS + 1, 'item.drawn')]);
-  assert.equal(paneState(D, NOW, MASTER), 'stale', 'only another master stamps: this one has no pane');
+  assert.equal(paneState(D, NOW, MASTER), 'never', 'only another master stamps: this one has no pane');
   write(D, 'pane-events.jsonl', [mine(60_000, 'poll.start'), other(30_000), line(10_000, 'item.drawn')]);
   assert.equal(paneState(D, NOW, MASTER), 'alive');
   write(D, 'pane-events.1.jsonl', [mine(5 * 60_000)]);
   write(D, 'pane-events.jsonl', [other(30_000)]);
   assert.equal(paneState(D, NOW, MASTER), 'alive', 'its stamp in the older file, after the turn-over');
-  // A log with no stamp at all (a pane from before them): the newest line decides, as before.
+  // #753: a log with no stamp of this master: a stray older master's pane, from before the stamps, writes fresh
+  // unstamped lines; they are not this master's pane. With no session named, the newest line still decides.
   write(D, 'pane-events.1.jsonl', []);
-  write(D, 'pane-events.jsonl', [line(STALE_MS + 1, 'poll.alive'), line(60_000, 'item.drawn')]);
-  assert.equal(paneState(D, NOW, MASTER), 'alive');
+  write(D, 'pane-events.jsonl', [line(STALE_MS + 1, 'poll.alive'), line(60_000, 'poll.alive'), line(30_000, 'item.drawn')]);
+  assert.equal(paneState(D, NOW, MASTER), 'never', "another master's unstamped lines never hide this one's lost pane");
+  assert.equal(paneState(D, NOW), 'alive');
   // Its stamp is found behind a busy tail: the real log writes up to about 120 KB in 15 minutes (2026-11-21).
   const filler = Array.from({ length: 2000 }, (_, i) => line(30_000, 'item.drawn', { text: `row ${i} ${'x'.repeat(100)}` }));
   write(D, 'pane-events.jsonl', [mine(5 * 60_000), other(60_000), ...filler]);
@@ -133,4 +143,46 @@ test("the hook in a master whose pane is lost speaks though another master's pan
   const now = Date.now();
   writeFileSync(join(D, 'pane-events.jsonl'), [{ at: new Date(now - STALE_MS - 60_000).toISOString(), kind: 'poll.alive', master: MASTER }, { at: new Date(now).toISOString(), kind: 'poll.alive', master: 'bbbbbbbb-1111-2222-3333-444444444444' }].map((l) => `${JSON.stringify(l)}\n`).join(''));
   assert.equal(contextOf(go().stdout), NOTICE);
+});
+
+// #753 round 2. B1: in an Orca tab restart.mjs --self resumes the same conversation, and a desktop master has no
+// restart, so there the notice asks the owner and names no restart. B2: one notice per master session, and a pane
+// never stamped in this session (its mods never loaded) is told apart from one that went stale: no restart for it.
+test('in an Orca tab or a desktop master the notice asks the owner and never names a restart', () => {
+  for (const env of [{ ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca' }, { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'Orca', TMUX: '/tmp/elsewhere,1,0' }, {}]) {
+    const h = hook({ env });
+    h.stale();
+    assert.equal(contextOf(h.go().stdout), OWNER_NOTICE, JSON.stringify(env));
+  }
+  assert.doesNotMatch(OWNER_NOTICE, /--self|`node /);
+  assert.match(OWNER_NOTICE, /Do not run restart\.mjs/);
+  const tmux = hook({ env: { ONSCOPE_MASTER: 'set', TERM_PROGRAM: 'tmux', TMUX: '/tmp/t,1,0' } });
+  tmux.stale();
+  assert.equal(contextOf(tmux.go().stdout), NOTICE, 'tmux outside Orca restarts fresh');
+});
+
+test('one notice per master session; a pane never stamped in it is told apart, with no restart', () => {
+  const h = hook();
+  h.stale();
+  assert.equal(contextOf(h.go().stdout), NOTICE);
+  assert.equal(h.go().stdout, '', 'the next prompt of the same session is not told again');
+  assert.equal(h.go().stdout, '');
+  const never = hook();
+  assert.equal(contextOf(never.go().stdout), NEVER_NOTICE, 'no log at all: the mods never loaded');
+  assert.equal(never.go().stdout, '');
+  assert.doesNotMatch(NEVER_NOTICE, /restart\.mjs"|--self/);
+  // A record of another session does not hold this one back (a fresh master after a restart is told once again).
+  const next = hook();
+  next.stale();
+  writeFileSync(join(next.D, 'pane-watch-told.json'), JSON.stringify({ session: 'bbbbbbbb-1111-2222-3333-444444444444' }));
+  assert.equal(contextOf(next.go().stdout), NOTICE);
+});
+
+test('a told record it cannot write never leaves a restart notice to repeat', () => {
+  const h = hook();
+  h.stale();
+  mkdirSync(join(h.D, 'pane-watch-told.json')); // a folder where the record goes: the write fails
+  const res = h.go();
+  assert.equal(contextOf(res.stdout), OWNER_NOTICE);
+  assert.match(res.stderr, /onscope pane-watch:/);
 });
