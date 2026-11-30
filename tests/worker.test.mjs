@@ -3083,10 +3083,71 @@ test('owns must name files: prose is refused, none means the whole clone, --scop
   assert.equal(workers(s)[0].owns, '**');
   assert.equal(workers(s)[0].thread, 'thread:shop-demo/refund-flow');
   assert.match(run(s, ['--scope', 'refund', '--owns', 'the api']).stderr, /names no files/);
-  const set = run(s, ['--scope', 'refund', '--owns', 'api/refunds/** (refunds only)']);
+  const set = run(s, ['--scope', 'refund', '--owns', 'api/refunds/** (refunds only)', '--replace']);
   assert.equal(set.code, 0, set.stderr);
   assert.equal(workers(s)[0].owns, 'api/refunds/** (refunds only)');
   assert.notEqual(run(s, ['--scope', 'nobody', '--owns', 'api/**']).code, 0);
+});
+
+// #768: the master skill says widen with --scope --owns, but --owns replaced the list and dropped what the worker owned.
+test('--scope --owns adds to the files a worker owns and names the full list; --replace sets a new list', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund', ['--owns', 'api/refunds/**, docs/refunds.md']).code, 0);
+  const widened = run(s, ['--scope', 'refund', '--owns', 'tests/refunds/** api/refunds/**']);
+  assert.equal(widened.code, 0, widened.stderr);
+  assert.equal(workers(s)[0].owns, 'api/refunds/**, docs/refunds.md tests/refunds/**', 'kept, with only the new glob added');
+  assert.match(widened.stdout, /^refund now owns api\/refunds\/\*\*, docs\/refunds\.md tests\/refunds\/\*\* \(added tests\/refunds\/\*\*\)\./);
+  const same = run(s, ['--scope', 'refund', '--owns', 'docs/refunds.md']);
+  assert.equal(same.code, 0, same.stderr);
+  assert.match(same.stdout, /^refund already owns docs\/refunds\.md: owns stays api\/refunds\/\*\*, docs\/refunds\.md tests\/refunds\/\*\*\. To set a new list instead, add --replace\./);
+  const replaced = run(s, ['--scope', 'refund', '--owns', 'api/orders/**', '--replace']);
+  assert.equal(replaced.code, 0, replaced.stderr);
+  assert.equal(workers(s)[0].owns, 'api/orders/**');
+  assert.match(replaced.stdout, /^refund now owns api\/orders\/\*\* \(replaced api\/refunds\/\*\*, docs\/refunds\.md tests\/refunds\/\*\*\)\./);
+  // Adding the whole clone makes it the whole clone; once there, adding keeps it and narrowing takes --replace.
+  assert.match(run(s, ['--scope', 'refund']).stdout, /^refund now owns the whole clone \(added \*\*\)\./);
+  assert.equal(workers(s)[0].owns, '**');
+  assert.match(run(s, ['--scope', 'refund', '--owns', 'api/**']).stdout, /^refund already owns api\/\*\*: owns stays the whole clone\. To set a new list instead, add --replace\./);
+  assert.equal(workers(s)[0].owns, '**');
+  // An entry with no owns at all is the whole clone too: adding never narrows it, and nothing is logged.
+  const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
+  delete reg.workers[0].owns;
+  writeFileSync(s.registry, JSON.stringify(reg));
+  const log = join(s.data, 'scope-events.jsonl');
+  const logged = () => readFileSync(log, 'utf8').trim().split('\n').length;
+  const before = logged();
+  assert.match(run(s, ['--scope', 'refund', '--owns', 'api/**']).stdout, /^refund already owns api\/\*\*: owns stays the whole clone\./);
+  assert.equal(workers(s)[0].owns, undefined);
+  assert.equal(logged(), before, 'an unchanged scope logs nothing');
+  // An old entry whose owns is prose only names no files, so it is the whole clone as well (scopeGlobs reads it so).
+  reg.workers[0].owns = 'the refund work';
+  writeFileSync(s.registry, JSON.stringify(reg));
+  assert.match(run(s, ['--scope', 'refund', '--owns', 'api/**']).stdout, /^refund already owns api\/\*\*: owns stays the whole clone\./);
+  assert.equal(workers(s)[0].owns, 'the refund work');
+  // A token in owns: --rebrief's advice must take it out, and adding alone cannot, so it names --replace.
+  const token = `ghp_${'Zx9'.repeat(12)}`;
+  const leaky = JSON.parse(readFileSync(s.registry, 'utf8'));
+  leaky.workers[0].owns = `api/** ${token}`;
+  writeFileSync(s.registry, JSON.stringify(leaky));
+  const refused = run(s, ['--rebrief', 'refund']);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /set the list again without it, with --scope refund --owns "<globs>" --replace/);
+  // No --scope run prints the token's value, only its shape: add, kept (a stored or a given token) and --replace.
+  const said = [
+    run(s, ['--scope', 'refund', '--owns', 'lib/**']),
+    run(s, ['--scope', 'refund', '--owns', 'api/**']),
+    run(s, ['--scope', 'refund', '--owns', `api/** ${token}`]),
+    run(s, ['--scope', 'refund', '--owns', 'api/**', '--replace']),
+  ];
+  for (const r of said) {
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(!r.stdout.includes(token) && !r.stderr.includes(token), r.stdout);
+    assert.match(r.stdout, /a text holding a GitHub token/);
+  }
+  assert.match(said[3].stdout, /^refund now owns api\/\*\* \(replaced a text holding /);
+  assert.equal(run(s, ['--rebrief', 'refund']).code, 0, 'the advice taken, the brief is written');
+  assert.match(run(s, ['--scope', 'refund', '--replace']).stderr, /--replace goes with --scope <name> --owns/);
+  assert.match(run(s, ['--rebrief', 'refund', '--replace']).stderr, /--replace goes with --scope <name> --owns/);
 });
 
 test('--scope logs each change of a worker\'s owns or shares after the start, for the review lens (#659)', () => {
@@ -3103,8 +3164,8 @@ test('--scope logs each change of a worker\'s owns or shares after the start, fo
   assert.equal(widen.started, workers(s)[0].started, 'the start it belongs to, so a reused name reads apart');
   assert.ok(Date.parse(widen.at));
   assert.deepEqual(widen.before, { owns: 'api/refunds/**', shares: null });
-  assert.deepEqual(widen.after, { owns: 'api/refunds/**,api/orders/**', shares: null });
-  assert.deepEqual(share.after, { owns: 'api/refunds/**,api/orders/**', shares: 'docs/api.md' });
+  assert.deepEqual(widen.after, { owns: 'api/refunds/** api/orders/**', shares: null });
+  assert.deepEqual(share.after, { owns: 'api/refunds/** api/orders/**', shares: 'docs/api.md' });
   assert.equal(statSync(join(s.data, 'scope-events.jsonl')).mode & 0o777, 0o600);
 });
 

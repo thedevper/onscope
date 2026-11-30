@@ -32,7 +32,7 @@ To add a repo: bind it in the map or add it to `"repos"` in `broker.json`, then 
    ```
    - The name is a short kebab about the work; the branch is `<type>/<name>`, the thread `thread:<name>`.
    - Single-quote the texts (a `'` as `'\''`) so `$(…)` stays literal.
-   - On `Tests of owned files not owned`, widen with `--scope <name> --owns "<globs>"` and `--rebrief <name>`, or say why not.
+   - On `Tests of owned files not owned`, widen with `--scope <name> --owns "<globs>"` (it adds them to what the worker owns and prints the full list; `--replace` sets a new list instead) and `--rebrief <name>`, or say why not.
    - `--model sonnet` only for mechanical work; otherwise none.
    - A guard destination ends with `Threat model: stops <what>; does not stop <what> (<the layer that does>)`.
    - A worker cannot run git in the main clone: brief the change on its branch and run main-clone steps yourself.

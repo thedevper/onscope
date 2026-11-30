@@ -39,7 +39,8 @@
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
 //   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
-//   node worker.mjs --scope <name> [--owns <files>] [--shares <files>]   set the files an existing worker owns or shares
+//   node worker.mjs --scope <name> [--owns <files> [--replace]] [--shares <files>]   add to the files an existing worker
+//                                       owns (--replace sets that list instead), or set the files it shares
 //   node worker.mjs --rebrief <name>|all   rewrite a running worker's brief from the current brief.md
 //   node worker.mjs --rethread <name> --thread <thread>   move a worker to its own thread (registry and brief)
 //   node worker.mjs --trust <folder>    open a session in a registered repo not trusted yet, for its trust dialog
@@ -394,7 +395,7 @@ try {
     allowPositionals: true,
     options: Object.fromEntries(
       ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }]]),
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -1427,6 +1428,7 @@ try {
     o.model = o.model.trim();
     if (!isModel(o.model)) fail(`--model takes ${MODEL_HINT}, not ${JSON.stringify(o.model.slice(0, 60))}`);
   }
+  if (o.replace && (!o.scope || o.owns === undefined)) fail('--replace goes with --scope <name> --owns "<globs>": it sets that list in place of the files the worker owns');
   if (o.shares !== undefined && (o.rebrief || o.rethread || (o.bind && o.adopt === undefined) || o.end || o.who)) fail('--shares is read when a worker starts or is adopted, and by --scope; --rebrief reads the shares its entry already has');
   if (o.end) {
     // A background worker's session is stopped first, and the entry goes only once it is gone: left running it would
@@ -1526,14 +1528,41 @@ try {
     // --shares alone keeps owns; --owns alone keeps shares.
     const shares = o.shares === undefined ? undefined : sharesOf(o.shares) ?? null;
     const set = {};
-    if (o.owns !== undefined || shares === undefined) set.owns = ownsOf(o.owns);
+    const given = o.owns !== undefined || shares === undefined ? ownsOf(o.owns) : undefined;
     if (shares !== undefined) set.shares = shares ?? undefined; // --shares "" clears them
-    let w, was;
-    updateRegistry((ws) => ws.map((x) => (x.name === o.scope ? ((was = x), (w = { ...x, ...set })) : x)));
+    // #768: the master widens with --scope --owns, so --owns adds to what the worker owns (replacing it silently
+    // dropped files the worker was editing); --replace sets the given list instead. An owns naming no files (none,
+    // **, or prose, as scopeGlobs reads it) is the whole clone and stays it: adding never narrows.
+    // A printed owns or shares text never shows a credential shape's value, only its name (as briefSecret, #602).
+    const hide = (v) => (typeof v === 'string' && shapeOf(v) ? `a text holding ${shapeOf(v)}` : v);
+    // Shown as the pane reads it: no file glob or a ** is the whole clone.
+    const shown = (v) => (!globsOf(v) || globsOf(v).split(' ').includes('**') ? 'the whole clone' : hide(v));
+    let w, was, kept = false, note = '';
+    updateRegistry((ws) => ws.map((x) => {
+      if (x.name !== o.scope) return x;
+      was = x;
+      const have = new Set(globsOf(x.owns).split(' ').filter(Boolean));
+      const whole = !have.size || have.has('**');
+      const added = [...new Set(globsOf(given).split(' '))].filter((g) => g && !have.has(g));
+      if (given === undefined) {
+        // --shares alone: owns as it is.
+      } else if (o.replace) {
+        set.owns = given;
+        if (given !== x.owns) note = ` (replaced ${shown(x.owns)})`;
+      } else if (whole || !added.length) {
+        kept = true;
+      } else {
+        set.owns = added.includes('**') ? '**' : `${x.owns} ${added.join(' ')}`;
+        note = ` (added ${hide(added.join(' '))})`;
+      }
+      return (w = { ...x, ...set });
+    }));
     if (!w) fail(`no worker named ${o.scope}`);
     // #659: a scope changed after the start is an event the review lens reads (its know step named other files).
     if (was.owns !== w.owns || was.shares !== w.shares) appendFileSync(join(D, SCOPE_EVENTS_FILE), `${JSON.stringify({ at: new Date().toISOString(), worker: o.scope, started: w.started ?? null, before: { owns: was.owns ?? null, shares: was.shares ?? null }, after: { owns: w.owns ?? null, shares: w.shares ?? null } })}\n`, { mode: 0o600 });
-    process.stdout.write(`${o.scope} now owns ${w.owns || 'the whole clone'}${w.shares ? ` and shares ${w.shares}` : ''}.${typeof w.repoPath === 'string' ? testsLine(w.repoPath, scopeGlobs(w)) : ''} Run --rebrief ${o.scope} so its brief says so.\n`);
+    const shared = w.shares ? ` and ${w.shares !== was.shares ? 'now ' : ''}shares ${hide(w.shares)}` : '';
+    const head = kept ? `${o.scope} already owns ${hide(given)}: owns stays ${shown(w.owns)}${shared}. To set a new list instead, add --replace.` : `${o.scope} now owns ${shown(w.owns)}${note}${shared}.`;
+    process.stdout.write(`${head}${typeof w.repoPath === 'string' ? testsLine(w.repoPath, scopeGlobs(w)) : ''} Run --rebrief ${o.scope} so its brief says so.\n`);
     process.exit(0);
   }
   if (o.who) {
@@ -2092,8 +2121,10 @@ function rebriefHow(w, file) {
   return (k) => {
     const fix = ['destination', 'domain', 'where', 'branch'].includes(k)
       ? `it comes from the old brief ${file}: take the token out of it by hand`
-      : ['owns', 'shares'].includes(k)
-        ? `it comes from ${w.name}'s workers.json entry: set it again with --scope ${w.name}`
+      : k === 'owns'
+        ? `it comes from ${w.name}'s workers.json entry: set the list again without it, with --scope ${w.name} --owns "<globs>" --replace (#768: --owns alone adds)`
+        : k === 'shares'
+        ? `it comes from ${w.name}'s workers.json entry: set it again with --scope ${w.name} --shares "<globs>"`
         : k === 'role'
           ? `it comes from ${w.name}'s role plugin: take the token out of that role`
           : `it comes from ${w.name}'s entry in ${join(D, 'workers.json')}: take the token out of it by hand`;
