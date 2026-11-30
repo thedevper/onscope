@@ -302,11 +302,23 @@ test('the once-a-day mark is per repo, branch, account and class: a new cause or
   writeFileSync(join(D, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'work-account' } }));
   assert.equal(await said(null, 3_000_000, async () => { throw new Error(UNSEEN_SAMPLES[0]); }), 1, 'a new mapping: said at once');
   assert.equal(await said(null, 4_000_000, async () => { throw new Error(UNSEEN_SAMPLES[0]); }), 0);
-  // A read that works clears every mark of that repo and branch.
+  // #762: a read that works keeps the marks: one that flips back to failing within the day stays quiet.
   assert.equal(await said(null, 5_000_000, async () => answer()), 0);
   writeFileSync(join(D, 'broker.json'), JSON.stringify({}));
-  assert.equal(await said(new Error(UNSEEN_SAMPLES[0]), 6_000_000), 1, 'cleared by the read that worked');
-  assert.equal(await said(new Error(RATE_SAMPLES[0]), 7_000_000), 1);
+  assert.equal(await said(new Error(UNSEEN_SAMPLES[0]), 6_000_000), 0, 'kept across the read that worked');
+  assert.equal(await said(new Error(RATE_SAMPLES[0]), 7_000_000), 0);
+});
+
+test('#762: a 504 that flips fail, work, fail, work, fail within a day is said once', async () => {
+  const D = tempDir();
+  const r504 = () => new Error('gh: HTTP 504: Gateway Timeout');
+  let n = 0;
+  for (const [i, step] of [r504, answer, r504, answer, r504].entries()) {
+    const said = (await watcher(D, [step()], 0, { t0: i * 600_000 }).lines()).filter(([k]) => k.startsWith('pr-read-failed:'));
+    n += said.length;
+  }
+  assert.equal(n, 1);
+  assert.equal((await watcher(D, [r504()], 0, { t0: 86_400_000 }).lines()).length, 1, 'said again a day after it was said');
 });
 
 test('an owner named like an Object property maps to nothing unless broker.json names it', async () => {
@@ -354,9 +366,12 @@ test('a failed read says which account read it and how to map another, and wakes
   assert.doesNotMatch(line, /check gh auth status/, 'auth is fine: the account is the wrong one');
   assert.deepEqual(await watcher(D, [fail()], 0, { t0: 3_600_000 }).lines(), [], 'a second start within the day: quiet');
   assert.equal((await watcher(D, [fail()], 0, { t0: 86_400_000 }).lines()).length, 1, 'said again a day later');
-  // A read that works clears it: a later failure is news at once.
+  // #762: a read that works keeps the said-at time: a flip back to failing within that day is quiet.
   await watcher(D, [answer()], 0, { t0: 90_000_000 }).lines();
-  assert.equal((await watcher(D, [fail()], 0, { t0: 90_100_000 }).lines()).length, 1);
+  assert.deepEqual(await watcher(D, [fail()], 0, { t0: 90_100_000 }).lines(), []);
+  // A mark over a day old is dropped when another is written, so the state file does not grow.
+  await watcher(D, [new Error('HTTP 401: Bad credentials')], 0, { t0: 2 * 86_400_000 }).lines();
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(D, PR_STATE), 'utf8'))['#readFailed']), ['acme/app feat/x - auth']);
   const E = tempDir();
   writeFileSync(join(E, 'broker.json'), JSON.stringify({ prAccounts: { acme: 'work-account' } }));
   const [[, mapped]] = await watcher(E, [], 0, { ghAs: async () => { throw fail(); } }).lines();

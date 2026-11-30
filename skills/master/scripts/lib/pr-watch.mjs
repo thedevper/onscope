@@ -267,8 +267,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
       if (saved?.done && saved.branch === p.branch && saved.local === p.head && t - (saved.readAt ?? 0) < 10 * everyMs) continue;
       const owner = p.repo.split('/')[0];
       const as = accounts[owner.toLowerCase()];
-      // The mark is per repo, branch, account and class: one worker's read that works never clears another's on the
-      // same repo, and a changed mapping or a new cause is said at once.
+      // The mark is per repo, branch, account and class: a changed mapping or a new cause is said at once.
       const base = `${p.repo} ${p.branch}`;
       let snap;
       try {
@@ -288,10 +287,7 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
         out.push([`pr-read-failed:${mark}:${t}`, `the PR watch could not read ${w.name}'s PR on ${p.repo} ${p.branch}, ${as ? `read as ${as} (broker.json prAccounts)` : 'read with the active gh account'} (${why}): ${hint}; it tries again each pass and says this once a day`]);
         continue;
       }
-      if (Object.keys(before[FAILED] ?? {}).some((k) => k.startsWith(`${base} `))) {
-        failed(base, false, out, t);
-        for (const k of Object.keys(before[FAILED])) if (k.startsWith(`${base} `)) delete before[FAILED][k];
-      }
+      // #762: a read that works keeps the marks, so a read that flips between failing and working is said once a day.
       if (!snap) continue;
       // The owners: read once per watch; a failed read is said and counts as none (replies wait for the owner) this pass.
       let who = mine;
@@ -327,15 +323,16 @@ export function prWatch({ D, gh, ghAs = readAs, wake, owners = async () => [], b
 
   // #646: a failed read is said once a day per repo, branch, account and class, kept in the state file: each --once
   // start is a new watch, and broker.mjs's seen file forgets a line a --once ended before (a card asks it to keep
-  // them). `failing`: true marks `mark` and returns true when it was said within the day; false clears `mark` and
-  // every mark under it (`<repo> <branch>` clears all of that branch's), so the next failure is said at once.
+  // them). `failing`: true marks `mark` and returns true when it was said within the day; false clears `mark`, so the
+  // next failure is said at once. Each write drops the marks over a day old: they say nothing more.
   function failed(mark, failing, out, t) {
     return withLock(file, () => {
       const all = load(file, out, t);
       const f = (all[FAILED] ??= {});
       if (failing && t - (Object.hasOwn(f, mark) ? f[mark] : -Infinity) < DAY) return true;
+      for (const k of Object.keys(f)) if (!(t - f[k] < DAY)) delete f[k];
       if (failing) f[mark] = t;
-      else for (const k of Object.keys(f)) if (k === mark || k.startsWith(`${mark} `)) delete f[k];
+      else delete f[mark];
       writeJsonAtomic(file, all);
       return false;
     });
