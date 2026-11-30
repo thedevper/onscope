@@ -1,7 +1,7 @@
 // Skill usage log (#516): one line per skill run, read back as per-skill run, correction and error counts.
 // The hook writes the run; the two signals come from the run's transcript when the summary reads it,
 // and a settled signal is appended so it outlives the transcript. Nothing here leaves the machine.
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { atOrAboveHome, configDir, dataDir, real } from './paths.mjs';
 import { readJson } from './io.mjs';
@@ -65,6 +65,15 @@ export function pluginVersion(skill, cwd, env = process.env) {
   return (entries.find(inside) ?? entries.find((e) => ['user', 'managed'].includes(e.scope)))?.version ?? null;
 }
 
+// Where Claude Code keeps a session's subagent transcripts: <project>/<session>/subagents/agent-<id>.jsonl
+// beside <project>/<session>.jsonl (read from real transcripts, 2026-11-22 and 2026-11-29). `t` is the
+// session's transcript or one of its subagents'; null when neither names the folder.
+function subagentDir(t, session) {
+  if (!t) return null;
+  if (basename(dirname(t)) === 'subagents') return dirname(t);
+  return typeof session === 'string' && /^[\w-]+$/.test(session) ? join(dirname(t), session, 'subagents') : null;
+}
+
 // One run from a PostToolUse hook on the Skill tool, or null for input that is not one.
 export function runFromHook(input, env = process.env, now = new Date()) {
   if (input?.hook_event_name !== 'PostToolUse' || input.tool_name !== 'Skill') return null;
@@ -73,14 +82,14 @@ export function runFromHook(input, env = process.env, now = new Date()) {
   const str = (v) => (typeof v === 'string' && v.length <= 4096 ? v : null);
   const cwd = str(input.cwd);
   const row = { at: now.toISOString(), session: str(input.session_id), skill, version: pluginVersion(skill, cwd, env), repo: repoName(cwd), id: str(input.tool_use_id), transcript: str(input.transcript_path) };
-  // A subagent's run is in its own transcript, <session dir>/subagents/agent-<id>.jsonl, not the
-  // session's (read from real transcripts, 2026-11-22); agent_transcript_path names it where given.
+  // A subagent's run is in its own transcript (subagentDir), not the session's; agent_transcript_path names it where given.
   const agent = str(input.agent_id);
   if (agent && /^[\w-]{1,100}$/.test(agent)) {
     row.agent = agent;
     const own = str(input.agent_transcript_path);
     const t = row.transcript;
-    row.transcript = own ?? (t && row.session && /^[\w-]+$/.test(row.session) ? join(dirname(t), row.session, 'subagents', `agent-${agent}.jsonl`) : t);
+    const dir = subagentDir(t, row.session);
+    row.transcript = own ?? (dir ? join(dir, `agent-${agent}.jsonl`) : t);
   }
   return row;
 }
@@ -145,19 +154,8 @@ export function signalsFrom(lines, id) {
   return { correction: prompts.some(isCorrection), error, prompts: prompts.length };
 }
 
-const readLines = (path) => {
-  try {
-    return readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => {
-      try {
-        return JSON.parse(l);
-      } catch {
-        return null;
-      }
-    });
-  } catch {
-    return null;
-  }
-};
+const parseLines = (raw) => raw.split('\n').filter(Boolean).map((l) => quiet(() => JSON.parse(l), null));
+const readLines = (path) => quiet(() => parseLines(readFileSync(path, 'utf8')), null);
 
 // A date alone (YYYY, YYYY-MM, YYYY-MM-DD) is local midnight; anything else goes to Date. Throws on a bad one.
 export function parseDate(given, name) {
@@ -169,11 +167,34 @@ export function parseDate(given, name) {
   return at;
 }
 
+// A run the logged transcript does not hold may be in another transcript of its session's subagents.
+// Each file is read one at a time, and parsed only when its raw text names a run still missing.
+// The session comes from every run logged with the transcript (`group`), found ones included.
+function fromSubagents(t, runs, group) {
+  const out = new Map();
+  const dir = subagentDir(t, group.find((r) => typeof r.session === 'string' && /^[\w-]+$/.test(r.session))?.session);
+  const files = dir ? (quiet(() => readdirSync(dir)) ?? []).filter((f) => /^agent-[\w-]+\.jsonl$/.test(f)) : [];
+  for (const f of files) {
+    const path = join(dir, f);
+    if (path === t) continue;
+    const raw = quiet(() => readFileSync(path, 'utf8'));
+    const here = raw ? runs.filter((r) => !out.has(r.id) && raw.includes(r.id)) : [];
+    if (!here.length) continue;
+    const lines = parseLines(raw);
+    for (const r of here) {
+      const got = signalsFrom(lines, r.id);
+      if (got) out.set(r.id, got);
+    }
+    if (out.size === runs.length) break;
+  }
+  return out;
+}
+
 // Per-skill runs and rates for runs in [since, until). Signals not yet in the log are read from
 // the transcripts one at a time (a parsed one takes about 2.5 times its size in memory, and a
 // machine can hold gigabytes of them) and, once settled, appended (`settle`), so they outlive the
-// transcript. A run its transcript does not hold (gone, or a subagent's run kept in another file)
-// settles after a day as `unknown`: counted in runs, not in known, and never read again.
+// transcript. A run neither its transcript nor its session's subagent transcripts hold (gone)
+// settles after a day as `unknown`: counted in runs and in unmeasured, not in known, and never read again.
 export function summary({ since = null, until = null, now = new Date(), settle = true } = {}) {
   const rows = readLines(logPath()) ?? [];
   const signals = new Map();
@@ -191,8 +212,11 @@ export function summary({ since = null, until = null, now = new Date(), settle =
   }
   for (const [t, waiting] of pending) {
     const lines = t ? readLines(t) : null;
+    const read = new Map(waiting.map((r) => [r.id, lines && signalsFrom(lines, r.id)]));
+    const missing = waiting.filter((r) => !read.get(r.id));
+    if (missing.length) for (const [id, got] of fromSubagents(t, missing, waiting)) read.set(id, got);
     for (const r of waiting) {
-      const got = lines && signalsFrom(lines, r.id);
+      const got = read.get(r.id);
       const old = now - new Date(r.at) >= SETTLE_MS;
       if (got) signals.set(r.id, got);
       if (!settle || !(old || got?.prompts === 2)) continue;
@@ -215,7 +239,12 @@ export function summary({ since = null, until = null, now = new Date(), settle =
     }
   }
   const rate = (n, d) => (d ? Math.round((n / d) * 1000) / 1000 : null);
-  for (const k of Object.values(skills)) Object.assign(k, { correction_rate: rate(k.corrections, k.known), error_rate: rate(k.errors, k.known) });
+  // No signal is not "never catches": a skill whose runs are mostly unmeasured is `unmeasured` (#745).
+  for (const k of Object.values(skills)) {
+    k.unmeasured = k.runs - k.known;
+    k.status = k.known > k.unmeasured ? 'measured' : 'unmeasured';
+    Object.assign(k, { correction_rate: rate(k.corrections, k.known), error_rate: rate(k.errors, k.known) });
+  }
   const sorted = Object.fromEntries(Object.entries(skills).sort((a, b) => b[1].runs - a[1].runs || a[0].localeCompare(b[0])));
   return { runs: runs.length, skills: sorted };
 }

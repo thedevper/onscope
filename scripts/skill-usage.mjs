@@ -1,6 +1,6 @@
 // Skill usage log (#516). See docs/formats.md "Skill usage log".
 //   hook                                   async PostToolUse hook on the Skill tool: appends one run; never prints, never fails
-//   summary [--since <date>] [--until <date>]   per-skill runs, correction rate and error rate, as JSON
+//   summary [--since <date>] [--until <date>]   per-skill runs, unmeasured runs and status, correction rate and error rate, as JSON
 import { parseArgs } from 'node:util';
 import { failUncaught, readStdin } from './lib/io.mjs';
 import { append, parseDate, runFromHook, summary } from './lib/skill-usage.mjs';

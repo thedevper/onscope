@@ -119,7 +119,7 @@ test('summary counts runs and rates per skill, settles signals so they outlive t
 
   const s = summarize(env, ['--since', '2026-01-01']);
   assert.equal(s.runs, 3);
-  assert.deepEqual(s.skills['onscope:review'], { runs: 2, known: 2, corrections: 1, errors: 1, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5 });
+  assert.deepEqual(s.skills['onscope:review'], { runs: 2, known: 2, unmeasured: 0, status: 'measured', corrections: 1, errors: 1, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5 });
   // t3 has no prompts after it yet: read, not settled, so it is read again next time.
   assert.equal(s.skills['onscope:map'].known, 1);
   const settled = rows(file).filter((r) => r.signal).map((r) => r.signal).sort();
@@ -137,6 +137,63 @@ test('summary counts runs and rates per skill, settles signals so they outlive t
   assert.deepEqual(rows(file).filter((r) => r.unknown).map((r) => r.signal), ['old']);
   assert.equal(summarize(env).skills['onscope:review'].known, 2);
   assert.equal(rows(file).filter((r) => r.unknown).length, 1);
+});
+
+test('summary finds a run in the session\'s subagent transcript when the logged one does not hold it', () => {
+  const { env, home } = setup();
+  // The layout Claude Code keeps (read from real transcripts, 2026-11-29): <project>/<session>.jsonl and <project>/<session>/subagents/agent-<id>.jsonl.
+  const project = join(home, 'projects', '-work-example-app');
+  const main = join(project, 's1.jsonl');
+  mkdirSync(join(project, 's1', 'subagents'), { recursive: true });
+  writeFileSync(main, jsonl([prompt('start'), use('other'), result('other')]));
+  writeFileSync(join(project, 's1', 'subagents', 'agent-a0.jsonl'), jsonl([use('x0'), result('x0')]));
+  writeFileSync(join(project, 's1', 'subagents', 'agent-a1.jsonl'), jsonl([use('t1'), result('t1'), use('b', 'Bash'), result('b', true)]));
+  writeFileSync(join(project, 's1', 'subagents', 'agent-a1.meta.json'), '{"agentType":"general-purpose"}');
+  // Logged with the session's transcript (no agent id in the hook input), and once with a subagent path that is not there.
+  hook(env, skillCall('onscope:review', 't1', { transcript_path: main }));
+  hook(env, skillCall('onscope:review', 'x0', { transcript_path: main, agent_id: 'gone' }));
+  // A row with no session id first in its group: the folder still comes from a row that has one.
+  writeFileSync(join(project, 's1', 'subagents', 'agent-a2.jsonl'), jsonl([use('x9'), result('x9')]));
+  const file = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'skill-usage.jsonl');
+  writeFileSync(file, JSON.stringify({ at: new Date().toISOString(), session: null, skill: 'onscope:review', version: null, repo: 'r', id: 'x9', transcript: main }) + '\n' + readFileSync(file, 'utf8'));
+  const k = summarize(env).skills['onscope:review'];
+  assert.deepEqual([k.runs, k.known, k.errors, k.unmeasured], [3, 3, 1, 0]);
+});
+
+test('summary takes the subagent folder from a found run when only a run with no session id is left', () => {
+  const { env, file, home } = setup();
+  const project = join(home, 'projects', '-work-example-app');
+  const main = join(project, 's2.jsonl');
+  mkdirSync(join(project, 's2', 'subagents'), { recursive: true });
+  writeFileSync(main, jsonl([use('m1'), result('m1')]));
+  writeFileSync(join(project, 's2', 'subagents', 'agent-x.jsonl'), jsonl([use('m2'), result('m2'), use('b', 'Bash'), result('b', true)]));
+  hook(env, skillCall('onscope:map', 'm1', { transcript_path: main, session_id: 's2' }));
+  writeFileSync(file, readFileSync(file, 'utf8') + JSON.stringify({ at: new Date().toISOString(), session: null, skill: 'onscope:map', version: null, repo: 'r', id: 'm2', transcript: main }) + '\n');
+  const k = summarize(env).skills['onscope:map'];
+  assert.deepEqual([k.runs, k.known, k.errors, k.unmeasured], [2, 2, 1, 0]);
+});
+
+test('summary marks a skill whose runs are mostly unmeasured as unmeasured, not as one that never catches', () => {
+  const { env, file, home } = setup();
+  const transcript = join(home, 'session.jsonl');
+  writeFileSync(transcript, jsonl([use('k1'), result('k1'), prompt('ok'), prompt('next'), use('k2'), result('k2'), prompt('fine'), prompt('go')]));
+  hook(env, skillCall('onscope:map', 'k1', { transcript_path: transcript }));
+  hook(env, skillCall('onscope:map', 'k2', { transcript_path: transcript }));
+  const gone = (id, skill) => JSON.stringify({ at: '2026-01-01T00:00:00.000Z', session: 's0', skill, version: '9.9.9', repo: 'r', id, transcript: join(home, 'gone.jsonl') }) + '\n';
+  // Three runs of review, one measured; one run of map unmeasured beside its two measured ones.
+  writeFileSync(file, readFileSync(file, 'utf8') + gone('u1', 'onscope:review') + gone('u2', 'onscope:review') + gone('u3', 'onscope:map'));
+  writeFileSync(transcript, readFileSync(transcript, 'utf8') + jsonl([use('k3'), result('k3'), prompt('ok'), prompt('next')]));
+  hook(env, skillCall('onscope:review', 'k3', { transcript_path: transcript }));
+  const s = summarize(env).skills;
+  assert.deepEqual([s['onscope:review'].runs, s['onscope:review'].known, s['onscope:review'].unmeasured, s['onscope:review'].status], [3, 1, 2, 'unmeasured']);
+  assert.equal(s['onscope:review'].correction_rate, 0);
+  assert.deepEqual([s['onscope:map'].runs, s['onscope:map'].unmeasured, s['onscope:map'].status], [3, 1, 'measured']);
+  // Exactly half measured is not more than half: still unmeasured.
+  writeFileSync(file, readFileSync(file, 'utf8') + gone('u4', 'onscope:map'));
+  assert.deepEqual([summarize(env).skills['onscope:map'].known, summarize(env).skills['onscope:map'].status], [2, 'unmeasured']);
+  // No measured run at all: unmeasured, and its rates are null, not 0.
+  writeFileSync(file, gone('u9', 'simplify'));
+  assert.deepEqual(summarize(env).skills.simplify, { runs: 1, known: 0, unmeasured: 1, status: 'unmeasured', corrections: 0, errors: 0, versions: { '9.9.9': 1 }, correction_rate: null, error_rate: null });
 });
 
 test('summary refuses a bad date and reads a missing log as no runs', () => {
