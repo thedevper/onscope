@@ -159,19 +159,56 @@ export function pushOf(command, cwd = '', re = PUSH) {
 // long one (--exe, --upload-pa=), so a short cluster holding x, or o on diff or log, and a long option that begins one
 // of the names that run a program or write a file, is no plain step.
 const RUNS = ['exec', 'receive-pack', 'upload-pack', 'output'].flatMap((n) => [...n].map((_, i) => n.slice(0, i + 1))).join('|');
-const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push|status|fetch|pull|rebase|reset|switch|merge|log|diff|rev-parse|branch)(?!.* -[^-\s=]*x)(?!.* --(?:${RUNS})(?:[= ]|$))(?!(?<=diff|log)(?: .*)? -[^-\s=]*o)(?: .*)?|tail -(?:n )?\d{1,4})$`, 's');
+const NO_RUN = String.raw`(?!.* -[^-\s=]*x)(?!.* --(?:${RUNS})(?:[= ]|$))`;
+const STEP = new RegExp(String.raw`^(?:cd \S+|git (?:-C \S+ )?(?:add|commit|push|status|fetch|pull|rebase|reset|switch|merge|log|diff|rev-parse|branch)${NO_RUN}(?!(?<=diff|log)(?: .*)? -[^-\s=]*o)(?: .*)?|tail -(?:n )?\d{1,4})$`, 's');
 // Owner 2026-11-25, master review 4 of #653: under the default push auto (not confirmed by the owner) a worker's own
 // push runs unasked only as a line that is that one command: PUSH's shapes (git [-C <dir>] push [-u|-q] origin <b>
 // [:<b>], output cut by `2>&1 | tail -N`), at most after `cd <absolute dir inside its worktree> &&` or `;` (#671), no
-// chain, redirect or second command, of the branch checked out in the worker's worktree, from its own repo
+// chain, redirect or second command (but plain reads after it, #782 below), of the branch checked out in the worker's worktree, from its own repo
 // (ownLease, ownRepoPush). Any other line goes to the pane: a chain's other steps can push or change what the push
 // sends, and no allowlist of them held. Owner 2026-11-26: the same push with --force-with-lease (LEASE's shapes: no
 // expected value, no +, no :<other>) runs too; its proof word is own-lease. Owner 2026-11-27: both run whatever the
 // push switch says (serve).
-function ownPush(input, worker, why = {}) {
+// #782: workers chain reads after the push (`… | tail -1; git rev-parse --short origin/<b>`), so the same push followed
+// only by READ steps, after `;` or `&&` (pipes between reads), runs too: ownPush judges the push part alone. Steps after the push cannot
+// change what it sent; a READ step only reads (no option that runs a program or writes a file, as STEP), so any other
+// step (rm, curl, node, echo, another push) still goes to the pane. Steps before the push still do (see above).
+async function ownPush(input, worker, why = {}) {
   if (!worker?.worktree) return false;
-  if (ownLease(input, worker, PUSH, false, why)) return 'push-auto';
-  return ownLease(input, worker, LEASE, false, why) ? 'own-lease' : false;
+  const own = (inp) => (ownLease(inp, worker, PUSH, false, why) ? 'push-auto' : ownLease(inp, worker, LEASE, false, why) ? 'own-lease' : false);
+  const whole = own(input);
+  if (whole || input.tool_name !== 'Bash' || input.permission_mode !== 'bypassPermissions') return whole;
+  let head;
+  try {
+    head = await pushHead(String(input.tool_input?.command ?? ''), String(input.cwd ?? ''));
+  } catch {
+    return false; // a parser that fails sends the line to the pane, never a deny
+  }
+  return head ? own({ ...input, tool_input: { ...input.tool_input, command: head } }) : false;
+}
+const READ = new RegExp(String.raw`^(?:git (?:-C \S+ )?(?:status|log|rev-parse|diff|show)${NO_RUN}(?!.* -[^-\s=]*o)(?: .*)?|(?:tail|head) -(?:n )?\d{1,4})$`, 's');
+// A READ step after `join`; tail or head reads only a pipe (alone it would wait on the call's own stdin).
+function readStep(words, join) {
+  return /^(?:;|&&|\|)$/.test(join) && READ.test(words.join(' ')) && (words[0] === 'git' || join === '|');
+}
+// The push part of `command` when every step after it is a READ step (readStep), else undefined. The push part is
+// the line's first one to three steps (cd …, the push, | tail -N), which PUSH or LEASE must still read as a whole.
+// The rest of the line may hold only TAIL_CHARS (after its ` 2>&1`s): shellWords and the shell part ways on quotes,
+// escapes, redirects and blanks (a quoted -C "a status", a quoted "1" before <, >&2file, NBSP: master reviews of #793),
+// so no quote, backslash, < > $ ` ( ) { } * ? [ ] ! #, or blank but a space reaches READ; an assignment fails READ.
+const TAIL_CHARS = /^[\w ./:@^~%=,+;&|-]*$/;
+async function pushHead(command, cwd = '') {
+  const { shellWords } = await import('./shell-words.mjs');
+  const steps = shellWords(command);
+  if (command.slice(steps.at(-1)?.end ?? 0).trim()) return undefined; // a trailing &
+  const joins = steps.slice(1).map((st, j) => command.slice(steps[j].end, st.start).trim());
+  for (let k = 0; k < Math.min(3, steps.length - 1); k++) {
+    const head = command.slice(0, steps[k].end).trimEnd();
+    if (!/^(?:;|&&)$/.test(joins[k]) || (!pushOf(head, cwd, PUSH) && !pushOf(head, cwd, LEASE))) continue;
+    if (!TAIL_CHARS.test(command.slice(head.length).replace(/ 2>&1(?= |\||$)/g, ''))) return undefined;
+    return steps.slice(k + 1).every((st, i) => readStep(st.w.map((w) => w.t), joins[k + i])) ? head : undefined;
+  }
+  return undefined;
 }
 // #679: a push the switch would let run but ownPush refused (serve ran it first, its reason in `refused.text`) leaves
 // that reason in `why.text`.
@@ -379,7 +416,7 @@ async function serve(input, worker, D) {
   // Owner 2026-11-27: a worker's own push of its own branch, plain or with a lease (ownPush), runs whatever the push
   // switch says; the switch still rules every other push line (pushRunsBySwitch) and the owner's own sessions.
   const refused = {}; // ownPush's reason, shown only where push auto would let the line run
-  const proof = ownPush(input, worker, refused) || (await pushRunsBySwitch(input, worker, why, refused));
+  const proof = (await ownPush(input, worker, refused)) || (await pushRunsBySwitch(input, worker, why, refused));
   if (proof) {
     // #625: an allow of the broker's own left no trace, so it read as a push that raised no request. Recorded as the
     // switch's (by switch, its proof push-auto or own-lease), never the owner's; a record that fails is said on stderr and the allow stands.

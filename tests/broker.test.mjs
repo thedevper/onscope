@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -414,4 +414,102 @@ test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs i
   assert.match(step5, /start it again the same way at once, with no chat text/, 'step 5 re-arms it silently');
   assert.match(step5, /`timeout_ms: 1800000`/, "step 5 names Monitor's timeout_ms at its cap");
   assert.match(step5, /expiry notice/, "step 5 says what to do on Monitor's expiry notice");
+});
+
+// #782: a worker's push of its own branch chained with read-only steps (`git push origin fix/x 2>&1 | tail -1; git
+// rev-parse --short origin/fix/x`) went to the owner, while the plain push runs. The broker's allow answers the whole
+// call, so it lets such a chain run only when every step after the push reads and nothing else: any other step still
+// goes to the pane.
+const gitT = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+function chainSetup() {
+  const wt = tempDir();
+  gitT(wt, 'init', '-q', '-b', 'main');
+  gitT(wt, 'commit', '-q', '--allow-empty', '-m', 'init');
+  gitT(wt, 'switch', '-q', '-c', 'fix/demo');
+  gitT(wt, 'update-ref', 'refs/remotes/origin/main', 'main');
+  gitT(wt, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const s = setup({ config: FAST, workers: { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: wt, thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' }] } });
+  return { ...s, wt };
+}
+async function chainOutcome(s, command) {
+  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: s.wt, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+  const b = start(s.env, input);
+  let ended;
+  b.done.then((o) => (ended = o));
+  const file = await waitFor(() => ended || (existsSync(s.queue) && readdirSync(s.queue).find((f) => f.endsWith(`-${b.child.pid}.json`))), 120_000); // as broker-reach's STUCK: a loaded runner
+  if (typeof file === 'string') {
+    b.child.kill('SIGTERM');
+    await b.done;
+    return 'queued';
+  }
+  return decisionOf(ended).behavior;
+}
+test('#782: a worker\'s own push followed only by read-only steps runs, recorded as the switch\'s', async () => {
+  const s = chainSetup();
+  const lines = [
+    'git push origin fix/demo 2>&1 | tail -1; git rev-parse --short origin/fix/demo',
+    'git push origin fix/demo && git log --oneline -1',
+    `cd ${s.wt} && git push -u origin fix/demo 2>&1 | tail -3; git status --short; git -C ${s.wt} rev-parse HEAD`,
+    'git push -q origin fix/demo; git diff --stat origin/main | tail -n 5; git show -s --format=%h HEAD',
+    'git push --force-with-lease origin fix/demo 2>&1 | tail -2 && git log -1 | head -3',
+  ];
+  for (const c of lines) assert.equal(await chainOutcome(s, c), 'allow', c);
+  const recs = readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(recs.map((r) => [r.by, r.proof]), lines.map((c, i) => ['switch', i === 4 ? 'own-lease' : 'push-auto']));
+});
+test('#782: a chained own push with any step that is not a plain read, or a read before the push, still goes to the owner', async () => {
+  const s = chainSetup();
+  const own = 'git push origin fix/demo';
+  for (const c of [
+    `${own}; rm -rf tmp`,
+    `${own} && curl -s https://example.com`,
+    `${own}; git push origin main`,
+    `${own}; git rev-parse HEAD && git push origin main`,
+    `${own} && node scripts/x.mjs`,
+    `${own}; echo done`,
+    `${own}; git log -1 > tmp/x`,
+    `${own}; git log $(rm -rf tmp)`,
+    `${own}; git log -1 \`rm -rf tmp\``,
+    `${own}; git log -po tmp/x`,
+    `${own}; git diff --output=tmp/x`,
+    `${own}; git show --ou=tmp/x HEAD`,
+    `${own}; git -c core.pager=sh log`,
+    `${own}; GIT_EXTERNAL_DIFF=sh git diff`,
+    `${own}; git log -1 | sh`,
+    `${own}; git status &`,
+    `${own} || git status`,
+    `${own}\ngit status`,
+    `${own}; git log {-1,HEAD}`,
+    `${own}; git log *`,
+    `${own}; git branch -D main`,
+    `${own}; git status -uno`, // a short cluster holding o: no plain read, as STEP reads diff and log
+    // a quoted -C folder whose name holds a space and a read's name: the joined words read as `-C ./a status`, while
+    // git takes the folder whole and runs the next word as its command
+    `${own}; git -C "./a status" -c "alias.z=!rm -rf tmp" z`,
+    `${own}; git -C './a log' push origin main`,
+    // a blank other than a space, which the shell keeps inside the word while shellWords splits on it
+    ...['\u00a0', '\r', '\f', '\v', '\t', '\u2003', '\u3000', '\ufeff', '\u2028'].map((b) => `${own}; git -C a${b}status -c "alias.z=!git push origin main" z`),
+    // shellWords reads a quoted or escaped digit before < or > as a file descriptor, and >&<word> as a dup, where the
+    // shell keeps the word and writes the file (master review round 2)
+    `${own}; git -C "1"</dev/null --work-tree log push origin main`,
+    `${own}; git -C '1'</dev/null --work-tree log push origin main`,
+    `${own}; git -C '1'>&2 -C status -c "alias.z=!rm -rf tmp" z`,
+    `${own}; git -C \\1</dev/null --work-tree log push origin main`,
+    `${own}; git show -s --format=%h HEAD >&2file`,
+    `${own}; git show -s --format=%h HEAD 1>&2file`,
+    `${own}; git log -1 >&-x`,
+    `${own}; git log -1 >&1/../x`,
+    `${own}; git show -s HEAD 2>&1file`,
+    `${own} | git log`,
+    `${own}; git log $X`,
+    `${own}; git log <<< x`,
+    `${own}; (git status)`,
+    `${own}; "tail -1"`,
+    `${own}; tail -1`, // no pipe before it: reads the call's own stdin
+    `${own}; git status & git log`,
+    `git rev-parse HEAD; ${own}`,
+    'git push origin main; git rev-parse HEAD',
+    'git push origin fix/other; git rev-parse HEAD',
+  ]) assert.equal(await chainOutcome(s, c), 'queued', c);
+  assert.equal(existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim() : '', '');
 });
