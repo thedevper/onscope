@@ -46,15 +46,15 @@ const say = (env, session, prompt, transcriptPath, as = TYPED) => {
 // then the result with the owner's press (permissionDecision source user_temporary); the set call's PreToolUse
 // hook reads it (setAs with the transcript). `decision` and `input` replace those parts.
 let asks = 0;
-function press(transcriptPath, question, answer, { decision = { decision: 'accept', source: 'user_temporary', grantScope: 'once', reasonCode: 'unknown' }, input } = {}) {
+// `meanwhile` runs after the question is shown and before the answer lands (a message arriving while it is open).
+function press(transcriptPath, question, answer, { decision = { decision: 'accept', source: 'user_temporary', grantScope: 'once', reasonCode: 'unknown' }, input, meanwhile } = {}) {
   const id = `toolu_test${++asks}`;
   const questions = [{ question, header: 'Switch', multiSelect: false, options: [{ label: 'Yes (Recommended)', description: 'apply it' }, { label: 'No', description: 'keep it' }] }];
   const tool = input ?? { questions };
   const result = { questions, answers: { [question]: answer }, annotations: {} };
-  appendFileSync(transcriptPath, [
-    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'AskUserQuestion', input: tool }] } },
-    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `User has answered your questions: "${question}"="${answer}".` }] }, ...(decision ? { permissionDecision: decision } : {}), toolUseResult: result },
-  ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+  appendFileSync(transcriptPath, JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'AskUserQuestion', input: tool }] } }) + '\n');
+  meanwhile?.();
+  appendFileSync(transcriptPath, JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `User has answered your questions: "${question}"="${answer}".` }] }, ...(decision ? { permissionDecision: decision } : {}), toolUseResult: result }) + '\n');
 }
 // The confirm line a preview printed: what Claude puts in its question.
 const confirmLine = (stdout) => /^ {2}(confirm .+\(request [0-9a-f]{16}\))$/m.exec(stdout)?.[1];
@@ -717,6 +717,73 @@ test("an owner non-yes whose entry is not written yet still ends the pressed yes
   }
 });
 
+// The preview run as Claude's Bash call: its confirm line is only in the tool result, not yet in a reply or a
+// question (the master's transcript, 2026-11-27, #705: a peer message absorbed in that gap ended the request,
+// and the owner's press a minute later confirmed nothing).
+function previewed(stdout) {
+  const file = join(tempDir(), 'transcript.jsonl');
+  const id = 'toolu_preview';
+  const lines = [
+    { type: 'user', ...TYPED, message: { role: 'user', content: 'set push auto everywhere' } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'node safety.mjs preview …' } }] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: stdout }] } },
+  ];
+  writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  return file;
+}
+
+test("a message the owner did not type, arriving before the question shows the confirm line or while it is open, neither ends nor confirms the request; the owner's own non-yes there still ends it", () => {
+  const args = ['rm-trash', 'off'];
+  const start = (session) => {
+    const s = sandbox();
+    writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
+    const pre = arm(s.env, args, session);
+    return { ...s, line: confirmLine(pre.stdout), file: previewed(pre.stdout) };
+  };
+  // Before the question: right after the preview, as in #705. While it is open: the message's entry is written after
+  // the question and before the press; its async hook reads either then or only after the press result landed
+  // (that result repeats the confirm line, so it must not count as showing the request again).
+  const SPOTS = [['before the question', 'before'], ['while the question is open', 'open'], ['while the question is open, its hook reading after the press', 'late']];
+  const asked = (env, session, file, line, prompt, as, absorbed, spot) => {
+    const entry = () => arrives(env, session, prompt, file, as, absorbed);
+    const written = () => appendFileSync(file, JSON.stringify(absorbed ? { type: 'attachment', timestamp: new Date().toISOString(), attachment: { type: 'queued_command', prompt, origin: as.origin, commandMode: 'prompt' } } : { type: 'user', ...as, message: { role: 'user', content: prompt } }) + '\n');
+    if (spot === 'before') entry();
+    press(file, `Apply this switch? ${line}`, 'Yes (Recommended)', { meanwhile: spot === 'open' ? entry : spot === 'late' ? written : undefined });
+    if (spot === 'late') say(env, session, prompt, file, null);
+  };
+  for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
+    for (const [spot, at] of SPOTS) {
+      for (const [what, prompt, as] of OTHERS) {
+        for (const absorbed of [false, true]) {
+          const how = `${label}: ${what} ${spot}${absorbed ? ' (absorbed mid-turn)' : ''}`;
+          const { env, safetyCli, line, file } = start(session);
+          asked({ ...env, ...extra }, session, file, line, prompt, as, absorbed, at);
+          const res = setAs({ ...env, ...extra }, session, args, file);
+          assert.equal(res.code, 0, `${how}: ${res.stderr}`);
+          assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+        }
+      }
+      // The owner's own message there that is not a yes ends the request: the press confirms nothing.
+      for (const absorbed of [false, true]) {
+        const how = `${label}: the owner typed a non-yes ${spot}${absorbed ? ' (absorbed mid-turn)' : ''}`;
+        const { env, line, file } = start(session);
+        asked({ ...env, ...extra }, session, file, line, 'wait, not yet', TYPED, absorbed, at);
+        const res = setAs({ ...env, ...extra }, session, args, file);
+        assert.equal(res.code, 2, how);
+        assert.match(res.stderr, /"wait, not yet" came after the confirm line was shown and was not a yes/, how);
+      }
+    }
+    // Such a message saying "yes" right after the preview, with no press: never a yes.
+    for (const [what, , as] of OTHERS) {
+      for (const absorbed of [false, true]) {
+        const { env, file } = start(session);
+        arrives({ ...env, ...extra }, session, 'yes', file, as, absorbed);
+        assert.equal(setAs({ ...env, ...extra }, session, args, file).code, 2, `${label}: ${what} saying yes${absorbed ? ' (absorbed mid-turn)' : ''}`);
+      }
+    }
+  }
+});
+
 test('a yes the owner types after a notification was absorbed mid-turn still confirms', () => {
   const args = ['rm-trash', 'off'];
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
@@ -1324,19 +1391,38 @@ test('every read-modify-write of safety.pending.json runs under its lock', () =>
   assert.equal(readFileSync(pendingFile, 'utf8'), before, 'takeMark changed it while the lock was held');
 });
 
-for (const delay of [400, 1500]) test(`takeMark waiting for a yes gets the mark the prompt hook writes while it waits (${delay} ms)`, async () => {
+// Each case starts the yes once set is seen polling (its one-shot set token is gone from the pending file), never
+// after a fixed sleep from the spawn: under load, set's own start used up a fixed 1500 ms and the yes landed after
+// its 3 s poll ended (#721). `later` waits further, until the clock's second moves on, so the mark lands in a
+// later second than set started.
+for (const [when, later] of [['as soon as set polls', false], ['in a later second than set started', true]]) test(`takeMark waiting for a yes gets the mark the prompt hook writes while it waits (${when})`, async () => {
   const { repo, key, env, safetyFile, safetyCli } = sandbox();
   const session = 'test-session-race';
   const args = ['push', 'auto', '--scope', 'repo', '--cwd', repo];
   const pre = arm(env, args, session);
   hookSees(env, session, `node ${sh([join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'])}`);
+  let closed = false;
   const setting = new Promise((resolve) => {
     let err = '';
     const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', ...args, '--yes'], { env: { PATH: process.env.PATH, ...env } });
     p.stderr.on('data', (c) => (err += c));
-    p.on('close', (code) => resolve({ code, err }));
+    p.on('close', (code) => {
+      closed = true;
+      resolve({ code, err });
+    });
   });
-  await new Promise((r) => setTimeout(r, delay)); // set is polling now
+  const pendingFile = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'safety.pending.json');
+  const tokens = () => {
+    try {
+      return Object.keys(load(pendingFile).sets ?? {}).length;
+    } catch {
+      return 0; // gone: set took the last entry
+    }
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  while (tokens() && !closed) await tick(); // a set that ended without polling fails below
+  const started = Math.floor(Date.now() / 1000);
+  while (later && Math.floor(Date.now() / 1000) === started && !closed) await tick();
   assert.equal(say(env, session, 'yes', transcript(pre.stdout)).code, 0);
   const res = await setting;
   assert.equal(res.code, 0, res.err);

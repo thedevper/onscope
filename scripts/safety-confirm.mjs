@@ -253,15 +253,21 @@ const promptEntry = (path, prompt, r) =>
     const text = String(prompt ?? '').trim();
     return shown < 0 ? undefined : all.slice(shown + 1).map(asPrompt).find((p) => p?.text === text)?.e;
   }, 2000);
-// The newest entry of a prompt with this text after Claude last showed the request (its reply or its
-// AskUserQuestion), or undefined when none shows up within 2 s. An older prompt with the same text is never
-// taken for it: the async hook can read before this prompt's own entry is written (master review, PR #274).
 const asks = (x, r) => Array.isArray(x.message?.content) && x.message.content.some((b) => b?.type === 'tool_use' && b.name === 'AskUserQuestion' && (Array.isArray(b.input?.questions) ? b.input.questions : []).some((q) => holds(String(q?.question ?? ''), r)));
+const resultText = (x) => x.message.content.filter((b) => b?.type === 'tool_result').map((b) => textOf(b.content)).join('\n');
+// The newest entry of a prompt with this text after Claude last showed the request, or undefined when none shows
+// up within 2 s. An older prompt with the same text is never taken for it: the async hook can read before this
+// prompt's own entry is written (master review, PR #274). Shown: in Claude's reply or its AskUserQuestion; before
+// either, in the preview's own output, the first tool result that holds the request. Without that, a message
+// absorbed between the preview and the question was not found, so it ended the request and the owner's press
+// confirmed nothing (#705). Never a later result: the question's own answer repeats the confirm line, and would
+// hide a message that came while the question was open.
 const sentAs = (path, prompt, r) => {
   if (!path) return undefined;
   const text = String(prompt ?? '').trim();
   return poll(path, (all) => {
-    const shown = all.findLastIndex((x) => x?.type === 'assistant' && (holds(textOf(x.message?.content), r) || asks(x, r)));
+    let shown = all.findLastIndex((x) => x?.type === 'assistant' && (holds(textOf(x.message?.content), r) || asks(x, r)));
+    if (shown < 0) shown = all.findIndex((x) => isResult(x) && holds(resultText(x), r));
     return shown < 0 ? undefined : all.slice(shown + 1).map(asPrompt).findLast((p) => p?.text === text)?.e;
   }, 2000);
 };
