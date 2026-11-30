@@ -6,6 +6,7 @@ severity: high
 status: open
 criteria: [AC1.2]
 found: 2026-11-30
+pr: 7
 test: qa/cli/bugs/BUG-1-add-empty.sh
 ---
 
