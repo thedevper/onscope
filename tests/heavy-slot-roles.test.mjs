@@ -1,4 +1,4 @@
-// The role done-checks (dev-app, dev-backend, dev-web check; dev-ops check --trusted, which builds images) wait for a
+// The role done-checks (dev-app, dev-backend, dev-web check; dev-ops check --trusted, which builds images; qa-cli run) wait for a
 // heavy-check slot like a whole npm test does (#481), through each plugin's scripts/lib/slot.mjs.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -82,6 +82,7 @@ async function waitsForTheSlot(t, script, args, label, cwd, bin) {
   assert.equal(typeof JSON.parse(k.out), 'object', k.out + k.err);
   const st = JSON.parse(readFileSync(m.file, 'utf8'));
   assert.deepEqual([st.holders, st.waiting], [[], []], 'the check freed its slot when it ended');
+  return k.out;
 }
 
 test('dev-app check waits for a heavy-check slot, then runs', async (t) => {
@@ -109,9 +110,15 @@ test('dev-ops check --trusted (it may build images) waits for a slot; without --
   assert.equal(typeof JSON.parse(k.out), 'object', k.out + k.err);
 });
 
-test('the four role plugins carry the same slot.mjs, byte for byte', () => {
+test('qa-cli run waits for a heavy-check slot, then runs', async (t) => {
+  const dir = repo({ 'qa/requirements.md': '---\nqa-web: 1\ncli: echo\n---\n\n## R1 Echo\n\n- AC1.1 It runs.\n' });
+  const out = await waitsForTheSlot(t, 'plugins/qa-cli/scripts/qa.mjs', ['run'], 'qa-cli run', dir, passing());
+  assert.equal(JSON.parse(out).ok, true, out);
+});
+
+test('the five role plugins carry the same slot.mjs, byte for byte', () => {
   const copy = (p) => readFileSync(join(ROOT, 'plugins', p, 'scripts', 'lib', 'slot.mjs'), 'utf8');
-  for (const p of ['dev-backend', 'dev-ops', 'dev-web']) assert.equal(copy(p), copy('dev-app'), `plugins/${p}/scripts/lib/slot.mjs differs from dev-app's: copy dev-app's over it`);
+  for (const p of ['dev-backend', 'dev-ops', 'dev-web', 'qa-cli']) assert.equal(copy(p), copy('dev-app'), `plugins/${p}/scripts/lib/slot.mjs differs from dev-app's: copy dev-app's over it`);
 });
 
 // An installed role plugin is a folder of its own (plugins/cache/<marketplace>/dev-web/<version>), outside any clone.

@@ -1,0 +1,17 @@
+{
+  "name": "qa-cli",
+  "version": "0.1.0",
+  "description": "QA for a command-line tool, a script, a library or a Claude Code plugin, judged against the requirements, never the code: each scenario runs the real tool in a throwaway home, config dir and git repo, a plugin through real headless Claude Code sessions under a session cap, and each bug found becomes a failing regression test. Findings go to the PR as a comment.",
+  "author": {
+    "name": "thedevper"
+  },
+  "repository": "https://github.com/thedevper/onscope",
+  "license": "MIT",
+  "keywords": [
+    "qa",
+    "cli",
+    "claude-code-plugin",
+    "sandbox",
+    "regression"
+  ]
+}
