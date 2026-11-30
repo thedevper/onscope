@@ -2,14 +2,14 @@
 // the worker claim, the master page and the master settings notes. It prints nothing when it has nothing to say,
 // so a session with no master set up gets no context from it. Every part fails alone, never the hook.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { readStdin, writeJsonAtomic } from '../../../scripts/lib/io.mjs';
 import { staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { desktopEntry, desktopMaster, quote } from '../../../scripts/lib/master.mjs';
-import { configDir, dataDir, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
+import { configDir, dataDir, home, pluginRoot, real } from '../../../scripts/lib/paths.mjs';
 import { installedRoot, TARGETS, writeShims } from './shim.mjs';
 
 function masterPage(D) {
@@ -95,6 +95,25 @@ function masterNotes(cwd) {
   const r = spawnSync(process.execPath, [worker, '--master-settings'], { cwd: home, env, encoding: 'utf8', timeout: 5000 });
   if (r.status !== 0) return `${why}${stale.length ? 'The master settings could not be rewritten.' : 'The master settings or their shims are out of date.'} Tell the owner once: run \`node ${existsSync(shim) ? shim : worker} --master-settings\` from a normal session in ${home}, then restart the master. (${(r.stderr || r.error?.message || '').trim()})`;
   return `${why}${stale.length ? 'The master settings were rewritten without them.' : 'The master settings were rewritten to run the installed onscope through its shims, whatever its version.'} Run worker.mjs only as: node ${shim} (never an older version's copy, even where an earlier message in this session names one). Tell the owner once that the master can be restarted when convenient to load the new settings.`;
+}
+
+// #787: Claude Code writes fullscreenAutoDisabled ({ version, at, strikes }) to its .claude.json after fullscreen
+// problems and then runs every session on the main screen: a master whose settings ask fullscreen gets its pane inline
+// above the prompt, cut short, with nothing saying why. Read where Claude Code reads it (worker.mjs trustFile). Said once
+// per auto-disable: fullscreen-noted.json keeps the key's `at` last told, since the master starts with --resume as often
+// as fresh (restart.mjs, the master's own start line).
+function fullscreenNote() {
+  const M = process.env.ONSCOPE_MASTER;
+  if (readSettings(join(M, 'master-settings.json'))?.tui !== 'fullscreen') return '';
+  const file = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, '.claude.json') : join(home(), '.claude.json');
+  const off = readSettings(file)?.fullscreenAutoDisabled;
+  if (!off || typeof off !== 'object') return '';
+  const noted = join(M, 'fullscreen-noted.json');
+  const at = JSON.stringify(off.at ?? off);
+  if (JSON.stringify(readSettings(noted)?.at ?? null) === at) return '';
+  writeFileSync(noted, JSON.stringify({ at: off.at ?? off }), { mode: 0o600 });
+  const strikes = Number.isFinite(off.strikes) ? `${off.strikes} strikes` : 'strikes not given';
+  return `Claude Code auto-disabled fullscreen (fullscreenAutoDisabled in ${file}, ${strikes}${typeof off.version === 'string' ? `, Claude Code ${off.version}` : ''}), so this master runs on the main screen and its pane draws inline above the prompt, not docked right, though the master settings ask fullscreen. Tell the owner in one line; on their yes, remove that key from ${file} and restart the master.`;
 }
 
 // The statuses an older master is ended in at once: no turn runs, or it waits on the owner (owner 2026-11-21: one on a
@@ -364,6 +383,11 @@ if (handoff) parts.push(handoff);
 if (nameNote) parts.push(nameNote);
 try {
   const note = masterNotes(input.cwd);
+  if (note) parts.push(note);
+} catch {}
+try {
+  // At the master's start, fresh or resumed; once per auto-disable (fullscreenNote), never at a /clear or compaction.
+  const note = process.env.ONSCOPE_MASTER && ['startup', 'resume'].includes(input.source ?? 'startup') ? fullscreenNote() : '';
   if (note) parts.push(note);
 } catch {}
 // writeSync: process.stdout to a pipe is async on macOS, so an exit right after write() could cut it.

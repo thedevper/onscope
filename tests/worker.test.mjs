@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { contextOf, ROOT, run as runScript, tempDir } from './helpers.mjs';
 import { alive } from '../scripts/lib/sessions.mjs';
+import { PANE_PRESSES, pressLine } from '../mods/lib/pane-delivery.mjs';
 import { default as interactiveSample } from './fixtures/real/session-interactive.ts';
 import { default as bgSample } from './fixtures/real/session-bg.ts';
 
@@ -4707,6 +4708,63 @@ test('a pane press of the other choice is recorded as a deny; a press before the
   writeFileSync(join(t.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at, session: b.w.session, text, worker: 'refund', by: 'pane' })}\n`);
   b.own([{ ...b.prompt(text), origin: { kind: 'plugin', name: 'onscope', asUser: true }, promptSource: 'system', timestamp: at }]);
   assert.equal(run(t, ['--approved', 'refund', b.id]).code, 0);
+});
+
+// #693: the pane holds a press for a busy worker until it is idle, so the worker's session shows nothing yet. The pane
+// writes the press to pane-presses.jsonl when pressed; --approved reads it at once and records it as the pane's.
+test('--approved reads a pane press that is not delivered yet from pane-presses.jsonl: APPROVED at once, a withdrawn one is none (#693)', () => {
+  const s = setup();
+  const a = pressed(s);
+  a.own([a.reply('busy')]);
+  // The line as the pane writes it (mods/lib/pane-delivery.mjs), so the two sides cannot drift.
+  const now = Date.now();
+  appendFileSync(join(s.data, PANE_PRESSES), pressLine({ at: now, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+  const at = new Date(now).toISOString();
+  const res = run(s, ['--approved', 'refund', a.id]);
+  assert.equal(res.code, 0, res.stdout);
+  assert.match(res.stdout, /^APPROVED \{/);
+  const [r] = a.records();
+  assert.equal(r.via, 'pane');
+  assert.equal(r.decision, 'allow');
+  assert.equal(r.choice, 'push');
+  assert.equal(r.promptAt, at);
+  assert.equal(run(s, ['--approved', 'refund', a.id]).code, 0);
+  assert.equal(a.records().length, 1);
+  for (const [why, rows, code] of [
+    ['the other choice', [{ choice: 'wait', text: 'wait' }], 2],
+    ['a press withdrawn (ยกเลิกคำตอบ) after it', [{ choice: 'push', text: 'push' }, {}], 1],
+    ['a press older than the question', [{ choice: 'push', text: 'push', at: Date.now() - 120_000 }], 1],
+    ['another worker\'s press', [{ choice: 'push', text: 'push', worker: 'other' }], 1],
+    ['another question\'s press', [{ choice: 'push', text: 'push', what: '[อนุมัติ] deploy? [deploy | wait]' }], 1],
+    ['a line not by the pane', [{ choice: 'push', text: 'push', by: 'worker' }], 1],
+    ['a line dated ahead of now', [{ choice: 'push', text: 'push', at: Date.now() + 600_000 }], 1],
+  ]) {
+    const t = setup();
+    const b = pressed(t);
+    b.own([b.reply('busy')]);
+    for (const [i, { by, at: when, ...row }] of rows.entries()) {
+      const line = pressLine({ worker: 'refund', what: PUSH_Q, at: when ?? Date.now() + i, ...row });
+      appendFileSync(join(t.data, PANE_PRESSES), by ? line.replace('"by":"pane"', `"by":"${by}"`) : line);
+    }
+    const out = run(t, ['--approved', 'refund', b.id]);
+    assert.equal(out.code, code, `${why}: ${out.stdout}`);
+    if (code === 1) assert.deepEqual(b.records(), [], why);
+  }
+  // The owner's own newer answer in the worker's session wins over the held press; an older one does not.
+  for (const [why, ago, code] of [['a newer typed answer', 0, 2], ['an older typed answer', 40_000, 0]]) {
+    const t = setup();
+    const b = pressed(t);
+    b.own([b.reply('busy'), b.prompt('push feat/refund and open the PR? → wait', { timestamp: new Date(Date.now() - ago).toISOString() })]);
+    appendFileSync(join(t.data, PANE_PRESSES), pressLine({ at: Date.now() - 20_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+    const out = run(t, ['--approved', 'refund', b.id]);
+    assert.equal(out.code, code, `${why}: ${out.stdout}`);
+  }
+  // A press line dated ahead of now never beats the owner's typed answer.
+  const t = setup();
+  const b = pressed(t);
+  b.own([b.reply('busy'), b.prompt('push feat/refund and open the PR? → wait')]);
+  appendFileSync(join(t.data, PANE_PRESSES), pressLine({ at: Date.now() + 600_000, worker: 'refund', what: PUSH_Q, choice: 'push', text: 'push' }));
+  assert.equal(run(t, ['--approved', 'refund', b.id]).code, 2, 'a future press line beat the typed answer');
 });
 
 // #685: the worker took an [อนุมัติ] question out of its thread with no record, and it left --pending unseen. It is named

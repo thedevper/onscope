@@ -1277,6 +1277,20 @@ function droppedOf(w, open) {
   }
   return { rows: [...mine.values()].filter((r) => !open.includes(r.what)) };
 }
+// The pane's newest line in pane-presses.jsonl (mods/lib/pane-delivery.mjs) for this worker's question, since it was
+// asked and within the hour, as paneProof's answer; a withdrawn press (ทิ้ง) or a choice the question does not offer is
+// none (undefined: the transcript is read as before).
+function heldPress(name, q, asked) {
+  // The pane appends in press order, so the last line is the newest. A line dated ahead of now (a skewed clock, a
+  // hand-written one) is none: it would beat every newer answer typed in the worker's session.
+  const now = Date.now();
+  const r = transcriptEntries(join(D, 'pane-presses.jsonl')).filter((x) => x?.by === 'pane' && x.worker === name && x.what === q && Date.parse(x.at) > Date.parse(asked) && now - Date.parse(x.at) < RELAY_MS && Date.parse(x.at) <= now + 5000).at(-1);
+  if (!r || r.withdrawn || typeof r.choice !== 'string') return undefined;
+  const choices = choicesOf(q);
+  const choice = choiceLabel(r.choice);
+  if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) return undefined;
+  return { decision: choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: r.at, promptSource: 'pane-press' }, text: String(r.text ?? choice) };
+}
 function panePressed(name, id, last) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
   const text = w ? threadText(w.thread) : '';
@@ -1289,11 +1303,15 @@ function panePressed(name, id, last) {
   if (last && Date.parse(last.at) >= Date.parse(asked)) return {};
   // The registry's id and the pane's last live one (a resumed worker runs on under a new id; the pane reaches it there).
   const sessions = [...new Set([w.session, lastLive(lastLiveIds(), w)].filter(Boolean))];
+  // #693: a press the pane holds for a busy worker is in no transcript yet; the pane wrote it to pane-presses.jsonl.
+  // An answer in the transcript newer than that press (the owner's own words in the worker's session) wins over it.
+  const held = heldPress(name, q, asked);
   const files = sessions.map(transcriptOf).filter(Boolean);
-  if (!files.length) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
+  if (!files.length && !held) return { why: `no transcript of ${name}'s session ${w.session} under ${join(CFG, 'projects')}` };
   const all = files.flatMap((f) => transcriptEntries(f)).sort((a, b) => (Date.parse(a?.timestamp) || 0) - (Date.parse(b?.timestamp) || 0));
   const others = open.filter((x) => x !== q);
-  const p = paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others });
+  const said = files.length ? paneProof(all, q, name, Date.now(), { since: asked, deliveries: transcriptEntries(join(D, 'pane-deliveries.jsonl')), sessions, others }) : {};
+  const p = held && !(said.decision && Date.parse(said.entry.timestamp) > Date.parse(held.entry.timestamp)) ? held : said;
   if (!p.decision) return p;
   const rec = { at: new Date().toISOString(), worker: name, id, kind: 'question', what: q, decision: p.decision, choice: p.choice, by: 'owner', via: 'pane', session: w.session, prompt: p.text.slice(0, 200), promptAt: p.entry.timestamp, promptSource: p.entry.promptSource };
   try {

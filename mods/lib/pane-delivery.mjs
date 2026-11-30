@@ -35,3 +35,13 @@ export function paneAnswers(text) {
     .filter((r) => r.from === PANE_FROM && typeof r.id === 'string' && typeof r.text === 'string' && Array.isArray(r.question) && !seen.has(r.id) && seen.add(r.id))
     .map((r) => ({ id: r.id, text: r.text, question: r.question.filter((q) => typeof q === 'string'), read: read.get(r.id)?.at ?? null, readBy: read.get(r.id)?.by ?? null }));
 }
+
+// #693: the owner's press on an [อนุมัติ] question, written when pressed, before the answer is delivered (the pane holds
+// it for a busy worker until it is idle). worker.mjs --approved reads the newest line for its worker and question, so
+// the press counts at once; `what` is the question as the thread holds it. ยกเลิกคำตอบ on a held answer writes the same
+// line with `withdrawn: true` and no choice. Not a boundary: same-user code can write a by:"pane" line and get APPROVED
+// with no transcript proof, as a forged approvals.jsonl line can; a steered worker is not stopped here (the review layer
+// is). docs/formats.md, Pane press record.
+export const PANE_PRESSES = 'pane-presses.jsonl';
+export const pressLine = ({ at, worker, what, choice, text }) =>
+  `\n${JSON.stringify({ at: new Date(at).toISOString(), worker, what, ...(choice === undefined ? { withdrawn: true } : { choice, text }), by: 'pane' })}\n`;

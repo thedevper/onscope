@@ -374,3 +374,38 @@ test('a master never ends one started after its own claude, so two starting toge
   assert.match(ctx, /eeee0000-0000-4000-8000-0000000000e1.*left running|left running.*eeee0000-0000-4000-8000-0000000000e1/);
 });
 
+
+// #787: Claude Code writes fullscreenAutoDisabled to <config>/.claude.json after two fullscreen problems, and runs every
+// later session on the main screen: the master pane then draws inline, cut short, and nothing said why. Master start
+// says so in one line when the master settings ask fullscreen.
+test('a master whose settings ask fullscreen is told when Claude Code auto-disabled fullscreen, with the key and how to clear it (#787)', () => {
+  const home = tempDir();
+  const cfg = join(home, 'config');
+  const data = join(cfg, 'onscope');
+  mkdirSync(data, { recursive: true });
+  const run = (settings, claudeJson, source = 'startup') => {
+    writeFileSync(join(data, 'master-settings.json'), JSON.stringify({ env: { ONSCOPE_MASTER: data, ONSCOPE_CWD: home }, ...settings }));
+    if (claudeJson) writeFileSync(join(cfg, '.claude.json'), JSON.stringify(claudeJson));
+    const input = JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'sid-787', cwd: home, source });
+    const r = spawnSync(process.execPath, [START], { input, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: ROOT, ONSCOPE_MASTER: data }, cwd: home, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return contextOf(r.stdout);
+  };
+  const off = { fullscreenAutoDisabled: { version: '9.9.9', at: 0, strikes: 2 } };
+  const ctx = run({ tui: 'fullscreen' }, off);
+  const line = ctx.split('\n').filter((l) => /fullscreenAutoDisabled/.test(l));
+  assert.equal(line.length, 1, ctx.slice(-800));
+  assert.match(line[0], /2 strikes/);
+  assert.ok(line[0].includes(join(cfg, '.claude.json')), line[0]);
+  assert.match(line[0], /inline/);
+  assert.match(line[0], /remove .*restart the master/i);
+  // Not asked for fullscreen, or the key not there: nothing said.
+  assert.doesNotMatch(run({}, off), /fullscreenAutoDisabled/);
+  assert.doesNotMatch(run({ tui: 'fullscreen' }, { other: 1 }), /fullscreenAutoDisabled/);
+  // Said once per auto-disable: not again for the same `at`, at any start.
+  for (const source of ['startup', 'resume', 'compact', 'clear']) assert.doesNotMatch(run({ tui: 'fullscreen' }, off, source), /fullscreenAutoDisabled/, source);
+  // A new auto-disable is said at a resumed start too (the master starts with --resume), never at a compaction or /clear.
+  for (const source of ['compact', 'clear']) assert.doesNotMatch(run({ tui: 'fullscreen' }, { fullscreenAutoDisabled: { at: 1, strikes: 2 } }, source), /fullscreenAutoDisabled/, source);
+  assert.match(run({ tui: 'fullscreen' }, { fullscreenAutoDisabled: { at: 1, strikes: 2 } }, 'resume'), /fullscreenAutoDisabled/);
+  assert.doesNotMatch(run({ tui: 'fullscreen' }, { fullscreenAutoDisabled: { at: 1, strikes: 2 } }, 'resume'), /fullscreenAutoDisabled/);
+});

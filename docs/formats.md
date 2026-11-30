@@ -32,6 +32,8 @@ D/
   asks.jsonl               the master's own [อนุมัติ] questions for a worker (worker.mjs --ask); 0600
   scope-events.jsonl       one line per `worker.mjs --scope` that changed a worker's `owns` or `shares` after its start (Worker registry below); 0600
   pane-deliveries.jsonl    each answer the master pane delivered into a session as a prompt (safety-confirm reads it); 0600
+  pane-presses.jsonl       each [อนุมัติ] press the master pane holds for a busy worker, and its withdraw (Pane press record below); 0600
+  fullscreen-noted.json    `{at}`: the fullscreenAutoDisabled `at` master start last told the master about (#787); 0600
   broker.json              broker config and the repos workers may start in (owner only)
   inbox/<worker>.jsonl     a worker's inbox: the master's messages, read and marked by the worker (Inboxes below); folder 0700, file 0600
   inbox/.master.jsonl      the master's inbox: the workers' reports (Inboxes below); 0600
@@ -355,6 +357,17 @@ The master pane delivers the owner's answer into an adopted or loose session wit
 {"at":"2026-11-16T12:00:00.000Z","session":"<target session id>","text":"<the exact text submitted>","worker":"<worker name, or null for a loose session>","by":"pane"}
 ```
 A plugin prompt counts when a line has `by: "pane"`, the same `session`, `text` equal to the prompt (both trimmed), and `at` no later than 1 s after the prompt's transcript timestamp and less than 2 minutes before it. A plugin prompt with no such line, or another plugin's, never counts. One line confirms one request at most: any prompt clears the session's pending request. A worker's session never marks either way. Not a boundary: same-user code can write this file, as it can the marks.
+
+## Pane press record: pane-presses.jsonl
+The master pane holds an answer for a busy worker until it is idle. For an `[อนุมัติ]` question it writes the press here when pressed (#693), so the worker's `worker.mjs --approved <worker> <id>` prints `APPROVED` (or `DENIED`) at once, before the answer is delivered. Written by `pressed` in mods/master-pane.tsx (the line built by `pressLine` in mods/lib/pane-delivery.mjs), one line per question pressed, appended, file 0600. `what` is the question as the thread holds it:
+```json
+{"at":"2026-11-30T12:00:00.000Z","worker":"refund","what":"[อนุมัติ] push feat/refund? [push | wait]","choice":"push","text":"push","by":"pane"}
+```
+When a held answer is dropped unsent (ยกเลิกคำตอบ, a newer answer for the question, the question asked anew, or handed to the owner to paste), the pane appends the same line with `withdrawn: true` and no `choice` or `text`. A withdraw it cannot write is toasted (`ถอนคำตอบของ <worker> ไม่สำเร็จ บอก <worker> ตรงๆ`) and noted as `answer.withdraw-failed`.
+
+`--approved` reads the newest `by: "pane"` line for its worker and `what`, written after the question was asked, under an hour old and no more than 5 s ahead of now. A withdrawn line, or a choice the question does not offer, is none, and the worker's transcript is read as before. A press in the worker's own session newer than the line wins over it, when its words name one of the question's choices. A line that counts is recorded in approvals.jsonl with `via: "pane"` and `promptSource: "pane-press"`.
+
+Not a boundary: same-user code can write a `by: "pane"` line and get `APPROVED` with no transcript proof, as a forged approvals.jsonl line can. It stops nothing a worker steered to approve itself would do; the review layer is what stands there.
 
 ## Master pane (mods/master-pane.tsx)
 Shown only in the master session: `ONSCOPE_MASTER` equals `D` and `ONSCOPE_CLAIM` is empty. It runs in the engine and reads `D/queue`.

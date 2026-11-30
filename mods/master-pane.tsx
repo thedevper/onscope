@@ -21,7 +21,7 @@ import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface,
 import { desktopCwd, desktopEntry, quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
 import { cut as cutAll, flush, lastEvents, note, redactAll, replacePrivate, writePrivate } from './lib/events'
-import { answerLine, answerNudge, deliveryLine, PANE_DELIVERIES, PANE_FROM, paneAnswers, readLine } from './lib/pane-delivery.mjs'
+import { answerLine, answerNudge, deliveryLine, PANE_DELIVERIES, PANE_FROM, PANE_PRESSES, paneAnswers, pressLine, readLine } from './lib/pane-delivery.mjs'
 import { DECISIONS_FILE, decisionsOf, MAX_DECISIONS } from './lib/decisions'
 import { isGate, isReview, MARKS } from './lib/marks.mjs'
 import { absDir, configDir, dataDir, keepAt } from './lib/paths'
@@ -137,13 +137,17 @@ const deciding = new Set<string>() // stems decide() is writing, marked before i
 // sent text can hold a whole set's answers); only a press of one of the question's own options keeps either.
 // said: a kept answer's words with its press time, as first tried (deliverQueued). woken: sent by a wake, looked for in
 // its transcript as a message is (#596: a wake says sent before its prompt is written, and one stopped then never ran it).
-type Sent = { text: string; at: number; bg?: string; woken?: boolean; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string; inbox?: string }
+type Sent = { text: string; at: number; bg?: string; woken?: boolean; seen?: boolean; landed?: number; from?: number; queued?: boolean; held?: boolean; open?: boolean; peer?: boolean; approval?: boolean; others?: string[]; choice?: string; said?: string; inbox?: string; what?: string; pressedAt?: number }
 const keptApproval = (s: Sent | undefined) => s?.approval !== false
 // answered key -> when its transcript was last read, and how many reads found nothing; kept out of the store,
 // which it would rewrite at every read
 type Looks = Map<string, { at: number; misses: number }>
 const lookedAt: Looks = new Map()
 const answered = new Map<string, Sent>()
+// worker -> when the pane first saw it on a bare permission prompt (#781): its item takes that place in the queue, so it
+// comes in below what the owner is reading, as a new question does. Its last event is older and would move the keys.
+const promptSeenAt = new Map<string, number>()
+const promptSeen = (worker: string) => promptSeenAt.get(worker) ?? 0
 // What was sent, with when each was last looked for.
 type Track = { sent: Map<string, Sent>; looks: Looks }
 const ANSWERS: Track = { sent: answered, looks: lookedAt }
@@ -915,8 +919,11 @@ const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? '�
 // (map --status done): a live session is never in a "done" state, so the state alone left เสร็จ at 0.
 // A worker stopped at the usage limit (state limit) is ว่าง while the pane wakes it, รอคุณ when only the owner can.
 // A session blocked with no request or question for the owner waits on the master (its PR's review, #764): ทำงาน.
+// #781: one stopped on a permission prompt in its own terminal (no card or question here) waits on someone at that
+// terminal: รอคุณ. A peer message held for approval shows the same waitingFor, and also needs that terminal.
+const onPrompt = (r: Row) => r.waitingFor === 'permission prompt' && !r.pending && !r.asking
 const lane = (r: Row) =>
-  r.pending || r.asking || r.limitWake === 'manual' ? 'รอคุณ' : isBusy(r.state) || isWaiting(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
+  r.pending || r.asking || r.limitWake === 'manual' || onPrompt(r) ? 'รอคุณ' : isBusy(r.state) || isWaiting(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : s === 'stopped' ? 'หยุดพัก' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
@@ -1325,6 +1332,7 @@ const textOf = (key: string) => key.slice(key.indexOf('\n') + 1).replace(REVIEW_
 // board card that asked for waiting_stamps. An answer stored by an older pane (no landed time) is never asked again.
 // True when one went.
 const reaskedKept: { worker: string; text: string }[] = [] // kept answers pruneAnswers dropped, for the poll to tell
+const prunedPresses: { worker: string; what: string }[] = [] // held presses pruneAnswers dropped, for the poll to withdraw
 function pruneAnswers(questions: Question[]): boolean {
   const live = new Map(questions.map(q => [keyOf(q), q]))
   let gone = false
@@ -1339,8 +1347,12 @@ function pruneAnswers(questions: Question[]): boolean {
     if (q && !(landed !== undefined && (q.askedAt ?? 0) > landed) && !reasked) continue
     if (reasked) {
       reaskedKept.push({ worker: q.worker, text: s.text })
-      for (const [o, t] of answered) if (o !== k && t.queued && t.text === s.text && workerOf(o) === q.worker) forget(ANSWERS, o)
+      for (const [o, t] of answered) if (o !== k && t.queued && t.text === s.text && workerOf(o) === q.worker) {
+        if (t.what) prunedPresses.push({ worker: q.worker, what: t.what })
+        forget(ANSWERS, o)
+      }
     }
+    if (s.queued && s.what) prunedPresses.push({ worker: workerOf(k), what: s.what })
     forget(ANSWERS, k)
     gone = true
   }
@@ -1586,13 +1598,19 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     const now = await $.clock.now()
     // from: where the transcript ended when it was kept, so the dedupe reads on from there however long it waits.
     const from = await transcriptSize($, q.worker, agent)
+    const rows: { worker: string; what: string; choice: string; text: string }[] = []
     for (const x of batch) {
       const k = keyOf(x)
       const choice = answerOf(x)
+      if (approval && x.approval && x.raw) rows.push({ worker: x.worker, what: x.raw, choice, text: said })
       const others = x.options.includes(choice) ? x.options.filter(o => o !== choice) : []
-      answered.set(k, { text: said, at: now, seen: false, queued: true, approval, ...(others.length ? { others, choice } : {}), ...(from !== undefined ? { from } : {}), ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at ? { bg: at.bg } : {}) })
+      answered.set(k, { text: said, at: now, seen: false, queued: true, approval, ...(x.approval && x.raw ? { what: x.raw } : {}), ...(others.length ? { others, choice } : {}), ...(from !== undefined ? { from } : {}), ...(held ? { held } : {}), ...(open ? { open } : {}), ...(at ? { bg: at.bg } : {}) })
       drafts.delete(k)
     }
+    // #693: a held [อนุมัติ] press is on file now, so the worker's --approved sees it before it is delivered (one sent,
+    // reopened or copied to paste proves itself in the worker's transcript). Each row carries its own question's
+    // choice, read above before its draft went.
+    await pressed($, rows)
     if (peerFailed) wakeBackoff.set(q.worker, { at: goodPolls + 1, misses: 1 })
     await note($, 'answer.queued', { worker: q.worker, text: said, ...(held ? { held } : {}), ...(open ? { open } : {}), approval })
     await keepAnswers($)
@@ -1679,7 +1697,7 @@ async function sendAnswer($: EngineInterface, worker: string, keys: string[], sa
   // A kept answer's others and choice stay with it, for a ส่งซ้ำ's newer-answer check (#420).
   if (bg && outcome === 'sent') for (const k of still ? keys.filter(still) : keys) {
     const was = answered.get(k)
-    answered.set(k, { text, at: now, from, bg, ...state, approval, ...(was?.others ? { others: was.others, choice: was.choice } : {}) })
+    answered.set(k, { text, at: now, from, bg, ...state, approval, ...(was?.others ? { others: was.others, choice: was.choice } : {}), ...(was?.what ? { what: was.what } : {}), ...(was ? { pressedAt: was.pressedAt ?? was.at } : {}) })
   }
   return { outcome, text, peer, peerFailed, older: older && approval, handed, plain: older && peer, replaced: box?.replaced, boxed: Boolean(box) }
 }
@@ -1908,6 +1926,7 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       const newers = keys.map(k => answered.get(k)!).map(s => (s.others?.length && s.choice ? newerAnswer(tail, { choice: s.choice, at: s.at }, s.others, mine) : undefined))
       const newer = newers.every(n => n) ? newers.at(-1) : undefined
       if (newer) {
+        await withdraw($, worker, keys)
         for (const k of keys) forget(ANSWERS, k)
         await note($, 'delivery', { what: 'answer', queued: true, trigger, worker, method: methodOf(at), outcome: 'superseded', text, newer: newer.text })
         await keepAnswers($)
@@ -1935,7 +1954,8 @@ async function deliverQueued($: EngineInterface, worker: string, trigger: 'poll'
       } else if (found || at || old || adopted) {
         // Not to be retried (a copy forked, a wake unconfirmed), or found but no background worker (a loose thread's
         // session, an old terminal worker, an adopted one open or closed): as a press there does, the answer is copied
-        // for the owner to paste, and it is kept no more, so the poll never retries it unseen.
+        // for the owner to paste, and it is kept no more, so the poll never retries it unseen. What is pasted proves itself.
+        await withdraw($, worker, keys)
         for (const k of keys) forget(ANSWERS, k)
         await keepAnswers($)
         $.ui.invalidate('ui.render')
@@ -1992,12 +2012,40 @@ async function requeue($: EngineInterface, key: string) {
   $.ui.invalidate('ui.render')
   await deliverQueued($, worker, 'resend')
 }
+// #693: the owner's [อนุมัติ] presses (a choice) or their withdrawal (none) in pane-presses.jsonl, which worker.mjs
+// --approved reads. A failed write loses nothing the pane holds: the press still counts once delivered.
+async function pressed($: EngineInterface, rows: { worker: string; what: string; choice?: string; text?: string }[]) {
+  const D = rows.length ? await masterData($) : undefined
+  if (!D) return
+  const at = await $.clock.now()
+  return writePrivate($, `${D}/${PANE_PRESSES}`, rows.map(r => pressLine({ at, ...r })).join(''), true).then(() => true, () => false)
+}
+// A held [อนุมัติ] press dropped unsent (dropped, superseded, re-asked, or handed to the owner to paste) is withdrawn
+// too. A withdraw line that cannot be written leaves the press valid for the hour: the owner is told to tell the worker.
+async function withdrawn($: EngineInterface, rows: { worker: string; what: string }[]) {
+  if (!rows.length || (await pressed($, rows)) !== false) return
+  for (const worker of new Set(rows.map(r => r.worker))) {
+    await note($, 'answer.withdraw-failed', { worker })
+    toast($, `onscope: ถอนคำตอบของ ${worker} ไม่สำเร็จ บอก ${worker} ตรงๆ`)
+  }
+}
+const withdraw = ($: EngineInterface, worker: string, keys: string[]) =>
+  withdrawn($, keys.flatMap(k => { const what = answered.get(k)?.what; return what ? [{ worker, what }] : [] }))
 // ทิ้ง on a queued answer: it is not sent, and its question can be answered again.
 async function dropQueued($: EngineInterface, key: string) {
   const s = answered.get(key)
   if (!s?.queued && !s?.peer) return
   const worker = workerOf(key)
-  for (const [k, v] of [...answered]) if ((v.queued || v.peer) && !v.seen && v.text === s.text && workerOf(k) === worker) forget(ANSWERS, k)
+  const gone = [...answered].filter(([k, v]) => (v.queued || v.peer) && !v.seen && v.text === s.text && workerOf(k) === worker)
+  for (const [k] of gone) forget(ANSWERS, k)
+  const whats = gone.flatMap(([, v]) => (v.what ? [v.what] : []))
+  await withdrawn($, whats.map(what => ({ worker, what })))
+  // The worker's --approved may have taken the press already (#693): that decision stands, so the owner is told. Read
+  // against each withdrawn row's own press time: a send since moved `at` to the delivery, the worker may have taken it
+  // while busy, and rows of the same words can be presses on different questions at different times.
+  const M = whats.length ? await masterData($) : undefined
+  const used = M ? (await $.fs.read(`${M}/approvals.jsonl`).catch(() => null) ?? '').split('\n').some(l => { try { const r = JSON.parse(l); return r?.worker === worker && r.promptSource === 'pane-press' && gone.some(([, v]) => v.what === r.what && Date.parse(r.at) >= (v.pressedAt ?? v.at)) } catch { return false } }) : false
+  if (used) toast($, `onscope: ${worker} ใช้คำตอบ "${clean(s.text).slice(0, 60)}" ไปแล้ว (--approved บันทึกแล้ว) ถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอก ${worker} ตรงๆ`)
   await note($, 'answer.unqueued', { worker, text: s.text, ...(s.peer ? { peer: true } : {}) })
   const D = s.peer && s.inbox ? await dataDir($) : undefined
   const readMs = D && s.inbox ? readAt(await $.fs.read(inboxPath(D, worker)).catch(() => null), s.inbox) : undefined
@@ -3077,6 +3125,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
     }))
     if (pruneDismissed(qs, reg, listed ? stems : undefined, warned)) gone = true
     if (gone) await keepAnswers($)
+    await withdrawn($, prunedPresses.splice(0))
     for (const d of reaskedKept.splice(0)) {
       await note($, 'delivery', { what: 'answer', queued: true, worker: d.worker, outcome: 'asked again', text: d.text })
       toast($, `onscope: ไม่ส่งคำตอบ "${d.text}" ที่ค้างไว้ให้ ${d.worker} เพราะคำถามถูกถามใหม่หลังกด กดตอบใหม่ได้`)
@@ -3456,7 +3505,10 @@ export const register: Register = on => {
     const gates = shown.filter(q => !q.review && !isOld(q, now))
     const focusable = shown.filter(q => showOld || !isOld(q, now)) // a folded old question is not drawn
     // What the รอคุณ box shows, and a worker stopped at the usage limit that only a press of ตอบ wakes (#764).
-    const waiting = cards.length + gates.length + snap.rows.filter(r => r.limitWake === 'manual' && !r.pending && !r.asking).length
+    const prompted = snap.rows.filter(onPrompt)
+    for (const w of [...promptSeenAt.keys()]) if (!prompted.some(r => r.name === w)) promptSeenAt.delete(w)
+    for (const r of prompted) if (!promptSeenAt.has(r.name)) promptSeenAt.set(r.name, now)
+    const waiting = cards.length + gates.length + snap.rows.filter(r => !r.pending && !r.asking && lane(r) === 'รอคุณ').length
     // #545: with open decisions below, nothing waiting here is only no request or question, not nothing at all.
     const empty = <Text color={P.dim}>{snap.decisions.length > 0 ? 'ไม่มีคำขอหรือคำถามรอคุณ' : 'ไม่มีอะไรรอคุณ ✨'} {snap.working} sessions กำลังทำงาน</Text>
     // Idle or not, the pane keeps its header, quota and Sessions (the owner's design): no one-line early return.
@@ -3772,7 +3824,18 @@ export const register: Register = on => {
     // so a new one of either comes in below the item being read (owner 2026-11-05). Drawn in this order, so the
     // number keys (nextKey) of the items above never change.
     const arrived = (c: Card) => ('req' in c ? c.req.createdMs : Number(c.stem.split('-')[0]) || 0)
-    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...gates.map(q => ({ at: qStamp(q), draw: () => question(q) }))].sort((a, b) => a.at - b.at)
+    // #781: nothing to press here; the owner opens its session and answers the prompt there.
+    const promptItem = (r: Row) => {
+      const said = `${r.name} ติด permission prompt ต้องมีคนตอบที่ terminal ของมัน`
+      item(`prompt-${r.name}`, 'permission-prompt', said)
+      return shut(
+        <Box key={`prompt-${r.name}`} flexDirection="column">
+          <Text bold wrap="wrap">{said}</Text>
+          <Box flexDirection="row">{openButton(r.name)}</Box>
+        </Box>
+      )
+    }
+    const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...gates.map(q => ({ at: qStamp(q), draw: () => question(q) })), ...prompted.map(r => ({ at: promptSeen(r.name), draw: () => promptItem(r) }))].sort((a, b) => a.at - b.at)
     // A hairline between items, so each one reads on its own.
     const ruled = <T extends { key: string | null }>(drawn: T[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${item.key}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
