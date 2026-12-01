@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { header, oneLine, STORE_KEY, summary } from '../../mods/compact-tools.tsx'
+import { countLine, header, oneLine, status, STORE_KEY, summary } from '../../mods/compact-tools.tsx'
 
 // A Bash call as the terminal hands its row and its result to the mod; `engine` stands for what the engine draws.
 const INPUT = { command: 'npm test -- --grep "cart total"\nnpm run lint', description: 'Run the cart tests' }
@@ -63,31 +63,109 @@ test('a store read that never answers holds no draw: rows draw as the engine dra
   expect(await draw($, 'ToolResult')).toEqual(['ENGINE ToolResult'])
 })
 
-test('ctrl+o (expanded), an error and an interrupt draw the engine row and output in full', async ($, on) => {
+test('ctrl+o and --verbose (expanded, or a surface that does not say) draw the engine row and output in full', async ($, on) => {
   engine(on)
   await settle($)
-  for (const p of [{ isExpanded: true }, { isExpanded: undefined }, { isErrored: true }, { isInterrupted: true }])
+  for (const p of [{ isExpanded: true }, { isExpanded: undefined }]) {
     expect(await draw($, 'ToolUse', p)).toEqual(['ENGINE ToolUse'])
-  for (const p of [{ isExpanded: true }, { isExpanded: undefined }, { isErrored: true }, { output: { ...OUTPUT, interrupted: true } }])
-    expect(await draw($, 'ToolResult', p)).toEqual(['ENGINE ToolResult'])
+    expect(await draw($, 'ToolUse', { ...p, isErrored: true, output: 'Error: Exit code 1' })).toEqual(['ENGINE ToolUse'])
+    expect(await draw($, 'ToolResult', { ...p, isErrored: true })).toEqual(['ENGINE ToolResult'])
+  }
 })
 
-test('an interrupted call of a tool whose output does not say so still draws its result', async ($, on) => {
+// The texts as a 2.1.333 session hands them over (measured: a settings PreToolUse hook's deny, a Bash exit 1).
+const REFUSED = 'Error: PreToolUse:Bash hook error: shop guard: deploys go through the release job\nsecond line of the reason\nthird line'
+
+test('a refused, failed or interrupted call draws one dim line with its status, and its result nothing', async ($, on) => {
   engine(on)
   await settle($)
-  const props = { tool_use_id: 'toolu_web', tool: 'WebFetch', input: { url: 'https://example.com' }, output: 'partial page' }
-  expect(await draw($, 'ToolResult', props)).toEqual([])
-  expect(await draw($, 'ToolUse', { ...props, isInterrupted: true })).toEqual(['ENGINE ToolUse'])
-  expect(await draw($, 'ToolResult', props)).toEqual(['ENGINE ToolResult'])
+  const ui = await mount($, 'ToolUse', { isErrored: true, output: REFUSED })
+  const line = await ui.find({ type: 'Text' })
+  expect(line?.text).toBe(`${ROW} · refused: shop guard: deploy…`)
+  expect(line?.props.dimColor).toBe(true)
+  await ui.unmount()
+  expect(await draw($, 'ToolUse', { isErrored: true, output: 'Error: Exit code 1' })).toEqual([`${ROW} · failed (exit 1)`])
+  expect(await draw($, 'ToolUse', { isInterrupted: true })).toEqual([`${ROW} · interrupted`])
+  expect(await draw($, 'ToolUse', { output: { ...OUTPUT, interrupted: true } })).toEqual([`${ROW} · interrupted`])
+  expect(await draw($, 'ToolResult', { isErrored: true, output: REFUSED })).toEqual([])
+  expect(await draw($, 'ToolResult', { output: { ...OUTPUT, interrupted: true } })).toEqual([])
 })
 
-test('a call seen errored under ctrl+o stays in full once ctrl+o is closed', async ($, on) => {
+// A run of calls the engine folds into one count line; `ENGINE ToolGroup` stands for that line and its tree.
+const call = (p: Record<string, unknown> = {}) => ({ tool_use_id: id(), tool: 'Bash', input: INPUT, isRunning: false, isErrored: false, isInterrupted: false, output: OUTPUT, ...p })
+const group = ($: any, calls: unknown[], p: Record<string, unknown> = {}, surface = 'terminal') =>
+  $.ui.mount({ plugin: 'onscope', surface, component: 'ToolGroup', requestId: 'g', props: { calls, isActive: false, isExpanded: false, isCallsOnly: false, ...p }, viewport: { columns: 100, rows: 30 } })
+const drawGroup = async (...a: Parameters<typeof group>) => {
+  const ui = await group(...a)
+  const out = await texts(ui)
+  await ui.unmount()
+  return out
+}
+
+test('a group holding a refused or failed call draws a count line for the rest and one line for each that failed', async ($, on) => {
   engine(on)
   await settle($)
-  const props = { tool_use_id: 'toolu_err', tool: 'Read', input: { file_path: '/work/shop-demo-api/a.ts' }, output: 'no such file' }
-  expect(await draw($, 'ToolUse', { ...props, isExpanded: true, isErrored: true })).toEqual(['ENGINE ToolUse'])
-  expect(await draw($, 'ToolUse', props)).toEqual(['ENGINE ToolUse'])
-  expect(await draw($, 'ToolResult', props)).toEqual(['ENGINE ToolResult'])
+  const calls = [
+    call(),
+    call({ input: { command: 'ls', description: 'List the folder' } }),
+    call({ tool: 'Read', input: { file_path: '/work/shop-demo-api/a.ts' }, output: 'x' }),
+    call({ input: { command: 'deploy', description: 'Deploy the shop' }, isErrored: true, output: REFUSED }),
+    call({ input: { command: 'false', description: 'Check the build' }, isErrored: true, output: 'Error: Exit code 1' }),
+  ]
+  expect(await drawGroup($, calls)).toEqual([
+    '⏺ 3 calls · Bash ×2, Read',
+    '⏺ Bash · Deploy the shop · refused: shop guard: deploys go through the release job',
+    '⏺ Bash · Check the build · failed (exit 1)',
+  ])
+  expect(await drawGroup($, [calls[3]!])).toEqual(['⏺ Bash · Deploy the shop · refused: shop guard: deploys go through the release job'])
+  expect(await drawGroup($, [call({ isRunning: true }), calls[4]!])).toEqual(['◌ 1 call · Bash', '⏺ Bash · Check the build · failed (exit 1)'])
+})
+
+test('a group with no error, an expanded group, an answer tool, another surface and the switch off keep the engine group', async ($, on) => {
+  const stored = engine(on)
+  await settle($)
+  const bad = [call(), call({ isErrored: true, output: REFUSED })]
+  expect(await drawGroup($, [call(), call({ isRunning: true })])).toEqual(['ENGINE ToolGroup'])
+  expect(await drawGroup($, bad, { isExpanded: true })).toEqual(['ENGINE ToolGroup'])
+  expect(await drawGroup($, [call(), call({ tool: 'ExitPlanMode', input: { plan: 'Ship the cart' }, isErrored: true, output: "The user doesn't want to proceed with this tool use." })])).toEqual(['ENGINE ToolGroup'])
+  for (const surface of ['desktop', 'vscode', 'mobile']) expect(await drawGroup($, bad, {}, surface)).toEqual(['ENGINE ToolGroup'])
+  await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+  expect(stored.get(STORE_KEY)).toBe('off')
+  expect(await drawGroup($, bad)).toEqual(['ENGINE ToolGroup'])
+})
+
+test('the status: what became of the call, from the text the model read, on one line', () => {
+  expect(status(REFUSED)).toBe('refused: shop guard: deploys go through the release job')
+  expect(status('Error: PreToolUse:Bash hook error: [node ${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs]: onscope: kill only your own')).toBe('refused: onscope: kill only your own')
+  expect(status('Error: Exit code 2\nsome stderr')).toBe('failed (exit 2)')
+  expect(status("The user doesn't want to proceed with this tool use. The tool use was rejected.")).toBe('refused')
+  expect(status('Permission to use Bash has been denied. Reason: the deploy rule')).toBe('refused: the deploy rule')
+  expect(status("The user doesn't want to take this action right now. STOP what you are doing.")).toBe('not run')
+  expect(status('Error: request cancelled by upstream, 500')).toBe('failed: request cancelled by upstream, 500')
+  expect(status('Permission to use Bash with command cat /work/shop-demo-api/a.txt has been denied.\nReason: the deploy rule')).toBe('refused: the deploy rule')
+  expect(status('Error: PreToolUse:Bash hook error: [guard.sh]: \nBlocked: deploys go through the release job')).toBe('refused: Blocked: deploys go through the release job')
+  expect(status('Error: PreToolUse:Bash hook error: [[ -f x ] && run.sh]: the shop is frozen')).toBe('refused: the shop is frozen')
+  expect(status('Error: PostToolUse:Bash hook error: [guard.sh]: line 3: jq: command not found')).toBe('hook error: line 3: jq: command not found')
+  expect(status('Error: PreToolUse:Bash hook error: [guard.sh]: ')).toBe('refused')
+  expect(status(`Permission to use Bash with command echo ${'x'.repeat(3000)} has been denied. Reason: the deploy rule`)).toBe('refused: the deploy rule')
+  expect(status('Permission to use Bash with command echo Reason: none has been denied. Reason: the deploy rule')).toBe('refused: the deploy rule')
+  expect(status('Permission to use Bash with command echo Reason: none has been denied.')).toBe('refused')
+  expect(status('Permission to use Bash has been denied. Reason: access was denied by the shop policy')).toBe('refused: access was denied by the shop policy')
+  expect(status("The user doesn't want to proceed with this tool use. Reason: not now")).toBe('refused: not now')
+  expect(status("The user doesn't want to proceed with this tool use. Reason: the deploy was denied by the shop policy")).toBe('refused: the deploy was denied by the shop policy')
+  expect(status('[Request interrupted by user for tool use]')).toBe('interrupted')
+  expect(status("EACCES: permission denied, open '/work/shop-demo-api/.env'")).toBe("failed: EACCES: permission denied, open '/work/shop-demo-api/.env'")
+  expect(status('<tool_use_error>Cancelled: parallel tool call Bash(ls) errored</tool_use_error>')).toBe('not run')
+  expect(status('[Tool call not completed: an approval request expired with no answer, so the action did not run.]')).toBe('not run')
+  expect(status('File does not exist. Note: your current working directory is /work/shop-demo-api.')).toBe('failed: File does not exist. Note: your current working directory is /work/shop-demo-api.')
+  expect(status({ error: 'Error: Exit code 1' })).toBe('failed (exit 1)')
+  expect(status(undefined)).toBe('failed')
+  expect(status('anything', true)).toBe('interrupted')
+  expect(status('Error: Cancelled by the remote server')).toBe('failed: Cancelled by the remote server')
+  expect(status('Error: Interrupted system call')).toBe('failed: Interrupted system call')
+  expect(status('Request interrupted by proxy 502')).toBe('failed: Request interrupted by proxy 502')
+  expect(header('Bash', { description: 'Run it' }, 40, false, 'failed: ' + 'z'.repeat(100))).toHaveLength(38)
+  expect(countLine([{ tool: 'Read', isRunning: false }])).toBe('⏺ 1 call · Read')
 })
 
 test("the questions and picks of an AskUserQuestion, and an ExitPlanMode's plan, are drawn in full", async ($, on) => {
@@ -156,4 +234,11 @@ test('the summary: the field that names the call, one line, cut to the width', (
   expect(oneLine('x'.repeat(30), 10)).toBe(`${'x'.repeat(9)}…`)
   expect(header('Bash', { description: 'y'.repeat(200) }, 40)).toHaveLength(38)
   expect(oneLine('🚀🚀🚀🚀', 3)).toBe('🚀🚀…')
+})
+
+test('a long summary is cut before the status, so a failed call never reads as a finished one', async () => {
+  const line = header('Bash', { description: `Rebuild the shop ${'and its cart '.repeat(10)}` }, 60, false, 'failed (exit 1)')
+  expect(line.endsWith(' · failed (exit 1)')).toBe(true)
+  expect([...line].length).toBeLessThanOrEqual(58)
+  expect(header('Bash', { description: 'Rebuild the shop' }, 60, false, `refused: ${'the shop is frozen '.repeat(6)}`)).toMatch(/^⏺ Bash · Rebuild the shop · refused: the shop is frozen .*…$/)
 })

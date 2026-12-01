@@ -1,17 +1,24 @@
 // Compact tool rows (owner 2026-11-30): in the terminal's transcript each tool call draws as one dim line, the
 // tool's name and a short summary of its input (a Bash call's description, a Read's path), and its output is hidden,
-// as the desktop app shows them. The ctrl+o transcript and --verbose (isExpanded) draw every row in full, and so does
-// a call that errored, was refused or was interrupted, and an AskUserQuestion or ExitPlanMode call, whose result is
-// the answer itself (ANSWER_TOOLS), in the engine's own colours. A permission dialog is not one of
-// these sites and is never touched. ToolGroup (the engine's `Read 3 files` count line) is one line already and is
-// left to the engine. Other surfaces (desktop, vscode, mobile) fold tool rows themselves and are left as they are.
+// as the desktop app shows them. A call that failed, was refused or did not run is one line too, its status after the
+// summary (owner 2026-12-01: `⏺ Bash · Start the worker · refused: <reason>`), and so is a ToolGroup (the engine's
+// `Ran 6 shell commands` count line) that holds one: the engine draws that group's errors as a tree with the whole
+// reason under the count line, so the mod draws the group itself, a count line for its other calls and a status line
+// for each that failed. A group with no error is one line already and is left to the engine. The ctrl+o transcript
+// and --verbose (isExpanded) draw every row in full, and so does an AskUserQuestion or ExitPlanMode call, whose
+// result is the answer itself (ANSWER_TOOLS), in the engine's own colours. A permission dialog is not one of these
+// sites and is never touched. Other surfaces (desktop, vscode, mobile) fold tool rows themselves and are left as
+// they are. Rendering only: what the model reads is unchanged.
 //
 // Probed on Claude Code 2.1.332 (a mod loaded with --plugin-dir in a real session): a ToolResult hook answering an
-// empty Box draws nothing under the row, and with ctrl+o isExpanded is true.
+// empty Box draws nothing under the row, and with ctrl+o isExpanded is true. On 2.1.333: a ToolGroup hook's own tree
+// replaces the group's `1 action not run · permission denied` tree and its `Reason:` lines too (unlike a hook's
+// message rows, #795), and an errored call's `output` there is the text the model read, `Error: <text>`.
 //
 // The switch: `/compact-tools off` (or `on`), kept in the plugin's $.store under STORE_KEY across sessions; on by
 // default. docs/formats.md, "Compact tool rows".
 import type { EngineInterface, Register } from 'claude-code'
+import { REFUSAL } from './lib/stall.mjs'
 
 export const STORE_KEY = 'compactTools'
 const COMMAND = 'compact-tools'
@@ -56,34 +63,82 @@ export function oneLine(text: string, width: number): string {
   return line.length > max ? `${line.slice(0, max - 1).join('')}…` : line.join('')
 }
 
-// The row's one line: `⏺ Bash · Print probe lines` (`◌` while it runs), fitted to the viewport (2 columns kept for
-// the edge).
-export function header(tool: string, input: unknown, columns = 80, running = false): string {
+// What became of a call that errored or was interrupted, from the text the model read (the engine's wording is not
+// in the props, so it is read from the text): `failed (exit 1)`, `refused: <the hook's reason>` (a PreToolUse hook;
+// another hook's error is `hook error: <reason>`), `refused`, `not run`, `interrupted`, else `failed: <its first line>`.
+// The engine's wording is matched from the start of the text, so a tool's own `EACCES: permission denied` stays a
+// failure; a reason is read across lines, as it often starts on a line of its own. Only the text's first and last 1000
+// characters are read (a Bash error can be 30,000 characters and this runs at every draw; a reason comes last). One line; header() cuts it to the width.
+// An interrupt folds to `interrupted` like any other call that did not finish: the owner pressed Esc and knows why it
+// stopped, and ctrl+o still shows the partial output.
+export function status(output: unknown, isInterrupted = false): string {
+  if (isInterrupted) return 'interrupted'
+  const raw = typeof output === 'string' ? output : str((output as { error?: unknown } | undefined)?.error) ?? ''
+  const ends = raw.length > 2000 ? `${raw.slice(0, 1000)}\n${raw.slice(-1000)}` : raw
+  const bare = ends.replace(/<\/?tool_use_error>/g, '').trim()
+  // The engine's interrupt and cancel texts, read before an `Error: ` is dropped and only in its own exact words, so a
+  // tool's own `Error: Cancelled by the remote server` or `Interrupted system call` stays a failure.
+  if (/^\[Request interrupted by user\b/.test(bare)) return 'interrupted'
+  if (REFUSAL.test(bare) || /^(?:Cancelled: parallel tool call\b|\[Tool call not completed\b)/.test(bare)) return 'not run'
+  const head = bare.replace(/^Error:\s*/, '').trim()
+  const flat = head.replace(/\s+/g, ' ')
+  const exit = /^Exit code (\d+)/.exec(flat)
+  if (exit) return `failed (exit ${exit[1]})`
+  const hook = /^(\w+):\S+ hook error:[ \t]*(?:\[.*?\]:(?:\s|$))?([\s\S]*)$/.exec(head)
+  if (hook) {
+    const said = hook[1] === 'PreToolUse' ? 'refused' : 'hook error'
+    const why = oneLine(hook[2] ?? '', 400)
+    return why ? `${said}: ${why}` : said
+  }
+  if (/^(?:The user doesn't want to proceed|Permission\b.*?\b(?:has been|was) denied)/i.test(flat)) {
+    // The engine writes `… has been denied. Reason: <why>` after the command: the first such pair, so neither a
+    // command that holds `Reason:` nor a reason that says `was denied` is read as the reason.
+    const denial = /^Permission\b/i.test(head)
+    const reason = (denial ? /^[\s\S]*?\b(?:has been|was) denied\b\.?\s*Reason:([\s\S]*)$/i : /Reason:([\s\S]*)$/i).exec(head)?.[1]
+    const why = oneLine(reason ?? '', 400)
+    return why ? `refused: ${why}` : 'refused'
+  }
+  const text = oneLine(head, 400)
+  return text ? `failed: ${text}` : 'failed'
+}
+
+// The row's one line: `⏺ Bash · Print probe lines` (`◌` while it runs), and for a call that errored or was
+// interrupted its status after it, fitted to the viewport (2 columns kept for the edge).
+export function header(tool: string, input: unknown, columns = 80, running = false, state?: string): string {
   const rest = summary(tool, input)
-  const dot = running ? '◌' : '⏺'
-  return oneLine(rest ? `${dot} ${tool} · ${oneLine(rest, columns)}` : `${dot} ${tool}`, columns - 2)
+  const lead = `${running ? '◌' : '⏺'} ${tool}`
+  // The status keeps up to half the width, so a long summary is cut before it is (a cut status would read as success).
+  const tail = state ? ` · ${oneLine(state, columns)}` : ''
+  const keep = Math.min([...tail].length, Math.max(12, Math.floor(columns / 2)))
+  const room = columns - 2 - [...lead].length - 3 - keep
+  const line = rest && room > 0 ? `${lead} · ${oneLine(rest, room)}` : lead
+  return oneLine(line + tail, columns - 2)
+}
+
+// A group's line for its calls that did not error: `⏺ 3 calls · Bash ×2, Read` (`◌` while one runs).
+export function countLine(calls: ReadonlyArray<{ tool: string; isRunning: boolean }>, columns = 80): string {
+  const by = new Map<string, number>()
+  for (const c of calls) by.set(c.tool, (by.get(c.tool) ?? 0) + 1)
+  const tools = [...by].map(([t, n]) => (n > 1 ? `${t} ×${n}` : t)).join(', ')
+  const dot = calls.some(c => c.isRunning) ? '◌' : '⏺'
+  return oneLine(`${dot} ${calls.length} ${calls.length === 1 ? 'call' : 'calls'} · ${tools}`, columns - 2)
 }
 
 // Tools whose result is the answer the owner reads (the questions and their picks, the plan): always drawn in full.
 export const ANSWER_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
 
-// Calls whose row or result said errored or interrupted, by id, so the other half is drawn in full too (ToolResult has
-// no isInterrupted; a cut Bash call's output says interrupted). Recorded whatever the view, so a call seen loud under
-// ctrl+o stays full after it. The last 200 are kept.
-const loud = new Set<string>()
-type RowProps = { tool_use_id: string; tool: string; isExpanded?: boolean; isErrored?: boolean; isInterrupted?: boolean; output?: unknown }
-// Whether the engine draws the row as it would without the mod: not the terminal, ctrl+o or --verbose (or a surface
-// that does not say), an answer tool, an error, an interrupt, or the switch off or not yet read.
-function engineDraws($: EngineInterface, surface: string, p: RowProps): boolean {
-  if (p.isErrored === true || p.isInterrupted === true || (p.output as { interrupted?: unknown } | undefined)?.interrupted === true) {
-    loud.add(p.tool_use_id)
-    if (loud.size > 200) loud.delete(loud.values().next().value!)
-    return true
-  }
-  if (surface !== 'terminal' || p.isExpanded !== false || ANSWER_TOOLS.has(p.tool) || loud.has(p.tool_use_id)) return true
+// Whether the engine draws the site as it would without the mod: not the terminal, ctrl+o or --verbose (or a surface
+// that does not say), an answer tool, or the switch off or not yet read.
+function engineDraws($: EngineInterface, surface: string, isExpanded: boolean | undefined, tool?: string): boolean {
+  if (surface !== 'terminal' || isExpanded !== false || (tool !== undefined && ANSWER_TOOLS.has(tool))) return true
   load($)
   return off !== false
 }
+
+// A Bash call the owner cut says so in its output (`interrupted: true`) even when the row's isInterrupted does not.
+const cut = (c: { isInterrupted: boolean; output?: unknown }) =>
+  c.isInterrupted || (!!c.output && typeof c.output === 'object' && (c.output as { interrupted?: unknown }).interrupted === true)
+const failed = (c: { isErrored: boolean; isInterrupted: boolean; isRunning: boolean; output?: unknown }) => !c.isRunning && (c.isErrored || cut(c))
 
 export const register: Register = on => {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
@@ -107,18 +162,38 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'ToolUse' }, ($, e, next) => {
-    if (engineDraws($, e.surface, e.props)) return next(e)
+    const p = e.props
+    if (engineDraws($, e.surface, p.isExpanded, p.tool)) return next(e)
     const { Box, Text } = $.ui.resolve(e)
+    const state = failed(p) ? status(p.output, cut(p)) : undefined
     return (
       <Box marginTop={1}>
-        <Text dimColor wrap="truncate-end">{header(e.props.tool, e.props.input, e.viewport?.columns, e.props.isRunning)}</Text>
+        <Text dimColor wrap="truncate-end">{header(p.tool, p.input, e.viewport?.columns, p.isRunning, state)}</Text>
       </Box>
     )
   })
 
+  // An errored call's result is drawn as its row's status; every result is hidden here, as the row says what it was.
   on('ui.render', { component: 'ToolResult' }, ($, e, next) => {
-    if (engineDraws($, e.surface, e.props)) return next(e)
+    if (engineDraws($, e.surface, e.props.isExpanded, e.props.tool)) return next(e)
     const { Box } = $.ui.resolve(e)
     return <Box />
+  })
+
+  on('ui.render', { component: 'ToolGroup' }, ($, e, next) => {
+    const bad = e.props.calls.filter(failed)
+    const answer = e.props.calls.some(c => ANSWER_TOOLS.has(c.tool))
+    if (bad.length === 0 || answer || engineDraws($, e.surface, e.props.isExpanded)) return next(e)
+    const { Box, Text } = $.ui.resolve(e)
+    const columns = e.viewport?.columns
+    const rest = e.props.calls.filter(c => !failed(c))
+    return (
+      <Box marginTop={1} flexDirection="column">
+        {rest.length > 0 && <Text dimColor wrap="truncate-end">{countLine(rest, columns)}</Text>}
+        {bad.map(c => (
+          <Text key={c.tool_use_id} dimColor wrap="truncate-end">{header(c.tool, c.input, columns, false, status(c.output, cut(c)))}</Text>
+        ))}
+      </Box>
+    )
   })
 }
