@@ -62,3 +62,42 @@ test('skipWrapper steps over wrappers, their flags and pos words, never a runner
     assert.deepEqual(boundNames(words(s), sub), n, s);
   }
 });
+
+// #809 review 6: a $( … ) ends at its own ), read as the shell reads it: a quoted ) or <<, a case pattern's ) and a
+// here-document inside it end nothing, so the commands after it stay commands.
+test('a substitution ends at its own close, not at a quoted or case-pattern ) (#805)', () => {
+  const programs = (line) => shellWords(line).map((c) => c.w.map((x) => x.t).join(' '));
+  assert.ok(programs(`x="$(grep -c '<<' f)"; git push origin main`).includes('git push origin main'));
+  assert.ok(programs('echo "$(echo "1 << 2")"; rm -rf /tmp/x').includes('rm -rf /tmp/x'));
+  for (const line of ["echo $(case a in a) pkill -f X;; esac)", "x=$(echo ')'; pkill -f X)", "x=$(cat <<<')'; pkill -f X)", 'x=$(cat <<-EOF\n\t)\n\tEOF\npkill -f X)'])
+    assert.ok(programs(line).includes('pkill -f X'), line);
+});
+
+// Review 7: a word case is a case statement only as a command word with an in after it; else the substitution
+// never closed and the commands after it were read at depth 1, so rm-trash, delete-match and secret-scan missed them.
+test('a word case inside a substitution is a word, and the command after it stays at depth 0', () => {
+  const at = (line, prog) => shellWords(line).findLast((c) => c.w[0]?.t === prog)?.depth;
+  for (const [line, prog] of [
+    ['n=$(grep -c case f) ; rm -rf build', 'rm'],
+    ['echo $(git log --grep case -1) && git push --force', 'git'],
+    ['echo "n: $(grep -c case f)"; git push origin main', 'git'],
+    ['x=$(case=1; echo) ; rm -rf build', 'rm'],
+    ['x=$(grep esac f); rm -rf build', 'rm'],
+    ['x=$(case a in a) echo hi;; esac); rm -rf build', 'rm'],
+    ['x=$(if true; then case $a in (b) :;; esac; fi); rm -rf build', 'rm'],
+  ])
+    assert.equal(at(line, prog), 0, line);
+});
+
+test('a ) in a comment, after a backslash or in a nested quoted substitution does not end a $( )', () => {
+  const at = (line, prog) => shellWords(line).findLast((c) => c.w[0]?.t === prog)?.depth;
+  for (const line of [
+    'x=$(echo a # )\n) ; rm -rf build',
+    'x=$(echo \)) ; rm -rf build',
+    'x=$(echo "$(echo a)" b) ; rm -rf build',
+    'x=$(echo "a $(echo ")") b") ; rm -rf build',
+  ])
+    assert.equal(at(line, 'rm'), 0, line);
+  // <( and >( inside double quotes are text, not a process substitution.
+  assert.deepEqual(shellWords('echo "<(rm -rf x)" ">(rm -rf y)"').map((c) => c.w[0]?.t), ['echo']);
+});

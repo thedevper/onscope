@@ -12,7 +12,7 @@
 //          on (env A=$X), src: its source text, quotes kept }
 //   out    the words its output redirects write to (> >> >| &> &>> n>), not n>&m duplicates
 //   piped  its input comes from a pipe (| or |&); here: from a here-document or here-string
-//   body   its here-document text; raw, start, end: its source text and span in the line
+//   body   its here-document text (hereQuoted: every delimiter was quoted, so it runs no $(…)); raw, start, end: its source text and span in the line
 //   depth  how many ( ) groups or command substitutions hold it (0 at top level)
 // Command substitutions $( ) ` ` <( ) >( ) come out as commands of their own, before the command
 // that holds them. ANSI-C quotes $'…' are decoded (\xHH, \NNN, \uHHHH, \n …), so they are not
@@ -231,6 +231,90 @@ export function boundNames(w, isBuilt) {
 // The names a word expands ($x, ${x}, ${a[0]}, ${x:-y}), for the scans that follow a name run as a program.
 export const usedNames = (x) => [...(x.src ?? x.t).matchAll(/\$(?:\{([A-Za-z_]\w*)[^}]*\}|([A-Za-z_]\w*))/g)].map((m) => m[1] ?? m[2])
 
+// A here-document's delimiter word from i (after << or <<-), read as the shell reads it: quotes and backslashes
+// dropped, and any of them makes its text literal (quoted: no $(…) runs in it). end: the index after the word.
+function delimiter(line, i) {
+  while (/[ \t]/.test(line[i] ?? '')) i++;
+  let word = '';
+  let quoted = false;
+  for (; i < line.length && !/[\s;&|<>()]/.test(line[i]); i++) {
+    const ch = line[i];
+    if (ch === '\\') {
+      quoted = true;
+      word += line[++i] ?? '';
+    } else if (ch === "'" || ch === '"') {
+      quoted = true;
+      const e = line.indexOf(ch, i + 1);
+      word += line.slice(i + 1, e < 0 ? line.length : e);
+      i = e < 0 ? line.length : e;
+    } else word += ch;
+  }
+  return { word, quoted, end: i };
+}
+// The index of the newline that ends here-document h's delimiter line, its text starting after the newline at k (or
+// the line's end when no such line comes).
+function docEnd(line, k, h) {
+  for (let j = k + 1; ; ) {
+    const e = line.indexOf('\n', j);
+    const text = line.slice(j, e < 0 ? line.length : e);
+    if ((h.strip ? text.replace(/^\t+/, '') : text) === h.word || e < 0) return e < 0 ? line.length : e;
+    j = e + 1;
+  }
+}
+
+// The index of the ) or ` that closes a substitution whose text starts at i (or the line's end), read as the shell
+// reads it: quotes, escapes, comments, nested substitutions, $(( )) and case patterns end nothing, and here-document
+// text is skipped (a << in quotes or in $(( )) opens none).
+export function subEnd(line, i, close) {
+  const docs = [];
+  let d = 0;
+  let cases = 0;
+  const s0 = i;
+  const starts = (j) => j === 0 || /[\s;&|()`]/.test(line[j - 1]);
+  const word = (j, w) => starts(j) && line.startsWith(w, j) && !/[\w=-]/.test(line[j + w.length] ?? '');
+  // A command word: first in the substitution, or after ; & | ( a newline or a keyword that starts a command.
+  const command = (j) => {
+    const back = line.slice(s0, j).replace(/[ \t]+$/, '');
+    return !back || /[;&|(\n]$/.test(back) || /(^|[\s;&|(])(do|then|else|elif|if|while|until|\{|!)$/.test(back);
+  };
+  // case starts a statement only as a command word with an in after its subject (grep -c case f is a word).
+  const isCase = (j) => word(j, 'case') && command(j) && /^case[ \t]+(?:"[^"]*"|'[^']*'|[^\s;&|()])+[ \t\n]+in(?=[\s;]|$)/.test(line.slice(j));
+  for (; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === close && (close === '`' || (d === 0 && !cases))) return i;
+    if (ch === '\\') i++;
+    else if (ch === "'") i = line.indexOf("'", i + 1) < 0 ? line.length : line.indexOf("'", i + 1);
+    else if (ch === '"') {
+      for (i++; i < line.length && line[i] !== '"'; i++) {
+        if (line[i] === '\\') i++;
+        else if (line.startsWith('$((', i)) i = math(line, i);
+        else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
+        else if (line[i] === '`' && close !== '`') i = subEnd(line, i + 1, '`');
+      }
+    } else if (line.startsWith('$((', i)) i = math(line, i);
+    else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
+    else if (ch === '`') i = subEnd(line, i + 1, '`');
+    else if (ch === '#' && starts(i)) while (i + 1 < line.length && line[i + 1] !== '\n') i++;
+    else if (ch === '(') d++;
+    else if (ch === ')') d ? d-- : 0; // a case pattern's ), with no ( before it
+    else if (isCase(i)) cases++;
+    else if (cases && word(i, 'esac') && command(i)) cases--;
+    else if (line.startsWith('<<', i)) {
+      // <<< has no delimiter word (delimiter stops at <), so a here-string adds no document.
+      const strip = line[i + 2] === '-';
+      const h = delimiter(line, i + 2 + strip);
+      if (h.word) docs.push({ ...h, strip });
+      i = h.end - 1;
+    } else if (ch === '\n' && docs.length) for (const h of docs.splice(0)) i = docEnd(line, i, h);
+  }
+  return line.length;
+}
+// The index of the last ) of a $(( )) at i, as the main loop reads it.
+const math = (line, i) => {
+  const j = line.indexOf('))', i + 3);
+  return j < 0 ? line.length : j + 1;
+};
+
 export function shellWords(line, depth = 0, offset = 0) {
   const out = [];
   let cur;
@@ -305,13 +389,9 @@ export function shellWords(line, depth = 0, offset = 0) {
       at().dyn = true;
       at().t += line.slice(k, j < 0 ? line.length : j + 2);
       k = j < 0 ? line.length : j + 1;
-    } else if (c === '`' || ((c === '$' || c === '<' || c === '>') && line[k + 1] === '(')) {
+    } else if (c === '`' || ((c === '$' || (!q && (c === '<' || c === '>'))) && line[k + 1] === '(')) {
       const from = k + (c === '`' ? 1 : 2);
-      let j = from;
-      for (let d = 0; j < line.length; j++) {
-        if (c === '`' ? line[j] === '`' : line[j] === ')' && d-- === 0) break;
-        if (line[j] === '(') d++;
-      }
+      const j = subEnd(line, from, c === '`' ? '`' : ')');
       out.push(...shellWords(line.slice(from, j), depth + group + 1, offset + from));
       mark(true);
       at().dyn = true;
@@ -366,11 +446,11 @@ export function shellWords(line, depth = 0, offset = 0) {
       k += string || strip ? 2 : 1;
       if (string) next = 'here';
       else {
-        while (/[ \t]/.test(line[k + 1] ?? '')) k++;
-        const m = /^(['"]?)([^\s;&|<>()'"]+)\1/.exec(line.slice(k + 1));
-        if (m) {
-          heredocs.push({ word: m[2], strip, cmd: cur });
-          k += m[0].length;
+        const h = delimiter(line, k + 1);
+        if (h.word) {
+          heredocs.push({ word: h.word, strip, cmd: cur });
+          cur.hereQuoted = h.quoted && cur.hereQuoted !== false; // 'EOF', "E"OF or \EOF: the text runs no $(…)
+          k = h.end - 1;
         }
       }
     } else if (c === '>' || c === '<' || (c === '&' && line[k + 1] === '>')) {

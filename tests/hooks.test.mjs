@@ -30,7 +30,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 12 planned entries', () => {
+test('hooks.json holds the 13 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -38,6 +38,7 @@ test('hooks.json holds the 12 planned entries', () => {
       'PostToolUse:scripts/journal.mjs',
       'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
+      'PreToolUse:scripts/kill-guard.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
       'SessionEnd:scripts/journal.mjs',
       'SessionStart:scripts/session-start.mjs',
@@ -54,8 +55,9 @@ test('hooks.json holds the 12 planned entries', () => {
   }
 });
 
-// Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master).
-const SH_GATED = ['scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
+// Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master),
+// the kill guard (node starts only for a line naming pkill or killall, #805).
+const SH_GATED = ['scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
 
 // Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
 // (ONSCOPE_MASTER set), so every other session's prompt pays no node start.
@@ -123,7 +125,7 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
 // loading, a timeout, a command that cannot start) no longer refuses a Code Mode script's tool call, as outside
 // Code Mode; only "onFailure": "block" makes the error refuse (hooks docs: "block" does what exit 2 does).
 // The guards that refuse a tool call: every sync PreToolUse hook is one, so a new one without block fails here.
-const REFUSING = ['scripts/secret-scan.mjs'];
+const REFUSING = ['scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
 const refusing = (h) => h.event === 'PreToolUse' && !h.async;
 
 test('every refusing guard fails closed, and only those', () => {
@@ -146,7 +148,7 @@ test('a guard that crashes while it loads still refuses the call (#519)', () => 
   for (const file of REFUSING) {
     const h = handlers.find((x) => script(x) === file);
     // The crash comes before the input is read, so one command stands for all.
-    const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', tool_name: 'Bash', tool_input: { command: 'git push' } });
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', tool_name: 'Bash', tool_input: { command: 'git push; pkill -f x' } }); // past both sh gates
     const res = spawnSync(h.command, argv(h), { env: { PATH: process.env.PATH, HOME: tempDir(), NODE_OPTIONS: `--import=${crash}` }, input, encoding: 'utf8', timeout: h.timeout * 1000 });
     assert.notEqual(res.status, 0, `${file}: the crash must surface as a failure`);
     assert.notEqual(res.status, 2, `${file}: exit 2 would refuse even without onFailure, so this would not test it`);

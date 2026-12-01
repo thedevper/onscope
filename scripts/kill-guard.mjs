@@ -1,0 +1,431 @@
+#!/usr/bin/env node
+// PreToolUse guard on Bash (#805): a pkill or killall by pattern that would reach a claude process, or any process
+// outside this session's own process tree, is refused in every permission mode. A worker's sub-agent once ran
+// pkill -f 'go test|…|User|…' to stop its own test run; User matched every /Users/… command line and every Claude
+// Code session on the machine went down, the master too.
+//
+// How: the line is read with shell-words (wrappers, sh -c, eval, here-documents); each pkill is run again as pgrep with
+// the same words, each killall as killall -s (macOS: a dry run) or, elsewhere, an exact process-name match. The session's
+// tree is everything whose nearest claude ancestor is the guard's own (a child session's processes are not this one's).
+// A form whose targets cannot be read is refused: a $ word, a substitution, a glob, ~ or a brace, a pgrep error, pkill
+// in the words of a program that may run them (trap, a function, find -exec), and, on a line that names the word, any
+// program fed a pipe (every command of a group or compound after the pipe too), a here-document, a < redirect or a
+// process substitution that is not a known-safe reader (cat, grep, sort, find without -exec, sed without e, awk without
+// system or getline, …), xargs running anything but a plain program, and a leading assignment that names the word
+// (PAGER='pkill …' man ls).
+// Threat model: a session's own careless pkill or killall by pattern, written in one Bash call. It is not a sandbox.
+// Not covered: kill <pid> (kill $(pgrep …) included), a kill inside a script file or another language, a script written
+// and run on the same line (cat > s.sh <<EOF … EOF; sh s.sh) or across two calls, an alias or a function defined in an
+// earlier call, a variable or config file set in an earlier call (export PAGER=…, git config core.pager …), Linux pkill
+// and killall, which no test runs here, and a deliberate bypass: $'pk\x69ll', pk$(true)ill, pk\<newline>ill,
+// <<"E\"OF" and <<'' delimiters, bash <<< ''$(…), awk -f<file> attached, bash --rcfile x -c ….
+// A job started with & in an earlier Bash call is reparented to init once that call's shell exits, so a pkill of it by
+// pattern is refused: kill its PID.
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { basename } from 'node:path';
+import { readStdin } from './lib/io.mjs';
+import { real } from './lib/paths.mjs';
+import { KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
+
+// Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
+// on its case-blind disk.
+const mentions = (s = '') => /pkill|killall/i.test(s.replace(/[\\'"]/g, ''));
+const isClaude = (comm) => /(^|\/)claude( |$)/i.test(comm) || /\/claude\/versions\//.test(comm);
+
+// Every process: pid -> { ppid, comm }. ps -A -o works on macOS and Linux (procps).
+export function processTable() {
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`ps failed: ${r.error?.message ?? r.stderr}`);
+  const t = new Map();
+  for (const l of r.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l);
+    if (m) t.set(+m[1], { ppid: +m[2], comm: m[3].trim() });
+  }
+  return t;
+}
+
+// The ancestors of pid, nearest first, up to init.
+function* ancestors(t, pid) {
+  for (let p = t.get(pid)?.ppid, n = 0; p > 1 && n < 200; p = t.get(p)?.ppid, n++) yield p;
+}
+
+// The nearest claude process above pid, or 0.
+export function sessionRoot(t, pid) {
+  for (const p of ancestors(t, pid)) if (isClaude(t.get(p)?.comm ?? '')) return p;
+  return 0;
+}
+
+// Why pid must not be killed from a session rooted at root, or '' when it is the session's own.
+// A child session's processes are its own, not this one's: pid's nearest claude ancestor must be root itself.
+export function outside(t, pid, root) {
+  const p = t.get(pid);
+  if (!p) return ''; // gone since the match
+  if (isClaude(p.comm)) return `${pid} is a claude process (${p.comm})`;
+  if (root && sessionRoot(t, pid) === root) return '';
+  return `${pid} (${p.comm}) is outside this session's process tree`;
+}
+
+const unreadable = (what) => ({ unreadable: what });
+// Programs that only read their words, so a pkill among them is text (git commit -m '… pkill …'), in the forms known
+// to run nothing (safe below). Not awk or sed (system(), sed's e), not less (LESSOPEN, +!).
+// cd, test, stat and the like take names.
+const INERT = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'git', 'gh', 'cat', 'head', 'tail', 'wc', 'ls', 'man', 'which', 'type', 'pgrep', 'cd', 'test', '[', 'stat', 'file', 'basename', 'dirname']);
+// git's global options before the subcommand that take the next word as their value.
+const GIT_VALUE = /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--super-prefix)$/;
+// git subcommands that run no command of the line's own but through the options below.
+const GIT_SAFE = new Set(['add', 'blame', 'branch', 'cat-file', 'checkout', 'cherry', 'cherry-pick', 'commit', 'describe', 'diff', 'diff-tree', 'fetch', 'for-each-ref', 'grep', 'log', 'ls-files', 'ls-remote', 'ls-tree', 'merge', 'merge-base', 'mv', 'name-rev', 'notes', 'pull', 'push', 'range-diff', 'rebase', 'reflog', 'remote', 'reset', 'restore', 'rev-list', 'rev-parse', 'rm', 'shortlog', 'show', 'show-ref', 'stash', 'status', 'switch', 'tag', 'worktree']);
+// The options of those that run a program: long names (git takes any unique start of one, --rec), and short letters in a
+// bundle before a letter that takes a value (rebase -ix, grep -nOpkill; a bare -O opens the configured pager).
+const GIT_RUN_LONG = ['exec', 'extcmd', 'receive-pack', 'upload-pack', 'open-files-in-pager'];
+const GIT_RUN_SHORT = { rebase: /^-[^-sXC]*x/, grep: /^-[^-efABCm]*O./ };
+function gitSafe(a) {
+  let i = 0;
+  for (; i < a.length && a[i].startsWith('-'); i++) {
+    const v = /^-c./.test(a[i]) ? a[i].slice(2) : a[i] === '-c' ? a[i + 1] ?? '' : null;
+    if (v != null && mentions(v)) return false; // -c alias.x='!pkill …', core.pager=…
+    if (GIT_VALUE.test(a[i])) i++;
+  }
+  const [sub, ...rest] = a.slice(i);
+  const long = (x) => /^--[^=]/.test(x) && GIT_RUN_LONG.some((n) => n.startsWith(x.slice(2).split('=')[0]));
+  return GIT_SAFE.has(sub) && !rest.some((x) => long(x) || GIT_RUN_SHORT[sub]?.test(x));
+}
+// Known-safe forms: git by subcommand, rg without --pre or --hostname-bin, man with only -k -f -a -w, gh but alias and
+// extension (both run a command).
+const safe = {
+  git: gitSafe,
+  rg: (a) => !a.some((x) => /^--(pre|hostname-bin)(=|$)/.test(x)),
+  man: (a) => a.every((x) => !x.startsWith('-') || /^-[kfaw]+$/.test(x)),
+  gh: (a) => !/^(alias|extension|ext)$/.test(a[0] ?? ''),
+};
+const inert = (name, w) => INERT.has(name) && (safe[name]?.(w.slice(1).map((x) => x.t)) ?? true);
+// Programs that read their input as data, never as a command, and take their words as names or text: any other one fed
+// a pipe, a here-document, a < redirect or a process substitution on a line that names the word may run what it reads
+// (at, su, sudo -s, parallel, …). read is the shell's own (while read x).
+const READERS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 'tee', 'cut', 'tr', 'uniq', 'jq', 'column', 'nl', 'diff', 'comm', 'cp', 'mv', 'rm', 'trash', 'touch', 'mkdir', 'read']);
+// sort runs --compress-program (any start of the name); find runs -exec, -execdir, -ok, -okdir (and -delete deletes).
+const FORMS = {
+  sort: (a) => !a.some((x) => /^--[^=]/.test(x) && 'compress-program'.startsWith(x.slice(2).split('=')[0])),
+  find: (a) => !a.some((x) => /^-(exec|execdir|ok|okdir|delete)$/.test(x)),
+};
+// A sed script read as sed reads it: true when s///e (any delimiter) runs its replacement, false when it runs nothing,
+// null when this reader cannot follow it (the e command among those: sedReads refuses a null script holding an e).
+export function sedRuns(s) {
+  let i = 0;
+  const upTo = (re) => {
+    while (i < s.length && !re.test(s[i])) i += s[i] === '\\' ? 2 : 1;
+  };
+  // The text up to an unescaped dl (a regex, s's replacement), i then after it; false at the end.
+  const part = (dl) => {
+    upTo({ test: (c) => c === dl });
+    return i++ < s.length;
+  };
+  const regex = () => {
+    const dl = s[i++];
+    return !!dl && !/[\n\\]/.test(dl) && part(dl);
+  };
+  const addr = () => {
+    if (/\d/.test(s[i])) while (/[\d~]/.test(s[i] ?? '')) i++;
+    else if (s[i] === '$') i++;
+    else if (s[i] === '/' || s[i] === '\\') {
+      if (s[i] === '\\') i++;
+      if (!regex()) return false;
+      while (/[IM]/.test(s[i] ?? '')) i++;
+    } else return null;
+    return true;
+  };
+  for (;;) {
+    while (/[\s;]/.test(s[i] ?? '')) i++;
+    if (i >= s.length) return false;
+    const a = addr();
+    if (a === false) return null;
+    if (a && s[i] === ',') {
+      i++;
+      if (/[+~]/.test(s[i] ?? '')) for (i++; /\d/.test(s[i] ?? ''); ) i++;
+      else if (!addr()) return null;
+    }
+    while (/[ \t!]/.test(s[i] ?? '')) i++;
+    const cmd = s[i++] ?? '';
+    if (cmd === 's' || cmd === 'y') {
+      if (!regex()) return null;
+      i--; // the delimiter that ended the first part starts the second
+      if (!regex()) return null;
+      if (cmd === 's') {
+        for (; /[gpiImMe\d]/.test(s[i] ?? ''); i++) if (s[i] === 'e') return true;
+        if (s[i] === 'w') upTo(/\n/);
+      }
+    } else if ('aicrRwW#'.includes(cmd)) upTo(/\n/); // text, a file name or a comment, to the line's end
+    else if ('btT:v'.includes(cmd)) upTo(/[;\n]/); // a label
+    else if ('qQlL'.includes(cmd)) while (/[\s\d]/.test(s[i] ?? '') && s[i] !== '\n') i++;
+    else if (cmd === '{') continue; // a block's first command may follow at once
+    else if (!'}=dDgGhHnNpPxzF'.includes(cmd) || !cmd) return null;
+    while (/[ \t]/.test(s[i] ?? '')) i++;
+    if (i < s.length && !/[;\n}#]/.test(s[i])) return null;
+  }
+}
+// sed's words: the scripts of -e and --expression, else its first other word; -f reads a script it cannot see. macOS
+// sed -i takes the next word as its suffix. A script this reader cannot follow runs nothing unless it holds an e (sed
+// refuses a script it cannot parse before it runs any).
+function sedReads(a, platform = process.platform) {
+  const scripts = [];
+  let first;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    if (x === '--') {
+      first ??= a[i + 1];
+      break;
+    }
+    const l = /^--([^=]+)(=?)/.exec(x);
+    if (l) {
+      const has = (n) => n.startsWith(l[1]);
+      if (has('file')) return false;
+      if (has('expression')) scripts.push(l[2] ? x.slice(x.indexOf('=') + 1) : a[++i] ?? '');
+      else if (has('line-length') && !l[2]) i++;
+    } else if (/^-./.test(x)) {
+      for (let j = 1; j < x.length; j++) {
+        const f = x[j];
+        const rest = x.slice(j + 1);
+        if (f === 'e' || f === 'l') {
+          const v = rest || a[++i] || '';
+          if (f === 'e') scripts.push(v);
+          break;
+        }
+        if (f === 'i') {
+          if (!rest && platform === 'darwin') i++;
+          break;
+        }
+        if (!'EnrsuzaI'.includes(f)) return false;
+      }
+    } else first ??= x;
+  }
+  if (!scripts.length && first != null) scripts.push(first);
+  return scripts.every((x) => {
+    const r = sedRuns(x);
+    return r === false || (r === null && !/e/.test(x));
+  });
+}
+const reads = (name, w) => {
+  const a = w.slice(1).map((x) => x.t);
+  if (name === 'sed') return sedReads(a);
+  if (/^[gmn]?awk$/.test(name)) return !a.some((x) => x === '-f' || /system|getline|\|/.test(x));
+  if (FORMS[name]) return FORMS[name](a);
+  return READERS.has(name) || inert(name, w);
+};
+// A test run, whose words are file paths and name filters (node --test tests/pkill.test.mjs, npm test -- pkill, npx jest
+// pkill, pytest -k killall, go test -run Pkill): not node -e or --print, not npx -c, not go test -exec or -toolexec.
+const RUNNERS = /^(jest|vitest|mocha|ava|playwright)$/;
+function testRun(name, a) {
+  const pos = a.filter((x) => !x.startsWith('-'));
+  if (name === 'node') return a.includes('--test') && !a.some((x) => /^(-[ep]+|--(eval|print)(=.*)?)$/.test(x));
+  if (/^(npm|pnpm|yarn|bun)$/.test(name)) return /^(test|t|tst)$/.test(pos[0] ?? '') || (/^(run|run-script)$/.test(pos[0] ?? '') && /^test/.test(pos[1] ?? ''));
+  if (name === 'npx' || name === 'bunx') {
+    for (let i = 0; i < a.length; i++) {
+      if (/^(-c|--call)(=|$)/.test(a[i])) return false;
+      if (/^(-p|--package)$/.test(a[i])) i++;
+      else if (!a[i].startsWith('-')) return RUNNERS.test(a[i]);
+    }
+    return false;
+  }
+  if (RUNNERS.test(name) || name === 'pytest') return true;
+  if (/^python3?$/.test(name)) return a[0] === '-m' && a[1] === 'pytest';
+  if (name === 'go') return pos[0] === 'test' && !a.some((x) => /^--?(exec|toolexec)(=|$)/.test(x));
+  return false;
+}
+// The command's words as written (quotes and substitutions included, comments not); a test run's are text.
+function says(c, name) {
+  if (testRun(name, c.w.slice(c.w.findIndex((x) => basename(x.t).toLowerCase() === name) + 1).map((x) => x.t))) return false;
+  return [...c.w, ...c.out].map((x) => x.src ?? x.t).some((x) => mentions(x));
+}
+// What xargs may run with words from its input: programs that take them as names or text, never as a command.
+const XARGS_SAFE = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'echo', 'printf', 'cp', 'mv', 'rm', 'trash', 'stat', 'file', 'touch', 'du', 'mkdir', 'basename', 'dirname']);
+function xargsSafe(w) {
+  const a = w.slice(1);
+  while (a[0]?.t.startsWith('-')) if (!wrapperFlag('xargs', a.shift(), a)) return false;
+  if (!a.length) return true; // echo
+  const r = skipWrapper(a, () => true);
+  const p = r.w?.[0];
+  return !!p && XARGS_SAFE.has(basename(p.t)); // an uncertain wrapper gives no word, a $ word is no name in the set
+}
+const isShell = (name) => /^(eval|source|\.)$/.test(name) || SHELLS.test(name);
+// A wrapper or shell named by its path (/usr/bin/env, /usr/bin/sudo) is that program; only a word in program place.
+const byName = (x) => (x && !x.dyn && x.t.includes('/') && Object.hasOwn(WRAPPERS, basename(x.t)) ? { ...x, t: basename(x.t) } : x);
+// A word the shell expands where pgrep would read it as it is: ~ and zsh's =cmd at its start, or a { } brace.
+const expands = (x) => x.dyn || x.sub || x.glob || x.br || /^[~=]/.test(x.src ?? x.t);
+// The compound commands a pipeline stage may be ({ }, if, while, until, for, select, case), by their first words.
+const OPENS = /^(\{|if|while|until|for|select|case)$/;
+const CLOSES = /^(\}|fi|done|esac)$/;
+const opens = (w) => {
+  let n = 0;
+  for (const x of w) {
+    if (x.dyn || !(OPENS.test(x.t) || CLOSES.test(x.t) || KEYWORDS.test(x.t) || /^\(+$/.test(x.t))) break;
+    n += OPENS.test(x.t) ? 1 : CLOSES.test(x.t) ? -1 : 0;
+  }
+  return n;
+};
+
+// The pkill and killall commands of a line, as { prog, args } with literal args, or { unreadable } for a form whose
+// targets the guard cannot read. named: the whole line names pkill or killall.
+export function killCommands(line, named = mentions(line)) {
+  const out = [];
+  let groupEnd = -1; // where a ( ) group fed a pipe, or a >(…), closes: every command in it reads that input
+  let stage = 0; // the compounds still open in a pipeline stage fed a pipe (| { a; sh; }, | while …; do sh; done)
+  for (const c of shellWords(line)) {
+    const raw = c.raw ?? '';
+    const before = line.slice(0, c.start);
+    // Input the guard does not read: a pipe (into a group or compound too), a >(…) it sits in, a < redirect or <(…),
+    // or a here-string made by a substitution. The outermost ( the pipe opens holds every command up to its own ).
+    const opened = /(?:^|[^|])\|&?[\s({]*$|>\([\s({]*$/.exec(before);
+    const paren = opened ? before.indexOf('(', opened.index) : -1;
+    if (paren >= 0) groupEnd = Math.max(groupEnd, subEnd(line, paren + 1, ')'));
+    const piped = stage > 0 || !!opened || c.start < groupEnd;
+    stage = piped ? Math.max(0, stage + opens(c.w)) : 0;
+    const unread = piped || /<(?!<)/.test(raw.replace(/<<<?-?\s*\S+/g, '')) || /<<<[^'\n]*(\$\(|`)/.test(raw);
+    const fed = unread || c.here;
+    let set = false; // a leading assignment or env word names the word (PAGER='pkill …' man ls)
+    const onSet = (x) => ((set ||= mentions(x.t)), true);
+    let r = skipWrapper(c.w, onSet);
+    while (!r.uncertain && r.w?.length && byName(r.w[0]) !== r.w[0]) r = skipWrapper([byName(r.w[0]), ...r.w.slice(1)], onSet);
+    const w = r.w;
+    if (r.uncertain) {
+      if (mentions(raw) || (fed && named)) out.push(unreadable(raw));
+      continue;
+    }
+    // A here-document with an unquoted delimiter runs $(…) and `…` in its text, whatever program reads it.
+    if ((c.body && !c.hereQuoted && /\$\(|`/.test(c.body) && mentions(c.body)) || (set && w.length)) {
+      out.push(unreadable(raw));
+      continue;
+    }
+    if (!w.length) {
+      // sudo -s, sudo -i: the wrapper's own shell reads a here-document, a pipe or a < redirect (a bare } or done does not).
+      if (fed && named && c.w.some((x) => x.dyn || Object.hasOwn(WRAPPERS, basename(x.t)))) out.push(unreadable(raw));
+      continue;
+    }
+    const p = w[0];
+    if (p.dyn || p.sub) {
+      out.push(unreadable(raw)); // a program named at run time may be pkill
+      continue;
+    }
+    const name = basename(p.t).toLowerCase();
+    // A loop's or case's words are text, its commands come after; a closing word runs nothing; break and continue neither.
+    if (/^(for|select|case|break|continue)$/.test(name) || CLOSES.test(name)) continue;
+    if (name === 'pkill' || name === 'killall') {
+      out.push(w.slice(1).some(expands) ? unreadable(raw) : { prog: name, args: w.slice(1).map((x) => x.t) });
+    } else if (isShell(name)) {
+      // sh -c '…', eval …, its here-document or here-string: each is read; a pipe or < input is not.
+      const body = name === 'eval' ? { t: w.slice(1).map((x) => x.t).join(' '), dyn: w.slice(1).some((x) => x.dyn || x.sub) } : SHELLS.test(name) ? shellBody(w) : undefined;
+      if (body?.dyn || body?.sub || (unread && named)) out.push(unreadable(raw));
+      else {
+        if (body) out.push(...killCommands(body.t, named));
+        if (c.body) out.push(...killCommands(c.body, named));
+      }
+    } else if (name === 'xargs') {
+      if (named && !xargsSafe(w)) out.push(unreadable(raw)); // xargs pkill, xargs sh -c, xargs -I{} {}
+    }
+    // Any other program fed input on such a line, or naming the word, may run it (trap, a function, find -exec, coproc,
+    // su -c, at); a plain reader does not.
+    else if (!reads(name, w) && ((fed && named) || says(c, name))) out.push(unreadable(raw));
+  }
+  return out;
+}
+
+// A signal word as pkill reads it first, in any case: -9, -KILL, -sigterm, -io. A signal name made of pgrep's own flag
+// letters (-io is SIGIO, not -i -o) must go, or pgrep would list fewer processes than pkill signals.
+const SIGNAL = /^-(\d+|(sig)?(hup|int|quit|ill|trap|abrt|iot|emt|fpe|kill|bus|segv|sys|pipe|alrm|term|urg|stop|tstp|cont|chld|cld|ttin|ttou|io|poll|xcpu|xfsz|vtalrm|prof|winch|info|pwr|stkflt|usr1|usr2|rtmin(\+\d+)?|rtmax(-\d+)?))$/i;
+// pkill's words as pgrep's: the signal word left out (macOS -9 / -KILL first, Linux --signal X). An unknown -WORD stays,
+// so pgrep refuses it and the guard with it.
+// Linux pkill takes its signal word anywhere, macOS only first.
+// -n and -o (newest, oldest) leave out too, so every match is checked: pkill picks its one when it runs, and the guard's
+// own pgrep would pick among other processes. Linux -c (count) leaves out, or pgrep would print a count, not PIDs.
+export function pgrepArgs(args, platform = process.platform) {
+  const a = [...args];
+  const i = platform === 'darwin' ? (SIGNAL.test(a[0] ?? '') ? 0 : -1) : a.findIndex((x) => SIGNAL.test(x));
+  if (i >= 0) a.splice(i, 1);
+  // -n, -o (newest, oldest; Linux -c, count) narrow or change what pkill reaches, so pgrep lists without them, in any
+  // bundle up to the first letter that takes a value (-nU root, -ou user, -nP 1); that letter's value is kept as is.
+  const drop = platform === 'darwin' ? 'no' : 'noc';
+  const takes = 'dFgGJMNPrstuU';
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === '--') break;
+    if (a[i] === '--signal') a.splice(i--, 2);
+    else if (/^--(signal=|newest$|oldest$)/.test(a[i]) || (platform !== 'darwin' && a[i] === '--count')) a.splice(i--, 1);
+    else if (/^-[^-]/.test(a[i])) {
+      let kept = '-';
+      let j = 1;
+      for (; j < a[i].length && !takes.includes(a[i][j]); j++) if (!drop.includes(a[i][j])) kept += a[i][j];
+      const next = j === a[i].length - 1; // the value letter ends the word: its value is the next word
+      kept += a[i].slice(j);
+      if (kept === '-') a.splice(i--, 1);
+      else {
+        a[i] = kept;
+        if (next) i++;
+      }
+    }
+  }
+  return a;
+}
+
+const failure = (r) => (r.error?.message ?? r.stderr ?? '').trim() || `exit ${r.status}`;
+
+// The PIDs a kill command would reach, or { error }.
+function targets(k) {
+  if (k.prog === 'pkill') {
+    const r = spawnSync('pgrep', pgrepArgs(k.args), { encoding: 'utf8' });
+    if (r.status === 1) return [];
+    const pids = (r.stdout ?? '').split('\n').map((l) => /^\s*(\d+)/.exec(l)?.[1]).filter(Boolean).map(Number);
+    if (r.status !== 0 || !pids.length) return { error: `pgrep could not list what it matches (${failure(r)})` };
+    return pids;
+  }
+  if (process.platform === 'darwin') {
+    const r = spawnSync('killall', ['-s', ...k.args], { encoding: 'utf8' });
+    const pids = [...(r.stdout ?? '').matchAll(/^kill -\S+ (\d+)$/gm)].map((m) => +m[1]);
+    if (r.status === 1 && !pids.length && /no matching processes/i.test(r.stderr ?? '')) return [];
+    if (r.status !== 0 || !pids.length) return { error: `killall -s could not list what it matches (${failure(r)})` };
+    return pids;
+  }
+  // Linux killall: signal and quiet flags only, then exact names (the kernel keeps 15 characters of a name).
+  const names = [];
+  for (let i = 0; i < k.args.length; i++) {
+    const x = k.args[i];
+    if (x === '-s' || x === '--signal') i++;
+    else if (SIGNAL.test(x) || /^-[qvw]+$/.test(x) || x.startsWith('--signal=')) continue;
+    else if (x.startsWith('-')) return { error: `killall option ${x} is not read by this guard` };
+    else if (x.includes('/')) return { error: `killall by path (${x}) is not read by this guard` };
+    else names.push(x.slice(0, 15));
+  }
+  return [...processTable()].filter(([, p]) => names.includes(basename(p.comm).slice(0, 15))).map(([pid]) => pid);
+}
+
+const UNREAD = 'cannot tell which processes this reaches';
+
+export function check(command) {
+  if (!mentions(command)) return '';
+  const kills = killCommands(command);
+  const unread = kills.find((k) => k.unreadable);
+  if (unread) return `${UNREAD}: ${unread.unreadable.trim().slice(0, 200)}`;
+  if (!kills.length) return '';
+  const found = kills.map((k) => ({ k, pids: targets(k) }));
+  const bad = found.find((f) => f.pids.error);
+  if (bad) return `${bad.k.prog} ${bad.k.args.join(' ')}: ${bad.pids.error}`;
+  // One table, read after every match, so a process started meanwhile is in it, not taken for gone.
+  const t = processTable();
+  const root = sessionRoot(t, process.pid);
+  for (const { k, pids } of found) {
+    // The claude processes first: they are what the guard is for.
+    const why = pids.map((pid) => outside(t, pid, root)).filter(Boolean).sort((a, b) => /claude process/.test(b) - /claude process/.test(a));
+    if (why.length) return `${k.prog} ${k.args.join(' ')} would reach ${why.slice(0, 3).join('; ')}${why.length > 3 ? ` and ${why.length - 3} more` : ''}`;
+  }
+  return '';
+}
+
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  const command = (await readStdin({ strict: true }))?.tool_input?.command; // input it cannot read refuses (onFailure block)
+  if (typeof command !== 'string') process.exit(0);
+  const why = check(command);
+  if (why) {
+    const fix = why.startsWith(UNREAD)
+      ? 'This line names pkill or killall in a form the guard cannot read. If it kills nothing, write it without the word (a path glob such as pk?ill.log, or a variable); if it kills, record the PID of what you start ($!) and kill <pid>.'
+      : 'Record the PID of what you start ($!) and kill <pid>.';
+    const reason = `onscope: kill only the PIDs you started. ${why}. ${fix}`;
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }));
+  }
+}

@@ -86,6 +86,16 @@ test('&&, || and ; chains: each plain rm is rewritten, the rest runs as written'
   assert.equal(rm('rm missing || echo kept-going').stdout.trim(), 'kept-going');
 });
 
+// Review 7 of #809: a word case inside $( ) is no case statement, so the rm after the substitution is still read.
+test('an rm after a substitution holding the word case is moved to the Trash', () => {
+  const { work, rm, inTrash } = place({ 'f': 'case\n', 'build/a.txt': 'a' });
+  const res = rm('n=$(grep -c case f) ; rm -rf build; echo "$n"');
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.trim(), '1');
+  assert.ok(inTrash('build'));
+  assert.equal(existsSync(join(work, 'build')), false);
+});
+
 // Code review of the 2026-11-26 trim: an rm after then, do, { or ! was deleted for good once the refusal went.
 test('an rm after a shell keyword is moved to the Trash; the keyword stays', () => {
   const { work, rm, inTrash } = place({ docs: null, 'docs/x': 'x', 'a.log': 'a', 'b.log': 'b', c: 'c', d: 'd', e: 'e', f: 'f', g: 'g', h: 'h', i: 'i' });

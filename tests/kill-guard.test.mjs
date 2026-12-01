@@ -1,0 +1,352 @@
+// #805: a pkill or killall that would reach a claude process, or a process outside the session's own tree, is refused.
+// The guard runs through its real hooks.json entry, as a child of a fake session: a process whose executable is named
+// claude (a symlink to node), as Claude Code's own is. Its tree holds one helper; a second fake claude (another
+// session) and a plain helper stand outside it.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { endChild, ROOT, tempDir } from './helpers.mjs';
+import { outside, pgrepArgs } from '../scripts/kill-guard.mjs';
+
+const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
+const entry = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args?.some((a) => a.endsWith('/kill-guard.mjs')));
+const tag = `kg${process.pid % 1e5}x${Date.now() % 1e4}`; // short: Linux keeps 15 characters of a process name
+const IN = `${tag}in`; // a process inside the session's tree
+const OUT = `${tag}out`; // a process outside it
+const PEER = `${tag}peer`; // another claude session
+const dir = tempDir();
+const keep = 'setTimeout(() => {}, 120000)';
+const link = (name) => {
+  mkdirSync(join(dir, name), { recursive: true });
+  const p = join(dir, name, name.split('/').at(-1));
+  symlinkSync(process.execPath, p);
+  return p;
+};
+let outsider, peer;
+
+before(() => {
+  outsider = spawn(link(OUT), ['-e', keep, OUT], { stdio: 'ignore' });
+  peer = spawn(link('peer/claude'), ['-e', keep, PEER], { stdio: 'ignore' });
+  link(IN);
+});
+after(async () => {
+  await endChild(outsider);
+  await endChild(peer);
+});
+
+// Runs each command through the hook entry from inside the fake session and gives each hook's stdout.
+function guard(commands, mode = 'default') {
+  const harness = join(dir, 'harness.mjs');
+  writeFileSync(
+    harness,
+    `import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+const [h, inBin, inTag, cmds, mode, root] = JSON.parse(process.argv[2]);
+const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: 'ignore' });
+await once(child, 'spawn');
+const out = cmds.map((command) => {
+  const input = JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode: mode, tool_input: { command, description: 'x' } });
+  const r = spawnSync(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)), { input, encoding: 'utf8' });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+});
+child.kill('SIGKILL');
+console.log(JSON.stringify(out));
+`,
+  );
+  const root = link(`root${Math.random().toString(36).slice(2, 8)}/claude`);
+  const r = spawnSync(root, [harness, JSON.stringify([entry, join(dir, IN, IN), IN, commands, mode, ROOT])], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+const denied = (res) => res.status === 0 && JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision === 'deny';
+
+test('hooks.json runs the kill guard on Bash, failing closed', () => {
+  assert.ok(entry, 'a PreToolUse entry runs scripts/kill-guard.mjs');
+  assert.equal(entry.onFailure, 'block');
+  assert.equal(hooks.PreToolUse.find((g) => g.hooks.includes(entry)).matcher, 'Bash');
+});
+
+test('the hook reads a command written with JSON \\u escapes (\\u0070kill)', () => {
+  // The sh prefilter sees the raw JSON, where pkill may be spelled \u0070kill; node decodes it.
+  const input = `{"tool_name":"Bash","tool_input":{"command":"\\u0070kill -f ${PEER}"}}`;
+  const r = spawnSync(entry.command, entry.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT)), { input, encoding: 'utf8' });
+  assert.ok(denied(r), JSON.stringify(r));
+});
+
+test('a pkill or killall reaching outside the session is refused, in every mode (#805)', () => {
+  const bad = [
+    `pkill -f '${OUT}'`,
+    `pkill -f 'nothing-${tag}|${OUT}'`, // the incident's shape: an alternation with one broad part
+    `pkill -f '${PEER}'`, // another claude session
+    `pkill -9 -f ${OUT}`,
+    `pkill -KILL -f ${OUT}`,
+    `pkill -io -f ${OUT}`,
+    `pkill -sigterm -f ${OUT}`,
+    `/usr/bin/pkill -f ${OUT}`,
+    `PKILL -f ${OUT}`, // macOS finds a program in any case
+    `KillAll ${OUT}`,
+    `\\pkill -f ${OUT}`,
+    `p'k'ill -f ${OUT}`,
+    `killall ${OUT}`,
+    `killall -9 ${OUT}`,
+    `ls; pkill -f ${OUT}`,
+    `true && pkill -f ${OUT}`,
+    `echo a\npkill -f ${OUT}`,
+    `pkill \\\n  -f ${OUT}`,
+    `sh -c 'pkill -f ${OUT}'`,
+    `bash -c "echo hi; pkill -f ${OUT}"`,
+    `timeout 5 pkill -f ${OUT}`,
+    `env A=1 pkill -f ${OUT}`,
+    `nohup pkill -f ${OUT} &`,
+    `eval "pkill -f ${OUT}"`,
+    `if true; then pkill -f ${OUT}; fi`,
+    `sh <<'EOF'\npkill -f ${OUT}\nEOF`,
+    // Forms whose targets the guard cannot read are refused too.
+    `pkill -f "$PATTERN"`,
+    `pkill -f $(echo ${OUT})`,
+    `echo ${OUT} | xargs pkill -f`,
+    `echo 'pkill -f ${OUT}' | sh`,
+    `$K -f ${OUT}; # pkill`,
+    `pkill --no-such-option ${OUT}`,
+    // A program that may run its words as a command (#809 review).
+    `trap 'pkill -f ${OUT}' EXIT; true`,
+    `function stop { pkill -f ${OUT}; }; stop`,
+    `find . -maxdepth 0 -exec pkill -f ${OUT} \\;`,
+    `awk 'BEGIN { system("pkill -f ${OUT}") }'`,
+    `coproc pkill -f ${OUT}`,
+    `su -c 'pkill -f ${OUT}'`,
+    `stop() { pkill -f ${OUT}; }; stop`,
+    `mkdir -p ${dir}/m && pkill -f ${OUT}`,
+    // git, rg and man forms that run a command, here-documents a runner reads, and a script from <(…).
+    `git rebase -x "npm test; pkill -f ${OUT}" HEAD~3`,
+    `git bisect run sh -c "pkill -f ${OUT}"`,
+    `sudo -s <<EOF\npkill -f ${OUT}\nEOF`,
+    `at now <<EOF\npkill -f ${OUT}\nEOF`,
+    `cat <<EOF\n$(pkill -f ${OUT})\nEOF`,
+    `bash <(echo pkill -f ${OUT})`,
+    `echo 'pkill -f ${OUT}' | source /dev/stdin`,
+    // Each clause of #809 review 3, one line only it catches.
+    `cat <<EOF\n\`pkill -f ${OUT}\`\nEOF`,
+    `echo 'pkill -f ${OUT}' | sudo -s`,
+    `sudo -s < <(echo pkill -f ${OUT})`,
+    `echo 'pkill -f ${OUT}' | at now`,
+    `bash <<< "$(echo pkill -f ${OUT})"`,
+    `echo 'pkill -f ${OUT}' | xargs -I{} sh -c {}`,
+    `git -c alias.z='!pkill -f ${OUT}' z`,
+    `git rebase -x'pkill -f ${OUT}' HEAD~1`,
+    `git rebase --exec='pkill -f ${OUT}' HEAD~1`,
+    `git difftool --extcmd='pkill -f ${OUT}' HEAD`,
+    `git submodule --quiet foreach 'pkill -f ${OUT}'`,
+    `git filter-branch --tree-filter 'pkill -f ${OUT}' HEAD`,
+    `rg --pre='pkill -f ${OUT}' x`,
+    `man -P'pkill -f ${OUT}' ls`,
+    // #809 review 5: words the shell expands, delimiters quoted by a backslash or in part, and a known-safe set of
+    // readers for any program fed input on a line that names the word.
+    `pkill -f ~/${OUT}`,
+    `pkill -f {${OUT},zzz}`,
+    `pkill -f =${OUT}`,
+    `pkill -f ${tag}o[!x]t`, // the glob names the outsider; read as a regex it matches nothing
+    `cat <<\\EOF >/dev/null\nhi\nEOF\npkill -f ${OUT}`,
+    `cat <<E"O"F >/dev/null\nhi\nEOF\npkill -f ${OUT}`,
+    `cat <<B <<'A'\n$(pkill -f ${OUT})\nB\nx\nA`,
+    `sudo --preserve-env bash <<'EOF'\npkill -f ${OUT}\nEOF`,
+    `echo 'pkill -f ${OUT}' | sudo --shell`,
+    `echo 'pkill -f ${OUT}' | sh -c 'sh'`,
+    `git rebase -ix 'pkill -f ${OUT}' HEAD~1`,
+    `git difftool -yx 'pkill -f ${OUT}'`,
+    `man -aP 'pkill -f ${OUT}' ls`,
+    `git --exec-path rebase -x 'pkill -f ${OUT}' HEAD~1`,
+    `echo pkill -f ${OUT} | /usr/bin/env bash`,
+    `echo pkill -f ${OUT} | (sh)`,
+    `echo pkill -f ${OUT} | (cat; sh)`,
+    `git -c core.pager='pkill -f ${OUT}' log -1`,
+    `git grep -O'pkill -f ${OUT}' x`,
+    `gh alias set k 'pkill -f ${OUT}'`,
+    `echo pkill -f ${OUT} > >(sh)`,
+    `echo pkill -f ${OUT} | tee >(sh)`,
+    `echo pkill -f ${OUT} | parallel`,
+    `echo pkill | xargs -I{} {} -f ${OUT}`,
+    `echo pkill -f ${OUT} | su`,
+    `echo pkill -f ${OUT} | batch`,
+    `PAGER='pkill -f ${OUT}' man ls`,
+    `GIT_SSH_COMMAND='pkill -f ${OUT}' git fetch`,
+    `git fetch --upload-pack='pkill -f ${OUT}'`,
+    `man -H'pkill -f ${OUT}' ls`,
+    `rg --hostname-bin='pkill -f ${OUT}' x`,
+    `echo x | sed '1e pkill -f ${OUT}'`,
+    // #809 review 6: a quoted or case-pattern ) inside $(…), a compound fed a pipe, a path in a pattern, git's
+    // command options in any form, sed scripts that run a command, and one line per mutation that survived.
+    `echo $(case a in a) pkill -f ${OUT};; esac)`,
+    `x=$(echo ')'; pkill -f ${OUT})`,
+    `x=$(cat <<<')'; pkill -f ${OUT})`,
+    `x=$(cat <<-EOF\n\t)\n\tEOF\npkill -f ${OUT})`,
+    `echo "pkill -f ${OUT}" | { echo hi; sh; }`,
+    `echo "pkill -f ${OUT}" | if echo a; then sh; fi`,
+    `echo "pkill -f ${OUT}" | while echo a; do sh; break; done`,
+    `echo "pkill -f ${OUT}" | ((echo hi); sh)`,
+    `pkill -f '${OUT}|/x/nohup'`,
+    `sh -c 'pkill -f ${OUT} # /nohup'`,
+    `git rebase --ex='pkill -f ${OUT}' HEAD~1`,
+    `git push --receive-pack='pkill -f ${OUT}' origin x`,
+    `git fetch --upl='pkill -f ${OUT}' origin`,
+    `git -c core.sshCommand='pkill -f ${OUT}' push origin x`,
+    `git grep -nOpkill foo`,
+    `git grep -nO"pkill -f ${OUT}" foo`,
+    `echo x | sed 's|x|pkill -f ${OUT}|e'`,
+    `echo x | sed 's#x#pkill -f ${OUT}#e'`,
+    `echo x | sed 's/x/pkill -f ${OUT}/ge'`,
+    `echo x | sed -ne'1e pkill -f ${OUT}'`,
+    `echo x | sed '/x/{e pkill -f ${OUT}\n}'`,
+    `sort --compress-prog='pkill -f ${OUT}' /dev/null`,
+    `find /dev/null -execdir pkill -f ${OUT} \\;`,
+    `echo pkill -f ${OUT} | sed -f /dev/stdin`,
+    `ls | xargs $CMD pkill -f ${OUT}`,
+    `echo pkill -f ${OUT} | xargs --no-such-flag grep`,
+    `node --test --test-name-pattern=x ${dir}/t.mjs; pkill -f ${OUT}`,
+    `node -v # ok\npkill -f ${OUT}`,
+    'echo "$(cat <<-EOF\n\tx\n\tEOF\n)"; pkill -f ' + OUT,
+    'echo "$(cat <<< x\n)"; pkill -f ' + OUT,
+    `killall -Z nothing-matches-${tag}`, // a signal killall does not know: what it reaches is not listed
+    `echo pkill | xargs sudo --zz grep x`,
+    // Review 7: a test run that runs its words.
+    `node -e "pkill" --test`,
+    `npx -c "pkill -f ${OUT}" jest`,
+    `go test -exec "pkill -f ${OUT}" ./...`,
+    `bash -c "pkill -f ${OUT}"`,
+  ];
+  const res = guard(bad);
+  bad.forEach((c, i) => {
+    assert.ok(denied(res[i]), `not refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`);
+    assert.match(JSON.parse(res[i].stdout).hookSpecificOutput.permissionDecisionReason, /kill only the PIDs you started/);
+  });
+  assert.match(JSON.parse(res[bad.indexOf(`pkill -f '${PEER}'`)].stdout).hookSpecificOutput.permissionDecisionReason, /claude process/);
+  // An unreadable line is told how to write a line that kills nothing; a read one is not.
+  const reason = (c) => JSON.parse(res[bad.indexOf(c)].stdout).hookSpecificOutput.permissionDecisionReason;
+  assert.match(reason(`trap 'pkill -f ${OUT}' EXIT; true`), /write it without the word/);
+  assert.doesNotMatch(reason(`pkill -f '${OUT}'`), /write it without the word/);
+  // sh -c with a literal body is read, so pgrep names what it reaches.
+  assert.match(reason(`bash -c "pkill -f ${OUT}"`), /would reach/);
+  // bypassPermissions too: a deny holds in every mode.
+  assert.ok(guard([`pkill -f ${OUT}`], 'bypassPermissions').every(denied));
+});
+
+test('a kill of the session\'s own processes, and lines that kill nothing, run', () => {
+  const good = [
+    `pkill -f ${IN}`, // a helper the session started
+    `pkill -9 -f '${IN}'`,
+    `killall ${IN}`,
+    `pkill -f nothing-matches-${tag}`,
+    `killall nothing-matches-${tag}`,
+    `kill 999999`, // kill <pid> is not this guard's
+    `echo pkill -f ${OUT}`,
+    `grep -rn killall docs`,
+    `git log --grep 'pkill -f ${OUT}' -1`, // a program that only reads its words
+    `cat <<'EOF'\npkill -f ${OUT}\nEOF`, // a here-document only cat reads
+    `bash -n /dev/null && pkill -f ${IN}`, // a shell with a script file, then the session's own kill
+    `pgrep -f ${OUT}`,
+    // Lines that only name the word, which review 3 found refused.
+    `git commit -m "$(cat <<'EOF'\nfix: refuse \`pkill -f ${OUT}\` by pattern\nEOF\n)"`,
+    `cat > ${dir}/notes.md <<'EOF'\nuse $(pkill -f ${OUT})\nEOF`,
+    `git switch -c pkill-guard-${tag}`,
+    `git grep -c pkill -- nothing-${tag}`,
+    `git log --diff-filter=A -G pkill -1`,
+    `git -c user.name=X log --grep 'pkill -f ${OUT}' -1`,
+    `grep -l pkill -r ${dir} | xargs wc -l`,
+    `ls -la`,
+    // #809 review 5: xargs running a plain program, a ) inside a quoted here-document in $(…), plain readers fed input.
+    `ls ${dir} | xargs grep pkill`,
+    `grep -rl pkill ${dir} | xargs -I{} cp {} ${dir}`,
+    `grep -rl killall ${dir} | xargs grep -c bash`,
+    `git commit --dry-run -m "$(cat <<'EOF'\na) refuse \`pkill -f ${OUT}\` by pattern\nEOF\n)"`,
+    `git log -1 | sed -n '/pkill/p'`,
+    `echo hi | awk '/pkill/ {print}'`,
+    `grep pkill < /dev/null`,
+    `cat <<\\EOF\nuse $(pkill -f ${OUT})\nEOF`,
+    `/usr/bin/env grep -c pkill /dev/null`,
+    // #809 review 6: words that only name the word.
+    `PKILL -f ${IN}`,
+    `git push origin fix/pkill-guard-${tag}`,
+    `git push -u origin pkill-guard-${tag}`,
+    `git fetch origin pkill-guard-${tag}`,
+    `git rebase --onto main pkill-${tag}`,
+    `git grep -nO -e pkill -- nothing-${tag}`,
+    `git stash push -m 'pkill guard'`,
+    `echo pkill | sort | uniq -c`,
+    `echo pkill -f ${OUT} | xargs`, // xargs with no program runs echo
+    `sort ${dir}/pkill.txt`,
+    `find ${dir} -name '*pkill*'`,
+    `echo pkill | cut -c1-3 | nl`,
+    `for f in pkill killall; do echo "$f"; done`,
+    `case pkill in pkill) echo hi;; esac`,
+    `grep pkill /dev/null | while read x; do echo "$x"; done`,
+    `echo pkill | { cat; }; node -v`,
+    `echo pkill | (cat); node -v`,
+    `node --test --test-name-pattern=pkill ${dir}/t.mjs`,
+    `npm test -- --test-name-pattern pkill`,
+    `pytest -k pkill`,
+    `node -v # pkill later`,
+    `sed 's/pkill/kill/' /dev/null`,
+    `sed -n '/pkill/,/end/p' /dev/null`,
+    `echo pkill | sed -e 's/a/b/w /dev/null'`,
+    `echo pkill | sed -E 's|p(kill)|\\1|g'`,
+    `echo pkill | sed -i.bak -e 's/a/b/' /dev/null`,
+    `echo pkill | (cat); (node -v)`,
+    `echo pkill | sed -n '/e/{p;}'`,
+    'x="$(cat <<-EOF\n\ta\n\tEOF\n)"; echo pkill', // a <<- document ends at its tab-led delimiter
+    // Review 7: test runs by name or file, read-only git on a branch named for the guard, names.
+    `node --test tests/pkill-guard.test.mjs`,
+    `npm test -- tests/pkill.test.mjs`,
+    `npx jest pkill`,
+    `pytest tests/test_killall.py`,
+    `python3 -m pytest tests/test_killall.py`,
+    `git merge-base main pkill-guard`,
+    `git ls-remote origin pkill-guard`,
+    `git rev-list --count main..pkill-guard`,
+    `git -C /x/pkill-guard merge-base main HEAD`,
+    `cd ../pkill-guard && npm test`,
+    `[ "$(grep -c pkill /dev/null)" -gt 0 ] && echo y`,
+    `rm pkill.log`,
+    `cat pkill.log | sed -n /error/p`,
+  ];
+  const res = guard(good);
+  good.forEach((c, i) => assert.ok(!denied(res[i]) && res[i].status === 0, `refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`));
+  assert.ok(spawnSync('pgrep', ['-f', OUT]).status === 0, 'the outside helper is still alive, so the refusals above were real matches');
+});
+
+test('pkill words become pgrep words without the signal', () => {
+  assert.deepEqual(pgrepArgs(['-9', '-f', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-KILL', 'x']), ['x']);
+  assert.deepEqual(pgrepArgs(['-f', '--signal', 'TERM', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['--signal=9', '-f', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-P', '12', 'x']), ['-P', '12', 'x']); // -P is pgrep's parent flag, no signal
+  // Lower case and SIG names are signals too; -io is SIGIO, which pgrep would read as -i -o (only the oldest match).
+  assert.deepEqual(pgrepArgs(['-io', '-f', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-term', '-f', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-SIGKILL', 'x']), ['x']);
+  // -n and -o pick one match when pkill runs, so every match is checked; Linux -c would print a count, not PIDs.
+  assert.deepEqual(pgrepArgs(['-fn', 'x']), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-o', '-u', 'root', 'x']), ['-u', 'root', 'x']);
+  assert.deepEqual(pgrepArgs(['--newest', 'x']), ['x']);
+  assert.deepEqual(pgrepArgs(['-c', '-f', 'x'], 'linux'), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['--count', 'x'], 'linux'), ['x']);
+  // Linux pkill reads a signal word anywhere; macOS only first.
+  assert.deepEqual(pgrepArgs(['-f', '-io', 'x'], 'linux'), ['-f', 'x']);
+  assert.deepEqual(pgrepArgs(['-f', '-io', 'x'], 'darwin'), ['-f', '-i', 'x']);
+  // -n and -o in a bundle before a letter that takes a value; the value is kept, even one that looks like -n.
+  assert.deepEqual(pgrepArgs(['-nU', 'root', 'x']), ['-U', 'root', 'x']);
+  assert.deepEqual(pgrepArgs(['-ou', 'me', 'x']), ['-u', 'me', 'x']);
+  assert.deepEqual(pgrepArgs(['-nP', '1', 'x']), ['-P', '1', 'x']);
+  assert.deepEqual(pgrepArgs(['-U', '-n', 'x']), ['-U', '-n', 'x']);
+});
+
+test('a child session\'s processes are not this session\'s own', () => {
+  // root claude 100 -> zsh 110 -> claude 120 (a child session) -> zsh 130 -> go 131; go 111 is root's own, go 200 no session's.
+  const t = new Map([[100, { ppid: 1, comm: 'claude' }], [110, { ppid: 100, comm: 'zsh' }], [111, { ppid: 110, comm: 'go' }], [120, { ppid: 110, comm: 'claude' }], [130, { ppid: 120, comm: 'zsh' }], [131, { ppid: 130, comm: 'go' }], [200, { ppid: 1, comm: 'go' }]]);
+  assert.equal(outside(t, 111, 100), '');
+  assert.match(outside(t, 131, 100), /outside this session/);
+  assert.match(outside(t, 120, 100), /claude process/);
+  assert.match(outside(t, 200, 0), /outside this session/); // no session found: nothing is its own
+  assert.equal(outside(t, 999, 100), ''); // gone since the match: nothing left to kill
+});
