@@ -1,5 +1,6 @@
 // invest's hooks fed hook JSON on stdin: the calls-due line, the private-words guard and the broker-host guard.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,9 +23,30 @@ test('hooks.json wires each script to its event and matcher, the guards blocking
   const [pw, bh] = hooks.PreToolUse;
   for (const t of ['WebSearch', 'WebFetch', 'Bash', 'mcp__exa__web_search_exa', 'mcp__plugin_exa_exa__web_fetch_exa']) assert.ok(new RegExp(`^(${pw.matcher})$`).test(t), t);
   for (const t of ['Bash', 'WebFetch']) assert.ok(new RegExp(`^(${bh.matcher})$`).test(t), t);
-  assert.match(pw.hooks[0].args[0], /private-words\.mjs$/);
-  assert.match(bh.hooks[0].args[0], /broker-hosts\.mjs$/);
+  assert.match(pw.hooks[0].args.at(-1), /private-words\.mjs$/);
+  assert.match(bh.hooks[0].args.at(-1), /broker-hosts\.mjs$/);
   for (const g of [pw, bh]) assert.equal(g.hooks[0].onFailure, 'block');
+});
+
+// A guard whose script is gone refuses with a reason, but lets kill <pid>, pgrep and ps run (see tests/hooks.test.mjs).
+test('a guard whose script is missing refuses with a reason, but lets kill <pid>, pgrep and ps run', () => {
+  const { hooks } = JSON.parse(readFileSync(join(ROOT, H, 'hooks.json'), 'utf8'));
+  for (const g of hooks.PreToolUse) {
+    const h = g.hooks[0];
+    const args = h.args.map((x) => x.replace('${CLAUDE_PLUGIN_ROOT}', join(tempDir(), 'gone')));
+    const go = (command) => spawnSync(h.command, args, { env: { PATH: process.env.PATH }, input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), encoding: 'utf8' });
+    // The check is pasted into each wrapper (a missing script cannot load a shared one): every copy stays the same.
+    const check = (a) => a.match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)?.[0];
+    const own = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse.flatMap((x) => x.hooks).map((x) => check(x.args?.[1] ?? '')).filter(Boolean);
+    assert.equal(own.length, 3);
+    for (const c of own) assert.equal(c, check(h.args[1]));
+    for (const c of ['kill 4242', 'kill -9 4242', 'pgrep node', 'ps -ax']) assert.equal(go(c).status, 0, c);
+    for (const c of ['pkill -9 -f User', 'killall node', 'kill -9 -1', 'kill 0', 'rm -rf /tmp/example/x', 'kill $(pgrep rm)', 'curl https://example.com']) {
+      const r = go(c);
+      assert.equal(r.status, 2, c);
+      assert.match(r.stderr, /is missing/);
+    }
+  }
 });
 
 test('calls-due: silent with no config and with nothing due; one line naming the due calls', () => {

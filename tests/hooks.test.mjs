@@ -17,12 +17,13 @@ const argv = (h) => h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', ROOT));
 // so sh reads the command field itself (#527): node starts only when, with quotes and backslashes taken out, it names
 // git (any case), holds a $ or a backtick (a name built from other text), or names safety (safety.mjs preview|set).
 // A command field sed cannot read falls back to the whole input, so the gate errs toward starting node (#541).
+// A missing script refuses with exit 2 and a reason, except a plain stop command (see the last test below).
 export const SECRET_SCAN = {
   type: 'command',
   command: 'sh',
   args: [
     '-c',
-    "input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/=\\1/;s/\\\\n//g;s/[\\\\\"'\"'\"']//g;p;}' 2>/dev/null); case $cmd in =*) cmd=${cmd#=} ;; *) cmd=$input ;; esac; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
+    "input=$(cat); cmd=$(printf '%s' \"$input\" | sed -nE '/\"command\"[[:space:]]*:/{s/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/=\\1/;s/\\\\n//g;s/[\\\\\"'\"'\"']//g;p;}' 2>/dev/null); case $cmd in =*) cmd=${cmd#=} ;; *) cmd=$input ;; esac; case $cmd in *[gG][iI][tT]*|*'$'*|*'`'*|*safety*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; [ -f \"$1\" ] || { c=$(printf '%s' \"$input\" | sed -nE 's/.*\"command\"[[:space:]]*:[[:space:]]*\"(([^\"\\\\]|\\\\.)*)\".*/\\1/p'); case $c in *[!A-Za-z0-9\\ \\'._/=:,+-]*|'') ;; pgrep\\ *|ps|ps\\ *) exit 0 ;; kill\\ *) r=${c#kill }; case $r in -[A-Za-z0-9]*\\ *) r=${r#* } ;; esac; case \" $r \" in *[!0-9\\ ]*|*\\ 0*) ;; *[0-9]*) exit 0 ;; esac ;; esac; echo \"onscope: $1 is missing (the plugin folder was changed or deleted), so this guard cannot run and the call is refused. Only kill [-SIGNAL] with positive PIDs, pgrep or ps still runs, so a runaway job can be found and stopped by its PID. Reinstall the plugin, then start a new session.\" >&2; exit 2; }; if command -v node >/dev/null 2>&1; then printf '%s' \"$input\" | node \"$1\"; exit $?; fi; case $cmd in *commit*|*push*|*u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*) ;; *) exit 0 ;; esac; case $input in *'\"permission_mode\":\"bypassPermissions\"'*) printf '%s\\n' '{\"systemMessage\":\"onscope: node missing, secret scan could not run (bypassPermissions: not asked)\"}' ;; *) printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"onscope: node missing, secret scan could not run\"}}' ;; esac; exit 0",
     'onscope-secret-scan',
     '${CLAUDE_PLUGIN_ROOT}/scripts/secret-scan.mjs',
   ],
@@ -30,7 +31,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 13 planned entries', () => {
+test('hooks.json holds the 14 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -38,6 +39,7 @@ test('hooks.json holds the 13 planned entries', () => {
       'PostToolUse:scripts/journal.mjs',
       'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
+      'PreToolUse:scripts/heredoc-guard.mjs',
       'PreToolUse:scripts/kill-guard.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
       'SessionEnd:scripts/journal.mjs',
@@ -56,8 +58,8 @@ test('hooks.json holds the 13 planned entries', () => {
 });
 
 // Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master),
-// the kill guard (node starts only for a line naming pkill or killall, #805).
-const SH_GATED = ['scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
+// the kill guard (node starts only for a line naming pkill or killall, #805), the here-document guard (only for a line holding <<).
+const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
 
 // Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
 // (ONSCOPE_MASTER set), so every other session's prompt pays no node start.
@@ -125,7 +127,7 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
 // loading, a timeout, a command that cannot start) no longer refuses a Code Mode script's tool call, as outside
 // Code Mode; only "onFailure": "block" makes the error refuse (hooks docs: "block" does what exit 2 does).
 // The guards that refuse a tool call: every sync PreToolUse hook is one, so a new one without block fails here.
-const REFUSING = ['scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
+const REFUSING = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
 const refusing = (h) => h.event === 'PreToolUse' && !h.async;
 
 test('every refusing guard fails closed, and only those', () => {
@@ -148,7 +150,7 @@ test('a guard that crashes while it loads still refuses the call (#519)', () => 
   for (const file of REFUSING) {
     const h = handlers.find((x) => script(x) === file);
     // The crash comes before the input is read, so one command stands for all.
-    const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', tool_name: 'Bash', tool_input: { command: 'git push; pkill -f x' } }); // past both sh gates
+    const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', tool_name: 'Bash', tool_input: { command: 'git push; pkill -f x <<EOF' } }); // past every sh gate
     const res = spawnSync(h.command, argv(h), { env: { PATH: process.env.PATH, HOME: tempDir(), NODE_OPTIONS: `--import=${crash}` }, input, encoding: 'utf8', timeout: h.timeout * 1000 });
     assert.notEqual(res.status, 0, `${file}: the crash must surface as a failure`);
     assert.notEqual(res.status, 2, `${file}: exit 2 would refuse even without onFailure, so this would not test it`);
@@ -246,4 +248,41 @@ test('the journal hook sees every file-editing tool, not only Edit and Write', (
   const journal = (hooks.PostToolUse ?? []).find((e) => e.hooks?.some((h) => /journal\.mjs/.test([h.command, ...(h.args ?? [])].join(' '))));
   assert.ok(journal, 'a PostToolUse entry runs journal.mjs');
   for (const tool of ['Edit', 'Write', 'NotebookEdit', 'Bash']) assert.ok(journal.matcher.split('|').includes(tool), tool);
+});
+
+// A guard whose script is gone (the plugin folder deleted or replaced while a session runs) cannot run, and with
+// onFailure block every call it gates was refused, a kill that would stop the job deleting the folder included. The sh
+// wrapper now refuses with exit 2 and a reason, and lets only kill [-SIGNAL] <positive PIDs>, pgrep or ps through: a kill
+// by pattern or of every process (kill -9 -1, kill 0) reaches other sessions' processes (#805).
+const STOP = ['kill 4242', 'kill -9 4242', 'kill -TERM 4242 4243', 'pgrep node', 'pgrep -fl rm', 'ps', 'ps -ax'];
+const NOT_STOP = ['pkill -9 -f User', 'killall node', 'kill -9 -1', 'kill -1', 'kill 0', 'kill -9 0', 'kill 4242 -1', 'kill -9', 'kill', 'kill   ', 'kill -9  ', 'kill -1  ',
+  'rm -rf /tmp/example/x', 'pkill x; rm -rf /tmp/example/x', 'kill $(pgrep rm)', 'pkill x && git push', 'kill 1\nrm -rf /tmp/example/x', 'killall_x', ''];
+function missingScriptRuns(h, command) {
+  const args = h.args.map((a) => a.replace('${CLAUDE_PLUGIN_ROOT}', join(tempDir(), 'gone')));
+  const input = JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', tool_name: 'Bash', tool_input: { command, description: 'x' } });
+  return spawnSync(h.command, args, { env: { PATH: process.env.PATH, HOME: tempDir() }, input, encoding: 'utf8' });
+}
+
+test('a refusing guard whose script is missing refuses with a reason, but lets kill <pid>, pgrep and ps run', () => {
+  for (const file of REFUSING) {
+    const h = handlers.find((x) => script(x) === file);
+    // Each gate's own word added, so the line reaches the missing-script check (a line the gate passes never did).
+    const gated = (c) => (file.includes('heredoc') ? `${c} <<EOF` : file.includes('kill') ? `${c} pkill` : `${c} git`);
+    for (const c of NOT_STOP) {
+      const r = missingScriptRuns(h, gated(c));
+      assert.equal(r.status, 2, `${file}: ${JSON.stringify(c)} exit ${r.status}`);
+      assert.match(r.stderr, /is missing .*Reinstall the plugin/, file);
+    }
+  }
+  // The bare pattern kills too: the kill guard's gate starts its check only for them.
+  const kg = handlers.find((x) => script(x) === 'scripts/kill-guard.mjs');
+  for (const c of ['pkill -9 -f User', 'killall node']) assert.equal(missingScriptRuns(kg, c).status, 2, c);
+  // A gate word makes any line fail the check, so the check itself is cut out of each wrapper and run on the bare lines.
+  for (const file of REFUSING) {
+    const h = handlers.find((x) => script(x) === file);
+    const check = h.args[1].match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)[0];
+    const only = { ...h, args: ['-c', `input=$(cat); ${check} exit 0`, ...h.args.slice(2)] };
+    for (const c of STOP) assert.equal(missingScriptRuns(only, c).status, 0, `${file}: ${c}`);
+    for (const c of NOT_STOP) assert.equal(missingScriptRuns(only, c).status, 2, `${file}: ${JSON.stringify(c)}`);
+  }
 });

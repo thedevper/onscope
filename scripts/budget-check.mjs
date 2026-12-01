@@ -59,6 +59,8 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 // B4 lowered from 13 / 3 to 12 / 2 by the owner 2026-11-27 (thread drop-egress-scan): the egress gate was deleted (about 19 denies in the logs, none real).
 // B4 raised from 12 / 2 to 13 / 3: approved by the owner in the master chat 2026-11-30 (thread kill-guard, issue #805): the kill guard is a
 // blocking PreToolUse Bash hook, sh-gated so node starts only for a line naming pkill or killall.
+// B4 raised from 13 / 3 to 14 / 4: approved by the owner in the master chat 2026-12-01 (here-document guard): a blocking PreToolUse Bash hook,
+// sh-gated so node starts only for a line holding <<, that refuses a here-document that ends early (a body line equals its delimiter).
 row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
@@ -171,7 +173,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 13 / ≤ 3', `${handlers} / ${blocking}`, handlers <= 13 && blocking <= 3);
+row('B4', 'hooks (entries / blocking)', '≤ 14 / ≤ 4', `${handlers} / ${blocking}`, handlers <= 14 && blocking <= 4);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);
