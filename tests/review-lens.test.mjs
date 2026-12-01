@@ -131,3 +131,48 @@ test('the self-tune window starts at the commit that added the newest note', () 
   assert.match(step7, /git log --reverse --format=%cI -S '- <note date>:' -- skills\/review\/references\/tune-notes\.md/);
   assert.doesNotMatch(step7, /git log -1 /);
 });
+
+// #813: a lens wrote guard samples with a shell here-document closed by EOF; one sample held its own EOF line, the
+// outer one closed early and the next sample lines ran as commands in the session's folder. Samples are data: they
+// never pass through a shell parser, they reach the guard from node, and every probe runs inside the throwaway copy.
+const samplesRule = () => read('agents/review-lens.md').split('\n').find((l) => l.startsWith('**Samples are data (#813).**')) ?? '';
+
+test('the lens never lets a shell parse a sample and runs probes inside the throwaway copy', () => {
+  const l = samplesRule();
+  assert.ok(l, 'the lens has the samples-are-data paragraph');
+  assert.match(l, /no shell here-document \(`<<`\), here-string, `eval`, `bash -c`, `sh -c` or `\$SHELL -c` of sample text/);
+  assert.match(l, /write a file only with `node -e` inside the throwaway copy \(a sample file from `JSON\.stringify` of data, a mutation as `readFileSync`, a replace and `writeFileSync` of the copy's source\), or not at all/);
+  assert.match(l, /a raw `'` ends the shell quote/);
+  assert.match(l, /the guard's exported function, or spawn its hook from node as `hooks\/hooks\.json` lists it, any `sh -c` prefilter included, with the JSON on stdin/);
+  assert.match(l, /no sample typed bare into a command line, only as a JS string inside a single-quoted `node -e` program/);
+  assert.match(l, /start every later probe, mutation and test command with `cd <that path> &&`/);
+  assert.match(l, /made-up paths such as `\/tmp\/example`, never `~`, `\$HOME`, `\/`, a real project path or a real `rm -rf` target/);
+});
+
+const guardInputs = () => read('skills/review/references/guard-inputs.md');
+const SAMPLE_BLOCK = /```json\n([\s\S]*?)\n```/;
+
+test('guard-inputs keeps its runnable samples in a JSON block a pasted line cannot expand', () => {
+  const text = guardInputs();
+  const block = SAMPLE_BLOCK.exec(text)?.[1] ?? '';
+  const pairs = JSON.parse(block);
+  assert.ok(Array.isArray(pairs) && pairs.length, 'a list of samples');
+  for (const p of pairs) assert.ok(Array.isArray(p) && p.length === 2 && p.every((s) => typeof s === 'string' && s), `a [class, input] pair: ${JSON.stringify(p)}`);
+  const inputs = pairs.map(([, i]) => i);
+  // The #813 input: a here-document whose body holds its own EOF line, kept as data.
+  assert.ok(inputs.some((i) => i.includes("<<'EOF'\nEOF\n")), 'holds the early-EOF here-document');
+  assert.ok(inputs.some((i) => i.includes('$(')), 'command substitution is kept as data');
+  // In the file, $ and the backtick are written as \u0024 and \u0060, so a line pasted into a shell expands nothing.
+  assert.doesNotMatch(block, /[$`]/);
+  const prose = text.replace(SAMPLE_BLOCK, '');
+  assert.doesNotMatch(prose, /-rf\b|-delete\b|rmtree|rm_rf|rmSync/, 'no runnable destructive sample outside the block');
+  assert.match(prose, /never a shell here-document, here-string, `eval`, `bash -c` or `sh -c`/);
+  assert.match(prose, /spawnSync\(/);
+});
+
+test('the review skill carries the samples-are-data rule for the master and the second reviewer', () => {
+  const text = read('skills/review/SKILL.md');
+  assert.match(text, /\*\*Samples are data\*\* \(#813\)/);
+  assert.match(text, /never through a shell here-document, here-string, `eval`, `bash -c` or `sh -c`/);
+  assert.match(text, /the second reviewer gets the same rule through the lens/);
+});
