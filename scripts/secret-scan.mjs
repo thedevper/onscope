@@ -17,17 +17,17 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, readStdinText } from './lib/io.mjs';
 import { dataDir, home, real, settingsPath } from './lib/paths.mjs';
-import { STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
+import { AWS_SECRET, STRIPE_PUBLISHABLE, VENDOR_SHAPES } from './lib/redact.mjs';
 import { approvableWorker, entries, note, scanApproved } from './safety-confirm.mjs';
 import { boundNames, INTERP, SHELLS, shellBody, shellWords, skipWrapper, usedNames } from './shell-words.mjs';
 import { GIT_SAFE } from './safety-lines.mjs';
 import { defaults, effective, readSafety, scopesFor } from './safety.mjs';
 
-// The shapes are redact's VENDOR_SHAPES (lib/redact.mjs), one list for both: vendor token formats, private key
+// The shapes are redact's VENDOR_SHAPES and AWS_SECRET (lib/redact.mjs), one list for both: vendor token formats, private key
 // blocks, a JWT, a URL with user:password@ and a Bearer token, high-confidence by their own prefix or structure.
 // Nothing else is read (owner, 2026-11-27: the generic key = value and quoted-password heuristics asked mostly on
 // fixtures and the scanner's own source).
-const EVERY = VENDOR_SHAPES.map((re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`));
+const EVERY = [...VENDOR_SHAPES, AWS_SECRET].map((re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`));
 // A URL's password or a Bearer token that only stands in for one: a template or variable (${pass}, {cfg.password},
 // $PASS, %s), an ordinary word (postgres, secret), or words joined by - _ or . with up to 4 digits after, one of them a
 // word that marks a stand-in (test-secret, dummy-password). word: whether one ordinary word counts (not for a URL to
@@ -119,7 +119,7 @@ function denyCredentials(more, id, thread) {
 // Read-only plumbing, known and moving no ref (#794); merge-tree --write-tree writes objects, so it stays unknown.
 // Before #794 they scanned wide as unknown steps; one that runs a program set on the line (RUNS_CONFIG, RUNS_ENV) still
 // does. Not followed: a program set by export, GIT_CONFIG_* or GIT_CONFIG_GLOBAL, an earlier git config, or a config file.
-const READS = ['merge-base', 'show-branch', 'whatchanged', 'verify-commit', 'verify-tag', 'diff-tree'];
+export const READS = ['merge-base', 'show-branch', 'whatchanged', 'verify-commit', 'verify-tag', 'diff-tree'];
 const BUILTIN = new Set(
   'add stage commit push status diff log show fetch pull checkout switch branch merge rebase reset restore stash tag remote config init clone rev-parse ls-files ls-tree ls-remote cat-file rev-list for-each-ref show-ref symbolic-ref cherry-pick cherry revert worktree submodule grep blame shortlog describe bisect gc reflog notes archive help version update-index read-tree mv rm clean apply am format-patch check-ignore check-attr count-objects fsck prune name-rev range-diff sparse-checkout maintenance var'.split(' ').concat(READS),
 );
@@ -150,7 +150,7 @@ const QUIET = new Set(['echo', 'printf', 'true', 'false', ':', 'test', '[', 'gre
 const BRINGS = new Set(['rebase', 'merge', 'cherry-pick', 'reset']);
 // git steps that may move a local branch or HEAD to commits a push after them sends (#694). A git commit is left out:
 // its own scan reads what it adds. A pull from a network remote brings only what that remote has.
-const MOVES = new Set([...BRINGS, 'pull', 'revert', 'am', 'branch', 'update-ref', 'symbolic-ref', 'checkout', 'switch', 'bisect']);
+const MOVES = new Set([...BRINGS, 'pull', 'revert', 'am', 'branch', 'symbolic-ref', 'checkout', 'switch', 'bisect']);
 
 // git worktree add [options] <path> [<commit-ish>]: the folder, the commit it starts at (undefined
 // when it cannot tell: no commit-ish without --detach, -b or -B, --orphan, an expansion), its new
@@ -265,7 +265,6 @@ const OPTS = {
   switch: { takes: 'cC', none: 'qfmdt', long: 'create force-create orphan conflict' },
   reset: { takes: '', none: 'qpN', long: 'pathspec-from-file' },
   branch: { takes: 'u', none: 'qvfdDmMcCrailt', long: 'set-upstream-to format sort' },
-  'update-ref': { takes: 'm', none: 'dz', long: '' },
   'symbolic-ref': { takes: 'm', none: 'qd', long: '' },
   push: { takes: 'o', none: 'qvfndu46', long: 'repo push-option receive-pack exec recurse-submodules' },
 };
@@ -301,9 +300,10 @@ function readings(sub, args) {
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (after) after.push(a);
-      // After -- a checkout or reset reads paths; fetch, pull, push and the rest still read their remote and names.
+      // After -- a checkout or reset reads paths; switch (no paths, #802), fetch, pull, push and the rest still read their
+      // remote and names.
       else if (a.t === '--' && !a.dyn) {
-        if (/^(checkout|switch|reset)$/.test(sub)) after = [];
+        if (/^(checkout|reset)$/.test(sub)) after = [];
       }
       else if (a.t === '-' || !a.t.startsWith('-')) pos.push(a);
       else if (!a.dyn) {
@@ -392,6 +392,18 @@ function idsOf(ctx, t) {
   return ctx.ids.get(key);
 }
 function readIds(ctx, t) {
+  // A glob refspec source (refs/remotes/upstream/*) names every ref it matches (#802 2); its * crosses /, as a refspec's
+  // does (for-each-ref's own glob stops at /), so the refs under the folder before it are matched here.
+  if (t.includes('*')) {
+    try {
+      const [pre, post] = t.split('*');
+      const r = git(ctx, ['for-each-ref', '--format=%(refname) %(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)', pre.slice(0, pre.lastIndexOf('/') + 1) || 'refs/'], [0, 128]);
+      return r.status ? [] : r.text.split('\n').map((l) => l.split(' ')).filter(([ref, id]) => ref.startsWith(pre) && ref.endsWith(post) && ref.length >= pre.length + post.length && /^[0-9a-f]{40,64}$/.test(id ?? '')).map(([, id]) => id);
+    } catch (err) {
+      if (err instanceof OutOfTime) throw err;
+      return [];
+    }
+  }
   const name = t === '-' ? '@{-1}' : t;
   const one = commitId(ctx, name);
   if (one || !/\.\.|\^[!@-]/.test(name)) return one ? [one] : [];
@@ -405,9 +417,14 @@ function readIds(ctx, t) {
 }
 
 // The repo a step runs in, shared by its worktrees; '' when git cannot run there yet.
+// Read once per folder and git environment; a folder git cannot run in yet is read again.
+const moveKeys = new Map();
 function moveKey(ctx) {
   try {
-    return realpathSync.native(git(ctx.wt ? { ...ctx, dir: ctx.wt.dir } : ctx, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim());
+    const at = ctx.wt ? { ...ctx, dir: ctx.wt.dir } : ctx;
+    const key = `${at.dir}\0${JSON.stringify(at.env ?? {})}`;
+    if (!moveKeys.has(key)) moveKeys.set(key, realpathSync.native(git(at, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text.trim()));
+    return moveKeys.get(key);
   } catch (err) {
     if (err instanceof OutOfTime) throw err;
     return '';
@@ -455,7 +472,6 @@ export function releaseLine(command) {
   const tokens = new Set();
   return steps.every((cmds, i) => {
     const [w, ...pipe] = cmds;
-    if (!w.length || cmds.some((c) => !c.length)) return false;
     if (w.length === 1 && GH_TOKEN_SET.test(w[0]) && !pipe.length) return tokens.add(GH_TOKEN_SET.exec(w[0])[1]);
     const token = /^GH_TOKEN="\$([A-Za-z_]\w*)"$/.exec(w[0]);
     const v = (token && tokens.has(token[1]) ? w.slice(1) : w).map((x) => (x.includes('$') ? '\0' : lit(x)));
@@ -560,9 +576,21 @@ const RUNS_ENV = /^(GIT_PAGER|PAGER|GIT_EXTERNAL_DIFF)$/;
 const NO_PROGRAM = /^(|cat|less( -[A-Za-z]+)*|more|true|false)$/;
 const runsProgram = (value) => value === undefined || !NO_PROGRAM.test(value.trim());
 
+// A function body (its header f() { or function f { included) whose every command is a plain git read with literal
+// words, no option that writes a file or runs a program and no redirect: its call is no hidden step (#802 16).
+const BODY_READS = new Set([...STILL].filter((sub) => !/^(push|tag|ls-remote)$/.test(sub)));
+// Options of a read that write a file or run a program (log --output=.git/refs/tags/v1, ls-remote --upload-pack; #703).
+// git takes a prefix of --upload-pack and --exec (ls-remote --upl=…).
+const READ_RUNS = /^--(output|u(p(l(o(a(d(-(p(a(ck?)?)?)?)?)?)?)?)?)?|e(x(ec?)?)?|ext-diff|textconv)(=|$)/;
+function readsOnly(body) {
+  const segs = shellWords(body.replace(/^\s*(function\s+)?[^\s(){}]+\s*(\(\s*\))?\s*[{(]/, ''));
+  return segs.length > 0 && segs.every((c) => !c.out.length && !c.here && c.w[0]?.t === 'git' && BODY_READS.has(c.w[1]?.t) && c.w.every((x) => !x.dyn && !READ_RUNS.test(x.t)));
+}
+
 // The git steps in a shell line: commit, push, or "any" (a hidden step, see scanAny), with the repo
 // context each runs in.
 export function gitActions(command, cwd) {
+  moveKeys.clear(); // one line's reading: a folder may become a repo of its own between two
   const actions = [];
   const release = releaseLine(command);
   const added = new Map();
@@ -594,6 +622,8 @@ export function gitActions(command, cwd) {
   // push after it reads every local branch and tag the remote lacks, and those commits, as a moved tag does (#688).
   // Each step that may move a branch: its repo, the commits it names, the remotes fetched before it.
   const moves = [];
+  // The message files of git tag steps so far, by repo (#703 1).
+  const tagFiles = [];
   // The remotes a fetch or pull earlier on the line brings commits from ('\0': cannot tell which), and those a moving
   // step after it may put on a branch: what they bring cannot be read before the line runs (#694).
   const fetched = new Set();
@@ -681,6 +711,7 @@ export function gitActions(command, cwd) {
     for (const seg of segs) {
       const step = ++seq;
       // Its body runs to the first } that ends a command after it.
+      let readDef = false;
       const def = seg.w[0]?.t === 'function' && seg.w[1] && !seg.w[1].dyn ? seg.w[1] : seg.w.length === 1 && !seg.w[0].dyn && /^\s*\(\s*\)/.test(line.slice(seg.start + seg.raw.length)) ? seg.w[0] : undefined;
       if (def) {
         // A quoted } ends nothing, so the end is found with quoted text blanked; the body is read with only the quote
@@ -689,10 +720,18 @@ export function gitActions(command, cwd) {
         const rest = line.slice(seg.start);
         const end = /[;\n&]\s*\}/.exec(rest.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => ' '.repeat(q.length)));
         const body = end ? rest.slice(0, end.index).replace(/['"]/g, '') : '';
-        if (!end || /\bgit\b/.test(body) || body.split('{').length > 2) defs.add(def.t);
+        // A # or a backslash may put the cut end inside a comment or after an escaped \;, and a later } may be the real end:
+        // such a body is read as before (#858 review).
+        readDef = Boolean(end) && !/[#\\]/.test(rest.slice(0, end.index)) && !rest.slice(end.index + end[0].length).includes('}') && body.split('{').length <= 2 && readsOnly(body);
+        if (!readDef && (!end || /\bgit\b/.test(body) || body.split('{').length > 2)) defs.add(def.t);
       }
       if (!still) tags = null;
       still = false;
+      // function f { git status: the keyword's segment holds the body's first command, a read.
+      if (readDef && seg.w[0].t === 'function') {
+        still = true;
+        continue;
+      }
       const writes = seg.out.some((o) => o.dyn || o.t !== '/dev/null');
       const env = {};
       const words = depth ? seg.w : seg.w.map((x) => expand(x, seg.start));
@@ -868,6 +907,9 @@ export function gitActions(command, cwd) {
       const upload = sub === 'commit' || sub === 'push' ? sub : undefined;
       // A READS step running such a program may hide a push: it scans wide, as it did as an unknown step.
       if (runs && READS.includes(sub)) bad = true;
+      // A read whose own option writes a file (log --output=.git/refs/tags/v1) or runs a program (ls-remote --upload-pack)
+      // may move a ref: it is read as an unknown step (#703).
+      if (STILL.has(sub) && !/^(push|tag)$/.test(sub) && args.some((a) => READ_RUNS.test(a.t) || (sub === 'ls-remote' && /^-u/.test(a.t)))) bad = true;
       if (bad || (unsure && upload)) {
         uncertain(!lost && upload, bad ? [] : args);
         continue;
@@ -877,6 +919,8 @@ export function gitActions(command, cwd) {
       // Only a later tag or push reads tags; without the word on the line, the 3 git calls are skipped.
       else if (/^(fetch|pull)$/.test(sub) && tags && /\b(tag|push)\b/.test(command) && fetchesAway(ctx, sub, args)) still = true;
       if (sub === 'push') pushedHere = true;
+      // git remote update fetches every remote (or the groups named): a push of a tracking ref after it sends what it brings.
+      if (sub === 'remote' && args.some((x) => x.t === 'update')) fetched.add('\0');
       // A git branch listing and git symbolic-ref <name> alone only read.
       const names = args.filter((a) => !a.t.startsWith('-')).length;
       const reads = (sub === 'branch' && !args.some((a) => a.dyn) && (!names || args.some((a) => /^(-l|--list|-a|--all|-r|--remotes|--show-current|--contains|--no-contains|--merged|--no-merged|--points-at)$/.test(a.t)))) || (sub === 'symbolic-ref' && names < 2 && !args.some((a) => a.dyn || /^(-d|--delete)$/.test(a.t)));
@@ -908,13 +952,18 @@ export function gitActions(command, cwd) {
         };
         const one = names.length ? names : [ownRemote(ctx)];
         const own = one.length === 1 && configured(one[0]) ? `refs/remotes/${one[0]}/` : null;
-        refspecs = readings(sub, args).flatMap((r) => r.pos.slice(1)).map((a) => /^\+?([^:]*):(.+)$/.exec(a.t)).filter((m) => m && !(own && m[2].startsWith(own)));
+        const words = readings(sub, args).flatMap((r) => r.pos.slice(1));
+        refspecs = words.map((a) => /^\+?([^:]*):(.+)$/.exec(a.t)).filter((m) => m && !(own && m[2].startsWith(own)));
+        // --refmap gives each refspec with no : its destination (#802 4): one into a local ref makes every such word a source.
+        const maps = args.flatMap((a, k) => (a.t === '--refmap' ? [args[k + 1]] : a.t.startsWith('--refmap=') ? [{ ...a, t: a.t.slice(9) }] : [])).filter(Boolean);
+        const intoLocal = (m) => m.dyn || (/:./.test(m.t) && !(own && m.t.slice(m.t.indexOf(':') + 1).startsWith(own)));
+        if (maps.some(intoLocal)) refspecs.push(...words.filter((a) => !a.t.includes(':')).map((a) => [a.t, a.t.replace(/^\+/, ''), 'refmap']));
         // An expanded word in a fetch or pull that is not from one configured remote may be a refspec into any branch.
         hidden = !own && args.some((a) => a.dyn);
       }
       // Worktrees share refs, so a step in one the line adds that names a branch moves it here too; one that moves
       // only that worktree's HEAD (a rebase, a reset) is read by its own push there.
-      const namesBranch = /^(branch|update-ref|symbolic-ref)$/.test(sub) || ((sub === 'checkout' || sub === 'switch' || sub === 'worktree') && args.some((a) => /^(-[BC]|--force-create)/.test(a.t))) || refspecs.length > 0 || hidden;
+      const namesBranch = /^(branch|symbolic-ref)$/.test(sub) || ((sub === 'checkout' || sub === 'switch' || sub === 'worktree') && args.some((a) => /^(-[BC]|--force-create)/.test(a.t))) || refspecs.length > 0 || hidden;
       const flag = (re) => args.some((a) => re.test(a.t));
       // The words a step reads as names, - (the previous branch) among them, each way its options can be read; an
       // option's value is no name. The words after -- are paths.
@@ -922,9 +971,9 @@ export function gitActions(command, cwd) {
       const pos = [...new Set(rs.flatMap((r) => r.pos))];
       // The words that name a commit the step goes to: not a pull's remote, a new branch's name or a ref being set.
       const renames = flag(/^(-[mMcC]|--move|--copy)$/);
-      // A pull's refspec word starts at its source.
-      const startsOf = (p) => (sub === 'pull' ? p.slice(1).map((a) => (/^\+?[^:]*:./.test(a.t) && !a.dyn ? { t: a.t.replace(/^\+?([^:]*):.*$/s, '$1'), dyn: false } : a)).filter((a) => a.t) : sub === 'update-ref' ? p.slice(1, 2) : sub === 'branch' ? (renames ? [] : p.slice(1)) : /^(symbolic-ref|worktree|bisect)$/.test(sub) ? [] : p);
-      const starts = sub === 'fetch' ? (near ? refspecs.filter((m) => m[1]).map((m) => ({ t: m[1], dyn: false })) : []) : [...new Set(rs.flatMap((r) => startsOf(r.pos)))];
+      // A pull's refspec word starts at its source; src: merges src, and an empty source is HEAD (#802 1, 5).
+      const startsOf = (p) => (sub === 'pull' ? p.slice(1).map((a) => (/^\+?[^:]*:/.test(a.t) && !a.dyn ? { t: a.t.replace(/^\+?([^:]*):.*$/s, '$1') || 'HEAD', dyn: false } : a)) : sub === 'branch' ? (renames ? [] : p.slice(1)) : /^(symbolic-ref|worktree|bisect)$/.test(sub) ? [] : p);
+      const starts = sub === 'fetch' ? (near ? refspecs.map((m) => ({ t: m[1] || 'HEAD', dyn: false })) : []) : [...new Set(rs.flatMap((r) => startsOf(r.pos)))];
       // A word that is neither a commit here nor a path: a name a fetch on the line brings, a refspec source on a
       // remote. What it names cannot be read before the line runs, so every branch is.
       const isPath = (t) => existsSync(resolve(ctx.here ?? ctx.dir, untilde(t)));
@@ -949,8 +998,9 @@ export function gitActions(command, cwd) {
         counts = !flag(/^(-[dDu]|--delete|--set-upstream-to(=.*)?|--unset-upstream|--edit-description)$/) && (flag(/^(-f|--force)$/) || renames || pos.length >= 2);
         if (pos.length < 2) named.push('HEAD');
       }
-      // git merge, rebase, cherry-pick or revert --continue commits the resolution staged now (#727 item 3).
-      if (/^(merge|rebase|cherry-pick|revert)$/.test(sub) && flag(/^--continue$/)) {
+      // git merge, rebase, cherry-pick or revert --continue commits the resolution staged now (#727 item 3); git takes a
+      // prefix of it (--cont, #777).
+      if (/^(merge|rebase|cherry-pick|revert)$/.test(sub) && flag(/^--con(t(i(n(ue?)?)?)?)?$/)) {
         const prior = (entry) => !!entry?.at?.some((a) => a.step < step);
         for (const c of ways(ctx, seg.start)) actions.push({ kind: 'commit', ctx: c, all: false, paths: [], files: [], added, chained: () => false, prior, raw: seg.raw, ...gone(c), afterMove: mine(c).some((m) => !m.pulled) });
       }
@@ -990,6 +1040,23 @@ export function gitActions(command, cwd) {
       } else if (wt && sub === 'commit') still = true;
       else if (wt && !STILL.has(sub) && !BLIND.has(sub) && !/^(add|config)$/.test(sub)) wt.wide = true;
       if (sub === 'tag') {
+        // An annotated tag's message file leaves with the tag: a push after it in this repo reads the file (#703 1).
+        for (let k = 0; k < args.length; k++) {
+          const a = args[k];
+          if (a.t === '--') break;
+          let file;
+          if (a.t === '--file') file = args[++k];
+          else if (a.t.startsWith('--file=')) file = { ...a, t: a.t.slice(7) };
+          else if (/^--(message|local-user|cleanup)$/.test(a.t)) k++;
+          else if (/^-[^-]/.test(a.t)) {
+            // A short group (-aF msg.txt, -aFmsg.txt): -F, -m or -u takes the rest of the word, else the next one.
+            const at = a.t.slice(1).search(/[Fmu]/) + 1;
+            const value = at && (a.t.length > at + 1 ? { ...a, t: a.t.slice(at + 1) } : args[++k]);
+            if (at && a.t[at] === 'F') file = value;
+          }
+          if (file?.dyn) blind ||= 'an expansion names the message file of git tag';
+          else if (file && file.t !== '-') tagFiles.push({ key: moveKey(ctx), path: resolve(ctx.here ?? ctx.dir, untilde(file.t)) });
+        }
         // A tag step it cannot read (or whose commit it cannot find) may move any tag. Its commit
         // counts only when named by HEAD, a local branch or tag, its id, or a remote-tracking ref no
         // push earlier on the line moved (a fetch ends tags already; #354). FETCH_HEAD never counts.
@@ -1014,7 +1081,18 @@ export function gitActions(command, cwd) {
         }
         // A list or a verify (git tag, -l, -v) moves no tag.
         const reads = !args.length || (/^(-l|--list|-v|--verify)$/.test(args[0].t) && !args.some((a) => a.dyn || /^(-d|--delete|-f|--force|-a|-s|-m|-F|-u)$/.test(a.t)));
-        if (!shas.length && !reads) still = false;
+        if (!shas.length && !reads) {
+          still = false;
+          // A tag step not followed above (a delete, after another move, at a tag made on the line) moves a tag a push may
+          // then send, read as it is now (#703 2): a later push reads the commit it names, or every branch and tag.
+          const target = tagMade(args)?.target;
+          const ids = target ? idsOf(ctx, target) : [];
+          // A delete brings no commit, so what a fetch brought is not put on a ref by it.
+          moves.push({ key: moveKey(ctx), ids: new Set(ids), from: /^(-d|--delete)$/.test(args[0]?.t ?? '') ? [] : [...fetched], pulled: false, open: !ids.length });
+          // A substitution the shell runs in this folder names a commit of this repo, which the tag's own repo may hold on
+          // no ref a wide scan reads (#699).
+          if (args.some((a) => a.dyn) && moveKey(ctx) !== moveKey({ dir, env: {} })) blind ||= 'an expansion the shell reads in another folder names the commit git tag points at';
+        }
       }
       if (sub === 'config') {
         // git config <section.key> alone, with only scope or type options, reads that key (incident 2026-11-17:
@@ -1104,12 +1182,39 @@ export function gitActions(command, cwd) {
         for (const c of ways(ctx, seg.start)) {
           const g = gone(c);
           const here = mine(c);
-          const from = [...new Set(here.flatMap((m) => m.from))].filter((n) => n !== pushRemote(c, args));
+          const to = fetched.size ? pushRemote(c, args) : undefined;
+          const from = [...new Set(here.flatMap((m) => m.from))].filter((n) => n !== to);
           if (from.length) g.blind ||= `a fetch or pull earlier in this line brings commits from ${from[0] === '\0' ? 'a remote' : from[0]} that a step then puts on a branch`;
+          // A push of FETCH_HEAD or of a remote's tracking ref that a fetch from another remote earlier on the line fills
+          // sends what that fetch brings, which is not here yet (#802 10, 11).
+          const away = [...fetched].filter((f) => f !== to);
+          const full = (src) => {
+            try {
+              return git(c, ['rev-parse', '--symbolic-full-name', src], [0, 128]).text.trim();
+            } catch (err) {
+              if (err instanceof OutOfTime) throw err;
+              return ''; // a folder not there yet
+            }
+          };
+          const remoteNames = (at) => {
+            try {
+              return git(at, ['remote'], [0, 128]).text.split('\n').filter(Boolean);
+            } catch (err) {
+              if (err instanceof OutOfTime) throw err;
+              return []; // a folder not there yet
+            }
+          };
+          const esc = (f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          // After a fetch of every remote, each configured remote's name counts, so a ref the fetch has yet to make is read.
+          const names = away.includes('\0') ? [...away.filter((f) => f !== '\0'), ...remoteNames(c).filter((f) => f !== to)] : away;
+          const fills = (src) => /^(refs\/)?FETCH_HEAD([~^@]|$)/.test(src) || [src, full(src)].some((n) => (away.includes('\0') && /^(refs\/)?remotes\//.test(n)) || names.some((f) => new RegExp(`^((refs/)?remotes/)?${esc(f)}(/|$)`).test(n)));
+          const sent = away.length && readings('push', args).flatMap((r) => r.pos.slice(1)).map((a) => a.t.replace(/^\+/, '').split(':')[0]).filter(Boolean).find(fills);
+          if (sent) g.blind ||= `a fetch earlier in this line brings ${sent} from ${away[0] === '\0' ? 'a remote' : away[0]}, which is not here yet`;
           const steps = here.filter((m) => !m.pulled);
           // A step none of whose words names a commit (git merge -, a rebase onto the upstream) may bring any local branch.
           const moved = steps.length ? { ids: [...new Set(steps.flatMap((m) => [...m.ids]))], open: steps.some((m) => m.open) } : null;
-          actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...g, tags: new Map(tags ?? []), release, moved });
+          const files = tagFiles.filter((f) => f.key === moveKey(c)).map((f) => f.path);
+          actions.push({ kind: 'push', ctx: c, args, raw: seg.raw, ...g, tags: new Map(tags ?? []), release, moved, files });
         }
       }
     }
@@ -1197,7 +1302,9 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false,
     else if (a.t === '--mirror') revs.add('--all');
     else if (/^--(tags|follow-tags)$/.test(a.t)) revs.add('--tags');
     else if (/^(-d|--delete)$/.test(a.t)) del = true;
-    else if (/^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t)) wide = true;
+    else if (/^(--repo|--receive-pack|--exec)(=|$)/.test(a.t)) wide = true;
+    // A push option (-o ci.skip) is a value for the remote's hooks: no remote and no refspec (#777, #802 13).
+    else if (a.t.startsWith('-') && takesNext('push', a.t)) k++;
     else if (!a.t.startsWith('-')) positional.push(a.t);
   }
   // git push origin tag v1 is git's own form of refs/tags/v1, read on the release line only (#688).
@@ -1251,7 +1358,7 @@ function pushRevs(ctx, args, made = new Map(), pushedTags = [], release = false,
 // scanned when it goes to GitHub.
 function targetHas(ctx, args) {
   const every = ['--remotes'];
-  if (args.some((a) => a.dyn || /^(--repo|-o|--push-option|--receive-pack|--exec)(=|$)/.test(a.t))) return every;
+  if (args.some((a) => a.dyn || /^(--repo|--receive-pack|--exec)(=|$)/.test(a.t))) return every;
   // No remote named: git's own pick (pushRemote, pushDefault, the branch's remote, origin).
   const head = () => git(ctx, ['symbolic-ref', '-q', 'HEAD'], [0, 1]).text.trim();
   // A remote that may be either of two words: nothing is known to be there.

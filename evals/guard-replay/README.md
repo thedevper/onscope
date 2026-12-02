@@ -35,6 +35,19 @@ commands ran in; it only reads them.
   shape are withheld (`scripts/lib/redact.mjs`).
 - `OK` or `STOP` at the end.
 
+## Counting one guard's answers
+
+A PR that changes a guard states the replay's counts for it with this command, so anyone can run it
+again (#713 item 3). It prints the secret scan's answers by kind (`ask`, `block`, `warn`, `error`) over
+the same days:
+
+```
+node evals/guard-replay/replay.mjs --json | node -e 'let t="";process.stdin.on("data",(d)=>(t+=d)).on("end",()=>{const n={};for(const[k,v]of Object.entries(JSON.parse(t).counts)){const[g,kind]=k.split("\t");if(g==="secret-scan")n[kind]=(n[kind]??0)+v}console.log(n)})'
+```
+
+Since #711 the scan reads vendor shapes only, so there is no vendor or heuristic split to count; the
+reason column of the plain report names what each answer found.
+
 ## The threshold
 
 **Read-only commands blocked: 0.** Any other number exits 1 and prints `STOP`: the guard change is not

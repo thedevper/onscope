@@ -31,7 +31,7 @@ const { clean } = await import(pathToFileURL(join(ROOT, 'scripts/lib/redact.mjs'
 // The hook processes keep their own 20 s: the variable is put back before their env is built.
 const budget = process.env.ONSCOPE_SCAN_BUDGET_MS;
 process.env.ONSCOPE_SCAN_BUDGET_MS = String(1e9); // 11 days, under a timer's 2^31 ms
-const { gitActions } = await import(pathToFileURL(join(ROOT, 'scripts/secret-scan.mjs')).href);
+const { gitActions, READS: SCAN_READS } = await import(pathToFileURL(join(ROOT, 'scripts/secret-scan.mjs')).href);
 if (budget === undefined) delete process.env.ONSCOPE_SCAN_BUDGET_MS;
 else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
@@ -64,7 +64,8 @@ async function loadMod() {
 // runs a program that only reads, with no output redirect to a file. Unknown programs are not
 // read-only, so the list errs toward "may write" and a stopper is a sure one.
 const READS = new Set('ls cat head tail less more grep egrep fgrep rg ag wc jq yq echo printf pwd which whereis type file stat du df cut uniq tr column diff cmp comm basename dirname realpath readlink true false test [ [[ read : nl od xxd hexdump strings tree fd md5 shasum sha1sum sha256sum cksum id whoami uname sw_vers ps printenv lsof cd pushd popd sleep'.split(' '));
-const GIT_READS = new Set('status log diff show rev-parse ls-files ls-tree grep blame describe shortlog cat-file merge-base rev-list for-each-ref reflog whatchanged name-rev show-ref symbolic-ref count-objects version help check-ignore var'.split(' '));
+// The read-only plumbing the secret scan reads as reads (#804 item 3: show-branch, verify-commit, verify-tag, diff-tree) joins them.
+const GIT_READS = new Set('status log diff show rev-parse ls-files ls-tree grep blame describe shortlog cat-file rev-list for-each-ref reflog name-rev show-ref symbolic-ref count-objects version help check-ignore var'.split(' ').concat(SCAN_READS));
 const GH_READS = { pr: /^(view|list|diff|checks|status)$/, issue: /^(view|list|status)$/, run: /^(view|list|watch)$/, repo: /^(view|list)$/, release: /^(view|list)$/, auth: /^status$/, search: /./ };
 
 function gitReads(args) {

@@ -34,11 +34,19 @@ export const VENDOR_SHAPES = [
   /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{20,}/, // Slack webhook URL
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/, // PEM private key (clean() also strips the whole span)
   re('<S>eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}'), // JWT
-  re('<S>[a-z][a-z0-9+.-]*://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'), // URL with user:password@
+  // URL with user:password@. The scheme is capped at 32 characters: uncapped, each start in a long dotted line read on to
+  // its end, quadratic (#713 item 4: 8-11 s on a 100k-character line).
+  re('<S>[a-z][a-z0-9+.-]{0,31}://[^\\s:/@]+:[^\\s@/]{3,}@\\S+', 'i'),
   // Authorization: Bearer <token>. 16+ characters, the stricter of the two lists (the scan had 20+): a
   // shorter bearer token is still a credential, and here a guard that asks too often beats one that misses.
   re('<S>Bearer\\s+[A-Za-z0-9._~+/-]{16,}=*', 'i'),
 ];
+
+// An AWS secret access key under its own key name (aws_secret_access_key, AWS_SECRET_ACCESS_KEY, awsSecretAccessKey),
+// with no access key id beside it (#713 item 1): 40 characters of base64, one of them a digit, / or +, so a row of
+// x's or a word stands in. Read by the secret scan with VENDOR_SHAPES; kept out of that list, whose property test
+// samples one token per shape.
+export const AWS_SECRET = re('aws_?secret_?access_?key["\']?\\s*[:=]\\s*["\']?(?=[A-Za-z0-9/+]*[0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])', 'i');
 
 // Stripe publishable keys (pk_live_, pk_test_; always lowercase) ship in web pages by design, so the
 // secret scan takes them out of a line before reading it (scripts/secret-scan.mjs).
@@ -50,6 +58,7 @@ const KEY_NAME = '(?:api[_-]?key|access[_-]?key|secret|token|passw(?:or)?d|pwd)'
 // Shapes of common credentials. A match means the line is dropped, not masked.
 export const CREDENTIAL_SHAPES = [
   ...VENDOR_SHAPES,
+  AWS_SECRET,
   // A written note still drops a Stripe publishable key line (the scan lets it through): that costs one
   // line and asks nobody, and an env line with pk_ often has sk_ beside it.
   STRIPE_PUBLISHABLE,

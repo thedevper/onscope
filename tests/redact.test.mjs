@@ -213,3 +213,14 @@ test('an empty assignment in prose is kept; a real value after = is still droppe
   // split by a blank line, only the whole text reads as a credential, so nothing is kept
   assert.equal(clean(J('X_TO', 'KEN=\n\nsunshine is here')), '');
 });
+
+// #713 item 4: the URL user:password shape read each start of a long dotted line on to its end (27 s for 100k characters
+// on the developer Mac). Capped, it is linear: the bound is far above a linear read and far below the old one.
+test('a long dotted line is read in linear time', () => {
+  for (const l of ['a.'.repeat(50000), 'ab-'.repeat(33000), `${'a.'.repeat(50000)}https://shop:pw-${fill(8, 'q')}@example.invalid`]) {
+    const t = Date.now();
+    hasCredential(l);
+    assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
+  }
+  assert.ok(hasCredential(`x https://shop:pw-${fill(8, 'q')}@example.invalid`));
+});

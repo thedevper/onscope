@@ -2,7 +2,7 @@
 // remote and refspec, --continue, a range, -, --), and the stdin it is given. Every repo here is made up.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { symlinkSync } from 'node:fs';
+import { symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -385,4 +385,243 @@ test('a pull with a refspec into a local branch moves it', () => {
   for (const cmd of ['git pull . upstream/feature:other && git push origin other', `git pull . ${id}:other && git push origin other`, 'git pull -q . +upstream/feature:refs/heads/other; git push origin other']) asks(s.scan(cmd), cmd);
   // Into the pulled remote's own tracking ref it moves no local branch.
   quiet(s.scan('git pull -q origin main:refs/remotes/origin/main && git push origin other'), 'pull into its own tracking ref');
+});
+
+// #699, #691: a tag made in another repo at a commit a substitution names, which the outer shell reads here.
+test('#699, #691: a tag in another repo at a commit a substitution reads here asks', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  git(s.repo, 'merge', '-q', 'fix/example');
+  const other = join(s.home, 'other');
+  git(s.home, 'clone', '-q', join(s.home, 'remote.git'), other);
+  // The other clone holds the commit's objects but no ref to it.
+  git(other, 'fetch', '-q', s.repo, 'main');
+  for (const cmd of [
+    'git -C ../other tag v1 $(git rev-parse main) && git -C ../other push origin v1',
+    'git -C ../other tag -a -m x v1 "$(git rev-parse main)"; git -C ../other push origin v1',
+    'sh -c "cd ../other && git tag v1 $(git rev-parse main) && git push origin v1"',
+    'H=$(git rev-parse main); GIT_COMMON_DIR=../other/.git git tag v1 $H && GIT_COMMON_DIR=../other/.git git push origin v1',
+  ]) asks(s.scan(cmd), cmd);
+  // In its own repo the substitution reads the repo the tag is made in: a clean tag stays quiet.
+  quiet(s.scan('git -C ../other tag v1 $(git -C ../other rev-parse origin/main) && git -C ../other push origin v1', other), 'a tag at a commit the other clone pushed');
+});
+
+// #703 item 1: an annotated tag's message from a file leaves with the tag.
+test('#703 1: a tag made with its message from a file holding a key asks at the push', () => {
+  const s = repos();
+  writeFileSync(join(s.repo, 'msg.txt'), `release notes\n${AWS}\n`);
+  writeFileSync(join(s.repo, 'clean.txt'), 'release notes\n');
+  for (const cmd of [
+    'git tag -a -F msg.txt v1 main && git push origin v1',
+    'git tag -aFmsg.txt v1 main && git push origin refs/tags/v1',
+    'git tag -a --file=msg.txt v1 && git push -q origin v1',
+    'git tag --file msg.txt v1 main; git push origin tag v1',
+    'git tag -s -F ./msg.txt v1 main\ngit push origin --tags',
+  ]) {
+    const res = s.scan(cmd);
+    asks(res, cmd);
+    assert.match(res.reason, /msg\.txt/, cmd);
+  }
+  for (const cmd of ['git tag -a -F clean.txt v1 main && git push origin v1', 'git tag -a -F msg.txt v1 main']) quiet(s.scan(cmd), cmd);
+});
+
+// #703 item 2: a tag deleted and made again on the line, at a commit the remote lacks.
+test('#703 2: a delete and retag of an existing local tag reads the new commit', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  git(s.repo, 'tag', 'vloc', 'main');
+  for (const cmd of [
+    'git tag -d vloc && git tag vloc fix/example && git push origin vloc',
+    'git tag -d vloc; git tag vloc fix/example; git push origin vloc',
+    'git tag --delete vloc\ngit tag -a -m x vloc fix/example\ngit push origin refs/tags/vloc',
+    // A tag step after another move is not recorded; its commit still counts.
+    'git branch -f other main && git tag -f vloc fix/example && git push origin vloc',
+  ]) asks(s.scan(cmd), cmd);
+  quiet(s.scan('git branch -f other main && git tag -f vloc main && git push origin vloc'), 'a retag at a pushed commit');
+});
+
+// #703 comment: a read step whose own option writes a ref or runs a program is no read.
+test('#703 3: a read with --output or --upload-pack is read as an unknown step', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  const c = git(s.repo, 'rev-parse', 'main').trim();
+  for (const cmd of [
+    `git tag v1 ${c} && git log -1 --format=%H --output=.git/refs/tags/v1 fix/example && git push origin v1`,
+    `git tag v1 ${c} && git show -s --output .git/refs/tags/v1 fix/example && git push origin v1`,
+    `git tag v1 ${c} && git ls-remote --upload-pack='git update-ref refs/tags/v1 fix/example;' origin ; git push origin v1`,
+    `git tag v1 ${c} && git ls-remote -u 'git update-ref refs/tags/v1 fix/example;' origin ; git push origin v1`,
+  ]) asks(s.scan(cmd), cmd);
+  quiet(s.scan(`git tag v1 ${c} && git log -1 --format=%H fix/example && git push origin v1`), 'a plain read');
+});
+
+// #777, #802 13: a push option is a value, not the remote, and leaves the target the remote named.
+test('#777, #802 13: a push with -o reads its remote and refspecs', () => {
+  const s = repos();
+  keyUpstream(s);
+  for (const cmd of ['git push -o ci.skip origin upstream/feature:main', 'git push -oci.skip origin upstream/feature:main', 'git push --push-option=ci.skip origin upstream/feature:main', 'git push --push-option ci.skip -q origin upstream/feature:main', 'git branch -f other upstream/feature && git push -o x origin other']) asks(s.scan(cmd), cmd);
+  quiet(s.scan('git push -o ci.skip origin main'), 'a push option on a pushed branch');
+});
+
+// #777: git takes an unambiguous prefix of --continue.
+test('#777: an abbreviated --continue commits the staged resolution', () => {
+  const s = repos();
+  quiet(s.scan('git rebase --cont && git push origin main'), 'nothing staged');
+  s.stage('k2.txt', `${AWS}\n`);
+  for (const cmd of ['git rebase --cont && git push origin main', 'git merge --con; git push origin main', 'git cherry-pick --contin && git push origin main', 'git revert --continu && git push origin main']) asks(s.scan(cmd), cmd);
+});
+
+// #777: a quoted } in a function body ends nothing.
+test('#777: a quoted ; } in a function body leaves the body open', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  for (const cmd of ['f() { echo "; }"; git push origin main; }; git merge -q fix/example; f', "f() { echo '; }'; git push origin main; }; git merge -q fix/example; f"]) asks(s.scan(cmd), cmd);
+});
+
+// #802 1, 5: a pull's src: merges src; an empty source is HEAD.
+test('#802 1, 5: a refspec with no destination or no source', () => {
+  const s = repos();
+  const id = keyUpstream(s);
+  for (const cmd of ['git pull -q . upstream/feature: && git push origin main', 'git pull -q . +upstream/feature: && git push origin main']) asks(s.scan(cmd), cmd);
+  git(s.repo, 'checkout', '-q', '--detach', id);
+  for (const cmd of ['git fetch . :other && git push origin other', 'git fetch -q . +:refs/heads/other && git push origin other']) asks(s.scan(cmd), cmd);
+});
+
+// #802 2, 4: a glob refspec, or a --refmap, from . into local branches.
+test('#802 2, 4: a glob refspec or a refmap into local branches reads every ref the glob names', () => {
+  const s = repos();
+  keyUpstream(s);
+  for (const cmd of [
+    "git fetch . 'refs/remotes/upstream/*:refs/heads/x/*' && git push origin x/feature",
+    "git fetch . refs/heads/main:refs/heads/y 'refs/remotes/upstream/*:refs/heads/x/*' && git push origin x/feature",
+    "git fetch --refmap='refs/remotes/upstream/*:refs/heads/z/*' . 'refs/remotes/upstream/*' && git push origin z/feature",
+    "git fetch --refmap 'refs/remotes/upstream/*:refs/heads/z/*' . refs/remotes/upstream/feature && git push origin z/feature",
+  ]) asks(s.scan(cmd), cmd);
+  quiet(s.scan("git fetch . 'refs/heads/*:refs/heads/x/*' && git push origin x/main"), 'a glob over pushed branches');
+});
+
+// #802 10, 11: what a fetch from another remote brings is not here before the line runs.
+test('#802 10, 11: a push of a ref a fetch from another remote moves on the line asks', () => {
+  const s = repos();
+  keyUpstream(s);
+  git(s.repo, 'update-ref', '-d', 'refs/remotes/upstream/feature');
+  // FETCH_HEAD from an earlier fetch of origin is stale once the line fetches upstream.
+  git(s.repo, 'fetch', '-q', 'origin', 'main');
+  for (const cmd of ['git fetch -q upstream && git push origin upstream/feature:other', 'git fetch -q upstream feature && git push origin FETCH_HEAD:other', 'git fetch upstream; git push origin refs/remotes/upstream/feature:refs/heads/other']) asks(s.scan(cmd), cmd);
+  quiet(s.scan('git fetch -q origin && git push origin origin/main:other'), 'a fetch of the push\'s own remote');
+});
+
+// #802 12: git switch takes no paths; a word after -- is the branch.
+test('#802 12: switch -- <branch> moves HEAD', () => {
+  const s = repos();
+  keyOn(s, 'wip');
+  for (const cmd of ['git switch -q -- wip && git push origin HEAD:other', 'git switch -- wip; git push origin HEAD:main']) asks(s.scan(cmd), cmd);
+});
+
+// #802 16: a function whose body only reads is no hidden step.
+test('#802 16: a function holding only git reads stays quiet', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  for (const cmd of ['f() { git status; } && f', 'f() { git status --short; git log -1 --oneline; }; f', 'function g { git diff --stat; }; g']) quiet(s.scan(cmd), cmd);
+  for (const cmd of ['f() { git status; git push origin fix/example; }; f', 'f() { git log --output=x; git status; }; git merge -q fix/example; f']) asks(s.scan(cmd), cmd);
+});
+
+// #709 1, 2: the release line reads the name after tag as a tag, and only gh auth token as its gh step.
+test('#709 1, 2: release-line pins: tag <name> is refs/tags/<name>; another gh step reads the line as before', () => {
+  const s = repos();
+  keyOn(s, 'rel');
+  git(s.repo, 'tag', 'heads/rel', 'rel');
+  git(s.repo, 'branch', '-f', 'rel', 'main');
+  // heads/rel as a plain name is the clean branch rel; as a tag it holds the key.
+  asks(s.scan('git push origin tag heads/rel'), 'tag heads/rel');
+  git(s.repo, 'tag', '-d', 'heads/rel');
+  keyOn(s, 'fix/example');
+  const push = 'git tag v1 main && GH_TOKEN="$t" git push origin v1';
+  quiet(s.scan(`t="$(gh auth token -u example)" && ${push}`), 'the release line');
+  for (const gh of ['t="$(gh repo sync)"', 't="$(gh auth token -u example | cat)"', 't="$(gh auth token -u example extra)"']) asks(s.scan(`${gh} && ${push}`), gh);
+});
+
+// #802 15: git update-ref is no step the scan reads; as an unknown step it scans every ref, remote-tracking ones too.
+test('#802 15: an update-ref before a push scans every ref', () => {
+  const s = repos();
+  keyUpstream(s);
+  asks(s.scan('git update-ref refs/heads/other upstream/feature && git push origin other'), 'update-ref');
+});
+
+// Code review of the sweep: a glob's * crosses /; a prefix of --upload-pack runs a program; a fetched ref by any name;
+// a message file named by an expansion.
+test('review: nested glob refs, --upl=, fetched refs by any name, an expanded tag message file', () => {
+  const s = repos();
+  const id = keyOn(s, 'fix/example');
+  git(s.repo, 'push', '-q', 'upstream', 'main:main', `${id}:refs/heads/feature/x`);
+  git(s.repo, 'fetch', '-q', 'upstream');
+  git(s.repo, 'branch', '-q', '-D', 'fix/example');
+  asks(s.scan("git fetch . 'refs/remotes/upstream/*:refs/heads/x/*' && git push origin x/feature/x"), 'a nested ref under the glob');
+  const c = git(s.repo, 'rev-parse', 'main').trim();
+  asks(s.scan(`git tag v1 ${c} && git ls-remote --upl='git update-ref refs/tags/v1 upstream/feature/x;' origin; git push origin v1`), '--upl=');
+  for (const cmd of ['git fetch -q --all && git push origin upstream/feature/x:other', 'git fetch -q upstream && git push origin remotes/upstream/feature/x:other', 'git remote -v update && git push origin upstream/feature/x:other']) asks(s.scan(cmd), cmd);
+  asks(s.scan('git tag -a -F "$NOTES" v1 main && git push origin v1'), 'an expanded message file');
+});
+
+// #802 14: a digit in a short option group (pull -j8) is the option's value, not an unknown option that may take the next
+// word: origin stays the remote, a network one, so the pull brings nothing new to push.
+test('#802 14: pull -j8 reads origin as its remote', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  git(s.repo, 'remote', 'set-url', 'origin', 'https://git.example.invalid/shop/demo.git');
+  git(s.repo, 'config', 'remote.origin.pushurl', join(s.home, 'remote.git'));
+  quiet(s.scan('git pull -j8 origin main && git push origin main'), 'pull -j8 origin main');
+});
+
+// #802 14: an option on no list before the only word may take it, leaving no remote: the push may go to the default
+// remote, which lacks what the named one has.
+test('#802 14: a push whose remote word may be an option value reads no remote as having its commits', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  git(s.repo, 'push', '-q', 'upstream', 'fix/example');
+  git(s.repo, 'checkout', '-q', 'fix/example');
+  quiet(s.scan('git push upstream'), 'upstream has it');
+  asks(s.scan('git push --frobnicate upstream'), 'the word may be --frobnicate\'s value');
+});
+
+// #802 14: a reset's words after -- are paths, even one that is also a branch name.
+test('#802 14: reset -- <path> moves no branch, even when a branch has its name', () => {
+  const s = repos();
+  keyOn(s, 'wip');
+  s.stage('wip', 'notes\n');
+  git(s.repo, 'commit', '-q', '-m', 'wip notes');
+  git(s.repo, 'push', '-q', 'origin', 'main');
+  quiet(s.scan('git reset -q -- wip && git push origin main'), 'reset of the path wip');
+});
+
+// Master review of #858, finding 1: a function body cut early at a `; }` inside a comment or after an escaped \; is no
+// read-only body; the call stays a hidden step, so a push in it after the line moves the branch asks.
+test('#802 16: a body whose cut end sits in a comment or after \; stays a hidden step', () => {
+  const s = repos();
+  keyOn(s, 'fix/example');
+  for (const cmd of [
+    'f() {\n  git status\n  # was: git add .; }\n  git push origin other\n}\ngit branch -f other fix/example\nf',
+    'f() { git log \; }; git push origin other; }; git branch -f other fix/example; f',
+    'function g {\n  git status\n  # was: git add .; }\n  git push origin other\n}\ngit branch -f other fix/example\ng',
+  ]) asks(s.scan(cmd), cmd);
+});
+
+// Master review of #858, finding 2: after a fetch of every remote, a configured remote's tracking ref that is not here
+// yet (it arrives with the fetch), and FETCH_HEAD with a suffix, are what the fetch brings.
+test('#802 10, 11: after remote update or fetch --all, an absent tracking ref of a configured remote asks', () => {
+  const s = repos();
+  const id = keyOn(s, 'fix/example');
+  git(s.repo, 'push', '-q', 'upstream', `${id}:refs/heads/feature`);
+  // The key is only on upstream: no local branch and no tracking ref holds it until the fetch.
+  git(s.repo, 'update-ref', '-d', 'refs/remotes/upstream/feature');
+  git(s.repo, 'branch', '-q', '-D', 'fix/example');
+  const red = [];
+  for (const cmd of [
+    'git remote update && git push origin upstream/feature:other',
+    'git remote update upstream && git push origin upstream/feature:other',
+    'git fetch -q --all && git push origin upstream/feature:other',
+    'git fetch -q upstream && git push origin FETCH_HEAD~0:other',
+    'git fetch -q upstream && git push origin FETCH_HEAD^{commit}:other',
+  ]) if (s.scan(cmd).decision !== 'ask') red.push(cmd);
+  assert.deepEqual(red, []);
+  quiet(s.scan('git remote update && git push origin main'), 'a branch no fetch fills');
 });
