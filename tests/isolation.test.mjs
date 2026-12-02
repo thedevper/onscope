@@ -13,7 +13,7 @@ function runOne(body, extra = {}) {
   const dir = tempDir();
   const out = join(dir, 'seen.json');
   const file = join(dir, 'one.test.mjs');
-  writeFileSync(file, `import { test } from 'node:test';\nimport { writeFileSync, mkdirSync } from 'node:fs';\ntest('one', () => {\n  writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env));\n  ${body}\n});\n`);
+  writeFileSync(file, `import { test } from 'node:test';\nimport { readFileSync, writeFileSync, mkdirSync } from 'node:fs';\ntest('one', () => {\n  writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env));\n  ${body}\n});\n`);
   const home = join(dir, 'home');
   const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, 'cfg'), ONSCOPE_MASTER: join(home, 'cfg', 'onscope'), ONSCOPE_CWD: home, ONSCOPE_OTHER: 'x', ...extra };
   const res = spawnSync(process.execPath, ['--import', join(ROOT, 'tests/lib/preload.mjs'), '--test', file], { cwd: dir, env, encoding: 'utf8' });
@@ -21,7 +21,8 @@ function runOne(body, extra = {}) {
 }
 
 test('the preload moves a test run into a throwaway HOME and config dir and drops the caller ONSCOPE_*', () => {
-  const r = runOne('');
+  // #816: the root names its runner's pid, so no sweep removes it while the run lives.
+  const r = runOne(`const pid = Number(readFileSync(process.env.HOME + '/run.pid', 'utf8')); if (![process.pid, process.ppid].includes(pid)) throw new Error('run.pid names ' + pid + ', not the runner');`);
   assert.equal(r.code, 0, r.out);
   assert.ok(r.seen, r.out);
   assert.ok(!r.seen.HOME.startsWith(r.home) && /onscope-suite-/.test(r.seen.HOME), r.seen.HOME);

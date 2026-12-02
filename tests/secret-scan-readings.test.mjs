@@ -10,6 +10,11 @@ import { git, runEntry, sandbox } from './secret-scan-helpers.mjs';
 
 const SCAN = fileURLToPath(new URL('../scripts/secret-scan.mjs', import.meta.url));
 
+// #824: every commit here gets one fixed date, so two commits of the same tree, parent and message are the same commit on
+// every run, not only when the clock happens to keep them in one second. git (secret-scan-helpers) passes this env on;
+// the scan itself drops GIT_* for its own git calls.
+process.env.GIT_AUTHOR_DATE = process.env.GIT_COMMITTER_DATE = '2026-01-01T00:00:00Z';
+
 // Credential shapes are built at run time, so this file itself never holds one.
 const AWS = 'AKIA' + 'Q7EXAMPLEX4MPLE9'.toUpperCase();
 
@@ -107,7 +112,9 @@ test('a -- before a fetch, pull or push remote leaves it the remote', () => {
   keyUpstream(s);
   for (const cmd of ['git fetch -- upstream feature && git merge -q FETCH_HEAD && git push origin main', 'git pull -- upstream feature && git push origin main', `git pull -q -- ${join(s.home, 'up.git')} feature; git push origin main`]) asks(s.scan(cmd), cmd);
   // A commit already on origin is still read when it goes to a second remote (#395), with or without --.
-  keyOn(s, 'fix/on-origin');
+  // Its own file, so it is a commit upstream lacks: the same key file made in the same second as keyUpstream's is the
+  // very commit upstream has, which no push of it sends (#824).
+  keyOn(s, 'fix/on-origin', 'k2.txt');
   git(s.repo, 'push', '-q', 'origin', 'fix/on-origin');
   git(s.repo, 'fetch', '-q', 'origin');
   for (const cmd of ['git push -- upstream fix/on-origin', 'git push -q -- upstream fix/on-origin:main']) asks(s.scan(cmd), cmd);

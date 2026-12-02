@@ -10,13 +10,41 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-// A killed run never reaches finish(), so its HOME stays in the real temp dir. tests/helpers.mjs sweeps old onscope-
-// folders from tmpdir(), but inside a run that is this run's own temp dir (TMPDIR below), so the sweep is done here.
-function sweepStale(dir) {
-  for (const name of readdirSync(dir).filter((n) => n.startsWith('onscope-'))) {
+// A killed run never reaches finish(), so its HOME stays in the real temp dir: an onscope- folder whose top-level mtime is
+// over 6 hours old is taken for such a leftover and removed. tests/helpers.mjs runs this sweep on its tmpdir() when it
+// loads; inside a run that is this run's own temp dir (TMPDIR below), so isolate() sweeps the real one.
+// #816: a live run's root was removed mid-run. Its top-level mtime stays at its start, so age alone does not tell a live
+// root from a leftover: a root holds the pid of the run that made it (PID_FILE), and is kept while that pid is alive.
+// A dead run's pid reused by another process keeps its root until that process ends too: a leak, never a live root lost.
+export const PID_FILE = 'run.pid';
+const running = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM'; // alive, someone else's
+  }
+};
+function live(dir) {
+  let pid;
+  try {
+    pid = Number(readFileSync(join(dir, PID_FILE), 'utf8'));
+  } catch {
+    return false; // no pid file: a test's temp dir, or a root from before #816
+  }
+  return Number.isInteger(pid) && pid > 0 && running(pid);
+}
+export function sweepStale(dir) {
+  let names;
+  try {
+    names = readdirSync(dir).filter((n) => n.startsWith('onscope-'));
+  } catch {
+    return; // no temp dir to sweep
+  }
+  for (const name of names) {
     try {
       const st = statSync(join(dir, name));
-      if (st.isDirectory() && Date.now() - st.mtimeMs > 6 * 3600e3) rmSync(join(dir, name), { recursive: true, force: true });
+      if (st.isDirectory() && Date.now() - st.mtimeMs > 6 * 3600e3 && !live(join(dir, name))) rmSync(join(dir, name), { recursive: true, force: true });
     } catch {
       // gone meanwhile, or not ours to remove
     }
@@ -29,6 +57,7 @@ export const MARK = 'ONSCOPE_TEST_ISOLATED';
 export function isolate() {
   sweepStale(tmpdir());
   const home = mkdtempSync(join(tmpdir(), 'onscope-suite-'));
+  writeFileSync(join(home, PID_FILE), String(process.pid));
   const config = join(home, 'config');
   const desk = join(home, 'desk');
   // Both data folders a test could reach: CLAUDE_CONFIG_DIR's and the default one under HOME.

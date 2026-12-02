@@ -14,15 +14,23 @@ test('loading the helpers clears test folders a killed run left behind, and keep
     const oldRm = join(tmp, 'onscope-rm-old456');
     const fresh = join(tmp, 'onscope-test-new789');
     const other = join(tmp, 'other-old000');
-    for (const d of [old, oldRm, fresh, other]) mkdirSync(join(d, 'sub'), { recursive: true });
+    // #816: a run's root holds its runner's pid; while that pid lives the root is kept, however old its mtime.
+    const live = join(tmp, 'onscope-suite-live01');
+    const dead = join(tmp, 'onscope-suite-dead02');
+    for (const d of [old, oldRm, fresh, other, live, dead]) mkdirSync(join(d, 'sub'), { recursive: true });
+    writeFileSync(join(live, 'run.pid'), String(process.pid));
+    const gone = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+    writeFileSync(join(dead, 'run.pid'), gone.stdout.trim());
     const dayAgo = (Date.now() - 864e5) / 1000;
-    for (const d of [old, oldRm, other]) utimesSync(d, dayAgo, dayAgo);
+    for (const d of [old, oldRm, other, live, dead]) utimesSync(d, dayAgo, dayAgo);
     const res = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(ROOT, 'tests', 'helpers.mjs')).href)})`], { env: { PATH: process.env.PATH, TMPDIR: tmp + '/' }, encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
     assert.equal(existsSync(old), false, 'an old onscope-test- folder goes');
     assert.equal(existsSync(oldRm), false, 'any old onscope- test folder goes');
     assert.equal(existsSync(fresh), true, 'a folder a running test may still use stays');
     assert.equal(existsSync(other), true, 'folders that are not ours stay');
+    assert.equal(existsSync(join(live, 'sub')), true, 'the root of a run still running stays');
+    assert.equal(existsSync(dead), false, 'an old root whose run has ended goes');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

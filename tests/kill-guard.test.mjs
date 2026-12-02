@@ -17,7 +17,11 @@ const IN = `${tag}in`; // a process inside the session's tree
 const OUT = `${tag}out`; // a process outside it
 const PEER = `${tag}peer`; // another claude session
 const dir = tempDir();
-const keep = 'setTimeout(() => {}, 120000)';
+// Each helper lives until its stdin, a pipe from what started it, closes: as long as the test file or the harness, never
+// a fixed time. #835: a harness killed by its timeout under load left its helper running, reparented outside the tree,
+// and the next test's kill of the session's own helper was then rightly refused as reaching outside the session; and a
+// helper on a 120 s timer could die of age in a slow file, before the check that it is still alive.
+const keep = "process.stdin.on('end', () => process.exit()).resume()";
 const link = (name) => {
   mkdirSync(join(dir, name), { recursive: true });
   const p = join(dir, name, name.split('/').at(-1));
@@ -27,8 +31,8 @@ const link = (name) => {
 let outsider, peer;
 
 before(() => {
-  outsider = spawn(link(OUT), ['-e', keep, OUT], { stdio: 'ignore' });
-  peer = spawn(link('peer/claude'), ['-e', keep, PEER], { stdio: 'ignore' });
+  outsider = spawn(link(OUT), ['-e', keep, OUT], { stdio: ['pipe', 'ignore', 'ignore'] });
+  peer = spawn(link('peer/claude'), ['-e', keep, PEER], { stdio: ['pipe', 'ignore', 'ignore'] });
   link(IN);
 });
 after(async () => {
@@ -36,27 +40,37 @@ after(async () => {
   await endChild(peer);
 });
 
-// Runs each command through the hook entry from inside the fake session and gives each hook's stdout.
-function guard(commands, mode = 'default') {
-  const harness = join(dir, 'harness.mjs');
+// Each hook call gets the timeout hooks.json gives it, as Claude Code does; the harness as a whole gets that much per call.
+const callMs = entry.timeout * 1000;
+
+// The harness: from inside the fake session, starts the helper, runs each command through the hook entry and prints
+// each hook's { status, stdout, stderr }. args: [entry, inBin, inTag, commands, mode, pluginRoot, callMs].
+function harness() {
+  const file = join(dir, 'harness.mjs');
   writeFileSync(
-    harness,
+    file,
     `import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-const [h, inBin, inTag, cmds, mode, root] = JSON.parse(process.argv[2]);
-const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: 'ignore' });
+const [h, inBin, inTag, cmds, mode, root, callMs] = JSON.parse(process.argv[2]);
+const child = spawn(inBin, ['-e', ${JSON.stringify(keep)}, inTag], { stdio: ['pipe', 'ignore', 'ignore'] });
 await once(child, 'spawn');
 const out = cmds.map((command) => {
   const input = JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode: mode, tool_input: { command, description: 'x' } });
-  const r = spawnSync(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)), { input, encoding: 'utf8' });
+  const r = spawnSync(h.command, h.args.map((a) => a.replace('\${CLAUDE_PLUGIN_ROOT}', root)), { input, encoding: 'utf8', timeout: callMs });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 });
 child.kill('SIGKILL');
 console.log(JSON.stringify(out));
 `,
   );
-  const root = link(`root${Math.random().toString(36).slice(2, 8)}/claude`);
-  const r = spawnSync(root, [harness, JSON.stringify([entry, join(dir, IN, IN), IN, commands, mode, ROOT])], { encoding: 'utf8', timeout: 60000 });
+  return [link(`root${Math.random().toString(36).slice(2, 8)}/claude`), file];
+}
+const harnessArgs = (commands, mode) => JSON.stringify([entry, join(dir, IN, IN), IN, commands, mode, ROOT, callMs]);
+
+// Runs each command through the hook entry from inside the fake session and gives each hook's stdout.
+function guard(commands, mode = 'default') {
+  const [root, file] = harness();
+  const r = spawnSync(root, [file, harnessArgs(commands, mode)], { encoding: 'utf8', timeout: commands.length * callMs + 10000 });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);
 }
@@ -313,6 +327,23 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
   const res = guard(good);
   good.forEach((c, i) => assert.ok(!denied(res[i]) && res[i].status === 0, `refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`));
   assert.ok(spawnSync('pgrep', ['-f', OUT]).status === 0, 'the outside helper is still alive, so the refusals above were real matches');
+});
+
+// #835: the session's helper outlived a harness its timeout killed, and was then a process outside the session's tree.
+test('a harness killed mid-run leaves no helper running', async () => {
+  const [root, file] = harness();
+  const h = spawn(root, [file, harnessArgs(Array(200).fill(`pkill -f ${OUT}`), 'default')], { stdio: 'ignore' });
+  const helper = () => spawnSync('pgrep', ['-f', `${IN}$`], { encoding: 'utf8' }).stdout.trim(); // its argv ends with the tag
+  const until = async (ok, ms) => {
+    for (const end = Date.now() + ms; !ok() && Date.now() < end;) await new Promise((r) => setTimeout(r, 100));
+    return ok();
+  };
+  try {
+    assert.ok(await until(() => helper() !== '', 30000), 'the harness started its helper');
+  } finally {
+    await endChild(h);
+  }
+  assert.ok(await until(() => helper() === '', 20000), `the helper outlived its harness: pid ${helper()}`);
 });
 
 test('pkill words become pgrep words without the signal', () => {
