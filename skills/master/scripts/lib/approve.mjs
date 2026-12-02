@@ -154,7 +154,8 @@ const namedYes = (text, id, name, { siblings, workers, others, owners }) => {
 // `siblings`: those of them this same worker waits on.
 // `workers`: every worker's name, so a clause that names two workers ("worker-a and worker-b อนุมัติ") is still a plain yes.
 // `owners`: the worker of each id waiting now ({ id: name }).
-export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {} } = {}) {
+// `since`: the id's last decision; a prompt typed at or before it is no yes for the id (#819).
+export function ownerProof(all, id, name, now = Date.now(), { choice, plain, others = [], siblings = [], workers = [], owners = {}, since } = {}) {
   // #763: the newest prompt that is not a peer's message or a notification, as its own entry or typed mid-turn. A peer's
   // message never approves, and one landing after the owner's yes no longer hides it (as with a press, #352).
   let at = all.length;
@@ -176,6 +177,7 @@ export function ownerProof(all, id, name, now = Date.now(), { choice, plain, oth
   const source = e.promptSource ?? e.inputSource;
   if (!ownerTyped(e)) return { ok: false, why: `the latest prompt in the master is not the owner's own (origin ${e.origin?.kind ?? 'none'}, promptSource ${source ?? 'none'}): a worker's or peer's message, a notification or Claude's own text never approves${source === 'suggestion_accepted' ? '. It is an accepted suggestion, Claude\'s own text: say so in your reply and have the owner type the yes in full' : ''}` };
   if (!(now - Date.parse(e.timestamp) < WINDOW_MS)) return { ok: false, why: 'the owner\'s latest prompt is older than 15 minutes' };
+  if (since !== undefined && !(Date.parse(e.timestamp) > Date.parse(since))) return { ok: false, why: `the owner's latest prompt is from before ${id}'s last decision (${since})` };
   if (choice !== undefined && choice !== plain && !text.includes(choice)) return { ok: false, why: `the owner's latest prompt ("${text.slice(0, 80)}") does not name the choice "${choice}"` };
   // A path is no word of the yes ("./worker-a yes" is a plain yes: the name there is a folder's).
   if (!approves(unpathed(text), [name, ...(choice === undefined ? [] : [choice])])) {
@@ -376,7 +378,8 @@ const promptOf = (x) => {
 const OTHERS = new Set(['peer', 'task-notification']);
 const ownerTyped = (e) => typedByOwner(e) || (e?.type === 'queued_command' && e.isMeta !== true && e.origin?.kind === 'human' && e.humanTurn === true
   && e.commandMode === 'prompt' && e.promptSource === undefined && (e.inputSource === undefined || e.inputSource === 'typed' || e.inputSource === 'queued'));
-export function orderProof(all, name, now = Date.now(), { pr } = {}) {
+// `since`: the id's last decision; an order typed at or before it is no yes for the id (#819, as ownerProof).
+export function orderProof(all, name, now = Date.now(), { pr, since } = {}) {
   for (let at = all.length - 1; at >= 0; at--) {
     const p = promptOf(all[at]);
     if (!p || !ownerTyped(p.e)) continue;
@@ -397,6 +400,7 @@ export function orderProof(all, name, now = Date.now(), { pr } = {}) {
     }
     if (!isMerge(text)) continue;
     if (!mine) return { ok: false, why: `the owner's latest merge order ("${text.slice(0, 80)}") does not name ${name}` };
+    if (since !== undefined && !(Date.parse(p.at) > Date.parse(since))) return { ok: false, why: `the owner's merge order ("${text.slice(0, 80)}") is from before the id's last decision (${since})` };
     return { ok: true, entry: e, text };
   }
   return { ok: false, why: `no merge order of the owner's own for ${name} in the master chat within the last hour` };

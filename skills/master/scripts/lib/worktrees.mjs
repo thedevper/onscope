@@ -8,7 +8,8 @@
 // main clone's; .worktreeinclude copies file by file.
 //
 //   node worktrees.mjs sweep [--dry-run] [--repo <path>]…   every worktree with its size and state; removes the
-//                                                           clean merged idle ones, names the rest (default repos:
+//                                                           clean merged idle ones, the build output of the idle ones
+//                                                           it keeps (#792), names the rest (default repos:
 //                                                           the registered ones, <onscope data>/broker.json)
 //   node worktrees.mjs deps [<worktree>]                    clone the main clone's node_modules into it
 import { spawnSync } from 'node:child_process';
@@ -136,6 +137,40 @@ export function ignoredLost(top, main = quiet(() => mainTree(top), '')) {
   }
   return out;
 }
+// #792: build output a kept worktree can lose, as `git status --ignored` lists a wholly ignored folder: a REMADE folder
+// beside a package.json, Flutter's .dart_tool/ and build/ beside a pubspec.yaml, Rust's target/ beside a Cargo.toml,
+// Gradle's build/ and .gradle/ beside a build or settings script. Never a tracked file: a folder git lists whole holds
+// none. Removed for good, as git worktree remove would (the Trash gives no space back); { kib, folders } of what went,
+// or with dryRun of what would.
+const BUILD_MARKERS = [
+  [(d) => REMADE.has(d), ['package.json']],
+  [(d) => d === '.dart_tool' || d === 'build', ['pubspec.yaml']],
+  [(d) => d === 'target', ['Cargo.toml']],
+  [(d) => d === 'build' || d === '.gradle', ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']],
+];
+export function pruneBuilt(top, { dryRun = false } = {}) {
+  const parts = git(['-C', top, 'status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=normal'], true).split('\0');
+  const folders = [];
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (/^(?:[RC].|.[RC])/.test(e)) i++;
+    if (!e.startsWith('!! ') || !e.endsWith('/')) continue;
+    const p = e.slice(3, -1);
+    const name = basename(p);
+    const beside = join(top, dirname(p));
+    if (BUILD_MARKERS.some(([is, marks]) => is(name) && marks.some((m) => existsSync(join(beside, m))))) folders.push(`${p}/`);
+  }
+  let kib = 0;
+  const gone = [];
+  for (const f of folders) {
+    const k = sizeKiB(join(top, f));
+    if (!dryRun && quiet(() => (rmSync(join(top, f), { recursive: true, force: true }), false), true)) continue;
+    kib += k ?? 0;
+    gone.push(f);
+  }
+  return { kib, folders: gone };
+}
+export const builtText = (b, dryRun) => (b?.folders.length ? `; ${dryRun ? 'would remove' : 'removed'} its build output (${human(b.kib)}: ${b.folders.slice(0, 5).join(', ')}${b.folders.length > 5 ? ', …' : ''})` : '');
 const some = (n, what, list) => `it holds ${n} ${what}${n > 1 ? 's' : ''} (${list.slice(0, 5).join(', ')}${n > 5 ? ', …' : ''})`;
 // Why worktree `at` is not clean enough to remove, '' when it is: uncommitted or untracked changes (nested worktrees
 // too), or ignored files that would be lost (ignoredLost). With `scratch` (worker.mjs --end, which moves it to the Trash
@@ -368,17 +403,18 @@ export function judge(repo, e, { base, live = [], workers = [] }) {
     if (!lock) return { keep: `it is locked (${e.locked || 'no reason given'})` };
     if (lockHeld(lock)) return { keep: `its lock's process ${lock.pid} (session ${lock.name}) still runs` };
   }
+  // `idle`: no session, worker, lock or nested worktree keeps it, only its own work: its build output may go (#792).
   const dirty = dirtyLine(at);
-  if (dirty) return { keep: dirty };
-  if (!e.branch) return { keep: DETACHED };
-  if (base.error) return { keep: `its work cannot be checked (${base.error})` };
+  if (dirty) return { keep: dirty, idle: true };
+  if (!e.branch) return { keep: DETACHED, idle: true };
+  if (base.error) return { keep: `its work cannot be checked (${base.error})`, idle: true };
   let missing;
   try {
     missing = unmerged(at, base.ref);
   } catch (err) {
-    return { keep: `cannot tell whether its work is in ${base.ref} (${first(err)})` };
+    return { keep: `cannot tell whether its work is in ${base.ref} (${first(err)})`, idle: true };
   }
-  if (missing) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}` };
+  if (missing) return { keep: `${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : ''}`, idle: true };
   return { remove: true };
 }
 
@@ -450,7 +486,11 @@ export function sweep(repos, { dryRun = false, read = readLive, live = read(), w
       const kib = sizeKiB(e.path);
       const v = judge(repo, e, { base, live, workers });
       const done = v.remove && !dryRun ? removeTree(repo, e, read()) : v;
-      rows.push({ repo, path: e.path, branch: e.branch?.replace(/^refs\/heads\//, ''), kib, removed: Boolean(v.remove && !dryRun && !done.keep), may: Boolean(v.remove), keep: done.keep });
+      // #792: an idle worktree that stays loses its build output; a session that started in it meanwhile keeps it.
+      const fresh = v.idle && !dryRun ? read() : live;
+      const idle = v.idle && Array.isArray(fresh) && !liveIn(fresh, quiet(() => real(e.path), e.path));
+      const built = idle ? quiet(() => pruneBuilt(e.path, { dryRun }), undefined) : undefined;
+      rows.push({ repo, path: e.path, branch: e.branch?.replace(/^refs\/heads\//, ''), kib, removed: Boolean(v.remove && !dryRun && !done.keep), may: Boolean(v.remove), keep: done.keep, ...(built?.folders.length ? { built } : {}) });
     }
   }
   return rows;
@@ -527,15 +567,19 @@ export function sweepText(rows, dryRun = false) {
   let out = '';
   let freed = 0;
   let left = 0;
+  let built = 0;
+  let cleaned = 0;
   for (const x of rows) {
     if (x.error) out += `${x.repo}: ${x.error}\n`;
     else if (x.removed) (freed += x.kib ?? 0), (out += `removed  ${human(x.kib).padStart(7)}  ${x.path} (branch ${x.branch} kept)\n`);
     else if (x.may && dryRun) out += `would go ${human(x.kib).padStart(7)}  ${x.path} (clean, merged, idle)\n`;
-    else (left += x.kib ?? 0), (out += `kept     ${human(x.kib).padStart(7)}  ${x.path}: ${x.keep}\n`);
+    else (left += x.kib ?? 0), (out += `kept     ${human(x.kib).padStart(7)}  ${x.path}: ${x.keep}${builtText(x.built, dryRun)}\n`);
+    if (x.built?.folders.length && !dryRun) (built += x.built.kib), (left -= x.built.kib), cleaned++;
   }
+  const builtTotal = cleaned ? `, build output removed from ${cleaned} kept (${human(built)})` : '';
   const would = rows.filter((x) => x.may && dryRun);
   const kept = rows.filter((x) => !x.removed && !x.error && !(x.may && dryRun)).length;
-  return out + (dryRun ? `${would.length} would go (${human(would.reduce((n, x) => n + (x.kib ?? 0), 0))}), ${kept} kept (${human(left)}); nothing removed (--dry-run)\n` : `${rows.filter((x) => x.removed).length} removed (${human(freed)} freed), ${kept} kept (${human(left)})\n`);
+  return out + (dryRun ? `${would.length} would go (${human(would.reduce((n, x) => n + (x.kib ?? 0), 0))}), ${kept} kept (${human(left)}); nothing removed (--dry-run)\n` : `${rows.filter((x) => x.removed).length} removed (${human(freed)} freed), ${kept} kept (${human(left)})${builtTotal}\n`);
 }
 export const depsText = (r) => (r.cloned ? `cloned node_modules from ${r.cloned} (copy-on-write); run the repo's install as usual, it only fills in what differs\n` : `no clone: ${r.skip}; run the repo's install as usual\n`);
 

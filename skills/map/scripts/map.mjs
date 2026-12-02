@@ -306,7 +306,7 @@ const cmds = {
         // #685: an [อนุมัติ] question this write takes out (compared as --waiting writes it, so one only re-marked or
         // re-spaced stays) is kept in the domain's dropped-asks.jsonl (under domains/, which a sandboxed worker may
         // write) with its own stamp (null when the thread had none), so worker.mjs --pending still names one that left
-        // with no recorded decision and --approved can still record the owner's press of it. Appended once the thread
+        // with no recorded decision; no press of it is ever recorded (#707). Appended once the thread
         // write is done; a log that cannot be written stops nothing: the thread is the worker's to keep.
         const asWritten = (q) => oneMark(S.oneLine(q, 1200).replaceAll(';;', ';'));
         const stampOf = (q) => (mine && iso(stamps[was.indexOf(q)])) || iso(wasAt) || null;

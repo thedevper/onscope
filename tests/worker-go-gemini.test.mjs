@@ -48,7 +48,7 @@ function setup({ file = 'src/app.js', body = 'console.log(1);\n', installed = tr
   assert.equal(ms.status, 0, ms.stderr);
   Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
   writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-08T00:00:00.000Z' }));
-  const go = () => spawnSync(process.execPath, [WORKER, '--go', 'refund', head], { env, cwd, encoding: 'utf8' });
+  const go = () => spawnSync(process.execPath, [WORKER, '--go', 'refund', head, '--deploys', 'no'], { env, cwd, encoding: 'utf8' });
   const gos = () => (existsSync(join(data, 'approvals.jsonl')) ? readFileSync(join(data, 'approvals.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).filter((r) => r.kind === 'go') : []);
   const ran = (h = head, ok = false) => appendFileSync(join(data, 'gemini-runs.jsonl'), `${JSON.stringify({ date: new Date().toISOString(), repo: 'example-app', base: null, head: h, ok, why: ok ? null : 'agy exited 3: print timeout', secs: 600.2, model: 'gemini-4-neon-high' })}\n`);
   return { cfg, tree, head, go, gos, ran };
@@ -115,4 +115,66 @@ test('--go refuses with an update line when the installed gemini-review keeps no
   oldCopy(doc);
   const d = doc.go();
   assert.equal(d.status, 0, d.stderr);
+});
+
+// #801, the --go side: a plugin turned off only in the repo's settings.local.json is off (Claude Code reads that file
+// first); a go on a head whose only attempt was refused before sending says Gemini never read it; branches no test pinned.
+test('--go reads the repo\'s settings.local.json first: off there is off, on there beats the user\'s off', () => {
+  const local = setup();
+  mkdirSync(join(local.tree, '.claude'), { recursive: true });
+  writeFileSync(join(local.tree, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'gemini-review@onscope': false } }));
+  const r = local.go();
+  assert.equal(r.status, 0, r.stderr);
+  const back = setup();
+  writeFileSync(join(back.cfg, 'settings.json'), JSON.stringify({ enabledPlugins: { 'gemini-review@onscope': false } }));
+  mkdirSync(join(back.tree, '.claude'), { recursive: true });
+  writeFileSync(join(back.tree, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'gemini-review@onscope': true } }));
+  assert.match(back.go().stderr, /no go: Gemini was never tried on/, 'on in the repo\'s local file: the user\'s off does not count');
+});
+
+test('a go whose only Gemini attempt was refused before sending says so', () => {
+  const s = setup();
+  appendFileSync(join(s.cfg, 'onscope', 'gemini-runs.jsonl'), `${JSON.stringify({ date: new Date().toISOString(), repo: 'example-app', base: null, head: s.head, ok: false, why: 'the diff holds what looks like a GitHub token; nothing was sent', secs: 0.1, model: null })}\n`);
+  const r = s.go();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Gemini: refused, nothing sent \(the diff holds what looks like a GitHub token; nothing was sent\): Gemini never read this PR\.\n$/);
+  const t = setup();
+  t.ran();
+  assert.doesNotMatch(t.go().stdout, /nothing sent/, 'a timed-out run sent the diff');
+  const u = setup();
+  u.ran(u.head, true);
+  appendFileSync(join(u.cfg, 'onscope', 'gemini-runs.jsonl'), `${JSON.stringify({ head: u.head, ok: false, why: 'the diff holds what looks like a GitHub token; nothing was sent' })}\n`);
+  assert.doesNotMatch(u.go().stdout, /nothing sent/, 'an earlier run read it');
+});
+
+test('--go refuses when the plugin\'s status cannot be read, reads the run log its status names, and ignores a copy outside <config>/plugins', () => {
+  const fake = (s, body) => {
+    const dir = join(s.cfg, 'plugins', 'cache', 'onscope', 'gemini-review', '9.9.9');
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    writeFileSync(join(dir, 'scripts', 'gemini-review.mjs'), body);
+    writeFileSync(join(s.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'gemini-review@onscope': [{ scope: 'user', installPath: dir, version: '9.9.9' }] } }));
+    return dir;
+  };
+  const broken = setup();
+  fake(broken, 'process.stderr.write("boom\\n"); process.exit(4);\n');
+  const b = broken.go();
+  assert.equal(b.status, 1);
+  assert.match(b.stderr, /no go: gemini-review's status could not be read in .* \(exit 4: boom\)/);
+  const named = setup();
+  const log = join(named.cfg, 'elsewhere', 'runs.jsonl');
+  fake(named, `console.log(JSON.stringify({ on: true, runs: ${JSON.stringify(log)} }));\n`);
+  named.ran(); // the default log: not the one its status names
+  assert.equal(named.go().status, 1);
+  mkdirSync(join(named.cfg, 'elsewhere'), { recursive: true });
+  appendFileSync(log, `${JSON.stringify({ head: named.head, ok: false, why: 'agy exited 3' })}\n`);
+  const ok = named.go();
+  assert.equal(ok.status, 0, ok.stderr);
+  const outside = setup({ installed: false });
+  const dir = join(outside.cfg, '..', 'not-plugins', 'gemini-review');
+  mkdirSync(join(dir, 'scripts'), { recursive: true });
+  writeFileSync(join(dir, 'scripts', 'gemini-review.mjs'), 'console.log(JSON.stringify({ on: true }));\n');
+  mkdirSync(join(outside.cfg, 'plugins'), { recursive: true });
+  writeFileSync(join(outside.cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'gemini-review@onscope': [{ scope: 'user', installPath: resolve(dir), version: '9.9.9' }] } }));
+  const o = outside.go();
+  assert.equal(o.status, 0, `a copy outside <config>/plugins is not the installed plugin: ${o.stderr}`);
 });

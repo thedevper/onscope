@@ -159,3 +159,20 @@ test('the brief keeps a worker\'s branch with no upstream and names git branch -
   assert.match(brief, /never `git branch --set-upstream-to` another branch/);
   assert.match(brief, /A push whose answer starts `push auto asks: `.*names the `git config --unset-all …` that fixes it in the state found: run that, then the same push again/);
 });
+
+// #674: a merge that deployed went live on a go the owner had not said yes to; the yes is a press in the pane the go
+// cites. #831: a lost disk lost workers' committed work that was never pushed. #842: a worker refused the squash's
+// force-with-lease push of its own PR branch, reading the go as no lift of "no force push".
+test('the brief raises a deploying merge in the pane, pushes as it goes behind a draft PR, and names the go\'s one force-with-lease', () => {
+  const brief = readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8');
+  const skill = readFileSync(join(ROOT, 'skills', 'master', 'SKILL.md'), 'utf8');
+  assert.match(brief, /where a merge deploys or you cannot tell, say so in your report and, once the PR is open, raise `\[อนุมัติ\] merge PR #<n> into <default> \(deploys to live\) \[merge \| not yet\]`/);
+  assert.match(skill, /--go <worker> <reviewed head> --deploys no\|<approval id>\|full-control/);
+  assert.match(skill, /An unknown deploy path gets no go until a read settles it/);
+  assert.match(brief, /\*\*Push as you go \(#831\):\*\* commit on \{\{branch\}\} in steps and push it after each commit; at the first push open the PR as a draft \(`gh pr create --draft`\)/);
+  assert.match(brief, /In a repo that is not the owner's own .* that first push and the draft are sending to other people: raise them as an `\[อนุมัติ\]`/);
+  assert.match(brief, /mark the PR ready \(`gh pr ready`/);
+  assert.match(skill, /a draft is work in progress, never reviewed or swept as finished/);
+  assert.match(brief, /A go line that names squash-and-fast-forward is the yes for its one `git push --force-with-lease origin \{\{branch\}\}` of your own PR branch \(#842\)/);
+  assert.match(brief, /Sync with the default branch by rebase, never by merging it in/);
+});

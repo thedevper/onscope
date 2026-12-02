@@ -262,7 +262,7 @@ function reviewPoint(p, where) {
 }
 
 const tick = (s) => s.map((x) => `\`${x}\``).join(', ');
-const invokeLine = (skills) => `**Before your first edit,** invoke ${skills.length > 1 ? 'each of these skills' : 'the skill'} ${tick(skills)} with the Skill tool, and work by it.`;
+export const invokeLine = (skills) => `**Before your first edit,** invoke ${skills.length > 1 ? 'each of these skills' : 'the skill'} ${tick(skills)} with the Skill tool, and work by it.`;
 // The brief's role part for a start without --role: each installed role that fits the repo, `{...readRole(), why}`
 // (worker.mjs fitRoles), named as skills to invoke first. Empty when none fits or none is installed.
 export function fittedRoleBrief(roles) {

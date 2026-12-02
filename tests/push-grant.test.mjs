@@ -324,3 +324,19 @@ test('a yes typed mid-turn grants; one typed before the ask, though absorbed aft
   assert.equal(g.status, 0, g.stderr);
   assert.equal(lines(join(s.data, 'push-grants.jsonl')).at(-1).prompt, 'yes');
 });
+
+// #819: a plain yes typed mid-turn answers the reply the owner saw while typing; a reply that showed the id only after
+// the typing (written later in the same turn) is no reply that yes answers.
+test('a mid-turn yes by the worker\'s name grants no id that the master showed only after it was typed', () => {
+  const s = setup();
+  const id = idOf(cli(s, '--ask', 'worker-1', 'feat/a').stdout);
+  const later = (ms) => new Date(Date.now() + ms).toISOString();
+  const midTurn = (text, typedAt) => ({ type: 'attachment', timestamp: later(3000), attachment: { type: 'queued_command', prompt: text, commandMode: 'prompt', origin: { kind: 'human' }, humanTurn: true, timestamp: typedAt } });
+  said(s, { ...reply(`worker-1 ${id} push grant`), timestamp: later(2000) }, midTurn('worker-1 อนุมัติ', later(1000)));
+  const r = cli(s, '--grant', 'worker-1', id);
+  assert.equal(r.status, 1, 'the reply came after the typing');
+  assert.match(r.stderr, /does not name a-[0-9a-f]{8}, nor does your reply just before it show it/);
+  said(s, { ...reply(`worker-1 ${id} push grant`), timestamp: later(500) }, midTurn('worker-1 อนุมัติ', later(1000)));
+  const ok = cli(s, '--grant', 'worker-1', id);
+  assert.equal(ok.status, 0, ok.stderr);
+});

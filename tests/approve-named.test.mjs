@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { orderProof, ownerProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
+import { orderProof, ownerProof, pressedProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
 
 const A = 'a-5678efab';
 const B = 'a-1234abcd';
@@ -195,4 +195,61 @@ test('a task notification absorbed mid-turn after the owner\'s yes does not hide
   const r = one([shownA, { ...typed(`อนุมัติ ${A}`), timestamp: ts(3000) }, ...toolTurn, note]);
   assert.equal(r.ok, true, r.why);
   assert.equal(r.skipped, true, 'the caller is told a row came after the yes');
+});
+
+// #819: branches the mid-turn review found unpinned. A mid-turn entry in bash mode or with a promptSource is not the
+// owner's typed prompt; a queued_command with no time of its own is dated by its row, and one with no origin after the
+// owner's yes ends the search as not the owner's; a typed yes from before the id's last decision is no yes for it; a no
+// typed mid-turn after a press refuses it, dated by its typing.
+test('ownerTyped reads a mid-turn entry as the owner\'s typing only in prompt mode with no promptSource (#819)', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  assert.equal(one([shownA, ...toolTurn, midTurn('yes')]).ok, true);
+  for (const [why, o] of [['bash mode', { commandMode: 'bash' }], ['a promptSource', { promptSource: 'system' }]]) {
+    const r = one([shownA, ...toolTurn, midTurn('yes', o)]);
+    assert.equal(r.ok, false, why);
+    assert.match(r.why, /not the owner's own/, why);
+  }
+});
+
+test('a queued_command with no timestamp is dated by its row; one with no origin after the yes is not the owner\'s (#819)', () => {
+  const shownA = { ...reply(`worker-a asks ${A}`), timestamp: ts(5000) };
+  const r = one([shownA, ...toolTurn, midTurn('yes', { timestamp: undefined })]);
+  assert.equal(r.ok, true, r.why);
+  assert.equal(r.entry.timestamp, ts(500), 'no typed time: the attachment row\'s own');
+  const after = one([shownA, { ...typed('yes'), timestamp: ts(3000) }, ...toolTurn, midTurn('ok', { origin: undefined })]);
+  assert.equal(after.ok, false);
+  assert.match(after.why, /not the owner's own \(origin none/);
+});
+
+test('a typed yes from before the id\'s last decision is no yes for it (#819)', () => {
+  const rows = [{ ...reply(`worker-a asks ${A}`), timestamp: ts(5000) }, { ...typed('yes'), timestamp: ts(3000) }];
+  assert.equal(ownerProof(rows, A, 'worker-a', now, { since: ts(4000) }).ok, true);
+  const r = ownerProof(rows, A, 'worker-a', now, { since: ts(1000) });
+  assert.equal(r.ok, false);
+  assert.match(r.why, new RegExp(`from before ${A}'s last decision`));
+  assert.equal(ownerProof(rows, A, 'worker-a', now, { since: ts(3000) }).ok, false, 'at the decision itself is not after it');
+});
+
+test('a no typed mid-turn after the owner\'s press refuses it, dated by its typing (#819)', () => {
+  const q = `worker-a (${A}): push?`;
+  const press = [
+    { type: 'assistant', timestamp: ts(9000), message: { content: [{ type: 'tool_use', id: 'tp1', name: 'AskUserQuestion', input: { questions: [{ question: q, options: [{ label: 'push' }, { label: 'wait' }] }] } }] } },
+    { type: 'user', timestamp: ts(8000), permissionDecision: { decision: 'accept', source: 'user_temporary' }, message: { content: [{ type: 'tool_result', tool_use_id: 'tp1', content: 'answered' }] }, toolUseResult: { questions: [{ question: q }], answers: { [q]: 'push' } } },
+  ];
+  const pressed = (rows) => pressedProof(rows, A, 'worker-a', now, { choice: 'push', plain: 'push' });
+  assert.equal(pressed(press).ok, true, pressed(press).why);
+  const r = pressed([...press, ...toolTurn, midTurn('no')]);
+  assert.equal(r.ok, false);
+  assert.match(r.why, /after the press reads as a stop or a no/);
+  assert.equal(r.noAt, ts(2000), 'the typed time, not the absorb time');
+  assert.equal(pressed([...press, ...toolTurn, midTurn('no', { inputSource: 'suggestion_accepted' })]).ok, true, 'an accepted suggestion is no no of the owner\'s');
+});
+
+test('a merge order typed before the id\'s last decision is no yes for it (#819, orderProof)', () => {
+  const rows = [{ ...reply('worker-a PR #3 is ready to merge'), timestamp: ts(6000) }, { ...typed('merge worker-a'), timestamp: ts(5000) }];
+  assert.equal(orderProof(rows, 'worker-a', now, { pr: '3' }).ok, true);
+  assert.equal(orderProof(rows, 'worker-a', now, { pr: '3', since: ts(6000) }).ok, true);
+  const r = orderProof(rows, 'worker-a', now, { pr: '3', since: ts(4000) });
+  assert.equal(r.ok, false);
+  assert.match(r.why, /from before the id's last decision/);
 });

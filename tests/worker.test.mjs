@@ -1416,8 +1416,13 @@ test('starts a background session by default: claude --bg in a worktree it made,
 test('a start copies the files .worktreeinclude names; a start again under the name reopens its worktree and branch, any other folder there is refused', () => {
   const s = setup();
   writeFileSync(join(s.repo, '.gitignore'), '.env*\nbuild/\n');
-  writeFileSync(join(s.repo, '.worktreeinclude'), '.env*\n');
+  writeFileSync(join(s.repo, '.worktreeinclude'), '.env*\nnotes.txt\n');
   writeFileSync(join(s.repo, '.env'), 'KEY=demo\n');
+  // #714: a package's .env.example under node_modules matches .env* but is never copied (it left a stub node_modules
+  // that made --deps refuse its clone); notes.txt is named but not gitignored, so it is no ignored file to copy.
+  mkdirSync(join(s.repo, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(join(s.repo, 'node_modules', 'pkg', '.env.example'), 'X=1\n');
+  writeFileSync(join(s.repo, 'notes.txt'), 'mine\n');
   symlinkSync(join(s.repo, 'gone'), join(s.repo, '.env.local')); // dangling: named, never copied, never stops the start
   mkdirSync(join(s.repo, 'build'));
   writeFileSync(join(s.repo, 'build', 'out.js'), '1\n');
@@ -1427,6 +1432,12 @@ test('a start copies the files .worktreeinclude names; a start again under the n
   assert.match(first.stdout, /Not copied from \.worktreeinclude: \.env\.local\./);
   assert.equal(readFileSync(join(tree, '.env'), 'utf8'), 'KEY=demo\n', 'named: copied');
   assert.ok(!existsSync(join(tree, 'build')), 'ignored but not named: not copied');
+  assert.ok(!existsSync(join(tree, 'node_modules')), 'nothing under node_modules (#714)');
+  // #714: the owner's checkout does not show the worktree as an untracked .claude/: the clone's own info/exclude says so.
+  assert.doesNotMatch(gitIn(s.repo, 'status', '--porcelain').stdout, /\.claude/);
+  assert.equal(gitIn(s.repo, 'check-ignore', '-q', '.claude/worktrees/refund').status, 0);
+  assert.ok(!existsSync(join(tree, 'notes.txt')), 'named but not gitignored: not copied');
+  assert.equal(gitIn(tree, 'config', '--get', 'branch.feat/refund.merge').status, 1, 'its branch tracks nothing (--no-track)');
   rmSync(join(tree, '.env')); // one a start did not copy: a reopen fills it
   // Its work, then the worker ended without its worktree removed, and started again (SKILL.md: a fresh session).
   writeFileSync(join(tree, 'refund.md'), 'a refund\n');
@@ -1438,6 +1449,11 @@ test('a start copies the files .worktreeinclude names; a start again under the n
   assert.equal(again.code, 0, again.stderr);
   assert.equal(gitIn(tree, 'rev-parse', 'HEAD').stdout, head, 'its commit kept');
   assert.equal(readFileSync(join(tree, '.env'), 'utf8'), 'KEY=demo\n', 'a reopen copies a named file missing');
+  writeFileSync(join(tree, '.env'), 'KEY=edited in the worktree\n');
+  writeFileSync(s.registry, JSON.stringify({ workers: [] }));
+  assert.equal(start(s, 'refund').code, 0);
+  assert.equal(readFileSync(join(tree, '.env'), 'utf8'), 'KEY=edited in the worktree\n', 'a reopen never overwrites a file there');
+  assert.equal(readFileSync(join(s.repo, '.git', 'info', 'exclude'), 'utf8').split('\n').filter((l) => l === '/.claude/worktrees/').length, 1, 'written once');
   assert.equal(realpathSync(s.claudeCalls().filter((c) => c.argv[0] === '--bg').at(-1).cwd), realpathSync(tree));
   // The branch alone (its worktree removed): checked out again.
   writeFileSync(s.registry, JSON.stringify({ workers: [] }));
@@ -1472,7 +1488,21 @@ test('a background start Claude Code refuses (a folder not trusted) leaves no en
   const res = start(s, 'refund');
   assert.equal(res.code, 1);
   assert.match(res.stderr, /claude --bg did not start refund: Workspace not trusted/);
+  // #714: the worktree and branch it made stay, and the error says so.
+  assert.match(res.stderr, /The worktree \S+\/\.claude\/worktrees\/refund and its branch feat\/refund stay: a start again under the name refund reopens them, or remove them with git -C \S+ worktree remove /);
   assert.deepEqual(workers(s), []);
+});
+
+// #714: a worktree folder deleted by hand stays registered in git; the start names the prune instead of git's cut-off line.
+test('a start whose worktree folder was deleted by hand names git worktree prune', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  writeFileSync(s.registry, JSON.stringify({ workers: [] }));
+  rmSync(join(s.repo, '.claude', 'worktrees', 'refund'), { recursive: true, force: true });
+  const res = start(s, 'refund');
+  assert.equal(res.code, 1);
+  assert.match(res.stderr, /its folder was removed by hand but git still lists it: run git -C \S+ worktree prune, then start again: nothing started/);
+  assert.doesNotMatch(res.stderr, /stay: a start again/, 'nothing was made, so nothing is said to stay');
 });
 
 test('a background job whose session never shows up is stopped and its entry rolled back', () => {
@@ -2040,6 +2070,43 @@ function realTree(s, { push = false, merged = false } = {}) {
 }
 const branches = (s) => gitIn(s.repo, 'branch', '--format=%(refname:short)').stdout.split('\n').filter(Boolean);
 
+// #792: a worktree --end keeps for its own unmerged work loses its build output once its session is stopped.
+test('--end removes the build output of a worktree it keeps for its unmerged work', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = realTree(s, { push: true });
+  mkdirSync(join(s.repo, '.git', 'info'), { recursive: true });
+  writeFileSync(join(s.repo, '.git', 'info', 'exclude'), 'node_modules/\n.env\n');
+  writeFileSync(join(tree, 'package.json'), '{}\n');
+  gitIn(tree, 'add', 'package.json');
+  gitIn(tree, 'commit', '-qm', 'chore: package');
+  mkdirSync(join(tree, 'node_modules', 'x'), { recursive: true });
+  writeFileSync(join(tree, 'node_modules', 'x', 'index.js'), 'x'.repeat(4096));
+  writeFileSync(join(tree, '.env'), 'KEY=demo\n');
+  const res = run(s, ['--end', 'refund']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) [^\n]*; removed its build output \(\d+ KB: node_modules\/\)\. Tell the owner in one line\n/);
+  assert.ok(!existsSync(join(tree, 'node_modules')));
+  assert.equal(readFileSync(join(tree, '.env'), 'utf8'), 'KEY=demo\n', 'an ignored file no build makes again stays');
+  assert.ok(existsSync(join(tree, 'package.json')));
+  // The same with a session working in it (its own resumed in the owner's terminal, or any other): nothing removed.
+  const s2 = setup();
+  assert.equal(start(s2, 'refund').code, 0);
+  const t2 = realTree(s2, { push: true });
+  mkdirSync(join(s2.repo, '.git', 'info'), { recursive: true });
+  writeFileSync(join(s2.repo, '.git', 'info', 'exclude'), 'node_modules/\n');
+  writeFileSync(join(t2, 'package.json'), '{}\n');
+  gitIn(t2, 'add', 'package.json');
+  gitIn(t2, 'commit', '-qm', 'chore: package');
+  mkdirSync(join(t2, 'node_modules', 'x'), { recursive: true });
+  writeFileSync(join(t2, 'node_modules', 'x', 'index.js'), '1\n');
+  s2.session(process.pid, { sessionId: workers(s2)[0].session, cwd: t2, kind: 'interactive', name: 'refund', status: 'busy' });
+  const open = run(s2, ['--end', 'refund']);
+  assert.equal(open.code, 0, open.stderr);
+  assert.doesNotMatch(open.stdout, /removed its build output/);
+  assert.ok(existsSync(join(t2, 'node_modules', 'x', 'index.js')), 'a session working there keeps its build output');
+});
+
 test('--end --remove-worktree removes a clean, merged worktree and keeps its branch', () => {
   const s = setup();
   assert.equal(start(s, 'refund').code, 0);
@@ -2323,8 +2390,9 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   writeFileSync(join(t5, 'node_modules', 'x.js'), '1');
   const env = run(s5, ['--end', 'refund']);
   assert.equal(env.code, 0, env.stderr);
-  assert.match(env.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) that no install, build or main-clone copy gives back\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
+  assert.match(env.stdout, /refund's worktree .* stays: it holds 1 ignored file \(\.env\) that no install, build or main-clone copy gives back; removed its build output \(\d+ KB: node_modules\/\)\. Tell the owner in one line\nno process names refund's worktree in its command\n$/);
   assert.equal(readFileSync(join(t5, '.env'), 'utf8'), 'TOKEN=mine\n');
+  assert.ok(!existsSync(join(t5, 'node_modules')), '#792: the build output of the worktree that stays goes');
 
   // Another worktree inside it, under a folder a build makes again: git would delete that one too.
   const s6 = setup();
@@ -2374,6 +2442,45 @@ test('--end removes a clean, merged worktree by default, names an unmerged one a
   assert.equal(unread.code, 0, unread.stderr);
   assert.match(unread.stdout, /refund's worktree .* stays: claude agents --json could not be read \(.*\), so no session can be shown not to work in it\. Tell the owner in one line\nrefund's session could not be shown as gone \(claude agents --json could not be read\), so no leftover was looked for: none is to be stopped until it is\n$/);
   assert.ok(existsSync(t9));
+});
+
+// #792: 20 worktrees of a Flutter app held 23 GB of build output after their work stopped. A worktree --sweep keeps
+// for its own unmerged or uncommitted work, with no session, worker or lock on it, loses its build output: ignored
+// folders a build makes again beside their marker file; never a .env, another ignored folder or a tracked file.
+test('--sweep removes the build output of an idle worktree it keeps, never a .env, another ignored folder or a worker\'s', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const tree = realTree(s, { push: true, merged: true });
+  mkdirSync(join(tree, 'node_modules', 'x'), { recursive: true });
+  writeFileSync(join(tree, 'node_modules', 'x', 'index.js'), '1\n');
+  const wip = join(s.repo, '.claude', 'worktrees', 'wip');
+  assert.equal(gitIn(s.repo, 'worktree', 'add', '-q', '-b', 'fix/wip', wip).status, 0);
+  writeFileSync(join(wip, '.gitignore'), 'node_modules/\nbuild/\n.dart_tool/\n.env\nnotes/\n');
+  writeFileSync(join(wip, 'package.json'), '{}\n');
+  mkdirSync(join(wip, 'app'));
+  writeFileSync(join(wip, 'app', 'pubspec.yaml'), 'name: app\n');
+  gitIn(wip, 'add', '.gitignore', 'package.json', 'app/pubspec.yaml');
+  assert.equal(gitIn(wip, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'wip').status, 0);
+  for (const f of ['node_modules/pkg/index.js', 'build/out.js', 'app/.dart_tool/cache.bin', 'app/build/app.apk', 'notes/mine.md', '.env']) {
+    mkdirSync(dirname(join(wip, f)), { recursive: true });
+    writeFileSync(join(wip, f), 'x'.repeat(4096));
+  }
+  const dry = run(s, ['--sweep', '--dry-run']);
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.match(dry.stdout, /kept .*worktrees\/wip: [^\n]*; would remove its build output \([^:]+: (?=.*node_modules\/)(?=.*build\/)(?=.*app\/\.dart_tool\/)(?=.*app\/build\/)/);
+  assert.ok(existsSync(join(wip, 'build', 'out.js')), 'a dry run removes nothing');
+  const res = run(s, ['--sweep']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /kept .*worktrees\/wip: .*; removed its build output \(/);
+  assert.match(res.stdout, /^0 removed \(0 KB freed\), 2 kept \([^)]*\), build output removed from 1 kept \(\d+ KB\)$/m);
+  for (const f of ['node_modules', 'build', 'app/.dart_tool', 'app/build']) assert.ok(!existsSync(join(wip, f)), f);
+  for (const f of ['notes/mine.md', '.env', 'package.json', 'app/pubspec.yaml']) assert.ok(existsSync(join(wip, f)), f);
+  assert.ok(existsSync(join(tree, 'node_modules', 'x', 'index.js')), 'a registered worker\'s worktree keeps everything');
+  // A session working in it keeps its build output too.
+  for (const f of ['build/out.js']) { mkdirSync(dirname(join(wip, f)), { recursive: true }); writeFileSync(join(wip, f), '1'); }
+  s.session(process.pid, { sessionId: 'beef0009-0000-4000-8000-wip', jobId: 'beef0009', kind: 'bg', name: 'wip', cwd: wip, status: 'busy' });
+  assert.doesNotMatch(run(s, ['--sweep']).stdout, /worktrees\/wip: .*removed its build output/);
+  assert.ok(existsSync(join(wip, 'build', 'out.js')));
 });
 
 test('--sweep removes a clean, merged, idle worktree of a registered repo, keeps a registered worker\'s, and --deps says why it cannot clone', () => {
@@ -2951,6 +3058,18 @@ test('in Orca, --trust adds the repo to Orca and opens the trust session in a fo
   assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
 });
 
+// #829: a session in Orca's own agent pane (Orca's bundled claude runtime) had no TERM_PROGRAM=Orca, so --open went to
+// Terminal.app; Orca marks such a session with ORCA_AGENT_PANE.
+test('a session in an Orca agent pane with no TERM_PROGRAM=Orca opens the trust session in an Orca tab too', () => {
+  const s = setup({ trust: false });
+  const { ONSCOPE_ORCA_CLI } = withOrca(s);
+  const res = run(s, ['--trust', s.repo], { ONSCOPE_ORCA_CLI, TERM_PROGRAM: '', __CFBundleIdentifier: '', ORCA_AGENT_PANE: '98658c0e-0000-4000-8000-000000000000' });
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /in a new Orca tab, "onscope-trust"/);
+  assert.deepEqual(s.osaCalls(), [], 'no Terminal window');
+  assert.deepEqual(s.calls(), [], 'no cmux');
+});
+
 test('Orca refusing opens the trust session in a Terminal window as before and says Orca refused', () => {
   const s = setup({ trust: false });
   const env = withOrca(s);
@@ -3133,22 +3252,59 @@ test('--scope --owns adds to the files a worker owns and names the full list; --
   const refused = run(s, ['--rebrief', 'refund']);
   assert.equal(refused.code, 1, refused.stdout);
   assert.match(refused.stderr, /set the list again without it, with --scope refund --owns "<globs>" --replace/);
-  // No --scope run prints the token's value, only its shape: add, kept (a stored or a given token) and --replace.
+  // No --scope run prints the token's value, only its shape: add, kept (a stored token) and --replace. A given token
+  // is refused (#800), never stored.
+  const given = run(s, ['--scope', 'refund', '--owns', `api/** ${token}`]);
+  assert.equal(given.code, 1);
+  assert.match(given.stderr, /--owns holds a GitHub token/);
   const said = [
     run(s, ['--scope', 'refund', '--owns', 'lib/**']),
     run(s, ['--scope', 'refund', '--owns', 'api/**']),
-    run(s, ['--scope', 'refund', '--owns', `api/** ${token}`]),
     run(s, ['--scope', 'refund', '--owns', 'api/**', '--replace']),
   ];
+  for (const r of [given, ...said]) assert.ok(!r.stdout.includes(token) && !r.stderr.includes(token), r.stdout + r.stderr);
   for (const r of said) {
     assert.equal(r.code, 0, r.stderr);
-    assert.ok(!r.stdout.includes(token) && !r.stderr.includes(token), r.stdout);
     assert.match(r.stdout, /a text holding a GitHub token/);
   }
-  assert.match(said[3].stdout, /^refund now owns api\/\*\* \(replaced a text holding /);
+  assert.match(said[2].stdout, /^refund now owns api\/\*\* \(replaced a text holding /);
   assert.equal(run(s, ['--rebrief', 'refund']).code, 0, 'the advice taken, the brief is written');
   assert.match(run(s, ['--scope', 'refund', '--replace']).stderr, /--replace goes with --scope <name> --owns/);
   assert.match(run(s, ['--rebrief', 'refund', '--replace']).stderr, /--replace goes with --scope <name> --owns/);
+});
+
+// #800: --scope's refusals echoed a credential-shaped text, a two-word `Bearer <value>` was split past the mask and
+// stored, and an empty --owns widened the worker to the whole clone.
+test('--scope refuses a credential-shaped text or an empty --owns, stores nothing and echoes no value', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund', ['--owns', 'api/refunds/**']).code, 0);
+  const value = 'abc123def456ghi789jkl012';
+  const log = join(s.data, 'scope-events.jsonl');
+  const tries = [
+    ['--scope', 'nobody', '--owns', `Bearer ${value}`],
+    ['--scope', 'refund', '--owns', `Bearer ${value}`],
+    ['--scope', 'refund', '--owns', `api/** Bearer ${value}`],
+    ['--scope', 'refund', '--shares', `Bearer ${value}`],
+    ['--scope', 'refund', '--owns', `Authorization: Bearer ${value}`, '--replace'],
+  ];
+  for (const args of tries) {
+    const r = run(s, args);
+    assert.equal(r.code, 1, args.join(' '));
+    assert.ok(!(r.stdout + r.stderr).includes(value), `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, /holds .*a scope names files, never a credential/);
+  }
+  assert.equal(workers(s)[0].owns, 'api/refunds/**');
+  assert.ok(!existsSync(log) || !readFileSync(log, 'utf8').includes(value));
+  // A start's refusal of prose masks it too.
+  const prose = start(s, 'other', ['--owns', `Bearer ${value}`]);
+  assert.notEqual(prose.code, 0);
+  assert.ok(!prose.stderr.includes(value), prose.stderr);
+  for (const empty of ['', '  ']) {
+    const r = run(s, ['--scope', 'refund', '--owns', empty]);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /--owns "" names no files/);
+  }
+  assert.equal(workers(s)[0].owns, 'api/refunds/**', 'an empty --owns never widens to the whole clone');
 });
 
 test('--scope logs each change of a worker\'s owns or shares after the start, for the review lens (#659)', () => {
@@ -3944,7 +4100,7 @@ test('--go records a go for the worker at the reviewed head; only in the master,
   git('init', '-q');
   git('commit', '-q', '--allow-empty', '-m', 'reviewed');
   const head = git('rev-parse', 'HEAD');
-  const res = run(s, ['--go', 'refund', head.slice(0, 10)]);
+  const res = run(s, ['--go', 'refund', head.slice(0, 10), '--deploys', 'no']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, new RegExp(`^go recorded for refund at ${head.slice(0, 12)} \\(go-[0-9a-f]{8}\\)`));
   assert.match(res.stdout, /a push the remote refuses needs a new --go/, '#717: the go is spent when the push is let through');
@@ -3956,11 +4112,73 @@ test('--go records a go for the worker at the reviewed head; only in the master,
   assert.equal(g.by, 'master');
   // A go is no decision on any request or question.
   assert.match(run(s, ['--approved', 'refund', g.id]).stdout, /^NOT APPROVED/);
-  assert.match(run(s, ['--go', 'refund', 'no-such-ref']).stderr, /no-such-ref is no commit in refund's worktree/);
+  assert.match(run(s, ['--go', 'refund', 'no-such-ref', '--deploys', 'no']).stderr, /no-such-ref is no commit in refund's worktree/);
   assert.match(run(s, ['--go', 'nobody', head]).stderr, /no worker named nobody/);
   assert.match(run(s, ['--go', 'refund']).stderr, /--go takes the worker and the reviewed head/);
   assert.match(run(s, ['--go', 'refund', head], { ONSCOPE_MASTER: '' }).stderr, /not an onscope master session/);
   assert.equal(a.records().length, 1);
+});
+
+// #674: a merge that deploys went live on a go the owner never said yes to (the deploy path was "unknown"). The go says
+// whether the merge deploys; a deploying one cites the owner's allow of the worker's [อนุมัติ] merge question or FULL
+// CONTROL. #719: the go prints the worker's real branch, not a type guess.
+test('--go says whether the merge deploys: no, the owner\'s allowed merge question, or FULL CONTROL; it names the real branch', async () => {
+  const s = setup();
+  const a = approvals(s);
+  const git = (...args) => execFileSync('git', ['-C', a.w.worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgSign=false', ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(a.w.worktree, { recursive: true });
+  git('init', '-q');
+  git('switch', '-q', '-c', 'chore/refund');
+  git('commit', '-q', '--allow-empty', '-m', 'reviewed');
+  const head = git('rev-parse', 'HEAD');
+  for (const said of [[], ['--deploys', ''], ['--deploys', 'unknown']]) {
+    const r = run(s, ['--go', 'refund', head, ...said]);
+    assert.equal(r.code, 1, said.join(' '));
+    assert.match(r.stderr, /no go: say whether merging refund's PR deploys: --deploys no .*A deploy path nobody can tell is no go/);
+  }
+  const merge = '[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]';
+  const rec = (over) => appendFileSync(join(s.data, 'approvals.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), worker: 'refund', kind: 'question', what: merge, decision: 'allow', choice: 'merge', by: 'owner', via: 'master', ...over })}\n`);
+  rec({ id: 'a-11111111', decision: 'deny', choice: undefined });
+  rec({ id: 'a-22222222', by: 'master' });
+  rec({ id: 'a-33333333', what: '[อนุมัติ] push feat/refund and open the PR? [push | wait]', choice: 'push' });
+  rec({ id: 'a-44444444', choice: 'not yet' });
+  rec({ id: 'a-55555555', worker: 'other' });
+  for (const id of ['a-11111111', 'a-22222222', 'a-33333333', 'a-44444444', 'a-55555555', 'a-99999999']) {
+    const r = run(s, ['--go', 'refund', head, '--deploys', id]);
+    assert.equal(r.code, 1, id);
+    assert.match(r.stderr, new RegExp(`no go: ${id} is no merge the owner allowed for refund`));
+  }
+  // No production switch set: production asks, so full-control is refused.
+  assert.match(run(s, ['--go', 'refund', head, '--deploys', 'full-control']).stderr, /no go: production is ask in .*, not FULL CONTROL/);
+  assert.equal(a.records().filter((r) => r.kind === 'go').length, 0);
+  // The same words asked again (an open question since after its allow): that allow was for the earlier ask.
+  const again = `[อนุมัติ] merge PR #12 into main (deploys to live) [merge | not yet]`;
+  const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
+  const qid = questionId(again);
+  rec({ id: qid, at: new Date(Date.now() - 3_600_000).toISOString() });
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: waiting\nowner: ${a.w.session}\nwaiting_on_owner: ${again}\nwaiting_at: ${new Date(Date.now() - 60_000).toISOString()}\n---\n# refund\n`);
+  const old = run(s, ['--go', 'refund', head, '--deploys', qid]);
+  assert.equal(old.code, 1, old.stdout);
+  assert.match(old.stderr, new RegExp(`no go: ${qid} is open again for refund since .*that yes was for an earlier ask`));
+  // The same, asked again on a second thread the worker's session wrote (#820: where the pane shows it), not its own.
+  writeFileSync(threadFile(s, 'refund'), `---\nid: thread:refund\ndomain: shop-demo\nstatus: active\nowner: ${a.w.session}\n---\n# refund\n`);
+  writeFileSync(join(dirname(threadFile(s, 'refund')), 'refund-db.md'), `---\nid: thread:refund-db\ndomain: shop-demo\nstatus: waiting\nsession: ${a.w.session}\nwaiting_on_owner: ${again}\nwaiting_at: ${new Date(Date.now() - 60_000).toISOString()}\n---\n# refund-db\n`);
+  const second = run(s, ['--go', 'refund', head, '--deploys', qid]);
+  assert.equal(second.code, 1, second.stdout);
+  assert.match(second.stderr, new RegExp(`no go: ${qid} is open again for refund since .*that yes was for an earlier ask`));
+  // --pending lists it under the worker, so the worker finds its id there as its brief says.
+  assert.match(run(s, ['--pending']).stdout, new RegExp(`^refund ${qid} question \\[อนุมัติ\\] merge PR #12`, 'm'));
+  // A wrong call names the --go form with --deploys (rules/master.md, SKILL and the usage give the same).
+  assert.match(run(s, ['stray']).stderr, /--go <worker> <reviewed head> --deploys no\|<id>\|full-control/);
+  rec({ id: 'a-66666666' });
+  const ok = run(s, ['--go', 'refund', head, '--deploys', 'a-66666666']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.match(ok.stdout, /Its branch is chore\/refund: name that one in the go line, and say it deploys to live on the owner's yes a-66666666\./);
+  assert.equal(a.records().findLast((r) => r.kind === 'go').deploys, 'a-66666666');
+  const no = run(s, ['--go', 'refund', head, '--deploys', 'no']);
+  assert.match(no.stdout, /Its branch is chore\/refund: name that one in the go line\. Send refund/);
+  git('switch', '-q', '--detach');
+  assert.match(run(s, ['--go', 'refund', head, '--deploys', 'no']).stdout, /on no branch now \(detached HEAD\)/);
 });
 
 test('--approve allow on an adopted or running worker\'s question prints the exact message for SendMessage', () => {
@@ -4021,6 +4239,8 @@ test('--approve on a question the owner answered in the pane says so, records no
   // A delivery from before the question was asked is no answer to it.
   writeFileSync(join(s.data, 'pane-deliveries.jsonl'), `${JSON.stringify({ at: new Date(Date.now() - 120_000).toISOString(), session: a.w.session, text: 'push feat/refund and open the PR? → push', worker: 'refund', by: 'pane' })}\n`);
   listAgents(s, []);
+  // The owner types the yes again after that deny (#819: the first "ok" is from before it, no yes for it now).
+  a.say([a.reply(`refund: ${PUSH_Q} (${id})`), a.prompt('ok', { timestamp: new Date(Date.now() + 1000).toISOString() })]);
   assert.equal(run(s, ['--approve', 'refund', id, 'allow']).code, 0);
   assert.equal(a.records().length, 2);
   assert.equal(a.records()[1].via, 'master');
@@ -4769,13 +4989,13 @@ test('--approved reads a pane press that is not delivered yet from pane-presses.
 
 // #685: the worker took an [อนุมัติ] question out of its thread with no record, and it left --pending unseen. It is named
 // as dropped, never answered: a press of it (or of a later question that offers the same choice) is no allow for it.
-test('--pending names an [อนุมัติ] question taken out of the thread with no record as dropped, not answered; a press never records it (#685)', () => {
+test('--pending names an [อนุมัติ] question taken out of the thread with no record as dropped before a recorded answer; a press never records it (#685)', () => {
   const s = setup();
   const a = pressed(s);
   const other = 'which region? [eu | us]';
   map(s, ['init', 'shop-demo']);
   const drop = () => map(s, ['thread', 'shop-demo', 'refund', '--session', a.w.session, '--waiting', other]);
-  const dropped = new RegExp(`^refund ${a.id} taken out of refund's thread at \\d\\d:\\d\\d: dropped, not answered, not approved: \\[อนุมัติ\\] push feat/refund`, 'm');
+  const dropped = new RegExp(`^refund ${a.id} taken out of refund's thread at \\d\\d:\\d\\d: dropped before a recorded answer, not approved: \\[อนุมัติ\\] push feat/refund`, 'm');
   a.own([a.reply('waiting on the owner')]);
   drop();
   const none = run(s, ['--pending']).stdout;
@@ -5427,6 +5647,18 @@ test('a worker\'s own settings turn off other roles and plugins no role or repo 
   // The domain role keeps the finance plugin it names; both onscope roles are off.
   const deal = offOf('plug-deal', ['--role', 'deal-desk']);
   assert.deepEqual(deal, ['dev-backend@onscope', 'dev-web@onscope', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills', 'vercel@claude-plugins-official']);
+  // #784: --role <lead>,<helper> keeps both roles' plugins on; the lead's rules stay, the helper's skills are named.
+  const both = start(s, 'plug-both', ['--dry-run', '--role', 'deal-desk, dev-web']);
+  assert.equal(both.code, 0, both.stderr);
+  const bothOut = JSON.parse(both.stdout);
+  assert.deepEqual(bothOut.pluginsOff, ['dev-backend@onscope', 'obsidian@obsidian-skills']);
+  assert.equal(bothOut.entry.role, 'deal-desk');
+  assert.deepEqual(bothOut.entry.helpers, ['dev-web']);
+  assert.match(bothOut.brief, /^\*\*Role: deal-desk\*\*/m);
+  assert.match(bothOut.brief, /^\*\*Helper role:\*\* dev-web \(from the dev-web plugin\); the rules, done-check and review questions are the lead role's\. \*\*Before your first edit,\*\* invoke/m);
+  assert.match(start(s, 'plug-twice', ['--dry-run', '--role', 'dev-web,dev-web']).stderr, /names a role twice/);
+  assert.match(start(s, 'plug-none2', ['--dry-run', '--role', ' , ']).stderr, /--role names no role/);
+  assert.match(start(s, 'plug-gone', ['--dry-run', '--role', 'dev-web,no-such-role']).stderr, /--role no-such-role: /);
   // A repo no role fits: every role plugin is off.
   rmSync(join(s.repo, 'go.mod'));
   assert.deepEqual(offOf('plug-none'), ['context7@context7-marketplace', 'deal-desk@example-market', 'dev-backend@onscope', 'dev-web@onscope', 'financial-analysis@claude-for-financial-services', 'frontend-design@claude-plugins-official', 'obsidian@obsidian-skills']);
@@ -5452,6 +5684,17 @@ test('a worker\'s own settings turn off other roles and plugins no role or repo 
   assert.equal(written.enabledPlugins['obsidian@obsidian-skills'], false);
   assert.equal(written.enabledPlugins['onscope@onscope'], undefined);
   assert.match(res.stdout, / Plugins off for it: deal-desk@example-market, dev-web@onscope, financial-analysis@claude-for-financial-services, frontend-design@claude-plugins-official, obsidian@obsidian-skills\./);
+  assert.doesNotMatch(res.stdout, /Its destination names/);
+  // A lead and helper start, then --rebrief: the helper's plugin stays on in its own settings file.
+  assert.equal(start(s, 'plug-pair', ['--role', 'deal-desk,dev-web', '--thread', 'plug-pair']).code, 0);
+  assert.equal(run(s, ['--rebrief', 'plug-pair']).code, 0);
+  const pair = JSON.parse(readFileSync(join(dir, 'plug-pair.json'), 'utf8')).enabledPlugins ?? {};
+  assert.equal(pair['dev-web@onscope'], undefined, 'the helper role stays on after --rebrief');
+  assert.equal(pair['dev-backend@onscope'], false);
+  // #784: a destination that names a plugin this start turns off says so, with the way to keep it on.
+  const named = start(s, 'plug-named', ['--destination', 'QA lead: find the bugs, fix them with dev-web', '--thread', 'plug-named']);
+  assert.equal(named.code, 0, named.stderr);
+  assert.match(named.stdout, /Its destination names dev-web@onscope, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on\./);
   assert.equal(existsSync(ownSettings) ? readFileSync(ownSettings, 'utf8') : null, before);
   // --rebrief reads the fit again, and the worker's own file follows it: no role fits now, so dev-backend is off too.
   rmSync(join(s.repo, 'go.mod'));
@@ -6177,4 +6420,61 @@ test('--end moves the inbox aside, kept, so a later worker of the same name star
   const kept = /1 unread message in its inbox kept in (\S+\.jsonl)/.exec(res.stdout)?.[1];
   assert.ok(kept && existsSync(kept), res.stdout);
   assert.deepEqual(inboxRows(s, 'refund'), []);
+});
+
+// #743: after the owner's /login elsewhere, running background workers kept the old account (a usage-limit error makes
+// a session read no new login), and the master's fixed nudge was dropped by Claude Code as identical to the last one.
+test('--respawn-all respawns each running registered background worker and prints its own nudge, its time in it; one not running is left to its next wake', () => {
+  const s = setup();
+  assert.equal(start(s, 'refund').code, 0);
+  const w = workers(s)[0];
+  s.session(process.pid, { sessionId: w.session, cwd: w.worktree, kind: 'bg', jobId: 'ab12cd34', name: 'refund', status: 'idle' });
+  const res = run(s, ['--respawn-all']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(s.claudeCalls().map((c) => c.argv).filter((a) => a[0] === 'respawn'), [['respawn', 'ab12cd34']]);
+  assert.match(res.stdout, /^refund: respawned \(job ab12cd34\)\. Nudge it with SendMessage to "refund", word for word: Your onscope master "onscope-master" asks you to read your inbox first, .* \(nudge \d\d:\d\d:\d\d UTC\)$/m);
+  assert.match(res.stdout, /goes again in a minute with --nudge <name>\.\n$/);
+  for (const f of readdirSync(join(s.cfg, 'sessions'))) rmSync(join(s.cfg, 'sessions', f));
+  const gone = run(s, ['--respawn-all']);
+  assert.equal(gone.code, 0, gone.stderr);
+  assert.match(gone.stdout, /^refund: not running: its next wake starts it on the current login$/m);
+  assert.equal(s.claudeCalls().filter((c) => c.argv[0] === 'respawn').length, 1, 'nothing more respawned');
+});
+
+// #820 item 4: heldPress's hour bound, its choices check and the press read with no transcript of the worker at all
+// were untested (a mutant of each left every test green).
+test('a held pane press counts within the hour only, for a choice its question offers, and with no transcript of the worker yet (#820)', () => {
+  for (const [why, row, own, code] of [
+    ['a press 59 minutes old', { choice: 'push', text: 'push', at: Date.now() - 59 * 60_000 }, true, 0],
+    ['a press 61 minutes old', { choice: 'push', text: 'push', at: Date.now() - 61 * 60_000 }, true, 1],
+    ['a choice the question does not offer', { choice: 'maybe', text: 'maybe' }, true, 1],
+    ['a not-now press, read as a no', { choice: 'ไม่ทำ: not now', text: 'ไม่ทำ: not now' }, true, 2],
+    ['a press with no transcript of the worker', { choice: 'push', text: 'push' }, false, 0],
+  ]) {
+    const t = setup();
+    const b = pressed(t, { askedAgo: 2 * 3_600_000 });
+    if (own) b.own([b.reply('busy')]);
+    appendFileSync(join(t.data, PANE_PRESSES), pressLine({ worker: 'refund', what: PUSH_Q, at: Date.now(), ...row }));
+    const out = run(t, ['--approved', 'refund', b.id]);
+    assert.equal(out.code, code, `${why}: ${out.stdout}`);
+    assert.equal(b.records().length, code === 1 ? 0 : 1, why);
+    if (code !== 1) assert.equal(b.records()[0].via, 'pane', why);
+  }
+});
+
+// #820 item 8: the pane shows a worker's question from a second thread its session wrote, but --approved read only its
+// registered thread, so a press there never yielded APPROVED.
+test('--approved reads a press on a question in a second thread the worker\'s session wrote, never one of another session (#820)', async () => {
+  const { questionId } = await import('../skills/master/scripts/lib/approve.mjs');
+  for (const [why, session, code] of [['its own session\'s second thread', null, 0], ['another session\'s thread', 'other-session-0001', 1]]) {
+    const t = setup();
+    const b = pressed(t, { question: '[อนุมัติ] run the migration? [run | wait]', other: null });
+    b.own([b.reply('busy')]);
+    const second = join(dirname(threadFile(t, 'refund')), 'refund-db.md');
+    writeFileSync(second, `---\nid: thread:refund-db\ndomain: shop-demo\nstatus: waiting\nsession: ${session ?? b.w.session}\nwaiting_on_owner: ${PUSH_Q}\nwaiting_at: ${b.asked}\nwaiting_stamps: ${b.asked}\nwaiting_stamps_at: ${b.asked}\n---\n# refund-db\n`);
+    appendFileSync(join(t.data, PANE_PRESSES), pressLine({ worker: 'refund', what: PUSH_Q, at: Date.now(), choice: 'push', text: 'push' }));
+    const out = run(t, ['--approved', 'refund', questionId(PUSH_Q)]);
+    assert.equal(out.code, code, `${why}: ${out.stdout}`);
+    assert.equal(b.records().length, code ? 0 : 1, why);
+  }
 });

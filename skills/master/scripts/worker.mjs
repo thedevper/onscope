@@ -37,7 +37,7 @@
 //                                       (lib/approve.mjs); recorded in D/approvals.jsonl, then passed to the worker
 //   node worker.mjs --approved <worker> <id>   run by a worker: prints APPROVED only when D/approvals.jsonl holds the
 //                                       owner's allow for it; the owner's press in the master pane is recorded there first
-//   node worker.mjs --go <worker> <reviewed head>   the master's merge go (#573): the broker passes that worker's next
+//   node worker.mjs --go <worker> <reviewed head> --deploys no|<id>|full-control   the master's merge go (#573, #674): the broker passes that worker's next
 //                                       <branch>:main push that fast-forwards origin/main, once
 //   node worker.mjs --scope <name> [--owns <files> [--replace]] [--shares <files>]   add to the files an existing worker
 //                                       owns (--replace sets that list instead), or set the files it shares
@@ -80,7 +80,7 @@ import { openWindow } from './terminal.mjs';
 import { answerOf, gitCommonDirArgs, inOrca, openInOrca, ORCA_CLI, orcaArgv } from './lib/orca.mjs';
 import { claudeArgv } from '../../../scripts/lib/caller.mjs';
 import { jobsSince, liveSessions, quiet, sameDir, startedJobs, threadHolder, threadId } from '../../../scripts/lib/sessions.mjs';
-import { cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
+import { builtText, pruneBuilt, cloneDeps, defaultBase, depsText, DETACHED, dirtyLine, git, scratchFree, liveIn, lockHeld, mainTree, nestedIn, readLive, registeredRepos, sessionLock, sweep, sweepText, uncommitted, unmerged, who, worktreeList } from './lib/worktrees.mjs';
 import { branchOk } from '../../git/branch.mjs';
 import { STALE_TOOL_KEYS as STALE, staleToolKeys } from '../../../scripts/lib/install.mjs';
 import { which as findOnPath, refuseInside } from '../../../scripts/lib/tools.mjs';
@@ -93,12 +93,15 @@ import { absDir } from '../../../scripts/lib/posix.mjs';
 import { withLock } from '../../../scripts/lib/lock.mjs';
 import { APPROVAL_FROM, APPROVALS_FILE, DENIAL_FROM, GO, WAKE_FAILED, isGate, isReview, approvalsOf, entries as transcriptEntries, lastDecision, ownerProof, paneProof, pressedProof, orderProof, isMerge, isStop, mergePush, queued, questionId, record as recordApproval, pushAsksLine, requestLine, RELAY_MS, unTagged, choicesOf, choiceLabel } from './lib/approve.mjs';
 import { globsOf, ownsMatcher, pathy, scopeGlobs } from './lib/globs.mjs';
-import { catalogItems, findRole, fittedRoleBrief, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
+import { catalogItems, findRole, fittedRoleBrief, invokeLine, pluginOn as loadsIn, POINTS, readRole, ROLE_FILE, roleBrief } from './lib/role.mjs';
 import { CREDENTIAL_SHAPES } from '../../../scripts/lib/redact.mjs';
+import { effective, loosening, readSafety, scopesFor } from '../../../scripts/safety.mjs';
 import { batchText, inboxFile, MASTER_BOX, send as sendInbox, take as takeInbox, unread as unreadInbox } from '../../../scripts/lib/inbox.mjs';
 
+// #714: what a failed start leaves behind (its worktree and branch, once made), said after any failure's own words.
+let failNote = '';
 const fail = (msg) => {
-  process.stderr.write(`onscope worker: ${msg}\n`);
+  process.stderr.write(`onscope worker: ${msg}${failNote}\n`);
   process.exit(1);
 };
 // #602: a brief is a plain file the worker reads into its transcript, so it never holds a live token. A master that
@@ -233,7 +236,7 @@ function masterSettings(cwd) {
 function notInstalled() {
   if (!under(ROOT, real(join(CFG, 'plugins')))) return;
   const installed = installedRoot(CFG);
-  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version (${installed ?? 'none found'}). Run worker.mjs only as: node ${WORKER_CMD}`);
+  if (ROOT !== (installed && real(installed))) throw new Error(`this is onscope from ${ROOT}, not the installed version (${installed ?? 'none found'}). ${installed ? `Run worker.mjs only as: node ${WORKER_CMD}` : 'Install onscope first (claude plugin install onscope@onscope), then run worker.mjs as the master skill says'}`);
 }
 // Settings from before 0.3.1 recorded the tools' full paths (env ONSCOPE_GIT, ONSCOPE_CLAUDE, ONSCOPE_NODE)
 // and named that node in the allow rules. Such a file, otherwise as onscope wrote it, is read as the current
@@ -275,7 +278,8 @@ async function openTerminal(name, cwd, line) {
   const wait = Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) >= 1000 ? Number(process.env.ONSCOPE_CMUX_TIMEOUT_MS) : 15000;
   const go = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: wait });
   let orca = '';
-  if (inOrca(process.env.TERM_PROGRAM)) {
+  // #829: a session in Orca's own agent pane may have no TERM_PROGRAM=Orca; Orca still marks it with ORCA_AGENT_PANE.
+  if (inOrca(process.env.TERM_PROGRAM) || Boolean(process.env.ORCA_AGENT_PANE)) {
     const commonDir = (d) => {
       const r = spawnSync('git', gitCommonDirArgs(d), { encoding: 'utf8', timeout: 5000 });
       return r.status === 0 ? r.stdout : '';
@@ -394,8 +398,8 @@ try {
   parsed = parseArgs({
     allowPositionals: true,
     options: Object.fromEntries(
-      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model'].map((k) => [k, { type: 'string' }])
-        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
+      ['repo', 'name', 'domain', 'thread', 'destination', 'type', 'owns', 'master', 'end', 'bind', 'who', 'reported', 'scope', 'rebrief', 'rethread', 'check', 'out-of-scope', 'trust', 'parent', 'wake', 'adopt', 'approve', 'approved', 'ask', 'role', 'shares', 'go', 'inbox', 'report', 'nudge', 'model', 'deploys'].map((k) => [k, { type: 'string' }])
+        .concat([['dry-run', { type: 'boolean' }], ['pending', { type: 'boolean' }], ['master-settings', { type: 'boolean' }], ['open', { type: 'boolean' }], ['tmux', { type: 'boolean' }], ['stopped', { type: 'boolean' }], ['remove-worktree', { type: 'boolean' }], ['keep-worktree', { type: 'boolean' }], ['sweep', { type: 'boolean' }], ['respawn-all', { type: 'boolean' }], ['deps', { type: 'boolean' }], ['replace', { type: 'boolean' }]]),
     ),
   });
 } catch (err) {
@@ -427,20 +431,22 @@ if (o.sweep || o.deps) {
   process.exit(0);
 }
 // Only --wake, --ask, --approve, --approved, --go and --report take words that are no option's value.
-if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> and --report <worker> "<report>" take one`);
+if (positionals.length && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && o.report === undefined) fail(`unexpected argument "${positionals[0].slice(0, 40)}": only --wake <name> "<message>", --ask <worker> "<question>" ["<choice>"…], --approve <worker> <id> allow|deny, --approved <worker> <id>, --go <worker> <reviewed head> --deploys no|<id>|full-control and --report <worker> "<report>" take one`);
 // #572: the inbox commands are one each: --inbox <name> reads, --report <worker> writes the master's, --nudge <worker> wakes.
 const boxCmds = ['inbox', 'report', 'nudge'].filter((k) => o[k] !== undefined);
 if (boxCmds.length) {
   const extra = Object.keys(o).filter((k) => o[k] !== undefined && k !== boxCmds[0]);
   if (extra.length) fail(`--${boxCmds[0]} goes on a run of its own: --${extra[0]} is another command`);
 }
-const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'];
+const master = o.trust === undefined && !boxCmds.length && !o['master-settings'] && !o.end && !o.bind && !o.who && o.wake === undefined && o.ask === undefined && o.approve === undefined && o.approved === undefined && o.go === undefined && !o.pending && !o.reported && !o.scope && !o.rebrief && !o.rethread && !o['dry-run'] && !o['respawn-all'];
 // owns must name files: the pane's ON SCOPE strip reads only tokens with a slash, a wildcard or a file
 // extension (lib/globs.mjs pathy), so prose alone ("blog repo") left it blind (owner 2026-11-03).
 // No --owns means the whole clone.
+// #800: a refusal never echoes a credential-shaped text back, only its shape's name (as the success lines do).
+const shown80 = (s) => (shapeOf(s) ? `a text holding ${shapeOf(s)}` : `"${s.slice(0, 80)}"`);
 const ownsOf = (v) => {
   const s = v?.trim() || '**';
-  if (!s.split(/[\s,]+/).some(pathy)) fail(`--owns "${s.slice(0, 80)}" names no files: give globs such as "src/**" or "/abs/repo/**" (prose alone is not checked)`);
+  if (!s.split(/[\s,]+/).some(pathy)) fail(`--owns ${shown80(s)} names no files: give globs such as "src/**" or "/abs/repo/**" (prose alone is not checked)`);
   return s;
 };
 // --shares: files more than one worker adds its own entries to (a locale catalog, a changelog), so no merge order is
@@ -448,7 +454,7 @@ const ownsOf = (v) => {
 const sharesOf = (v) => {
   const s = v?.trim();
   if (!s) return undefined;
-  if (!s.split(/[\s,]+/).every(pathy)) fail(`--shares "${s.slice(0, 80)}" must be globs only, such as "messages/*.json CHANGELOG.md"`);
+  if (!s.split(/[\s,]+/).every(pathy)) fail(`--shares ${shown80(s)} must be globs only, such as "messages/*.json CHANGELOG.md"`);
   return s;
 };
 // The repo's tracked test files that test an owned source file but fall outside owns: the same base name less
@@ -541,8 +547,9 @@ const skillDirs = (dir) => quiet(() => readdirSync(dir).filter((n) => existsSync
 // The plugins installed for this user or this repo, and `on(id)`: the entry of one that loads in repoDir, or nothing.
 function pluginsFor(repoDir) {
   const plugins = quiet(() => readJson(join(CFG, 'plugins', 'installed_plugins.json'))?.plugins, {});
-  // Turned off in the user's or the repo's settings (enabledPlugins id: false): its skills do not load.
-  const off = (id) => [join(CFG, 'settings.json'), join(repoDir, '.claude', 'settings.json')].some((f) => quiet(() => readJson(f)?.enabledPlugins?.[id], null) === false);
+  // Turned off (enabledPlugins id: false) where Claude Code reads it: the repo's settings.local.json, then its
+  // settings.json, then the user's, the first that names it deciding (#801: a local-only off used to read as on).
+  const off = (id) => [join(repoDir, '.claude', 'settings.local.json'), join(repoDir, '.claude', 'settings.json'), join(CFG, 'settings.json')].map((f) => quiet(() => readJson(f)?.enabledPlugins?.[id], null)).find((v) => typeof v === 'boolean') === false;
   const here = real(repoDir);
   const on = (id) => !off(id) && (Array.isArray(plugins[id]) ? plugins[id] : []).find((e) => ['user', 'managed'].includes(e?.scope) || (typeof e?.projectPath === 'string' && real(e.projectPath) === here));
   return { plugins, on };
@@ -656,7 +663,7 @@ try {
     noBackslash([SHIMS]);
     noGlob([SHIMS]);
     notInstalled();
-  } else if (master || o.wake !== undefined || o.nudge !== undefined || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
+  } else if (master || o.wake !== undefined || o.nudge !== undefined || o['respawn-all'] || o.inbox === MASTER_BOX || o.ask !== undefined || o.approve !== undefined || o.go !== undefined || (o.bind && o.adopt !== undefined)) {
     // --bind --adopt points a worker at a session the owner named, and safety-confirm takes a registered session's word
     // as the master's: only the master runs it, as only the master wakes. --pending only reads (the registry, the
     // queue, the threads, all in the data folder), so it runs from any folder and any session: the master in a
@@ -775,7 +782,9 @@ const reportLine = (name) => `node ${WORKER_CMD} --report ${name} "<report>"`;
 const WAKE_FROM = `Message from your onscope master "${MASTER_NAME}", sent with worker.mjs --wake or --nudge because your session had stopped. This wake is the master's, not the owner's, and never an approval itself: an approval in your inbox counts only after the check it names:\n\n`;
 const nudgeText = (name, id) => (id
   ? `Message ${id} from your onscope master "${MASTER_NAME}" waits in your inbox. Read your inbox now with ${inboxLine(name)} and act on what it holds.`
-  : `Your onscope master "${MASTER_NAME}" asks you to read your inbox first, with ${inboxLine(name)}, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with ${reportLine(name)}.`);
+  : `Your onscope master "${MASTER_NAME}" asks you to read your inbox first, with ${inboxLine(name)}, and act on what it holds; then, if your PR is open and your report to the master is not sent yet, send it now with ${reportLine(name)}. (nudge ${new Date().toISOString().slice(11, 19)} UTC)`);
+// #743: Claude Code drops a peer message identical to the sender's previous one, so a nudge with no message id carries
+// its time: two nudges are never the same words.
 async function wakeWorker(name, words, { record = true } = {}) {
   const said = words.join(' ').trim();
   if (record && (!said || words.length > 1)) throw new Error('--wake takes the worker\'s name and one quoted message: --wake <name> "<message>"');
@@ -837,6 +846,33 @@ async function wakeWorker(name, words, { record = true } = {}) {
   if (r.outcome === 'busy' || r.outcome === 'open') notWoken(`${r.outcome === 'open' ? 'open in a terminal' : 'running'}${detail}`);
   if (r.outcome === 'unreached') throw new Error(`could not wake ${name}${detail}${m ? kept : '; nothing was sent'}. Try once more later with --nudge ${name}, then tell the owner`);
   throw Object.assign(new Error(`${r.outcome === 'forked' ? 'Claude Code started a copy of the session instead of waking it' : 'the session is up again but its transcript does not show the nudge'}${detail}. It may have reached ${name}: do not send it again${kept}; tell the owner in one line`), { mayHaveReached: true });
+}
+
+// --respawn-all (#743): a running background session keeps the login it read when its process started; a usage-limit
+// error makes it read none again, so after the owner's /login elsewhere every wake still runs on the old account.
+// `claude respawn <job>` gives each running registered background worker a new process on the current login (never
+// `claude respawn --all`, which restarts the owner's own background sessions too, nor a daemon restart, which ends
+// them all); each then gets its own nudge line, its time in it. One not running needs none: its next wake starts it.
+async function respawnAll() {
+  const reg = (readRegistry().workers ?? []).filter((w) => w.kind === 'bg' && w.session);
+  const live = await liveOf(reg);
+  if (!live.read) fail('claude agents --json could not be read, so no running worker can be told apart: nothing was respawned');
+  const claude = need('claude');
+  let out = '';
+  for (const w of reg) {
+    const s = live.of(w);
+    if (s?.kind !== 'bg') {
+      out += `${w.name}: ${s ? 'open in a terminal, its own process: not respawned' : 'not running: its next wake starts it on the current login'}\n`;
+      continue;
+    }
+    const job = s.jobId || s.sessionId.slice(0, 8);
+    const r = spawnSync(claude, ['respawn', job], { encoding: 'utf8', timeout: 60e3 });
+    out += r.status === 0
+      ? `${w.name}: respawned (job ${job}). Nudge it with SendMessage to "${w.name}", word for word: ${nudgeText(w.name)}\n`
+      : `${w.name}: claude respawn ${job} failed (${(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim().split('\n')[0].slice(0, 200)}): not respawned\n`;
+  }
+  process.stdout.write(`${out || 'no background worker is registered\n'}A nudge SendMessage cannot deliver right after a respawn (Failed to send) goes again in a minute with --nudge <name>.\n`);
+  process.exit(0);
 }
 
 // --inbox <name>: run by a worker on its own name (its brief says when), or by the master on `master`: every unread
@@ -952,10 +988,12 @@ function asksOf(w) {
 }
 // A worker's open questions and when each was asked: its thread's, stamped there, then the master's asks the thread
 // does not hold (the same text is one question, one id).
+// #820 item 8: every thread the pane shows the worker's questions from (heldTexts), not only its registered one, so
+// --pending lists, --approve finds and --go's re-ask check sees a question on a second thread its session wrote.
 function openQuestions(w) {
-  const text = threadText(w.thread);
-  const mine = approvalsOf(rawLine(text, 'waiting_on_owner'));
-  return [...mine.map((what) => ({ what, at: askedAt(text, what), stamp: stampOf(text, what) })), ...asksOf(w).filter((r) => !mine.includes(r.what)).map((r) => ({ ...r, stamp: r.at }))];
+  const held = heldTexts(w).flatMap((text) => approvalsOf(rawLine(text, 'waiting_on_owner')).map((what) => ({ what, at: askedAt(text, what), stamp: stampOf(text, what) })));
+  const mine = held.map((x) => x.what);
+  return [...held, ...asksOf(w).filter((r) => !mine.includes(r.what)).map((r) => ({ ...r, stamp: r.at }))];
 }
 const questionsOf = (w) => openQuestions(w).map((x) => x.what);
 const hhmm = (t) => new Date(t).toTimeString().slice(0, 5);
@@ -988,7 +1026,8 @@ function pendingList() {
   process.exit(0);
 }
 // #685: one the worker took out of its thread leaves only on a decision recorded since it was asked; until then it is
-// named for the hour as dropped, not answered. A press is never looked for here: a dropped one is no gate a press can
+// named for the hour as dropped before a recorded answer (#707: the owner may have pressed it before it left; that
+// press stays unrecorded, so the worker asks again). A press is never looked for here: a dropped one is no gate a press can
 // answer, so nothing offers or records an allow for it.
 function droppedLines(w) {
   const { rows, unread } = droppedOf(w, questionsOf(w));
@@ -996,7 +1035,7 @@ function droppedLines(w) {
   return rows.flatMap(({ what: q, at, asked, id }) => {
     const d = lastDecision(D, w.name, id);
     if (d && Date.parse(d.at) >= Date.parse(asked)) return [];
-    return [`${w.name} ${id} taken out of ${w.name}'s thread at ${hhmm(at)}: dropped, not answered, not approved: ${q}`];
+    return [`${w.name} ${id} taken out of ${w.name}'s thread at ${hhmm(at)}: dropped before a recorded answer, not approved: ${q}`];
   });
 }
 // The master's own transcript: <config>/projects/<its cwd's folder>/<session>.jsonl, else any folder (a session moved by
@@ -1022,7 +1061,7 @@ function goneWhy(name, id) {
   if (asked && Date.now() >= asked + wait) return `${name}'s request ${id} is no longer in the queue: its wait ended at ${hhmm(asked + wait)} with no answer, so it was denied and did not run. ${name} asks the master in its thread for it; run --pending for the ids now`;
   return `${name} has no open request or [อนุมัติ] question ${id} (decided in the pane, or reworded): run --pending for the ids now`;
 }
-// #573: --go <worker> <reviewed head>: the master's merge go, after its review, as the go line is sent. It records a
+// #573: --go <worker> <reviewed head> --deploys no|<id>|full-control: the master's merge go, after its review, as the go line is sent. It records a
 // mark the broker spends on the worker's next `git push origin <its branch>:main` that fast-forwards origin/main, once
 // (owner 2026-11-27: no nonce, no hour, no tree match). The head is only recorded, as the commit the master reviewed.
 function go(name, [rev, ...more]) {
@@ -1033,12 +1072,44 @@ function go(name, [rev, ...more]) {
   const r = spawnSync('git', ['-C', w.worktree, 'rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { encoding: 'utf8', timeout: 10_000 });
   const head = r.status === 0 ? r.stdout.trim() : '';
   if (!/^[0-9a-f]{40}$/.test(head)) fail(`${rev} is no commit in ${name}'s worktree ${w.worktree}`);
+  const deploys = deployYes(name, w, o.deploys);
   const unproved = geminiUntried(w.worktree, head);
   if (unproved) fail(unproved);
-  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
+  // #719: the go line names the branch the worker really works on, not one guessed from the PR's type.
+  const b = spawnSync('git', ['-C', w.worktree, 'branch', '--show-current'], { encoding: 'utf8', timeout: 10_000 });
+  const branch = b.status === 0 ? b.stdout.trim() : '';
+  const rec = { at: new Date().toISOString(), worker: name, id: `go-${randomBytes(4).toString('hex')}`, kind: GO, head, deploys, by: 'master', via: 'master', master: quiet(() => readJson(join(D, 'master-session.json'))?.sessionId, null) ?? null };
   recordApproval(D, rec);
-  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).\n`);
+  process.stdout.write(`go recorded for ${name} at ${head.slice(0, 12)} (${rec.id}): its next git push origin <its branch>:main that fast-forwards origin/main passes without a prompt, once: the go is spent when that push is let through, so a push the remote refuses needs a new --go. ${branch ? `Its branch is ${branch}: name that one in the go line` : `Its worktree is on no branch now (detached HEAD): name the branch from its PR in the go line`}${deploys === 'no' ? '' : `, and say it deploys to live on ${deploys === FULL_CONTROL ? 'FULL CONTROL' : `the owner's yes ${deploys}`}`}. Send ${name} the go line now with --wake ${name} "<go line>", so it waits in its inbox (#572).${geminiSaid}\n`);
   process.exit(0);
+}
+// #674: a merge that deploys is production, so a go says whether it does: `no` (the master read the deploy triggers),
+// the id of the owner's allow of the worker's [อนุมัติ] merge question (a press in the pane or the owner's yes recorded
+// by --approve), or `full-control` where the production switch for the worktree is FULL CONTROL. No answer (or
+// "unknown") is no go. The master's `no` is trusted: code cannot read every hosting platform (a limit, docs/formats.md).
+const FULL_CONTROL = 'full-control';
+function deployYes(name, w, said) {
+  const how = `--deploys no (read the repo's deploy triggers first: SKILL.md "Does a merge deploy"), --deploys <id> (the owner's yes to ${name}'s [อนุมัติ] merge question, from --pending) or --deploys ${FULL_CONTROL}`;
+  if (said === undefined || said === '' || said === 'unknown') fail(`no go: say whether merging ${name}'s PR deploys: ${how}. A deploy path nobody can tell is no go until a read settles it (#674)`);
+  if (said === 'no') return 'no';
+  if (said === FULL_CONTROL) {
+    let v;
+    try { v = effective(readSafety(), 'production', scopesFor(w.worktree)).value; } catch (e) { fail(`no go: the production switch could not be read (${e.message}): give ${name}'s merge question's id instead`); }
+    if (!loosening('production', v)) fail(`no go: production is ${v} in ${w.worktree}, not FULL CONTROL: a merge that deploys needs the owner's yes, ${name}'s [อนุมัติ] merge question pressed in the pane, given as --deploys <id>`);
+    return FULL_CONTROL;
+  }
+  const last = lastDecision(D, name, said);
+  const r = panePressed(name, said, last).rec ?? last;
+  // An allow from before the question's current ask (the same words asked again for a later PR: a question's id is its
+  // text's hash) is no yes for this one; nor is any while that ask is still open.
+  const since = openQuestions(w).filter((x) => questionId(x.what) === said).map((x) => Date.parse(x.at ?? '')).filter(Number.isFinite);
+  const at = Date.parse(r?.via === 'pane' && r?.promptAt ? r.promptAt : r?.at ?? '');
+  if (r && since.some((t) => !(at >= t))) fail(`no go: ${said} is open again for ${name} since ${new Date(Math.max(...since)).toISOString()}, after its last decision (${r.at}): that yes was for an earlier ask. ${how}`);
+  const picked = r?.choice ?? choicesOf(r?.what ?? '')[0];
+  if (!r || r.kind !== 'question' || r.decision !== 'allow' || r.by !== 'owner' || !isMerge(unTagged(r.what ?? '')) || (picked !== undefined && (!isMerge(picked) || isStop(picked)))) {
+    fail(`no go: ${said} is no merge the owner allowed for ${name} (${r ? `its last decision is ${r.decision} by ${r.by}${r.what ? ` on "${String(r.what).slice(0, 80)}"` : ''}` : 'no decision recorded for it'}): ${how}`);
+  }
+  return said;
 }
 // Owner 2026-11-30 (gemini-proof): the review skill runs Gemini at depth 1 and 2 when the gemini-review plugin is
 // installed and on, and a go must not skip it. Why the go for `head` waits, else null: the plugin loads in the worktree
@@ -1060,6 +1131,7 @@ function geminiScript(tree) {
   }
   return null;
 }
+let geminiSaid = '';
 function geminiUntried(tree, head) {
   const script = geminiScript(tree);
   if (!script) return null;
@@ -1069,7 +1141,13 @@ function geminiUntried(tree, head) {
   if (!out.on) return null;
   // A copy older than the run log (before 0.3.0) names none: past depth 0, no run of it could ever let the go through.
   const runs = typeof out.runs === 'string' && isAbsolute(out.runs) ? out.runs : null;
-  if (runs && transcriptEntries(runs).some((r) => r?.head === head)) return null;
+  const tried = runs ? transcriptEntries(runs).filter((r) => r?.head === head) : [];
+  if (tried.length) {
+    // #801: an attempt refused before sending (a secret-looking diff) counts, but Gemini never read the PR: said plainly.
+    const last = tried.at(-1);
+    if (!tried.some((r) => r.ok === true) && /nothing was sent/.test(String(last.why ?? ''))) geminiSaid = ` Gemini: refused, nothing sent (${String(last.why).slice(0, 160)}): Gemini never read this PR.`;
+    return null;
+  }
   let base;
   try { base = defaultBase(tree).ref; } catch (e) { return `no go: ${e.message}, to read ${head.slice(0, 12)}'s review depth against, and gemini-review is on there with no run for it`; }
   const d = spawnSync(process.execPath, [join(ROOT, 'skills', 'review', 'scripts', 'depth.mjs'), base, head], { cwd: tree, encoding: 'utf8', timeout: 60_000 });
@@ -1138,7 +1216,9 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const rows = file ? transcriptEntries(file) : [];
   const owners = Object.fromEntries([...reg.flatMap((x) => [...requestsOf(x, all).map((r) => [r.id, x.name]), ...questionsOf(x).map((y) => [questionId(y), x.name])]), ...grantAsks.map((r) => [r.id, r.worker])]);
   const siblings = [...requestsOf(w, all).map((r) => r.id), ...questionsOf(w).map(questionId), ...grantAsks.filter((r) => r.worker === w.name).map((r) => r.id)].filter((x) => x !== id);
-  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
+  // #819: a typed yes from before the id's last decision (a later pane deny of it) is no yes for it, as for a press.
+  const decidedAt = lastDecision(D, name, id)?.at;
+  let proof = !allow ? { ok: false } : file ? ownerProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, siblings, workers: reg.map((x) => x.name), owners, since: decidedAt }) : { ok: false, why: `no transcript of the master's session ${sid} under ${join(CFG, 'projects')}` };
   // #352: the owner's press in the master's own AskUserQuestion that holds the id, a peer's message after it or not.
   // #371: a question the worker reworded (a new id) takes the owner's press on its old wording when its text differs
   // only in spacing, --pending listed the old id for this worker alone, no worker asked anything between that run and
@@ -1152,17 +1232,18 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const worker = [WORKER_CMD, ...(WORKER_CMD.startsWith(`${home()}/`) ? [`~${WORKER_CMD.slice(home().length)}`] : [])];
   const reworded = q ? { text: q, choices, since: lastDecision(D, name)?.at, asks, worker } : undefined;
   // #763: a typed yes from before this id was asked is no yes for it, though only peers' messages came since. When the
-  // ask's time is not recorded, a yes a peer's message or a notification came after is refused: it may be that old one.
+  // ask's time is not recorded, a yes a peer's message, a notification or a meta line came after is refused: it may be that
+  // old one (#819: the refusal names the meta line too).
   const askedAt = asks.find((a) => a.worker === name && a.id === id)?.at;
-  if (proof.ok && (Number.isFinite(askedAt) ? !(Date.parse(proof.entry.timestamp) >= askedAt) : proof.skipped)) proof = { ok: false, why: Number.isFinite(askedAt) ? `the owner's latest prompt is from before ${id} was asked` : `a peer's message or a notification came after the owner's latest prompt, and when ${id} was asked is not recorded, so the yes may be older than it` };
-  const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: lastDecision(D, name, id)?.at, reworded }) : null;
+  if (proof.ok && (Number.isFinite(askedAt) ? !(Date.parse(proof.entry.timestamp) >= askedAt) : proof.skipped)) proof = { ok: false, why: Number.isFinite(askedAt) ? `the owner's latest prompt is from before ${id} was asked` : `a peer's message, a notification or a meta line came after the owner's latest prompt, and when ${id} was asked is not recorded, so the yes may be older than it` };
+  const pressed = allow && file ? pressedProof(rows, id, name, Date.now(), { choice, plain: choices[0], others, since: decidedAt, reworded }) : null;
   if (pressed && !proof.ok) proof = pressed.ok ? pressed : { ok: false, why: `${proof.why}; nor did the owner press it: ${pressed.why}` };
   // Not the latest prompt: the owner's earlier merge order for this worker's merge question or push (#295, #299).
   if (allow && !proof.ok && file) {
     const chosen = choice ?? choices[0];
     const mergeQ = q !== undefined && isMerge(unTagged(q));
     if (mergeQ ? isMerge(chosen ?? 'merge') && !isStop(chosen ?? '') : mergePush(req)) {
-      const o = orderProof(rows, name, Date.now(), { pr: /#(\d+)/.exec(q ?? '')?.[1] });
+      const o = orderProof(rows, name, Date.now(), { pr: /#(\d+)/.exec(q ?? '')?.[1], since: decidedAt });
       proof = o.ok ? { ...o, via: 'order' } : { ok: false, why: `${proof.why}; nor is there an earlier order: ${o.why}` };
     } else if (mergeQ) proof.why += `; an earlier merge order passes only a plain merge choice, and "${chosen}" is none`;
   }
@@ -1291,9 +1372,23 @@ function heldPress(name, q, asked) {
   if (!choices.includes(choice) && !/^(?:ไม่ทำ|เก็บไว้ทำทีหลัง):/.test(choice)) return undefined;
   return { decision: choice === choices[0] ? 'allow' : 'deny', choice, entry: { timestamp: r.at, promptSource: 'pane-press' }, text: String(r.text ?? choice) };
 }
+// #820 item 8: the threads the pane shows a worker's questions from (mods/master-pane.tsx heldThreads): its registered
+// thread, and one its session (the registry's or the last live id) wrote that no registered worker holds.
+function heldTexts(w) {
+  const reg = readRegistry().workers ?? [];
+  const registered = new Set(reg.map((x) => x.thread).filter(Boolean));
+  const ids = new Set([w.session, lastLive(lastLiveIds(), w)].filter(Boolean).map((x) => quiet(() => sessionSlug(x), x)));
+  const own = threadText(w.thread);
+  const more = quiet(() => listDomains(), []).flatMap((d) => {
+    const dir = join(domainDir(d), 'threads');
+    return quiet(() => readdirSync(dir), []).filter((f) => f.endsWith('.md')).map((f) => readText(join(dir, f)));
+  }).filter((t) => { const f = frontmatter(t); return f.id !== w.thread && ids.has(f.session) && !registered.has(f.id); });
+  return [own, ...more];
+}
 function panePressed(name, id, last) {
   const w = (readRegistry().workers ?? []).find((x) => x.name === name);
-  const text = w ? threadText(w.thread) : '';
+  const texts = w ? heldTexts(w) : [''];
+  const text = texts.find((t) => approvalsOf(rawLine(t, 'waiting_on_owner')).some((x) => questionId(x) === id)) ?? texts[0];
   const open = rawLine(text, 'waiting_on_owner').split(' ;; ').map((x) => x.trim()).filter(Boolean);
   const q = approvalsOf(rawLine(text, 'waiting_on_owner')).find((x) => questionId(x) === id);
   if (!q) return { why: `${id} is no open [อนุมัติ] question in ${name}'s thread (keep it there until --approved prints APPROVED or DENIED)` };
@@ -1563,7 +1658,11 @@ try {
     const tree = ended && first ? (first.keep ? first : (unsure ?? late ?? (first.gone ? first : removeWorktree(ended, first)))) : undefined;
     process.stdout.write(ended ? `${cut}${run ? `stopped ${o.end}'s background session (job ${job}${stays}) and ` : ''}removed ${o.end} from the worker registry${run || ended.kind === 'bg' ? '' : ended.kind === 'adopted' ? `; session ${ended.session} is the owner's own again and stays open, nothing stopped` : '; its session stays open'}${boxNote}\n` : `no worker named ${o.end}\n`);
     // Once ended, a worktree that must stay is reported, not failed: the end itself worked.
-    if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
+    // #792: a worktree that stays for its own work alone loses its build output once its session is stopped; never while
+    // any session (its own resumed in a terminal included) works in it, or when that cannot be read.
+    const liveNow = tree?.keep && tree === first && first.idle && !unsure ? readLive(CFG) : undefined;
+    const built = Array.isArray(liveNow) && !liveIn(liveNow, first.idle) && !(live?.read && live.of(ended)) ? quiet(() => pruneBuilt(first.idle), undefined) : undefined;
+    if (tree) process.stdout.write(tree.keep ? `${o.end}'s worktree ${ended.worktree} stays: ${tree.keep}${builtText(built)}. Tell the owner in one line\n` : tree.gone ? `${o.end}'s worktree ${ended.worktree} was already gone\n` : `removed ${o.end}'s worktree ${ended.worktree}${tree.trashed ? ' (its tmp/ went to the Trash)' : ''}; its branch stays\n`);
     // Only a background worker whose session is gone leaves leftovers; an adopted or terminal one, or a bg one open in the
     // owner's terminal, still runs and its processes are its own.
     // One whose listing could not be read and that no stop ended may still run: nothing is looked for either.
@@ -1587,6 +1686,14 @@ try {
     process.exit(0);
   }
   if (o.scope) {
+    // #800: a credential-shaped text is refused before anything is read or stored (workers.json, scope-events.jsonl),
+    // as a worker start refuses one in its brief, and never echoed; the worker's name is not echoed either then.
+    for (const [flag, v] of [['--owns', o.owns], ['--shares', o.shares]]) {
+      if (typeof v === 'string' && shapeOf(v)) fail(`${flag} holds ${shapeOf(v)}: a scope names files, never a credential. Nothing was changed`);
+    }
+    if (shapeOf(o.scope)) fail(`--scope holds ${shapeOf(o.scope)}: give a worker's name. Nothing was changed`);
+    // #800: an empty --owns is no list; it used to read as the whole clone and widen the worker to everything.
+    if (o.owns !== undefined && !o.owns.trim()) fail('--owns "" names no files: give the globs to add, or leave --owns out to keep what it owns');
     // --shares alone keeps owns; --owns alone keeps shares.
     const shares = o.shares === undefined ? undefined : sharesOf(o.shares) ?? null;
     const set = {};
@@ -1653,6 +1760,7 @@ try {
   }
   if (o.wake !== undefined) await wakeWorker(o.wake, positionals);
   if (o.nudge !== undefined) await wakeWorker(o.nudge, [], { record: false });
+  if (o['respawn-all']) await respawnAll();
   if (o.inbox !== undefined) readInbox(o.inbox);
   if (o.report !== undefined) await report(o.report, positionals);
   if (o.approved !== undefined) approvedCheck(o.approved, positionals);
@@ -1678,14 +1786,17 @@ try {
       let roleNote = '';
       let roleId;
       let roleObj;
+      let helperObjs = [];
       if (typeof w.role === 'string') {
         roleId = '';
         try {
           const r = roleFor(w.role, w.repoPath);
           roleId = r.id;
           roleObj = r;
-          roleText = roleBrief(r);
+          helperObjs = (Array.isArray(w.helpers) ? w.helpers : []).flatMap((h) => quiet(() => [roleFor(h, w.repoPath)], []));
+          roleText = `${roleBrief(r)}${helperBrief(helperObjs)}`;
           roleNote = roleLine(r);
+          if (helperObjs.length < (w.helpers?.length ?? 0)) roleNote += ` A helper role of it could not be read, so the brief leaves it out.`;
         } catch (err) {
           roleNote = ` Its role ${w.role} could not be read (${err.message.split('\n')[0].slice(0, 200)}), so the brief has no role part now.`;
         }
@@ -1712,7 +1823,7 @@ try {
       // names load at its next wake; a role that could not be read leaves the file as it was.
       const own = join(D, 'worker-settings', `${w.name}.json`);
       if (roleId !== '' && existsSync(own)) {
-        const roles = roleObj ? [roleObj] : fitRoles(w.repoPath);
+        const roles = roleObj ? [roleObj, ...helperObjs] : fitRoles(w.repoPath);
         const off = quiet(() => pluginsOff(w.repoPath, roles, typeof w.role === 'string'), null);
         if (off) {
           try {
@@ -1847,13 +1958,24 @@ if (!registeredRepos().includes(repo) && !boundDomains(repo).length) fail(`${rep
 // --role: the role plugin's connection points (lib/role.mjs), read before anything is written, so a role that cannot
 // be read starts nothing.
 let role = null;
+// #784: --role a,b: the first is the lead (its rules, done-check and review questions), each other one a helper whose
+// plugin stays on and whose skills the brief names, so a QA-led task keeps the dev role's fixing skills too.
+let helpers = [];
 if (o.role !== undefined) {
-  const name = o.role.trim();
-  try {
-    role = roleFor(name, repo);
-  } catch (err) {
-    fail(`--role ${name}: ${err.message}`);
-  }
+  const names = o.role.split(',').map((x) => x.trim()).filter(Boolean);
+  if (!names.length) fail('--role names no role: give one, or several as --role <lead>,<helper>');
+  if (new Set(names).size !== names.length) fail(`--role ${o.role.trim()} names a role twice`);
+  const read = (name) => {
+    try {
+      return roleFor(name, repo);
+    } catch (err) {
+      return fail(`--role ${name}: ${err.message}`);
+    }
+  };
+  [role, ...helpers] = names.map(read);
+}
+function helperBrief(hs) {
+  return (hs.length ? `\n**Helper role${hs.length > 1 ? 's' : ''}:** ${hs.map((r) => `${r.role} (from the ${r.plugin} plugin)`).join(', ')}; the rules, done-check and review questions are the lead role's.${hs.some((r) => r.brief?.skills.length) ? ` ${invokeLine(hs.flatMap((r) => r.brief?.skills ?? []))}` : ''}` : '');
 }
 if (o.adopted) await adopt(o.adopted);
 
@@ -1948,8 +2070,10 @@ const oldTerminal = readJson(join(D, 'broker.json'))?.workerTerminal === true ? 
 // before #580 keeps the shared file its job names (worker-settings.json, worker-settings-unsandboxed.json), rewritten
 // while it is registered.
 const workerSettings = join(D, 'worker-settings', `${o.name}.json`);
-const offPlugins = pluginsOff(repo, role ? [role] : fitted, Boolean(role));
-const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(', ')}.` : '';
+const offPlugins = pluginsOff(repo, role ? [role, ...helpers] : fitted, Boolean(role));
+// #784: a plugin the destination names by its name that this start turns off is said, with the way to keep it.
+const offNamed = offPlugins.filter((id) => new RegExp(`(?<![\\w-])${id.split('@')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(o.destination));
+const pluginsLine = offPlugins.length ? ` Plugins off for it: ${offPlugins.join(', ')}.${offNamed.length ? ` Its destination names ${offNamed.join(', ')}, turned off for it: for a role plugin, start it with --role <lead>,<that role> to keep both on.` : ''}` : '';
 // No mode flag: the master settings' defaultMode, bypassPermissions (a start runs only in a master, checked above).
 const masterBypass = ((f) => !f.length || f.some((a) => a === '--dangerously-skip-permissions' || /bypassPermissions$/.test(a)))(callerMode());
 // #562: a worker that ends its turn on a question to the owner in its own session is told, once, to put it where the
@@ -1972,7 +2096,7 @@ const bgArgs = ['--bg', '--permission-mode', 'bypassPermissions', '--settings', 
 // claude found on PATH, never cmux's shim (scripts/lib/tools.mjs skips it): the shim adds --session-id and
 // --settings, and a wake with flags forks a copy (spike 1f).
 const line = claudeLine(need('claude'), bgArgs, { suggestionsOff: false });
-const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(o.model ? { model: o.model } : {}) };
+const entry = { name: o.name, kind: 'bg', session: null, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), starter: process.pid, check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}), ...(o.model ? { model: o.model } : {}) };
 
 // Not trusted: nothing of the worker opens; the trust session does (owner 2026-11-04), except in a dry run.
 if (!trusted) {
@@ -2202,7 +2326,7 @@ function rebriefHow(w, file) {
 function briefFor(where, kind, refuse = fail) {
   const peers = peersOf(readRegistry().workers ?? [], repo, o.name);
   const fitted = role ? [] : fitRoles(repo);
-  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? roleBrief(role) : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
+  const fill = { name: o.name, master: MASTER_NAME, inbox: inboxBrief(o.name), approved: approvedLine(o.name), pending: PENDING_LINE, destination: o.destination.trim(), domain: o.domain, thread: threadLine(o.thread, o.parent), repo, branch: o.branch, owns: o.owns, check: o.check?.trim(), outOfScope: o['out-of-scope']?.trim(), skills: fitSkills(repo, role?.id), mods: modsLine(o.owns, o.shares, repo), role: role ? `${roleBrief(role)}${helperBrief(helpers)}` : fittedRoleBrief(fitted), shares: sharesLine(o.shares), peers: peersLine(peers), where };
   const secret = briefSecret(fill);
   if (secret) refuse(secret);
   return { fill, peers, fitted, brief: render(readFileSync(join(ROOT, 'skills', 'master', 'brief.md'), 'utf8'), fill), briefFile: join(D, 'briefs', `${o.name}.md`) };
@@ -2257,6 +2381,19 @@ function adoptable(who, { except } = {}) {
 // alone is not enough (owner, #476: only clean and merged). A lock other than a Claude session's is someone's on purpose,
 // and another session's lock whose process still runs is that session's: both kept. A session lock whose process is
 // gone is stale (#476).
+// #714: a repo that does not ignore .claude/ showed every worker's worktree as an untracked .claude/ in the owner's
+// checkout. The clone's own .git/info/exclude (never the repo's .gitignore, never committed) gets /.claude/worktrees/
+// once, when git does not ignore that folder already; a write that fails changes nothing else.
+function excludeWorktrees(repo) {
+  if (spawnSync('git', ['-C', repo, 'check-ignore', '-q', '.claude/worktrees/x'], { timeout: 10_000 }).status === 0) return;
+  quiet(() => {
+    const common = git(['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const file = join(common, 'info', 'exclude');
+    mkdirSync(dirname(file), { recursive: true });
+    const had = existsSync(file) ? readFileSync(file, 'utf8') : '';
+    appendFileSync(file, `${had && !had.endsWith('\n') ? '\n' : ''}/.claude/worktrees/\n`);
+  });
+}
 function treeCheck(w) {
   if (w.kind !== 'bg') return { keep: `${w.name} is ${w.kind === 'adopted' ? 'an adopted session, which stays open and may be working in it' : 'a terminal worker, whose session stays open'}, so its worktree is not removed` };
   const tree = typeof w.worktree === 'string' ? w.worktree : '';
@@ -2276,9 +2413,10 @@ function treeCheck(w) {
     if (!lock) return { keep: `it is locked (${entry.locked || 'no reason given'})` };
     if (lock.name !== w.name && lockHeld(lock)) return { keep: `its lock's process ${lock.pid} (session ${lock.name}) still runs` };
   }
+  // `idle`: only its own work keeps it (no other session, nested worktree or lock): its build output may go (#792).
   const dirty = dirtyLine(at, { scratch: Boolean(quiet(() => which('trash'), '')) }); // no trash: tmp/ keeps it, up front
-  if (dirty) return { keep: dirty };
-  if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: DETACHED };
+  if (dirty) return { keep: dirty, idle: at };
+  if (!quiet(() => git(['-C', at, 'symbolic-ref', '-q', 'HEAD']), '')) return { keep: DETACHED, idle: at };
   const head = quiet(() => git(['-C', at, 'rev-parse', 'HEAD']), '');
   let base;
   let missing;
@@ -2286,11 +2424,11 @@ function treeCheck(w) {
     base = defaultBase(at);
     missing = unmerged(at, base.ref);
   } catch (err) {
-    return { keep: `cannot tell whether its work is merged (${err.message.split('\n')[0]})` };
+    return { keep: `cannot tell whether its work is merged (${err.message.split('\n')[0]})`, idle: at };
   }
   if (missing === 0) return { at, head };
   const stale = base.failed ? `; origin could not be fetched (${base.failed}), so ${base.ref} may be out of date` : '';
-  return { keep: `its work is not merged: ${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${stale}` };
+  return { keep: `its work is not merged: ${missing} commit${missing === 1 ? '' : 's'} hold changes ${base.ref} lacks${stale}`, idle: at };
 }
 
 // After the worker has ended, from treeCheck's { at, head }: no fetch again, only what its session could have changed
@@ -2385,7 +2523,7 @@ async function adopt(s) {
   if (existsSync(tree)) fail(`${tree} already exists: nothing adopted. Adopt it under another --name, or ask the owner about that folder`);
   const adoptIn = `your own git worktree ${tree} of ${repo}, made when the master adopted the owner's own open session ${who} as this worker. That session opened in the owner's checkout ${top}: never edit, commit, stash or switch branches there. Enter your worktree first (the EnterWorktree tool with path ${tree}) and work only in it. ${WORKTREE_GUARD(repo)}`;
   let { fill, peers, brief, briefFile, fitted } = briefFor(adoptIn, 'adopted');
-  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role };
+  const entry = { name: o.name, kind: 'adopted', session: s.sessionId, master: o.master || null, repo: basename(repo), repoPath: repo, owns: o.owns, ...(o.shares ? { shares: o.shares } : {}), worktree: tree, thread: o.thread, ...(o.parent ? { parent: o.parent } : {}), brief: briefFile, started: isoLocal(Date.now()), check: fill.check || undefined, outOfScope: fill.outOfScope || undefined, role: role?.role, ...(helpers.length ? { helpers: helpers.map((r) => r.role) } : {}) };
   const to = sendTo(s);
   // Before the name is reserved: a fetch cut off (a timeout, a killed Bash) leaves no entry behind.
   let base;
@@ -2450,6 +2588,7 @@ async function adopt(s) {
   try {
     // --no-track: a branch made from origin/main would track it, and a bare git push or gh pr create could target main.
     git(['-C', repo, 'worktree', 'add', '-q', '--no-track', '-b', o.branch, tree, base.ref]);
+    excludeWorktrees(repo);
   } catch (err) {
     drop();
     fail(`could not make the worktree ${tree} on branch ${o.branch} (${err.message.split('\n')[0]}): nothing adopted`);
@@ -2511,9 +2650,13 @@ try {
   // --no-track: a branch made from origin/main would track it, and a bare git push or gh pr create could target main.
   try {
     if (!reopen) git(['-C', repo, 'worktree', 'add', '-q', ...(branchThere ? [tree, o.branch] : ['--no-track', '-b', o.branch, tree, base.ref])]);
+    excludeWorktrees(repo);
   } catch (err) {
-    throw new Error(`could not make the worktree ${tree} on branch ${o.branch} (${err.message.split('\n')[0]}): nothing started`);
+    // #714: a worktree folder deleted by hand stays registered in git, whose message is cut off here: name the prune.
+    const gone = /missing but (?:already )?registered worktree|is a missing but/.test(err.message) ? `; its folder was removed by hand but git still lists it: run git -C ${repo} worktree prune, then start again` : '';
+    throw new Error(`could not make the worktree ${tree} on branch ${o.branch} (${err.message.split('\n')[0]})${gone}: nothing started`);
   }
+  failNote = ` The worktree ${tree} and its branch ${o.branch} stay: a start again under the name ${o.name} reopens them, or remove them with git -C ${repo} worktree remove ${tree}.`;
   // An ended worker's kept branch: one whose commits all landed (merged or squashed) starts again from the default
   // branch, in its fresh worktree, so nothing is lost; one with work not landed is kept and said.
   if (branchThere) {
@@ -2528,8 +2671,10 @@ try {
     const named = quiet(() => git(['-C', repo, 'ls-files', '-z', '--others', '--ignored', `--exclude-from=${join(repo, '.worktreeinclude')}`], true).split('\0').filter(Boolean), null);
     const ignored = named?.length ? quiet(() => git(['-C', repo, 'check-ignore', '-z', '--stdin'], true, undefined, undefined, named.join('\0')).split('\0').filter(Boolean), []) : [];
     const missed = named ? [] : ['.worktreeinclude (git could not list its files)'];
+    // #714: never into node_modules (a package's .env.example matched `.env*`): a stub node_modules folder there made
+    // --deps refuse its copy-on-write clone. node_modules is --deps' own.
     for (const f of ignored) {
-      if (existsSync(join(tree, f))) continue;
+      if (f.split('/').includes('node_modules') || existsSync(join(tree, f))) continue;
       try {
         if (!lstatSync(join(repo, f)).isFile()) throw new Error('not a plain file');
         mkdirSync(dirname(join(tree, f)), { recursive: true });
@@ -2557,6 +2702,7 @@ try {
   }
   updateRegistry((ws) => ws.map((w) => (w.name === o.name && w.started === entry.started ? { ...w, session: found.sessionId, worktree: real(found.cwd) } : w)));
   bound = true;
+  failNote = '';
   const marker = markerPath(found.sessionId);
   if (marker) {
     mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
