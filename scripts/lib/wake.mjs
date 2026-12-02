@@ -151,14 +151,40 @@ const SNAPSHOT = / -c source \S*\/shell-snapshots\/snapshot-/
 export const shellsIn = (stdout, pid) =>
   psRows(stdout).filter(x => x.ppid === pid && x.pgid === x.pid && x.pid > 1 && SNAPSHOT.test(x.command)).map(({ pid, start, command }) => ({ pid, start, command }))
 
-// A claude process (a session, `claude bg-spare`, the daemon and its supervisor), by its program: `claude`, the
-// installed binary `…/claude/versions/<version>` (both seen in ps, 2026-11-29), or that script run by an interpreter
-// (`node …/claude`, an npm install). Only the program is read, never its arguments: a shell's command line holds the
-// owner's own text (`-c … cd ~/claude`).
-const CLAUDE_EXE = /(^|\/)claude$|\/claude\/versions\/[^/]+$/
+// A claude process (a session, `claude bg-spare`, the daemon and its supervisor), by its program: `claude` in any
+// case, the installed binary `…/claude/versions/<version>` (both seen in ps, 2026-11-29), that script run by an
+// interpreter (`node …/claude`, `bun --flag …/claude`, an npm install) or by `env [NAME=value…]`. Only the program is
+// read, never its arguments: a shell's command line holds the owner's own text (`-c … cd ~/claude`). ps prints no
+// quotes, so a program under a folder with a space (`/Users/a/Application Support/x/claude`) is read on past a space
+// while the next word continues the path (no leading /, ~ or -). A wrong yes only refuses a kill (#760): `/usr/bin/vim notes/claude` reads as claude. Limit: an env value with a space (`env A=x y claude`; ps prints no quotes) is not read through.
+const CLAUDE_EXE = /(^|\/)claude$|\/claude\/versions\/[^/]+$/i
+const SHELL = /(^|\/)(sh|bash|zsh|dash)$/
+const RUNTIME = /(^|\/)(node|bun|deno)$/
+const RUNTIME_VALUE = /^(-r|--require|--import|--loader|--experimental-loader|--cwd|-C|--env-file|--conditions|--title)$/
+const programIs = (words, i) => {
+  let p = words[i] ?? ''
+  if (CLAUDE_EXE.test(p)) return true
+  if (!/^[/~]/.test(p)) return false
+  for (let j = i + 1; j < words.length && !/^[/~-]/.test(words[j]); j++) if (CLAUDE_EXE.test((p += ` ${words[j]}`))) return true
+  return false
+}
+// The index of the program after `env`: past its options and NAME=value words; -u, -C and -P take the next word.
+const pastEnv = (words) => {
+  let i = 1
+  while (i < words.length && (/^-/.test(words[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) i += /^-[uCP]$/.test(words[i]) ? 2 : 1
+  return i
+}
 export const isClaude = (command) => {
-  const [exe = '', arg = ''] = String(command).split(/\s+/, 2)
-  return CLAUDE_EXE.test(exe) || (/(^|\/)(node|sh|bash|zsh|dash)$/.test(exe) && CLAUDE_EXE.test(arg))
+  const words = String(command).trim().split(/\s+/)
+  const i = /(^|\/)env$/.test(words[0] ?? '') ? pastEnv(words) : 0
+  const exe = words[i] ?? ''
+  if (programIs(words, i)) return true
+  if (SHELL.test(exe)) return programIs(words, i + 1) // never past `-c`: its text is the owner's
+  if (!RUNTIME.test(exe)) return false
+  // The runtime's own flags; those that take a value as the next word (-r, --require, --import, --loader, --cwd …) skip it.
+  let j = i + 1
+  while (j < words.length && /^-/.test(words[j])) j += RUNTIME_VALUE.test(words[j]) ? 2 : 1
+  return programIs(words, j)
 }
 // #697: ends the process groups of `groups` (each a shell as shellsIn lists it, captured before the stop), SIGTERM, then
 // SIGKILL to a group still running GRACE_MS on. A group is signalled only while it is still the one captured: its

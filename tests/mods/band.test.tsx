@@ -555,3 +555,37 @@ test('the reader on a real thread file (tests/fixtures/real): its open question,
   expect(t.check).toBe(raw.find(l => l.startsWith('**Check:** '))!.slice('**Check:** '.length))
   expect(t.next).toBe(raw[raw.indexOf('## Next') + 1]!.replace(/^- /, ''))
 })
+
+// #778 (#771 review): a session.start under another session (a /clear) drew the last session's band until the first
+// read of the new one answered; and a refresh whose read never answered held every later one for good.
+test('a new session.start drops the old band at once, before its own read answers', async ($, on) => {
+  const o: { session?: string; slowMs?: number } = {}
+  const { clock } = world(on, base(), o)
+  await $.session.start(START)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
+  await ui.unmount()
+  o.session = 'sess-new'
+  o.slowMs = 60_000
+  await $.session.start(START)
+  await clock.settle()
+  const ui2 = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui2)).toBeUndefined()
+  await ui2.unmount()
+})
+
+test('a refresh stuck past two minutes no longer holds the next one', async ($, on) => {
+  const o: { slowMs?: number } = { slowMs: 60 * 60_000 }
+  const { clock, calls } = world(on, base(), o)
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(15_000)
+  expect(calls.sessionId).toBe(1)
+  o.slowMs = 0
+  await clock.advance(130_000)
+  expect(calls.sessionId).toBeGreaterThan(1)
+  const ui = await $.ui.mount({ ...band(140), surface: 'terminal' })
+  expect(await bandText(ui)).toBe(`🎯 ${LONG_DEST} · 🅿 2 · ⏳`)
+  await ui.unmount()
+})

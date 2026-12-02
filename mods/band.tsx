@@ -37,15 +37,22 @@ async function current($: EngineInterface, session: string): Promise<Band | null
 let shownValue: Band | null = null // what the draw shows: read by refresh, never by the draw (#753)
 let poll: Timer | undefined // one per module load; a reload drops it and the next draw starts it again
 let interactive: boolean | undefined // from session.start; unknown after a reload
-let busy = false
+let busyAt: number | undefined // when the refresh that runs started
+let gen = 0
+// #778: a refresh running this long is stuck (a read that never answers): the next one runs anyway, and the stuck one,
+// should it answer later, changes nothing.
+const BUSY_STUCK_MS = 2 * 60_000
 
-// Redraws the band and re-pins the save mark only when either changed. Never two at once.
+// Redraws the band and re-pins the save mark only when either changed. Never two at once, unless one is stuck.
 async function refresh($: EngineInterface) {
-  if (busy) return
-  busy = true
+  const now = await $.clock.now()
+  if (busyAt !== undefined && now - busyAt < BUSY_STUCK_MS) return
+  busyAt = now
+  const mine = ++gen
   try {
     const session = await $.session.id()
     const shown = await current($, session)
+    if (mine !== gen) return
     if (JSON.stringify(shown) !== JSON.stringify(shownValue)) {
       shownValue = shown
       $.ui.invalidate('ui.render')
@@ -54,9 +61,9 @@ async function refresh($: EngineInterface) {
     const mark = saved === undefined ? undefined : `💾 ${clockTime(saved)}`
     // Every refresh: the shared line writes only on a change, and always on its first call after a
     // load, so a reload clears a stale mark (mods/lib/status.ts).
-    setStatus($, 'save', mark)
+    if (mine === gen) setStatus($, 'save', mark)
   } finally {
-    busy = false
+    if (mine === gen) busyAt = undefined
   }
 }
 
@@ -75,6 +82,14 @@ async function startPollingIfInteractive($: EngineInterface) {
 export const register: Register = on => {
   on('session.start', ($, e, next) => {
     interactive = e.isInteractive
+    // #778: another session's band (a /clear) is not drawn while this one's first read runs.
+    // A refresh still reading the old session's files is superseded: its gen is no longer the last.
+    busyAt = undefined
+    gen++
+    if (shownValue) {
+      shownValue = null
+      $.ui.invalidate('ui.render')
+    }
     if (e.isInteractive) startPolling($)
     void refresh($).catch(() => undefined)
     return next(e)

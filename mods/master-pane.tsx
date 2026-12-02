@@ -95,7 +95,7 @@ type Worker = { name: string; kind?: string; session: string | null; repo?: stri
 type Agent = { sessionId?: string; id?: string; name?: string; kind?: string; status?: string; state?: string; waitingFor?: string; pid?: number; cwd?: string; startedAt?: number } // spike S7's fields we read
 type Status = { state?: string; next?: string }
 // waitingFor: what a waiting session waits on, as `claude agents --json` says it ("permission prompt", "input needed").
-type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; ownWait?: string; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake; bg?: boolean; refused?: { at: number; tool: string } }
+type Row = { name: string; session: string | null; state: string; waitingFor?: string; threadMs: number; stalled?: number; ownWait?: string; pending: string; asking: boolean; destination: string; check: string; next: string; parked: number; parkedItems: string[]; status: string; startedMs: number; lastAt: number; lastSay: string; unbound: boolean; unreported?: number; report?: Report & { sent: boolean }; limit?: LimitStop; limitWake?: LimitWake; liveSession?: string; bg?: boolean; refused?: { at: number; tool: string } }
 type View = 'b' | 'l' | 'm'
 type Theme = 'default' | 'amber'
 
@@ -766,11 +766,15 @@ async function readDecisions($: EngineInterface, D: string): Promise<string[] | 
 // local config) still counts. Each path is asked of git once (`check-ignore -z`, so a name git would quote still
 // matches) and its answer kept, so a poll asks only about new paths; a git that fails (not a repository) ignores
 // nothing.
-const ignoredCache = new Map<string, Map<string, boolean>>()
+// #778: a clone's answers are kept IGNORED_TTL_MS, so a path later un-ignored or force-added shows again.
+const IGNORED_TTL_MS = 10 * 60_000
+const ignoredCache = new Map<string, { at: number; known: Map<string, boolean> }>()
 async function notIgnored($: EngineInterface, clone: string | undefined, edits: string[]): Promise<string[]> {
   if (!clone) return edits
-  const known = ignoredCache.get(clone) ?? new Map<string, boolean>()
-  ignoredCache.set(clone, known)
+  const now = await $.clock.now()
+  let kept = ignoredCache.get(clone)
+  if (!kept || now - kept.at >= IGNORED_TTL_MS) ignoredCache.set(clone, (kept = { at: now, known: new Map<string, boolean>() }))
+  const known = kept.known
   const ask = edits.filter(e => e.startsWith(`${clone}/tmp/`) && !known.has(e))
   const check = (paths: string[]) => $.process.run(['git', '-C', clone, 'check-ignore', '-z', '--stdin'], { stdin: `${paths.join('\0')}\0`, timeoutMs: 5_000 }).catch(() => undefined)
   // check-ignore exits 0 when some path is ignored, 1 when none is; anything else is a failure.
@@ -812,6 +816,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
   const latest = await Promise.all(sessions.map(async ss => (await Promise.all(ss.map(s => latestOf($, D, s)))).reduce((a, b) => (b.at > a.at ? b : a), { at: 0, say: '' })))
   await loadLimitWoken($)
   const limits = await Promise.all(list.map((w, i) => limitOf($, D, w, agents[i], now)))
+  if (limits.some(Boolean)) await accountPass($, now) // a row's relogin reads the account (#743), at a reload's first draw too
   // #742: the last tool call refused, read from the same tail as the limit stop (limitOf).
   const refusals = list.map((w, i) => limitRead.get(agents[i]?.sessionId ?? w.session ?? w.name)?.refused)
   const rows = list.map((w, i): Row => {
@@ -847,7 +852,7 @@ async function snapshot($: EngineInterface, D: string): Promise<Snapshot> {
       unreported: unreportedFor(w, thread, now),
       report: reportFor(w.name, w.session, thread),
       session: w.session,
-      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status) } : {}),
+      ...(limits[i] ? { limit: limits[i], limitWake: limitWakeOf(w, limits[i]!, thread?.status, agent), ...(agent?.sessionId ? { liveSession: agent.sessionId } : {}) } : {}),
       // Not while it runs: a busy worker is past the refused call, its next call not in the tail yet. Only a listed live
       // worker whose thread is still open: a done, parked, ended or unlisted one keeps its old last call for good.
       ...(refusals[i] && agent && !ended(agent) && thread?.status !== 'done' && thread?.status !== 'parked' && !(pending && 'req' in pending) && !limits[i] && !isBusy(stateOf(agent)) ? { refused: refusals[i] } : {}),
@@ -925,7 +930,7 @@ const column = (s: string) => (isBusy(s) ? 'ทำงาน' : isWaiting(s) ? '�
 // terminal: รอคุณ. A peer message held for approval shows the same waitingFor, and also needs that terminal.
 const onPrompt = (r: Row) => r.waitingFor === 'permission prompt' && !r.pending && !r.asking
 const lane = (r: Row) =>
-  r.pending || r.asking || r.limitWake === 'manual' || onPrompt(r) ? 'รอคุณ' : isBusy(r.state) || isWaiting(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
+  r.pending || r.asking || ownerFix(r.limitWake) || onPrompt(r) ? 'รอคุณ' : isBusy(r.state) || isWaiting(r.state) ? 'ทำงาน' : r.status === 'done' || r.state === 'done' ? 'เสร็จ' : 'ว่าง'
 const stateLabel = (s: string) => (s === 'not running' ? 'ไม่ได้รัน' : s === 'stopped' ? 'หยุดพัก' : column(s))
 
 // The only writer of a decision file. Called from onPress alone. The text goes to a temp file in
@@ -1155,16 +1160,27 @@ function forgetHung($: EngineInterface, worker: string) {
   for (const k of [...hungLooks.keys()]) if (k.startsWith(`${worker} `)) hungLooks.delete(k)
   if (hungOf.delete(worker)) $.ui.invalidate('ui.render')
 }
+// #760: run off the tick (not awaited there), one look per worker at a time. A look that lands after its worker was
+// forgotten is cleared by the next tick's forgetHung, as any other worker no longer held.
+const hungBusy = new Set<string>()
 async function lookForHung($: EngineInterface, D: string | undefined, worker: string, pid: number, now: number) {
-  if (!D || now - (hungLooked.get(worker) ?? 0) < HUNG_LOOK_MS) return
+  if (!D || hungBusy.has(worker) || now - (hungLooked.get(worker) ?? 0) < HUNG_LOOK_MS) return
   hungLooked.set(worker, now)
+  hungBusy.add(worker)
+  try {
+    await lookOnce($, D, worker, pid, now)
+  } finally {
+    hungBusy.delete(worker)
+  }
+}
+async function lookOnce($: EngineInterface, D: string, worker: string, pid: number, now: number) {
   const ps = await $.process.run(PS_TREE, { timeoutMs: 5_000 }).catch(() => undefined)
   if (ps?.exitCode !== 0) return // not read: as it was, looked at again later
   const rows = psRows(ps.stdout)
   const shells = shellsIn(ps.stdout, pid)
   const limitMs = await stallLimitMs($, D)
   const keep = new Set<string>()
-  const looks: { cpu: number; out: string; since: number }[] = []
+  const looks: [string, { cpu: number; out: string }][] = []
   const lsof = shells.length ? await $.process.run(['/usr/sbin/lsof', '-a', '-p', shells.map(x => x.pid).join(','), '-d', '1', '-Fn'], { timeoutMs: 5_000 }).catch(() => undefined) : undefined
   if (shells.length && !lsof) return // not read: as it was (a clock reset would hide a hang), looked at again later
   const outputs = outputsOf(lsof?.stdout)
@@ -1173,14 +1189,17 @@ async function lookForHung($: EngineInterface, D: string | undefined, worker: st
     keep.add(k)
     const path = outputs.get(sh.pid)
     const st = path ? await $.fs.stat(path).catch(() => undefined) : undefined
-    const look = hungStep(hungLooks.get(k), { cpu: treeCpu(rows, sh.pid), out: st ? `${st.size} ${st.mtimeMs}` : '' }, now)
-    hungLooks.set(k, look)
-    looks.push(look)
+    looks.push([k, { cpu: treeCpu(rows, sh.pid), out: st ? `${st.size} ${st.mtimeMs}` : '' }])
   }
+  const stepped = looks.map(([k, look]) => {
+    const step = hungStep(hungLooks.get(k), look, now)
+    hungLooks.set(k, step)
+    return step
+  })
   for (const k of [...hungLooks.keys()]) if (k.startsWith(`${worker} `) && !keep.has(k)) hungLooks.delete(k)
   const was = hungOf.has(worker)
-  if (looks.length && looks.every(l => isHung(l, now, limitMs))) {
-    const since = Math.max(...looks.map(l => l.since))
+  if (stepped.length && stepped.every(l => isHung(l, now, limitMs))) {
+    const since = Math.max(...stepped.map(l => l.since))
     hungOf.set(worker, since)
     if (!was) await note($, 'shell.hung', { worker, pid, shells: shells.map(x => x.pid), since: new Date(since).toISOString() })
   } else hungOf.delete(worker)
@@ -2045,9 +2064,15 @@ async function dropQueued($: EngineInterface, key: string) {
   // The worker's --approved may have taken the press already (#693): that decision stands, so the owner is told. Read
   // against each withdrawn row's own press time: a send since moved `at` to the delivery, the worker may have taken it
   // while busy, and rows of the same words can be presses on different questions at different times.
+  // #820: a file that is there but cannot be read is not "not used": the owner is told it could not be checked. Limit:
+  // a record the worker writes after this read (it read the press just before the withdraw line) is used unseen here.
   const M = whats.length ? await masterData($) : undefined
-  const used = M ? (await $.fs.read(`${M}/approvals.jsonl`).catch(() => null) ?? '').split('\n').some(l => { try { const r = JSON.parse(l); return r?.worker === worker && r.promptSource === 'pane-press' && gone.some(([, v]) => v.what === r.what && Date.parse(r.at) >= (v.pressedAt ?? v.at)) } catch { return false } }) : false
+  const approvals = M && `${M}/approvals.jsonl`
+  const text = approvals ? await $.fs.read(approvals).catch(() => null) : ''
+  const unread = text === null ? await $.fs.exists(approvals!).catch(() => true) : false
+  const used = (text ?? '').split('\n').some(l => { try { const r = JSON.parse(l); return r?.worker === worker && r.promptSource === 'pane-press' && gone.some(([, v]) => v.what && v.what === r.what && Date.parse(r.at) >= (v.pressedAt ?? v.at)) } catch { return false } })
   if (used) toast($, `onscope: ${worker} ใช้คำตอบ "${clean(s.text).slice(0, 60)}" ไปแล้ว (--approved บันทึกแล้ว) ถอนไม่ได้ ถ้าจะเปลี่ยนใจ บอก ${worker} ตรงๆ`)
+  else if (unread) toast($, `onscope: ถอนแล้ว แต่ตรวจไม่ได้ว่า ${worker} รับคำตอบ "${clean(s.text).slice(0, 60)}" ไปก่อนหรือยัง (อ่าน approvals.jsonl ไม่ได้) ถ้าจะเปลี่ยนใจ บอก ${worker} ตรงๆ`)
   await note($, 'answer.unqueued', { worker, text: s.text, ...(s.peer ? { peer: true } : {}) })
   const D = s.peer && s.inbox ? await dataDir($) : undefined
   const readMs = D && s.inbox ? readAt(await $.fs.read(inboxPath(D, worker)).catch(() => null), s.inbox) : undefined
@@ -2877,23 +2902,70 @@ async function loadLimitWoken($: EngineInterface) {
 // What the pane does about a stop: auto (it wakes it after the reset, under its live session: liveAgent), woken (it
 // did, for this reset), manual (no wake it can make: no readable reset, or no bound background worker; the owner's
 // ตอบ), none (its thread is done or parked).
-type LimitWake = 'auto' | 'woken' | 'manual' | 'none'
-const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined): LimitWake =>
+type LimitWake = 'auto' | 'woken' | 'manual' | 'relogin' | 'none'
+// `agent`: the worker's live listing entry; its process started before the account changed runs on the old login
+// (a stopped one is woken into a new process, which reads the new login: inferred from #743, where a respawn did).
+const limitWakeOf = (w: Worker, s: LimitStop, status: string | undefined, agent?: Agent): LimitWake =>
   status === 'done' || status === 'parked' ? 'none'
+    : w.kind === 'bg' && w.session && account.changedAt !== undefined && typeof agent?.startedAt === 'number' && agent.startedAt < account.changedAt ? 'relogin'
     : !s.resetAt || w.kind !== 'bg' || !w.session ? 'manual'
     : limitWoken.has(`${w.session}\n${s.resetAt}`) ? 'woken' : 'auto'
 // No stall while a wake is still to come (up to its last retry) or the row asks the owner; once woken, a worker that
 // did not resume stalls as any other (the wake may not have reached it).
-const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number) => {
-  const k = limitWakeOf(w, s, status)
-  return k === 'manual' || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
+// Only the owner moves it on: no readable reset, no background worker, or on the old login (#743).
+const ownerFix = (k: LimitWake | undefined) => k === 'manual' || k === 'relogin'
+const limitHoldsStall = (w: Worker, s: LimitStop, status: string | undefined, now: number, agent?: Agent) => {
+  const k = limitWakeOf(w, s, status, agent)
+  return ownerFix(k) || (k === 'auto' && now < s.resetAt! + LIMIT_GRACE_MS + LIMIT_RETRY_MAX_MS)
+}
+// #743: a background session keeps the login it started with; a usage-limit error never makes it read the credential
+// again (measured in #743's transcripts). So after the owner's /login to another account in the master, a worker
+// stopped at the limit before that runs on the old account: a wake only hits the same limit; a respawn starts it on the
+// new one. The account is oauthAccount.accountUuid in Claude Code's global config (<CLAUDE_CONFIG_DIR>/.claude.json,
+// else ~/.claude.json; the field measured 2026-12-02, that /login rewrites it inferred), read at most once a minute and
+// parsed only when its mtime moved. The first read is no change. Kept in the store across reloads.
+const ACCOUNT_KEY = 'masterPaneAccount'
+const ACCOUNT_EVERY_MS = 60_000
+const account: { uuid?: string; changedAt?: number; loaded?: boolean; readAt: number; mtimeMs?: number } = { readAt: 0 }
+async function accountPass($: EngineInterface, now: number) {
+  if (!account.loaded) {
+    const kept = (await $.store.get(ACCOUNT_KEY).catch(() => undefined)) as { uuid?: unknown; changedAt?: unknown } | undefined
+    if (typeof kept?.uuid === 'string') account.uuid = kept.uuid
+    if (typeof kept?.changedAt === 'number') account.changedAt = kept.changedAt
+    account.loaded = true
+  }
+  if (now - account.readAt < ACCOUNT_EVERY_MS) return
+  account.readAt = now
+  // As dataDir reads them (lib/paths.ts): a relative or root CLAUDE_CONFIG_DIR is no config dir.
+  const dir = absDir(await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined)) ?? absDir(await $.env.get('HOME').catch(() => undefined), true)
+  if (!dir) return
+  const path = `${dir}/.claude.json`
+  const st = await $.fs.stat(path).catch(() => undefined)
+  if (!st || st.mtimeMs === account.mtimeMs) return
+  let uuid: unknown
+  try {
+    uuid = (JSON.parse((await $.fs.read(path)) ?? '') as { oauthAccount?: { accountUuid?: unknown } })?.oauthAccount?.accountUuid
+  } catch {
+    return // being written, or unreadable: read again at the next look
+  }
+  account.mtimeMs = st.mtimeMs
+  if (typeof uuid !== 'string' || !uuid || uuid === account.uuid) return
+  const was = account.uuid
+  account.uuid = uuid
+  if (was !== undefined) {
+    account.changedAt = now
+    await note($, 'account.changed', { at: new Date(now).toISOString() })
+    $.ui.invalidate('ui.render')
+  }
+  await $.store.set(ACCOUNT_KEY, { uuid, ...(account.changedAt !== undefined ? { changedAt: account.changedAt } : {}) }).catch(() => undefined)
 }
 // #743 and #742: the row names the fix (worker.mjs --wake; the master never `claude stop`s a worker). A sign only:
 // the pane never stops or wakes for it.
-const limitFix = (r: Row) => `แก้: worker.mjs --wake ${r.name}`
+const limitFix = (r: Row) => (r.limitWake === 'relogin' ? `แก้: claude respawn ${r.liveSession ?? r.session ?? r.name} แล้ว worker.mjs --wake ${r.name}` : `แก้: worker.mjs --wake ${r.name}`)
 const refusedLabel = (r: Row) => `⚠ tool call ล่าสุด (${r.refused?.tool ?? '?'}) ถูกยกเลิก ไม่มีคำขออนุมัติค้าง (ถ้าไม่ใช่คุณกดยกเลิก) · แก้: worker.mjs --wake ${r.name} (ยังเปิดอยู่: ส่ง nudge ที่มันพิมพ์)`
 const limitLabel = (s: LimitStop, k: LimitWake) =>
-  `⏸ หยุดที่ usage limit · ${!s.resetAt ? 'อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง' : `รีเซ็ต ${clock(s.resetAt)}`}${k === 'auto' ? ' จะปลุกเองหลังรีเซ็ต' : k === 'woken' ? ' · ปลุกแล้วหลังรีเซ็ต' : k === 'manual' ? `${s.resetAt ? ' ·' : ''} กด ตอบ เพื่อสั่งให้ทำต่อ` : ''}`
+  k === 'relogin' ? '⏸ หยุดที่ usage limit · บัญชีเปลี่ยนแล้ว (/login) แต่ worker นี้ยังใช้ login เดิม ปลุกเฉยๆ จะติด limit เดิม ต้อง respawn'
+  : `⏸ หยุดที่ usage limit · ${!s.resetAt ? 'อ่านเวลารีเซ็ตไม่ได้ จึงไม่ปลุกเอง' : `รีเซ็ต ${clock(s.resetAt)}`}${k === 'auto' ? ' จะปลุกเองหลังรีเซ็ต' : k === 'woken' ? ' · ปลุกแล้วหลังรีเซ็ต' : k === 'manual' ? `${s.resetAt ? ' ·' : ''} กด ตอบ เพื่อสั่งให้ทำต่อ` : ''}`
 // fresh: read now, whenever it was last read (right before a wake: the owner may have resumed it since).
 async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, now: number, fresh = false): Promise<LimitStop | undefined> {
   // Keyed by the session read: a worker that moved to a new session is never answered from the old one's stop.
@@ -2919,18 +2991,21 @@ async function limitOf($: EngineInterface, D: string, w: Worker, agent: Agent | 
 async function limitStalls($: EngineInterface, D: string, w: Worker, agent: Agent | undefined, status: string | undefined, now: number) {
   await loadLimitWoken($)
   const stop = await limitOf($, D, w, agent, now)
-  return Boolean(stop && limitHoldsStall(w, stop, status, now))
+  return Boolean(stop && limitHoldsStall(w, stop, status, now, agent))
 }
 // A worker whose thread is done or parked is not woken (as it raises no stall): the owner closes or picks it up.
 async function limitPass($: EngineInterface, D: string, list: Worker[], found: Map<string, Agent>, threads: Thread[], now: number) {
   await loadLimitWoken($)
+  // Each minute, stop or not: a change seen before any stop keeps its own time, so a worker started after it is not
+  // marked (#743). A stat a minute; a parse only when the file moved.
+  await accountPass($, now)
   for (const w of list) {
     const status = threads.find(t => w.thread && t.id === w.thread)?.status
     if (w.kind !== 'bg' || !w.session || status === 'done' || status === 'parked') continue
     const agent = found.get(w.name)
     const stop = await limitOf($, D, w, agent, now)
     if (!stop) limitTried.delete(w.name)
-    if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS) continue
+    if (!stop?.resetAt || now < stop.resetAt + LIMIT_GRACE_MS || limitWakeOf(w, stop, status, agent) === 'relogin') continue
     const key = `${w.session}\n${stop.resetAt}`
     const tried = limitTried.get(w.name)
     if (limitWoken.has(key) || waking.has(agent?.sessionId ?? w.session) || delivering.has(w.name) || (tried && now < tried.at)) continue
@@ -2993,6 +3068,8 @@ async function tick($: EngineInterface) {
   let now = tickAt
   try {
     now = tickAt = await $.clock.now()
+    // #778: a read started before the first tick took tickAt 0 as its start: it starts now, not "long ago" (stuck).
+    if (preparing && preparingAt === 0) preparingAt = now
     const master = (await $.session.id().catch(() => undefined)) ?? aliveFor // a failed read keeps the last stamp
     if (now - aliveAt >= ALIVE_MS || master !== aliveFor) {
       aliveAt = now
@@ -3174,7 +3251,7 @@ async function tickNow($: EngineInterface, current: () => void, now: number) {
       await note($, 'held.shell', { worker, session: own?.sessionId ?? null, pid: own?.pid ?? null, shell })
       $.ui.invalidate('ui.render')
     }
-    if (shell && own?.pid) await lookForHung($, D, worker, own.pid, now)
+    if (shell && own?.pid) void lookForHung($, D, worker, own.pid, now).catch(() => undefined)
     else forgetHung($, worker)
     const peerable = [...answered].some(([k, v]) => v.queued && workerOf(k) === worker && !keptApproval(v))
     // An old terminal worker's answer, kept by a pane before 0.3.11, is tried too: it is copied once and kept no more.
@@ -3938,7 +4015,7 @@ export const register: Register = on => {
         ? <Text color={P.warn}>⚠ ยังไม่ได้ผูก session ที่รันอยู่ (กด ผูก session)</Text>
         : r.pending ? <Text color={P.accent}>⚠ รออนุมัติ: {r.pending}</Text>
         : r.asking ? <Text color={P.accent}>? คำถาม {Math.max(1, snap.questions.filter(q => q.worker === r.name && !q.review).length)} ข้อ รอคำตอบ</Text>
-        : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}{r.limitWake === 'manual' && r.bg ? ` · ${limitFix(r)}` : ''}</Text>
+        : r.limit ? <Text color={P.warn}>{limitLabel(r.limit, r.limitWake ?? 'none')} · {age(now - r.limit.at)}{ownerFix(r.limitWake) && r.bg ? ` · ${limitFix(r)}` : ''}</Text>
         : r.refused ? <Text color={P.warn}>{refusedLabel(r)} · {age(now - r.refused.at)}</Text>
         : r.ownWait ? <Text color={P.dim}>⏳ {r.ownWait} · {age(now - r.startedMs)}</Text>
         : <Text color={P.dim}>{stateLabel(r.state)}{r.waitingFor ? ` (${r.waitingFor})` : ''} · {age(now - r.startedMs)}</Text>

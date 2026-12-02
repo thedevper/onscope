@@ -10,7 +10,9 @@ const id = () => `toolu_${++ids}`
 const use = (p: Record<string, unknown> = {}) => ({ tool_use_id: id(), tool: 'Bash', input: INPUT, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: false, output: OUTPUT, ...p })
 const result = (p: Record<string, unknown> = {}) => ({ tool_use_id: id(), tool: 'Bash', output: OUTPUT, isErrored: false, isExpanded: false, ...p })
 
-// `store.get` answers from `stored`, or as `get` says when given (a read that never lands, or lands later).
+// `store.get` answers from `stored`, or as `get` says when given (a read that never lands, or lands later); `redraws`
+// counts the mod's ui.invalidate calls.
+let redraws = 0
 function engine(on: any, stored: Map<string, unknown> = new Map(), get?: () => unknown) {
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
@@ -18,7 +20,7 @@ function engine(on: any, stored: Map<string, unknown> = new Map(), get?: () => u
   })
   on('store.get', (_: any, e: any) => (get ? get() : { value: stored.get(e.key) }))
   on('store.set', (_: any, e: any) => (stored.set(e.key, e.value), { value: undefined }))
-  on('ui.invalidate', () => ({ value: undefined }))
+  on('ui.invalidate', () => (redraws++, { value: undefined }))
   return stored
 }
 
@@ -231,6 +233,8 @@ test('the summary: the field that names the call, one line, cut to the width', (
   expect(header('Bash', { command: 'ls -la\nwc -l' })).toBe('⏺ Bash · ls -la')
   expect(header('TodoWrite', {})).toBe('⏺ TodoWrite')
   expect(oneLine('  first   line  \nsecond', 80)).toBe('first line')
+  expect(oneLine('Build\u2028and deploy', 80)).toBe('Build') // a line separator ends the line, never glues words
+  expect(oneLine('step1\rstep2', 80)).toBe('step1')
   expect(oneLine('x'.repeat(30), 10)).toBe(`${'x'.repeat(9)}…`)
   expect(header('Bash', { description: 'y'.repeat(200) }, 40)).toHaveLength(38)
   expect(oneLine('🚀🚀🚀🚀', 3)).toBe('🚀🚀…')
@@ -241,4 +245,43 @@ test('a long summary is cut before the status, so a failed call never reads as a
   expect(line.endsWith(' · failed (exit 1)')).toBe(true)
   expect([...line].length).toBeLessThanOrEqual(58)
   expect(header('Bash', { description: 'Rebuild the shop' }, 60, false, `refused: ${'the shop is frozen '.repeat(6)}`)).toMatch(/^⏺ Bash · Rebuild the shop · refused: the shop is frozen .*…$/)
+})
+
+test("a SendMessage row names its summary, not only the recipient (#778)", () => {
+  expect(summary('SendMessage', { to: 'worker-a', summary: 'Rebase on main', message: 'Please rebase the cart branch on main.' })).toBe('Rebase on main')
+})
+
+test('the line drops bidi and zero-width characters, as the master pane does (#778)', () => {
+  expect(oneLine('Run ‮tset‬ the ⁦cart⁩ te​sts⁧⁨', 80)).toBe('Run tset the cart tests')
+  expect(header('Bash', { description: 'Deploy‮ the shop' }, 80, false, 'refused: ⁦frozen​')).toBe('⏺ Bash · Deploy the shop · refused: frozen')
+})
+
+test('the row and the group are cut to the viewport the engine hands over (#778)', async ($, on) => {
+  engine(on)
+  await settle($)
+  const long = { description: `Rebuild the shop ${'and its cart '.repeat(20)}` }
+  const [row] = await draw($, 'ToolUse', { input: long })
+  expect([...row!].length).toBe(58)
+  const [, bad] = await drawGroup($, [call(), call({ input: long, isErrored: true, output: 'Error: Exit code 1' })])
+  expect([...bad!].length).toBe(98)
+})
+
+test('the switch read landing, and /compact-tools, redraw the rows; session.start registers the command (#778)', async ($, on) => {
+  redraws = 0
+  const commands: string[] = []
+  engine(on)
+  on('command.register', (_: any, e: any) => (commands.push(e.name), { value: undefined }))
+  on('env.get', () => ({ value: undefined }))
+  on('session.id', () => ({ value: 'sess-compact' }))
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.cwd', () => ({ value: '/work/example-app' }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'none' } }))
+  await $.session.start({ cwd: '/work/example-app', surface: 'terminal', isInteractive: true })
+  expect(commands).toContain('compact-tools')
+  await new Promise(r => setTimeout(r, 0))
+  expect(redraws).toBe(1)
+  await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
+  expect(redraws).toBe(2)
 })

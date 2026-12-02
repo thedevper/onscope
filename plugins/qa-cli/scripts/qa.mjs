@@ -63,8 +63,16 @@ const rerunLine = (test, qa = shellQuote(SELF)) => `node ${qa} bug-test ${shellQ
 // The requirements file, with qa-cli's own front matter keys checked (formats.md, "How CLI QA runs").
 function requirements() {
   if (!existsSync(reqFile)) fail(2, `no requirements file at ${reqFile}: ask the user what the tool must do and its acceptance criteria, then write it in the format of ${join(PLUGIN, 'formats.md')}`);
-  const { data, problems } = parseRequirements(readFileSync(reqFile, 'utf8'));
+  const text = readFileSync(reqFile, 'utf8');
+  const { data, problems } = parseRequirements(text);
   const m = data.meta;
+  // formats.mjs drops a value's outer quotes; a command that starts and ends with a quoted word keeps them.
+  for (const k of ['cli', 'cli-setup']) {
+    const line = new RegExp(`^${k}:[ \\t]*(.*)$`, 'm').exec(text)?.[1] ?? '';
+    const q = line[0];
+    // Only a line whose first word is a whole quoted word followed by a space; `"node "$X/y.mjs""` quotes the value.
+    if ((q === '"' || q === "'") && typeof m[k] === 'string' && new RegExp(`^${q}[^${q}]*${q}[ \\t]`).test(line) && line.startsWith(q + m[k] + q)) m[k] = q + m[k] + q;
+  }
   for (const k of ['cli', 'cli-setup']) if (m[k] !== undefined && (typeof m[k] !== 'string' || !m[k])) problems.push(`${k} must be one command on one line, such as ${k === 'cli' ? 'node "$QA_ROOT/bin/tool.mjs"' : 'npm ci'}`);
   if (m['cli-plugin'] !== undefined) {
     if (!inRepo(m['cli-plugin'])) problems.push(`cli-plugin "${m['cli-plugin']}" must be one folder inside the repo, such as . or plugins/example`);
@@ -160,7 +168,8 @@ function realClaude() {
 function sandbox(meta, sessions) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'qa-cli-')));
   const home = join(dir, 'home');
-  const real = [homedir(), process.env.HOME].filter(Boolean).map((h) => resolve(h));
+  // Real paths, as dir is: a home reached through a symbolic link (macOS's /var/folders is /private/var/folders) is the same home.
+  const real = [homedir(), process.env.HOME].filter(Boolean).map((h) => (existsSync(h) ? realpathSync(h) : resolve(h)));
   if (real.some((h) => home === h || h.startsWith(home + '/') || home.startsWith(join(h, '.claude')))) fail(1, `the sandbox ${dir} would be the real home, hold it, or sit in its .claude: set TMPDIR to a folder outside the real home`);
   const paths = { home, config: join(home, '.claude'), xdgConfig: join(home, '.config'), xdgData: join(home, '.local', 'share'), xdgCache: join(home, '.cache'), xdgState: join(home, '.local', 'state'), tmp: join(dir, 'tmp'), repo: join(dir, 'repo'), bin: join(dir, 'bin') };
   for (const p of Object.values(paths)) mkdirSync(p, { recursive: true });
@@ -316,8 +325,16 @@ async function run() {
   const before = existsSync(join(out, 'run.json')) ? JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) : null;
   rmSync(join(out, 'run.json'), { force: true });
   if (before && String(before.pr ?? '') !== String(opt.pr ?? '')) for (const f of ['review.md', 'explore.md', 'proposed.md']) rmSync(join(out, f), { force: true });
-  const sessions = join(out, 'sessions');
+  // This run's own session count: a second run in the same repo must not reset it.
+  const alive = (pid) => { try { return process.kill(pid, 0), true; } catch (e) { return e.code === 'EPERM'; } };
+  const sessions = join(out, `sessions-${process.pid}`);
+  // A run killed before its exit handler left its folder: one whose pid no longer runs is removed.
+  for (const f of existsSync(out) ? readdirSync(out) : []) {
+    const pid = Number(/^sessions-(\d+)$/.exec(f)?.[1]);
+    if (pid && pid !== process.pid && !alive(pid)) rmSync(join(out, f), { recursive: true, force: true });
+  }
   rmSync(sessions, { recursive: true, force: true });
+  process.on('exit', () => rmSync(sessions, { recursive: true, force: true }));
   // One at a time: scenarios share the machine (ports, the session cap), and each has its own sandbox.
   const checks = [];
   for (const f of scenarios(CLI_DIR, BUG_DIR)) checks.push(await runScenario(req.meta, f, sessions));

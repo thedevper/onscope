@@ -8,7 +8,10 @@
 // - A finished agent's last user or assistant entry is an assistant message whose stop_reason is not tool_use
 //   (end_turn); a running one's is a tool result, or an assistant tool_use whose result has not come back (the hang).
 // - When an agent ends (completed, failed or killed by TaskStop), the parent's transcript, <session>.jsonl beside that
-//   folder, gets a task-notification naming it: `<task-id><id></task-id>`, in entries timestamped at the end (endedAt).
+//   folder, gets a task-notification naming it: a queue-operation `enqueue` entry whose content starts with
+//   `<task-notification>` and holds `<task-id><id></task-id>`, timestamped at the end (endedAt). Its later copies (the
+//   queue's `remove`, the delivery as an attachment or user message) come seconds to an hour later and are not ends.
+//   A killed agent's notice reads <status>killed</status> (one sample, 2026-12-02).
 // - `claude agents --json` lists sessions only, never a session's subagents, so it cannot see them.
 // A Bash call is capped at 10 minutes and a model request runs well under that, so a running agent whose transcript
 // has not changed for stallMinutes (default 15) is stuck. Not measured: whether Claude Code writes an entry while it
@@ -18,8 +21,8 @@
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const REVIEWER = /(^|:)review-lens$/;
-const TAIL_BYTES = 1024 * 1024; // past a final report of any size (a whole transcript is about 1 MB)
+const REVIEWER = /^(onscope:)?review-lens$/;
+export const TAIL_BYTES = 1024 * 1024; // past a final report of any size (a whole transcript is about 1 MB)
 
 // The last `bytes` of a file as text (its first, cut line dropped when cut), or null when it cannot be read.
 function tail(path, bytes = TAIL_BYTES) {
@@ -80,7 +83,7 @@ export function sessionPaths(configDir, session) {
 }
 
 // Every reviewer agent of the session that runs and has not moved for stallMs: [{ id, description, agentType, model,
-// idleMs }], oldest first. `since`: the master process's start (ms); an agent whose meta was written before it is gone.
+// idleMs, movedAt }], oldest first. `since`: the master process's start (ms); an agent whose meta was written before it is gone.
 export function stalledReviewers({ subagents, transcript, now = Date.now(), stallMs, since = 0 }) {
   let names;
   try {
@@ -97,9 +100,11 @@ export function stalledReviewers({ subagents, transcript, now = Date.now(), stal
     const file = join(subagents, `agent-${id}.jsonl`);
     let meta;
     let idleMs;
+    let movedAt;
     try {
       if (statSync(metaFile).mtimeMs < since) continue;
-      idleMs = now - statSync(file).mtimeMs;
+      movedAt = statSync(file).mtimeMs;
+      idleMs = now - movedAt;
       if (idleMs < stallMs) continue;
       meta = JSON.parse(readFileSync(metaFile, 'utf8'));
     } catch {
@@ -108,7 +113,7 @@ export function stalledReviewers({ subagents, transcript, now = Date.now(), stal
     if (!REVIEWER.test(String(meta?.agentType ?? ''))) continue;
     const text = tail(file);
     if (text === null || finished(text)) continue;
-    out.push({ id, description: String(meta.description ?? ''), agentType: String(meta.agentType), model: String(meta.model ?? ''), idleMs });
+    out.push({ id, description: String(meta.description ?? ''), agentType: String(meta.agentType), model: String(meta.model ?? ''), idleMs, movedAt });
   }
   if (!out.length) return out;
   // Only now the parent's transcript (megabytes): an agent it was told has ended is no longer running.
@@ -118,7 +123,7 @@ export function stalledReviewers({ subagents, transcript, now = Date.now(), stal
   } catch {
     return []; // unread, it cannot tell an ended agent from a stalled one: no line rather than a false one
   }
-  return out.filter((a) => !(endedAt(parent, a.id) >= now - a.idleMs - NOTICE_SLACK_MS)).sort((a, b) => b.idleMs - a.idleMs);
+  return out.filter((a) => !(endedAt(parent, a.id) >= a.movedAt - NOTICE_SLACK_MS)).sort((a, b) => b.idleMs - a.idleMs);
 }
 
 // An agent continued by SendMessage after its end keeps its id: it is ended only when a notification naming it is at
@@ -126,8 +131,9 @@ export function stalledReviewers({ subagents, transcript, now = Date.now(), stal
 // carries a timestamp within a second of that change; the slack keeps a slow write from reading as a new run.
 const NOTICE_SLACK_MS = 2000;
 
-// The newest timestamp of a parent-transcript entry naming `<task-id>id</task-id>`, -Infinity when none has one. Echoes
-// of the conversation (api-request-blob lines) carry no timestamp and are passed over.
+// The newest timestamp of a task-notification naming the agent in the parent transcript, -Infinity when none. Only the
+// queue-operation enqueue counts (#844): measured 2026-12-02, all 359 notified ids had one; its `remove`, its delivery
+// (attachment or user message, up to 78 min later), a hook's output or a tool result quoting the id are no end.
 export function endedAt(parent, id) {
   const needle = `<task-id>${id}</task-id>`;
   let at = -Infinity;
@@ -135,7 +141,10 @@ export function endedAt(parent, id) {
     const start = parent.lastIndexOf('\n', i) + 1;
     const end = parent.indexOf('\n', i);
     try {
-      const t = Date.parse(JSON.parse(parent.slice(start, end === -1 ? undefined : end))?.timestamp);
+      const j = JSON.parse(parent.slice(start, end === -1 ? undefined : end));
+      if (j?.type !== 'queue-operation' || j.operation !== 'enqueue') continue;
+      if (typeof j.content !== 'string' || !j.content.startsWith('<task-notification>') || !j.content.includes(needle)) continue;
+      const t = Date.parse(j.timestamp);
       if (t > at) at = t;
     } catch {}
   }
@@ -158,4 +167,32 @@ export function sessionStart(configDir, pid, session) {
   } catch {
     return 0;
   }
+}
+
+// broker.json's stallMinutes as ms: a number from 1 to 1440, else 15 (read as mods/master-pane.tsx stallLimitMs reads it).
+export function stallLimitMs(minutes) {
+  return (typeof minutes === 'number' && minutes >= 1 && minutes <= 1440 ? minutes : 15) * 60_000;
+}
+
+// The broker watch's reader: read() gives its [key, line] pairs, looked at every minute (every 5 s until the session's
+// subagents folder appears). Keys: `agent-stall:<id>:<transcript mtime ms>`, so an agent continued by SendMessage that
+// stalls again is a new line (#844), and `agent-stall-off` when there is no session to watch. The age limit is the
+// master process's start (sessionStart); when that is not known (no CLAUDE_PID, an unread sessions file) it is the
+// watch's own start: an agent started before the watch is then not watched, rather than one a restart ended named.
+export function stallWatch({ configDir, session, pid, stallMinutes, now = Date.now }) {
+  if (!session) return () => [['agent-stall-off', 'onscope broker: the reviewer stall watch is off: CLAUDE_CODE_SESSION_ID is not set, so a hung reviewer agent of the master will not be named here']];
+  const stallMs = stallLimitMs(stallMinutes);
+  const born = now();
+  let own = null;
+  let since = born;
+  let stalls = [];
+  let at = 0;
+  return () => {
+    const t = now();
+    if (t < at) return stalls;
+    if (!own && (own = sessionPaths(configDir, session))) since = sessionStart(configDir, pid, session) || born;
+    at = t + (own ? 60_000 : 5_000);
+    if (own) stalls = stalledReviewers({ ...own, stallMs, since, now: t }).map((a) => [`agent-stall:${a.id}:${Math.trunc(a.movedAt)}`, stallLine(a)]);
+    return stalls;
+  };
 }

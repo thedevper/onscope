@@ -1,0 +1,110 @@
+// plugins/qa-cli/scripts/qa.mjs (#778): a cli: line that starts and ends with a quoted word, and two runs at once in
+// one repo, each with its own session cap. Same fixture and fake claude as tests/qa-cli/scripts.test.mjs.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { ROOT, tempDir } from './helpers.mjs';
+
+const QA = join(ROOT, 'plugins', 'qa-cli', 'scripts', 'qa.mjs');
+const FIXTURE = join(ROOT, 'tests', 'qa-cli', 'fixtures', 'sample-cli');
+
+function setup(front) {
+  const dir = tempDir('qa-cli-test-');
+  const root = join(dir, 'repo');
+  cpSync(FIXTURE, root, { recursive: true });
+  for (const d of ['bin', 'home', 'tmp']) mkdirSync(join(dir, d));
+  spawnSync('git', ['init', '-q', root]);
+  const req = join(root, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace(/^cli: .*$/m, front));
+  const env = { PATH: [join(dir, 'bin'), dirname(process.execPath), '/usr/bin', '/bin'].join(':'), HOME: join(dir, 'home'), TMPDIR: join(dir, 'tmp'), ONSCOPE_HEAVY_SLOTS: '4' };
+  return { dir, root, env };
+}
+const write = (root, f, body) => {
+  mkdirSync(dirname(join(root, f)), { recursive: true });
+  writeFileSync(join(root, f), body);
+};
+const json = (r) => JSON.parse(r.stdout);
+
+test('a cli: line that starts and ends with a quoted word keeps its quotes', () => {
+  const { root, env } = setup('cli: "$QA_ROOT/bin/run.sh" --data "$QA_ROOT/data dir"');
+  write(root, 'bin/run.sh', '#!/bin/sh\nprintf "%s|" "$@" > "$QA_ROOT/args"\n');
+  chmodSync(join(root, 'bin', 'run.sh'), 0o755);
+  write(root, 'qa/cli/AC1.3-args.sh', '# qa: AC1.3\n"$QA_CLI" extra\necho QA-CHECK\n');
+  const r = spawnSync(process.execPath, [QA, 'bug-test', 'qa/cli/AC1.3-args.sh', '--root', root], { env, encoding: 'utf8' });
+  assert.equal(json(r).tests[0].status, 'passed', r.stdout);
+  assert.equal(readFileSync(join(root, 'args'), 'utf8'), `--data|${root}/data dir|extra|`);
+});
+
+// Review: a value quoted whole with inner quotes of the same kind is unquoted as before (its first word is no whole
+// quoted word followed by a space).
+test('a cli: line quoted whole, with inner quotes, is unquoted as before', () => {
+  const { root, env } = setup('cli: "sh "$QA_ROOT/bin/run.sh""');
+  write(root, 'bin/run.sh', '#!/bin/sh\nprintf "%s|" "$@" > "$QA_ROOT/args"\n');
+  write(root, 'qa/cli/AC1.3-args.sh', '# qa: AC1.3\n"$QA_CLI" extra\necho QA-CHECK\n');
+  const r = spawnSync(process.execPath, [QA, 'bug-test', 'qa/cli/AC1.3-args.sh', '--root', root], { env, encoding: 'utf8' });
+  assert.equal(json(r).tests[0].status, 'passed', r.stdout);
+  assert.equal(readFileSync(join(root, 'args'), 'utf8'), 'extra|');
+});
+
+// Review: a run killed before its exit handler leaves sessions-<pid>; the next run removes one whose pid is gone.
+test("a killed run's session folder is removed by the next run", () => {
+  const { root, env } = setup('cli: node "$QA_ROOT/bin/notes.mjs"');
+  const left = join(root, '.qa-cli', 'sessions-999999');
+  mkdirSync(left, { recursive: true });
+  spawnSync(process.execPath, [QA, 'run', '--root', root], { env, encoding: 'utf8' });
+  assert.equal(existsSync(left), false);
+});
+
+test('a second run in the same repo does not reset the session count of a run still going', async () => {
+  const { dir, root, env } = setup('cli-plugin: plugin\ncli-sessions: 2\ncli-timeout: 60\ncli: node "$QA_ROOT/bin/notes.mjs"');
+  write(root, 'plugin/.claude-plugin/plugin.json', '{"name":"example"}\n');
+  write(dir, 'bin/claude', '#!/bin/sh\necho fake-answer\n');
+  chmodSync(join(dir, 'bin', 'claude'), 0o755);
+  // The first run's scenario spends one session; the second run starts then, and once its scenario runs the first
+  // tries two more.
+  write(root, 'qa/cli/AC1.3-cap.sh', [
+    '# qa: AC1.3',
+    'if mkdir "$QA_ROOT/first" 2>/dev/null; then',
+    '  claude -p a >/dev/null; touch "$QA_ROOT/spent"',
+    '  until [ -f "$QA_ROOT/second" ]; do sleep 0.1; done',
+    '  claude -p b >/dev/null; claude -p c >/dev/null 2>&1; echo $? > "$QA_ROOT/third"',
+    'else touch "$QA_ROOT/second"; fi',
+    'echo QA-CHECK',
+  ].join('\n'));
+  const go = () => new Promise((done) => {
+    const c = spawn(process.execPath, [QA, 'run', '--yes-spend', '1', '--root', root], { env });
+    c.on('close', done);
+  });
+  const first = go();
+  while (!existsSync(join(root, 'spent'))) await new Promise((r) => setTimeout(r, 50));
+  await Promise.all([first, go()]);
+  assert.equal(readFileSync(join(root, 'third'), 'utf8').trim(), '97', 'the third session of the first run is over its cap of 2');
+});
+
+// Mutation probes that survived the role's own tests (#778): each line below fails when its guard is taken out.
+test('the reserved names, the XDG dirs, the real-home guard, a marker split across reads and the other-PR checks', () => {
+  const { root, env } = setup('cli-env: [XDG_CONFIG_HOME, GIT_DIR, QA_X, NODE_OPTIONS]\ncli: node "$QA_ROOT/bin/notes.mjs"');
+  const qa = (args, extra = {}) => spawnSync(process.execPath, [QA, ...args, '--root', root], { env: { ...env, ...extra }, encoding: 'utf8' });
+  const problems = json(qa(['requirements'])).problems.join('\n');
+  for (const n of ['XDG_CONFIG_HOME', 'GIT_DIR', 'QA_X', 'NODE_OPTIONS']) assert.match(problems, new RegExp(`cli-env cannot pass ${n}:`));
+  const req = join(root, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace(/^cli-env: .*\n/m, ''));
+  const box = json(qa(['sandbox'])).dir;
+  const shown = json(qa(['sandbox'])).env;
+  assert.equal(shown.XDG_CONFIG_HOME.replace(/\/qa-cli-\w+\//, '/'), join(dirname(box), 'home', '.config'));
+  mkdirSync(join(env.HOME, '.claude', 'tmp'), { recursive: true });
+  const inHome = qa(['sandbox'], { TMPDIR: join(env.HOME, '.claude', 'tmp') });
+  assert.equal(inHome.status, 1);
+  assert.match(json(inHome).message, /would be the real home, hold it, or sit in its \.claude/);
+  write(root, 'qa/cli/bugs/BUG-9-split.sh', "printf 'QA-CH'; sleep 0.5; printf 'ECK\\n'; exit 1\n");
+  assert.equal(json(qa(['bug-test', 'qa/cli/bugs/BUG-9-split.sh'])).tests[0].failedAt, 'check');
+  assert.equal(qa(['run', '--pr', '1']).status, 0);
+  write(root, '.qa-cli/review.md', 'read against the requirements\n');
+  assert.equal(qa(['run', '--pr', '1']).status, 0);
+  assert.ok(existsSync(join(root, '.qa-cli', 'review.md')), 'a run for the same PR keeps the review');
+  assert.equal(qa(['report', '--pr', '2']).status, 1, 'a report for another PR than the last run is refused');
+  assert.equal(qa(['run', '--pr', '2']).status, 0);
+  assert.ok(!existsSync(join(root, '.qa-cli', 'review.md')), 'a run for another PR drops the last PR\'s review');
+});

@@ -46,19 +46,25 @@ function load($: EngineInterface): void {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined)
 
-// What a call's one line says after the tool's name: the field that names the call best, else the first text field.
+// What a call's one line says after the tool's name: the field that names the call best (a SendMessage's summary
+// before its recipient), else the first text field.
 export function summary(tool: string, input: unknown): string {
   const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
   const pick =
     tool === 'Bash' ? str(i.description) ?? str(i.command)
-    : str(i.description) ?? str(i.file_path) ?? str(i.notebook_path) ?? str(i.pattern) ?? str(i.path) ?? str(i.url) ?? str(i.query) ?? str(i.skill) ?? str(i.prompt)
+    : str(i.description) ?? str(i.summary) ?? str(i.file_path) ?? str(i.notebook_path) ?? str(i.pattern) ?? str(i.path) ?? str(i.url) ?? str(i.query) ?? str(i.skill) ?? str(i.prompt)
   return pick ?? Object.values(i).map(str).find(Boolean) ?? ''
 }
 
-// The first line of `text`, its spaces folded, cut to `width` characters with an ellipsis.
+// The same set as the master pane's HIDDEN (mods/lib/requests.ts): control, bidi and zero-width characters. Kept
+// here, since the core never imports a master file (tests/core-imports.test.mjs).
+const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g
+
+// The first line of `text`, its spaces folded, its control, bidi and zero-width characters dropped (the master pane's
+// HIDDEN), cut to `width` characters with an ellipsis.
 // Cut by code points so an emoji is never split; the Text's truncate-end keeps a line of wide characters on one row.
 export function oneLine(text: string, width: number): string {
-  const line = [...((text.split('\n').find(l => l.trim()) ?? '').replace(/\s+/g, ' ').trim())]
+  const line = [...((text.split(/[\n\r\u2028\u2029]/).map(l => l.replace(HIDDEN, '')).find(l => l.trim()) ?? '').replace(/\s+/g, ' ').trim())]
   const max = Math.max(1, width)
   return line.length > max ? `${line.slice(0, max - 1).join('')}…` : line.join('')
 }
