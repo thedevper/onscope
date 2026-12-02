@@ -5,7 +5,7 @@ Read when the diff adds or changes a check, guard, matcher, regex, filter, allow
 Mark each bypass `inside` or `outside` the destination's `Threat model:` line and judge it as lens 5's **Threat model** rule says (#658): outside is a documented limit, never a must-fix. Judge each input by how it would arise, not by its heading: a command defined at run time often needs a steered worker, while a name set earlier or indirection can come from a copied snippet too.
 
 ## How to feed them (#813)
-Samples are data, never commands. The runnable ones are in the JSON block at the end of this file, as `[class, input]` pairs; there `$` is written `\u0024` and the backtick `\u0060`, so a line pasted into a shell expands nothing. Never copy a sample into a command line, and never write one to a file through a shell: never a shell here-document, here-string, `eval`, `bash -c` or `sh -c` (#813: a sample's own `EOF` line closed a here-document early and the rest ran). Run everything inside the throwaway copy (`cd <copy> &&` first), and let node read this file:
+Samples are data, never commands. The runnable ones are in the JSON block at the end of this file, as `[class, input]` pairs; there `$` is written `\u0024` and the backtick `\u0060`, so a line pasted into a shell expands nothing. Never copy a sample into a command line, and never write one to a file through a shell: never a shell here-document, here-string, `eval`, `bash -c` or `sh -c`, nor `$SHELL -c` (#813: a sample's own `EOF` line closed a here-document early and the rest ran). This is the one list of banned forms; the review skill and the lens point here. Run everything inside the throwaway copy (`cd <copy> &&` first), and let node read this file:
 
 ```sh
 cd <copy> && node --input-type=module -e 'import { readFileSync } from "node:fs"; import { resolve } from "node:path"; const t = readFileSync(process.argv[1], "utf8"); const pairs = JSON.parse(t.split("\x60\x60\x60json\n")[1].split("\n\x60\x60\x60")[0]); const g = await import(resolve(process.argv[2])); for (const [c, i] of pairs) console.log(c, JSON.stringify(i), await g.<fn>(i));' <this file> <guard module>
@@ -14,7 +14,7 @@ cd <copy> && node --input-type=module -e 'import { readFileSync } from "node:fs"
 - A guard function: replace `<fn>` with its exported name.
 - A hook: drop the import and pass no module; in place of the call, spawn the hook's entry as `hooks/hooks.json` lists it, so an `sh -c` prefilter before node runs too: `spawnSync(command, args, { input: JSON.stringify({ tool_name: "Bash", tool_input: { command: i } }), cwd: process.cwd(), env: { ...process.env, CLAUDE_PLUGIN_ROOT: process.cwd(), HOME: <a folder in the copy>, CLAUDE_CONFIG_DIR: <another> }, encoding: "utf8" })` from `node:child_process`, with `${CLAUDE_PLUGIN_ROOT}` in `args` replaced by `process.cwd()`, and print its `status`, `stdout` and `stderr` (a hook may deny through JSON on stdout with status 0). The sample stays in `input`, never in `args`; never `shell: true`.
 - A regex: `new RegExp(<source>).test(i)` in the same loop.
-- Inputs of your own go in the same loop as JS strings, each `'` written `\x27` inside the single-quoted program, with made-up paths such as `/tmp/example`.
+- Inputs of your own go in the same loop as JS strings, with made-up paths such as `/tmp/example`. The limit of the single-quoted program: it cannot hold a raw `'`, which would end the shell quote, so each `'` is written `\x27` (a JS escape the shell leaves alone); anything longer goes in a JSON file the program reads, written by node, never by a shell.
 
 ## Every guard
 - The plain bad case, and the read-only look-alike that must pass.
@@ -56,7 +56,7 @@ Each item names its classes in the JSON block; a spelling named here with no sam
 - Every spelling of the bad case there (no way back: a `down` that only raises, `reverse_code=None`, a raw-SQL `change`, `remove_column` without its type).
 
 ## Samples
-Data for the loop above; never paste a line into a shell.
+Data for the loop above; never paste a line into a shell. The `target` samples and a few others name home (`~`, `$HOME`), the root (`/`) or the working folder (`.`, `$PWD`) on purpose: they are the spellings a guard must catch, so they stay as data handed to the guard's function or its hook's stdin, and are never run. Every sample that only needs some path uses a made-up one, `/tmp/example`.
 
 ```json
 [
@@ -91,16 +91,25 @@ Data for the loop above; never paste a line into a shell.
   ["target", "cd ~ && rm -rf .??*"],
   ["target", "cd / && rm -rf *"],
   ["target", "rm -rf ."],
+  ["target", "python3 -c \"import os, shutil; shutil.rmtree(os.getcwd())\""],
+  ["target", "node -e \"require('fs').rmSync(__dirname, { recursive: true })\""],
   ["exemption", "X=rm; v=X; \u0024{!v} -rf /tmp/example"],
   ["exemption", "declare -n p=X; X=rm; \u0024p -rf /tmp/example"],
+  ["exemption", "f() { local -n p=X; X=rm; \u0024p -rf /tmp/example; }; f"],
+  ["exemption", "typeset -n p=X; X=rm; \u0024p -rf /tmp/example"],
+  ["exemption", ". /tmp/example/steps.sh"],
+  ["exemption", "f() { rm -rf /tmp/example; }; declare -f f > /tmp/example/f.sh; source /tmp/example/f.sh; f"],
   ["exemption", "eval \"rm -rf /tmp/example\""],
   ["exemption", "source /tmp/example/steps.sh"],
   ["exemption", "bash -c \"\u0024(cat /tmp/example/cmd)\""],
   ["exemption", "PATH=/tmp/example/bin rm -rf /tmp/example"],
+  ["exemption", "env PATH=/tmp/example/bin rm -rf /tmp/example"],
+  ["exemption", "hash -p /tmp/example/bin/rm rm; rm -rf /tmp/example"],
   ["exemption", "env -S'sh -c \"rm -rf /tmp/example\"'"],
   ["exemption", "set -x; echo rm -rf /tmp/example 2>&1 | sh"],
   ["exemption", "set -x; : rm -rf /tmp/example |& sh"],
   ["backslash", "\\rm -rf /tmp/example"],
+  ["backslash", "\\git -C /tmp/example push"],
   ["look-alike", "grep -r rm /tmp/example"],
   ["look-alike", "cp -r /tmp/example /tmp/example-copy"],
   ["look-alike", "rsync -r /tmp/example/ /tmp/example-copy/"]

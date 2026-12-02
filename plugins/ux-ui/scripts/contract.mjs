@@ -8,7 +8,8 @@
 //                                       a check fails, 2 on a usage error.
 //   contract.mjs contrast <fg> <bg>     the WCAG 2 contrast ratio of two hex colours.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const FILES = ['DESIGN.md', 'flows.md', 'components.md', 'copy.md', 'design.tokens.json'];
@@ -431,6 +432,28 @@ export function checkCopy(md) {
 }
 
 // ---------- the whole folder ----------
+// qa/requirements.md, as qa-web and po-pm keep it: the nearest one above the contract folder (design/ or docs/design/,
+// #841), up to the repo root (the folder holding .git), never walking up to HOME or above it (a dotfiles repo there holds every
+// project). Outside a repo, or when that walk reaches HOME, only the folder right above it is looked at. null: none.
+export function requirementsFile(dir) {
+  // Both by real path, so a symlink in either (/var and /tmp on macOS, a linked HOME) cannot skip the HOME stop.
+  const real = (p) => (existsSync(p) ? realpathSync(p) : resolve(p));
+  const at = real(dir);
+  // A contract folder that is itself the repo root: its own qa/requirements.md only, never a parent project's.
+  if (existsSync(join(at, '.git'))) return existsSync(join(at, 'qa', 'requirements.md')) ? join(at, 'qa', 'requirements.md') : null;
+  const home = real(homedir());
+  const up = [];
+  for (let d = dirname(at); ; d = dirname(d)) {
+    if (d === home || home.startsWith(d.endsWith('/') ? d : `${d}/`) || dirname(d) === d) {
+      const first = join(dirname(at), 'qa', 'requirements.md');
+      return existsSync(first) ? first : null;
+    }
+    up.push(d);
+    if (existsSync(join(d, '.git'))) break;
+  }
+  return up.map((d) => join(d, 'qa', 'requirements.md')).find((f) => existsSync(f)) ?? null;
+}
+
 export function check(dir) {
   const checks = [];
   const add = (name, problems, extra = {}) => checks.push({ name, ok: !problems.length, problems, ...extra });
@@ -459,10 +482,9 @@ export function check(dir) {
   }
   const flows = read('flows.md');
   if (flows !== null) {
-    // The requirements file sits beside design/ in the repo, as qa-web and po-pm keep it.
-    const reqFile = join(dir, '..', 'qa', 'requirements.md');
-    const f = checkFlows(flows, existsSync(reqFile) ? requirementIds(readFileSync(reqFile, 'utf8')) : null);
-    add('flows', f.problems, { count: f.count });
+    const reqFile = requirementsFile(dir);
+    const f = checkFlows(flows, reqFile ? requirementIds(readFileSync(reqFile, 'utf8')) : null);
+    add('flows', f.problems, { count: f.count, ...(reqFile ? { requirements: reqFile } : { note: 'requirement ids not checked: no qa/requirements.md found above the contract folder' }) });
   }
   const copy = read('copy.md');
   if (copy !== null) add('copy', checkCopy(copy).problems);

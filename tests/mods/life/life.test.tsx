@@ -83,7 +83,7 @@ test('a poll never started in this copy of the module (a reload) is started by t
 test('a session that is no master starts no poll and logs nothing at a turn', async ($, on) => {
   const w = world(on, { ...workers(), ...asking(ASK_CLIP) }, { env: { CLAUDE_CONFIG_DIR: '/fake-config', PATH: '/usr/local/bin' } })
   await $.session.start(START)
-  await $.session.measure({ context: { window: 200000 }, changed: [] })
+  await $.session.measure({ context: { window: 200000 }, rateLimits: [], changed: [] })
   await w.clock.advance(2_000)
   expect(eventsOf(w)).toEqual([])
 })

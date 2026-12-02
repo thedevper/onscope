@@ -17,7 +17,11 @@ master (step 2 of "Opening the master").
   needs to be on PATH.
 - onscope, with its master set up once in the master folder (onscope's master skill does this when it first opens the
   master; it writes `<config>/onscope/master-settings.json`).
-- This plugin, from the onscope marketplace (`orca-bridge`).
+- This plugin, from the onscope marketplace (`orca-bridge`), in one step on Claude Code 2.1.275 or later:
+
+  ```
+  /plugin install orca-bridge --marketplace thedevper/onscope
+  ```
 
 The master folder does not have to be in Orca yet. When it is missing, it is added as a folder project.
 

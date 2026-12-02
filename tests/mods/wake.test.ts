@@ -252,7 +252,7 @@ test('a session file whose pid now runs a process started at another time is not
       return argv.includes('lstart=') ? ok(`  777 ${lstart}\n`) : ok('777\n')
     }
     if (argv[1] === 'agents') return ok(JSON.stringify([ENDED]))
-    calls.push(argv[1])
+    calls.push(argv[1] ?? '')
     return ok(WOKE)
   }
   const pidOf = async (s: string) => (s === ENDED.sessionId ? { pid: 777, procStart: 'Fri Nov 20 08:00:00 2026' } : undefined)

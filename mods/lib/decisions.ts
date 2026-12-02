@@ -10,7 +10,7 @@ export const MAX_DECISION = 300 // characters drawn of one decision
 
 export const decisionsOf = (text: string): string[] =>
   text.split(/\r?\n/) // a CRLF file too: `.` never matches the \r, so its lines would all be dropped
-    .map(l => /^\s*[-*] +(.*)$/.exec(clean(l))?.[1].trim() ?? '') // cleaned first: `.` stops at a U+2028 too
+    .map(l => /^\s*[-*] +(.*)$/.exec(clean(l))?.[1]?.trim() ?? '') // cleaned first: `.` stops at a U+2028 too
     .filter(Boolean)
     .map(d => [...d]) // by character, as band.tsx cut does, so an emoji is never split in half
     .map(c => (c.length > MAX_DECISION ? `${c.slice(0, MAX_DECISION - 1).join('')}…` : c.join('')))

@@ -1,3 +1,5 @@
+// @ts-nocheck: type-checked in its own project, where @playwright/test is installed; claude plugin validate has no
+// node_modules for this fixture (#786).
 import { expect, test } from '@playwright/test';
 
 test('AC1.1 the book page lists open slots', async ({ page }) => {

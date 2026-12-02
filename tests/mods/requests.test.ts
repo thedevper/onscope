@@ -5,7 +5,7 @@ import { QUEUE, NOW, NONCE, START, request, workers, threads, world, texts, pane
 
 // #679: a push the switch would let run but the own-branch checks refused shows why on its card.
 test('a request the broker queued with pushAsks shows the reason on its card; one without shows none', async ($, on) => {
-  const parse = (o = {}) => parseRequest('1793471160963-31327', Object.values(request(o))[0].text) as Request
+  const parse = (o = {}) => parseRequest('1793471160963-31327', Object.values(request(o))[0]!.text) as Request
   expect(parse({ pushAsks: 'x' }).pushAsks).toBe('x')
   expect(parse({ pushAsks: 7 }).pushAsks).toBeUndefined()
   expect(parse({ pushAsks: 'a\u009b2Jb' }).pushAsks).toBe('a2Jb')

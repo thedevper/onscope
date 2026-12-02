@@ -13,6 +13,8 @@ function setup() {
   const plugin = join(home, 'plugin');
   mkdirSync(join(plugin, '.claude-plugin'), { recursive: true });
   writeFileSync(join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'onscope', version: '9.9.9' }));
+  mkdirSync(join(plugin, 'skills', 'review'), { recursive: true });
+  writeFileSync(join(plugin, 'skills', 'review', 'SKILL.md'), '---\nname: review\n---\n');
   mkdirSync(join(cfg, 'plugins'), { recursive: true });
   writeFileSync(join(cfg, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev-web@onscope': [{ scope: 'user', version: '1.2.3' }, { scope: 'project', projectPath: join(home, 'work', 'pinned-app'), version: '0.9.0' }] } }));
   // A main clone and a linked worktree of it, so both name the repo `example-app`.
@@ -49,13 +51,50 @@ test('the hook logs one run with time, session, skill, plugin version and repo f
   mkdirSync(join(home, 'work', 'pinned-app', 'src'), { recursive: true });
   assert.equal(hook(env, skillCall('dev-web:dev-web', 't4', { cwd: join(home, 'work', 'pinned-app', 'src'), agent_id: 'a1', transcript_path: '/p/s1.jsonl' })).code, 0);
   const [a, b, c, d] = rows(file);
-  assert.deepEqual(Object.keys(a).sort(), ['at', 'id', 'repo', 'session', 'skill', 'transcript', 'version']);
+  assert.deepEqual(Object.keys(a).sort(), ['at', 'id', 'repo', 'session', 'skill', 'source', 'transcript', 'version']);
   assert.ok(!Number.isNaN(Date.parse(a.at)));
   assert.deepEqual([a.skill, a.version, a.repo, a.session, a.id], ['onscope:review', '9.9.9', 'example-app', 's1', 't1']);
   assert.deepEqual([b.version, b.repo], ['1.2.3', 'example-app']);
   assert.equal(c.version, null);
   assert.deepEqual([d.version, d.agent, d.transcript], ['0.9.0', 'a1', join('/p', 's1', 'subagents', 'agent-a1.jsonl')]);
   assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+// #773: Claude Code 2.1.331+ shows a skill an MCP server ships as `server:skill`. A server that shares an installed
+// plugin's name must not take that plugin's version: a `name:skill` is a plugin's only when the plugin ships it.
+test('the hook tells a plugin skill from an MCP server skill (server:skill) and a local one', () => {
+  const { env, file, repo, home } = setup();
+  const at = join(home, 'cfg', 'plugins', 'cache', 'onscope', 'dev-web', '1.2.3');
+  for (const f of ['skills/dev-web/SKILL.md', 'skills/folder/SKILL.md', 'skills/plain/SKILL.md', 'commands/ship.md', 'extra/tune/SKILL.md', 'custom/special.md', 'tools/deploy/SKILL.md']) {
+    mkdirSync(join(at, f, '..'), { recursive: true });
+    // skills/plain has no frontmatter: its body line `name: fake` is not a skill name.
+    writeFileSync(join(at, f), { 'skills/folder/SKILL.md': '---\nname: renamed\ndescription: x\n---\nbody\n', 'skills/plain/SKILL.md': 'no frontmatter\n\nname: fake\n', 'tools/deploy/SKILL.md': '---\nname: release\n---\n' }[f] ?? 'x\n');
+  }
+  mkdirSync(join(at, '.claude-plugin'), { recursive: true });
+  writeFileSync(join(at, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'dev-web', skills: ['./extra', './tools/deploy'], commands: ['./custom/special.md'] }));
+  writeFileSync(join(home, 'cfg', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dev-web@onscope': [{ scope: 'user', installPath: at, version: '1.2.3' }] } }));
+  const calls = ['dev-web:dev-web', 'dev-web:renamed', 'dev-web:ship', 'dev-web:tune', 'dev-web:review', 'example-server:review', 'onscope:review', 'onscope:other', 'apps/web:deploy', 'simplify', 'dev-web:..:skills:dev-web', 'dev-web:fake', 'dev-web:special', 'dev-web:release', 'dev-web:.', 'dev-web:custom:special'];
+  calls.forEach((s, n) => assert.equal(hook(env, skillCall(s, `t${n}`, { cwd: repo })).code, 0));
+  assert.deepEqual(rows(file).map((r) => [r.skill, r.source, r.version]), [
+    ['dev-web:dev-web', 'plugin', '1.2.3'],
+    ['dev-web:renamed', 'plugin', '1.2.3'],
+    ['dev-web:ship', 'plugin', '1.2.3'],
+    ['dev-web:tune', 'plugin', '1.2.3'],
+    ['dev-web:review', 'mcp', null],
+    ['example-server:review', 'unknown', null],
+    ['onscope:review', 'plugin', '9.9.9'],
+    ['onscope:other', 'mcp', null],
+    ['apps/web:deploy', 'local', null],
+    ['simplify', 'local', null],
+    ['dev-web:..:skills:dev-web', 'mcp', null],
+    ['dev-web:fake', 'mcp', null],
+    ['dev-web:special', 'plugin', '1.2.3'],
+    ['dev-web:release', 'plugin', '1.2.3'],
+    ['dev-web:.', 'mcp', null],
+    ['dev-web:custom:special', 'mcp', null],
+  ]);
+  const sum = summarize(env).skills;
+  assert.deepEqual([sum['example-server:review'].source, sum['dev-web:dev-web'].source, sum.simplify.source], ['unknown', 'plugin', 'local']);
 });
 
 test('the hook writes nothing for other tools, other events, a bad skill name or bad input, and never fails', () => {
@@ -119,7 +158,7 @@ test('summary counts runs and rates per skill, settles signals so they outlive t
 
   const s = summarize(env, ['--since', '2026-01-01']);
   assert.equal(s.runs, 3);
-  assert.deepEqual(s.skills['onscope:review'], { runs: 2, known: 2, unmeasured: 0, status: 'measured', corrections: 1, errors: 1, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5 });
+  assert.deepEqual(s.skills['onscope:review'], { source: 'plugin', runs: 2, known: 2, unmeasured: 0, status: 'measured', corrections: 1, errors: 1, versions: { '9.9.9': 2 }, correction_rate: 0.5, error_rate: 0.5 });
   // t3 has no prompts after it yet: read, not settled, so it is read again next time.
   assert.equal(s.skills['onscope:map'].known, 1);
   const settled = rows(file).filter((r) => r.signal).map((r) => r.signal).sort();
@@ -193,7 +232,7 @@ test('summary marks a skill whose runs are mostly unmeasured as unmeasured, not 
   assert.deepEqual([summarize(env).skills['onscope:map'].known, summarize(env).skills['onscope:map'].status], [2, 'unmeasured']);
   // No measured run at all: unmeasured, and its rates are null, not 0.
   writeFileSync(file, gone('u9', 'simplify'));
-  assert.deepEqual(summarize(env).skills.simplify, { runs: 1, known: 0, unmeasured: 1, status: 'unmeasured', corrections: 0, errors: 0, versions: { '9.9.9': 1 }, correction_rate: null, error_rate: null });
+  assert.deepEqual(summarize(env).skills.simplify, { source: null, runs: 1, known: 0, unmeasured: 1, status: 'unmeasured', corrections: 0, errors: 0, versions: { '9.9.9': 1 }, correction_rate: null, error_rate: null });
 });
 
 test('summary refuses a bad date and reads a missing log as no runs', () => {

@@ -1,8 +1,8 @@
 // Skill usage log (#516): one line per skill run, read back as per-skill run, correction and error counts.
 // The hook writes the run; the two signals come from the run's transcript when the summary reads it,
 // and a settled signal is appended so it outlives the transcript. Nothing here leaves the machine.
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { atOrAboveHome, configDir, dataDir, real } from './paths.mjs';
 import { readJson } from './io.mjs';
 import { quiet } from './sessions.mjs';
@@ -38,18 +38,47 @@ export function repoName(cwd) {
   return atOrAboveHome(resolve(cwd)) ? 'unknown' : basename(resolve(cwd));
 }
 
-// The version of the plugin a skill comes from (`plugin:skill`): onscope's own from its root,
-// another plugin's from Claude Code's install record: the entry for the project the cwd is in (a
-// worktree inside a clone counts as the clone), else the user or managed one. The skill ran, so the
-// plugin is on; no enabledPlugins check is needed. null for a skill outside any plugin.
-export function pluginVersion(skill, cwd, env = process.env) {
+// Whether the plugin installed at `root` ships `name` (the part after `plugin:`), as Claude Code names a plugin's
+// skills and commands: skills/<name>/SKILL.md, commands/<name>.md (`a:b` for commands/a/b.md), or the same under a
+// `skills` or `commands` path its plugin.json adds, or a SKILL.md whose frontmatter `name:` is it. true when the
+// folder cannot be read: only a readable plugin that lacks the skill says the name is someone else's (#773).
+function ships(root, name) {
+  if (name.includes('/') || name.split(':').some((s) => ['', '.', '..'].includes(s))) return false; // no skill or command of a plugin is named so
+  if (typeof root !== 'string' || !isAbsolute(root) || !quiet(() => (accessSync(root, constants.R_OK | constants.X_OK), statSync(root).isDirectory()))) return true;
+  const manifest = quiet(() => readJson(join(root, '.claude-plugin', 'plugin.json'))) ?? {};
+  const extra = (k) => [manifest[k]].flat().filter((p) => typeof p === 'string');
+  const file = name.split(':').join(sep);
+  // Whether the SKILL.md in folder `d` is named so in its frontmatter (a body line that reads `name: x` is not).
+  const isNamed = (d) => {
+    const head = quiet(() => readFileSync(join(d, 'SKILL.md'), 'utf8').slice(0, 2000)) ?? '';
+    return named.test(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(head)?.[1] ?? '');
+  };
+  const named = new RegExp(`^name:\\s*['"]?${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]?\\s*$`, 'm');
+  for (const dir of ['skills', ...extra('skills')].map((p) => resolve(root, p))) {
+    if (existsSync(join(dir, file, 'SKILL.md'))) return true;
+    if ((quiet(() => readdirSync(dir)) ?? []).some((d) => isNamed(join(dir, d)))) return true;
+  }
+  // An entry may name one file or folder itself (`./custom/special.md`, `./tools/deploy`): its own name counts.
+  const own = (k, p) => (k === 'commands' ? basename(p) === `${file}.md` && existsSync(p) : (basename(p) === file && existsSync(join(p, 'SKILL.md'))) || isNamed(p));
+  if ([['skills', extra('skills')], ['commands', extra('commands')]].some(([k, ps]) => ps.some((p) => own(k, resolve(root, p))))) return true;
+  return ['commands', ...extra('commands')].some((p) => existsSync(join(resolve(root, p), `${file}.md`)));
+}
+
+// Where a skill comes from and its plugin's version (#773). `plugin:skill` is a plugin's when that plugin is installed
+// and ships the skill: onscope's own from its root, another plugin's from Claude Code's install record: the entry for
+// the project the cwd is in (a worktree inside a clone counts as the clone), else the user or managed one. The skill
+// ran, so the plugin is on; no enabledPlugins check is needed. Any other `name:skill` (no `/` before the colon) is an
+// MCP server's (Claude Code 2.1.331+ shows those as `server:skill`, and a server may share a plugin's name);
+// a bare name or a folder-scoped one (`apps/web:deploy`) is `local`. version null outside a plugin.
+export function skillSource(skill, cwd, env = process.env) {
   const i = skill.indexOf(':');
-  if (i < 1) return null;
+  if (i < 1 || skill.slice(0, i).includes('/')) return { source: 'local', version: null };
   const plugin = skill.slice(0, i);
+  const name = skill.slice(i + 1);
   const read = (p) => quiet(() => readJson(p));
   if (plugin === 'onscope' && env.CLAUDE_PLUGIN_ROOT) {
     const v = read(join(env.CLAUDE_PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))?.version;
-    if (typeof v === 'string') return v;
+    if (typeof v === 'string') return ships(env.CLAUDE_PLUGIN_ROOT, name) ? { source: 'plugin', version: v } : { source: 'mcp', version: null };
   }
   const plugins = read(join(configDir(), 'plugins', 'installed_plugins.json'))?.plugins ?? {};
   const entries = Object.entries(plugins)
@@ -62,7 +91,10 @@ export function pluginVersion(skill, cwd, env = process.env) {
     const p = real(e.projectPath);
     return here === p || here.startsWith(p + sep);
   };
-  return (entries.find(inside) ?? entries.find((e) => ['user', 'managed'].includes(e.scope)))?.version ?? null;
+  const e = entries.find(inside) ?? entries.find((x) => ['user', 'managed'].includes(x.scope));
+  // No install entry (a plugin loaded with --plugin-dir, or none by that name): which it is cannot be told.
+  if (!e) return { source: 'unknown', version: null };
+  return ships(e.installPath, name) ? { source: 'plugin', version: typeof e.version === 'string' ? e.version : null } : { source: 'mcp', version: null };
 }
 
 // Where Claude Code keeps a session's subagent transcripts: <project>/<session>/subagents/agent-<id>.jsonl
@@ -81,7 +113,7 @@ export function runFromHook(input, env = process.env, now = new Date()) {
   if (!/^[\w.:@/-]{1,100}$/.test(skill)) return null;
   const str = (v) => (typeof v === 'string' && v.length <= 4096 ? v : null);
   const cwd = str(input.cwd);
-  const row = { at: now.toISOString(), session: str(input.session_id), skill, version: pluginVersion(skill, cwd, env), repo: repoName(cwd), id: str(input.tool_use_id), transcript: str(input.transcript_path) };
+  const row = { at: now.toISOString(), session: str(input.session_id), skill, ...skillSource(skill, cwd, env), repo: repoName(cwd), id: str(input.tool_use_id), transcript: str(input.transcript_path) };
   // A subagent's run is in its own transcript (subagentDir), not the session's; agent_transcript_path names it where given.
   const agent = str(input.agent_id);
   if (agent && /^[\w-]{1,100}$/.test(agent)) {
@@ -228,8 +260,9 @@ export function summary({ since = null, until = null, now = new Date(), settle =
   const skills = {};
   for (const r of runs) {
     const s = r.id ? signals.get(r.id) : undefined;
-    const k = (skills[r.skill] ??= { runs: 0, known: 0, corrections: 0, errors: 0, versions: {} });
+    const k = (skills[r.skill] ??= { source: null, runs: 0, known: 0, corrections: 0, errors: 0, versions: {} });
     k.runs++;
+    if (typeof r.source === 'string') k.source = r.source; // the newest run's; a line from before #773 has none
     const v = r.version ?? 'none';
     k.versions[v] = (k.versions[v] ?? 0) + 1;
     if (s && !s.unknown) {
