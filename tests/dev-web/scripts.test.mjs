@@ -1,7 +1,7 @@
 // dev-web's scripts/build.mjs: the repo's own checks (check) and QA's bug reports (bugs), against throwaway repos.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { findSteps, marked, packageManager } from '../../plugins/dev-web/scripts/build.mjs';
@@ -10,9 +10,11 @@ import { ROOT, run, tempDir } from '../helpers.mjs';
 const PLUGIN = join(ROOT, 'plugins', 'dev-web');
 const QA_WEB = join(ROOT, 'plugins', 'qa-web');
 
+// build(cwd, [env,] ...args): env adds to the run's own (a PATH with a fake npm first).
 const build = (cwd, ...args) => {
+  const extra = typeof args[0] === 'object' ? args.shift() : {};
   const home = tempDir('onscope-dev-web-home-');
-  const r = run('plugins/dev-web/scripts/build.mjs', { args, cwd, env: { HOME: home, npm_config_cache: join(home, '.npm') } });
+  const r = run('plugins/dev-web/scripts/build.mjs', { args, cwd, env: { HOME: home, npm_config_cache: join(home, '.npm'), ...extra } });
   return { code: r.code, json: r.stdout ? JSON.parse(r.stdout) : null, stderr: r.stderr };
 };
 // A repo whose package.json has the given scripts; each is a node one-liner, so npm run needs no install.
@@ -150,9 +152,16 @@ test('check: a build that passes or times out with the nudge text in its output 
   const passed = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)})` });
   const r = build(passed, 'check');
   assert.deepEqual([r.code, r.json.steps[2].retried, runs(passed)], [0, undefined, 1], 'a passing build');
+  // The time limit counts from npm's spawn, so it leaves room for a slow start: npm took up to 1.1 s to reach the fake's
+  // first line at load 93 on 8 cores, and 1.8 s let a loaded run kill the fake before it wrote runs.log (#843). The npm
+  // here starts the build 2 s late on purpose, so the case keeps that room; the fake outlasts the limit, so the limit is what stops it.
+  const bin = tempDir('onscope-dev-web-bin-');
+  writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$2" = build ] && sleep 2\nPATH="${PATH#*:}" exec npm "$@"\n');
+  chmodSync(join(bin, 'npm'), 0o755);
   const hung = repo({ build: 'node fake.js', test: node('') }, { 'fake.js': `require('fs').appendFileSync('runs.log','x');console.error(${JSON.stringify(NUDGE)});setTimeout(() => {}, 30000)` });
-  const t = build(hung, 'check', '--timeout', '0.03');
-  assert.deepEqual([t.code, t.json.steps[2].status, t.json.steps[2].retried, runs(hung)], [1, 'failed', undefined, 1], 'a timed-out build');
+  const t = build(hung, { PATH: `${bin}:${process.env.PATH}` }, 'check', '--timeout', '0.15');
+  assert.ok(existsSync(join(hung, 'runs.log')), `the fake never started within the limit: ${JSON.stringify(t.json?.steps?.[2]) ?? t.stderr}`);
+  assert.deepEqual([t.code, t.json.steps[2].status, t.json.steps[2].why, t.json.steps[2].retried, runs(hung)], [1, 'failed', 'timed out after 0.15 min', undefined, 1], 'a timed-out build');
 });
 
 test('usage: an unknown command or a bad --timeout is refused', () => {

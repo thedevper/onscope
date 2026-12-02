@@ -93,8 +93,16 @@ const semver = (s) => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(s)?.slice(1).map(Number);
 const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 const json = (...p) => JSON.parse(readFileSync(join(...p), 'utf8'));
 // ONSCOPE_VERSION_CHECK_MS, a test seam as ONSCOPE_MEMORY_MS is: a loaded full test run can pass 3 s on a local fixture
-// remote, and the failure is cached, so the fixture's tests set it high (#752).
-const lsRemoteMs = (n = Number(process.env.ONSCOPE_VERSION_CHECK_MS)) => (Number.isSafeInteger(n) && n > 0 ? n : 3000);
+// remote, and the failure is cached, so the fixture's tests set it high (#752). A value that is not a positive whole
+// number falls back to the default and says so on stderr, once per remote check (#814).
+const LS_REMOTE_MS = 3000;
+function lsRemoteMs(v = process.env.ONSCOPE_VERSION_CHECK_MS) {
+  if (v === undefined || v === '') return LS_REMOTE_MS;
+  const n = Number(v);
+  if (Number.isSafeInteger(n) && n > 0) return n;
+  process.stderr.write(`onscope: ONSCOPE_VERSION_CHECK_MS=${JSON.stringify(v)} is not a positive whole number of ms; the version check uses the default ${LS_REMOTE_MS} ms\n`);
+  return LS_REMOTE_MS;
+}
 function remoteTags(url) {
   const file = join(dataDir(), 'version-check.json');
   let old;

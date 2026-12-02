@@ -119,10 +119,12 @@ function installed({ version = '0.3.5', tags = [], annotated = [], remote = true
   mkdirSync(join(loc, '.claude-plugin'), { recursive: true });
   writeFileSync(join(loc, '.claude-plugin', 'marketplace.json'), JSON.stringify({ name: 'mk', plugins: [{ name: 'rodu', source: { source: 'github', repo: 'o/rodu' } }, { name: 'onscope', source }] }));
   writeFileSync(join(cfg, 'plugins', 'known_marketplaces.json'), entry ?? JSON.stringify({ mk: { source: { source: 'git', url: `file://${repo}` }, installLocation: loc } }));
-  const start = (source = 'startup', { pluginRoot = root, env = {} } = {}) => {
+  // The context; with stderr: true, { context, stderr }. An env value undefined leaves that variable unset.
+  const start = (source = 'startup', { pluginRoot = root, env = {}, stderr = false } = {}) => {
     const res = run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_CONFIG_DIR: cfg, CLAUDE_PLUGIN_ROOT: pluginRoot, ONSCOPE_VERSION_CHECK_MS: '60000', ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's1' }) });
     check(res);
-    return JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+    const context = JSON.parse(res.stdout).hookSpecificOutput.additionalContext;
+    return stderr ? { context, stderr: res.stderr } : context;
   };
   return { start, repo, cache: join(cfg, 'onscope', 'version-check.json') };
 }
@@ -186,15 +188,36 @@ test('the remote is asked at most once a day: the cached tags answer until the d
 
 test('a remote slower than the check\'s timeout says nothing and caches the failure; within it, the line comes', () => {
   // A git whose ls-remote takes 1 s: past a 300 ms timeout, within the fixture's 60 s. The second start shows the fake
-  // still reaches the real git, so the first one's silence is the timeout's.
+  // still reaches the real git, so the first one's silence is the timeout's. The timeout's SIGTERM reaches only the fake's
+  // shell, so its trap stops the sleep it started rather than leave it running past the test (#814).
   const bin = tempDir();
-  writeFileSync(join(bin, 'git'), '#!/bin/sh\n[ "$1" = ls-remote ] && sleep 1\nPATH="${PATH#*:}" exec git "$@"\n');
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\ntrap \'kill $! 2>/dev/null; exit 143\' TERM\n[ "$1" = ls-remote ] && { sleep 1 & wait $!; }\nPATH="${PATH#*:}" exec git "$@"\n');
   chmodSync(join(bin, 'git'), 0o755);
   const PATH = `${bin}:${process.env.PATH}`;
   const slow = installed({ tags: ['v0.3.6'] });
   assert.doesNotMatch(slow.start('startup', { env: { PATH, ONSCOPE_VERSION_CHECK_MS: '300' } }), /is installed;/);
   assert.equal(JSON.parse(readFileSync(slow.cache, 'utf8')).tags, null, 'the timed-out call is cached as a failure');
   assert.match(installed({ tags: ['v0.3.6'] }).start('startup', { env: { PATH } }), warn);
+});
+
+test('the version check\'s timeout: unset or empty is the default 3000 ms; a bad value falls back to it and says so once (#814)', () => {
+  // A git that answers ls-remote at once, so the default's 3 s is never in question here.
+  const bin = tempDir();
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\n[ "$1" = ls-remote ] && printf \'0000\\trefs/tags/v0.3.6\\n\' && exit 0\nPATH="${PATH#*:}" exec git "$@"\n');
+  chmodSync(join(bin, 'git'), 0o755);
+  const PATH = `${bin}:${process.env.PATH}`;
+  // No remote repo: the fake answers in its place. A fresh install each time, since the result is cached for a day.
+  const hook = (value) => {
+    const { context, stderr } = installed({ remote: false }).start('startup', { env: { PATH, ONSCOPE_VERSION_CHECK_MS: value }, stderr: true });
+    assert.match(context, warn, `the check still runs with ${JSON.stringify(value)}`);
+    return stderr;
+  };
+  for (const ok of [undefined, '', '1e4', '120000']) assert.doesNotMatch(hook(ok), /ONSCOPE_VERSION_CHECK_MS/, `${JSON.stringify(ok)} is used as it is, silently`);
+  for (const bad of ['abc', '-5', '0', '1.5', ' ', '9007199254740993', '0x']) {
+    const said = hook(bad).split('\n').filter((l) => l.includes('ONSCOPE_VERSION_CHECK_MS'));
+    assert.equal(said.length, 1, `${JSON.stringify(bad)} is said once`);
+    assert.match(said[0], /is not a positive whole number of ms; the version check uses the default 3000 ms$/);
+  }
 });
 
 test('the same tag, an older one, no tags, a missing or bad marketplace say nothing', () => {
