@@ -1197,7 +1197,17 @@ async function approve(name, [id, verdict, choice, ...more]) {
   const choices = q ? choicesOf(q) : [];
   // The label as the question shows it, its (แนะนำ) mark and all, is the same choice (#295).
   if (choice !== undefined) choice = choiceLabel(choice);
-  if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${choices.length ? choices.map((c) => `"${c}"`).join(' or ') : 'no choices'}; "${choice}" is none of them`);
+  // #863: a fallback AskUserQuestion with options of the master's own gets a label none of them, so the owner is asked
+  // twice: each refusal names the labels to offer, word for word.
+  const quoted = choices.map((c) => JSON.stringify(c));
+  const exactly = quoted.length ? ` and whose options are exactly ${quoted.join(' and ')}` : '';
+  // The master's own --ask question is not in the pane (SKILL.md Approvals): it is asked here whether the pane runs or not.
+  const askAgain = `ask the owner again in one AskUserQuestion whose question starts "${name} (${id})"${exactly}, nothing of your own, then pass the pressed label`;
+  const next = verdict === 'deny' ? '. A no takes no choice: run this again with deny alone'
+    : !exactly ? ''
+    : q && asksOf(w).some((r) => r.what === q) ? `. Pass one of those labels word for word; ${id} is the master's own --ask question, which the pane does not show: ${askAgain}`
+    : `. Pass one of those labels word for word; it still waits in the pane. Only if the pane is not running, ${askAgain}`;
+  if (choice !== undefined && !choices.includes(choice)) throw new Error(`${id} offers ${quoted.length ? quoted.join(' or ') : 'no choices'}; "${choice}" is none of them${next}`);
   // #425: the pane is the one place to answer. A question the owner already answered there the same way is not decided
   // again here: nothing is recorded and the worker is not woken a second time. Another answer (a later no) goes on.
   const inPane = q ? paneDecided(w, id, q) : undefined;
@@ -1252,7 +1262,7 @@ async function approve(name, [id, verdict, choice, ...more]) {
   if (allow && proof.ok && pressed?.noAt && !(Date.parse(pressed.noAt) < Date.parse(proof.entry.timestamp))) proof = { ok: false, why: `the owner's later no: ${pressed.why}` };
   // The master's own --ask question is not in the pane: it is asked here (SKILL.md Approvals).
   if (allow && !proof.ok && asksOf(w).some((r) => r.what === q)) throw new Error(`not approved: ${proof.why}. Nothing was decided. ${id} is the master's own --ask question, which the pane does not show: ask it here as SKILL.md Approvals says, then run this again on the owner's yes`);
-  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked. If the pane is not running, ask it with AskUserQuestion whose question starts "${name} (${id})", then run this again on the owner's press (#763)`);
+  if (allow && !proof.ok) throw new Error(`not approved: ${proof.why}. Nothing was decided. It waits in the pane: tell the owner in one line (${name}'s ${id}, รอในแท็บ pane) and never ask it again in chat; run this again only on a yes the owner types here unasked. If the pane is not running, ask it with AskUserQuestion whose question starts "${name} (${id})"${exactly}, then run this again on the owner's press (#763)`);
   const at = new Date().toISOString();
   const rec = {
     at, worker: name, id, kind: req ? 'request' : 'question', what: req ? requestLine(req) : q, decision: verdict, ...(choice !== undefined ? { choice } : {}),

@@ -3,7 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { orderProof, ownerProof, pressedProof, pushAsksLine } from '../skills/master/scripts/lib/approve.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { orderProof, ownerProof, pressedProof, pushAsksLine, questionId } from '../skills/master/scripts/lib/approve.mjs';
+import { ROOT, tempDir } from './helpers.mjs';
+
+const WORKER = join(ROOT, 'skills', 'master', 'scripts', 'worker.mjs');
 
 const A = 'a-5678efab';
 const B = 'a-1234abcd';
@@ -252,4 +259,47 @@ test('a merge order typed before the id\'s last decision is no yes for it (#819,
   const r = orderProof(rows, 'worker-a', now, { pr: '3', since: ts(4000) });
   assert.equal(r.ok, false);
   assert.match(r.why, /from before the id's last decision/);
+});
+
+// #863: the master fell back to AskUserQuestion with options of its own, the owner's press was none of the question's
+// choices, and --approve refused without saying how to ask again, so the owner was asked a second time in other words.
+test('--approve refusing a label that is none of the question\'s choices names the AskUserQuestion to ask, with exactly those labels', () => {
+  const home = tempDir();
+  const cfg = join(home, 'cfg');
+  const data = join(cfg, 'onscope');
+  const desk = join(home, 'desk');
+  const wt = join(home, 'wt');
+  for (const d of [join(data, 'domains', 'demo', 'threads'), desk, wt]) mkdirSync(d, { recursive: true });
+  const q = '[อนุมัติ] merge PR #6 into main? [merge (แนะนำ) | wait]';
+  writeFileSync(join(data, 'domains', 'demo', 'threads', 'refund.md'), `---\nid: thread:refund\ndomain: demo\nstatus: waiting\nwaiting_on_owner: ${q}\n---\n# refund\n`);
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ workers: [{ name: 'refund', thread: 'thread:refund', domain: 'demo', worktree: wt, session: 's1' }] }));
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: cfg, TMPDIR: home };
+  const worker = (args) => spawnSync(process.execPath, [WORKER, ...args], { env, cwd: desk, encoding: 'utf8' });
+  assert.equal(worker(['--master-settings']).status, 0);
+  Object.assign(env, JSON.parse(readFileSync(join(data, 'master-settings.json'), 'utf8')).env);
+  writeFileSync(join(data, 'master-session.json'), JSON.stringify({ sessionId: 'master-sid', at: '2026-11-08T00:00:00.000Z' }));
+  const id = questionId(q);
+  // --pending already prints the choices: the question whole, its labels in its last [ … | … ].
+  assert.match(worker(['--pending']).stdout, new RegExp(`^refund ${id} question \\[อนุมัติ\\] merge PR #6 into main\\? \\[merge \\(แนะนำ\\) \\| wait\\]$`, 'm'));
+  const r = worker(['--approve', 'refund', id, 'allow', 'yes, merge it']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, new RegExp(`offers "merge" or "wait"; "yes, merge it" is none of them\\. Pass one of those labels word for word; it still waits in the pane\\. Only if the pane is not running, ask the owner again in one AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", nothing of your own`));
+  // A no takes no choice: it is never told to ask the owner again.
+  const no = worker(['--approve', 'refund', id, 'deny', 'nope']);
+  assert.equal(no.status, 1);
+  assert.match(no.stderr, /"nope" is none of them\. A no takes no choice: run this again with deny alone/);
+  assert.doesNotMatch(no.stderr, /AskUserQuestion/);
+  // A right label with no proof of the owner's yes: the pane-down fallback names the same labels.
+  const unproved = worker(['--approve', 'refund', id, 'allow', 'merge']);
+  assert.equal(unproved.status, 1);
+  assert.match(unproved.stderr, new RegExp(`If the pane is not running, ask it with AskUserQuestion whose question starts "refund \\(${id}\\)" and whose options are exactly "merge" and "wait", then run this again`));
+  // The master's own --ask question is not in the pane: the refusal never says it waits there.
+  const asked = worker(['--ask', 'refund', 'tag v1.2.0?', 'tag', 'not yet']);
+  assert.equal(asked.status, 0, asked.stderr);
+  const own = /^refund (a-[0-9a-f]{8}) question .*tag v1\.2\.0/m.exec(worker(['--pending']).stdout)?.[1];
+  assert.ok(own);
+  const wrong = worker(['--approve', 'refund', own, 'allow', 'go ahead']);
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, new RegExp(`"go ahead" is none of them\\. Pass one of those labels word for word; ${own} is the master's own --ask question, which the pane does not show: ask the owner again in one AskUserQuestion whose question starts "refund \\(${own}\\)" and whose options are exactly "tag" and "not yet"`));
+  assert.doesNotMatch(wrong.stderr, /waits in the pane/);
 });
