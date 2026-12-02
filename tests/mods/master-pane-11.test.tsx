@@ -1,0 +1,53 @@
+import { expect } from 'claude-code/testing'
+import { AGENTS, CHECKOUT, NOW, START, pane, test, thread, threads, workers, world } from './helpers/master-pane-world'
+
+// #818: a worker wrote two [รีวิว] items in one map.mjs call (two --waiting) into its registered thread, which was done:
+// map.mjs leaves review items open in a done thread. No pane had seen that thread turn done, and the pane hid every
+// non-approval item of such a thread, so the owner saw neither. Each item shows, written before the worker's session
+// restarted (its registered session id) and after (a new id), and with its session gone.
+const Q = '[รีวิว] QA-5: keep the old route? [keep (แนะนำ) | drop] ;; [รีวิว] QA-7: rename the flag? [rename (แนะนำ) | keep]'
+const at = new Date(NOW - 60_000).toISOString()
+const file = (status: string, session: string) => thread('thread:checkout', 'new checkout page', Q)
+  .replace('waiting_on_owner:', `waiting_at: ${at}\nwaiting_set: ${at}\nwaiting_stamps: ${at} ;; ${at}\nwaiting_stamps_at: ${at}\nwaiting_on_owner:`)
+  .replace('session: sess-x', `session: ${session}`).replace(/^status: .*$/m, `status: ${status}`)
+const flat = async (ui: { findAll: (q: object) => Promise<{ text: string }[]> }) => (await ui.findAll({})).map(n => n.text).join('\n')
+const SHAPES = [
+  ['before its session restarted', AGENTS, 'sess-w3'],
+  ['after its session restarted under a new id', [AGENTS[0], { ...AGENTS[1], sessionId: 'sess-w3b' }], 'sess-w3b'],
+  ['with its session gone', [AGENTS[0]], 'sess-w3'],
+] as const
+for (const status of ['done', 'in-progress'])
+  for (const [when, agents, session] of SHAPES)
+    test(`#818: both review items of a registered worker's ${status} thread show, written ${when}`, async ($, on) => {
+      world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: file(status, session), mtimeMs: NOW - 60_000 } }, { agents })
+      await $.session.start(START)
+      const ui = await $.ui.mount(pane('terminal'))
+      const all = await flat(ui)
+      expect(all).toContain('QA-5: keep the old route?')
+      expect(all).toContain('QA-7: rename the flag?')
+      expect(all).toMatch(/รีวิวทีหลัง 2/)
+      await ui.unmount()
+    })
+
+// The look-alike that must stay hidden: a plain question left in a done thread whose turn no pane saw clears by itself (#44).
+test('#818: a plain question of a done thread whose turn the pane never saw stays hidden; an approval beside it shows', async ($, on) => {
+  const line = 'keep the old bucket? [keep it | delete it] ;; [อนุมัติ] push main? [push | wait]'
+  world(on, { ...workers(), ...threads(), [CHECKOUT]: { text: thread('thread:checkout', 'new checkout page', line).replace(/^status: .*$/m, 'status: done'), mtimeMs: NOW - 60_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  const all = await flat(ui)
+  expect(all).not.toContain('keep the old bucket?')
+  expect(all).toContain('push main?')
+  await ui.unmount()
+})
+
+// The look-alike on the loose side: a done thread no worker holds, its session long gone, keeps its review item hidden
+// from the first poll after a reload, before GONE_POLLS listings could find the session gone.
+test('#818: a review item of a done thread no worker holds stays hidden at a reload, its turn to done unknown', async ($, on) => {
+  const old = thread('thread:old', 'old work', '[รีวิว] keep the old bucket? [keep (แนะนำ) | delete]').replace('session: sess-x', 'session: sess-old').replace(/^status: .*$/m, 'status: done')
+  world(on, { ...workers(), ...threads(), [`${CHECKOUT.replace('checkout.md', 'old.md')}`]: { text: old, mtimeMs: NOW - 86_400_000 } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(pane('terminal'))
+  expect(await flat(ui)).not.toContain('keep the old bucket?')
+  await ui.unmount()
+})

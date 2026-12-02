@@ -680,17 +680,19 @@ function heldThreads(list: Worker[], threads: Thread[], agentsList: Agent[]): Ma
 // Why a question of a done thread is not shown, or undefined when it shows. A question left open at the done clears by
 // itself (owner 2026-11-05, #44), but a worker's merge approval in its done thread once never reached the owner (PR
 // #55), so: an approval always shows; another question shows when written (waiting_at) after the poll saw its thread
-// turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show.
-// A review item shows too once the poll saw its thread turn done (map.mjs lets a thread be done with one open, for the
-// owner to review later); a loose or long-done thread's review items stay hidden, so they never pile up. `live`: false for a
+// turn done (doneAt: doneSince, known for a worker's registered thread only). With no known turn, only approvals show, and the review items of a thread a worker holds.
+// A review item of a done thread a worker holds shows whether or not the poll saw it turn done (map.mjs lets a thread be
+// done with one open, for the owner to review later): a worker that wrote two into its done thread after its session
+// restarted, the turn to done unseen by any pane, showed neither (#818). A loose (`held` false) done thread's review
+// items stay hidden, as no turn is known for it, so old ones never show for the polls a reload takes to find its
+// session gone. `live`: false for a
 // thread no worker holds whose session is gone (goneLoose: GONE_POLLS good listings in a row without it, so one failed
 // or missed listing never hides them, and no process runs it), or that has no session: its review items hide whatever its status, since a worker ended with
 // its thread still waiting or in-progress left them in รีวิวทีหลัง for good (#736); its gates still show.
-function hiddenBy(q: Question, t: Thread, doneAt: number | undefined, live = true): string | undefined {
+function hiddenBy(q: Question, t: Thread, doneAt: number | undefined, live = true, held = true): string | undefined {
   if (q.review && !live) return 'review item of a thread no worker holds, its session not live'
-  if (t.status !== 'done' || q.approval) return undefined
+  if (t.status !== 'done' || q.approval || (q.review && held)) return undefined
   if (doneAt === undefined) return 'done thread; the pane never saw it turn done'
-  if (q.review) return undefined
   return t.waitingAt > doneAt ? undefined : 'asked before its thread turned done'
 }
 // A question's set (map.mjs waiting_set): its worker, its thread and the set's id. A thread written before sets has
@@ -721,8 +723,8 @@ async function goneLoose($: EngineInterface, threads: Thread[]): Promise<Set<str
 function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], gone: Set<string>): { questions: Question[]; loose: Map<string, string>; hidden: { q: Question; why: string }[] } {
   const holds = heldThreads(list, threads, agentsList)
   const hidden: { q: Question; why: string }[] = []
-  const shown = (t: Thread, qs: Question[], doneAt: number | undefined, live = true) => qs.filter(q => {
-    const why = hiddenBy(q, t, doneAt, live)
+  const shown = (t: Thread, qs: Question[], doneAt: number | undefined, live = true, held = true) => qs.filter(q => {
+    const why = hiddenBy(q, t, doneAt, live, held)
     if (why) hidden.push({ q, why })
     return !why
   })
@@ -736,7 +738,7 @@ function openQuestions(list: Worker[], threads: Thread[], agentsList: Agent[], g
     if (!t.waitingOnOwner || held.has(t.id)) continue
     const agent = agentsList.find(a => t.session && a.sessionId === t.session)
     const name = agent?.name && WORKER_NAME.test(agent.name) && !list.some(w => w.name === agent.name) ? agent.name : undefined
-    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs, thread: t.path }), undefined, Boolean(agent) || (Boolean(t.session) && !gone.has(t.session)))
+    const qs = shown(t, questionsIn(t, { worker: name ?? clean(t.id), session: t.session || null, loose: name ? 'live' : 'closed', askedAt: t.waitingAt, writtenAt: t.mtimeMs, thread: t.path }), undefined, Boolean(agent) || (Boolean(t.session) && !gone.has(t.session)), false)
     if (name) found.set(name, t.session)
     questions.push(...qs)
   }

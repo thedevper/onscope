@@ -619,7 +619,7 @@ const HELP = {
   destination: '"<text>"  what exists at the end, in the user\'s words (the old one moves to Decisions)',
   check: '"<text>"  the Check line (⏳, ✅ or ⚠️ with the gap)',
   status: 'in-progress|waiting|done|parked',
-  waiting: '"<question> [choice 1 | choice 2]"  one per open question; "" clears them',
+  waiting: '"<question> [choice 1 | choice 2]"  one per open question, all of them in each call (it replaces the open ones); "" clears them',
   decision: '"<text>"  appended to Decisions (may repeat)',
   blocker: '"<text>"  replaces Blockers (may repeat)',
   park: '"<idea>"  appended to the thread\'s Parked (may repeat)',
