@@ -22,13 +22,13 @@ const failedAt = (steps = []) => (function hit(list) { return list.some((s) => (
 // fixed bug's test failing is the bug back).
 export const openBugFailure = (t, bugs) => t.layer === 'bugs' && t.failedAt === 'check' && bugs.some((b) => b.meta.status === 'open' && b.meta.test === t.file);
 
-// Every test of a Playwright JSON report, flat: { title, file, project, layer, status, error, stderr, images, failedAt?,
-// trace? }. stderr: what the last attempt wrote there (with DEBUG=pw:browser, how its browser process ended).
+// Every test of a Playwright JSON report, flat: { title, path, file, project, layer, status, error, stderr, images,
+// failedAt?, trace? }. path: its describe titles and its own title, joined by ' › ' (two tests of a file may share a title). stderr: what the last attempt wrote there (with DEBUG=pw:browser, how its browser process ended).
 // status: passed | failed | flaky | skipped | baseline (a first screenshot was written, nothing to compare yet) |
 // known-bug (marked expected-to-fail, test.fail(), and it failed: Playwright's `expected` is no pass then).
 export function flatten(results) {
   const out = [];
-  const walk = (suite, file) => {
+  const walk = (suite, file, describes) => {
     for (const spec of suite.specs ?? []) for (const t of spec.tests ?? []) {
       const last = t.results?.at(-1) ?? {};
       const error = plain(last.error?.message ?? last.errors?.[0]?.message ?? '');
@@ -40,11 +40,11 @@ export function flatten(results) {
       if (status === 'passed' && t.expectedStatus === 'failed') status = 'known-bug';
       const images = (last.attachments ?? []).filter((a) => a.path && /^image\//.test(a.contentType ?? '')).map((a) => ({ name: a.name, path: a.path }));
       const trace = (last.attachments ?? []).find((a) => a.name === 'trace' && a.path)?.path;
-      out.push({ title: spec.title, file: spec.file ?? file, project: t.projectName, layer, status, error, stderr, images, ...((status === 'failed' || status === 'known-bug') && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
+      out.push({ title: spec.title, path: [...describes, spec.title].join(' › '), file: spec.file ?? file, project: t.projectName, layer, status, error, stderr, images, ...((status === 'failed' || status === 'known-bug') && { failedAt: failedAt(last.steps) }), ...(trace && { trace }) });
     }
-    for (const s of suite.suites ?? []) walk(s, s.file ?? file);
+    for (const s of suite.suites ?? []) walk(s, s.file ?? file, [...describes, s.title]);
   };
-  for (const s of results?.suites ?? []) walk(s, s.file);
+  for (const s of results?.suites ?? []) walk(s, s.file, []);
   return out;
 }
 
@@ -149,7 +149,7 @@ function answered(run) {
   return `the local ${kind} at ${url} (\`${cmd}\`${reused})`;
 }
 
-// run: { kind: 'preview' | 'local', url, sha?, pr?, date?, server?, platform?, provisional?, serverErrors?, odd? };
+// run: { kind: 'preview' | 'local', url, sha?, pr?, date?, server?, platform?, provisional?, serverErrors?, odd?, traceLost? };
 // snapshots: the OSes with baselines (platforms()); bugs: [{ file, meta, sections }]; review and explore: the
 // reviewer's and the explorer's notes, markdown or ''; history: the lines of .qa-web/history.jsonl, this run last;
 // proposed: the explorer's proposed acceptance criteria (.qa-web/proposed.md), markdown or ''.
@@ -284,6 +284,9 @@ function build({ map = { broken: [], problems: [] }, run, tests, criteria, bugs,
   // An open bug whose test ran in neither run guards nothing (#534: a spec no project of the qa-web config matches).
   for (const n of run.notRun ?? []) out.push('', `⚠️ ${n.id}'s test (\`${n.test}\`) did not run: ${n.why}`);
   for (const o of run.odd ?? []) out.push('', `${o.id}'s test (\`${o.test}\`) ${o.full} in the full bug run and ${o.alone} alone${o.alone === 'fails at its check' ? ': it depends on data the other bug tests change' : ''}.`);
+  // #871: a trace that could not be saved is lost; the bug test's result is from the run with no trace.
+  const HOW = { passed: 'passes', failed: 'fails', flaky: 'is flaky', skipped: 'is skipped', 'known-bug': 'is a known bug (expected to fail)' };
+  for (const l of run.traceLost ?? []) out.push('', `⚠️ **${l.title}** (\`${l.file}\`): Playwright could not save its trace (${l.error}), so the trace is lost; ${l.status === 'not run' ? 'it could not be run again with no trace, so its failure above may be only that' : `run again with no trace after the other bug tests, it ${HOW[l.status] ?? l.status}`}.`);
 
   const shots = tests.filter((t) => t.layer === 'screenshot');
   const baselines = shots.filter((t) => t.status === 'baseline');

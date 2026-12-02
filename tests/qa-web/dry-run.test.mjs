@@ -330,3 +330,33 @@ test('dry run: a preview address replaces the local server, which is then never 
     child.kill();
   }
 });
+
+// #871: under load, Playwright's trace save at a context close failed ("file data stream has unexpected number of
+// bytes") and threw from the test's own page.close(), so a bug test that passes was reported failing. Here the bug
+// test makes that save throw on purpose, the way Playwright's runner calls it (tracing.stopChunk inside close).
+test('dry run: a trace that cannot be saved never fails a bug test; the run names the trace lost', { skip, timeout: 300_000 }, async () => {
+  const dir = sandbox();
+  const env = { PORT: String(await freePort()) };
+  const today = new Date().toLocaleDateString('sv-SE');
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-7-lost.qa.mjs'), [
+    "import { expect, test } from '@playwright/test';",
+    "test('BUG-7 AC1.2 a count after a second page', async ({ browser, request }) => {",
+    '  const a = await browser.newPage();',
+    "  await a.goto('/');",
+    '  a.context().tracing.stopChunk = async () => { throw new Error(\'file data stream has unexpected number of bytes\'); };',
+    '  await a.close();',
+    "  await test.step('check', async () => expect(await (await request.get('/count')).text()).toBe('0'));",
+    '});',
+  ].join('\n'));
+  writeFileSync(join(dir, 'qa', 'bugs', 'BUG-7-lost.md'), ['---', 'qa-web-bug: 1', 'id: BUG-7', 'title: lost', 'severity: low', 'status: open', 'criteria: [AC1.2]',
+    `found: ${today}`, 'test: qa/bugs/BUG-7-lost.qa.mjs', '---', '## Steps', '1. a', '## Expected', 'e', '## Actual', 'a'].join('\n'));
+  const r = qa(dir, env, 'run');
+  assert.equal(r.code, 0, r.stderr);
+  const bug = flatten(JSON.parse(readFileSync(join(dir, '.qa-web', 'bugs.json'), 'utf8'))).find((t) => t.title.startsWith('BUG-7'));
+  assert.equal(bug.status, 'failed', 'the recorded run itself failed at the trace save');
+  assert.match(bug.error, /file data stream has unexpected number of bytes/);
+  assert.deepEqual(r.json.run.traceLost.map((t) => [t.title.slice(0, 5), t.status]), [['BUG-7', 'passed']], why([bug], r.stderr));
+  assert.ok(!(r.json.traces ?? []).some((t) => t.title.startsWith('BUG-7')), 'no trace to read for it');
+  const report = qa(dir, env, 'report').json.body;
+  assert.match(report, /BUG-7 AC1\.2 a count after a second page.* Playwright could not save its trace .* run again with no trace after the other bug tests, it passes\./);
+});

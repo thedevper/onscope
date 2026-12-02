@@ -369,3 +369,68 @@ test('init --refresh names bug tests outside qa/bugs/; a run and its comment nam
     assert.match(cli(dir, 'run').json.run.notRun[0].why, want, mode);
   }
 });
+
+test('#871: a bug test failed only by a trace save runs again with no trace; that result stands and the trace is named lost', () => {
+  const dir = tmp();
+  cpSync(join(SAMPLE, 'qa'), join(dir, 'qa'), { recursive: true });
+  writeFileSync(join(dir, 'qa', 'bugs', 'x.qa.ts'), '');
+  const req = join(dir, 'qa', 'requirements.md');
+  writeFileSync(req, readFileSync(req, 'utf8').replace('qa-web: 1', 'qa-web: 1\ntest: node pw.mjs'));
+  // test: stands in for `playwright test`; every bug run's arguments are noted. With the trace on: BUG-1 fails at its
+  // page.close() on the trace save and BUG-4 on the trace zip read back (yauzl); BUG-2 fails at its check quoting that
+  // text; "as guest" › BUG-3 c loses its trace while its twin "as owner" › BUG-3 c passes; the sign-in fails with the
+  // phrase too. With the trace off: BUG-1 and BUG-4 pass, the guest twin fails at its check (twice over with DUP).
+  writeFileSync(join(dir, 'pw.mjs'), `import { appendFileSync, writeFileSync } from 'node:fs';
+const qa = JSON.parse(process.env.QA_WEB_SETTINGS);
+const args = process.argv.slice(2);
+const traced = !args.includes('--trace');
+if (qa.phase === 'bugs') appendFileSync('bug-runs.jsonl', JSON.stringify(args.slice(2)) + '\\n');
+if (!traced && process.env.NO_TRACE_FLAG) process.exit(1); // a Playwright that does not know --trace
+const LOST = 'Error: apiRequestContext._wrapApiCall: file data stream has unexpected number of bytes';
+const CHECK = [{ title: 'check', error: {} }];
+const t = (title, ok, message, steps = [], projectName = 'qa-web-bugs') => ({ title, tests: [{ projectName, status: ok ? 'expected' : 'unexpected', results: [ok ? {} : { error: { message }, steps, attachments: traced ? [{ name: 'trace', path: 'trace.zip' }] : [] }] }] });
+const guest = traced ? t('BUG-3 c', false, LOST) : t('BUG-3 c', false, 'Error: expect(received).toBe(expected)', CHECK);
+const specs = qa.phase !== 'bugs' ? [] : [
+  t('sign in', false, LOST, [], 'qa-web-auth'),
+  t('BUG-1 a', !traced, LOST),
+  t('BUG-2 b', false, 'Error: expect(received).toBe(expected)\\n\\nReceived: "End of central directory record signature not found"', CHECK),
+  t('BUG-4 d', !traced, 'Error: End of central directory record signature not found. Either not a zip file, or file is truncated.'),
+];
+const suites = qa.phase !== 'bugs' ? [] : [
+  { title: 'as owner', file: 'qa/bugs/x.qa.ts', specs: [t('BUG-3 c', true)] },
+  { title: 'as guest', file: 'qa/bugs/x.qa.ts', specs: !traced && process.env.DUP ? [guest, guest] : [guest] },
+];
+writeFileSync(qa.results, JSON.stringify({ suites: [{ title: 'x.qa.ts', file: 'qa/bugs/x.qa.ts', specs, suites }] }));
+`);
+  standIn(dir);
+  writeFileSync(join(dir, 'node_modules', '@playwright', 'test', 'index.js'), "export const defineConfig = (c) => c; export const devices = {}; export const chromium = { launch: async () => ({ close: async () => {} }) };\n");
+  assert.equal(cli(dir, 'init').code, 0);
+  const qaRun = (env = {}) => {
+    const r = run('plugins/qa-web/scripts/qa.mjs', { args: ['run', '--preview', 'https://example.test'], cwd: dir, env: { HOME: tmp(), ...env } });
+    assert.equal(r.code, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const lostOf = (r) => r.run.traceLost.map((l) => [l.title, l.status]);
+  const r = qaRun();
+  const runs = readFileSync(join(dir, 'bug-runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(runs, [['--pass-with-no-tests'], ['--trace', 'off', 'qa/bugs/x.qa.ts']], 'one more bug run, with no trace, of the file that lost one');
+  // The guest twin keeps its own failure, never the owner twin's pass; the check that quotes the phrase and the sign-in
+  // are no trace loss.
+  assert.deepEqual(lostOf(r), [['BUG-1 a', 'passed'], ['BUG-4 d', 'passed'], ['as guest › BUG-3 c', 'failed']]);
+  assert.match(r.run.traceLost[0].error, /file data stream has unexpected number of bytes/);
+  assert.deepEqual(r.traces.map((t) => t.title), ['BUG-2 b'], 'the real failure keeps its trace');
+  assert.equal(r.summary.failed, 2, 'BUG-2 and the guest twin fail; BUG-1 and BUG-4 do not');
+  const report = cli(dir, 'report');
+  assert.equal(report.json.summary.failed, 2);
+  assert.match(report.json.body, /⚠️ \*\*BUG-1 a\*\* \(`qa\/bugs\/x\.qa\.ts`\): Playwright could not save its trace \(Error: apiRequestContext\._wrapApiCall: file data stream has unexpected number of bytes\), so the trace is lost; run again with no trace after the other bug tests, it passes\./);
+  assert.match(report.json.body, /\*\*as guest › BUG-3 c\*\* .* run again with no trace after the other bug tests, it fails\./);
+  assert.doesNotMatch(report.json.body, /BUG-2 b.*could not save/);
+  // A rerun with two results for one title path cannot say which is this test's: the traced failure stays, not run.
+  const dup = qaRun({ DUP: '1' });
+  assert.deepEqual(lostOf(dup), [['BUG-1 a', 'passed'], ['BUG-4 d', 'passed'], ['as guest › BUG-3 c', 'not run']]);
+  // A rerun that writes no results (a Playwright with no --trace) never stops the run: the failures stand, named so.
+  const old = qaRun({ NO_TRACE_FLAG: '1' });
+  assert.deepEqual(lostOf(old), [['BUG-1 a', 'not run'], ['BUG-4 d', 'not run'], ['as guest › BUG-3 c', 'not run']]);
+  assert.equal(old.summary.failed, 4, 'every failure stays');
+  assert.match(cli(dir, 'report').json.body, /BUG-1 a.*so the trace is lost; it could not be run again with no trace, so its failure above may be only that\./);
+});
