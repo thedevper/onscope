@@ -1,6 +1,6 @@
 ---
 name: safety
-description: Show or change onscope safety switches (commit, push, production, secret-scan, rm-trash) per repo, project or globally. Use for "don't ask about push here", "ไม่ต้องถามเรื่อง push", "FULL CONTROL <project>", or /safety.
+description: Show or change onscope safety switches (commit, push, production, secret-scan, rm-trash, approvals) per repo, project or globally. Use for "don't ask about push here", "ไม่ต้องถามเรื่อง push", "FULL CONTROL <project>", "auto approve", or /safety.
 ---
 
 # onscope safety switches
@@ -22,6 +22,7 @@ A **standing approval for one named flow** (rule 2, e.g. "release 0.3.0: merge, 
    - "ไม่ต้องถามเรื่อง push ใน repo นี้" / "don't ask about push in this repo" → `push auto --scope repo --cwd "<current folder>"`.
    - "FULL CONTROL <project>" → `production auto --scope domain:<project>`. The project's folders are fixed at this moment; if the owner later binds more folders, set it again.
    - "ask me again before push" → `push ask`; "turn the secret scan off here" → `secret-scan off --scope repo --cwd "<current folder>"`; "stop moving deletes to the Trash" → `rm-trash off`; "remove the <line> switch for <scope>" (an undo line) → `<line> unset --scope <scope>` (always a loosening: it needs the confirm line and yes).
+   - "auto approve workers" / "auto approve ได้เลย" / "อนุมัติ worker ให้เอง" → `approvals auto --scope global` (or the repo, when named); "until 18:00" / "ถึงพรุ่งนี้เช้า" adds `--until YYYY-MM-DDTHH:MM` in local time (work the date out; the end is part of the confirm line). "ask me again about worker requests" → `approvals ask`. approvals takes only ask or auto. While it is auto, the broker allows a worker's request at once and logs it in approvals.jsonl (by switch, proof approvals-auto); a request that hits money, a permanent delete, production or sending to other people, or might, still waits in the pane.
    - No place named → `global` for words like "everywhere", else the current repo. If the line is unclear, ask one short question.
 2. Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/safety.mjs" preview <line> <value> --scope <scope> [--cwd "<folder>"]`. It writes nothing and prints the change, any settings diff and the undo line.
 3. Stop and show the owner the preview: line, scope and new value, any settings diff, the undo line, and, for a loosening, the `confirm … (request …)` line exactly as printed (without it their yes confirms nothing). Ask them to confirm (for example "Reply yes to apply; Claude Code will then ask you to allow the change"). Do not run `set` in the same turn, unless the owner pressed Yes in AskUserQuestion (below). A tightening prints no confirm line and needs none.

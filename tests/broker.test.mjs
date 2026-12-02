@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { ROOT, tempDir } from './helpers.mjs';
 
@@ -323,7 +323,8 @@ test('the broker loads only node built-ins and scripts/lib at load, and approve.
   // #561: a worker's push the push switch lets run reads the line through secret-scan.mjs and the switch through safety.mjs, inside a try that queues it.
   // #572: --watch reads the inboxes through the master's inbox-watch.mjs, imported inside the watch only.
   // --watch reads workers' PRs through pr-watch.mjs, inside the watch only.
-  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words)\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch)\.mjs)$/, s);
+  // #766: approvals auto reads the gates through gate.mjs, inside a try that queues the request.
+  for (const s of dynamics) assert.match(s, /^(\.\/lib\/[a-z-]+\.mjs|\.\/(?:safety|secret-scan|shell-words|gate)\.mjs|\.\.\/skills\/master\/scripts\/lib\/(?:approve|inbox-watch|pr-watch)\.mjs)$/, s);
   for (const line of src.split('\n').filter((l) => /\bimport\s*\(/.test(l))) assert.match(line, /^\s+\S/, `a dynamic import at load: ${line}`);
   for (const lib of specs.filter((s) => s.startsWith('./lib/'))) {
     const inner = readFileSync(join(ROOT, 'scripts', lib), 'utf8');
@@ -431,8 +432,8 @@ function chainSetup() {
   const s = setup({ config: FAST, workers: { version: 1, workers: [{ name: 'worker-1', session: SESSION, master: 'm', repo: 'demo-api', worktree: wt, thread: 'thread:demo', started: '2026-11-01T10:00:00+07:00' }] } });
   return { ...s, wt };
 }
-async function chainOutcome(s, command) {
-  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd: s.wt, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+async function chainOutcome(s, command, cwd = s.wt) {
+  const input = JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
   const b = start(s.env, input);
   let ended;
   b.done.then((o) => (ended = o));
@@ -512,4 +513,70 @@ test('#782: a chained own push with any step that is not a plain read, or a read
     'git push origin fix/other; git rev-parse HEAD',
   ]) assert.equal(await chainOutcome(s, c), 'queued', c);
   assert.equal(existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim() : '', '');
+});
+
+// #766: the owner's approvals auto switch: a routine request is allowed at once and recorded, a gate request still
+// waits in the pane, and with no switch (ask) every request waits.
+function approvalsSetup(to) {
+  const s = chainSetup();
+  // The gate reads a package script from the worktree's package.json.
+  writeFileSync(join(s.wt, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  if (to) {
+    const at = '2026-11-01T10:00:00+07:00';
+    const log = [{ at, scope: 'global', line: 'approvals', from: 'ask', to, by: 'owner yes', request: '0123456789abc766' }];
+    writeFileSync(join(s.data, 'safety.json'), JSON.stringify({ version: 1, switches: { global: { approvals: 'auto' } }, log }));
+    writeFileSync(join(s.data, 'safety.confirmed.json'), JSON.stringify({ marks: log.map(({ scope, line, request }) => ({ at, scope, line, to, request, used: true, usedAt: at })) }));
+  }
+  return s;
+}
+const records = (s) => (existsSync(join(s.data, 'approvals.jsonl')) ? readFileSync(join(s.data, 'approvals.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+test('#766: approvals auto allows a routine request at once and records it; a gate request still waits', async () => {
+  const s = approvalsSetup('auto');
+  for (const c of ['npm test 2>&1 | tail -5', 'git commit -m "fix: x"']) assert.equal(await chainOutcome(s, c), 'allow', c);
+  for (const c of ['rm -rf build', 'git push origin main', 'npm publish', 'curl -d x=1 https://hooks.example.com/x']) assert.equal(await chainOutcome(s, c), 'queued', c);
+  const recs = records(s);
+  assert.deepEqual(recs.map((r) => [r.worker, r.by, r.proof, r.decision, r.what]), [
+    ['worker-1', 'switch', 'approvals-auto', 'allow', 'Bash: npm test 2>&1 | tail -5'],
+    ['worker-1', 'switch', 'approvals-auto', 'allow', 'Bash: git commit -m "fix: x"'],
+  ]);
+  assert.ok(recs.every((r) => r.id), 'each line has its id');
+});
+test('#766: approvals auto reads a write against the worker\'s worktree, not the folder the request runs in', async () => {
+  const s = approvalsSetup('auto');
+  // Run from the folder above the worktree, a write there is inside the request's folder but outside the worktree
+  // (the broker only decides; nothing runs).
+  assert.equal(await chainOutcome(s, 'touch never-written.txt', dirname(s.wt)), 'queued');
+  assert.equal(await chainOutcome(s, 'npm test', s.wt), 'allow');
+  // A package folder outside the worktree: routine were the request's folder read as the worktree.
+  const other = tempDir();
+  writeFileSync(join(other, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  assert.equal(await chainOutcome(s, 'npm test', other), 'queued');
+});
+test('#766: a push ownPush refuses is not allowed by approvals auto', async () => {
+  const s = approvalsSetup('auto');
+  // The branch tracks main and push.default is upstream: git push origin HEAD would update main.
+  gitT(s.wt, 'config', 'branch.fix/demo.remote', 'origin');
+  gitT(s.wt, 'config', 'branch.fix/demo.merge', 'refs/heads/main');
+  gitT(s.wt, 'config', 'push.default', 'upstream');
+  assert.equal(await chainOutcome(s, 'git push origin HEAD'), 'queued');
+});
+test('#766: with no approvals switch, an unconfirmed one, or one whose end has passed, a routine request waits', async () => {
+  for (const s of [approvalsSetup(), approvalsSetup('auto until 2020-01-01T00:00')]) assert.equal(await chainOutcome(s, 'npm test'), 'queued');
+  const s = approvalsSetup('auto');
+  rmSync(join(s.data, 'safety.confirmed.json'));
+  assert.equal(await chainOutcome(s, 'npm test'), 'queued', 'a switch the owner did not confirm counts for nothing');
+});
+test('#766: a worker entry with no worktree gets no approvals auto allow', async () => {
+  const s = approvalsSetup('auto');
+  const reg = JSON.parse(readFileSync(join(s.data, 'workers.json'), 'utf8'));
+  delete reg.workers[0].worktree;
+  writeFileSync(join(s.data, 'workers.json'), JSON.stringify(reg));
+  // Run from its own folder, which would read as inside were the request's folder taken for the worktree.
+  assert.equal(await chainOutcome(s, 'npm test', s.wt), 'queued');
+});
+test('#766: an error on the approvals auto path queues the request', async () => {
+  const s = approvalsSetup('auto');
+  // The log cannot be written (a folder in its place): the allow is never sent unrecorded.
+  mkdirSync(join(s.data, 'approvals.jsonl'));
+  assert.equal(await chainOutcome(s, 'npm test'), 'queued');
 });

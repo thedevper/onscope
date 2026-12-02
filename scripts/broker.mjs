@@ -3,7 +3,8 @@
 // is denied. Its allows of its own: a worker's push of its own branch, plain or with --force-with-lease (ownPush,
 // whatever the push switch says, owner 2026-11-27), in bypassPermissions a push line whose every push the push switch
 // lets run at its folder (#561, pushRunsBySwitch), and on the master's recorded go the fast-forward <branch>:main push
-// (#573, goPush).
+// (#573, goPush), and, while the owner's approvals switch is auto, a request scripts/gate.mjs reads as one of its listed
+// routine shapes inside the worker's worktree (#766, approvalsAuto; an allowlist, anything else waits; a push is never one).
 // - Only sessions in workers.json are handled; every other session gets no output (its native dialog).
 // - The decision must read exactly `allow <nonce>` with the request's random nonce; anything else denies.
 //   The nonce is a layer against stale or guessed decisions, not a security boundary.
@@ -410,6 +411,27 @@ async function recordAllow(input, worker, D, fields) {
   }));
 }
 
+// #766: true when the approvals switch is auto (confirmed by the owner, not ended) at the worker's folder, the request
+// hits no gate, and its allow was recorded. Any failure reads as false: the request waits for the owner.
+async function approvalsAuto(input, worker, D) {
+  try {
+    const { defaults, effective, readSafety, scopesFor } = await import('./safety.mjs');
+    const state = readSafety();
+    // No approvals switch anywhere (the default ask): no git reads for the scopes.
+    if (!Object.values(state.switches ?? {}).some((v) => v?.approvals === 'auto')) return false;
+    // The worktree is what the gate reads as inside; without one there is nothing to read the request against.
+    if (typeof worker.worktree !== 'string' || !worker.worktree) return false;
+    const { gateOf } = await import('./gate.mjs');
+    if (gateOf({ ...input, root: worker.worktree })) return false;
+    if (effective(state, 'approvals', scopesFor(worker.worktree, {}, state), defaults()).value !== 'auto') return false;
+    await recordAllow(input, worker, D, { by: 'switch', proof: 'approvals-auto' });
+    return true;
+  } catch (err) {
+    process.stderr.write(`onscope broker: approvals auto did not apply (${String(err?.message ?? err).split('\n')[0]})\n`);
+    return false;
+  }
+}
+
 async function serve(input, worker, D) {
   if (input.tool_name === 'AskUserQuestion') answer('deny', ASK_IN_THREAD);
   const why = {};
@@ -431,6 +453,10 @@ async function serve(input, worker, D) {
   if (await goPush(input, worker, D, why)) answer('allow');
   // #737: a plain push to a branch the owner granted this worker.
   if (await grantPush(input, worker, D, why)) answer('allow');
+  // #766: the owner's approvals auto switch allows a routine request at once, recorded (by switch, proof approvals-auto),
+  // never shown in the pane. A request that hits a gate (money, a permanent delete, production, sending to other
+  // people), or may, still waits; so does any request whose allow cannot be recorded.
+  if (await approvalsAuto(input, worker, D)) answer('allow');
   const queue = join(D, 'queue');
   const cfg = readJson(join(D, 'broker.json')) ?? {};
   const timeoutSeconds = Number(cfg.timeoutSeconds ?? 600);

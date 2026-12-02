@@ -282,7 +282,7 @@ test('defaults: commit auto, push auto, the rest ask: with no /setup, after eith
   // Owner, 2026-11-25: push is auto by default for every user, not only the owner preset.
   const { home, env, safetyCli } = sandbox();
   const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask' };
+  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask', approvals: 'ask' };
   const lines = () => Object.fromEntries(Object.entries(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).lines).map(([l, v]) => [l, v.scope === 'default' && v.value]));
   assert.deepEqual(lines(), want, 'no /setup');
   for (const preset of ['default', 'owner']) {
@@ -1892,4 +1892,71 @@ test('the push Note is true on every path: a global set that removes the ask rul
   assert.deepEqual(load(settingsFile).permissions.ask, [PUSH_ASK], 'previews write nothing');
   const none = sandbox();
   assert.doesNotMatch(none.safetyCli('preview', 'push', 'auto', '--scope', 'repo', '--cwd', none.repo).stdout, /^Note: (this removes|the machine-wide)/m);
+});
+
+// #766: the approvals line takes ask or auto, and auto may carry an end the owner's yes names.
+test('#766: approvals auto with --until is confirmed with its end, counts until then, and an ended one reads as ask', () => {
+  const { repo, env, safetyFile, safetyCli, owner } = sandbox();
+  const pad = (n) => String(n).padStart(2, '0');
+  const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const until = local(new Date(Date.now() + 3 * 3600_000));
+  const pre = arm(env, ['approvals', 'auto', '--scope', 'global', '--until', until], 'test-session-766a');
+  assert.equal(pre.code, 0, pre.stderr);
+  assert.match(pre.stdout, new RegExp(`global: approvals ask → auto until ${until}`));
+  assert.match(pre.stdout, new RegExp(`confirm approvals auto until ${until} global \\(request`), 'the confirm line names the end');
+  assert.match(pre.stdout, new RegExp(`Apply it with: .* set 'approvals' 'auto' --scope 'global' --until '${until}' --yes`), 'the printed command carries the end');
+  const res = owner('approvals', 'auto', '--scope', 'global', '--until', until);
+  assert.equal(res.code, 0, res.stderr);
+  const state = load(safetyFile);
+  assert.equal(state.switches.global.approvals, 'auto');
+  assert.equal(state.log.at(-1).to, `auto until ${until}`);
+  const shown = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals;
+  assert.deepEqual([shown.value, shown.scope], ['auto', 'global']);
+  assert.match(safetyCli('show', '--cwd', repo).stdout, new RegExp(`approvals +auto +\\(global, until ${until}\\)`));
+  // auto with no end, over a confirmed auto with one, is a change of its own (the end goes), not "already auto".
+  const open = arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766c');
+  assert.match(open.stdout, /global: approvals auto → auto\b(?! until)/);
+  assert.doesNotMatch(open.stdout, /already auto/);
+  // The undo of a change away from a timed auto goes back to it with its end, never to an auto with none.
+  const away = arm(env, ['approvals', 'ask', '--scope', 'global'], 'test-session-766d');
+  assert.match(away.stdout, new RegExp(`Undo after applying: say "set approvals back to auto until ${until} for global" \\(.* set 'approvals' 'auto' --scope 'global' --until '${until}' --yes\\)`));
+  // The same switch with an end now past: it no longer counts.
+  state.log.at(-1).to = 'auto until 2020-01-01T00:00';
+  writeFileSync(safetyFile, JSON.stringify(state));
+  const marks = load(join(safetyFile, '..', 'safety.confirmed.json'));
+  for (const m of marks.marks) if (m.line === 'approvals') m.to = 'auto until 2020-01-01T00:00';
+  writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), JSON.stringify(marks));
+  assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask');
+  assert.match(safetyCli('show', '--cwd', repo).stdout, /global +approvals auto \(until 2020-01-01T00:00, ended\)/);
+  // An entry whose end has text before or after it (not one set wrote) is not auto with an end.
+  for (const to of [`xauto until ${until}`, `auto until ${until}x`]) {
+    state.log.at(-1).to = to;
+    writeFileSync(safetyFile, JSON.stringify(state));
+    for (const m of marks.marks) if (m.line === 'approvals') m.to = to;
+    writeFileSync(join(safetyFile, '..', 'safety.confirmed.json'), JSON.stringify(marks));
+    assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout).lines.approvals.value, 'ask', to);
+  }
+  // Setting auto again after the end is a new change, not "already auto".
+  assert.match(arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766b').stdout, /confirm approvals auto global \(request/);
+});
+
+test('#766: approvals refuses off, and --until goes only with approvals auto and a future local time', () => {
+  const { env, safetyCli } = sandbox();
+  const bad = [
+    [['approvals', 'off'], /approvals takes ask or auto/],
+    [['push', 'auto', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
+    [['approvals', 'ask', '--until', '2099-01-01T00:00'], /--until goes only with approvals auto/],
+    [['approvals', 'auto', '--until', 'tomorrow'], /must be a local time YYYY-MM-DDTHH:MM/],
+    [['approvals', 'auto', '--until', '2099-13-45T00:00'], /must be a local time/],
+    [['approvals', 'auto', '--until', '2020-01-01T00:00'], /has already passed/],
+    [['approvals', 'auto', '--until', '2099-02-30T10:00'], /must be a local time/],
+  ];
+  for (const [args, re] of bad) {
+    const res = safetyCli('preview', ...args, '--scope', 'global');
+    assert.notEqual(res.code, 0, args.join(' '));
+    assert.match(res.stderr, re, args.join(' '));
+  }
+  const plain = arm(env, ['approvals', 'auto', '--scope', 'global'], 'test-session-766c');
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.match(plain.stdout, /confirm approvals auto global \(request/);
 });

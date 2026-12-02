@@ -146,10 +146,22 @@ export function scopesFor(cwd, env = {}, state = readSafety()) {
 // and line set exactly it and its request carries the owner's yes mark (written by the
 // UserPromptSubmit hook, never by this script), taken by `set --yes`, and is the first entry with that request. A hand-written entry is ignored.
 export const loosening = (line, value) => value === 'off' || value === 'auto';
+// #766: approvals auto may carry an end. It is part of the confirmed change itself, `to` "auto until <local time>"
+// in the request, the confirm line and the log entry, so the owner's yes names the end and set cannot drop it.
+export const UNTIL = /^\d{4}-\d\d-\d\dT\d\d:\d\d$/;
+const UNTIL_TO = new RegExp(`^auto until (${UNTIL.source.slice(1, -1)})$`);
+const lastEntry = (state, scope, line) => (state.log ?? []).findLast((e) => e?.scope === scope && e?.line === line);
 export function confirmed(state, scope, line, value, marks) {
   if (!loosening(line, value)) return true;
-  const last = [...(state.log ?? [])].reverse().find((e) => e?.scope === scope && e?.line === line);
-  return Boolean(last && last.to === value && marked(last, state.log, marks));
+  const last = lastEntry(state, scope, line);
+  const to = last?.to === value || (line === 'approvals' && value === 'auto' && UNTIL_TO.test(last?.to));
+  return Boolean(last && to && marked(last, state.log, marks));
+}
+// The end of a scope's switch for a line (ms since the epoch, a local time as written), or undefined for none.
+export function endOf(state, scope, line) {
+  if (line !== 'approvals') return undefined;
+  const m = UNTIL_TO.exec(lastEntry(state, scope, line)?.to ?? '');
+  return m ? Date.parse(m[1]) : undefined;
 }
 
 // The yes marks and why they cannot be used, in one read. readMarks() takes a marks file that cannot be read,
@@ -180,7 +192,12 @@ export function effective(state, line, scopes, defs = DEFAULTS, marks) {
   for (const scope of scopes) {
     const stored = storedSwitch(state.switches, scope, line);
     if (stored?.warning) return { value: 'ask', scope, warning: stored.warning };
-    if (stored && counts(state, scope, line, (marks ??= readMarks()))) return { value: stored.value, scope };
+    if (stored && counts(state, scope, line, (marks ??= readMarks()))) {
+      const end = endOf(state, scope, line);
+      if (end === undefined) return { value: stored.value, scope };
+      // An ended switch counts no more: the line follows the next scope, as if it were removed.
+      if (Date.now() < end) return { value: stored.value, scope, until: isoLocal(end) };
+    }
   }
   if (state.broken && line === 'push') return { value: 'ask', scope: BROKEN };
   return { value: defs[line], scope: 'default' };
@@ -335,7 +352,7 @@ function parseArgs(argv) {
     const a = argv[k];
     if (a === '--yes') args.yes = true;
     else if (a === '--json') args.json = true;
-    else if (['--scope', '--source', '--cwd'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
+    else if (['--scope', '--source', '--cwd', '--until'].includes(a)) args[a.slice(2)] = argv[++k] ?? '';
     else if (a.startsWith('--')) throw new Error(`unknown option "${a}"`);
     else args._.push(a);
   }
@@ -368,8 +385,8 @@ function show(args, tidy) {
   }
   console.log(`onscope safety switches here (${cwd}; scopes ${scopes.join(', ')}):`);
   for (const line of LINES) {
-    const { value, scope } = effective(state, line, scopes, DEFAULTS, marks);
-    console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope})`);
+    const { value, scope, until } = effective(state, line, scopes, DEFAULTS, marks);
+    console.log(`  ${line.padEnd(12)} ${value.padEnd(5)} (${scope}${until ? `, until ${until.slice(0, 16)}` : ''})`);
   }
   const why = marksError ? ' (not counted: the yes marks cannot be read)' : ' (ignored: the owner did not confirm it)';
   const warnings = [];
@@ -379,7 +396,9 @@ function show(args, tidy) {
     return Object.entries(v).map(([l, x]) => {
       const wrong = storedSwitch(state.switches, s, l)?.warning;
       if (wrong) warnings.push(wrong);
-      return `  ${s.padEnd(24)} ${l} ${JSON.stringify(x).replace(/^"(.*)"$/, '$1')}${wrong ? ' (not a value: reads as ask)' : confirmed(state, s, l, x, marks) ? '' : why}`;
+      const end = !wrong && endOf(state, s, l);
+      const ends = end ? ` (until ${isoLocal(end).slice(0, 16)}${Date.now() >= end ? ', ended' : ''})` : '';
+      return `  ${s.padEnd(24)} ${l} ${JSON.stringify(x).replace(/^"(.*)"$/, '$1')}${wrong ? ' (not a value: reads as ask)' : confirmed(state, s, l, x, marks) ? ends : why}`;
     });
   });
   for (const w of warnings) console.log(w);
@@ -394,7 +413,7 @@ function show(args, tidy) {
 
 // A shell word in single quotes, so a printed command line never runs a value as code.
 const sq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
-const cli = (line, value, scope) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)} --yes`;
+const cli = (line, value, scope, until) => `node ${sq(join(pluginRoot(), 'scripts', 'safety.mjs'))} set ${sq(line)} ${sq(value)} --scope ${sq(scope)}${until ? ` --until ${sq(until)}` : ''} --yes`;
 
 // The scope key for --scope: global, repo (the repo at --cwd), repo:<absolute folder in it>
 // (a stored key repo:<common dir> names itself; to remove a switch, the key as show prints it is taken
@@ -441,6 +460,17 @@ function setUnlocked(args, write, key) {
   if (extra.length) throw new Error(`unexpected "${extra.join(' ')}"`);
   if (!LINES.includes(line)) throw new Error(`unknown line "${line}" (use ${LINES.join(', ')})`);
   if (!VALUES.includes(value) && value !== UNSET) throw new Error(`unknown value "${value}" (use ask, auto, off, or unset to remove this scope's switch)`);
+  // #766: approvals is ask (every worker request waits for the owner) or auto; off would mean nothing more.
+  if (line === 'approvals' && value === 'off') throw new Error('approvals takes ask or auto (or unset), not off');
+  const until = args.until;
+  if (until !== undefined) {
+    if (line !== 'approvals' || value !== 'auto') throw new Error('--until goes only with approvals auto');
+    // A date not on the calendar (2026-02-30) rolls over in Date.parse: the time read back must be the one written.
+    if (!UNTIL.test(until) || !Number.isFinite(Date.parse(until)) || isoLocal(Date.parse(until)).slice(0, 16) !== until) throw new Error(`--until "${until}" must be a local time YYYY-MM-DDTHH:MM`);
+    if (Date.parse(until) <= Date.now()) throw new Error(`--until ${until} has already passed`);
+  }
+  // What the change sets, as the request, the confirm line and the log entry name it.
+  const to = until ? `${value} until ${until}` : value;
   let state;
   try {
     state = readSafetyStrict();
@@ -469,7 +499,7 @@ function setUnlocked(args, write, key) {
   if (domain) next.domains = { ...next.domains, [domain]: domainFolders(domain) };
   const read = marksRead(); // once for every lookup below
   const { marks } = read;
-  const from = effective(state, line, [scope, 'global'], DEFAULTS, marks).value;
+  const { value: from, until: fromUntil } = effective(state, line, [scope, 'global'], DEFAULTS, marks);
   const own = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}); // a broken entry is replaced, not spread
   if (!unset) next.switches[scope] = { ...own(next.switches[scope]), [line]: value };
   else {
@@ -482,10 +512,12 @@ function setUnlocked(args, write, key) {
   }
   // The undo goes back to what was in force. When that is already the new value (push auto with no switch),
   // it removes this scope's switch: "back to ask" would be stricter than before.
-  const back = !unset && from === value ? UNSET : from;
-  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back} for ${scope}"`;
+  const back = !unset && from === value && !fromUntil ? UNSET : from;
+  // A timed auto goes back with its end, never as a plain auto that would not end.
+  const backUntil = back === from ? fromUntil?.slice(0, 16) : undefined;
+  const undo = back === UNSET ? `say "remove the ${line} switch for ${scope}"` : `say "set ${line} back to ${back}${backUntil ? ` until ${backUntil}` : ''} for ${scope}"`;
   // Short-circuit only for a switch that is set AND confirmed: an unconfirmed one must be confirmable again.
-  if (state.switches[scope]?.[line] === value && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
+  if (state.switches[scope]?.[line] === value && lastEntry(state, scope, line)?.to === to && confirmed(state, scope, line, value, marks) && JSON.stringify(next.domains) === JSON.stringify(state.domains)) {
     console.log(`${scope}: ${line} is already ${value}. Nothing to change.`);
     return;
   }
@@ -497,19 +529,19 @@ function setUnlocked(args, write, key) {
   }
   let at = isoLocal(Date.now());
   let taken;
-  let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to: value, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
+  let request = createHash('sha256').update(JSON.stringify({ at, scope, line, from, to, cwd: args.cwd || process.cwd(), nonce: randomUUID() })).digest('hex').slice(0, 16);
   // Removing a switch always counts as loosening: what the line falls back to depends on the folder (a
   // project switch can cover a repo), so removing even an "ask" can let a looser value through.
   const loosens = unset || loosening(line, value);
   if (write && loosens) {
     const why = {};
-    const mark = takeMark({ scope, line, to: value }, key, why);
+    const mark = takeMark({ scope, line, to }, key, why);
     if (!mark && why.ended) {
       const next = why.ended.no ? 'The owner said no: do not ask again unless they ask for it.' : 'Run preview again and ask again.';
       throw new Stop(`onscope safety: refused: the owner's message "${why.ended.said}" came after the confirm line was shown and was not a yes, so it ended that request and any yes before it no longer counts. ${next} Nothing was written.`);
     }
     if (!mark) {
-      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${value} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message or press a yes in an AskUserQuestion whose question holds the confirm line. Nothing was written.`);
+      throw new Stop(`onscope safety: refused: the owner has not confirmed ${line} ${to} for ${scope}. Run preview, show it to the owner, and run set only after they answer yes as their next message or press a yes in an AskUserQuestion whose question holds the confirm line. Nothing was written.`);
     }
     request = mark.request;
     taken = mark;
@@ -522,7 +554,7 @@ function setUnlocked(args, write, key) {
   let before;
   let wrote = false;
   try {
-    next.log.push({ at, scope, line, from, to: value, by: loosens ? 'owner yes' : 'owner', request });
+    next.log.push({ at, scope, line, from, to, by: loosens ? 'owner yes' : 'owner', request });
     // Writing, the taken yes is bound to this entry (bindMark above), so this scope passes confirmed()
     // like any other; a preview has no yes yet and shows what it would write.
     const base = prune(settings, state, read).settings; // the diff shows the prose prune() rewrites
@@ -530,7 +562,7 @@ function setUnlocked(args, write, key) {
     const oldText = seen ? JSON.stringify(settings, null, 2) : '';
     const newText = JSON.stringify(after, null, 2);
     const settingsChange = oldText !== newText && !(oldText === '' && newText === '{}');
-    console.log(`${scope}: ${line} ${from} → ${value}${unset ? ` (this scope's ${line} switch is removed; the next scope or the default decides)` : ''} (in ${safetyPath()})`);
+    console.log(`${scope}: ${line} ${from} → ${to}${unset ? ` (this scope's ${line} switch is removed; the next scope or the default decides)` : ''} (in ${safetyPath()})`);
     if (domain) console.log(`Folders of ${scope}, fixed now: ${next.domains[domain].join(', ')}`);
     if (unread) console.log(`The settings diff could not be shown: ${unread.message}.`);
     else if (settingsChange) console.log(`Settings ${path}:\n${diffLines(oldText, newText)}`);
@@ -548,12 +580,12 @@ function setUnlocked(args, write, key) {
       // in between). The master takes the owner's own yes (owner, 2026-11-15).
       if (loosens && worker(process.env.CLAUDE_CODE_SESSION_ID)) {
         console.log(`\nNothing written. Undo after applying: ${undo}.`);
-        return { reason: `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${value} for ${scope}`}" in the master or a session of their own` };
+        return { reason: `this session is an onscope worker, where a yes never confirms a switch; the owner says "${unset ? `remove the ${line} switch for ${scope}` : `${line} ${to} for ${scope}`}" in the master or a session of their own` };
       }
       if (loosens) {
         let asked;
         try {
-          asked = propose({ request, scope, line, to: value }, key);
+          asked = propose({ request, scope, line, to }, key);
         } catch (err) {
           // Still exit 2 (the owner sees why), but with what SKILL.md step 3 shows: the change line is
           // printed above; here the reason and the undo wording. A lock held by another session (`locked`,
@@ -574,9 +606,9 @@ function setUnlocked(args, write, key) {
           }
           return { reason: 'nothing can record a yes from this session (it is not a Claude Code session, or its sandbox hides the onscope data folder)' };
         }
-        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  confirm ${line} ${value} ${scope} (request ${request})`);
+        console.log(`\nShow the owner this line exactly; they confirm when they answer yes as their next message they type, or by pressing a yes option of an AskUserQuestion whose question holds this line; only then run set:\n  confirm ${line} ${to} ${scope} (request ${request})`);
       }
-      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope)}\nUndo after applying: ${undo} (${cli(line, back, scope)}).`);
+      console.log(`\nNothing written. Apply it with: ${cli(line, value, scope, until)}\nUndo after applying: ${undo} (${cli(line, back, scope, backUntil)}).`);
       return;
     }
     before = existsSync(file) ? readFileSync(file, 'utf8') : undefined;
@@ -585,7 +617,7 @@ function setUnlocked(args, write, key) {
     writeJsonAtomic(file, next);
     if (settingsChange && !seen) mkdirSync(dirname(path), { recursive: true });
     if (settingsChange) withLock(settingsPath(), () => writeJsonAtomic(path, after, { unchangedSince: seen ?? null })); // the lock setup and compose take too
-    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope)}).`);
+    console.log(`\nWritten. Undo: ${undo} (${cli(line, back, scope, backUntil)}).`);
   } catch (err) {
     if (wrote) {
       try {
