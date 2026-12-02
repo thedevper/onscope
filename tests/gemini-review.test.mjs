@@ -10,6 +10,10 @@ import { tempDir } from './helpers.mjs';
 
 const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
 const root = tempDir('gemini-review-test-');
+// #730: the runner's own global and system git config (an XDG or ~/.gitconfig opt-out among them) reach no test; a test
+// that wants a global value passes its own GIT_CONFIG_GLOBAL.
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
 const bin = join(root, 'bin');
 mkdirSync(bin);
 // The fake agy. agy gets only a minimal env, so the fake reads its mode from $HOME/fake.json; it logs its argv, cwd,
@@ -100,6 +104,7 @@ function run(dir, mode, args, extra) {
   return { code: r.status, out: JSON.parse(r.stdout), called, log, runs, stderr: r.stderr };
 }
 
+const localValue = (dir) => spawnSync('git', ['config', '--local', '--get', 'onscope.geminiReview'], { cwd: dir, encoding: 'utf8' });
 const on = (dir) => assert.equal(spawnSync(process.execPath, [SCRIPT, 'on'], { cwd: dir }).status, 0);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // A repo whose submodule sub (holding a .env) has a new commit checked out, not yet committed in the repo.
@@ -110,7 +115,7 @@ function withSub() {
   const top = repo();
   commit(top, 'a.js', 'new.js');
   git(top, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'sub');
-  git(top, 'commit', '-qm', 'sub');
+  git(top, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'sub');
   writeFileSync(join(sub, '.env'), 'HARMLESS=2\n');
   commit(sub, '.env');
   git(join(top, 'sub'), '-c', 'protocol.file.allow=always', 'pull', '-q', 'origin', 'HEAD');
@@ -136,7 +141,7 @@ test('on by install: a fresh repo runs; off opts this clone out, on clears it; a
   assert.deepEqual(status(dir), { on: true });
   assert.equal(run(dir, 'success', ['run', 'HEAD']).code, 0); // nothing set: agy runs
   assert.equal(run(dir, 'success', ['off']).code, 0);
-  assert.equal(spawnSync('git', ['config', '--local', '--get', 'onscope.geminiReview'], { cwd: dir, encoding: 'utf8' }).stdout, 'false\n');
+  assert.equal(localValue(dir).stdout, 'false\n');
   const r = run(dir, 'success', ['run', 'HEAD']);
   assert.equal(r.code, 3);
   assert.match(r.out.why, /off for this repo/);
@@ -155,7 +160,7 @@ test('on by install: a fresh repo runs; off opts this clone out, on clears it; a
   assert.deepEqual(status(dir), { on: false });
   git(dir, 'config', '--local', '--add', 'onscope.geminiReview', 'false');
   on(dir);
-  assert.equal(spawnSync('git', ['config', '--local', '--get', 'onscope.geminiReview'], { cwd: dir }).status, 1); // on removes every value
+  assert.equal(localValue(dir).status, 1); // on removes every value
   on(dir); // on where nothing is set is no error
   const other = repo();
   assert.equal(run(dir, 'success', ['off']).code, 0);
@@ -177,23 +182,58 @@ test('an opt-out in any git config scope holds: an include.path file, the worktr
   assert.deepEqual(st(wt), { on: false });
 
   const plain = repo();
-  git(home, 'config', '--file', join(home, '.gitconfig'), 'onscope.geminiReview', 'false');
-  assert.deepEqual(st(plain, { HOME: home }), { on: false }); // a global false is off in every repo
-  assert.deepEqual(run(plain, 'success', ['on'], { env: { HOME: home } }).out, { on: false }); // on clears only this clone
-  assert.equal(run(plain, 'success', ['run', 'HEAD'], { env: { HOME: home } }).code, 3);
-  git(plain, 'config', '--local', 'onscope.geminiReview', 'true');
-  assert.deepEqual(st(plain, { HOME: home }), { on: true }); // a local true wins over the global false
+  const glob = { GIT_CONFIG_GLOBAL: join(home, '.gitconfig') };
+  git(home, 'config', '--file', glob.GIT_CONFIG_GLOBAL, 'onscope.geminiReview', 'false');
+  assert.deepEqual(st(plain, glob), { on: false }); // a global false is off in every repo
+  assert.equal(run(plain, 'success', ['run', 'HEAD'], { env: glob }).code, 3);
+  // #730 1: on turns this clone on under a global false, with a local true
+  assert.deepEqual(run(plain, 'success', ['on'], { env: glob }).out, { on: true });
+  assert.equal(localValue(plain).stdout, 'true\n');
+  assert.deepEqual(st(plain, glob), { on: true });
+  assert.equal(run(plain, 'success', ['off'], { env: glob }).code, 0);
+  assert.deepEqual(st(plain, glob), { on: false });
 
+  // #730 1 and 2: a scope read after the local one (the command's own GIT_CONFIG_* env, as -c) keeps it as it was:
+  // on and off exit 1 naming that scope
+  const cmd = (v) => ({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'onscope.geminiReview', GIT_CONFIG_VALUE_0: v });
+  const later = repo();
+  let r = run(later, 'success', ['off'], { env: cmd('true') });
+  assert.equal(r.code, 1);
+  assert.equal(r.out.ok, false);
+  assert.match(r.out.why, /still on.*command/);
+  r = run(later, 'success', ['on'], { env: cmd('false') });
+  assert.equal(r.code, 1);
+  assert.match(r.out.why, /still off: set in command/);
+  // under a worktree-config false, on exits 1 and leaves no local true behind to outlive it
+  git(later, 'config', '--local', 'extensions.worktreeConfig', 'true');
+  git(later, 'config', '--worktree', 'onscope.geminiReview', 'false');
+  r = run(later, 'success', ['on']);
+  assert.equal(r.code, 1);
+  assert.match(r.out.why, /still off: set in worktree/);
+  assert.equal(localValue(later).status, 1);
+
+  // #730 7: an off git cannot write fails with git's error, for root too (a held lock, not a read-only folder)
   const ro = repo();
   assert.deepEqual(run(ro, 'success', ['off']).out, { on: false });
   on(ro);
-  chmodSync(join(ro, '.git'), 0o555);
-  try {
-    const r = run(ro, 'success', ['off']);
-    assert.equal(r.code, 1);
-    assert.match(r.out.why, /^git config failed: ./);
-    assert.deepEqual(st(ro), { on: true });
-  } finally { chmodSync(join(ro, '.git'), 0o755); }
+  writeFileSync(join(ro, '.git', 'config.lock'), '');
+  r = run(ro, 'success', ['off']);
+  assert.equal(r.code, 1);
+  assert.match(r.out.why, /^git config failed: ./);
+  assert.deepEqual(st(ro), { on: true });
+});
+
+test('#730: status is off outside a git repo; status, on and off take no other argument', () => {
+  const none = mkdtempSync(join(root, 'norepo-'));
+  assert.equal(spawnSync('git', ['rev-parse', '--git-dir'], { cwd: none }).status, 128); // the temp folder is in no repo
+  assert.equal(run(none, 'success', ['status']).out.on, false);
+  const dir = repo();
+  for (const cmd of ['status', 'on', 'off']) {
+    const r = run(dir, 'success', [cmd, 'extra'], {});
+    assert.equal(r.code, 2, cmd);
+    assert.match(r.out.why, /takes no argument/, cmd);
+  }
+  assert.equal(localValue(dir).status, 1); // off extra set nothing
 });
 
 test('success: findings come back as file, line and claim; agy gets the whole diff in its prompt, an empty workspace, its flags and a minimal env', () => {
@@ -545,6 +585,23 @@ test('a diff with what looks like a secret is refused, on any line, naming the f
     }
     assert.equal(secretIn(`+++ b/conf.js\n+const k = ${miss};\n`), null, `${kind} near miss ${miss}`);
   }
+  // #827: an @ after a # fragment or a ? query is no userinfo, so no password; a real user:pass@ is still caught
+  // built from parts, as above, so this file holds no URL the repo's own scan reads as one with a password
+  for (const url of [['http://localhost', '1#@evil.example.com/'], ['http://localhost', '3000?u=a:b@c'], ['http://a#x', 'y@z.example.com/'],
+    ['https://h.example.com?x', 'y@z'], ['http://h.example.com', '1#frag:x@y']].map((p) => p.join(':'))) {
+    assert.equal(secretIn(`+++ b/t.js\n+fetch('${url}')\n`), null, url);
+  }
+  // a real user:pass@ is still caught, a password holding a literal # or ? too
+  // a port skip is for a host before the colon (localhost, an IP, a dotted name), never a user: admin:1234#abc@ counts
+  for (const pass of ['p4ss@h.example.com/?q=1#f', 'pa#ss9@db.example.com/app', 'pa?ss9@db.example.com/app', '12ab#x@db.example.com']) {
+    assert.deepEqual(secretIn(`+++ b/t.js\n+fetch('${['https://user', pass].join(':')}')\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
+  }
+  for (const pass of ['1234#abc@db.example.com/x', '123?x@db.example.com/x']) {
+    assert.deepEqual(secretIn(`+++ b/t.js\n+const u = '${['postgres://admin', pass].join(':')}';\n`), { file: 't.js', kind: 'a password in a URL' }, pass);
+  }
+  for (const url of [['http://example.com', '3000?u=a@b'], ['http://10.0.0.1', '80#@x.example.com'], ['http://LOCALHOST', '1#@evil.example.com/']].map((p) => p.join(':'))) {
+    assert.equal(secretIn(`+++ b/t.js\n+fetch('${url}')\n`), null, url);
+  }
   // a key that names a secret, set to a value: code, JSON, YAML, .env and export lines, added or removed
   const v = `${'s3'}cr3t-v4lue`;
   for (const line of [`db_password: ${v}`, `export API_TOKEN=${v}`, `DB_PASSWORD=${v}`, `"githubToken": "${v}"`, `SECRET_KEY = '${v}'`,
@@ -656,6 +713,43 @@ test('a clean review is an empty findings list; structured_output is read over a
   assert.deepEqual(run(dir, 'clean', ['run', 'HEAD']).out, { ok: true, model: MODEL, findings: [] });
   const reply = { status: 'SUCCESS', response: 'I reviewed the diff and found one defect.', structured_output: { reviewed_files: ['a.js', 'new.js'], findings: [{ file: 'a.js', line: 1, claim: 'x' }] } };
   assert.deepEqual(run(dir, 'json', ['run', 'HEAD'], { reply }).out.findings, [{ file: 'a.js', line: 1, claim: 'x' }]);
+});
+
+test('#832: a response that is the findings JSON twice (agy 1.5.21 adds the structured output after it) is no refusal, though a claim says permission', () => {
+  const dir = repo();
+  on(dir);
+  // the shape of a real agy 1.5.21 reply (made-up claim): the answer, a newline, the same object with its keys reordered
+  const finding = { file: 'a.js', line: 2, claim: 'Permission ... has been denied is matched anywhere in the text, so a reason that quotes it loses its reason.' };
+  const so = { findings: [{ claim: finding.claim, line: 2, file: 'a.js' }], reviewed_files: ['a.js', 'new.js'] };
+  const twice = `${JSON.stringify({ reviewed_files: ['a.js', 'new.js'], findings: [finding] })}\n${JSON.stringify(so)}\n`;
+  for (const response of [twice, `\`\`\`json\n${JSON.stringify(so)}\n\`\`\`\n${JSON.stringify(so)}`, `${JSON.stringify(so, null, 2)}\n${JSON.stringify(so, null, 2)}`]) {
+    const r = run(dir, 'json', ['run', 'HEAD'], { reply: { status: 'SUCCESS', response, structured_output: so } });
+    assert.deepEqual(r.out, { ok: true, model: MODEL, findings: [finding] }, response.slice(0, 80));
+  }
+  // prose beside the JSON still fails, and the why quotes the words that matched, not the reply's start
+  const prose = `${JSON.stringify(so)}\nI could not read the file you named.`;
+  let r = run(dir, 'json', ['run', 'HEAD'], { reply: { status: 'SUCCESS', response: prose, structured_output: so } });
+  assert.equal(r.code, 1);
+  assert.match(r.out.why, /^agy refused a tool \(soft deny\): .*could not read the file/);
+  assert.doesNotMatch(r.out.why, /reviewed_files/);
+  // a refusal written as JSON beside the answer is prose too: only a findings answer is taken out
+  // a findings-shaped object with another key, or a finding with one, is prose too: only the answer's own keys are taken out
+  for (const other of ['{"error":"I could not read a.js"}', '["permission not granted"]',
+    '{"findings":[],"reviewed_files":[],"note":"I could not read a.js, permission not granted"}',
+    '{"findings":[{"file":"a.js","line":1,"claim":"x","note":"permission not granted"}],"reviewed_files":["a.js"]}']) {
+    r = run(dir, 'json', ['run', 'HEAD'], { reply: { status: 'SUCCESS', response: `${JSON.stringify(so)}\n${other}`, structured_output: so } });
+    assert.equal(r.code, 1, other);
+    assert.match(r.out.why, /soft deny/, other);
+  }
+  // a big reply is judged in linear time: a value that never parses is parsed once, not again at each line ending in }
+  // (20,000 such lines took 44 s that way)
+  const t0 = Date.now();
+  const big = judge({ status: 0, stderr: '', stdout: JSON.stringify({ status: 'SUCCESS', structured_output: so, response: `{\n${' x}\n'.repeat(20_000)}` }) }, ['a.js', 'new.js']);
+  assert.equal(big.ok, true);
+  assert.ok(Date.now() - t0 < 8000, `${Date.now() - t0} ms`); // about 0.2 s now, 44 s before: wide for a loaded machine
+  // agy's deny line names the tool in the why
+  r = run(dir, 'json', ['run', 'HEAD'], { reply: { status: 'SUCCESS', response: `${'x'.repeat(400)} Permission denied for read_file(/tmp/x). Matches user-configured deny rule.`, structured_output: so } });
+  assert.match(r.out.why, /^agy refused a tool \(soft deny\): .*Permission denied for read_file\(/);
 });
 
 test('failed runs are never a clean review: empty stdout, soft deny, bad JSON, prose, an error status, an unread diff', () => {

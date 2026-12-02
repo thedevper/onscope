@@ -18,9 +18,13 @@ reviewers (depth 1 and 2) sends its diff to Google; nothing has to be turned on 
 that clone's local git config (`git config --local`, never committed, shared by the clone's worktrees). `on` removes
 that opt-out, and `status` shows it. git reads the value as a boolean, so `no`, `off` and `0` are an opt-out too, and a
 value git cannot read as one counts as off. The check reads every scope git reads (system, global, the clone's local
-config, a worktree's own config and `include.path` files; the last value wins), so `git config --global
-onscope.geminiReview false` turns it off in every repo, and a local `true` turns one repo back on under it. `on` removes
-only the clone's own opt-out, and prints `{"on":false}` while a false in another scope still holds. A new clone of a
+config, a worktree's own config, `include.path` files, and a value given for one command with `git -c` or the
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` variables; the last value wins), so `git config --global
+onscope.geminiReview false` turns it off in every repo, and a local `true` turns one repo back on under it: `on` removes
+the clone's own opt-out and, when a global or system false still holds, sets that local `true`. When a scope read after
+the local one (a worktree's config, `-c` or the variables) still says otherwise, `on` and `off` exit 1 naming it.
+Outside a git repo, or in one git refuses to read (dubious ownership), `status` says off. git skips a `~/.gitconfig`
+it cannot read (a folder, no read permission) without an error, so a global false in it does not hold. A new clone of a
 repo is on again until it is turned off there, and a submodule is its own repo, with its own setting. To send nothing
 anywhere, uninstall the plugin.
 
@@ -48,8 +52,8 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   `*.tfvars`, `*.tfvars.json` and `terraform.tfstate` (its `.backup` too);
 - by content: a private key block (PGP included), a GitHub (`ghp_`, `github_pat_`), `sk-` (with a digit in it),
   Stripe (`sk_live_`, `rk_live_`), AWS (`AKIA`, `ASIA`, a line setting the secret access key), Slack (`xox…`) or
-  Google (`AIza…`) key or token, a JWT, an npm `_authToken=` value (not a `${NPM_TOKEN}` reference), an
-  `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`, not a
+  Google (`AIza…`) key or token, a JWT, an npm `_authToken` value set after `=` (not a `${NPM_TOKEN}` reference), an
+  `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`; a user holding `#` or `?`, or, after a host such as `localhost`, an IP or a dotted name, a port followed by `#` or `?` as in `localhost:1#@…`, is a fragment or query, not a password; not a
   password that starts with `$`, `%`, `*`, `{` or `<`, such as a `${…}`, `<…>` or `***` placeholder), and a key that names a secret set to a value, after `=` or `:` (code, JSON, YAML,
   `.env`, `export`). The key is split into parts at `_`, `.`, `-` and a case change. A quoted value of 8 or more
   characters counts when any part is `password`, `passwd`, `pwd`, `secret`, `token`, `credential` or `apikey` (plural
@@ -69,7 +73,8 @@ Ruby's `=>` and a typed TypeScript field (`apiKey: string = "…"`); a fallback 
 default; an XML element such as `<password>…</password>`; a command-line flag with a space before its value
 (`--password value`); a key word that is not the key (`const conn = "postgres-password-x1"`); a secret split across
 lines or built from parts; an unquoted value inside a quoted whole pair (compose's `"K=V"`,
-`curl -H "X-Api-Key: …"`); a URL with an empty user (`redis://:pass@host`); the token shapes of a Slack webhook URL,
+`curl -H "X-Api-Key: …"`); a URL with an empty user (`redis://:pass@host`), and one whose user looks like a host
+(`db.example.com`) and whose password is up to 5 digits then `#` or `?` (read as a port and a fragment); the token shapes of a Slack webhook URL,
 SendGrid `SG.`, the newer npm `npm_`, GitLab `glpat-` and Stripe `whsec_`; `Basic` auth, `curl -u` and `mysql -p`; the
 key names `passphrase` and `auth`, and an unquoted `*_ACCESS_KEY`, `ENCRYPTION_KEY` or `PRIVATE_KEY`; the file names
 `service_account.json`, `serviceAccountKey.json`, `secrets.json`, a bare `credentials`, `.dockercfg`, `wp-config.php`,
@@ -166,8 +171,11 @@ A failed run is never a clean review. These all fail:
 - a reply nested more than 20 deep, which is not checked ("nested too deep");
 - agy's deny line (`Permission denied for write_file(...). Matches user-configured deny rule.`) in its response (a
   headless run that was refused a tool exits 0 with status `SUCCESS`);
-- a response with prose beside the answer that says could not read, permission, not granted or disallowed (a response
-  that is only the JSON answer is not prose, so a finding about a permission check is no refusal);
+- a response with prose beside the answer that says could not read, permission, not granted or disallowed (the JSON
+  answer, an object of exactly `findings` and `reviewed_files` whose findings hold exactly `file`, `line` and `claim`,
+  is not prose, while any other JSON is, also when the response holds it more than once, as agy 1.5.21 adds the structured output on a
+  line after it, so a finding about a permission check is no refusal); a soft-deny failure quotes the words that
+  matched, not the reply's start;
 - a status other than `SUCCESS`, a non-zero exit, a signal, output over 16 MB or a timeout;
 - a reply that is not the findings JSON (a plan, a question, prose);
 - a `reviewed_files` list that leaves out a file of the diff.
@@ -211,8 +219,10 @@ test calls Google. It covers:
   checks these guards, not every line of the script;
 - the minimal env, how `agy` is found (another-case spelling, links into the repo, relative `PATH` folders and `HOME`
   values, a folder named `agy`), and on by install with the per-repo off (each value git reads as false, one it
-  cannot read, `on` clearing the opt-out, one clone's off leaving another on, an opt-out in an `include.path` file, a
-worktree's config or the global config, and an `off` that git cannot write failing with its error).
+  cannot read, `on` clearing the opt-out and setting a local true under a global false, one clone's off leaving
+  another on, an opt-out in an `include.path` file, a worktree's config or the global config, `on` and `off` failing
+  under a command-scope value, `status` off outside a repo, an extra argument refused, and an `off` that git cannot
+  write failing with its error). The tests read no global or system git config of the machine running them.
 
 ## Credits
 

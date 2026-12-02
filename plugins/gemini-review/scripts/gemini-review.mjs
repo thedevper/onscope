@@ -4,8 +4,10 @@
 // afterwards that agy's temp workspace is still empty. agy keeps its own state in ~/.gemini; a write anywhere else
 // cannot be seen from here.
 //   gemini-review.mjs status|on|off       on in every repo once the plugin is installed; off opts this clone out
-//                                         (git config --local onscope.geminiReview=false), on clears that opt-out;
-//                                         the read takes every git config scope, so a global false is off everywhere
+//                                         (git config --local onscope.geminiReview=false), on clears that opt-out
+//                                         and sets a local true under a global or system false; the read takes every
+//                                         git config scope, so a global false is off everywhere; on or off that a
+//                                         later scope overrides exits 1 naming it
 //   gemini-review.mjs run <base> [<head>] [--model <id>] [--timeout <seconds>]
 // run sends the diff (base...head, or base against the working tree plus untracked files .gitignore does not ignore) to
 // Google, so it refuses in a repo that is opted out. It prints one JSON line: {"ok":true,"model","findings":[{"file",
@@ -88,7 +90,10 @@ const DIFF = ['-c', 'core.quotePath=false', '-c', 'diff.mnemonicPrefix=false', '
 // local, worktree, include.path files; the last value wins), so an opt-out in any of them holds. git reads the value
 // as a boolean (false, no, off, 0 are an opt-out); a value git cannot read as one, or a failed read, counts as off,
 // never as a silent yes.
+// Outside a repo, or in one git refuses (dubious ownership), the read is a failed one too (#730): git config would still
+// read the global value there and print the default.
 export function optedIn(cwd) {
+  if (git(['rev-parse', '--git-dir'], cwd).status !== 0) return false;
   const r = git(['config', '--type=bool', '--default=true', '--get', KEY], cwd);
   return r.status === 0 && r.stdout.trim() === 'true';
 }
@@ -159,9 +164,14 @@ const SECRETS = [
   ['a JWT', /\beyJ[\w-]{8,2000}\.eyJ[\w-]{8,4000}\.[\w-]{8}/],
   ['an npm token', /_authToken\s{0,20}=\s{0,20}(?!\$\{)\S/], // not a ${NPM_TOKEN} reference
   ['a bearer token', /\bAuthorization["']?\s{0,20}[:=]\s{0,20}["']?Bearer\s{1,20}[A-Za-z0-9._~+/=-]{16}/i],
-  // not a ${PASS} or <pass> placeholder
-  ['a password in a URL', /\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@/]{1,200}:(?![$<{%*])[^\s@/]{1,500}@[^\s/]/i],
 ];
+// A user and a password before a host's @ (not a ${PASS} or <pass> placeholder). #827: the user part holds no # or ?,
+// and after a host (localhost, an IP, a dotted name: never a user) a port followed by # or ? is a fragment or a query,
+// not a password (localhost:1#@x, example.com:3000?u=a@b). Every other password counts, one with a literal # or ? or
+// one of digits (admin:1234#abc@) too: a false refusal only skips Gemini, a false pass sends a secret out.
+const URL_PASS = /\b[a-z][a-z0-9+.-]{0,30}:\/\/([^\s:@/#?]{1,200}):(?![$<{%*])([^\s@/]{1,500})@[^\s/]/gi;
+const hostLike = (u) => /^localhost$/i.test(u) || u.includes('.');
+const urlPassword = (line) => [...line.matchAll(URL_PASS)].some(([, user, pass]) => !(hostLike(user) && /^\d{1,5}[#?]/.test(pass)));
 // A key that names a secret, set to a value: `db_password: x`, `API_TOKEN=x`, `"githubToken": "x"`, `export SECRET=x`.
 // The key is split into parts at _ . - and a case change. A quoted value of 8 or more characters counts when any part
 // is password, passwd, pwd, secret, token, credential or apikey (plural or with digits: password1, tokens), the key
@@ -202,6 +212,7 @@ export function secretIn(diff, files = []) {
     const header = /^(?:\+\+\+ b|--- a)\/(.+)$/.exec(line);
     if (header) file = header[1];
     for (const [kind, re] of SECRETS) if (re.test(line)) return { file, kind };
+    if (urlPassword(line)) return { file, kind: 'a password in a URL' };
     for (const m of line.matchAll(ASSIGN)) {
       const value = m[3] ?? m[4];
       if (!reference(value) && (endsInSecret(m[1]) || (m[3] && mentionsSecret(m[1])))) return { file, kind: 'a password or token value' };
@@ -229,7 +240,42 @@ function denial(v, depth = 0) {
 
 // The names a reply may give a diff file: as is, as its header prints it, or either with the header's a/ or b/.
 const namesFor = (f) => [f, printed(f), `a/${f}`, `b/${f}`, printed(`a/${f}`), printed(`b/${f}`)];
-const isJson = (t) => { try { JSON.parse(t.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, '$1')); return true; } catch { return false; } };
+// The prose of a response: what is left once its JSON is taken out. JSON is one value, or several (agy 1.5.21 prints
+// the answer, then the structured output again on the next line: #832), bare or in ``` fences. A line that is only a
+// fence is dropped (a JSON string holds no raw newline, so it is never inside a value). A value starts with { or [ in
+// column 0 and ends on that line or at the next } or ] in column 0, as JSON.stringify writes it; it is parsed there
+// once, so a reply of 16 MB costs linear time. Only a findings answer (answer() below) is taken out: other JSON, such as
+// {"error":"could not read a.js"} or a findings object with a note beside, and what does not parse are prose. A false skip, never a
+// false clean.
+// The findings answer and nothing else: exactly the keys findings and reviewed_files, each finding exactly file, line
+// and claim. A note beside them, at either level, is prose (a refusal can sit there).
+const keysAre = (o, keys) => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length === keys.length && keys.every((k) => k in o);
+const answer = (v) => keysAre(v, ['findings', 'reviewed_files']) && Array.isArray(v.findings) && v.findings.every((f) => keysAre(f, ['file', 'line', 'claim']));
+function proseOf(text) {
+  const prose = [];
+  let cur = null;
+  const close = () => {
+    const value = cur.join('\n');
+    let v = null;
+    try { v = JSON.parse(value); } catch { /* prose */ }
+    if (!answer(v)) prose.push(value); // any other JSON is prose too
+    cur = null;
+  };
+  for (const line of text.split('\n')) {
+    if (/^```(?:json)?[ \t]*$/.test(line)) continue;
+    if (/^[{[]/.test(line)) {
+      if (cur) close();
+      cur = [line];
+    } else if (cur) cur.push(line);
+    else { prose.push(line); continue; }
+    if (cur.length === 1 ? /[}\]]\s*$/.test(line) : /^[}\]]/.test(line)) close();
+  }
+  if (cur) close();
+  return prose.join('\n').trim();
+}
+// The words a refusal check matched, with a little text on each side, for the why: never the reply's start, which is
+// most often the findings themselves (#832).
+const around = (text, m) => text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 120);
 
 // Judges one agy run: { status, signal, stdout, stderr, error, timedOut }, for a diff of `files`.
 export function judge(run, files = []) {
@@ -252,10 +298,13 @@ export function judge(run, files = []) {
   try { denied = denial(out); } catch (e) { return { ok: false, why: e.message }; }
   if (denied) return { ok: false, why: `agy refused a tool (soft deny): ${denied}` };
   // A denied tool can leave status SUCCESS, empty stderr and no denied_actions: agy 1.5.17 only says so in response.
-  if (typeof out.response === 'string' && /Matches user-configured deny rule|Permission denied for \w+\(/.test(out.response)) return { ok: false, why: `agy refused a tool (soft deny): ${out.response.slice(0, 300)}` };
-  // Prose beside the answer that speaks of a refusal fails too; a response that is only the JSON answer is not prose,
-  // so a finding about a permission check is no refusal.
-  if (typeof out.response === 'string' && !isJson(out.response) && /could\s+not\s+read|permission|not\s+granted|disallowed/i.test(out.response)) return { ok: false, why: `agy refused a tool (soft deny): ${out.response.slice(0, 300)}` };
+  const deny = typeof out.response === 'string' && (/Permission denied for \w+\(/.exec(out.response) ?? /Matches user-configured deny rule/.exec(out.response));
+  if (deny) return { ok: false, why: `agy refused a tool (soft deny): ${around(out.response, deny)}` };
+  // Prose beside the answer that speaks of a refusal fails too; the JSON answer is not prose, so a finding about a
+  // permission check is no refusal.
+  const prose = typeof out.response === 'string' ? proseOf(out.response) : '';
+  const said = /could\s+not\s+read|permission|not\s+granted|disallowed/i.exec(prose);
+  if (said) return { ok: false, why: `agy refused a tool (soft deny): ${around(prose, said)}` };
   // --json-schema puts the parsed reply in structured_output (agy 1.5.17); response holds the same as text.
   let body = out.structured_output ?? out.response;
   if (typeof body === 'string') {
@@ -491,11 +540,28 @@ async function main(argv) {
   const cwd = process.cwd();
   const say = (o, code) => { console.log(JSON.stringify(o)); return code; };
   // runs: the run log's path, so onscope's --go reads the file this copy writes (and knows this copy writes one).
+  if (['status', 'on', 'off'].includes(cmd) && rest.length) return say({ ok: false, why: `${cmd} takes no argument: ${rest.join(' ').slice(0, 200)}` }, 2);
   if (cmd === 'status') return say({ on: optedIn(cwd), runs: runsFile() }, 0);
   if (cmd === 'on' || cmd === 'off') {
-    const r = git(['config', '--local', ...(cmd === 'on' ? ['--unset-all', KEY] : ['--replace-all', KEY, 'false'])], cwd);
-    if (r.status !== 0 && !(cmd === 'on' && r.status === 5)) return say({ ok: false, why: `git config failed: ${r.stderr.trim()}` }, 1);
-    return say({ on: optedIn(cwd) }, 0); // on can stay off under a false set in another scope
+    const want = cmd === 'on';
+    const set = (args) => git(['config', '--local', ...args], cwd);
+    const failed = (r) => say({ ok: false, why: `git config failed: ${r.stderr.trim()}` }, 1);
+    // The scope and file of the value git reads last, else null.
+    const winner = () => {
+      const at = git(['config', '--show-scope', '--show-origin', '--get', KEY], cwd);
+      return at.status === 0 ? at.stdout.trim().split('\t').slice(0, 2) : null;
+    };
+    let r = set(want ? ['--unset-all', KEY] : ['--replace-all', KEY, 'false']);
+    if (r.status !== 0 && !(want && r.status === 5)) return failed(r);
+    // A false in a scope read before the local one (system, global) still holds: a local true turns this clone on.
+    // One read after it (a worktree's config, an include, GIT_CONFIG_* or -c) would win over a local true: none is set.
+    if (want && !optedIn(cwd) && ['system', 'global'].includes(winner()?.[0]) && (r = set(['--replace-all', KEY, 'true'])).status !== 0) return failed(r);
+    const now = optedIn(cwd);
+    if (now !== want) {
+      const at = winner();
+      return say({ ok: false, on: now, why: `${cmd} set this clone's local value, but gemini-review is still ${now ? 'on' : 'off'}: ${at ? `set in ${at.join(' ')}` : 'the scope that sets it could not be read'}` }, 1);
+    }
+    return say({ on: now }, 0);
   }
   if (cmd !== 'run') {
     console.error('usage: gemini-review.mjs status|on|off | run <base> [<head>] [--model <id>] [--timeout <seconds>]');
