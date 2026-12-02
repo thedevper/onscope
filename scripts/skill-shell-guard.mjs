@@ -1,0 +1,122 @@
+// The PreSkillShellCommand hook (Claude Code 2.1.332 and later, #772): a skill's injected shell command (!`cmd` or a
+// ```! block) runs while the skill loads, and PreToolUse hooks do not fire for it (hooks docs, "PreSkillShellCommand",
+// read 2026-12-02). This hook puts the same command through the guards PreToolUse Bash runs (secret-scan, kill-guard,
+// heredoc-guard; hooks/hooks.json), with the same input: the event's input has the PreToolUse shape (tool_name,
+// tool_input.command, permission_mode, cwd).
+// - A guard's deny or exit 2 refuses the command.
+// - A guard's ask refuses it too: on this event nobody can be asked (the docs: ask counts as deny). The reason tells
+//   Claude to run it as its own Bash call, where PreToolUse asks as usual.
+// - A guard's systemMessage (secret-scan's bypassPermissions notes) is passed on, and the command runs.
+// - A guard that crashes or times out refuses the command, as onFailure block does on PreToolUse.
+// - A commit, a push or a hidden git step (eval, sh -c; secret-scan's gitActions) is refused outright, never scanned:
+//   Claude Code collects every hook answer of a skill before its first command runs, so a commit after a separate
+//   `git add` in the same skill would be scanned before the add staged anything (master review of #848).
+// rm is not read here: the rm-trash mod is being removed (#702), and a permission deny rule on rm aborts an injected
+// rm natively. The push ask rule needs nothing here either: Claude Code checks injected commands against the
+// permission rules first, and an ask or deny rule aborts the skill (skills docs, "Permission checks on injected commands").
+// hooks.json matches Bash alone: the guards read POSIX shell only.
+// With no node the sh wrapper refuses a line any guard would read for (commit, push, pkill, killall, <<), as the
+// PreToolUse entries refuse those then, and lets the rest run.
+import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readStdinText } from './lib/io.mjs';
+import { gitActions } from './secret-scan.mjs';
+import { pluginRoot, real } from './lib/paths.mjs';
+
+// Each guard with the gate its PreToolUse sh wrapper uses (hooks/hooks.json), read on the command with quotes,
+// backslashes and line breaks taken out (gi\<newline>t is git to the shell), so a command no guard reads starts no guard: the secret scan for git (any case), a $, a
+// backtick or safety; the kill guard for pkill or killall; the here-document guard for <<. The input is already JSON
+// decoded here, so a \uXXXX escape the sh gates match on is read as its character.
+const GUARDS = [
+  ['secret-scan.mjs', /git|\$|`|safety/i],
+  ['kill-guard.mjs', /pkill|killall/i],
+  ['heredoc-guard.mjs', /<</],
+];
+const GUARD_TIMEOUT_MS = 25_000;
+
+// One guard's run on the input: { status, stdout, stderr }; a timeout or a failed start reads as status null.
+export function runGuard(file, text, root, timeoutMs = GUARD_TIMEOUT_MS) {
+  return new Promise((done) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(process.execPath, [join(root, 'scripts', file)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => {
+      stderr += `timed out after ${timeoutMs / 1000} s`;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', (err) => (stderr += String(err.message)));
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      done({ status: code, stdout, stderr });
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(text);
+  });
+}
+
+// What one guard's run says: { refuse: reason } or { note: systemMessage } or {}.
+export function readGuard(file, { status, stdout, stderr }) {
+  const name = file.replace(/\.mjs$/, '');
+  if (status === 2) return { refuse: stderr.trim() || `onscope ${name} refused it` };
+  if (status !== 0) return { refuse: `onscope ${name} could not run (${(stderr.trim().split('\n')[0] || `exit ${status}`)}), so the command was not checked` };
+  const line = stdout.trim().split('\n').filter(Boolean).pop();
+  if (!line) return {};
+  let out;
+  try {
+    out = JSON.parse(line);
+  } catch {
+    return { refuse: `onscope ${name} gave an answer it could not read, so the command was not checked` };
+  }
+  const h = out?.hookSpecificOutput;
+  const decision = h?.permissionDecision;
+  if (['deny', 'ask', 'defer'].includes(decision) || out?.decision === 'block' || h?.updatedInput) {
+    const why = h?.permissionDecisionReason || out?.reason || `onscope ${name} refused it`;
+    return { refuse: decision === 'ask' ? `${why} (it would ask on a Bash call; a skill's injected command cannot ask)` : why };
+  }
+  return out?.systemMessage ? { note: out.systemMessage } : {};
+}
+
+const deny = (reason) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny', permissionDecisionReason: reason } });
+
+// The hook's answer for one input text: the JSON line to print, or '' to let the command run.
+async function decide(text, root = pluginRoot()) {
+  let input;
+  try {
+    input = JSON.parse(text);
+  } catch {}
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('the hook input is not one JSON object');
+  const command = input.tool_input?.command;
+  if (typeof command !== 'string') throw new TypeError('the hook input has no tool_input.command');
+  const where = input.command_name ? ` in /${input.command_name}` : '';
+  let git;
+  try {
+    git = gitActions(command, typeof input.cwd === 'string' ? input.cwd : process.cwd()).length > 0;
+  } catch {
+    git = true; // a line the scan cannot read is refused like one it reads as a commit
+  }
+  if (git) return deny(`onscope: a skill's injected git commit or push is not run, since the secret scan reads it before the skill's earlier commands (a git add) have run.\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
+  const bare = command.replace(/[\\"'\r\n]/g, '');
+  // The guards get the input without its session id: the secret scan records a `safety.mjs preview` or `set` it reads
+  // for the owner's confirm flow by session (scripts/safety-confirm.mjs note), which only Claude's own Bash call may
+  // do. A session-keyed approval it would look up is then not found, which refuses: the safe side.
+  const forwarded = JSON.stringify({ ...input, session_id: undefined });
+  const runs = await Promise.all(GUARDS.filter(([, gate]) => gate.test(bare)).map(([g]) => runGuard(g, forwarded, root).then((res) => readGuard(g, res))));
+  const refuse = runs.map((r) => r.refuse).filter(Boolean);
+  if (refuse.length) return deny(`${refuse.join('\n')}\nonscope blocked this injected shell command${where}; Claude can run it as its own Bash call, where the usual checks apply.`);
+  const notes = runs.map((r) => r.note).filter(Boolean);
+  return notes.length ? JSON.stringify({ systemMessage: notes.join('\n') }) : '';
+}
+
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  try {
+    const out = await decide(await readStdinText());
+    if (out) console.log(out);
+  } catch (err) {
+    // Exit 2 blocks the command on its own, so input it cannot read is never let through.
+    console.error(`onscope skill-shell-guard could not run (${err.message}), so this injected command was blocked.`);
+    process.exit(2);
+  }
+}

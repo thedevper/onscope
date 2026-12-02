@@ -58,6 +58,8 @@ From the author's own machine:
 /plugin install onscope@onscope
 ```
 
+onscope needs Claude Code 2.1.332 or later: its guards also check the shell commands a skill runs as it loads (`` !`cmd` `` and ```` ```! ```` blocks) through the `PreSkillShellCommand` hook, which earlier versions do not call (they run those commands unchecked, and may warn about an unknown hook event).
+
 ## /setup
 
 A plugin cannot ship permission rules, so `/setup` writes them into your own `settings.json` (`CLAUDE_CONFIG_DIR`, else `~/.claude`). onscope runs Claude Code in auto mode; the safety lines rely on it. `/setup` sets `permissions.defaultMode` to `auto`, and the diff shows it when you had another mode. Ask Claude to "set up onscope"; it asks no question. Commits and a plain `git push` of the current branch run without asking, unless a global push switch is set (push is auto for every user, with or without `/setup`; say "ask me again before push" to have it ask). A force push stays blocked, and a worker's push to main, a tag or another branch waits for your press in the master pane. The `default` and `owner` presets are now the same; an older `default` preset's push ask rule is removed at the next session start.

@@ -31,7 +31,7 @@ export const SECRET_SCAN = {
   onFailure: 'block',
 };
 
-test('hooks.json holds the 14 planned entries', () => {
+test('hooks.json holds the 15 planned entries', () => {
   assert.deepEqual(
     handlers.map((h) => `${h.event}:${script(h)}`).sort(),
     [
@@ -39,6 +39,7 @@ test('hooks.json holds the 14 planned entries', () => {
       'PostToolUse:scripts/journal.mjs',
       'PostToolUse:scripts/skill-usage.mjs',
       'PreCompact:scripts/journal.mjs',
+      'PreSkillShellCommand:scripts/skill-shell-guard.mjs',
       'PreToolUse:scripts/heredoc-guard.mjs',
       'PreToolUse:scripts/kill-guard.mjs',
       'PreToolUse:scripts/secret-scan.mjs',
@@ -58,8 +59,9 @@ test('hooks.json holds the 14 planned entries', () => {
 });
 
 // Run through sh: the secret scan (no node: ask before a commit or push), the pane watch (no node start outside a master),
-// the kill guard (node starts only for a line naming pkill or killall, #805), the here-document guard (only for a line holding <<).
-const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'skills/master/scripts/pane-watch.mjs'];
+// the kill guard (node starts only for a line naming pkill or killall, #805), the here-document guard (only for a line holding <<),
+// the skill shell guard (no node: refuse a skill's line any guard reads, #772).
+const SH_GATED = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs', 'scripts/skill-shell-guard.mjs', 'skills/master/scripts/pane-watch.mjs'];
 
 // Issue #415: the pane watch adds context every prompt, so it is sync; sh starts node only in a master
 // (ONSCOPE_MASTER set), so every other session's prompt pays no node start.
@@ -129,11 +131,13 @@ test('the dormant stubs read stdin and exit 0 with no output', () => {
 // The guards that refuse a tool call: every sync PreToolUse hook is one, so a new one without block fails here.
 const REFUSING = ['scripts/heredoc-guard.mjs', 'scripts/kill-guard.mjs', 'scripts/secret-scan.mjs'];
 const refusing = (h) => h.event === 'PreToolUse' && !h.async;
+// A skill's injected command has its own guard event (#772); it refuses on failure too (tests/skill-shell-guard.test.mjs).
+const skillGuard = (h) => h.event === 'PreSkillShellCommand';
 
 test('every refusing guard fails closed, and only those', () => {
   assert.deepEqual(handlers.filter(refusing).map(script).sort(), REFUSING);
   for (const h of handlers) {
-    if (refusing(h)) assert.equal(h.onFailure, 'block', `${script(h)}: a refusing guard without onFailure block lets a call through when it errors`);
+    if (refusing(h) || skillGuard(h)) assert.equal(h.onFailure, 'block', `${script(h)}: a refusing guard without onFailure block lets a call through when it errors`);
     // The journal, skill usage, broker, session start and pane watch never refuse: a failure of theirs must not block.
     else assert.ok(h.onFailure === undefined || h.onFailure === 'continue', `${h.event} ${script(h)}: onFailure ${h.onFailure}`);
   }

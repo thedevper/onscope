@@ -61,6 +61,8 @@ const rulesChars = existsSync(join(root, 'rules/rules.md')) ? chars(read('rules/
 // blocking PreToolUse Bash hook, sh-gated so node starts only for a line naming pkill or killall.
 // B4 raised from 13 / 3 to 14 / 4: approved by the owner in the master chat 2026-12-01 (here-document guard): a blocking PreToolUse Bash hook,
 // sh-gated so node starts only for a line holding <<, that refuses a here-document that ends early (a body line equals its delimiter).
+// B4 raised from 14 / 4 to 15 / 4: the master raised the cap for #772 (2026-12-02): a PreSkillShellCommand hook that runs the PreToolUse
+// Bash guards on a skill's injected shell commands. It runs only while a skill loads, not on a tool call, so blocking stays 4.
 row('B2', 'rules page', '≤ 6,000 chars', String(rulesChars), rulesChars <= 6000);
 
 // B3: run the real SessionStart hook against a full memory in a temp config dir (Thai text, many
@@ -173,7 +175,7 @@ for (const [event, groups] of Object.entries(hooks)) {
     }
   }
 }
-row('B4', 'hooks (entries / blocking)', '≤ 14 / ≤ 4', `${handlers} / ${blocking}`, handlers <= 14 && blocking <= 4);
+row('B4', 'hooks (entries / blocking)', '≤ 15 / ≤ 4', `${handlers} / ${blocking}`, handlers <= 15 && blocking <= 4);
 
 const mods = files('mods', (n) => n.endsWith('.tsx')).map((p) => p.split(sep).join('/')).filter((p) => !p.startsWith('mods/lib/') && p !== 'mods/index.tsx'); // index.tsx only wires the mods
 row('B5', 'mods', '≤ 4', String(mods.length), mods.length <= 4);
