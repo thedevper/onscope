@@ -52,6 +52,7 @@ test('--yes on a fresh config writes the default preset with "$defaults" first',
     assert.ok(s.autoMode[list].length > 1, list);
   }
   assert.deepEqual(s.permissions.ask, ALWAYS_ASK, 'push needs no question by default (owner, 2026-11-25)');
+  assert.deepEqual(s.permissions.deny, ['Bash(rm *)'], 'a plain rm is refused; user files go to the Trash with trash (#702)');
   assert.ok(s.autoMode.allow.some((r) => /commit/.test(r)));
   assert.ok(s.autoMode.allow.some((r) => /push/.test(r)), 'the default preset allows plain push');
 });

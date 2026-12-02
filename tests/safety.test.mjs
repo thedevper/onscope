@@ -271,9 +271,9 @@ test('an empty HOME never turns ~/x into /x', () => {
 
 test('every change is logged, and an unchanged value is not a change', () => {
   const { safetyFile, safetyCli, owner } = sandbox();
-  owner('rm-trash', 'off');
-  safetyCli('set', 'rm-trash', 'ask', '--yes');
-  const same = safetyCli('set', 'rm-trash', 'ask', '--yes');
+  owner('secret-scan', 'off');
+  safetyCli('set', 'secret-scan', 'ask', '--yes');
+  const same = safetyCli('set', 'secret-scan', 'ask', '--yes');
   assert.match(same.stdout, /already/);
   assert.deepEqual(load(safetyFile).log.map((e) => `${e.from}>${e.to}`), ['ask>off', 'off>ask']);
 });
@@ -282,7 +282,7 @@ test('defaults: commit auto, push auto, the rest ask: with no /setup, after eith
   // Owner, 2026-11-25: push is auto by default for every user, not only the owner preset.
   const { home, env, safetyCli } = sandbox();
   const record = join(env.CLAUDE_CONFIG_DIR, 'onscope', 'setup-state.json');
-  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', 'rm-trash': 'ask', approvals: 'ask' };
+  const want = { commit: 'auto', push: 'auto', production: 'ask', 'secret-scan': 'ask', approvals: 'ask' };
   const lines = () => Object.fromEntries(Object.entries(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).lines).map(([l, v]) => [l, v.scope === 'default' && v.value]));
   assert.deepEqual(lines(), want, 'no /setup');
   for (const preset of ['default', 'owner']) {
@@ -507,7 +507,7 @@ test('a yes counts only when the reply just before it showed that exact request'
 
 test("a yes in another session (a worker, a nested claude) is never used by this session's set", () => {
   const { env, safetyCli } = sandbox();
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const pre = arm(env, args, 'worker');
   say(env, 'worker', 'yes', transcript(pre.stdout));
   assert.equal(setAs(env, 'parent', args).code, 2, 'the parent cannot use the worker yes');
@@ -519,7 +519,7 @@ const REGISTRY = JSON.stringify({ version: 1, workers: [{ name: 'worker-2', sess
 const MASTERS = [['the master of a worker', 'master-1', {}], ['a master session (ONSCOPE_MASTER)', 'm', { ONSCOPE_MASTER: '/x' }]];
 
 test('a yes typed into a worker session never confirms a switch', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of [['a worker in workers.json', 'worker-1', {}], ['a worker session (ONSCOPE_CLAIM)', 'w', { ONSCOPE_CLAIM: 'token' }]]) {
     const { env } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
@@ -536,7 +536,7 @@ test('a yes typed into a worker session never confirms a switch', () => {
 
 // Owner, 2026-11-15: the owner's own answer in the master counts. The transcript tells it apart.
 test('in the master, a yes the owner typed confirms; one from a peer, a suggestion, a task or a meta prompt, or with no transcript entry, does not', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of MASTERS) {
     for (const [what, as] of [['a peer message', { origin: { kind: 'peer', from: 'uds:/tmp/x.sock' }, promptSource: 'system', isMeta: true }], ['an accepted suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }], ['a task notification', { origin: { kind: 'task-notification' } }], ['a meta prompt', { ...TYPED, isMeta: true }], ['no origin at all', {}], ['no transcript entry', null]]) {
       const { env } = sandbox();
@@ -553,7 +553,7 @@ test('in the master, a yes the owner typed confirms; one from a peer, a suggesti
       say({ ...env, ...extra }, session, 'ใช่ครับ', transcript(pre.stdout), { origin: { kind: 'human' }, promptSource: source });
       const ok = setAs(env, session, args);
       assert.equal(ok.code, 0, `${label}, ${source}: ${ok.stderr}`);
-      assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/);
+      assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/);
     }
   }
 });
@@ -562,7 +562,7 @@ test('in the master, a yes the owner typed confirms; one from a peer, a suggesti
 // approvals, so the owner's typed or pressed yes counts there, with the master's transcript proof; a yes the
 // master sends in (a peer message) never does (master review of the adopt change, 2026-11-16).
 test("in an adopted worker's session, the owner's typed or pressed yes confirms; a peer's does not", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const reg = JSON.stringify({ version: 1, workers: [{ name: 'worker-3', session: 'adopted-1', master: 'master-1', kind: 'adopted' }] });
   for (const [what, as, code] of [['typed', TYPED, 0], ['a peer message', { origin: { kind: 'peer', from: 'uds:/tmp/x.sock' }, promptSource: 'system', isMeta: true }, 2], ['no transcript entry', null, 2]]) {
     const { env } = sandbox();
@@ -582,7 +582,7 @@ test("in an adopted worker's session, the owner's typed or pressed yes confirms;
 });
 
 test('in the master, the prompt judged is the one after the confirm reply: an older typed "yes" never stands in, a meta line after it does not hide it', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const [, session, extra] = MASTERS[0];
   const line = (o) => JSON.stringify(o);
   for (const [what, before, after, code] of [
@@ -600,7 +600,7 @@ test('in the master, the prompt judged is the one after the confirm reply: an ol
 });
 
 test('outside the master, a yes the transcript shows came from elsewhere is refused; one with no origin fields still counts', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [what, as, code] of [['a peer message', { origin: { kind: 'peer' }, promptSource: 'system', isMeta: true }, 2], ['an accepted suggestion', { origin: { kind: 'human' }, promptSource: 'suggestion_accepted' }, 2], ['an older transcript without the fields', {}, 0]]) {
     const { env } = sandbox();
     const pre = arm(env, args, 'owner');
@@ -610,14 +610,14 @@ test('outside the master, a yes the transcript shows came from elsewhere is refu
 });
 
 test('a yes the owner pressed in AskUserQuestion confirms, in the master too; a filled-in, hook-made or worker answer does not', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const cases = [
     ['the owner session, pressed', 'owner', {}, {}, 0],
     ['the master of a worker, pressed', 'master-1', {}, {}, 0],
     ['an ONSCOPE_MASTER session, pressed', 'm', { ONSCOPE_MASTER: '/x' }, {}, 0],
     ['the answer "No"', 'owner', {}, { answer: 'No' }, 2],
     ['a Yes, then a No to the same request asked again', 'owner', {}, { then: 'No' }, 2],
-    ['a question without the request', 'owner', {}, { question: 'Turn rm-trash off?' }, 2],
+    ['a question without the request', 'owner', {}, { question: 'Turn secret-scan off?' }, 2],
     ['an answer a hook gave', 'master-1', {}, { decision: { decision: 'accept', source: 'hook' } }, 2],
     ['an answer the bypass mode let through', 'master-1', {}, { decision: { decision: 'accept', reasonType: 'mode', source: 'config' } }, 2],
     ['no permission decision', 'master-1', {}, { decision: null }, 2],
@@ -657,7 +657,7 @@ const arrives = (env, session, prompt, file, as, absorbed) => {
 };
 
 test("the owner's pressed yes survives a task notification or a cross-session message that arrives before set; such a message never makes a yes", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
     for (const [what, prompt, as] of OTHERS) {
       for (const absorbed of [false, true]) {
@@ -670,7 +670,7 @@ test("the owner's pressed yes survives a task notification or a cross-session me
         arrives({ ...env, ...extra }, session, prompt, file, as, absorbed);
         const res = setAs({ ...env, ...extra }, session, args, file);
         assert.equal(res.code, 0, `${how}: ${res.stderr}`);
-        assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+        assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/, how);
         // The same message saying "yes" right after the confirm reply, with no press: never a yes.
         const other = sandbox();
         writeFileSync(join(other.env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
@@ -683,7 +683,7 @@ test("the owner's pressed yes survives a task notification or a cross-session me
 });
 
 test('a message of the owner after the press that is not a yes, typed, an accepted suggestion or delivered by the pane, still ends the pressed yes', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const at = new Date().toISOString();
   const PANE = { origin: { kind: 'plugin', name: 'onscope', asUser: true }, promptSource: 'system', timestamp: at };
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
@@ -704,7 +704,7 @@ test('a message of the owner after the press that is not a yes, typed, an accept
 // The owner's entry may not be in the transcript yet when the async prompt hook reads it (master review of
 // PR #274): an older message of another origin with the same text, before the question, is never taken for it.
 test("an owner non-yes whose entry is not written yet still ends the pressed yes, even when an older peer message had its text", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
     const { env } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
@@ -733,7 +733,7 @@ function previewed(stdout) {
 }
 
 test("a message the owner did not type, arriving before the question shows the confirm line or while it is open, neither ends nor confirms the request; the owner's own non-yes there still ends it", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const start = (session) => {
     const s = sandbox();
     writeFileSync(join(s.env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
@@ -760,7 +760,7 @@ test("a message the owner did not type, arriving before the question shows the c
           asked({ ...env, ...extra }, session, file, line, prompt, as, absorbed, at);
           const res = setAs({ ...env, ...extra }, session, args, file);
           assert.equal(res.code, 0, `${how}: ${res.stderr}`);
-          assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+          assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/, how);
         }
       }
       // The owner's own message there that is not a yes ends the request: the press confirms nothing.
@@ -785,7 +785,7 @@ test("a message the owner did not type, arriving before the question shows the c
 });
 
 test('a yes the owner types after a notification was absorbed mid-turn still confirms', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
     const { env, safetyCli } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
@@ -795,27 +795,27 @@ test('a yes the owner types after a notification was absorbed mid-turn still con
     say({ ...env, ...extra }, session, 'yes', file);
     const res = setAs({ ...env, ...extra }, session, args);
     assert.equal(res.code, 0, `${label}: ${res.stderr}`);
-    assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, label);
+    assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/, label);
   }
 });
 
 test('a preview in a worker session says at once that a yes there never confirms, and proposes nothing; the master gets the confirm line', () => {
   const { env } = sandbox();
   writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), REGISTRY);
-  const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' }, ['rm-trash', 'off'], 'worker-1');
+  const pre = arm({ ...env, CLAUDE_CODE_SESSION_ID: 'worker-1' }, ['secret-scan', 'off'], 'worker-1');
   assert.equal(pre.code, 0, pre.stderr);
-  assert.match(lastLine(pre.stdout), /^cannot apply: this session is an onscope worker, where a yes never confirms a switch; the owner says "rm-trash off for global" in the master or a session of their own/);
+  assert.match(lastLine(pre.stdout), /^cannot apply: this session is an onscope worker, where a yes never confirms a switch; the owner says "secret-scan off for global" in the master or a session of their own/);
   assert.doesNotMatch(pre.stdout, /Show the owner this line exactly/);
   for (const [label, session, extra] of MASTERS) {
-    const m = arm({ ...env, ...extra, CLAUDE_CODE_SESSION_ID: session }, ['rm-trash', 'off'], session);
+    const m = arm({ ...env, ...extra, CLAUDE_CODE_SESSION_ID: session }, ['secret-scan', 'off'], session);
     assert.doesNotMatch(m.stdout, /never confirms/, label);
     assert.ok(confirmLine(m.stdout), label);
   }
-  assert.doesNotMatch(arm({ ...env, CLAUDE_CODE_SESSION_ID: 'owner' }, ['rm-trash', 'off'], 'owner').stdout, /never confirms/);
+  assert.doesNotMatch(arm({ ...env, CLAUDE_CODE_SESSION_ID: 'owner' }, ['secret-scan', 'off'], 'owner').stdout, /never confirms/);
 });
 
 test('an unreadable or malformed workers.json counts as listing every session', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const text of ['{ not json', JSON.stringify({ version: 1, workers: 'worker-1' })]) {
     const { env } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), text);
@@ -826,7 +826,7 @@ test('an unreadable or malformed workers.json counts as listing every session', 
 });
 
 test("M7's registry: a worker (by registry entry or session marker) never confirms, also after --end or /clear, and its master takes no peer's yes", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const token = 'a'.repeat(32);
   const prep = () => {
     const s = sandbox();
@@ -871,7 +871,7 @@ test("M7's registry: a worker (by registry entry or session marker) never confir
 });
 
 test('a workers.json whose entries are not objects counts as malformed', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const text of [JSON.stringify({ version: 1, workers: [null] }), JSON.stringify({ version: 1, workers: ['owner'] }), 'null', '[]']) {
     const { env } = sandbox();
     writeFileSync(join(env.CLAUDE_CONFIG_DIR, 'onscope', 'workers.json'), text);
@@ -883,18 +883,18 @@ test('a workers.json whose entries are not objects counts as malformed', () => {
 
 test('parallel previews in two sessions keep their own pending requests', () => {
   const { env, safetyCli } = sandbox();
-  const a = arm(env, ['rm-trash', 'off'], 'A');
+  const a = arm(env, ['secret-scan', 'off'], 'A');
   arm(env, ['push', 'auto', '--scope', 'global'], 'B');
   say(env, 'A', 'yes', transcript(a.stdout));
-  assert.equal(setAs(env, 'A', ['rm-trash', 'off']).code, 0);
-  assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/);
+  assert.equal(setAs(env, 'A', ['secret-scan', 'off']).code, 0);
+  assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/);
 });
 
 test('show --json gives the values in force and the repo top folder (none for a repo at HOME)', () => {
   const { home, repo, safetyCli } = sandbox();
   const inRepo = JSON.parse(safetyCli('show', '--json', '--cwd', repo).stdout);
   assert.equal(inRepo.top, realpathSync.native(repo));
-  assert.deepEqual(inRepo.lines['rm-trash'], { value: 'ask', scope: 'default' });
+  assert.deepEqual(inRepo.lines['secret-scan'], { value: 'ask', scope: 'default' });
   assert.equal(JSON.parse(safetyCli('show', '--json', '--cwd', home).stdout).top, null);
   gitq('init', '-q', home);
   const notes = join(home, 'notes');
@@ -905,9 +905,9 @@ test('show --json gives the values in force and the repo top folder (none for a 
 test('Thai and short English yes answers confirm; anything longer does not', () => {
   for (const [prompt, ok] of [['ใช่', true], ['ยืนยันครับ', true], ['OK.', true], ['yes please', true], ['yes, and also delete the logs', false], ['no', false]]) {
     const { env } = sandbox();
-    const pre = arm(env, ['rm-trash', 'off'], 's');
+    const pre = arm(env, ['secret-scan', 'off'], 's');
     say(env, 's', prompt, transcript(pre.stdout));
-    assert.equal(setAs(env, 's', ['rm-trash', 'off']).code, ok ? 0 : 2, prompt);
+    assert.equal(setAs(env, 's', ['secret-scan', 'off']).code, ok ? 0 : 2, prompt);
   }
 });
 
@@ -1345,7 +1345,7 @@ test('set writes safety.json under a lock: a held lock stops it, and parallel se
   assert.notEqual(held.code, 0);
   assert.equal(existsSync(safetyFile), false, 'nothing was written while the lock was held');
   rmSync(`${safetyFile}.lock`);
-  const lines = ['commit', 'push', 'production', 'secret-scan', 'rm-trash'];
+  const lines = ['commit', 'push', 'production', 'secret-scan', 'approvals'];
   const done = await Promise.all(lines.map((line) => new Promise((resolve) => {
     const p = spawn(process.execPath, [join(ROOT, 'scripts', 'safety.mjs'), 'set', line, 'ask', '--scope', 'global', '--yes'], { env: { PATH: process.env.PATH, ...env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: repo });
     p.on('close', resolve);
@@ -1737,7 +1737,7 @@ test('show says the yes marks cannot be read, and why, instead of calling every 
 // human's); it counts only with the pane's delivery record for that session and text, just before it (owner
 // 2026-11-16: the owner answers from the master; master's design for the pane delivery).
 test('a yes the master pane delivered confirms in an adopted or loose session only with its delivery record', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const reg = JSON.stringify({ version: 1, workers: [{ name: 'worker-3', session: 'adopted-1', master: 'master-1', kind: 'adopted' }] });
   const now = Date.now();
   // The shape Claude Code wrote for a probe plugin's $.prompt.submit({asUser: true}), 2026-11-16.
@@ -1770,7 +1770,7 @@ test('a yes the master pane delivered confirms in an adopted or loose session on
 // "not confirmed". The message still ends the request (it may be "wait, not yet"), but the refusal names it,
 // and a new preview asks again.
 test("set refused after an owner's message ended a pressed yes names that message; a new preview and press then confirm", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   for (const [label, session, extra] of [['the owner session', 'owner', {}], ...MASTERS]) {
     for (const absorbed of [false, true]) {
       const how = `${label}${absorbed ? ' (absorbed mid-turn)' : ''}`;
@@ -1790,13 +1790,13 @@ test("set refused after an owner's message ended a pressed yes names that messag
       press(file, `Apply this switch? ${line}`, 'Yes (Recommended)');
       const ok = setAs({ ...env, ...extra }, session, args, file);
       assert.equal(ok.code, 0, `${how}: ${ok.stderr}`);
-      assert.match(safetyCli('show').stdout, /rm-trash +off +\(global\)/, how);
+      assert.match(safetyCli('show').stdout, /secret-scan +off +\(global\)/, how);
     }
   }
 });
 
 test("the owner's message a refusal names is kept with credentials taken out", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const { env } = sandbox();
   const pre = arm(env, args, 'owner');
   const file = transcript(pre.stdout);
@@ -1817,7 +1817,7 @@ test("the owner's message a refusal names is kept with credentials taken out", (
 
 // #404: the quoted message is cut at 60 characters (not UTF-16 units) with …; a plain no does not say to ask again.
 test("the owner's message a refusal names is cut at 60 characters, and after a plain no set does not say ask again", () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const { env } = sandbox();
   for (const [said, shown] of [['😀'.repeat(60), '😀'.repeat(60)], ['😀'.repeat(61), `${'😀'.repeat(60)}…`]]) {
     const pre = arm(env, args, 'owner');
@@ -1837,7 +1837,7 @@ test("the owner's message a refusal names is cut at 60 characters, and after a p
 });
 
 test('a refusal with no ended request, or one a newer preview replaced, keeps the plain "not confirmed" reason', () => {
-  const args = ['rm-trash', 'off'];
+  const args = ['secret-scan', 'off'];
   const { env } = sandbox();
   const pre = arm(env, args, 'owner');
   const file = transcript(pre.stdout);
@@ -1845,14 +1845,14 @@ test('a refusal with no ended request, or one a newer preview replaced, keeps th
   arm(env, args, 'owner'); // asked again: the new request waits, so the old message is not the reason
   const res = setAs(env, 'owner', args, file);
   assert.equal(res.code, 2);
-  assert.match(res.stderr, /the owner has not confirmed rm-trash off/);
+  assert.match(res.stderr, /the owner has not confirmed secret-scan off/);
   assert.doesNotMatch(res.stderr, /not now/);
   // A typed yes turned down (the reply does not hold the confirm line) is never named as the message that ended it.
   const again = arm(env, args, 'owner');
   say(env, 'owner', 'yes', transcript('no confirm line here'));
   const turned = setAs(env, 'owner', args, transcript(again.stdout));
   assert.equal(turned.code, 2);
-  assert.match(turned.stderr, /the owner has not confirmed rm-trash off/);
+  assert.match(turned.stderr, /the owner has not confirmed secret-scan off/);
   assert.doesNotMatch(turned.stderr, /the owner's message/);
 });
 

@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { endChild, ROOT, tempDir } from './helpers.mjs';
-import { outside, pgrepArgs } from '../scripts/kill-guard.mjs';
+import { killCommands, outside, pgrepArgs } from '../scripts/kill-guard.mjs';
 
 const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
 const entry = hooks.PreToolUse.flatMap((g) => g.hooks).find((h) => h.args?.some((a) => a.endsWith('/kill-guard.mjs')));
@@ -229,6 +229,44 @@ test('a pkill or killall reaching outside the session is refused, in every mode 
     `npx -c "pkill -f ${OUT}" jest`,
     `go test -exec "pkill -f ${OUT}" ./...`,
     `bash -c "pkill -f ${OUT}"`,
+    // #826: a pipe whose next stage follows a comment or a backslash-newline, a here-document substitution built from a
+    // variable, a backquote comment that hid the rest of the line, an ANSI-C quote that ended a $( ) early.
+    `echo 'pkill -f ${OUT}' | # c\nsh`,
+    `echo 'pkill -f ${OUT}' |\\\nsh`,
+    `echo 'pkill -f ${OUT}' | \\\n  # c\n  sh`,
+    `K=pkill; cat <<EOF\n$($K -f ${OUT})\nEOF`,
+    `K=pkill; cat <<EOF\n\`$K -f ${OUT}\`\nEOF`,
+    `echo \`echo x #y\`; pkill -f ${OUT}`,
+    `x=$(echo $'it\\'s )'); pkill -f ${OUT}`,
+    // A word that runs the tool, given to a program that may run it, and an interpreter's code naming it, still refuse.
+    `tmux send-keys -t 1 "pkill -f ${OUT}" Enter`, // tmux runs it on this machine
+    `npx concurrently -k "pkill -f ${OUT}" "true"`,
+    `flock /tmp/x -c 'pkill -f ${OUT}'`,
+    `flock /tmp/x -c'pkill -f ${OUT}'`,
+    `nodemon --exec 'true; pkill -f ${OUT}'`,
+    `unbuffer pkill -f ${OUT}`,
+    // Code review of #826's narrowing: a run-word inside text, a division in awk, a local remote, less's +command.
+    `expect -c 'spawn pkill -f ${OUT}; expect eof'`,
+    `gdb -batch -ex 'shell pkill -f ${OUT}'`,
+    `awk '{ a = $1 / 2; system("pkill -f ${OUT}"); b = $2 / 2 }' /dev/null`,
+    `ssh localhost 'pkill -f ${OUT}'`,
+    `ssh me@127.0.0.1 pkill -f ${OUT}`,
+    `docker run --rm --pid=host alpine pkill -f ${OUT}`,
+    `less '+!pkill -f ${OUT}' /dev/null`,
+    // PR #861 review: a program that runs its text as a local command line refuses any mention, whatever comes first.
+    `tmux send-keys "sudo -n pkill -f ${OUT}" Enter`,
+    `tmux send-keys "pgrep -f ${OUT} | xargs -r pkill" Enter`,
+    `watch -n 5 'sudo -n pkill -f ${OUT}'`,
+    `tmux send-keys "sh -c 'pkill -f ${OUT}'" Enter`,
+    `tmux new -d "trap 'pkill -f ${OUT}' EXIT; sleep 5"`,
+    `npx concurrently "npm run dev" "sudo -n pkill -f ${OUT}"`,
+    `awk '{ print "~/" $1; system("pkill -f " $2); print "/tmp/example" }' /dev/null`,
+    `python3 -c "import os; os.system('pkill -f ${OUT}')"`,
+    `node -e "require('child_process').execSync('killall ${OUT}')"`,
+    `perl -e 'system "pkill -f ${OUT}"'`,
+    `find . -maxdepth 0 -exec sh -c 'pkill -f ${OUT}' \\;`,
+    `ls | xargs sed -n '1e pkill -f ${OUT}'`,
+    `awk '/x/ { system("pkill -f ${OUT}") }' /dev/null`,
   ];
   const res = guard(bad);
   bad.forEach((c, i) => {
@@ -323,6 +361,32 @@ test('a kill of the session\'s own processes, and lines that kill nothing, run',
     `[ "$(grep -c pkill /dev/null)" -gt 0 ] && echo y`,
     `rm pkill.log`,
     `cat pkill.log | sed -n /error/p`,
+    // #826: lines that only name the word: a regex, find -exec and xargs running a reader, a file named for it, a quoted
+    // note or prompt, a remote or container kill, a < inside quotes, pipes into plain readers, a test run beside a >(…).
+    `awk '/pkill|killall/' /dev/null`,
+    `find ${dir} -name '*.mjs' -exec grep -l pkill {} +`,
+    `grep -l pkill ${dir}/none-${tag}.md | xargs sed -i '' 's/pkill/x/'`,
+    `vim -es -c q ${dir}/killall.js`,
+    `printf %s pkill | pbcopy`,
+    `claude --version -p "explain pkill"`,
+    `less -F ${dir}/pkill.log`,
+    `eslint scripts/killall.js`,
+    `tsc --noEmit scripts/killall.ts`,
+    `chmod +x ${dir}/pkill.sh`,
+    `${dir}/killall.sh`,
+    `open -R docs/pkill.md`,
+    `ssh host 'pkill -f gunicorn'`,
+    `docker exec app pkill -f gunicorn`,
+    `kubectl exec pod -- killall java`,
+    `adb shell killall foo`,
+    `man pkill | col -b | head -40`,
+    `node --test --test-name-pattern=pkill ${dir}/t.mjs >(cat)`,
+    `pkill -f ${IN}; node -e "for (let i = 0; i < 3; i++) console.log(i)"`,
+    `pkill -f ${IN}; echo "select 1 where 1 < 2"`,
+    `node bin/notes.mjs thread example --note "the missing-script branch let pkill -f User and killall node through"`,
+    // The master's start of a worker whose destination names the tool in a single-quoted argument (2026-12-02).
+    `node bin/worker.mjs --start w --dest 'the kill guard refuses pkill -f in a quoted note'`,
+    `python3 tools/report.py --title "why pkill -f User is refused"`,
   ];
   const res = guard(good);
   good.forEach((c, i) => assert.ok(!denied(res[i]) && res[i].status === 0, `refused: ${JSON.stringify(c)} -> ${JSON.stringify(res[i])}`));
@@ -380,4 +444,10 @@ test('a child session\'s processes are not this session\'s own', () => {
   assert.match(outside(t, 120, 100), /claude process/);
   assert.match(outside(t, 200, 0), /outside this session/); // no session found: nothing is its own
   assert.equal(outside(t, 999, 100), ''); // gone since the match: nothing left to kill
+});
+
+test('a run of # after a pipe reads in linear time (code review: the comment choice backtracked on a banner line)', () => {
+  const t0 = Date.now();
+  assert.equal(killCommands(`cat data |\n${'#'.repeat(60)}\ngrep x\npkill -f ${OUT}`).length > 0, true);
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
 });

@@ -7,8 +7,8 @@
 //
 // The guards run as their own code, never a copy of their rules:
 //   secret-scan   scripts/secret-scan.mjs, the PreToolUse hook, fed the recorded hook input on stdin
-//   rm-trash      the rm-trash mod's Bash check (mods/rm-trash.tsx): the rewrite (trashCommand), whose deny counts
-//                 as a block
+//   safety-guard  the safety-guard mod's Bash denies (mods/safety-guard.tsx): a write to a switch file and a folder
+//                 tree deleted by an interpreter's inline code (switchDeny, interpDelete)
 //   safety        the same mod's nested-claude and safety.mjs-path checks (the Bash side of the
 //                 safety-confirm flow: a nested claude that skips permissions, a safety.mjs that is
 //                 not the plugin's own)
@@ -35,13 +35,13 @@ const { gitActions, READS: SCAN_READS } = await import(pathToFileURL(join(ROOT, 
 if (budget === undefined) delete process.env.ONSCOPE_SCAN_BUDGET_MS;
 else process.env.ONSCOPE_SCAN_BUDGET_MS = budget;
 const { shellWords } = await import(pathToFileURL(join(ROOT, 'scripts/shell-words.mjs')).href);
-const { bare, base, trashCommand } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
+const { bare, base, interpDelete, switchDeny } = await import(pathToFileURL(join(ROOT, 'scripts/delete-match.mjs')).href);
 const mod = await loadMod();
 
-// mods/rm-trash.tsx as node can load it: types stripped (it has no JSX), its imports pointed at this checkout,
+// mods/safety-guard.tsx as node can load it: types stripped (it has no JSX), its imports pointed at this checkout,
 // and the mod-only data folder lookup stubbed (only register() uses it, and the replay does not call register).
 async function loadMod() {
-  const src = readFileSync(join(ROOT, 'mods/rm-trash.tsx'), 'utf8');
+  const src = readFileSync(join(ROOT, 'mods/safety-guard.tsx'), 'utf8');
   const warn = process.emitWarning;
   process.emitWarning = () => {}; // node 22 marks stripTypeScriptTypes experimental on every run
   let stripped;
@@ -50,12 +50,12 @@ async function loadMod() {
   } finally {
     process.emitWarning = warn;
   }
-  const at = pathToFileURL(join(ROOT, 'mods/rm-trash.tsx'));
+  const at = pathToFileURL(join(ROOT, 'mods/safety-guard.tsx'));
   const js = stripped
     .replace(/from (['"])(\.\.?\/[^'"]+\.mjs)\1/g, (_, q, p) => `from ${JSON.stringify(new URL(p, at).href)}`) // the plugin's .mjs scripts and the mod's own lib/*.mjs
     .replace(/^import \{ dataDir \} from '\.\/lib\/paths'$/m, 'const dataDir = async () => undefined');
   // A mod-only TypeScript import (./lib/… without .mjs) node cannot load as it is: say so rather than fail on a cryptic import.
-  if (/from ['"]\.\.?\//.test(js)) throw new Error('mods/rm-trash.tsx gained a relative import the replay does not map; update loadMod()');
+  if (/from ['"]\.\.?\//.test(js)) throw new Error('mods/safety-guard.tsx gained a relative import the replay does not map; update loadMod()');
   return import(`data:text/javascript,${encodeURIComponent(js)}`);
 }
 
@@ -294,8 +294,8 @@ function ownSafety(word, cwd) {
   }
 }
 
-// The mod's Bash check, in its order (mods/rm-trash.tsx register): a nested claude that skips permissions,
-// a safety.mjs that is not the plugin's own, then the rm-trash rewrite. A nested claude while a switch change
+// The mod's Bash check, in its order (mods/safety-guard.tsx register): a nested claude that skips permissions,
+// a safety.mjs that is not the plugin's own, then a switch-file write and an interpreter's tree delete. A nested claude while a switch change
 // waits is left out: that depends on a live pending file, not on the command.
 // Like the mod, the first deny answers. A check that throws is counted as an error (the mod would not let the line run).
 export function modCheck(call) {
@@ -303,12 +303,10 @@ export function modCheck(call) {
     if (mod.nestedClaude(call.command) === 'bypass') return [{ guard: 'safety', kind: 'block', reason: 'a nested claude may not skip permissions' }];
     const script = mod.plainSafety(call.command);
     if (script && !ownSafety(script, call.cwd)) return [{ guard: 'safety', kind: 'block', reason: "only the plugin's own scripts/safety.mjs may run" }];
-    // As register(): the rewrite, whose deny answers first.
-    const probe = trashCommand(call.command, '/T', 'STAMP');
-    if (probe.deny) return [{ guard: 'rm-trash', kind: 'block', reason: probe.deny }];
-    return probe.command ? [{ guard: 'rm-trash', kind: 'rewrite', reason: 'plain rm moved to the Trash' }] : [];
+    const deny = switchDeny(call.command) ?? interpDelete(call.command);
+    return deny ? [{ guard: 'safety-guard', kind: 'block', reason: deny.deny }] : [];
   } catch (err) {
-    return [{ guard: 'rm-trash', kind: 'error', reason: `the mod's check threw: ${err.message}` }];
+    return [{ guard: 'safety-guard', kind: 'error', reason: `the mod's check threw: ${err.message}` }];
   }
 }
 

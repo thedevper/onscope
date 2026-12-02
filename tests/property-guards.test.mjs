@@ -1,10 +1,10 @@
-// Property tests (fast-check) for the guards and parsers: the shell-line reader the rm-trash mod and the secret scan
+// Property tests (fast-check) for the guards and parsers: the shell-line reader the safety-guard mod and the secret scan
 // share, the scan's commit/push matcher, the credential shapes of the scan and of redact, and the branch-name rule.
 // Each property is metamorphic: a change of spelling (quotes, blanks, line continuations, joining lines) must not
 // change the verdict, safe input stays allowed, and a command named only inside prose is not that command. Every
 // property also runs the tricky inputs of earlier misses first (multi-line, wrapped, flag first, empty, quoted).
 // A failure prints its seed and shrunk input; rerun with `fc.assert(…, { seed, path })` to replay it.
-// The words the rm-trash mod's rewrite (scripts/delete-match.mjs) and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
+// The words the safety-guard mod (scripts/delete-match.mjs) and the scan read come from shellWords, covered below. Not here: a --no-verify matcher, which this
 // repo does not have.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';

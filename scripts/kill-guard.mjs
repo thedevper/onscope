@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { basename } from 'node:path';
 import { readStdin } from './lib/io.mjs';
 import { real } from './lib/paths.mjs';
-import { KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
+import { INTERP, KEYWORDS, SHELLS, WRAPPERS, shellBody, shellWords, skipWrapper, subEnd, wrapperFlag } from './shell-words.mjs';
 
 // Named with quotes or backslashes taken out (p'k'ill, \\pkill), as the shell reads it, in any case: macOS finds PKILL
 // on its case-blind disk.
@@ -102,11 +102,16 @@ const inert = (name, w) => INERT.has(name) && (safe[name]?.(w.slice(1).map((x) =
 // Programs that read their input as data, never as a command, and take their words as names or text: any other one fed
 // a pipe, a here-document, a < redirect or a process substitution on a line that names the word may run what it reads
 // (at, su, sudo -s, parallel, …). read is the shell's own (while read x).
-const READERS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 'tee', 'cut', 'tr', 'uniq', 'jq', 'column', 'nl', 'diff', 'comm', 'cp', 'mv', 'rm', 'trash', 'touch', 'mkdir', 'read']);
-// sort runs --compress-program (any start of the name); find runs -exec, -execdir, -ok, -okdir (and -delete deletes).
+const READERS = new Set(['cat', 'grep', 'egrep', 'fgrep', 'wc', 'head', 'tail', 'tee', 'cut', 'tr', 'uniq', 'jq', 'column', 'nl', 'diff', 'comm', 'cp', 'mv', 'rm', 'trash', 'touch', 'mkdir', 'read', 'pbcopy', 'col', 'less', 'more', 'fmt', 'fold', 'rev', 'paste', 'tac', 'xxd', 'od', 'base64', 'strings', 'shasum', 'sha256sum', 'md5', 'iconv', 'expand']);
+// What xargs and find -exec may run with the words they add: programs that take them as names or text, never as a command.
+const XARGS_SAFE = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'echo', 'printf', 'cp', 'mv', 'rm', 'trash', 'stat', 'file', 'touch', 'du', 'mkdir', 'basename', 'dirname']);
+// sort runs --compress-program (any start of the name); find runs -exec, -execdir, -ok, -okdir (and -delete deletes):
+// a program from XARGS_SAFE there runs nothing of the line's own (find -exec grep -l pkill {} +, #826).
 const FORMS = {
   sort: (a) => !a.some((x) => /^--[^=]/.test(x) && 'compress-program'.startsWith(x.slice(2).split('=')[0])),
-  find: (a) => !a.some((x) => /^-(exec|execdir|ok|okdir|delete)$/.test(x)),
+  less: (a) => !a.some((x) => /^\+/.test(x)),
+  more: (a) => !a.some((x) => /^\+/.test(x)),
+  find: (a) => !a.includes('-delete') && a.every((x, i) => !/^-(exec|execdir|ok|okdir)$/.test(x) || XARGS_SAFE.has(basename(a[i + 1] ?? ''))),
 };
 // A sed script read as sed reads it: true when s///e (any delimiter) runs its replacement, false when it runs nothing,
 // null when this reader cannot follow it (the e command among those: sedReads refuses a null script holding an e).
@@ -207,7 +212,9 @@ function sedReads(a, platform = process.platform) {
 const reads = (name, w) => {
   const a = w.slice(1).map((x) => x.t);
   if (name === 'sed') return sedReads(a);
-  if (/^[gmn]?awk$/.test(name)) return !a.some((x) => x === '-f' || /system|getline|\|/.test(x));
+  // awk runs a command through system(), getline or a | to or from a string; a | inside a /regex/ in a pattern's place
+  // is alternation (#826), but a / that divides ($1 / 2; system(…); $2 / 2) hides nothing.
+  if (/^[gmn]?awk$/.test(name)) return !a.some((x) => x === '-f' || /system|getline|\|/.test(x.replace(/"(?:\\.|[^"\\\n])*"/g, '""').replace(/(^|[~(,!{;&|]\s*)\/(?:\\.|[^/\\\n])*\//g, '$1')));
   if (FORMS[name]) return FORMS[name](a);
   return READERS.has(name) || inert(name, w);
 };
@@ -231,19 +238,47 @@ function testRun(name, a) {
   if (name === 'go') return pos[0] === 'test' && !a.some((x) => /^--?(exec|toolexec)(=|$)/.test(x));
   return false;
 }
-// The command's words as written (quotes and substitutions included, comments not); a test run's are text.
+// Programs that run their words on another machine or in a container (ssh host 'pkill …', docker exec app pkill …):
+// what they reach is not this machine's process table (#826).
+// Programs that run their argument text as a command line on this machine (#861 review).
+const RUNS_TEXT = /^(tmux|screen|watch|concurrently|parallel|script|entr|nodemon|flock|su|runuser|expect|gdb|lldb|unbuffer|nohup|setsid|caffeinate|chronic|ts-node|tsx|dtach|abduco|zellij|byobu|osascript|launchctl|at|batch|crontab|systemd-run|start-stop-daemon|daemonize)$/;
+const REMOTE = /^(ssh|mosh|docker|podman|kubectl|oc|adb|limactl|multipass|vagrant)$/;
+// ssh localhost and a container that shares this machine's process table (--pid=host) reach this machine's processes.
+const local = (a) => a.some((x) => /^(?:[^@\s]*@)?(localhost|127\.0\.0\.1|::1|\[::1\])$/i.test(x) || /^--pid(=|$)/.test(x) && /host/.test(x + ' ' + a[a.indexOf(x) + 1]));
+// A word that runs the tool as a command, read with quotes and backslashes taken out: the tool alone or by path, or the
+// tool after a command boundary or a word that runs the rest (concurrently 'pkill -f x', tmux send-keys 'a; pkill',
+// --exec=pkill, !pkill). The tool named inside text (claude -p "explain pkill", --note "… let pkill -f x through") or
+// in a file name (scripts/killall.js, pkill.log) is not (#826).
+const RUNS_TOOL = /(?:^|[;&|(){}`\n!=]|(?:^|\s)-[a-zA-Z]+?(?=pkill|killall)|\b(?:then|do|else|exec|sudo|env|nohup|time|command|xargs|nice|spawn|shell|system|timeout \S+))\s*(?:[^\s;&|()]*\/)?(?:pkill|killall)(?=$|[\s;&|)`])/i;
+const runsTool = (s = '') => RUNS_TOOL.test(s.replace(/[\\'"]/g, ''));
+// An interpreter's code: the word after -c, -e, -E, -r, -p, --eval, --print (or attached), or deno eval's.
+const CODE = /^(-[a-zA-Z]*[ceEpr]|--(eval|print|command)|eval)$/;
+const CODE_ATTACHED = /^(-[ceEr].|--(eval|print|command)=)/;
+// The command's words as written (quotes and substitutions included, comments not); a test run's are text. A program
+// this guard reads in its unsafe form (git, rg, man, gh, sed, awk, sort, find) and an interpreter's code refuse any
+// mention; another program only a word that runs the tool (runsTool), and a remote runner none.
 function says(c, name) {
-  if (testRun(name, c.w.slice(c.w.findIndex((x) => basename(x.t).toLowerCase() === name) + 1).map((x) => x.t))) return false;
-  return [...c.w, ...c.out].map((x) => x.src ?? x.t).some((x) => mentions(x));
+  const at = c.w.findIndex((x) => basename(x.t).toLowerCase() === name);
+  if (testRun(name, c.w.slice(at + 1).map((x) => x.t))) return false;
+  if (REMOTE.test(name) && !local(c.w.slice(at + 1).map((x) => x.t))) return false;
+  const words = [...c.w, ...c.out].map((x) => x.src ?? x.t);
+  if (INERT.has(name) || FORMS[name] || name === 'sed' || /^[gmn]?awk$/.test(name)) return words.some((x) => mentions(x));
+  const a = c.w.slice(at + 1);
+  // A program that runs its argument text as a command on this machine refuses any mention, as before #826: its text is
+  // a shell line, whatever words come before the tool (tmux send-keys "sudo -n pkill …", watch 'xargs -r pkill').
+  const sub = a.filter((x) => !x.t.startsWith('-')).map((x) => basename(x.t)); // npx concurrently, pnpm dlx tsx
+  const via = /^(npx|bunx|pnpx)$/.test(name) ? sub[0] : /^(pnpm|yarn)$/.test(name) && /^(dlx|exec)$/.test(sub[0] ?? '') ? sub[1] : name;
+  if (RUNS_TEXT.test(via)) return words.some((x) => mentions(x));
+  if (INTERP.test(name) && a.some((x, i) => (CODE_ATTACHED.test(x.t) || (i > 0 && CODE.test(a[i - 1].t))) && mentions(x.src ?? x.t))) return true;
+  return a.map((x) => x.t).concat(c.out.map((x) => x.src ?? x.t)).some(runsTool);
 }
-// What xargs may run with words from its input: programs that take them as names or text, never as a command.
-const XARGS_SAFE = new Set(['grep', 'egrep', 'fgrep', 'cat', 'head', 'tail', 'wc', 'ls', 'echo', 'printf', 'cp', 'mv', 'rm', 'trash', 'stat', 'file', 'touch', 'du', 'mkdir', 'basename', 'dirname']);
 function xargsSafe(w) {
   const a = w.slice(1);
   while (a[0]?.t.startsWith('-')) if (!wrapperFlag('xargs', a.shift(), a)) return false;
   if (!a.length) return true; // echo
   const r = skipWrapper(a, () => true);
   const p = r.w?.[0];
+  if (p && !p.dyn && basename(p.t) === 'sed') return sedReads(r.w.slice(1).map((x) => x.t)); // xargs sed -i 's/pkill/x/'
   return !!p && XARGS_SAFE.has(basename(p.t)); // an uncertain wrapper gives no word, a $ word is no name in the set
 }
 const isShell = (name) => /^(eval|source|\.)$/.test(name) || SHELLS.test(name);
@@ -267,19 +302,23 @@ const opens = (w) => {
 // targets the guard cannot read. named: the whole line names pkill or killall.
 export function killCommands(line, named = mentions(line)) {
   const out = [];
-  let groupEnd = -1; // where a ( ) group fed a pipe, or a >(…), closes: every command in it reads that input
+  const groups = []; // [open, close] of each ( ) group fed a pipe, or a >(…): every command inside reads that input
   let stage = 0; // the compounds still open in a pipeline stage fed a pipe (| { a; sh; }, | while …; do sh; done)
   for (const c of shellWords(line)) {
     const raw = c.raw ?? '';
     const before = line.slice(0, c.start);
     // Input the guard does not read: a pipe (into a group or compound too), a >(…) it sits in, a < redirect or <(…),
     // or a here-string made by a substitution. The outermost ( the pipe opens holds every command up to its own ).
-    const opened = /(?:^|[^|])\|&?[\s({]*$|>\([\s({]*$/.exec(before);
+    // A comment or a backslash-newline after the pipe still feeds the next command (echo … | # c<newline>sh, #826).
+    const opened = /(?:^|[^|])\|&?(?:[\s({]|\\\n|#[^\n]*(?:\n|$))*$|>\([\s({]*$/.exec(before);
     const paren = opened ? before.indexOf('(', opened.index) : -1;
-    if (paren >= 0) groupEnd = Math.max(groupEnd, subEnd(line, paren + 1, ')'));
-    const piped = stage > 0 || !!opened || c.start < groupEnd;
+    if (paren >= 0) groups.push([paren, subEnd(line, paren + 1, ')')]);
+    // Inside the group only: the command that holds a >(…) is not fed by it (node --test … >(cat), #826).
+    const piped = stage > 0 || !!opened || groups.some(([o, e]) => c.start > o && c.start < e);
     stage = piped ? Math.max(0, stage + opens(c.w)) : 0;
-    const unread = piped || /<(?!<)/.test(raw.replace(/<<<?-?\s*\S+/g, '')) || /<<<[^'\n]*(\$\(|`)/.test(raw);
+    // A < inside quotes is text (node -e "for(i=0;i<3;i++)", psql -c "… 1 < 2", #826).
+    const bare = raw.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""');
+    const unread = piped || /<(?!<)/.test(bare.replace(/<<<?-?\s*\S+/g, '')) || /<<<[^'\n]*(\$\(|`)/.test(raw);
     const fed = unread || c.here;
     let set = false; // a leading assignment or env word names the word (PAGER='pkill …' man ls)
     const onSet = (x) => ((set ||= mentions(x.t)), true);
@@ -290,8 +329,9 @@ export function killCommands(line, named = mentions(line)) {
       if (mentions(raw) || (fed && named)) out.push(unreadable(raw));
       continue;
     }
-    // A here-document with an unquoted delimiter runs $(…) and `…` in its text, whatever program reads it.
-    if ((c.body && !c.hereQuoted && /\$\(|`/.test(c.body) && mentions(c.body)) || (set && w.length)) {
+    // A here-document with an unquoted delimiter runs $(…) and `…` in its text, whatever program reads it; on a line that
+    // names the word, the substitution may build it from a variable (K=pkill; cat <<EOF … $($K -f x), #826).
+    if ((c.body && !c.hereQuoted && /\$\(|`/.test(c.body) && (named || mentions(c.body))) || (set && w.length)) {
       out.push(unreadable(raw));
       continue;
     }

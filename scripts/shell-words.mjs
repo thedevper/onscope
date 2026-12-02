@@ -1,5 +1,5 @@
 // A shell line as the shell reads it, for the safety checks: shared by scripts/secret-scan.mjs and
-// the rm-trash mod (mods/rm-trash.tsx), so both see the same commands. No imports: the mod
+// the safety-guard mod (mods/safety-guard.tsx, through scripts/delete-match.mjs), so both see the same commands. No imports: the mod
 // environment loads this file as it is.
 //
 // shellWords(line) gives the simple commands in run order. Each has:
@@ -283,6 +283,8 @@ export function subEnd(line, i, close) {
     const ch = line[i];
     if (ch === close && (close === '`' || (d === 0 && !cases))) return i;
     if (ch === '\\') i++;
+    // An ANSI-C $'…' ends at a quote no backslash escapes ($'it\'s )', #826).
+    else if (ch === '$' && line[i + 1] === "'") for (i += 2; i < line.length && line[i] !== "'"; i++) i += line[i] === '\\' ? 1 : 0;
     else if (ch === "'") i = line.indexOf("'", i + 1) < 0 ? line.length : line.indexOf("'", i + 1);
     else if (ch === '"') {
       for (i++; i < line.length && line[i] !== '"'; i++) {
@@ -294,7 +296,8 @@ export function subEnd(line, i, close) {
     } else if (line.startsWith('$((', i)) i = math(line, i);
     else if (line.startsWith('$(', i)) i = subEnd(line, i + 2, ')');
     else if (ch === '`') i = subEnd(line, i + 1, '`');
-    else if (ch === '#' && starts(i)) while (i + 1 < line.length && line[i + 1] !== '\n') i++;
+    // A comment in a ` ` substitution ends at its closing backquote: the shell finds that one first (#826).
+    else if (ch === '#' && starts(i)) while (i + 1 < line.length && line[i + 1] !== '\n' && !(close === '`' && line[i + 1] === '`')) i++;
     else if (ch === '(') d++;
     else if (ch === ')') d ? d-- : 0; // a case pattern's ), with no ( before it
     else if (isCase(i)) cases++;

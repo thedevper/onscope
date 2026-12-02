@@ -1,6 +1,6 @@
 // Where onscope data lives, as a mod reads it: the same rule as configDir()/dataDir() in
 // scripts/lib/paths.mjs and docs/formats.md, so hooks, mods and scripts share one folder.
-// Shared by every mod (the band, the master pane, rm-trash).
+// Shared by every mod (the band, the master pane, safety-guard).
 import type { EngineInterface } from 'claude-code'
 import { absDir as abs } from '../../scripts/lib/posix.mjs'
 

@@ -9,7 +9,7 @@ Design note for card D2 (2026-11-06). Design only: nothing in the plugin changes
 onscope is two products in one plugin today:
 
 - **The core**: working rules, review, map (memory), safety, git, setup, recommend, research, persona,
-  secret-scan, rm-trash and the destination band. It runs in any Claude Code session, interactive or not,
+  secret-scan, the safety-guard mod and the destination band. It runs in any Claude Code session, interactive or not,
   and needs only `node` and `sh`.
 - **The master**: one session that hands repo work to background worker sessions, the master pane, the
   permission broker, restart, and the cmux / Terminal.app delivery code. It needs macOS, `claude --bg`,
@@ -45,7 +45,7 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Hook | `PreToolUse` Bash → `secret-scan.mjs` (blocking) | ✓ | | |
 | Hook | `PermissionRequest` * → `broker.mjs` (blocking, 610 s timeout) | | ✓ | Runs on **every** permission dialog of every session; it answers only sessions in `workers.json` and stays silent elsewhere. |
 | Mod | `band.tsx` (destination band, 💾 mark) | ✓ | | |
-| Mod | `rm-trash.tsx` | ✓ | | Also guards `workers.json` (1.3). Trash folder: `~/.Trash` or the freedesktop Trash, so it works on Linux. |
+| Mod | `safety-guard.tsx` | ✓ | | Guards switch files and `workers.json` (1.3); the rm-trash mod it came from was removed (#702). |
 | Mod | `master-pane.tsx` | | ✓ | 2,732 lines; `ps`, `lsof`, cmux, Terminal.app. |
 | Mod wiring | `mods/index.tsx` | ✓ | ✓ | Registers all three mods: the one hooks module a plugin may have. |
 | Mod lib | `paths.ts`, `threads.ts`, `status.ts` | ✓ | ✓ | Shared by the band and the pane. `status.ts` orders `save` then `master` in one status line. |
@@ -53,7 +53,7 @@ Sizes are non-blank lines, counted the way `scripts/budget-check.mjs` (B7) count
 | Script lib | `paths`, `io`, `lock`, `redact`, `time`, `quote` | ✓ | | Used by both parts. |
 | Script lib | `caller.mjs`, `install.mjs`, `tools.mjs`, `master.mjs` | | ✓ | `caller` and `install` are imported by `session-start.mjs`, but only inside its master notes. `master.mjs` is imported by `setup.mjs`. |
 | Script | `budget-check.mjs` | ✓ | ✓ | Dev tool, counts both. |
-| Script | `shell-words.mjs` | ✓ | | Used by rm-trash and secret-scan. |
+| Script | `shell-words.mjs` | ✓ | | Used by safety-guard, the kill and here-document guards and secret-scan. |
 
 Totals: **core** 3,787 script lines and 661 mod lines; **master** 1,364 script lines and 3,177 mod lines
 (B7 today: 5,151 / 3,838 against 5,000 / 2,600, both over and only warned). The master is 26% of the
@@ -81,7 +81,7 @@ deleted on uninstall [D5]), a split or rename moves no data.
 2. `scripts/session-start.mjs` reads `rules/master.md` when `ONSCOPE_MASTER` is set (or, for a desktop master since #591, when `master-session.json` records this session with `desktop: true`), and reads `master-settings.json`, may spawn `skills/master/scripts/worker.mjs --master-settings`, and imports `lib/caller.mjs` and `lib/install.mjs` for that (`masterNotes`).
 3. `scripts/setup.mjs` imports `scripts/lib/master.mjs` (`masterStartLine`) and prints the master start line. Since `secret-scan.mjs` loads `safety.mjs`, which loads `setup.mjs`, the blocking Bash hook loads this master module too (kept import-free on purpose).
 4. `scripts/safety-confirm.mjs` reads `workers.json` and `sessions/<id>` (the marker name rule of `registry.mjs`) so that a yes typed in a master or worker session never confirms a switch. This is a **safety rule**, not plumbing: it has to stay in the core as long as a master can exist.
-5. `mods/rm-trash.tsx` treats `workers.json` as a protected switch file, for the same reason.
+5. `mods/safety-guard.tsx` treats `workers.json` as a protected switch file, for the same reason.
 6. `mods/index.tsx` registers `master-pane`.
 7. `hooks/hooks.json` wires `PermissionRequest` to `broker.mjs` for every session.
 8. Text only: `rules.md` (rule 11; old rule 15 moved to `rules/master.md` rule 1), `skills/review/SKILL.md`, `agents/review-lens.md`, `skills/safety/SKILL.md`, `skills/setup/SKILL.md`, and the README, which leads with the master.
@@ -89,7 +89,7 @@ deleted on uninstall [D5]), a split or rename moves no data.
 **Master → core** (expected direction, but each is a relative path out of the master's folder):
 
 - `skills/master/scripts/*` import `../../../scripts/lib/{paths,io,lock,time,caller,install,tools,master}.mjs` and `../../map/scripts/store.mjs`; `cmux.mjs` and `terminal.mjs` import `../../../mods/lib/box.mjs`.
-- `mods/master-pane.tsx` imports `../scripts/lib/{master,time}.mjs` and `../skills/master/scripts/cmux-ids.mjs`; `mods/lib/{events,reports}.ts` import `scripts/lib/redact.mjs`; `mods/lib/requests.ts` imports `../rm-trash`; `mods/lib/tools.ts` imports `scripts/lib/install.mjs`.
+- `mods/master-pane.tsx` imports `../scripts/lib/{master,time}.mjs` and `../skills/master/scripts/cmux-ids.mjs`; `mods/lib/{events,reports}.ts` import `scripts/lib/redact.mjs`; `mods/lib/requests.ts` imports `../safety-guard` (was `../rm-trash`); `mods/lib/tools.ts` imports `scripts/lib/install.mjs`.
 - `master-settings.json` allows `map.mjs` and `worker.mjs` by their full cache paths (`plugins/cache/onscope/onscope/<version>/…`), rewritten on each update by `session-start.mjs`.
 
 ## 2. Options

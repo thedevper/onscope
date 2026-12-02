@@ -8,7 +8,7 @@
 //
 // Only the owner changes a switch. Loosening a line (auto, off) needs the owner's own yes, typed
 // as the next prompt in the session that ran preview (scripts/safety-confirm.mjs); /setup's native
-// ask rule then shows the owner a permission prompt for `set` as well. The rm-trash mod denies
+// ask rule then shows the owner a permission prompt for `set` as well. The safety-guard mod denies
 // other ways of writing safety.json, and this script runs only as the plugin's own file. A
 // --source other than "owner" (tool output, a peer, a worker) is refused here as well.
 import { spawnSync } from 'node:child_process';
@@ -346,6 +346,30 @@ export function migratePushAsk() {
   }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
 }
 
+// The rm-trash mod, on by default, moved a plain rm to the Trash; it went with #702, and /setup now writes the
+// deny rule Bash(rm *) in its place. An install whose /setup ran before that has neither, so the session-start
+// hook runs this: when /setup's record exists and does not hold the rule, it adds the rule to settings (unless
+// the user already has it) and to the record, so a later /setup that drops it removes only what onscope added.
+// A machine that never ran /setup has no record and is left alone. Same locks, reads and throws as migratePushAsk.
+export const RM_DENY = PRESETS.owner['permissions.deny'][0];
+export function migrateRmDeny() {
+  const statePath = setupStatePath();
+  const done = (rec) => !rec || rec.rmDenyChecked === true || (Array.isArray(rec.added?.['permissions.deny']) && rec.added['permissions.deny'].includes(RM_DENY));
+  if (done(readJsonStrict(statePath))) return '';
+  return withLock(safetyPath(), () => withLock(settingsPath(), () => {
+    const rec = readJsonStrict(statePath);
+    if (done(rec)) return '';
+    const { path, seen, settings } = readSettings();
+    const deny = settings.permissions?.deny;
+    if (deny !== undefined && !Array.isArray(deny)) return '';
+    const had = (deny ?? []).includes(RM_DENY);
+    if (!had) writeJsonAtomic(path, { ...settings, permissions: { ...settings.permissions, deny: [...(deny ?? []), RM_DENY] } }, { unchangedSince: seen ?? null });
+    if (!had) writeJsonAtomic(statePath, { ...rec, added: { ...rec.added, 'permissions.deny': [...(Array.isArray(rec.added?.['permissions.deny']) ? rec.added['permissions.deny'] : []), RM_DENY] } });
+    else writeJsonAtomic(statePath, { ...rec, rmDenyChecked: true });
+    return had ? '' : `onscope: what changed: the rm-trash mod that moved a plain rm to the Trash is gone (#702); this session added the deny rule ${RM_DENY} to ${path} in its place, so Claude moves files with \`trash <path>\` instead. Undo: run /setup with the rule removed, or delete it from that file. Tell the user both in one line, once, in their language.`;
+  }, MIGRATE_LOCK_MS), MIGRATE_LOCK_MS);
+}
+
 function parseArgs(argv) {
   const args = { _: [], scope: 'global', yes: false };
   for (let k = 0; k < argv.length; k++) {
@@ -367,8 +391,8 @@ function show(args, tidy) {
   const read = marksRead(); // once for every line and scope below
   const { marks, error: marksError } = read;
   if (args.json) {
-    // For the rm-trash mod: the values in force here and the repo top folder (null outside a repo
-    // and for a repo at HOME), so the mod never resolves scopes itself.
+    // For a caller that reads the switches: the values in force here and the repo top folder (null outside a repo
+    // and for a repo at HOME), so it never resolves scopes itself.
     const toplevel = repoScope(cwd) && rev(cwd, ['--show-toplevel']);
     const lines = Object.fromEntries(LINES.map((line) => [line, effective(state, line, scopes, DEFAULTS, marks)]));
     console.log(JSON.stringify({ cwd, scopes, top: toplevel ? real(toplevel) : null, lines }));

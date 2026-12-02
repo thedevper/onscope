@@ -133,7 +133,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 > "safety switches" (the owner, via the master's brief, 2026-11-30)
 
 - AC10.1 "show the safety switches" prints the switches in force for the current folder, what the owner has set, and the history.
-- AC10.2 With no switch set, commit and push run without asking, and production, secret-scan and rm-trash read `ask`.
+- AC10.2 With no switch set, commit and push run without asking, and production, secret-scan and approvals read `ask`.
 - AC10.3 "don't ask about push in this repo" first shows a preview with the line, the scope `repo:<path>`, the new value and an undo line, and changes nothing until the owner's yes.
 - AC10.4 A loosening preview shows a `confirm … (request …)` line, and only the owner's very next short yes ("yes", "ok", "ใช่", "ยืนยัน") applies it.
 - AC10.5 Any other message between the preview and the yes clears it: a yes after that changes no switch, and Claude shows the preview again.
@@ -142,7 +142,7 @@ Known gap: the owner decided on 2026-11-30 that a prompt suggestion they accept 
 - AC10.8 The most specific scope wins: with push `ask` globally and push `auto` for a repo, a plain push in that repo runs without asking.
 - AC10.9 `FULL CONTROL <project>` in the owner's own message sets production `auto` for `domain:<project>` only; production in another domain still reads `ask`.
 - AC10.10 A force push is refused whatever the push switch reads.
-- AC10.11 With rm-trash on, `rm <file>` leaves the file in the Trash, not deleted.
+- AC10.11 After /setup, a plain `rm <file>` is refused by its `Bash(rm *)` deny rule, and `trash <file>` leaves the file in the Trash (#702).
 
 ## R11 Map memory and work threads
 > "map/threads" (the owner, via the master's brief, 2026-11-30)

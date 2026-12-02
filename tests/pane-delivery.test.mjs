@@ -30,7 +30,7 @@ for (const [what, session, worker, written] of [
     mkdirSync(data, { recursive: true });
     const env = { HOME: home, CLAUDE_CONFIG_DIR: join(home, 'config') };
     writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [{ name: 'worker-3', session: 'adopted-1', master: 'master-1', kind: 'adopted' }] }));
-    const pre = safety(env, session, ['preview', 'rm-trash', 'off']);
+    const pre = safety(env, session, ['preview', 'secret-scan', 'off']);
     assert.equal(pre.status, 0, pre.stderr);
     const transcript = join(home, 'transcript.jsonl');
     writeFileSync(transcript, [{ type: 'user', message: { role: 'user', content: 'stop asking about this' } }, { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: pre.stdout }] } }].map((l) => JSON.stringify(l)).join('\n') + '\n');
@@ -39,7 +39,7 @@ for (const [what, session, worker, written] of [
     if (written) appendFileSync(join(data, PANE_DELIVERIES), deliveryLine({ at: now - 50, session, text: 'yes', worker }));
     appendFileSync(transcript, JSON.stringify({ type: 'user', ...submitted(now), message: { role: 'user', content: 'yes' } }) + '\n');
     node('journal.mjs', env, [], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, cwd: home, prompt: 'yes', transcript_path: transcript }));
-    const set = safety(env, session, ['set', 'rm-trash', 'off', '--yes']);
+    const set = safety(env, session, ['set', 'secret-scan', 'off', '--yes']);
     assert.equal(set.status, written ? 0 : 2, set.stderr);
   });
 }

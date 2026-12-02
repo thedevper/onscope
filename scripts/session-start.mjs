@@ -162,6 +162,17 @@ try {
     if (line) context += `\n\n${line}`;
   }
 } catch {}
+// The rm-trash mod went with #702: an older /setup's install gets the Bash(rm *) deny rule it now writes, once
+// (safety.mjs migrateRmDeny); the record's text holds "rmDenyChecked" or the rule after that, so later sessions load nothing.
+try {
+  if (input.source !== 'compact' && !process.env.ONSCOPE_CLAIM) {
+    const rec = readFileSync(setupStatePath(), 'utf8');
+    if (!rec.includes('"Bash(rm *)"') && !rec.includes('"rmDenyChecked"')) {
+      const line = (await import('./safety.mjs')).migrateRmDeny();
+      if (line) context += `\n\n${line}`;
+    }
+  }
+} catch {}
 // After the memory part, so a slow remote never eats its deadline. Once per session: a resumed or compacted session
 // already saw it; a worker (ONSCOPE_CLAIM) leaves it to its master.
 try {

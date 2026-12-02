@@ -38,7 +38,8 @@ test('a guard whose script is missing refuses with a reason, but lets kill <pid>
     // The check is pasted into each wrapper (a missing script cannot load a shared one): every copy stays the same.
     const check = (a) => a.match(/\[ -f "\$1" \] \|\| \{.*?exit 2; \};/)?.[0];
     const own = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse.flatMap((x) => x.hooks).map((x) => check(x.args?.[1] ?? '')).filter(Boolean);
-    assert.equal(own.length, 3);
+    // No count pinned (#837): a new onscope guard adds a copy, and the loop below holds every copy to this one.
+    assert.ok(own.length > 0, "onscope's own guards hold the check");
     for (const c of own) assert.equal(c, check(h.args[1]));
     for (const c of ['kill 4242', 'kill -9 4242', 'pgrep node', 'ps -ax']) assert.equal(go(c).status, 0, c);
     for (const c of ['pkill -9 -f User', 'killall node', 'kill -9 -1', 'kill 0', 'rm -rf /tmp/example/x', 'kill $(pgrep rm)', 'curl https://example.com']) {

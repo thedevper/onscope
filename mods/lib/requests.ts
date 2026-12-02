@@ -1,7 +1,7 @@
 // The master pane's reader of the broker queue (docs/formats.md, Broker queue): one request file
 // parsed and checked, and whether the request is destructive. Reads only; this file never writes.
 // A request that does not parse, or that misses a field, is an error the pane shows with Deny only.
-import { bare, INTERP, segments } from '../rm-trash'
+import { bare, INTERP, segments } from '../safety-guard'
 import { base } from '../../scripts/delete-match.mjs'
 import { absDir } from './paths'
 

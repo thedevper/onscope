@@ -1,35 +1,22 @@
-// rm → Trash: each plain `rm` in a command (alone or in an &&, || or ; chain) becomes a move into
-// its own new folder in the Trash, so a delete can always be undone. Passes on as written, for Claude Code's own
-// dangerous-rm check (2.1.330 on, #522): a line of plain rm commands, each naming the root, a top-level folder,
-// home, or a folder holding the project and the shell's folder (nativeGuarded).
-// Every other delete runs as written, nothing moved (owner 2026-11-26, guard audit: 236 refusals in 30 days, none a
-// real catch): an rm it cannot move (quoted, wrapped, piped, a flag it does not know, a $ glob), sh -c and eval
-// strings, here-documents, interpreter code, find -delete, rsync --delete, git clean and the like. That is a known
-// limit, written in docs/formats.md ("rm-trash").
-// The `rm-trash` switch at `off`, as the plugin's own `scripts/safety.mjs show --json` reports it
-// for the session folder (that script owns the scopes and the owner's yes), turns the rewrite off;
-// if it fails or answers anything else, the rewrite stays on. Not covered: git checkout -- ., git reset
-// --hard, git rm -r, truncate and scripts in files (the auto-mode rules are the line there).
-//
-// Also, whatever the switch, three narrow checks that never matched an ordinary command:
+// The onscope safety checks on tool calls that no permission rule can hold, kept from the rm-trash mod when its rm
+// rewrite went (#702: a plain rm is now Claude Code's own, with its rm approval and onscope's Bash(rm *) deny rule;
+// user files go to the Trash with `trash`). Four narrow checks that never matched an ordinary command:
 // - Edit, Write and NotebookEdit of a switch file (safety*.json, workers.json, setup-state.json in the
-//   onscope data folder, by resolved path) are denied (isSafetyFile).
+//   onscope data folder, by resolved path) are denied (isSafetyFile), and so is a Bash write to one (switchDeny).
 // - `node …/safety.mjs …` runs only with the plugin's own file (plainSafety, ownScript).
 // - While a switch change waits for the owner's yes (safety.pending.json holds a live entry, or
 //   cannot be read), a nested `claude -p`, `--continue` or `--resume` is denied; one that skips
 //   permissions always is.
-// Owner decision (2026-11-02): the text guard on the data folder, the config-folder git checks and
-// the runner check are gone. They blocked ordinary commands far more often than they caught anything
-// (rule 7), and a text guard cannot hold the same user anyway. Lines are read through
-// scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings opened up (segments).
+// - A folder tree deleted by an interpreter's inline code (python3 -c "shutil.rmtree(…)", node -e "fs.rmSync(…,
+//   {recursive: true})", os.system('rm -rf …')) is denied (interpDelete, #830): no rm approval sees it.
+// Lines are read through scripts/shell-words.mjs with sh/bash -c strings, eval and here-strings opened up (segments).
 //
-// Fails closed for rm and for those checks: if a hook throws before passing the call on, the call
-// is denied (nothing is lost; the model can retry or the owner can switch the line off), while
-// every other call goes ahead, so a broken mod never locks the session out of Bash.
+// Fails closed for those checks: if a hook throws before passing the call on, a call one of them names is denied
+// (nothing is lost; the model can retry), while every other call goes ahead, so a broken mod never locks the session
+// out of Bash.
 import type { EngineInterface, Register } from 'claude-code'
 
-import { bare, base, commands, segments, trashCommand, WAY_OUT } from '../scripts/delete-match.mjs'
-import { absDir } from '../scripts/lib/posix.mjs'
+import { bare, base, commands, interpDelete, segments, switchDeny } from '../scripts/delete-match.mjs'
 import { dataDir } from './lib/paths'
 
 // The matcher lives in scripts/delete-match.mjs; mods/lib/requests.ts still reads these from here.
@@ -41,7 +28,7 @@ export { bare, INTERP, segments } from '../scripts/delete-match.mjs'
 // push ask migration, safety migratePushAsk(), trust it to say which settings entries are onscope's to remove).
 const SAFETY_NAME = /^(safety\.[\w.]*json|workers\.json|setup-state\.json)$/i
 
-type Word = { t: string; dyn: boolean; sub?: boolean; glob?: boolean; br?: boolean; rest?: string }
+type Word = { t: string; dyn: boolean }
 
 // Path checks for the safety.json guard. Compares fold case: on a case-insensitive volume a
 // stat may keep the spelling's case, and over-guarding a same-named file elsewhere costs nothing.
@@ -77,18 +64,6 @@ async function ownScript($: EngineInterface, word: string, cwd: string): Promise
   return ((await real($, path)) ?? path).toLowerCase() === ((await real($, own)) ?? own).toLowerCase()
 }
 
-// The rm-trash value in force for the session folder and its repo top folder, from the plugin's
-// own `safety.mjs show --json`. A failure or an answer it cannot read keeps the rewrite on.
-async function shown($: EngineInterface, cwd: string): Promise<{ off: boolean; top: string | null }> {
-  try {
-    const r = await $.process.run(['node', `${$.plugin.root}/scripts/safety.mjs`, 'show', '--json', '--cwd', cwd], { cwd })
-    const j = JSON.parse(r.stdout)
-    return { off: r.exitCode === 0 && j?.lines?.['rm-trash']?.value === 'off', top: r.exitCode === 0 && typeof j?.top === 'string' ? j.top : null }
-  } catch {
-    return { off: false, top: null }
-  }
-}
-
 // A nested claude that would carry a prompt into a session (-p, --continue, --resume).
 const NESTED = /^(-p|--print|-c|--continue|-r|--resume|--session-id|--fork-session)(=|$)/
 // claude by name, an installed version (…/claude/versions/<v>), or the npm package run by npx,
@@ -112,69 +87,6 @@ export function nestedClaude(command: string): 'bypass' | 'nested' | undefined {
     if (args.some(a => NESTED.test(a) || /^-[a-zA-Z]*[pcr][a-zA-Z]*$/.test(a))) found = 'nested'
   }
   return found
-}
-
-// An absolute path with `.`/`..` resolved, or undefined (relative, or the root itself).
-function absPath(value: string | undefined): string | undefined {
-  if (!value?.startsWith('/')) return undefined
-  const parts: string[] = []
-  for (const x of value.split('/')) {
-    if (x === '..') parts.pop()
-    else if (x && x !== '.') parts.push(x)
-  }
-  return parts.length ? `/${parts.join('/')}` : undefined
-}
-
-// Claude Code's own dangerous-rm check (measured on 2.1.330, #522) asks before an rm of the root, a top-level folder,
-// the home folder, or the working folder or one of its parents, and refuses it where nobody can answer, in
-// bypassPermissions too. A rewrite into a move hides the rm from it: a headless bypass session moved its whole working
-// folder to the Trash unasked. So a plain rm naming one of those, spelled as an absolute or ~ path, is passed on as
-// written for that check. A relative one (., ..) stays a move: this hook cannot tell which folder the shell is in.
-// Only a line whose every command is such an rm, with no `$`-built or glob word, passes: a line that also holds another
-// command (another rm, a find -delete) keeps the move, so nothing else in it runs as a real delete once someone approves.
-// Every path of the rm must be such a path, so no other path in it is really deleted once someone approves. The path
-// must be spelled as it resolves (no `.`, `..` or `//` in it), and the rm must be the line's own first word spelled
-// `rm` (no wrapper such as timeout or xargs, no \rm or quotes) with no `--`: those were not measured. folders are the session's project root
-// ($.session.root()) and the shell's folder ($.session.cwd()); a folder counts only when it holds both, since which of
-// the two the native check reads was not measured once a cd moved the shell.
-export function nativeGuarded(command: string, home: string | undefined, folders: (string | undefined)[]): boolean {
-  const resolved = (value: string | undefined) => absDir(value, true)
-  const h = resolved(home)
-  const held = folders.map(resolved)
-  const all = commands(command)
-  return all.length > 0 && all.every(c => {
-    const w = c.w
-    if (w[0]?.src !== 'rm' || w.some(x => x.dyn || x.glob || x.t === '--')) return false
-    const paths = w.slice(1).filter(x => !x.t.startsWith('-'))
-    return paths.length > 0 && paths.every(x => {
-      const literal = h && /^~(\/|$)/.test(x.t) ? h + x.t.slice(1) : x.t
-      const path = resolved(literal)
-      if (!path || path !== (literal.replace(/\/+$/, '') || '/')) return false
-      const holds = (f: string | undefined) => Boolean(f && (f === path || f.startsWith(`${path}/`)))
-      return path === '/' || path.split('/').length === 2 || path === h || held.every(holds)
-    })
-  })
-}
-
-// That check was measured on 2.1.330 only: an older engine, or one that cannot say, keeps the move.
-async function hasNativeRmCheck($: EngineInterface): Promise<boolean> {
-  try {
-    const [major, minor, patch] = (await $.session.version()).version.split(/[.-]/).map(Number)
-    return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 330)))
-  } catch {
-    return false
-  }
-}
-
-// The Trash folder: ONSCOPE_TRASH_DIR when set, else ~/.Trash (macOS) or the freedesktop Trash.
-// Only an absolute path that is not / is used; none means the rm is denied, never run as written.
-async function trashDir($: EngineInterface): Promise<string | undefined> {
-  const set = await $.env.get('ONSCOPE_TRASH_DIR')
-  if (set) return absPath(set)
-  const raw = await $.env.get('HOME')
-  if (!raw?.startsWith('/')) return undefined
-  const home = absPath(raw) ?? ''
-  return (await $.fs.exists(`${home}/.Trash`)) ? `${home}/.Trash` : `${home}/.local/share/Trash/files`
 }
 
 // Whether safety.pending.json holds an entry still alive under the lifetimes in docs/formats.md, the same test as
@@ -222,19 +134,12 @@ export const register: Register = on => {
     if (waits) return SAFETY_DENY('a switch change waits for the owner\'s own yes, and a nested claude prompt is not the owner\'s message; ask the owner first')
     const script = plainSafety(e.command)
     if (script && !(await ownScript($, script, await $.session.cwd()))) return SAFETY_DENY(`only the plugin's own ${$.plugin.root}/scripts/safety.mjs may run here, not ${script}`)
-    const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '.')
-    const probe = trashCommand(e.command, '/T', stamp)
-    if (!probe.command && !probe.deny) return next(e)
-    const here = await shown($, await $.session.cwd())
-    if (here.off) return next(e)
-    if (probe.deny) return { deny: probe.deny }
-    if ((await hasNativeRmCheck($)) && nativeGuarded(e.command, await $.env.get('HOME'), [await $.session.root(), await $.session.cwd()])) return next(e)
-    const trash = await trashDir($)
-    if (!trash) return { deny: `onscope rm-trash: no usable Trash folder (ONSCOPE_TRASH_DIR or HOME must be an absolute path), so this rm did not run and nothing was deleted. ${WAY_OUT}` }
-    return next({ ...e, command: trashCommand(e.command, trash, stamp, here.top).command as string })
+    const deny = switchDeny(e.command) ?? interpDelete(e.command)
+    if (deny) return deny
+    return next(e)
   }).catch(($, e, next) =>
-    next.called || (!plainSafety(e.command) && !nestedClaude(e.command) && !trashCommand(e.command, '/T', 'S').command && !trashCommand(e.command, '/T', 'S').deny)
+    next.called || (!plainSafety(e.command) && !nestedClaude(e.command) && !switchDeny(e.command) && !interpDelete(e.command))
       ? next(e)
-      : { deny: `${$.plugin.name}: the rm → Trash check failed, so this command did not run and nothing was deleted. Retry it, or the owner can say "turn rm-trash off".` },
+      : { deny: `${$.plugin.name}: the safety check failed, so this command did not run and nothing was changed. Retry it.` },
   )
 }

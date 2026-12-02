@@ -101,3 +101,21 @@ test('a ) in a comment, after a backslash or in a nested quoted substitution doe
   // <( and >( inside double quotes are text, not a process substitution.
   assert.deepEqual(shellWords('echo "<(rm -rf x)" ">(rm -rf y)"').map((c) => c.w[0]?.t), ['echo']);
 });
+
+// #826: the line's whole reading, so a skip that ends the substitution too early or too late changes it (the tests above
+// held under those mutants, as rm stays at depth 0 either way); the backslash line is String.raw, so it holds one.
+test('a substitution holds exactly its own commands: comment, backslash, nested quote, esac and backquote comment', () => {
+  const read = (line) => shellWords(line).map((c) => `${c.depth} ${c.w.map((x) => x.t).join(' ')}`);
+  for (const [line, want] of [
+    ['x=$(echo a # )\necho b) ; rm -rf build', ['1 echo a', '1 echo b', '0 x=', '0 rm -rf build']],
+    [String.raw`x=$(echo \)) ; rm -rf build`, ['1 echo )', '0 x=', '0 rm -rf build']],
+    ['x=$(echo "$(echo a)" b) ; rm -rf build', ['2 echo a', '1 echo  b', '0 x=', '0 rm -rf build']],
+    ['x=$(echo "a $(echo ")") b") ; rm -rf build', ['2 echo )', '1 echo a  b', '0 x=', '0 rm -rf build']],
+    ['x=$(case a in a) echo hi;; esac); rm -rf build', ['1 case a in a', '1 echo hi', '1 esac', '0 x=', '0 rm -rf build']],
+    // A comment in backquotes ends at the closing backquote, as bash and zsh read it.
+    ['echo `echo x #y`; rm -rf build', ['1 echo x', '0 echo ', '0 rm -rf build']],
+    // An ANSI-C quote's escaped quote does not end it, so its ) ends nothing.
+    [String.raw`x=$(echo $'it\'s )'); rm -rf build`, ["1 echo it's )", '0 x=', '0 rm -rf build']],
+  ])
+    assert.deepEqual(read(line), want, line);
+});

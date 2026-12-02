@@ -2,7 +2,7 @@
 //
 // The kit loads the plugin under test again in every test, on the test's first call on `$`, and the engine reads and
 // checks the whole hooks module graph each time: measured 2026-11-20 with 12 empty tests per root, about 0.65 ms of CPU
-// per KB of source per test (band's graph 17 KB: 40 ms; rm-trash's 121 KB: 115 ms; master-pane's 445 KB: 290 ms; the
+// per KB of source per test (band's graph 17 KB: 40 ms; rm-trash's, now safety-guard, 121 KB: 115 ms; master-pane's 445 KB: 290 ms; the
 // whole plugin: 295 ms). That cost is most of a short test, and a saturated machine (load 150-250 on 8 cores)
 // multiplies it, so a band test that checks in 10 ms took 1.2-5.7 s and failed the kit's limit (#383). Loaded alone, a
 // mod's tests pay for its own graph only.
@@ -24,7 +24,7 @@ const ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..', '..');
 // Which mod a test file loads, by its name; the first match wins.
 const ROOTS = [
   { name: 'band', module: '../mods/band.tsx', claims: /^tests\/mods\/band\.test\.tsx$/ },
-  { name: 'rm-trash', module: '../mods/rm-trash.tsx', claims: /^tests\/mods\/rm-trash\.test\.tsx$/ },
+  { name: 'safety-guard', module: '../mods/safety-guard.tsx', claims: /^tests\/mods\/safety-guard\.test\.tsx$/ },
   { name: 'master-pane', module: '../mods/master-pane.tsx', claims: /^tests\/mods\/master-pane-\d+\.test\.tsx$/ },
 ];
 const SKIP = new Set(['.git', '.claude', 'node_modules']);

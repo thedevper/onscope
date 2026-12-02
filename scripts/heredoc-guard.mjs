@@ -50,15 +50,12 @@ function readWords(s, i) {
   return word === alt ? [word] : [word, alt];
 }
 
-// Each here-document a line opens, read as raw text: { word, strip } in order. Never the here-string <<<.
+// Each here-document a line opens, read as raw text: { word, strip } in order. Never the here-string <<<: its third <
+// stops the word at once, so it opens none.
 export function openers(line) {
   const out = [];
   let i = line.indexOf('<<');
   while (i >= 0) {
-    if (line[i + 2] === '<') {
-      i = line.indexOf('<<', i + 3);
-      continue;
-    }
     const strip = line[i + 2] === '-';
     let j = i + (strip ? 3 : 2);
     while (line[j] === ' ' || line[j] === '\t') j++;
@@ -99,6 +96,14 @@ export function collisions(command) {
       let inner;
       for (; k < lines.length && !words.some((w) => is(lines[k], w, o.strip)); k++) inner ||= opensAny(lines[k], words);
       if (k === lines.length) continue;
+      // An inner opener of the same word counts only when a line after this body's end opens the word again: the inner
+      // document's text then runs on as commands up to it (cat <<EOF … python3 - <<EOF … EOF; rm x; cat <<EOF …). With
+      // no such line, the single end line ends the outer body as written: a body line that only shows an opener
+      // (cat <<EOF in a sample) and an earlier same-word mention (# see <<EOF) are no early end (#837).
+      // A later line that is the word with blanks around it (EOF with a trailing space, an indented EOF without <<-)
+      // is the outer end line the writer meant, which the shell does not take: the early end stands too.
+      const meant = (l) => opensAny(l, words) || (l !== l.trim() && words.includes(l.trim()));
+      if (inner && !lines.slice(k + 1).some(meant)) inner = undefined;
       ended.push({ words, strip: o.strip, inner });
       pos = k + 1;
     }

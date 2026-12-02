@@ -14,7 +14,7 @@ test('every mod test file in the repo lands in exactly one root, and each mod fi
   assert.deepEqual(roots.flatMap((r) => r.files).sort(), files);
   const rootOf = (f) => roots.find((r) => r.files.includes(f));
   assert.equal(rootOf('tests/mods/band.test.tsx').module, '../mods/band.tsx');
-  assert.equal(rootOf('tests/mods/rm-trash.test.tsx').module, '../mods/rm-trash.tsx');
+  assert.equal(rootOf('tests/mods/safety-guard.test.tsx').module, '../mods/safety-guard.tsx');
   for (const f of files.filter((x) => /master-pane-\d+\.test\.tsx$/.test(x))) assert.equal(rootOf(f).module, '../mods/master-pane.tsx');
   assert.equal(rootOf('tests/mods/plugin.test.ts').module, null);
   assert.equal(rootOf('tests/mods/status-line.test.tsx').module, null, 'the shared status line needs band and master-pane both');

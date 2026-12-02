@@ -213,14 +213,15 @@ const PUSH_ASK = 'Bash(git push *)';
 const CLONE_ASK = 'Bash(git clone -q -- *)';
 const COMMIT_ALLOW = 'Creating local git commits in the current repository is allowed: commits are local and reversible.';
 // settings: what settings.json holds (default: the old default preset's rules); added: the record's.
-function oldDefault({ ours = true, extraAsk = [], switches, settings, added } = {}) {
+// rm: false marks the record as past the #702 rm deny migration, so the push tests see only their own change.
+function oldDefault({ ours = true, extraAsk = [], switches, settings, added, rm = false } = {}) {
   const home = tempDir();
   const cfg = join(home, '.claude');
   mkdirSync(join(cfg, 'onscope'), { recursive: true });
   settings ??= { permissions: { defaultMode: 'auto', ask: [PUSH_ASK, CLONE_ASK, ...extraAsk] }, autoMode: { allow: [COMMIT_ALLOW] } };
   writeFileSync(join(cfg, 'settings.json'), JSON.stringify(settings, null, 2));
   added ??= { 'autoMode.allow': [COMMIT_ALLOW], 'permissions.ask': ours ? [PUSH_ASK, CLONE_ASK] : [CLONE_ASK] };
-  writeFileSync(join(cfg, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added }, null, 2));
+  writeFileSync(join(cfg, 'onscope', 'setup-state.json'), JSON.stringify({ version: 1, preset: 'default', original: 'none', added, ...(rm ? {} : { rmDenyChecked: true }) }, null, 2));
   if (switches) writeFileSync(join(cfg, 'onscope', 'safety.json'), JSON.stringify({ version: 1, switches, log: [] }));
   const read = (...p) => JSON.parse(readFileSync(join(cfg, ...p), 'utf8'));
   const raw = ({ source = 'startup', env = {} } = {}) => run('scripts/session-start.mjs', { env: { HOME: home, CLAUDE_PLUGIN_ROOT: ROOT, ...env }, input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 's' }) });
@@ -329,6 +330,47 @@ test('the push ask migration reads the record again under its locks: /setup run 
   check(res);
   assert.doesNotMatch(res.stdout, /removed the/);
   assert.ok(w.settings().permissions.ask.includes(PUSH_ASK), 'the rule is /setup\'s now');
+});
+
+// #702: the rm-trash mod is gone; an install whose /setup ran before it gets the Bash(rm *) deny rule /setup now writes.
+const RM_DENY = 'Bash(rm *)';
+
+test('an older /setup install gets the Bash(rm *) deny rule once, recorded, with one line naming it and how to remove it', () => {
+  const w = oldDefault({ ours: false, rm: true });
+  const said = w.start();
+  assert.match(said, /the rm-trash mod that moved a plain rm to the Trash is gone \(#702\); this session added the deny rule Bash\(rm \*\)/);
+  assert.match(said, /Undo: run \/setup with the rule removed, or delete it from that file\./);
+  assert.deepEqual(w.settings().permissions.deny, [RM_DENY]);
+  assert.deepEqual(w.record().added['permissions.deny'], [RM_DENY]);
+  assert.deepEqual(w.settings().permissions.ask, [PUSH_ASK, CLONE_ASK], 'the rest of settings stays');
+  assert.doesNotMatch(w.start(), /rm-trash/, 'once');
+  assert.deepEqual(w.settings().permissions.deny, [RM_DENY], 'never added twice');
+});
+
+test('the Bash(rm *) deny rule the owner removed after the migration is never added again', () => {
+  const w = oldDefault({ ours: false, rm: true });
+  w.start();
+  const s = w.settings();
+  s.permissions.deny = [];
+  writeFileSync(join(w.cfg, 'settings.json'), JSON.stringify(s));
+  assert.doesNotMatch(w.start(), /rm-trash/);
+  assert.deepEqual(w.settings().permissions.deny, []);
+});
+
+test('a deny rule the user already had is kept as theirs; a worker, a compacted session and a machine with no /setup record are left alone', () => {
+  const own = oldDefault({ ours: false, rm: true, settings: { permissions: { deny: [RM_DENY] } } });
+  assert.doesNotMatch(own.start(), /rm-trash/);
+  assert.equal(own.record().added['permissions.deny'], undefined, 'not recorded as onscope\'s');
+  assert.equal(own.record().rmDenyChecked, true);
+  const w = oldDefault({ ours: false, rm: true });
+  assert.doesNotMatch(w.start({ env: { ONSCOPE_CLAIM: 'demo-worker' } }), /rm-trash/, 'a worker');
+  assert.doesNotMatch(w.start({ source: 'compact' }), /rm-trash/, 'a compacted session');
+  assert.equal(w.settings().permissions.deny, undefined);
+  assert.match(w.start({ source: 'resume' }), /rm-trash/, 'the owner\'s next session does it');
+  const none = oldDefault({ ours: false, rm: true });
+  rmSync(join(none.cfg, 'onscope', 'setup-state.json'));
+  assert.doesNotMatch(none.start(), /rm-trash/);
+  assert.equal(none.settings().permissions.deny, undefined);
 });
 
 test('a session whose record does not hold the push ask rule never loads safety.mjs for it', () => {

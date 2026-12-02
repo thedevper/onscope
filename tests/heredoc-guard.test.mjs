@@ -72,8 +72,10 @@ test('collisions: an opener in a comment, quotes or arithmetic opens nothing and
   assert.deepEqual(collisions(`x="$(echo 1 # <<END\n)"\n${inner}`), ['EOF'], 'a comment inside "$( )"');
   assert.deepEqual(collisions('cat <<EOF\nthe EOF line ends this and <<< EOF is a here-string\nEOF'), [], 'the word in prose');
   assert.deepEqual(collisions("cat <<'EOF'\nwrite EOF on its own line to end it\nEOF\necho done"), [], 'the word in prose');
-  // The cost of reading every line on its own: a same-word <<EOF in a comment before a real one is refused, never missed.
-  assert.deepEqual(collisions('echo ${#x} # <<EOF\ncat <<EOF\nok\nEOF'), ['EOF'], 'a comment before a real opener');
+  // #837: a same-word <<EOF in a comment, or quotes, before a real one, with a single end line, ends nothing early.
+  assert.deepEqual(collisions('echo ${#x} # <<EOF\ncat <<EOF\nok\nEOF'), [], 'a comment before a real opener');
+  assert.deepEqual(collisions('# see <<EOF\ncat > /tmp/example/f <<EOF\nx\nEOF\nnode /tmp/example/f'), [], 'a comment line before it');
+  assert.deepEqual(collisions("echo 'write <<EOF'\ncat > /tmp/example/f <<EOF\nx\nEOF"), [], 'a quoted mention before it');
 });
 
 // Gemini, round 1: the delimiter is the whole shell word with its quotes removed, as the shell reads it.
@@ -132,6 +134,16 @@ test('collisions: a << with no end line opens nothing; an early end is found how
   assert.deepEqual(collisions('cat <<A\nEOF\nA\necho EOF'), [], 'a word that never opened a document');
   // A same-word opener inside a body that has an end line, even when a later document takes the outer's last end line.
   assert.deepEqual(collisions('cat > f <<EOF\npython3 - <<EOF\nx\nEOF\nrm x\ncat <<EOF\nEOF'), ['EOF'], 'balanced end lines');
+  assert.deepEqual(collisions('cat > f <<-EOF\n\tpython3 - <<-EOF\n\tx\n\tEOF\nrm x\ncat <<-EOF\n\tEOF'), ['EOF'], 'balanced <<- end lines');
+  assert.deepEqual(collisions('cat > f <<EOF\nx=$((1 << 2)); python3 - <<EOF\n1\nEOF\nrm x\ncat <<EOF\nEOF'), ['EOF'], 'the inner opener second on its line');
+  // Code review: the outer end line written with a blank the shell does not take still shows the early end.
+  assert.deepEqual(collisions("cat > s.txt <<'EOF'\npython3 - <<'EOF'\nprint(1)\nEOF\nrm -rf /tmp/example/x\nEOF "), ['EOF'], 'an outer end line with a trailing space');
+  assert.deepEqual(collisions("cat > s.txt <<'EOF'\npython3 - <<'EOF'\nprint(1)\nEOF\nrm -rf /tmp/example/x\n  EOF"), ['EOF'], 'an indented outer end line without <<-');
+  // #837: a body line that only shows a same-word opener (a sample, a JS string) with a single end line ends nothing
+  // early, nor with a command after it; most of the measured false refusals had this shape.
+  assert.deepEqual(collisions("cat > /tmp/example/f <<'EOF'\ncat <<EOF\nEOF"), [], 'a bare opener in the body');
+  assert.deepEqual(collisions("cat > /tmp/example/f <<'EOF'\nrun: cat <<EOF hello\nEOF\nnode /tmp/example/f"), [], 'a one-line sample in the body');
+  assert.deepEqual(collisions("cat > /tmp/example/f.js <<'EOF'\nconst s = `cat <<EOF`;\nEOF"), [], 'a JS string in the body');
   // Gemini on round 2: a false << earlier on the same line moves no body; alt words count inside a body; a later
   // here-document's body with another word is skipped.
   assert.deepEqual(collisions("x=$((1 << 2)); cat > f <<'EOF'\ntext = <<~EOF\nEOF\necho after\nEOF\n2"), ['EOF'], 'a false << first');

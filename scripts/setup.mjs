@@ -21,9 +21,12 @@ const PUSH_ASK = 'Bash(git push *)';
 // the form recommend prints (`git clone -q -- <source> '<temp folder>'`), not an ordinary clone.
 const INSTALL_ASK = ['Bash(claude plugin install *)', 'Bash(claude plugin marketplace add *)', 'Bash(git clone -q -- *)'];
 // A safety switch changes only after the owner allows `safety.mjs set` in the permission prompt;
-// an explicit ask rule prompts in auto mode too (not in bypassPermissions). The rm-trash mod
+// an explicit ask rule prompts in auto mode too (not in bypassPermissions). The safety-guard mod
 // denies any other spelling of the command, so this rule is the one that matches.
 const SAFETY_ASK = 'Bash(node *safety.mjs* set *)';
+// A plain rm is refused (#702): user files go to the Trash with `trash <path>` (macOS 15 and later ship it), and a
+// deny holds in every mode, bypassPermissions too. It replaces the rm-trash mod, which rewrote rm into a move.
+const RM_DENY = 'Bash(rm *)';
 
 // Every entry onscope may manage. An entry here but not in the chosen preset is removed only
 // when onscope added it (recorded in the state file); an entry the user had before stays.
@@ -41,6 +44,7 @@ const MANAGED = {
   ],
   // PUSH_ASK stays managed, though no preset wants it, so a re-run removes the one an older default added.
   'permissions.ask': [PUSH_ASK, ...INSTALL_ASK, SAFETY_ASK],
+  'permissions.deny': [RM_DENY],
 };
 
 // MANAGED without the push ask rule (a spread keeps the key order).

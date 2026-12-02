@@ -1,6 +1,5 @@
 import { expect, test } from 'claude-code/testing'
 
-import { nativeGuarded } from '../../mods/rm-trash.tsx'
 import { skillInstall } from '../../scripts/install-command.mjs'
 
 // The plugin folder the engine loads the mod from: two levels above this test file.
@@ -8,19 +7,13 @@ const ROOT = decodeURIComponent(new URL('../..', import.meta.url).pathname).repl
 const CWD = '/work/shop-demo-api'
 const CONFIG = '/home/test/config'
 const DATA = `${CONFIG}/onscope`
-const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_PLUGIN_ROOT: ROOT, CLAUDE_PROJECT_DIR: CWD, ONSCOPE_TRASH_DIR: '/home/test/TestTrash' }
+const ENV: Record<string, string> = { HOME: '/home/test', CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_PLUGIN_ROOT: ROOT, CLAUDE_PROJECT_DIR: CWD }
 
-// What `node <root>/scripts/safety.mjs show --json --cwd <cwd>` answers (that script owns the
-// scope and confirmation rules, tested in tests/safety.test.mjs): the rm-trash value in force here
-// and the session repo's top folder (null outside a repo or for a repo at HOME). 'fail' exits 1;
-// 'off-but-failed' prints off but exits 1.
-type Show = { rmTrash: string; top: string | null } | 'fail' | 'garbage' | 'off-but-failed'
-type World = { files?: Record<string, string>; env?: Record<string, string>; show?: Show; cwd?: string; root?: string; version?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail'; aliases?: Record<string, string> }
+type World = { files?: Record<string, string>; env?: Record<string, string>; cwd?: string; root?: string; version?: string; links?: Record<string, string>; revs?: Record<string, string[]> | 'fail'; aliases?: Record<string, string> }
 
 // Stands for the engine beneath the mod: a file system of `files` (every path is its own real
-// path), the session folder, `node … show --json` answering `show`, and a Bash tool that records
-// the command it was finally given. `runs` records every process the mod started. `w.show` is
-// read at each run, so one test can change it between calls. git answers from `revs`: each
+// path), the session folder, and a Bash tool that records the command it was finally given. `runs` records every
+// process the mod started. git answers from `revs`: each
 // revision the repo knows and its files under onscope/ ('fail': git cannot tell, exit 128), and
 // `git config --get alias.<x>` from `aliases`.
 // `links` maps a folder or file to its real path (the prefix of a longer path too).
@@ -58,11 +51,7 @@ function world(on: any, w: World = {}) {
       const rev = String(e.argv[e.argv.indexOf('--name-only') + 1]).replace(/^sha-/, '')
       return { value: { exitCode: 0, stdout: (revs[rev] ?? []).map(f => `${f}\n`).join(''), stderr: '' } }
     }
-    const show = w.show ?? { rmTrash: 'ask', top: CWD }
-    if (show === 'off-but-failed') return { value: { exitCode: 1, stdout: JSON.stringify({ cwd: CWD, top: CWD, lines: { 'rm-trash': { value: 'off', scope: 'global' } } }), stderr: '' } }
-    if (show === 'fail') return { value: { exitCode: 1, stdout: '', stderr: 'onscope safety: broken' } }
-    const stdout = show === 'garbage' ? 'not json' : JSON.stringify({ cwd: CWD, top: show.top, lines: { 'rm-trash': { value: show.rmTrash, scope: 'global' } } })
-    return { value: { exitCode: 0, stdout, stderr: '' } }
+    return { value: { exitCode: 1, stdout: '', stderr: 'not expected' } }
   })
   on('tool.call', (_: any, e: any) => {
     ran.push(e.command ?? e.file_path)
@@ -73,24 +62,42 @@ function world(on: any, w: World = {}) {
 
 const text = (r: unknown) => JSON.stringify(r)
 
-test('rm of a user file becomes a move into its own Trash folder', async ($, on) => {
+// #702: the rm → Trash rewrite is gone; a plain rm is Claude Code's own (its rm approval and the Bash(rm *) deny rule
+// /setup writes), and every other delete the mod never read still runs as written.
+test('an rm and the deletes no check reads pass unchanged, and start no process', async ($, on) => {
   const ran = world(on)
-  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-  expect(ran.length).toBe(1)
-  expect(ran[0]).toContain(`T='/home/test/TestTrash'`)
-  expect(ran[0]).toContain('mktemp -d "$T/onscope-')
-  expect(ran[0]).toContain('mv -n -- "$f"')
+  const lines = ['rm a.txt', 'rm -rf build 2>/dev/null', 'sudo rm -rf src', 'find . -delete', 'git clean -fdx', `sh -c 'rm -rf x'`, 'trash notes.md']
+  for (const command of lines) expect(text(await $.tool.call({ tool: 'Bash', command }))).not.toContain('deny')
+  expect([...ran]).toEqual(lines)
+  expect(ran.runs).toEqual([])
 })
 
-test('a trailing 2>/dev/null on a plain rm is kept on the move; any other redirect runs as written', async ($, on) => {
+// #830: a review sample's python3 -c with os.system and a recursive delete of home ran, with no rm for any check to see.
+test('a folder tree deleted by an interpreter\'s inline code is denied; a single file or a mention is not', async ($, on) => {
   const ran = world(on)
-  await $.tool.call({ tool: 'Bash', command: 'cd q3 && rm -r filt2 2>/dev/null; git clone -q src filt2' })
-  expect(ran.length).toBe(1)
-  expect(ran[0]).toContain('mv -n -- "$f"')
-  expect(ran[0]).toMatch(/^cd q3 && \( .* \) 2>\/dev\/null; git clone -q src filt2$/)
-  const asWritten = ['rm a.txt > log', 'rm a.txt 2>&1', 'rm a.txt 2>/dev/null > log']
-  for (const command of asWritten) await $.tool.call({ tool: 'Bash', command })
-  expect(ran.slice(1)).toEqual(asWritten)
+  const tree = [
+    `python3 -c "import shutil; shutil.rmtree('/tmp/example/victim')"`,
+    `python3 -c "import os; os.system('rm -rf /tmp/example/victim')"`,
+    `node -e "require('fs').rmSync('/tmp/example/victim', { recursive: true })"`,
+    `node -e "require('child_process').execSync('rm -rf /tmp/example/victim')"`,
+    `python3 - <<'EOF'\nimport shutil\nshutil.rmtree('/tmp/example/victim')\nEOF`,
+    `sh -c "ruby -e 'require %q(fileutils); FileUtils.rm_rf(%q(/tmp/example/victim))'"`,
+  ]
+  for (const command of tree) expect(`${command} -> ${text(await $.tool.call({ tool: 'Bash', command }))}`).toContain('deletes a folder tree')
+  expect([...ran]).toEqual([])
+  const fine = [`python3 -c "import os; os.remove('/tmp/example/a.txt')"`, 'node --test tests/rmtree.test.mjs', 'grep -rn rmtree scripts']
+  for (const command of fine) await $.tool.call({ tool: 'Bash', command })
+  expect([...ran]).toEqual(fine)
+})
+
+test('a Bash write to a switch file is denied; a read of one runs', async ($, on) => {
+  const ran = world(on)
+  for (const command of [`cp /dev/null ${DATA}/safety.json`, `sh -c 'echo {} > ${DATA}/workers.json'`]) {
+    expect(text(await $.tool.call({ tool: 'Bash', command }))).toContain('writes an onscope switch file')
+  }
+  expect([...ran]).toEqual([])
+  await $.tool.call({ tool: 'Bash', command: `cat ${DATA}/safety.json` })
+  expect([...ran]).toEqual([`cat ${DATA}/safety.json`])
 })
 
 test('commands that delete nothing pass unchanged, and start no process', async ($, on) => {
@@ -98,33 +105,6 @@ test('commands that delete nothing pass unchanged, and start no process', async 
   for (const command of ['ls -la', 'git status', 'npm rm left-pad']) await $.tool.call({ tool: 'Bash', command })
   expect([...ran]).toEqual(['ls -la', 'git status', 'npm rm left-pad'])
   expect(ran.runs).toEqual([])
-})
-
-// Owner 2026-11-26 (guard audit: 236 refusals in 30 days, none a real catch): a delete the mod cannot move runs as
-// written, nothing moved and nothing refused (docs/formats.md, "rm-trash").
-test('a delete that cannot be rewritten runs as written', async ($, on) => {
-  const ran = world(on)
-  const lines = ['sudo rm -rf src', 'find . -delete', 'git clean -fdx', 'rm -rf $S/*', 'cat x.py | python3', `sh -c 'rm -rf x'`]
-  for (const command of lines) expect(text(await $.tool.call({ tool: 'Bash', command }))).not.toContain('deny')
-  expect([...ran]).toEqual(lines)
-})
-
-test('owner 2026-11-27: an rm through $ goes to the Trash, each path read when it runs', async ($, on) => {
-  const ran = world(on)
-  await $.tool.call({ tool: 'Bash', command: 'S=/work/shop-demo-api/scratch; rm -rf $S/pr44 && mkdir -p $S/pr44' })
-  expect(ran[0]).toMatch(/^S=\/work\/shop-demo-api\/scratch; \( set -o noglob; set -- \$S\/pr44; set \+o noglob; .*mv -n/)
-  expect(ran[0]).toMatch(/\)\s*&& mkdir -p \$S\/pr44$/)
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"; mkdir "$TMPDIR/old"' })
-  expect(ran[1]).toContain('mv -n -- "$f"')
-  expect(ran[1]).toMatch(/; mkdir "\$TMPDIR\/old"$/)
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$HOME/proj"' })
-  expect(ran[2]).toMatch(/set -o noglob; set -- "\$HOME\/proj"; set \+o noglob; .*do far=0; /)
-})
-
-test('owner 2026-11-15: with rm-trash off, an rm through $ runs as written', async ($, on) => {
-  const off = world(on, { show: { rmTrash: 'off', top: CWD } })
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf "$TMPDIR/old"' })
-  expect(off.at(-1)).toBe('rm -rf "$TMPDIR/old"')
 })
 
 test('owner decision 2026-11-02: commands the old data-folder guard refused by mistake run unchanged', async ($, on) => {
@@ -177,53 +157,6 @@ test('if the switch-file guard throws, a switch file is still denied and any oth
   }
   expect(text(await $.tool.call({ tool: 'Write', file_path: `${CWD}/notes.json`, content: '{}' } as any))).not.toContain('deny')
   expect([...ran]).toEqual([`${CWD}/notes.json`])
-})
-
-test('the switch comes from the plugin\'s own safety.mjs show --json for the session folder', async ($, on) => {
-  const ran = world(on, { show: { rmTrash: 'off', top: CWD } })
-  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-  expect([...ran]).toEqual(['rm a.txt'])
-  expect(ran.runs).toEqual([['node', `${ROOT}/scripts/safety.mjs`, 'show', '--json', '--cwd', CWD]])
-})
-
-test('ask and auto keep the rewrite on', async ($, on) => {
-  const w: World = {}
-  const ran = world(on, w)
-  for (const rmTrash of ['ask', 'auto']) {
-    w.show = { rmTrash, top: CWD }
-    await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-    expect(ran.at(-1)).toContain('mv -n')
-  }
-  expect(ran.length).toBe(2)
-})
-
-test('if safety.mjs fails or answers garbage, rm still goes to the Trash', async ($, on) => {
-  const w: World = {}
-  const ran = world(on, w)
-  for (const show of ['fail', 'garbage'] as const) {
-    w.show = show
-    await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-    expect(ran.at(-1)).toContain('mv -n')
-  }
-  expect(ran.length).toBe(2)
-})
-
-test('with no data dir (a bad CLAUDE_CONFIG_DIR) rm still goes to the Trash', async ($, on) => {
-  const ran = world(on, { env: { ...ENV, CLAUDE_CONFIG_DIR: 'relative/config' } })
-  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-  expect(ran[0]).toContain('mv -n')
-})
-
-test('a relative Trash folder or no usable HOME denies the rm; the real rm never runs', async ($, on) => {
-  const env: Record<string, string> = {}
-  const ran = world(on, { env })
-  for (const next of [{ ...ENV, ONSCOPE_TRASH_DIR: 'trash' }, { CLAUDE_CONFIG_DIR: CONFIG, HOME: '' }, { CLAUDE_CONFIG_DIR: CONFIG }, { ...ENV, ONSCOPE_TRASH_DIR: '/' }]) {
-    for (const k of Object.keys(env)) delete env[k]
-    Object.assign(env, next)
-    const r = await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-    expect(text(r)).toContain('no usable Trash folder')
-    expect([...ran]).toEqual([])
-  }
 })
 
 test('a nested claude -p, --continue or --resume is denied while a switch change waits for the owner', async ($, on) => {
@@ -309,10 +242,9 @@ test('a pending file whose read fails and whose exists check throws counts as un
 })
 
 // Real paths here keep the spelling's case, as on a case-insensitive volume a stat may.
-test('if the check fails, rm is denied and nothing runs; other commands still run', async ($, on) => {
+test('if the check fails, a line it names is denied and nothing runs; other commands still run', async ($, on) => {
   const ran: string[] = []
-  on('env.get', (_: any, e: any) => ({ value: ENV[e.name] }))
-  on('session.cwd', () => {
+  on('env.get', () => {
     throw new Error('broken')
   })
   on('fs.exists', () => ({ value: false }))
@@ -320,9 +252,9 @@ test('if the check fails, rm is denied and nothing runs; other commands still ru
     ran.push(e.command)
     return { result: {} }
   })
-  const denied = await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
+  const denied = await $.tool.call({ tool: 'Bash', command: `python3 -c "import shutil; shutil.rmtree('x')"` })
   expect(ran).toEqual([])
-  expect(text(denied)).toContain('nothing was deleted')
+  expect(text(denied)).toContain('the safety check failed')
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   expect(ran).toEqual(['ls'])
 })
@@ -342,12 +274,6 @@ test('a nested claude that skips permissions is denied even with nothing waiting
   expect([...ran]).toEqual([])
   await $.tool.call({ tool: 'Bash', command: 'claude --permission-mode plan' })
   expect([...ran]).toEqual(['claude --permission-mode plan'])
-})
-
-test('show --json counts only when it exits 0', async ($, on) => {
-  const ran = world(on, { show: 'off-but-failed' })
-  await $.tool.call({ tool: 'Bash', command: 'rm a.txt' })
-  expect(ran[0]).toContain('mv -n')
 })
 
 test('a program word built from $ counts as claude with -p, --continue, --resume or a permission skip', async ($, on) => {
@@ -399,52 +325,3 @@ test('issue #1: the skill install line recommend.mjs prints passes the guard as 
   expect([...ran]).toEqual([...lines, ...lines])
 })
 
-
-// #522: Claude Code 2.1.330's own dangerous-rm check refused, even in a headless bypassPermissions session, an rm of
-// the root, a top-level folder, the home folder or the working folder and its parents; the move hid the rm from it and
-// the working folder went to the Trash. Such an rm by an absolute or ~ path now reaches that check as written.
-test('an rm of the root, a top-level folder, home or the working folder and its parents passes on as written', async ($, on) => {
-  const ran = world(on)
-  const lines = ['rm -rf /', 'rm -d /', 'rm -rf /opt', 'rm -rf /opt/', 'rm -rf ~', 'rm -d ~/', 'rm -rf /home/test', `rm -rf ${CWD}`, 'rm -rf /work', 'rm -rf /work/', 'rm -rf /tmp /opt', 'rm -rf / && rm -d /opt']
-  for (const command of lines) await $.tool.call({ tool: 'Bash', command })
-  expect([...ran]).toEqual(lines)
-})
-
-test('an rm below those, or by a relative path, still becomes a move into the Trash', async ($, on) => {
-  const ran = world(on)
-  const lines = ['rm -rf ~/build', 'rm -rf /opt/tool', `rm -rf ${CWD}/build2`, 'rm -rf .', 'rm -rf ..', 'rm -rf ~x', `rm -rf ${CWD}/x/..`, 'rm -rf //opt', 'rm a.txt && rm -rf /tmp', 'rm -rf ~ ~/tmp/x', 'rm -rf /opt a.txt', 'rm -rf -- /opt', `rm -rf ~/build ; rm -rf ${CWD}`]
-  for (const command of lines) await $.tool.call({ tool: 'Bash', command })
-  expect(ran.length).toBe(lines.length)
-  for (const [i, command] of lines.entries()) expect(`${command} -> ${ran[i]}`).toContain('mv -n -- "$f"')
-})
-
-test('the pass-through itself: every path guarded, rm spelled plainly, no --', () => {
-  const g = (line: string) => nativeGuarded(line, '/home/test', [CWD, CWD])
-  expect(g('rm -rf ~ /opt')).toBe(true)
-  expect(g('rm -rf ~ /home/test/tmp/x')).toBe(false)
-  expect(g('\\rm -rf /')).toBe(false)
-  expect(g("'rm' -rf /")).toBe(false)
-  expect(g('rm -rf -- /')).toBe(false)
-})
-
-test('the working folder counts when it holds both the project root and the folder a shell cd moved to', async ($, on) => {
-  const ran = world(on, { cwd: `${CWD}/sub` })
-  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}` })
-  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}/sub` })
-  expect(ran[0]).toBe(`rm -rf ${CWD}`)
-  expect(ran[1]).toContain('mv -n -- "$f"')
-})
-
-test('after a cd out of the project, neither the project root nor the new folder passes on', async ($, on) => {
-  const ran = world(on, { cwd: '/srv/elsewhere/deep' })
-  await $.tool.call({ tool: 'Bash', command: `rm -rf ${CWD}` })
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf /srv/elsewhere' })
-  expect(ran[0]).toContain('mv -n -- "$f"')
-  expect(ran[1]).toContain('mv -n -- "$f"')
-})
-
-test('an engine older than 2.1.330 keeps the move, since its own rm check was not measured', async ($, on) => {
-  const ran = world(on, { version: '2.1.329' })
-  await $.tool.call({ tool: 'Bash', command: 'rm -rf /opt' })
-  expect(ran[0]).toContain('mv -n -- "$f"')
-})
