@@ -36,6 +36,11 @@ test('policy lint: the broker has no plain file-write call; stdout goes through 
   assert.match(src, /writeJsonAtomic\(requestPath,/);
   assert.match(src, /writeJsonAtomic\(seenFile,/);
   assert.match(src, /const seenFile = join\(D, 'watch-seen\.json'\);/);
+  // #823: a third, through scripts/missed.mjs: the missed ledger, one line per request denied unanswered, never the queue.
+  assert.equal((src.match(/recordMissed\(/g) ?? []).length, 1);
+  const missed = readFileSync(join(ROOT, 'scripts', 'missed.mjs'), 'utf8');
+  assert.equal((missed.match(/appendFileSync\(/g) ?? []).length, 1);
+  assert.match(missed, /const file = join\(D, MISSED_FILE\);[\s\S]{0,80}appendFileSync\(file,/);
 });
 
 test('policy lint: the master skill writes an approval in one place only, after the owner\'s proof', () => {

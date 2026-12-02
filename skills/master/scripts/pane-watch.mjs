@@ -1,4 +1,4 @@
-// UserPromptSubmit hook of the master (issue #415): a master whose mods were unloaded (a Claude Code update installed in
+// UserPromptSubmit hook of the master (issue #415; #823: it also shows the missed ledger, scripts/missed.mjs): a master whose mods were unloaded (a Claude Code update installed in
 // the background, a lost mod host) has no pane and runs no mod code, so the pane's own life log (#402) cannot say so.
 // This hook can: only the mod writes D/pane-events.jsonl (mods/master-pane.tsx), poll.start when its poll starts and
 // poll.alive every 10 minutes after, so a newest line older than STALE_MS means the mod stopped. Then one line of
@@ -132,7 +132,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     const D = dataDir();
     const now = Date.now();
     // undefined (not the master) and NaN (a record with no time) both fail the compare: no notice.
-    let notice = masterSince(D, input.session_id) < now - GRACE_MS && !toldAlready(D, input.session_id) ? noticeFor(paneState(D, now, input.session_id), process.env) : undefined;
+    const since = masterSince(D, input.session_id);
+    let notice = since < now - GRACE_MS && !toldAlready(D, input.session_id) ? noticeFor(paneState(D, now, input.session_id), process.env) : undefined;
     if (notice) {
       try {
         writeJsonAtomic(join(D, TOLD), { session: input.session_id, at: new Date(now).toISOString() });
@@ -140,8 +141,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
         process.stderr.write(`onscope pane-watch: ${err.message}\n`);
         if (notice === NOTICE) notice = OWNER_NOTICE;
       }
-      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: notice } }));
     }
+    // #823: the owner's prompt in the master chat shows the requests denied unanswered since the last one (missed.mjs).
+    let missed = '';
+    // The master by its recorded id (a record with no time still names it). A task notification and a peer's message reach this hook as prompts too (measured in a master's journal): only the
+    // owner's own prompt shows the block and marks it seen.
+    if (since !== undefined && !/^\s*<(?:task-notification|cross-session-message)\b/.test(String(input.prompt ?? ''))) {
+      try {
+        missed = (await import('../../../scripts/missed.mjs')).catchUp(D, writeJsonAtomic);
+      } catch (err) {
+        process.stderr.write(`onscope pane-watch: the missed ledger could not be read (${err.message})\n`);
+      }
+    }
+    const context = [notice, missed].filter(Boolean).join('\n\n');
+    if (context) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context } }));
   } catch (err) {
     process.stderr.write(`onscope pane-watch: ${err.message}\n`); // never fails the prompt
   }

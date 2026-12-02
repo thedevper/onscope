@@ -116,7 +116,8 @@ test('--watch prints each waiting request once, at once, with the id the master 
   // The watch starts once the request waits (its first pass shows it), so its --for clock never covers the broker's own start.
   const w = run(['--watch', '--for', '120'], s.env);
   const line = await printed(w, (l) => l.startsWith('worker-1 '));
-  assert.match(line, new RegExp(`^worker-1 ${id} request Bash: git push origin fix/demo \\(its wait ends at \\d\\d:\\d\\d, then it is denied\\)`));
+  // #717: under push ask the own-branch refusal's reason leads (WT has main checked out).
+  assert.match(line, new RegExp(`^worker-1 ${id} request Bash: git push origin fix/demo \\(push auto asks: fix/demo is not the branch checked out in your worktree; its wait ends at \\d\\d:\\d\\d, then it is denied\\)`));
   assert.match(line, new RegExp(`--approve worker-1 ${id} allow`));
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(w.out().split('\n').filter((l) => l.startsWith('worker-1 ')).length, 1, 'printed once');
@@ -468,7 +469,7 @@ test('under the default push auto, a force push, main, a tag, another branch or 
     'git push origin v1.0.0',
     'git push --tags origin fix/demo',
     'git push origin fix/other',
-    'git push origin HEAD',
+    'git push origin HEAD:fix/other', // #738: HEAD runs only as the own branch (tests/broker-push-forms.test.mjs)
     'git push', // the branch and remote come from config
     `git push origin fix/demo && git -C ${OTHER} push origin fix/demo`,
     'git push origin fix/demo; git push origin main',
@@ -550,8 +551,8 @@ async function ownOutcome(s, command, cwd = OWN) {
 }
 // Master review 4 of #653: every step a chain may hold around the push (a cd, an echo, a redirect, another git step)
 // could push something else or change what the push sends, and no allowlist of them held. Under the default auto a
-// push runs unasked only as its own one command, at most after one `cd <its worktree> &&` or `;` (#671); any other
-// chained or prefixed line goes to the pane, as before #653.
+// push runs unasked only at most after one `cd <its worktree> &&` or `;` (#671), followed by nothing but plain reads
+// (#782, tests/broker.test.mjs and tests/broker-push-forms.test.mjs); any other chained or prefixed line goes to the pane, as before #653.
 test('under the default push auto, a chained push line of the worker\'s own branch, or one after a step other than one cd, goes to the owner', async () => {
   const s = ownSetup(null);
   const own = 'git push origin fix/demo';
@@ -798,7 +799,7 @@ test('#679: a push queued for an upstream of another name says so, with the fix;
     rmSync(home, { force: true });
   }
 });
-test('#679: the other own-branch refusals carry their reason; a force push or a push the switch asks about carries none', async () => {
+test('#679: the other own-branch refusals carry their reason, under push ask too (#717); a force push carries the default auto\'s (#738)', async () => {
   const s = ownSetup(null);
   await withConfig('push.followTags', 'true', async () => assert.match((await ownQueued(s, 'git push origin fix/demo')).pushAsks ?? '', /push\.followTags is true/));
   await withConfig('remote.origin.push', 'refs/heads/fix/demo:refs/heads/main', async () => assert.match((await ownQueued(s, 'git push origin fix/demo')).pushAsks ?? '', /remote\.origin\.push/));
@@ -812,13 +813,13 @@ test('#679: the other own-branch refusals carry their reason; a force push or a 
     git(OWN, 'switch', '-q', 'fix/demo');
     git(OWN, 'branch', '-q', '-D', 'trunk-679');
   }
-  assert.equal((await ownQueued(s, 'git push origin fix/other')).pushAsks, 'fix/other is not the branch checked out in your worktree');
+  assert.match((await ownQueued(s, 'git push origin fix/other')).pushAsks, /^fix\/other is not the branch checked out in your worktree, and push auto here is the default/);
   // No origin/HEAD and a branch made from a bare commit: the default cannot be read. An origin/HEAD that names a
   // local branch names no branch of origin.
   git(OWN, 'switch', '-q', '--no-track', '-c', 'fix/bare-679', execFileSync('git', ['rev-parse', 'main'], { cwd: OWN, encoding: 'utf8' }).trim());
   git(OWN, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD');
   try {
-    assert.equal((await ownQueued(s, 'git push origin fix/bare-679')).pushAsks, 'the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none)');
+    assert.equal((await ownQueued(s, 'git push origin fix/bare-679')).pushAsks, 'the clone\'s default branch cannot be read (origin/HEAD and the branch\'s reflog name none): run git remote set-branches --add origin <default> && git fetch origin && git remote set-head origin <default> in your clone, with <default> the default branch, such as main');
     git(OWN, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/main');
     assert.equal((await ownQueued(s, 'git push origin fix/bare-679')).pushAsks, 'the clone\'s origin/HEAD names no branch of origin');
   } finally {
@@ -826,8 +827,9 @@ test('#679: the other own-branch refusals carry their reason; a force push or a 
     git(OWN, 'switch', '-q', 'fix/demo');
     git(OWN, 'branch', '-q', '-D', 'fix/bare-679');
   }
-  assert.equal((await ownQueued(s, 'git push --force origin fix/demo')).pushAsks, undefined, 'a force push: no own-branch refusal');
-  await withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => assert.equal((await ownQueued(ownSetup({ global: { push: 'ask' } }), 'git push origin fix/demo')).pushAsks, undefined, 'the switch asks'));
+  // #738: a force push is no own-branch refusal; the default auto's own reason says which pushes run.
+  assert.match((await ownQueued(s, 'git push --force origin fix/demo')).pushAsks, /^push auto here is the default, which runs unasked only a plain or --force-with-lease push of your own branch/, 'a force push: the default auto\'s reason');
+  await withConfig('branch.fix/demo.merge', 'refs/heads/main', async () => assert.match((await ownQueued(ownSetup({ global: { push: 'ask' } }), 'git push origin fix/demo')).pushAsks, /upstream of another name/, 'the switch asks: the own push still runs once fixed, so its reason shows'));
 });
 test('#679: a plain own push of a branch with no upstream still runs', async () => {
   const s = ownSetup(null);

@@ -68,7 +68,9 @@ export const requestLine = (r) => {
 };
 
 // #679: why push auto asks about a worker's own push (the broker's pushAsks), as a lead-in for the chat line, or ''.
-export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsks ? `push auto asks: ${oneLine(r.pushAsks).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 200)}; ` : '');
+// #724: a reason from the go rule or a push grant (the request's asksBy) is not the push switch's, so it has its own lead-in.
+export const asksLead = (by) => (by === 'go' ? 'the merge push waits for a go' : by === 'grant' ? 'the granted push asks' : 'push auto asks');
+export const pushAsksLine = (r) => (typeof r?.pushAsks === 'string' && r.pushAsks ? `${asksLead(r.asksBy)}: ${oneLine(r.pushAsks).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 200)}; ` : '');
 
 // A prompt the session got: a user entry that is no tool result. Claude Code's own meta lines with no origin (hook
 // context, reminders) are not prompts; a peer's message is (isMeta with origin peer), so it counts as the latest.
@@ -508,4 +510,5 @@ export function record(D, rec) {
 // The last decision recorded for worker `name` and `id` (any id when it is left out), or undefined (from the file's last 4 MiB: some 10,000 decisions).
 // A failed wake's line (kind wake), the master's merge go (kind go, #573) and the push switch's own allow (by switch,
 // #625) are no decision.
-export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.by !== 'switch' && (id === undefined || r.id === id)).at(-1);
+// #756: an allow the broker gives itself (via broker: a switch's, a go's or a grant's) is no decision on a request or question.
+export const lastDecision = (D, name, id) => entries(join(D, APPROVALS_FILE)).filter((r) => r?.worker === name && r.kind !== WAKE_FAILED && r.kind !== GO && r.by !== 'switch' && r.via !== 'broker' && (id === undefined || r.id === id)).at(-1);
