@@ -19,7 +19,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { constants as os, homedir, tmpdir } from 'node:os';
+import { constants as os, homedir, tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -162,7 +162,11 @@ const SECRETS = [
   ['a Slack token', /\bxox[abposr]-[A-Za-z0-9-]{10}/],
   ['a Google API key', /\bAIza[0-9A-Za-z_-]{35}/],
   ['a JWT', /\beyJ[\w-]{8,2000}\.eyJ[\w-]{8,4000}\.[\w-]{8}/],
-  ['an npm token', /_authToken\s{0,20}=\s{0,20}(?!\$\{)\S/], // not a ${NPM_TOKEN} reference
+  // Any value after the key, however wrapped, except the forms that hold none (#847): the line's end, a closing quote or
+  // backtick then whitespace or the line's end (prose naming the key), and a ${…}, $VAR, ${{ … }} or <…> placeholder
+  // behind quotes or escapes. The spaces after = sit inside the lookahead, so no backtracking skips a safe form. An
+  // npm_ token counts wherever it stands.
+  ['an npm token', /_authToken\s{0,20}=(?!\s{0,20}(?:$|\\?["'`](?=\s|$)|[\\"'`]{0,20}(?:\$\{\{[^}]{0,200}\}\}|\$\{[^}]{0,200}\}|\$[A-Za-z_]|<[^<>]{1,80}>)))|\bnpm_[A-Za-z0-9]{36}\b/],
   ['a bearer token', /\bAuthorization["']?\s{0,20}[:=]\s{0,20}["']?Bearer\s{1,20}[A-Za-z0-9._~+/=-]{16}/i],
 ];
 // A user and a password before a host's @ (not a ${PASS} or <pass> placeholder). #827: the user part holds no # or ?,
@@ -336,7 +340,7 @@ const inside = (here, q) => { const rel = relative(here, q); return Boolean(rel)
 export function findAgy(env = process.env, cwd = process.cwd()) {
   const real = realpathSync.native;
   const here = real(cwd);
-  const home = env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir(); // an empty or relative HOME would point into cwd
+  const home = homeDir(env); // an empty or relative HOME would point into cwd
   let realHome = home;
   try { realHome = real(home); } catch { /* a HOME that does not exist */ }
   const guarded = here !== realHome && !inside(here, realHome); // not for HOME or a folder above it, where ~/.local/bin is
@@ -441,15 +445,38 @@ export async function review({ diff, files = [], model = MODEL, timeout = TIMEOU
   }
 }
 
-// The run log: one line per `run` attempt, whatever its exit, in onscope's data folder (<config>/onscope, the config
-// folder being CLAUDE_CONFIG_DIR when it is an absolute path, else ~/.claude, as onscope's scripts/lib/paths.mjs reads
-// it). onscope's worker.mjs --go reads it: a head with no attempt is a review that never tried Gemini. Fields in
+// The run log: one line per `run` attempt (the exits that write none: in run() below), in onscope's data folder
+// (<config>/onscope, the config folder found by configDir() below, as onscope's scripts/lib/paths.mjs finds it). onscope's worker.mjs --go reads it: a head with no attempt is a review that never tried Gemini. Fields in
 // docs/formats.md; no diff text, no finding text and no path: `why` is cut at its first ': ', where a quote of agy's
 // reply or the diff would begin.
-export function runsFile(env = process.env) {
-  const set = env.CLAUDE_CONFIG_DIR;
-  const cfg = set && isAbsolute(set) && resolve(set) !== dirname(resolve(set)) ? resolve(set) : join(env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir(), '.claude');
-  return join(cfg, 'onscope', 'gemini-runs.jsonl');
+export const runsFile = (env = process.env) => join(configDir(env), 'onscope', 'gemini-runs.jsonl');
+// The rules of onscope's scripts/lib/paths.mjs home() and configDir(), copied (this plugin is standalone) and kept equal
+// by a test (#801). An absolute, normalised folder, else undefined; only a home may be the filesystem root.
+const absDir = (v, root = false) => {
+  if (!v || !isAbsolute(v)) return undefined;
+  const d = resolve(v);
+  return !root && d === dirname(d) ? undefined : d;
+};
+function homeDir(env = process.env) {
+  const d = absDir(env.HOME, true) ?? absDir(homedir(), true);
+  if (d) return d;
+  try { return userInfo().homedir; } catch { throw new Error('no usable home folder: set HOME or CLAUDE_CONFIG_DIR to an absolute path'); }
+}
+// A set CLAUDE_CONFIG_DIR that is relative or the root is refused, never replaced; unset, the config folder is read back
+// from CLAUDE_PLUGIN_DATA (<config>/plugins/data/<id>), else ~/.claude.
+export function configDir(env = process.env) {
+  const raw = env.CLAUDE_CONFIG_DIR;
+  if (raw) {
+    const set = absDir(raw);
+    if (!set) throw new Error(`CLAUDE_CONFIG_DIR must be an absolute path, not the filesystem root; got "${raw}"`);
+    return set;
+  }
+  const data = absDir(env.CLAUDE_PLUGIN_DATA);
+  if (data && basename(dirname(data)) === 'data' && basename(dirname(dirname(data))) === 'plugins') {
+    const config = absDir(dirname(dirname(dirname(data))));
+    if (config) return config;
+  }
+  return join(homeDir(env), '.claude');
 }
 // Every message that names a path puts it after its first ': ', except the secret refusal and an untracked file's failed
 // diff, which hand end() a path-free reason of their own. agy's own timeout keeps its two words, so the log tells it apart from another exit 3 (#797: the default is
@@ -458,12 +485,13 @@ export function shortWhy(why) {
   if (why == null) return null;
   const text = String(why);
   const head = text.split(': ')[0];
-  return `${head}${/print timeout/.test(text) && head !== text ? ': print timeout' : ''}`.slice(0, 160);
+  return `${head}${/^agy exited -?\d+$/.test(head) && /print timeout/.test(text) ? ': print timeout' : ''}`.slice(0, 160);
 }
 // A failed write warns and never changes the run's own result: the log is a record, not a gate on the review.
 export function logRun(entry, env = process.env) {
-  const file = runsFile(env);
+  let file = 'the run log';
   try {
+    file = runsFile(env);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
   } catch (e) {
@@ -501,9 +529,11 @@ async function run(rest, cwd, say) {
   const t0 = Date.now();
   const top = git(['rev-parse', '--show-toplevel'], cwd);
   const root = top.status === 0 ? top.stdout.trim() : null; // every read from the top, so a run in a subfolder sees the whole change
-  // Each exit of a run is logged: ok, failed (1), refused (2), opted out (3) and stopped by a signal. head is null for a
-  // working-tree run. The refs resolve once, before the diff is read, so a branch that moves during the run is not logged
-  // as the head that was reviewed.
+  // Each exit of a run is logged: ok, failed (1), refused (2), opted out (3), a throw in the review, and a signal once agy
+  // started; a SIGKILL, a signal before agy starts or a throw in the ref or diff reads writes no row (--go refuses then).
+  // head is null for a working-tree run and for a refusal that read no diff of the head (#801: bad options, base equal to
+  // head, a ref or diff read that failed, an opt-out), so it never counts as tried there. The refs resolve once, before the diff is read, so a branch that moves during the run is not logged as
+  // the head that was reviewed.
   let at = null;
   const pin = () => (at ??= { base: sha(pos[0], root), head: pos[1] ? sha(pos[1], root) : null });
   const goodModel = typeof model === 'string' && /^\w[\w.-]*$/.test(model);
@@ -515,14 +545,17 @@ async function run(rest, cwd, say) {
     log(o.ok === true, why);
     return say(o, code);
   };
-  if (!goodModel) return end({ ok: false, why: `bad --model: ${model}` }, 2);
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return end({ ok: false, why: '--timeout takes whole seconds, 1 to 3600' }, 2);
-  if (pos.length < 1 || pos.length > 2) return end({ ok: false, why: 'run takes <base> [<head>]' }, 2);
+  const badArgs = (why) => { at = { base: sha(pos[0], root), head: null }; return end({ ok: false, why }, 2); };
+  if (!goodModel) return badArgs(`bad --model: ${model}`);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 3600) return badArgs('--timeout takes whole seconds, 1 to 3600');
+  if (pos.length < 1 || pos.length > 2) return badArgs('run takes <base> [<head>]');
   if (!root) return end({ ok: false, why: `not in a git repo: ${top.stderr.trim()}` }, 2);
-  if (!optedIn(root)) return end({ ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview); `gemini-review.mjs on` clears this clone\'s opt-out' }, 3);
+  // An opt-out and a base that does not resolve read no diff of the head either.
+  if (!optedIn(root)) { pin().head = null; return end({ ok: false, why: 'gemini-review is off for this repo (git config onscope.geminiReview); `gemini-review.mjs on` clears this clone\'s opt-out' }, 3); }
   pin();
+  if (at.head && at.head === at.base) { at.head = null; return end({ ok: false, why: 'base and head are the same commit: the diff is empty' }, 2); }
   const d = diffOf(at.base ?? pos[0], pos[1] && (at.head ?? pos[1]), root);
-  if (d.error) return end({ ok: false, why: d.error }, 2, d.log ?? d.error);
+  if (d.error) { at.head = null; return end({ ok: false, why: d.error }, 2, d.log ?? d.error); }
   if (!d.text.trim()) return end({ ok: false, why: 'the diff is empty' }, 2);
   const unfit = unsendable(d.text);
   if (unfit) return end({ ok: false, why: unfit }, 2);
@@ -541,7 +574,11 @@ async function main(argv) {
   const say = (o, code) => { console.log(JSON.stringify(o)); return code; };
   // runs: the run log's path, so onscope's --go reads the file this copy writes (and knows this copy writes one).
   if (['status', 'on', 'off'].includes(cmd) && rest.length) return say({ ok: false, why: `${cmd} takes no argument: ${rest.join(' ').slice(0, 200)}` }, 2);
-  if (cmd === 'status') return say({ on: optedIn(cwd), runs: runsFile() }, 0);
+  if (cmd === 'status') {
+    let runs;
+    try { runs = runsFile(); } catch (e) { console.error(`gemini-review: ${e.message}`); return 1; } // --go refuses, naming it
+    return say({ on: optedIn(cwd), runs }, 0);
+  }
   if (cmd === 'on' || cmd === 'off') {
     const want = cmd === 'on';
     const set = (args) => git(['config', '--local', ...args], cwd);

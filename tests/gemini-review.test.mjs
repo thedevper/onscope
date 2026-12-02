@@ -5,8 +5,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSyn
 import { delimiter, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { findAgy, judge, MAX_DIFF, MODEL, shortWhy, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
+import { configDir, findAgy, judge, MAX_DIFF, MODEL, shortWhy, TIMEOUT_S, printed, promptFor, SCHEMA, SETTINGS, secretIn, unsendable } from '../plugins/gemini-review/scripts/gemini-review.mjs';
 import { tempDir } from './helpers.mjs';
+import { configDir as onscopeConfigDir } from '../scripts/lib/paths.mjs';
 
 const SCRIPT = resolve('plugins/gemini-review/scripts/gemini-review.mjs');
 const root = tempDir('gemini-review-test-');
@@ -1024,13 +1025,26 @@ test('run log: one line per attempt, ok, failed, refused and opted out, with its
   const slow = run(dir, 'timeout', ['run', 'HEAD~1', 'HEAD', '--timeout', '1']);
   assert.equal(slow.code, 1);
   assert.deepEqual([slow.runs[0].ok, slow.runs[0].why, slow.runs[0].head], [false, 'agy timed out', head]);
-  const empty = run(dir, 'success', ['run', 'HEAD', 'HEAD']);
-  assert.equal(empty.code, 2);
-  assert.deepEqual([empty.runs[0].why, empty.runs[0].head, empty.called], ['the diff is empty', head, null]);
+  // #801: a refusal for the run's own arguments, base equal to head among them, read no diff of the head: head null, so
+  // it never counts as tried at that head.
+  const same = run(dir, 'success', ['run', 'HEAD', 'HEAD']);
+  assert.equal(same.code, 2);
+  assert.match(same.out.why, /^base and head are the same commit/);
+  assert.deepEqual([same.runs[0].why, same.runs[0].base, same.runs[0].head, same.called], ['base and head are the same commit', head, null, null]);
+  for (const [args, why] of [[['--timeout', '10m'], '--timeout takes whole seconds, 1 to 3600'], [['--model', 'x/y'], 'bad --model'], [['HEAD'], 'run takes <base> [<head>]']]) {
+    const r = run(dir, 'success', ['run', 'HEAD~1', 'HEAD', ...args]);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.deepEqual([r.runs[0].why, r.runs[0].base, r.runs[0].head, r.called], [why, base, null, null], args.join(' '));
+  }
+  // A throw inside the review is logged as an attempt at the head that was read (mkdtemp in a TMPDIR that is gone).
+  const threw = run(dir, 'success', ['run', 'HEAD~1', 'HEAD'], { env: { TMPDIR: join(root, 'no-such-tmp') } });
+  assert.equal(threw.code, 1);
+  assert.match(threw.out.why, /^the review threw: ENOENT/);
+  assert.deepEqual([threw.runs[0].why, threw.runs[0].head], ['the review threw', head]);
   git(dir, 'config', '--local', 'onscope.geminiReview', 'false');
   const off = run(dir, 'success', ['run', 'HEAD~1', 'HEAD']);
   assert.equal(off.code, 3);
-  assert.deepEqual([off.runs[0].ok, off.runs[0].head, off.called], [false, head, null]);
+  assert.deepEqual([off.runs[0].ok, off.runs[0].head, off.called], [false, null, null]); // read no diff (#801)
   assert.match(off.runs[0].why, /^gemini-review is off for this repo/);
 });
 
@@ -1058,7 +1072,12 @@ test('run log: a working-tree run has head null; a secret refusal logs no file n
   assert.doesNotMatch(JSON.stringify(sec.runs[0]), /conf\.js|ghp_/);
   const ref = run(dir, 'clean', ['run', 'no-such-ref', 'HEAD']);
   assert.equal(ref.code, 2);
-  assert.deepEqual([ref.runs[0].base, ref.runs[0].why], [null, 'not a commit']);
+  assert.deepEqual([ref.runs[0].base, ref.runs[0].head, ref.runs[0].why], [null, null, 'not a commit']); // #801: no diff read
+  // A range whose diff is empty was read at its head: it keeps it.
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'nothing');
+  const empty = run(dir, 'clean', ['run', 'HEAD~1', 'HEAD']);
+  assert.equal(empty.code, 2);
+  assert.deepEqual([empty.runs[0].why, empty.runs[0].head], ['the diff is empty', sha(dir, 'HEAD')]);
 });
 
 test('run log: a log that cannot be written warns on stderr and leaves the run\'s own result', () => {
@@ -1070,11 +1089,71 @@ test('run log: a log that cannot be written warns on stderr and leaves the run\'
   assert.equal(r.code, 0);
   assert.equal(r.out.ok, true);
   assert.match(r.stderr, /gemini-review: the run was not logged/);
+  // A relative CLAUDE_CONFIG_DIR names no folder: the run goes on and warns; status exits 1 naming it, so --go refuses.
+  const rel = run(dir, 'clean', ['run', 'HEAD'], { env: { CLAUDE_CONFIG_DIR: 'relative/cfg' } });
+  assert.equal(rel.code, 0);
+  assert.match(rel.stderr, /gemini-review: the run was not logged to the run log: CLAUDE_CONFIG_DIR must be an absolute path/);
+  const st = spawnSync(process.execPath, [SCRIPT, 'status'], { cwd: dir, env: { ...process.env, CLAUDE_CONFIG_DIR: 'relative/cfg' }, encoding: 'utf8' });
+  assert.deepEqual([st.status, st.stdout], [1, '']);
+  assert.match(st.stderr, /^gemini-review: CLAUDE_CONFIG_DIR must be an absolute path, not the filesystem root; got "relative\/cfg"/);
 });
 
 test('shortWhy: cut at the first ": ", agy\'s print timeout kept', () => {
   assert.equal(shortWhy('agy exited 3: "print timeout after 5m0s with the turn still in progress"'), 'agy exited 3: print timeout');
   assert.equal(shortWhy('agy\'s reply is not JSON: {"findings":[{"claim":"x"}]}'), 'agy\'s reply is not JSON');
   assert.equal(shortWhy(null), null);
+  // #801: only agy's own exit keeps the words; another failure whose cut-off text holds them is not a print timeout
+  assert.equal(shortWhy('the review threw: print timeout handling broke'), 'the review threw');
+  assert.equal(shortWhy('agy status "CANCELLED": {"error":"print timeout"}'), 'agy status "CANCELLED"');
+  assert.equal(shortWhy('agy exited 3'), 'agy exited 3');
   assert.ok(shortWhy('x'.repeat(500)).length <= 160);
+});
+
+// #801 item 7: the plugin is standalone, so its config dir rule is its own copy of onscope's scripts/lib/paths.mjs; this
+// keeps the two from drifting.
+test('configDir: the run log\'s config folder is the one onscope reads, for each way the environment sets it', () => {
+  const home = mkdtempSync(join(root, 'cfg-home-'));
+  const cases = [
+    { CLAUDE_CONFIG_DIR: join(home, 'cfg') }, { CLAUDE_CONFIG_DIR: `${join(home, 'cfg')}/` }, { CLAUDE_CONFIG_DIR: 'relative/cfg' },
+    { CLAUDE_CONFIG_DIR: '/' }, {}, { CLAUDE_PLUGIN_DATA: join(home, 'cfg2', 'plugins', 'data', 'gemini-review-onscope') },
+    { CLAUDE_PLUGIN_DATA: join(home, 'elsewhere', 'data', 'x') }, { HOME: '' }, { HOME: 'relative' },
+  ];
+  const saved = { ...process.env };
+  try {
+    for (const c of cases) {
+      for (const k of ['CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_DATA']) delete process.env[k];
+      process.env.HOME = home;
+      Object.assign(process.env, c);
+      const get = (f) => { try { return f(); } catch { return 'throws'; } };
+      assert.equal(get(() => configDir({ ...process.env })), get(onscopeConfigDir), JSON.stringify(c));
+    }
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
+
+// #847 and its review: after the `_authToken` key's `=` any value counts except the known-safe forms (end of line, a closing quote or
+// backtick then whitespace or end of line, a ${…}, $VAR, ${{ … }} or <…> placeholder); a keyless npm_ token counts too.
+// Built from parts, so no line of this file looks like a token to the plugin's own scan.
+test('npm token: every value after the key is refused but the safe forms, however it is wrapped', () => {
+  const k = '_auth' + 'Token';
+  const uuid = ['00000000', '1111', '2222', '3333', '444444444444'].join('-');
+  const npm = 'npm_' + 'e5'.repeat(18);
+  const at = (line) => secretIn(`+++ b/ci.sh\n+${line}\n`);
+  const caught = [
+    `//registry.npmjs.org/:${k}=${npm}`, `//r/:${k} = "${npm}"`, `"${k}=${uuid}"`,
+    `"echo \\"//r/:${k}=\\\\\\"${uuid}\\\\\\"\\" > .npmrc"`, // a doubly escaped quote (the master's repro)
+    `${k}=((((abcdefgh))))`, `${k}=${'('.repeat(10)}${'`'.repeat(5)}abcdefgh`, // no cap on wrappers
+    `${k}=\\`, // a value continued on the next line
+    `${k}=a1b2c3d`, `${k}=abc.defg.hijk`, `${k}=Zm9v+YmFy/`, `${k}=(x)`, `${k}="" is empty`, `${k}=...`,
+    `NPM ${npm}`, // keyless
+  ];
+  for (const line of caught) assert.deepEqual(at(line), { file: 'ci.sh', kind: 'an npm token' }, line);
+  const passed = [
+    `use an npm \`${k}=\` value from the env`, `set "${k}=" in .npmrc`, `${k}=`, `${k}=   `, `the line ends in ${k}='`,
+    `//r/:${k}=\${NPM_TOKEN}`, `${k}="\${NPM_TOKEN}"`, `${k}=$NPM_TOKEN`, `${k}= \${{ secrets.NPM_TOKEN }}`,
+    `${k}=<your token>`, `${k}=\\"\${NPM_TOKEN}\\"`, 'npm_' + 'e5'.repeat(17),
+  ];
+  for (const line of passed) assert.equal(at(line), null, line);
 });

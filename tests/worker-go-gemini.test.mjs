@@ -178,3 +178,28 @@ test('--go refuses when the plugin\'s status cannot be read, reads the run log i
   const o = outside.go();
   assert.equal(o.status, 0, `a copy outside <config>/plugins is not the installed plugin: ${o.stderr}`);
 });
+
+// #801 item 1: a plugin run refused for its own arguments read no diff of the head, so it logs head null and --go still
+// refuses; item 5: a depth.mjs that fails refuses the go, never passes it.
+test('--go refuses after a gemini-review run that only refused its own --timeout', () => {
+  const s = setup();
+  const env = { PATH: process.env.PATH, HOME: join(s.cfg, '..'), CLAUDE_CONFIG_DIR: s.cfg, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const r = spawnSync(process.execPath, [join(PLUGIN, 'scripts', 'gemini-review.mjs'), 'run', 'main', s.head, '--timeout', '10m'], { cwd: s.tree, env, encoding: 'utf8' });
+  assert.equal(r.status, 2, r.stdout);
+  const [line] = readFileSync(join(s.cfg, 'onscope', 'gemini-runs.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(line.head, null);
+  const go = s.go();
+  assert.equal(go.status, 1);
+  assert.match(go.stderr, /no go: Gemini was never tried on /);
+  assert.equal(s.gos().length, 0);
+});
+
+test('--go refuses, never passes, when depth.mjs fails', () => {
+  const s = setup();
+  // main moved to a commit with no history in common with the head: depth.mjs's merge-base fails (exit 2)
+  gitIn(s.tree, 'branch', '-f', 'main', gitIn(s.tree, 'commit-tree', `${s.head}^{tree}`, '-m', 'unrelated'));
+  const r = s.go();
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, new RegExp(`no go: the review depth of ${s.head.slice(0, 12)} could not be read \\(depth\\.mjs exit 2: `));
+  assert.equal(s.gos().length, 0);
+});

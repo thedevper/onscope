@@ -52,7 +52,9 @@ Before anything is sent, every line of the diff is scanned for what looks like a
   `*.tfvars`, `*.tfvars.json` and `terraform.tfstate` (its `.backup` too);
 - by content: a private key block (PGP included), a GitHub (`ghp_`, `github_pat_`), `sk-` (with a digit in it),
   Stripe (`sk_live_`, `rk_live_`), AWS (`AKIA`, `ASIA`, a line setting the secret access key), Slack (`xox…`) or
-  Google (`AIza…`) key or token, a JWT, an npm `_authToken` value set after `=` (not a `${NPM_TOKEN}` reference), an
+  Google (`AIza…`) key or token, a JWT, an npm token (`npm_` and 36 characters anywhere, or any value the `_authToken` key is set to after its `=`,
+  however it is quoted, escaped or bracketed; only the line's end, a closing quote or backtick then a space or the line's end, and a
+  `${…}`, `$VAR`, `${{ … }}` or `<…>` placeholder are no value), an
   `Authorization: Bearer` value of 16 or more characters, a password in a URL (a user and a password before the host's `@`; a user holding `#` or `?`, or, after a host such as `localhost`, an IP or a dotted name, a port followed by `#` or `?` as in `localhost:1#@…`, is a fragment or query, not a password; not a
   password that starts with `$`, `%`, `*`, `{` or `<`, such as a `${…}`, `<…>` or `***` placeholder), and a key that names a secret set to a value, after `=` or `:` (code, JSON, YAML,
   `.env`, `export`). The key is split into parts at `_`, `.`, `-` and a case change. A quoted value of 8 or more
@@ -152,8 +154,12 @@ turned off.
    exits. A SIGTERM, SIGINT, SIGHUP or SIGQUIT to the script kills that group and removes the temp folder too.
 3. It prints one JSON line: `{"ok":true,"model":…,"findings":[{"file","line","claim"}]}` (exit 0), or
    `{"ok":false,"why":…}` (exit 1). The temp folder is removed either way.
-4. Every run, whatever its exit (0, 1, 2 or 3), adds one line to `<config>/onscope/gemini-runs.jsonl` (`<config>` is
-   `CLAUDE_CONFIG_DIR`, else `~/.claude`): the date, the repo's name, the base and head commits, ok, a short why, the
+4. Every run that reaches an exit of its own (0, 1, 2 or 3, a throw, a signal once agy started) adds one line to
+   `<config>/onscope/gemini-runs.jsonl` (`<config>` is `CLAUDE_CONFIG_DIR`, else the folder `CLAUDE_PLUGIN_DATA` names,
+   else `~/.claude`, as onscope finds it; under a relative or root `CLAUDE_CONFIG_DIR` the run goes on, logs no line
+   and warns, and `status` exits 1 naming it); a
+   SIGKILL, a signal before agy starts or a throw in the ref or diff reads writes none. A refusal that reads no diff of the head (a bad option, base equal
+   to head, a bad ref or a failed diff read, an opt-out) logs no head, so it never counts as tried. Each line holds the date, the repo's name, the base and head commits, ok, a short why, the
    seconds it took and the model. No diff text, no finding and no path goes in it. `status` prints its path as `runs`.
    onscope's `worker.mjs --go` reads it
    to refuse a merge go for a head Gemini was never tried on (onscope's `docs/formats.md`).
