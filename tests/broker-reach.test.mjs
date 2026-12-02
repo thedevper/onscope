@@ -45,7 +45,11 @@ const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
 const yes = (o = {}) => ({ at: ago(5), worker: 'worker-1', id: 'a-1234abcd', kind: 'question', what: Q, decision: 'allow', by: 'owner', via: 'master', master: 'm', ...o });
 const push = (command, mode = 'bypassPermissions', cwd = WT) => JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: SESSION, cwd, permission_mode: mode, tool_name: 'Bash', tool_input: { command } });
 
+// The watch runs in the master's Bash, which sets CLAUDE_CODE_SESSION_ID (#844: without it the watch prints its stall-off
+// line); a made-up master session with no subagents folder, so no stall line either.
+const MASTER_SESSION = '2ad12f4c-0000-4000-8000-0000000000aa';
 function run(args, env, input) {
+  if (args[0] === '--watch') env = { CLAUDE_CODE_SESSION_ID: MASTER_SESSION, ...env };
   const child = spawn(process.execPath, [BROKER, ...args], { env });
   let stdout = '';
   let stderr = '';

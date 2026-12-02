@@ -109,6 +109,15 @@ test('sessionStart reads startedAt from Claude Code\'s sessions/<pid>.json when 
   assert.equal(sessionStart(cfg, undefined, MASTER), 0);
 });
 
+// The broker's data folder in a test config dir: no workers, the PR watch off, broker.json's other settings from `more`.
+function brokerData(cfg, more = {}) {
+  const data = join(cfg, 'onscope');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
+  writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, prWatch: false, ...more }));
+  return data;
+}
+
 function watch(env, args) {
   const child = spawn(process.execPath, [BROKER, '--watch', ...args], { env });
   let stdout = '';
@@ -120,10 +129,7 @@ function watch(env, args) {
 
 test('broker --watch --once wakes the master on its stalled reviewer agent, once; stallMinutes comes from broker.json', async () => {
   const m = master({ hung: { entries: [user(), toolUse], idleMin: 20 } });
-  const data = join(m.cfg, 'onscope');
-  mkdirSync(data, { recursive: true });
-  writeFileSync(join(data, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
-  writeFileSync(join(data, 'broker.json'), JSON.stringify({ version: 1, prWatch: false, stallMinutes: 30 }));
+  const data = brokerData(m.cfg, { stallMinutes: 30 });
   started(m.cfg, 4242, MASTER, m.now - 120 * MIN); // the master's start, before its agents: none is left out for its age
   const env = { PATH: process.env.PATH, HOME: join(m.cfg, '..'), CLAUDE_CONFIG_DIR: m.cfg, CLAUDE_CODE_SESSION_ID: MASTER, CLAUDE_PID: '4242' };
   const quiet = await watch(env, ['--once', '--for', '2']);
@@ -136,10 +142,7 @@ test('broker --watch --once wakes the master on its stalled reviewer agent, once
   assert.match(again.stdout, /watch stopped/, 'a re-armed --once does not wake on the same agent again');
   // A watch started before the master's first agent: the subagents folder appears later and is found then.
   const late = master({});
-  const lateData = join(late.cfg, 'onscope');
-  mkdirSync(lateData, { recursive: true });
-  writeFileSync(join(lateData, 'workers.json'), JSON.stringify({ version: 1, workers: [] }));
-  writeFileSync(join(lateData, 'broker.json'), JSON.stringify({ version: 1, prWatch: false }));
+  brokerData(late.cfg);
   const lateSubagents = late.paths.subagents;
   const { renameSync } = await import('node:fs');
   renameSync(lateSubagents, `${lateSubagents}-not-yet`);
@@ -263,4 +266,52 @@ test('#844 item 3: the key carries the stall\'s start, so a re-stall of the same
   const [[again]] = read();
   assert.notEqual(again, key);
   assert.match(again, /^agent-stall:hung:\d+$/);
+});
+
+// #844: broker.mjs reads its stalls through the lib's stallWatch, so the watch itself keeps items 2, 3 and 4.
+test('#844: broker --watch uses stallWatch: the off line once, the stall key with its mtime, the watch start without a pid', async () => {
+  const m = master({ hung: { entries: [user(), toolUse], idleMin: 20 } }); // its meta written 60 min ago
+  const data = brokerData(m.cfg);
+  const base = { PATH: process.env.PATH, HOME: join(m.cfg, '..'), CLAUDE_CONFIG_DIR: m.cfg };
+  // item 2: no session id prints the off line on the first --once, never again
+  const off = await watch(base, ['--once', '--fresh', '--for', '5']);
+  assert.match(off.stdout, /^onscope broker: the reviewer stall watch is off: CLAUDE_CODE_SESSION_ID is not set/, off.stdout + off.stderr);
+  const offAgain = await watch(base, ['--once', '--for', '1']);
+  assert.match(offAgain.stdout, /^onscope broker: watch stopped/, 'the off line prints once');
+  // item 4: no CLAUDE_PID: the agent whose meta predates the watch is not named
+  const env = { ...base, CLAUDE_CODE_SESSION_ID: MASTER };
+  const nopid = await watch(env, ['--once', '--fresh', '--for', '1']);
+  assert.match(nopid.stdout, /^onscope broker: watch stopped/, nopid.stdout + nopid.stderr);
+  // item 3: with a known start the stall prints, keyed by its transcript mtime
+  started(m.cfg, 4242, MASTER, m.now - 120 * MIN);
+  const o = await watch({ ...env, CLAUDE_PID: '4242' }, ['--once', '--fresh', '--for', '10']);
+  assert.match(o.stdout, /^reviewer agent hung /, o.stdout + o.stderr);
+  const seen = JSON.parse(readFileSync(join(data, 'watch-seen.json'), 'utf8'));
+  assert.ok(seen.some((k) => /^agent-stall:hung:\d+$/.test(k)), JSON.stringify(seen));
+});
+
+test('#844: without a pid an agent started after the watch is still named; a sessions file written later is read then', () => {
+  const m = master({ hung: { entries: [user(), toolUse], idleMin: 20 } }); // its meta written 60 min ago
+  const clock = { t: m.now - 90 * MIN };
+  const read = lib.stallWatch({ configDir: m.cfg, session: MASTER, pid: undefined, now: () => clock.t });
+  clock.t = m.now;
+  assert.match(read()[0]?.[1] ?? '', /^reviewer agent hung /, 'the watch started before the agent, no pid');
+  // a pid whose sessions file is not there at the first read: the watch's start stands in until it can be read
+  clock.t = m.now - 30 * MIN;
+  const later = lib.stallWatch({ configDir: m.cfg, session: MASTER, pid: 4242, now: () => clock.t });
+  clock.t = m.now;
+  assert.deepEqual(later(), [], 'no start known yet: the 60-min-old agent predates the watch');
+  started(m.cfg, 4242, MASTER, m.now - 120 * MIN);
+  clock.t = m.now + 61_000;
+  assert.match(later()[0]?.[1] ?? '', /^reviewer agent hung /, 'the start read on a later pass');
+});
+
+test('#844: the off line alone does not end a --once (no wake loop when the seen file cannot be saved)', async () => {
+  const m = master({});
+  brokerData(m.cfg);
+  const base = { PATH: process.env.PATH, HOME: join(m.cfg, '..'), CLAUDE_CONFIG_DIR: m.cfg };
+  const t0 = Date.now();
+  const o = await watch(base, ['--once', '--fresh', '--for', '3']);
+  assert.ok(Date.now() - t0 >= 2500, 'it kept watching until --for ran out');
+  assert.match(o.stdout, /^onscope broker: the reviewer stall watch is off: .*\nonscope broker: watch stopped after 3 s/, o.stdout + o.stderr);
 });

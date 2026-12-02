@@ -640,25 +640,12 @@ async function watch(args) {
       .finally(() => (reading = null));
     return reading;
   };
-  // #822: the master's own reviewer agents (scripts/lib/agent-stall.mjs), read every minute: one whose transcript has
-  // not moved for stallMinutes (broker.json, 1 to 1440, default 15) is a line, keyed by its agent id.
-  const { sessionPaths, sessionStart, stallLine, stalledReviewers } = await import('./lib/agent-stall.mjs');
+  // #822, #844: the master's own reviewer agents (scripts/lib/agent-stall.mjs stallWatch), read every minute: one whose
+  // transcript has not moved for stallMinutes (broker.json, 1 to 1440, default 15) is a line, keyed by its id and mtime.
+  const { stallWatch } = await import('./lib/agent-stall.mjs');
   const { configDir } = await import('./lib/paths.mjs');
-  const sm = cfg.stallMinutes; // read as the pane reads it (mods/master-pane.tsx stallLimitMs)
-  const stallMs = (typeof sm === 'number' && sm >= 1 && sm <= 1440 ? sm : 15) * 60_000;
-  // The subagents folder appears with the master's first agent, often after the watch starts: looked for each pass until found.
-  const session = process.env.CLAUDE_CODE_SESSION_ID;
-  let own = null;
-  let since = 0;
-  let stalls = [];
-  let stallAt = 0;
-  const readStalls = () => {
-    if (!session || Date.now() < stallAt) return;
-    if (!own && (own = sessionPaths(configDir(), session))) since = sessionStart(configDir(), process.env.CLAUDE_PID, session);
-    stallAt = Date.now() + (own ? 60_000 : 5_000);
-    if (own) stalls = stalledReviewers({ ...own, stallMs, since }).map((a) => [`agent-stall:${a.id}`, stallLine(a)]);
-  };
-  const allLines = () => [...lines(), ...box, ...pr, ...stalls];
+  const readStalls = stallWatch({ configDir: configDir(), session: process.env.CLAUDE_CODE_SESSION_ID, pid: process.env.CLAUDE_PID, stallMinutes: cfg.stallMinutes });
+  const allLines = () => [...lines(), ...box, ...pr, ...readStalls()];
   const openIds = () => new Set(allLines().map(([k]) => k));
   const seen = new Set();
   // Seen ids not open yet: inbox keys, whose first read runs while the queue is already watched; shown when it lands.
@@ -677,12 +664,12 @@ async function watch(args) {
   while (Date.now() < end && Date.now() < doneAt) {
     readBoxes();
     readPrs();
-    readStalls();
     for (const [key, line] of allLines()) {
       if (seen.has(key)) continue;
       seen.add(key);
       if (late.has(key)) continue;
-      if (once && doneAt === Infinity) doneAt = Date.now() + 1000;
+      // #844: the off line is said, never a wake by itself (an unsaved seen file would make every --once wake on it)
+      if (once && doneAt === Infinity && key !== 'agent-stall-off') doneAt = Date.now() + 1000;
       process.stdout.write(`${line}\n`);
     }
     await new Promise((res) => setTimeout(res, 500));

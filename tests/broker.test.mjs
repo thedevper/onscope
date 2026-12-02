@@ -396,7 +396,8 @@ test('a registry with non-object entries: deny for a marked session, no output f
 test("--watch by default stops before Monitor's 30-minute cap, and step 5 runs it with that cap (#489)", async () => {
   const s = setup();
   // #545: the watch prints no start line; the run shows it starts quietly.
-  const child = spawn(process.execPath, [BROKER, '--watch'], { env: s.env });
+  // a master's Bash sets CLAUDE_CODE_SESSION_ID (#844: without it the watch prints its stall-off line)
+  const child = spawn(process.execPath, [BROKER, '--watch'], { env: { CLAUDE_CODE_SESSION_ID: '2ad12f4c-0000-4000-8000-0000000000aa', ...s.env } });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   const closed = new Promise((r) => child.on('close', (code) => r(code)));

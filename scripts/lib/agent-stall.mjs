@@ -178,19 +178,25 @@ export function stallLimitMs(minutes) {
 // subagents folder appears). Keys: `agent-stall:<id>:<transcript mtime ms>`, so an agent continued by SendMessage that
 // stalls again is a new line (#844), and `agent-stall-off` when there is no session to watch. The age limit is the
 // master process's start (sessionStart); when that is not known (no CLAUDE_PID, an unread sessions file) it is the
-// watch's own start: an agent started before the watch is then not watched, rather than one a restart ended named.
+// watch's own start, read again each pass until known: an agent started before the watch is then not watched, rather
+// than one a restart ended named.
 export function stallWatch({ configDir, session, pid, stallMinutes, now = Date.now }) {
   if (!session) return () => [['agent-stall-off', 'onscope broker: the reviewer stall watch is off: CLAUDE_CODE_SESSION_ID is not set, so a hung reviewer agent of the master will not be named here']];
   const stallMs = stallLimitMs(stallMinutes);
   const born = now();
   let own = null;
   let since = born;
+  let known = false; // the master's start read; until then it is tried again each pass (a sessions file not yet written)
   let stalls = [];
   let at = 0;
   return () => {
     const t = now();
     if (t < at) return stalls;
-    if (!own && (own = sessionPaths(configDir, session))) since = sessionStart(configDir, pid, session) || born;
+    own ??= sessionPaths(configDir, session);
+    if (own && !known) {
+      const start = sessionStart(configDir, pid, session);
+      if (start > 0) [since, known] = [start, true];
+    }
     at = t + (own ? 60_000 : 5_000);
     if (own) stalls = stalledReviewers({ ...own, stallMs, since, now: t }).map((a) => [`agent-stall:${a.id}:${Math.trunc(a.movedAt)}`, stallLine(a)]);
     return stalls;
