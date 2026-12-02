@@ -6024,11 +6024,42 @@ test('--shares: the brief says how to add to a shared file, the entry keeps it, 
   const re = run(s, ['--rebrief', 'i18n-c', '--shares', 'messages/en.json']);
   assert.equal(re.code, 1);
   assert.match(re.stderr, /--shares is read when a worker starts or is adopted, and by --scope/);
-  // --shares "" clears them and keeps owns.
-  assert.equal(run(s, ['--scope', 'i18n-c', '--shares', '']).code, 0);
+  // --shares "" clears them with --replace, and keeps owns.
+  assert.equal(run(s, ['--scope', 'i18n-c', '--shares', '', '--replace']).code, 0);
   const cleared = workers(s).find((x) => x.name === 'i18n-c');
   assert.equal(cleared.shares, undefined);
   assert.equal(cleared.owns, 'api/refunds/**');
+});
+
+// #872: a master added a shared file with --scope --shares and the earlier one was gone, with no word of it.
+test('--scope --shares adds like --owns; --replace sets it and names what was dropped (#872)', () => {
+  const s = setup();
+  assert.equal(start(s, 'cat').code, 0);
+  const shares = () => workers(s).find((x) => x.name === 'cat').shares;
+  const first = run(s, ['--scope', 'cat', '--shares', 'src/a/**']);
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(first.stdout, /now shares src\/a\/\*\* \(added src\/a\/\*\*\)/);
+  const add = run(s, ['--scope', 'cat', '--shares', 'src/b.ts,src/a/**']);
+  assert.equal(add.code, 0, add.stderr);
+  assert.equal(shares(), 'src/a/** src/b.ts', 'adds, and a glob it shares already is not doubled');
+  assert.match(add.stdout, /now shares src\/a\/\*\* src\/b\.ts \(added src\/b\.ts\)/);
+  const same = run(s, ['--scope', 'cat', '--shares', 'src/b.ts']);
+  assert.equal(same.code, 0, same.stderr);
+  assert.equal(shares(), 'src/a/** src/b.ts');
+  assert.match(same.stdout, /already shares src\/b\.ts: shares stays src\/a\/\*\* src\/b\.ts/);
+  const rep = run(s, ['--scope', 'cat', '--shares', 'src/b.ts src/c.ts', '--replace']);
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.equal(shares(), 'src/b.ts src/c.ts');
+  assert.match(rep.stdout, /^cat now owns api\/refunds\/\*\* and now shares src\/b\.ts src\/c\.ts \(replaced: dropped src\/a\/\*\*\)\./, 'owns, not given, has no replaced note');
+  assert.equal(workers(s).find((x) => x.name === 'cat').owns, 'api/refunds/**', '--replace with --shares alone keeps owns');
+  const empty = run(s, ['--scope', 'cat', '--shares', '']);
+  assert.equal(empty.code, 1);
+  assert.match(empty.stderr, /--shares "" names no files: give the globs to add, or add --replace to clear them/);
+  assert.equal(shares(), 'src/b.ts src/c.ts');
+  const clear = run(s, ['--scope', 'cat', '--shares', '', '--replace']);
+  assert.equal(clear.code, 0, clear.stderr);
+  assert.equal(shares(), undefined);
+  assert.match(clear.stdout, /shares nothing \(replaced: dropped src\/b\.ts src\/c\.ts\)/);
 });
 
 // --owns gave a feature's folders and missed two of its tests kept in another folder (2026-11-17): the start and

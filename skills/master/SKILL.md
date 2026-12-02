@@ -24,7 +24,7 @@ It turns this session into the master in place where it can, else opens `onscope
 To add a repo: bind it in the map or add it to `"repos"` in `broker.json`, then run `<worker command> --trust <folder>`; if a trust dialog opens, tell the owner to accept it and quit. Never accept it for them.
 
 ## Start workers
-1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries.
+1. **Split** only along independent lines (separate repos or files); coupled parts stay with one worker. A file most tasks add to (a locale catalog, a changelog) goes to each with `--shares`; each adds only its own entries. `--scope <name> --shares "<globs>"` adds to what a worker shares, as `--owns` adds to what it owns; `--replace` sets each list given instead and names what it replaced.
 2. **Understand first:** grep the callers, read the tests that pin them, note data formats and nearby workers. Write it into the destination as `The master's Understanding (measured on <sha>): …`, each claim measured, inferred or guess, and give `--owns` every file it names, tests included.
 3. **Start each one:**
    ```
