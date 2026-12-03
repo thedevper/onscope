@@ -753,13 +753,27 @@ test('--bind --adopt fails when the entry is gone by the time it holds the lock'
   const NEW = 'cdcd3434-0000-4000-8000-cleared';
   ownSession(s, { sessionId: NEW, cwd: workers(s)[0].worktree });
   writeFileSync(`${s.registry}.lock`, `${process.pid} held-by-the-test`);
-  const child = spawn(process.execPath, [WORKER, '--bind', 'refund', '--adopt', NEW], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: s.cwd });
+  // #859: a fixed 1500 ms sleep emptied the registry before a slow child had read it. Wait instead until the child
+  // waits on the lock: a preload says so on stderr the first time taking <registry>.lock fails as held (lock.mjs create
+  // links its temp file there), which --bind does only after it has read the registry and checked the entry. Not fs.watch:
+  // on macOS it replayed a .new event from before it started in 18 of 30 runs, and missed a file made right after in 24 of 40.
+  const waits = '[test] waits on the registry lock';
+  const preload = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const link = fs.linkSync; let told = false;
+    fs.linkSync = (from, to) => { try { return link(from, to); } catch (err) {
+      if (!told && err.code === 'EEXIST' && to === ${JSON.stringify(`${s.registry}.lock`)}) { told = true; process.stderr.write(${JSON.stringify(`${waits}\n`)}); }
+      throw err; } };
+    syncBuiltinESMExports();`;
+  const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, WORKER, '--bind', 'refund', '--adopt', NEW], { env: { ...s.env, ONSCOPE_LOCK_WAIT_MS: '20000' }, cwd: s.cwd });
   let stdout = '';
   let stderr = '';
+  let waiting;
+  const waited = new Promise((ok) => (waiting = ok));
   child.stdout.on('data', (d) => (stdout += d));
-  child.stderr.on('data', (d) => (stderr += d));
+  child.stderr.on('data', (d) => (stderr += d) && stderr.includes(waits) && waiting());
   const done = new Promise((ok) => child.on('close', ok));
-  await new Promise((ok) => setTimeout(ok, 1500));
+  const first = await Promise.race([waited.then(() => 'waiting'), done.then((code) => `exited ${code}`)]);
+  assert.equal(first, 'waiting', `the child never waited on the registry lock: ${stderr}`);
   // Meanwhile --end takes it out.
   const reg = JSON.parse(readFileSync(s.registry, 'utf8'));
   writeFileSync(s.registry, JSON.stringify({ ...reg, workers: [] }));
