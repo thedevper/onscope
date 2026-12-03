@@ -2,8 +2,9 @@ import { expect, test } from 'claude-code/testing'
 
 import { skillInstall } from '../../scripts/install-command.mjs'
 
-// The plugin folder the engine loads the mod from: two levels above this test file.
-const ROOT = decodeURIComponent(new URL('../..', import.meta.url).pathname).replace(/\/$/, '')
+// The plugin folder the engine loads the mod from: two levels above this test file. The kit runs a test file as an ES
+// module, so import.meta has its url, though the plugin API's declared globals (a hooks module's) leave it out (#786).
+const ROOT = decodeURIComponent(new URL('../..', (import.meta as ImportMeta & { url: string }).url).pathname).replace(/\/$/, '')
 const CWD = '/work/shop-demo-api'
 const CONFIG = '/home/test/config'
 const DATA = `${CONFIG}/onscope`

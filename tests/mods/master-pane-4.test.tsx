@@ -13,7 +13,7 @@ import realShell from '../fixtures/real/session-shell'
 import realWakeFork from '../fixtures/real/wake-fork'
 import realWorkers from '../fixtures/real/workers'
 import { LIMIT_WAKE } from '../../mods/lib/limit'
-import {
+import { type Files, typed,
   CONFIG, DATA, NOW, CLONE, test, request, workers, thread, threads, AGENTS, world, woke, pane, START, texts, label,
   asking, sends, closedSession, missPolls, DAY, WAKE_FAILS, journal, OLD, rowOf, stallToasts, withStatus, peer, stored,
   DONE, none, eventsOf, asks, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN, IDLE_W3, bgRuns, ASK_CLIP, ASK_PUSH, BUSY_W3,
@@ -113,7 +113,7 @@ test('without the press a shell-only worker\'s held approval waits and goes at t
 
 test('a worker truly mid-turn is never offered the stop; one whose turn begins before the press is not stopped', async ($, on) => {
   // Mid-turn: the listing says busy and so does its session file (realShell.midTurn).
-  const files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile(realShell.midTurn.session.status) }
+  const files: Files = { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH), ...sessionFile(realShell.midTurn.session.status) }
   const w = world(on, files, { agents: [AGENTS[0], { ...AGENTS[1]!, ...realShell.midTurn.agents }] })
   await $.session.start(START)
   let ui = await $.ui.mount(pane('terminal'))
@@ -209,7 +209,7 @@ test('อื่นๆ on a background worker puts @worker question → in the ma
   expect(w.fills.at(-1)).toBe('@worker-3 ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ')
   expect(w.runs.filter(r => r[0] === 'cmux')).toEqual([])
   await ui.unmount()
-  expect(await $.prompt.submit({ text: '@worker-3 ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่' })).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
+  expect(await $.prompt.submit(typed('@worker-3 ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่'))).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
   expect(w.live.wakes).toEqual([['--resume', 'sess-w3', '--bg', 'ใช้คลิปรีวิวเดิมหรือถ่ายใหม่? → ถ่ายสั้นๆ ใหม่']])
 })
 
@@ -224,11 +224,11 @@ test('a @worker reply to a busy worker\'s open approval is held for stop-then-wa
   expect(line).toMatch(/^@worker-3 .*push branch ขึ้น origin\? → $/)
   // Another busy reply, naming no question: forwarded (the master passes it on with SendMessage), and the toast says
   // that message cannot carry the open approval.
-  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  await $.prompt.submit(typed('@worker-3 เช็ค CI ด้วย'))
   expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
   expect(w.toasts.at(-1)).toMatch(/worker-3 กำลังทำงานและมีคำขออนุมัติค้างอยู่ .*ใช้อนุมัติไม่ได้ จะตอบคำขออนุมัติ กด อื่นๆ ของคำถามนั้น หรือกดตัวเลือก/)
   // The reply to the approval: held, never to the master model, nothing sent as a peer.
-  const r = await $.prompt.submit({ text: `${line}push ได้` })
+  const r = await $.prompt.submit(typed(`${line}push ได้`))
   expect(JSON.stringify(r)).toMatch(/เก็บคำตอบไว้แล้ว worker-3 กำลังทำงานอยู่ จะส่งให้เองเมื่อว่าง/)
   expect(passed).toHaveLength(1)
   expect(w.sends).toEqual([])
@@ -251,12 +251,12 @@ for (const [why, waiting, approval] of [['no approval open', 'ใช้คลิ
     const passed: string[] = []
     on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
     await $.session.start(START)
-    await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+    await $.prompt.submit(typed('@worker-3 เช็ค CI ด้วย'))
     expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
     expect(w.toasts.at(-1)).toMatch(approval ? /มีคำขออนุมัติค้างอยู่/ : /ให้ master ส่งต่อแทน/)
     // A reply naming the plain question, with an approval open beside it, is neither an approval reply nor a bare one.
     if (approval && waiting.startsWith('ใช้คลิปเดิม')) {
-      await $.prompt.submit({ text: '@worker-3 ใช้คลิปเดิม? → ถ่ายใหม่' })
+      await $.prompt.submit(typed('@worker-3 ใช้คลิปเดิม? → ถ่ายใหม่'))
       expect(passed).toHaveLength(2)
       expect(w.toasts.at(-1)).toMatch(/ให้ master ส่งต่อแทน/)
     }
@@ -697,7 +697,7 @@ test('a @worker reply whose wake fails stays in the master box; it never goes to
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
   // Nothing new shows after the failed wake: the listing is read again twice, a second apart, before it counts as unreached.
-  const submitted = $.prompt.submit({ text: '@worker-3 ลองอีกที' })
+  const submitted = $.prompt.submit(typed('@worker-3 ลองอีกที'))
   for (let i = 0; i < 3; i++) await w.clock.advance(1_000)
   const r = await submitted
   expect(JSON.stringify(r)).toMatch(/ส่งให้ worker-3 ไม่ได้ .*ข้อความยังอยู่ในช่องพิมพ์/)
@@ -782,7 +782,7 @@ test('a @worker reply whose wake is unconfirmed stays in the master box with one
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
-  const r = JSON.stringify(await $.prompt.submit({ text: '@worker-3 ลองอีกที' }))
+  const r = JSON.stringify(await $.prompt.submit(typed('@worker-3 ลองอีกที')))
   expect(r).toMatch(/ไม่แน่ใจว่าข้อความถึง worker-3 แล้วหรือยัง .*ดูที่ worker-3 ก่อน ถ้ายังไม่ถึงค่อยกด Enter ส่งอีกครั้ง/)
   expect(r).not.toMatch(/ไม่ส่งซ้ำ/)
   expect(passed).toEqual([])
@@ -1957,7 +1957,7 @@ test('a master that goes on under another id writes poll.alive with the new id a
   await $.session.start(START)
   await w.clock.advance(2_000)
   expect(eventsOfKind(w, 'poll.alive')).toMatchObject([{ master: 'sess-master' }])
-  await $.session.end({ sessionId: 'sess-master', reason: 'clear' })
+  await $.session.end({ sessionId: 'sess-master', reason: 'clear', resume: { id: 'sess-master' } })
   await w.clock.advance(2_000)
   expect(eventsOfKind(w, 'poll.alive')).toHaveLength(1) // ended, id not moved yet: nothing to stamp
   w.self.id = 'sess-master-2'

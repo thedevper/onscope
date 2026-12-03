@@ -16,7 +16,7 @@
 // permitted", and $.env.get read an env value set by --settings.
 //
 // Labels are Thai, as master-pane.md draws them; tool and command names stay as they are.
-import type { EngineInterface, Next, PromptSubmitInput, Register, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
+import type { EngineInterface, Next, PromptSubmitInput, Register, RenderChildren, RenderSurface, SessionRateLimit, SessionReceiveInput, Timer } from 'claude-code'
 
 import { desktopCwd, desktopEntry, quote } from '../scripts/lib/master.mjs'
 import { isoLocal } from '../scripts/lib/time.mjs'
@@ -575,7 +575,7 @@ const dayOf = (ms: number) => {
 async function decisionAfter($: EngineInterface, q: Question): Promise<string | undefined> {
   if (!q.thread || !qStamp(q)) return undefined
   let got = decisionDays.get(q.thread)
-  if (got?.mtimeMs !== q.writtenAt) {
+  if (!got || got.mtimeMs !== q.writtenAt) {
     const text = await $.fs.read(q.thread).catch(() => undefined)
     if (typeof text !== 'string') return undefined
     const section = /^## Decisions[ \t]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text.replace(/\r\n?/g, '\n'))?.[1] ?? ''
@@ -1467,8 +1467,10 @@ function suggestMerges($: EngineInterface, qs: Question[]) {
     if (!r.isAnswered || hints?.sig !== sig) return
     const found = JSON.parse(/\[[\s\S]*\]/.exec(r.text)?.[0] ?? '[]') as unknown
     if (!Array.isArray(found)) return
-    hints.pairs = found.filter((p): p is [number, number] => Array.isArray(p) && qs[p[0]] !== undefined && qs[p[1]] !== undefined && qs[p[0]].worker !== qs[p[1]].worker)
-      .map(([i, j]) => `${keyOf(qs[i])}\n\n${keyOf(qs[j])}`)
+    hints.pairs = found.flatMap(p => {
+      const [a, b] = Array.isArray(p) ? [qs[p[0]], qs[p[1]]] : []
+      return a && b && a.worker !== b.worker ? [`${keyOf(a)}\n\n${keyOf(b)}`] : []
+    })
     $.ui.invalidate('ui.render')
   }).catch(() => undefined)
 }
@@ -1644,7 +1646,7 @@ async function answerOne($: EngineInterface, q: Question, option: string, surfac
     return
   }
   const copied = await $.ui.copy({ text, surface })
-  toast($, `onscope: ${older ? OLDER(q.worker) : peerFailed ? `ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ` : whyNot(outcome, q.worker, at, { old, found, approval, adopted })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
+  toast($, `onscope: ${older ? OLDER(q.worker) : peerFailed ? `ส่งคำตอบเป็นข้อความถึง ${q.worker} ไม่สำเร็จ` : whyNot(outcome === 'dropped' ? 'unreached' : outcome, q.worker, at, { old, found, approval, adopted })}${copied.isCopied ? ' คัดลอกคำตอบแล้ว วางแล้วกด Enter ที่นั่น' : ` พิมพ์เองที่นั่น: ${text}`}`)
 }
 
 // The one case a reachable session's answer is still copied: its onscope takes no handover (handOver).
@@ -3617,7 +3619,7 @@ export const register: Register = on => {
     // the basis a Box grows from, as Box takes no flexBasis), so it takes what the row leaves, never under its 18
     // columns, and its long warning lines cut there instead of sizing the row and squeezing the counters until their
     // labels wrap a letter a line. Docked, beside the quota, it keeps its own width.
-    const box = (key: string, children: unknown, grow = 1, fit: { flexShrink?: number; width?: number; minWidth?: number } = {}) => (
+    const box = (key: string, children: RenderChildren, grow = 1, fit: { flexShrink?: number; width?: number; minWidth?: number } = {}) => (
       <Box key={key} borderStyle="round" borderColor={P.line} flexDirection="column" paddingX={1} flexGrow={grow} minWidth={18} {...fit}>{children}</Box>
     )
     const meters = ['five_hour', 'seven_day'].map(kind => {
@@ -3916,7 +3918,7 @@ export const register: Register = on => {
     }
     const queue = [...cards.slice(0, MAX_CARDS).map(c => ({ at: arrived(c), draw: () => card(c) })), ...gates.map(q => ({ at: qStamp(q), draw: () => question(q) })), ...prompted.map(r => ({ at: promptSeen(r.name), draw: () => promptItem(r) }))].sort((a, b) => a.at - b.at)
     // A hairline between items, so each one reads on its own.
-    const ruled = <T extends { key: string | null }>(drawn: T[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${item.key}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
+    const ruled = (drawn: RenderChildren[]) => drawn.flatMap((item, i) => i === 0 ? [item] : [<Text key={`sep-${i}`} color={P.line}>{'─'.repeat(Math.max(8, width - 6))}</Text>, item])
     const waitBox = waiting ? (
       <Box key="waiting" borderStyle="round" borderColor={P.hot} backgroundColor={P.hotBg} flexDirection="column" paddingX={1} gap={1}>
         <Box flexDirection="row" justifyContent="space-between">

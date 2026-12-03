@@ -1,7 +1,7 @@
 // Pane and inbox fixes of #655 and #647: a request already decided no longer counts as waiting, and a worker that waits
 // on a background task of its own, or on a time its Next names, shows as waiting rather than stalled.
 import { expect } from 'claude-code/testing'
-import { type Ui, AGENTS, CLONE, DATA, NOW, OLD, QUEUE, START, journal, pane, request, rowOf, stale, test, threads, workers, world } from './helpers/master-pane-world'
+import { type Files, type Ui, AGENTS, CLONE, DATA, NOW, OLD, QUEUE, START, journal, pane, request, rowOf, stale, test, threads, workers, world } from './helpers/master-pane-world'
 
 const W3 = { session: 'sess-w3', worker: 'worker-3', cwd: '/work/shop-demo-web-workers/worker-3', input: { command: 'git push -u origin feat/demo > tmp/push.log 2>&1', run_in_background: true } }
 const STEM = '1793471160963-31327'
@@ -46,7 +46,9 @@ const TREE = '/work/shop-demo-web-workers/worker-3'
 const CHECKOUT = `${DATA}/domains/shop-demo/threads/checkout.md`
 const quiet = (next?: string) => {
   const f = stale({ [`${DATA}/broker.json`]: { text: JSON.stringify({ version: 1, stallMinutes: 5 }), mtimeMs: OLD } })
-  if (next) f[CHECKOUT] = { ...f[CHECKOUT]!, text: f[CHECKOUT]!.text.replace('- Wire the approve button.', `- ${next}`) }
+  const old = f[CHECKOUT]
+  if (next && !(old && 'text' in old)) throw new Error('stale() wrote no checkout thread text')
+  if (next && old && 'text' in old) f[CHECKOUT] = { ...old, text: old.text.replace('- Wire the approve button.', `- ${next}`) }
   return f
 }
 const IDLE = AGENTS.map(a => ({ ...a, status: 'idle', state: 'idle' }))

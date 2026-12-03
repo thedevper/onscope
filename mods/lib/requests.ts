@@ -106,7 +106,7 @@ export const jobTmp = (config: string | undefined, session: string) => (config &
 export function destructive(req: Request, clone: string | undefined, tmp?: string): string | undefined {
   const root = absDir(clone)
   const scratch = absDir(tmp)
-  const own = (path: string) => inside(path, root) || inside(path, scratch)
+  const own = (path: string | undefined) => inside(path, root) || inside(path, scratch)
   const shown = subject(req)
   HIDDEN.lastIndex = 0
   if (HIDDEN.test(shown)) return 'มีอักขระควบคุมหรือ bidi ซ่อนอยู่'

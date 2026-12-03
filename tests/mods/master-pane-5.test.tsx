@@ -2,7 +2,7 @@
 // one-line summary and a new dot until the owner has seen or answered it.
 import { expect } from 'claude-code/testing'
 import { nameColor } from '../../mods/lib/feed'
-import { DATA, NOW, test, workers, thread, threads, AGENTS, world, pane, START, texts, label, peer, DONE, asking, woke } from './helpers/master-pane-world'
+import { DATA, NOW, test, typed, workers, thread, threads, AGENTS, world, pane, START, texts, label, peer, DONE, asking, woke } from './helpers/master-pane-world'
 import type { Ui, W } from './helpers/master-pane-world'
 
 const feedOf = (w: W) => (w.store.get('masterPaneFeed') as { worker: string; text: string; seen: boolean }[] | undefined) ?? []
@@ -59,7 +59,7 @@ test('an @worker reply from the owner marks only that worker\'s messages seen', 
   await $.session.start(START)
   await $.session.receive(peer('worker-2', 'merge แล้ว'))
   await $.session.receive(peer('worker-3', 'กำลังทำต่อ'))
-  expect(await $.prompt.submit({ text: '@worker-2 ปิดได้เลย' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  expect(await $.prompt.submit(typed('@worker-2 ปิดได้เลย'))).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
   expect(feedOf(w).map(f => [f.worker, f.seen])).toEqual([['worker-3', false], ['worker-2', true]])
   const ui = await $.ui.mount(pane('terminal'))
   expect(await texts(ui)).toContain('ข้อความ 1 ใหม่')

@@ -1097,7 +1097,10 @@ test('approvals alone (a set id of their own) are each answered at once; ทิ�
   await w.clock.advance(6_000)
   const again = await $.ui.mount(pane('terminal'))
   const keys = (await again.findAll({ type: 'Button' })).map(b => b.key ?? '')
-  const [a, b, c] = ['ใช้คลิปเดิม?', 'ปุ่มสีไหน?', 'ลงวันไหน?'].map(t => keys.filter(k => /^ans-worker-3(-\d+)?-0$/.test(k))[['ใช้คลิปเดิม?', 'ปุ่มสีไหน?', 'ลงวันไหน?'].indexOf(t)]!)
+  // The first choice of each of the three questions (ใช้คลิปเดิม?, ปุ่มสีไหน?, ลงวันไหน?), in that order.
+  const firsts = keys.filter(k => /^ans-worker-3(-\d+)?-0$/.test(k))
+  expect(firsts).toHaveLength(3)
+  const [a = '', b = '', c = ''] = firsts
   await again.press({ key: a })
   await again.press({ key: b })
   await again.press({ key: `close-q-${c.replace(/^ans-/, '').replace(/-0$/, '')}` })
@@ -1654,7 +1657,7 @@ test('a claude still running in the session\'s folder, or under its name, keeps 
   await $.session.start(START)
   await w.clock.advance(5_000)
   w.live.agents = [AGENTS[0]]
-  const reopenShown = async (ui: Awaited<ReturnType<typeof $.ui.mount>>) => (await ui.findAll({ type: 'Button' })).map(b => b.key).includes('reopen-thread:old')
+  const reopenShown = async (ui: Ui) => (await ui.findAll({ type: 'Button' })).map(b => b.key).includes('reopen-thread:old')
   // A plain `claude --continue` in its folder (lsof), then one started under its name elsewhere.
   w.live.procs = '  4300 /Users/x/.local/bin/claude --continue\n'
   w.live.cwds = { 4300: '/work/old/' }

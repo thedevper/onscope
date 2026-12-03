@@ -3,7 +3,8 @@
 // be held, ran on past its signal, and two such overruns made Claude Code unload the whole plugin as a runaway. The
 // draw now awaits nothing: it draws what was read last and reads again beside it.
 import { expect } from 'claude-code/testing'
-import { START, pane, test, threads, workers, world } from './helpers/master-pane-world'
+import { type Ui, START, pane, test, threads, workers, world } from './helpers/master-pane-world'
+import { tick } from './helpers/tick'
 
 test('a pane draw is not held by engine calls that do not answer', { timeoutMs: 60_000 }, async ($, on) => {
   world(on, { ...workers(), ...threads() }, { storeHangs: true })
@@ -33,11 +34,11 @@ test('the รอคุณ counter and board column count only what the รอค
 test('a quota window with no figure says why', async ($, on) => {
   world(on, { ...workers(), ...threads() })
   await $.session.start(START)
-  const five = async (ui: Awaited<ReturnType<typeof $.ui.mount>>, seven: RegExp) => {
+  const five = async (ui: Ui, seven: RegExp) => {
     for (let i = 0; i < 40; i++) {
       const all = (await ui.findAll({})).map(n => n.text).join('\n')
       if (seven.test(all)) return /5h[^\n]*?(?=7d)/.exec(all)?.[0]
-      await new Promise(r => setTimeout(r, 50))
+      await tick(50)
     }
   }
   const ui = await $.ui.mount(pane('terminal'))

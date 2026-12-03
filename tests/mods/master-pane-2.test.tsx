@@ -1,6 +1,6 @@
 import { expect } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import {
+import { textOf, typed,
   CONFIG, DATA, QUEUE, NOW, NONCE, CLONE, test, request, workers, oldWorkers, thread, threads, AGENTS, world, woke,
   pane, SURFACES, START, MASTER_CMD, texts, buttons, label, asking, sends, missPolls, flat, WAKE_FAILS, journal, OLD,
   stale, rowOf, stallToasts, PID, said, peer, stored, DONE, doneAsking, asks, before, eventsOfKind, limitLine,
@@ -336,7 +336,7 @@ test('a second press on a question while its handover waits for the ack hands ov
 test('an @worker reply sent as a plain message to an adopted worker with an open approval says it cannot approve', async ($, on) => {
   const w = adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', undefined, { olderTarget: true })
   await $.session.start(START)
-  const r = $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  const r = $.prompt.submit(typed('@worker-3 เช็ค CI ด้วย'))
   await w.clock.advance(5_000) // no ack in HANDOVER_ACK_MS
   expect(await r).toEqual({ drop: expect.stringMatching(/^onscope: ส่งให้ worker-3 แล้ว แต่ session ของ worker-3 ใช้ onscope รุ่นเก่า.*ใช้อนุมัติคำขอที่ค้างอยู่ไม่ได้$/) })
   expect(w.sends.map(x => x.text)).toEqual([expect.stringMatching(/^ONSCOPE-ANSWER /), 'เช็ค CI ด้วย'])
@@ -413,7 +413,7 @@ for (const [what, list, worker] of [
     // What safety-confirm will read when this prompt reaches its hook: the delivery line is there before the submit.
     const deliveries = `${DATA}/pane-deliveries.jsonl`
     const seen: (string | undefined)[] = []
-    on('prompt.submit', (_, e) => (submitted.push(e), seen.push(w.files[deliveries]?.text), { text: e.text }))
+    on('prompt.submit', (_, e) => (submitted.push(e), seen.push(textOf(w.files[deliveries])), { text: e.text }))
     await $.session.start(START)
     w.files[deliveries] = { text: '{"earlier":1}\n', mtimeMs: NOW }
     handover(w, N, { v: 1, to: 'sess-master', text: 'push เลย', at: NOW, by: 'master-pane' })
@@ -468,7 +468,7 @@ test('อื่นๆ on an adopted worker\'s open approval puts @worker questio
   await ui.press({ key: 'ans-worker-3-other' })
   expect(w.copies).toEqual([])
   expect(w.fills.at(-1)).toMatch(/^@worker-3 .*push main ได้ไหม → $/)
-  const r = await $.prompt.submit({ text: `${w.fills.at(-1)}push เลย` })
+  const r = await $.prompt.submit(typed(`${w.fills.at(-1)}push เลย`))
   expect(r).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
   expect(passed).toEqual([])
   expect(w.sends).toEqual([{ to: 'sess-w3', text: expect.stringMatching(/^ONSCOPE-ANSWER [0-9a-f-]{36} /) }])
@@ -603,7 +603,7 @@ test('a report from a worker adopted after the pane read the registry is kept: a
   await $.session.start(START)
   // The pane reads and keeps the registry with worker-3 not yet adopted.
   await $.session.receive(peer('mbp-own', 'hello', 13))
-  const list = JSON.parse(w.files[`${DATA}/workers.json`].text).workers
+  const list = JSON.parse(textOf(w.files[`${DATA}/workers.json`]) ?? '').workers
   list[1] = { ...list[1], kind: 'adopted' }
   Object.assign(w.files, { [`${DATA}/workers.json`]: { ...workers(list)[`${DATA}/workers.json`], mtimeMs: NOW } })
   await $.session.receive(peer('mbp-own', DONE, PID['worker-3']))
@@ -620,7 +620,7 @@ test('อื่นๆ on an adopted worker\'s open session puts @worker question
   expect(w.fills.at(-1)).toMatch(/^@worker-3 push ได้ไหม → $/)
   expect(w.copies).toEqual([])
   expect(w.toasts.join('\n')).not.toMatch(/ไม่ใช่ background worker/)
-  const r = await $.prompt.submit({ text: `${w.fills.at(-1)}push เลย` })
+  const r = await $.prompt.submit(typed(`${w.fills.at(-1)}push เลย`))
   // Master review 5: sent as answerOne sends it, never the "pane ไม่ปลุก" toast.
   expect(r).toEqual({ drop: 'onscope: ส่งให้ worker-3 แล้ว' })
   expect(passed).toEqual([])
@@ -639,7 +639,7 @@ test('an @worker reply to an adopted worker whose session is closed goes to the 
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 เช็ค CI ด้วย' })
+  await $.prompt.submit(typed('@worker-3 เช็ค CI ด้วย'))
   expect(passed).toEqual(['@worker-3 เช็ค CI ด้วย'])
   expect(w.sends).toEqual([])
   expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-3 ไม่ได้ .*ให้ master ส่งต่อแทน/)
@@ -651,7 +651,7 @@ test('an @worker reply answering an approval of an adopted worker whose session 
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
-  const r = await $.prompt.submit({ text: '@worker-3 push main ได้ไหม → push เลย' })
+  const r = await $.prompt.submit(typed('@worker-3 push main ได้ไหม → push เลย'))
   expect(r).toEqual({ drop: expect.stringMatching(/worker-3 เป็น session ของคุณที่ master รับเป็น worker และตอนนี้ปิดอยู่ .*ข้อความยังอยู่ในช่องพิมพ์$/) })
   expect(passed).toEqual([])
   expect(w.sends).toEqual([])
@@ -661,7 +661,7 @@ test('an @worker reply answering an approval of an adopted worker whose session 
 test('an @worker reply answering an approval of an adopted worker whose open session the send misses says the send failed', async ($, on) => {
   adoptedWorld(on, '[อนุมัติ] push main ได้ไหม [push เลย | รอก่อน]', undefined, { undelivered: true })
   await $.session.start(START)
-  const r = await $.prompt.submit({ text: '@worker-3 push main ได้ไหม → push เลย' })
+  const r = await $.prompt.submit(typed('@worker-3 push main ได้ไหม → push เลย'))
   expect(r).toEqual({ drop: 'onscope: ส่งคำตอบเป็นข้อความถึง worker-3 (session ของคุณที่ master รับเป็น worker) ไม่สำเร็จ ตอบใน session นั้นเอง ข้อความยังอยู่ในช่องพิมพ์' })
 })
 

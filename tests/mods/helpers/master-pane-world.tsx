@@ -3,7 +3,7 @@
 // per-file wall on a loaded machine (#388).
 import { mock, test as kitTest } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, PromptSubmitInput } from 'claude-code'
 import { WALL_BASE_MS } from './wall'
 import { MASTER_VAR, WITHOUT_MASTER } from '../../../scripts/lib/wake.mjs'
 import { ORCA_CLI } from '../../../skills/master/scripts/lib/orca.mjs'
@@ -54,7 +54,9 @@ export function test(name: string, ...rest: readonly [body: TestBody] | readonly
 }
 
 // grepKilled: a grep on this file is killed by a signal, which the engine reports as exit 1 with what it printed so far.
-type Files = Record<string, { text: string; mtimeMs: number; grepKilled?: true } | { unreadable: true; mtimeMs: number }>
+export type Files = Record<string, { text: string; mtimeMs: number; grepKilled?: true } | { unreadable: true; mtimeMs: number }>
+// A fake file's text, or undefined when there is none or it is unreadable.
+export const textOf = (f: Files[string] | undefined) => (f && 'text' in f ? f.text : undefined)
 
 export const request = (o: Partial<Record<string, unknown>> = {}, stem = '1793471160963-31327') => ({
   [`${QUEUE}/${stem}.json`]: {
@@ -446,6 +448,8 @@ export const pane = (surface: 'terminal' | 'desktop', bodyColumns = 140) =>
 
 export const SURFACES = ['terminal', 'desktop'] as const
 export const START = { cwd: '/work/master', surface: 'terminal', isInteractive: true } as const
+// A prompt the owner typed at the master's prompt box, as the engine raises it: Enter, not queued.
+export const typed = (text: string): PromptSubmitInput => ({ text, wait: false, origin: { kind: 'composer' } })
 export const MASTER_CMD = { command: 'master-pane', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 export type Ui = { findAll: (q: { type?: string; key?: string; text?: string | RegExp }) => Promise<{ key?: string; text: string; props: Record<string, unknown> }[]> }
 export const texts = async (ui: Ui) => (await ui.findAll({ type: 'Text' })).map(t => t.text).join('\n')
@@ -465,7 +469,7 @@ export const SET = '2026-11-05T10:00:00.000Z'
 export const sends = (w: { delivered: string[] }) => w.delivered
 
 // A closed session whose transcript names its folder, which still exists.
-export function closedSession(cwd: string) {
+export function closedSession(cwd: string): Files {
   const list = JSON.parse(workers()[`${DATA}/workers.json`].text).workers.slice(0, 1)
   const old = thread('thread:old', 'old work', 'keep the old bucket? [keep it | delete it]').replace('session: sess-x', 'session: sess-gone')
   return { ...workers(list), ...threads(),
@@ -492,7 +496,7 @@ export const journal = (slug: string, lines: string[]) => ({ [`${DATA}/domains/s
 // Stalled workers (owner rule 2026-11-01): idle or working, but thread, journal and branch head
 // unchanged for the limit (broker.json stallMinutes, default 15), with nothing waiting for the owner.
 export const OLD = NOW - 20 * 60_000
-export const stale = (o: Files = {}) => ({
+export const stale = (o: Files = {}): Files => ({
   ...workers(),
   [`${DATA}/domains/shop-demo/threads/refund-flow.md`]: { text: thread('thread:refund-flow', 'admin approves a refund in one click'), mtimeMs: OLD },
   [`${DATA}/domains/shop-demo/threads/checkout.md`]: { text: thread('thread:checkout', 'new checkout page'), mtimeMs: OLD },
@@ -513,7 +517,7 @@ export const peer = (from: string, text: string, pid: number | null | undefined 
 export const stored = (w: ReturnType<typeof world>) => new Map(w.store.get('masterPaneReports') as [string, { text: string; read: boolean; note?: { text: string } }][] | undefined)
 export const DONE = 'ONSCOPE-STATUS {"id":"r1","worker":"worker-3","state":"idle","next":"wait"}\nเสร็จแล้ว PR https://github.com/acme/shop/pull/55\ncoverage: ทุกข้อ'
 export type W = ReturnType<typeof world>
-export type Act = (w: W, $: Parameters<Parameters<typeof test>[1]>[0]) => Promise<void>
+export type Act = (w: W, $: Parameters<TestBody>[0]) => Promise<void>
 export const none: Act = async () => {}
 
 // PR #55's merge approval sat in a done thread and never showed (owner 2026-11-05): an approval always shows; another

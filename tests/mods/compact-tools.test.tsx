@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { countLine, header, oneLine, status, STORE_KEY, summary } from '../../mods/compact-tools.tsx'
+import { countLine, header, oneLine, status, STORE_KEY, summary } from '../../mods/compact-tools'
+import { tick } from './helpers/tick'
 
 // A Bash call as the terminal hands its row and its result to the mod; `engine` stands for what the engine draws.
 const INPUT = { command: 'npm test -- --grep "cart total"\nnpm run lint', description: 'Run the cart tests' }
@@ -36,7 +37,7 @@ const draw = async ($: any, component: 'ToolUse' | 'ToolResult', props: Record<s
 // The first draw starts the switch's read and draws as the engine does; the rows after it lands are the mod's.
 const settle = async ($: any) => {
   await draw($, 'ToolUse')
-  await new Promise(r => setTimeout(r, 0))
+  await tick()
 }
 const ROW = '⏺ Bash · Run the cart tests'
 
@@ -60,7 +61,7 @@ test("the call's output draws nothing", async ($, on) => {
 test('a store read that never answers holds no draw: rows draw as the engine draws them', async ($, on) => {
   engine(on, new Map(), () => new Promise(() => {}))
   expect(await draw($, 'ToolUse')).toEqual(['ENGINE ToolUse'])
-  await new Promise(r => setTimeout(r, 0))
+  await tick()
   expect(await draw($, 'ToolUse')).toEqual(['ENGINE ToolUse'])
   expect(await draw($, 'ToolResult')).toEqual(['ENGINE ToolResult'])
 })
@@ -207,7 +208,7 @@ test('a slow first read that lands after /compact-tools on does not undo it', as
   expect(await draw($, 'ToolUse')).toEqual(['ENGINE ToolUse'])
   await $.command.run({ command: 'compact-tools', args: 'on', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
   answer({ value: 'off' })
-  await new Promise(r => setTimeout(r, 0))
+  await tick()
   expect(await draw($, 'ToolUse')).toEqual([ROW])
 })
 
@@ -270,17 +271,17 @@ test('the switch read landing, and /compact-tools, redraw the rows; session.star
   redraws = 0
   const commands: string[] = []
   engine(on)
-  on('command.register', (_: any, e: any) => (commands.push(e.name), { value: undefined }))
+  on('command.register', (_: any, e: any) => (commands.push(e.name), { value: { command: e.name } }))
   on('env.get', () => ({ value: undefined }))
   on('session.id', () => ({ value: 'sess-compact' }))
   on('session.surfaces', () => ({ value: ['terminal'] }))
   on('session.cwd', () => ({ value: '/work/example-app' }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'none' } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: 'none', isStdoutTruncated: false, isStderrTruncated: false } }))
   await $.session.start({ cwd: '/work/example-app', surface: 'terminal', isInteractive: true })
   expect(commands).toContain('compact-tools')
-  await new Promise(r => setTimeout(r, 0))
+  await tick()
   expect(redraws).toBe(1)
   await $.command.run({ command: 'compact-tools', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } })
   expect(redraws).toBe(2)

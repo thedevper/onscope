@@ -3,7 +3,7 @@ import type { On } from 'claude-code'
 import { prOf } from '../../mods/lib/reports'
 import { scopeOf } from '../../mods/lib/scope'
 import { stateOf, stopAndWake, wakeText } from '../../mods/lib/wake'
-import {
+import { typed,
   CONFIG, DATA, QUEUE, NOW, CLONE, MASTER_ENV, test, request, workers, oldWorkers, thread, threads, AGENTS, world,
   woke, pane, START, texts, label, asking, CHECKOUT, inSet, SET, sends, closedSession, OLD, stale, rowOf, stallToasts,
   withStatus, said, peer, stored, DONE, none, doneAsking, eventsOf, asks, before, BG_WORKERS, REAL_EVENTS, CLAUDE_BIN,
@@ -638,19 +638,23 @@ test('ตอบ puts @worker in the master prompt; a typed @worker reply goes in
   await ui.press({ key: 'reply-worker-2' })
   expect(w.fills).toEqual(['@worker-2 '])
   await ui.unmount()
-  expect(await $.prompt.submit({ text: '@worker-2 merge ได้เลย\nแล้วลบ branch' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  expect(await $.prompt.submit(typed('@worker-2 merge ได้เลย\nแล้วลบ branch'))).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
   expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
   expect(passed).toEqual([])
   // Not a worker, or no @ at the start: the master gets it as typed.
-  for (const text of ['@nobody hi', 'hello @worker-2']) await $.prompt.submit({ text })
+  for (const text of ['@nobody hi', 'hello @worker-2']) await $.prompt.submit(typed(text))
   expect(passed).toEqual(['@nobody hi', 'hello @worker-2'])
+  // Not the owner's own words (a peer's message): the master gets it as it came, never forwarded.
+  await $.prompt.submit({ text: '@worker-2 merge it', wait: false, origin: { kind: 'peer' } })
+  expect(passed.at(-1)).toBe('@worker-2 merge it')
+  expect(woke(w)).toEqual(['merge ได้เลย\nแล้วลบ branch'])
   expect(w.sends).toEqual([])
 })
 
 test('a @worker line sent into the worker is cleared from the master box once the engine puts it back; another draft is left', async ($, on) => {
   const w = idleDone(on, { draft: '@worker-2 เช็คได้เลย' })
   await $.session.start(START)
-  expect(await $.prompt.submit({ text: '@worker-2 เช็คได้เลย' })).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
+  expect(await $.prompt.submit(typed('@worker-2 เช็คได้เลย'))).toEqual({ drop: 'onscope: ส่งให้ worker-2 แล้ว' })
   await w.clock.advance(300)
   expect(w.fills).toEqual([''])
   expect(w.fillModes).toEqual(['replace'])
@@ -659,7 +663,7 @@ test('a @worker line sent into the worker is cleared from the master box once th
 test('a @worker line is not cleared when the box holds something else', async ($, on) => {
   const w = idleDone(on, { draft: 'my next message' })
   await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-2 hi' })
+  await $.prompt.submit(typed('@worker-2 hi'))
   await w.clock.advance(3_000)
   expect(w.fills).toEqual([])
 })
@@ -717,7 +721,7 @@ test('a @worker reply to a terminal worker from 0.3.10 or before enters the mast
   const passed: string[] = []
   on('prompt.submit', (_, e) => (passed.push(e.text), { text: e.text }))
   await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-2 hi' })
+  await $.prompt.submit(typed('@worker-2 hi'))
   expect(passed).toEqual(['@worker-2 hi'])
   expect(w.toasts.at(-1)).toMatch(/ส่งตรงเข้า worker-2 ไม่ได้ \(worker-2 เป็น worker แบบ terminal จาก onscope รุ่นก่อน 0\.3\.11/)
   expect(w.live.wakes).toEqual([])
@@ -1049,7 +1053,7 @@ test('the log drops a line holding a credential and turns over past 2.5 MB, so t
   const w = world(on, { ...workers(), ...threads(), [`${DATA}/pane-events.jsonl`]: { text: `${'x'.repeat(2_499_990)}\n`, mtimeMs: NOW } }, { idle: true, cmux: true })
   const TOKEN = 'ghp_' + 'abcdefghijklmnopqrstuvwxyz0123456789' // built at run time so the commit scan does not read it as a credential
   await $.session.start(START)
-  await $.prompt.submit({ text: '@worker-3 token: ' + TOKEN })
+  await $.prompt.submit(typed('@worker-3 token: ' + TOKEN))
   await w.clock.advance(1_000)
   expect(Object.keys(w.files)).toContain(`${DATA}/pane-events.1.jsonl`)
   const all = Object.entries(w.files).filter(([p]) => p.includes('pane-events')).map(([, f]) => ('text' in f ? f.text : '')).join('')

@@ -1,6 +1,6 @@
 import { expect } from 'claude-code/testing'
 import realShell from '../fixtures/real/session-shell'
-import { AGENTS, ASK_PUSH, BG_WORKERS, BUSY_W3, CLAUDE_BIN, CLONE, CONFIG, DATA, IDLE_W3, NOW, OLD, START, asking, asks, eventsOfKind, journal, limitLine, pane, stallToasts, psLine, test, texts, thread, threads, woke, workers, world } from './helpers/master-pane-world'
+import { type Files, textOf, AGENTS, ASK_PUSH, BG_WORKERS, BUSY_W3, CLAUDE_BIN, CLONE, CONFIG, DATA, IDLE_W3, NOW, OLD, START, asking, asks, eventsOfKind, journal, limitLine, pane, stallToasts, psLine, test, texts, thread, threads, woke, workers, world } from './helpers/master-pane-world'
 
 const SHELL_W3 = { ...AGENTS[1]!, status: realShell.agents.status, state: realShell.agents.state }
 const sessionFile = (status: string, pid = AGENTS[1]!.pid) => ({ [`${CONFIG}/sessions/${pid}.json`]: { text: JSON.stringify({ ...realShell.session, pid, sessionId: 'sess-w3', status }), mtimeMs: NOW } })
@@ -36,7 +36,7 @@ test('a slow hung look does not hold the poll tick', async ($, on) => {
 // #820: the "used" check of a withdrawn press counts only this worker's pane-press record of this question since the
 // press; another worker's, another question's, a typed one, one with no question and a malformed line are not used.
 const PRESSES = `${DATA}/pane-presses.jsonl`
-const pressLines = (w: { files: Record<string, { text: string } | undefined> }) => (w.files[PRESSES]?.text ?? '').split('\n').filter(Boolean).map(l => JSON.parse(l))
+const pressLines = (w: { files: Files }) => (textOf(w.files[PRESSES]) ?? '').split('\n').filter(Boolean).map(l => JSON.parse(l))
 const record = (o: Record<string, unknown>) => JSON.stringify({ at: new Date(NOW + 1_000).toISOString(), worker: 'worker-3', id: 'a-00000000', kind: 'question', what: ASK_PUSH, decision: 'deny', choice: 'ไม่ push', by: 'owner', via: 'pane', promptSource: 'pane-press', ...o })
 const usedToast = (w: { toasts: string[] }) => w.toasts.some(t => /worker-3 ใช้คำตอบ .* ไปแล้ว/.test(t))
 

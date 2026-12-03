@@ -1,11 +1,11 @@
 import { expect } from 'claude-code/testing'
-import { AGENTS, ASK_PUSH, BG_WORKERS, BUSY_W3, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, asking, asks, eventsOfKind, pane, peerEntry, iso, test, thread, threads, woke, workers, world } from './helpers/master-pane-world'
+import { type Files, textOf, AGENTS, ASK_PUSH, BG_WORKERS, BUSY_W3, CLAUDE_BIN, DATA, IDLE_W3, NOW, START, asking, asks, eventsOfKind, pane, peerEntry, iso, test, thread, threads, woke, workers, world } from './helpers/master-pane-world'
 
 // #693: a press held for a busy worker lived only in the pane until the worker was idle, so the worker's --approved
 // said NOT APPROVED meanwhile. The pane writes each [อนุมัติ] press to pane-presses.jsonl when pressed (worker.mjs reads
 // it), and a withdraw line when the owner takes the held answer back.
 const PRESSES = `${DATA}/pane-presses.jsonl`
-const lines = (w: { files: Record<string, { text: string } | undefined> }) => (w.files[PRESSES]?.text ?? '').split('\n').filter(Boolean).map(l => JSON.parse(l))
+const lines = (w: { files: Files }) => (textOf(w.files[PRESSES]) ?? '').split('\n').filter(Boolean).map(l => JSON.parse(l))
 
 test('a held approval press is written to pane-presses.jsonl when pressed; ยกเลิกคำตอบ writes its withdraw line', async ($, on) => {
   const w = world(on, { ...BG_WORKERS(), ...CLAUDE_BIN, ...asking(ASK_PUSH) }, { agents: [AGENTS[0], BUSY_W3] })

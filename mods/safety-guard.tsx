@@ -116,14 +116,12 @@ async function switchWaits($: EngineInterface, data: string): Promise<boolean | 
 const SAFETY_DENY = (why: string) => ({ deny: `onscope: ${why}. Nothing was changed.` })
 export const register: Register = on => {
   const pathOf = (e: unknown) => String((e as { file_path?: string }).file_path ?? (e as { notebook_path?: string }).notebook_path ?? '')
-  for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
-    on('tool.call', { tool }, async ($, e, next) => {
-      const file = await isSafetyFile($, await dataDir($), pathOf(e))
-      if (!file) return next(e)
-      const how = /setup-state\.json$/i.test(file) ? '`/setup`, run by the owner' : '`safety.mjs set`, which asks the owner'
-      return SAFETY_DENY(`${file} is an onscope switch file; it changes only through ${how}`)
-    }).catch(($, e, next) => (next.called || !SAFETY_NAME.test(base(pathOf(e))) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
-  }
+  on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
+    const file = await isSafetyFile($, await dataDir($), pathOf(e))
+    if (!file) return next(e)
+    const how = /setup-state\.json$/i.test(file) ? '`/setup`, run by the owner' : '`safety.mjs set`, which asks the owner'
+    return SAFETY_DENY(`${file} is an onscope switch file; it changes only through ${how}`)
+  }).catch(($, e, next) => (next.called || !SAFETY_NAME.test(base(pathOf(e))) ? next(e) : SAFETY_DENY('the safety.json guard failed')))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const data = await dataDir($)
